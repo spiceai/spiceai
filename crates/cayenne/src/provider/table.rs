@@ -1268,9 +1268,7 @@ impl OneRecordPublish {
 // every subsequent query — the wrong tradeoff for large-dataset workloads,
 // which are the dominant use case for Cayenne. The right lever for large
 // datasets is `target_vortex_file_size_mb` plus the tiered small-files
-// compaction in `provider::compaction`, not bigger inline flush caps. A table
-// with `inline_flush_max_decoded_bytes` bounds the same read cost by the decoded
-// size of its inline rows instead of their count.
+// compaction in `provider::compaction`, not bigger inline flush caps.
 
 /// Maximum number of rows to inline in the metastore instead of writing a Vortex file.
 #[cfg(test)]
@@ -1306,6 +1304,7 @@ pub(crate) enum InlineMemtablePressure {
     Rows,
     Segments,
     IpcBytes,
+    DecodedBytes,
     Tombstones,
 }
 
@@ -1316,6 +1315,7 @@ impl InlineMemtablePressure {
             Self::Rows => "rows",
             Self::Segments => "segments",
             Self::IpcBytes => "ipc_bytes",
+            Self::DecodedBytes => "decoded_bytes",
             Self::Tombstones => "inline_tombstones",
         }
     }
@@ -1326,27 +1326,41 @@ impl InlineMemtablePressure {
 pub(crate) fn inline_memtable_pressure(stats: InlinedDataStats) -> Option<InlineMemtablePressure> {
     inline_memtable_pressure_with_thresholds(
         stats,
-        INLINE_FLUSH_MAX_ROWS,
-        INLINE_FLUSH_MAX_SEGMENTS,
-        INLINE_FLUSH_MAX_BYTES,
+        InlineFlushLimits {
+            rows: INLINE_FLUSH_MAX_ROWS,
+            segments: INLINE_FLUSH_MAX_SEGMENTS,
+            ipc_bytes: INLINE_FLUSH_MAX_BYTES,
+            decoded_bytes: 0,
+        },
     )
+}
+
+/// The limits at which the inline corpus checkpoints to Vortex. A
+/// `decoded_bytes` of 0 sets no decoded limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InlineFlushLimits {
+    rows: i64,
+    segments: i64,
+    ipc_bytes: i64,
+    decoded_bytes: i64,
 }
 
 #[must_use]
 fn inline_memtable_pressure_with_thresholds(
     stats: InlinedDataStats,
-    max_rows: i64,
-    max_segments: i64,
-    max_bytes: i64,
+    limits: InlineFlushLimits,
 ) -> Option<InlineMemtablePressure> {
-    if stats.record_count >= max_rows {
+    if stats.record_count >= limits.rows {
         return Some(InlineMemtablePressure::Rows);
     }
-    if stats.entry_count > max_segments {
+    if stats.entry_count > limits.segments {
         return Some(InlineMemtablePressure::Segments);
     }
-    if stats.ipc_bytes >= max_bytes {
+    if stats.ipc_bytes >= limits.ipc_bytes {
         return Some(InlineMemtablePressure::IpcBytes);
+    }
+    if limits.decoded_bytes > 0 && stats.decoded_bytes >= limits.decoded_bytes {
+        return Some(InlineMemtablePressure::DecodedBytes);
     }
     // The checkpoint is also the only reclaimer of `cayenne_inlined_delete`, and
     // that table grows on workloads that leave the corpus below every threshold
@@ -1360,7 +1374,7 @@ fn inline_memtable_pressure_with_thresholds(
     // not gating is that a small corpus is occasionally flushed early, writing a
     // small file for compaction to merge; that happens at most once per budget
     // and is the cheaper side of the trade by a wide margin.
-    if stats.tombstone_metastore_bytes() >= max_bytes {
+    if stats.tombstone_metastore_bytes() >= limits.ipc_bytes {
         return Some(InlineMemtablePressure::Tombstones);
     }
     None
@@ -1368,43 +1382,20 @@ fn inline_memtable_pressure_with_thresholds(
 
 /// Cached inline row count below which no memtable-pressure limit can be
 /// reached, so the checkpoint check may skip the catalog read. Every commit adds
-/// at least one row, at most one entry and at most `inline_max_bytes` of IPC, so
-/// the bound is the smallest of the row limit, the segment limit plus one, and
-/// the byte limit in commits. A bound of 0 never skips.
+/// at least one row, at most one entry and an IPC stream of at most
+/// `inline_max_bytes`, which it stores in at most that many bytes. So the bound
+/// is the smallest of the row limit, the segment limit plus one, and each byte
+/// limit in commits. A bound of 0 never skips.
 #[must_use]
-fn inline_checkpoint_safe_skip_rows(
-    max_bytes: i64,
-    inline_max_bytes: i64,
-    max_rows: i64,
-    max_segments: i64,
-) -> i64 {
-    let by_bytes = (max_bytes / inline_max_bytes.max(1)).max(1);
-    by_bytes.min(max_rows).min(max_segments.saturating_add(1))
-}
-
-/// Decoded bytes of inline rows each allowed entry stands for under a
-/// decoded-bytes budget, so the entry limit grows with the budget instead of
-/// firing before it.
-const DECODED_BUDGET_BYTES_PER_SEGMENT: i64 = 256 * 1024;
-
-/// The row and entry limits `(rows, segments)` a decoded-bytes budget sets: the
-/// rows that fill `decoded_budget` at `decoded_row_bytes` each, and one entry per
-/// [`DECODED_BUDGET_BYTES_PER_SEGMENT`], never fewer than `max_segments`. Before
-/// a row width is measured (`decoded_row_bytes == 0`) the row limit stays
-/// `max_rows`.
-#[must_use]
-fn decoded_budget_flush_limits(
-    decoded_budget: i64,
-    decoded_row_bytes: u64,
-    max_rows: i64,
-    max_segments: i64,
-) -> (i64, i64) {
-    let segments = max_segments.max(decoded_budget / DECODED_BUDGET_BYTES_PER_SEGMENT);
-    let rows = match i64::try_from(decoded_row_bytes) {
-        Ok(row_bytes) if row_bytes > 0 => (decoded_budget / row_bytes).max(64),
-        _ => max_rows,
-    };
-    (rows, segments)
+fn inline_checkpoint_safe_skip_rows(limits: InlineFlushLimits, inline_max_bytes: i64) -> i64 {
+    let in_commits = |bytes: i64| (bytes / inline_max_bytes.max(1)).max(1);
+    let mut bound = in_commits(limits.ipc_bytes)
+        .min(limits.rows)
+        .min(limits.segments.saturating_add(1));
+    if limits.decoded_bytes > 0 {
+        bound = bound.min(in_commits(limits.decoded_bytes));
+    }
+    bound
 }
 
 /// Most bytes of rows a write of a partitioned table holds, reserved from the
@@ -3800,10 +3791,6 @@ pub struct CayenneTableProvider {
     /// append-heavy inline CDC writes don't query the metastore after every
     /// burst just to decide whether to checkpoint.
     inlined_row_count: Arc<AtomicI64>,
-    /// Decoded Arrow bytes per row of the last inline flush, 0 before the first.
-    /// Turns `inline_flush_max_decoded_bytes` into a row limit; see
-    /// [`Self::inline_flush_limits`].
-    inline_flush_row_bytes: Arc<AtomicU64>,
     /// Physical row count of the DURABLE inline corpus (`cayenne_inlined_data`)
     /// ONLY — unlike [`Self::inlined_row_count`], which also nets in resident
     /// mem-tier rows. Drives the zero-corpus fast path in
@@ -16565,7 +16552,6 @@ impl CayenneTableProvider {
             inline_checkpoint_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             inline_flush_gates: Arc::default(),
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
-            inline_flush_row_bytes: Arc::new(AtomicU64::new(0)),
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
             durable_inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
@@ -19499,7 +19485,6 @@ impl CayenneTableProvider {
             inline_checkpoint_state: Arc::clone(&self.inline_checkpoint_state),
             inline_flush_gates: Arc::clone(&self.inline_flush_gates),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
-            inline_flush_row_bytes: Arc::clone(&self.inline_flush_row_bytes),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
             mem_tier_pending_superseded: Arc::clone(&self.mem_tier_pending_superseded),
             inlined_generation: Arc::clone(&self.inlined_generation),
@@ -52388,14 +52373,9 @@ impl CayenneTableProvider {
         // per-reference sum bills it once per buffer. This lets the write shard
         // count scale with the actual flush size instead of always fanning out —
         // a small inline flush stays a single file.
-        let retained_bytes = arrow_tools::batch_bytes::RetainedBytes::of(&capture.batches);
-        let estimated_bytes = Some(retained_bytes);
-        if let Ok(rows) = u64::try_from(total_rows)
-            && rows > 0
-        {
-            self.inline_flush_row_bytes
-                .store(retained_bytes.div_ceil(rows), Ordering::Relaxed);
-        }
+        let estimated_bytes = Some(arrow_tools::batch_bytes::RetainedBytes::of(
+            &capture.batches,
+        ));
         tracing::debug!(
             "Checkpointing {} inlined rows ({} batches) for table {}",
             total_rows,
@@ -52404,23 +52384,29 @@ impl CayenneTableProvider {
         );
         let ctx = self.create_session_context();
         let target_partitions = ctx.state().config().target_partitions();
-        let mem_exec: Arc<dyn ExecutionPlan> =
-            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-                std::slice::from_ref(&capture.batches),
-                self.table_schema(),
-                None,
-            )?;
-        // A flush sized by the decoded budget is written in the order compaction
-        // gives a `cluster_by` table's files.
-        let plan = if self.inline_flush_decoded_budget().is_some() && self.context.has_cluster_by()
-        {
+        let plan: Arc<dyn ExecutionPlan> = if self.inline_flush_writes_cluster_order() {
+            // The batches spread over the session's partitions, so their curve
+            // keys are computed and sorted on that many cores before one merge.
+            let count = target_partitions.clamp(1, capture.batches.len().max(1));
+            let mut partitions = vec![Vec::new(); count];
+            for (index, batch) in capture.batches.iter().enumerate() {
+                partitions[index % count].push(batch.clone());
+            }
             self.order_rewrite_plan(
-                mem_exec,
+                datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                    &partitions,
+                    self.table_schema(),
+                    None,
+                )?,
                 &RewriteOrder::Curve(self.configured_clustering_indices()),
                 &ctx.task_ctx(),
             )?
         } else {
-            mem_exec
+            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                std::slice::from_ref(&capture.batches),
+                self.table_schema(),
+                None,
+            )?
         };
         let stream = datafusion_physical_plan::execute_stream(plan, ctx.task_ctx())?;
         let target_size_bytes = self.context.target_file_size_bytes();
@@ -53281,45 +53267,29 @@ impl CayenneTableProvider {
         let inline_max_bytes_i64 = i64::try_from(self.context.inline_max_bytes())
             .unwrap_or(i64::MAX)
             .max(1);
-        let (max_rows, max_segments, max_bytes) = self.inline_flush_limits();
-        let safe_skip_threshold = inline_checkpoint_safe_skip_rows(
-            max_bytes,
-            inline_max_bytes_i64,
-            max_rows,
-            max_segments,
-        );
-        cached_rows < safe_skip_threshold
+        cached_rows
+            < inline_checkpoint_safe_skip_rows(self.inline_flush_limits(), inline_max_bytes_i64)
     }
 
-    /// The decoded-bytes budget of the inline corpus, when it applies: the table
-    /// sets `inline_flush_max_decoded_bytes` and is keyless, partitioned and
-    /// without authoritative `sort_columns`.
-    fn inline_flush_decoded_budget(&self) -> Option<i64> {
-        let budget = self.context.inline_flush_max_decoded_bytes();
-        (budget > 0
-            && self.table_metadata.primary_key.is_empty()
-            && self.partition_key.is_some()
-            && !self.context.sort_columns_are_authoritative())
-        .then_some(budget)
+    /// The inline corpus's flush limits, as the live actuators hold them.
+    fn inline_flush_limits(&self) -> InlineFlushLimits {
+        InlineFlushLimits {
+            rows: self.context.inline_flush_max_rows(),
+            segments: self.context.inline_flush_max_segments(),
+            ipc_bytes: self.context.inline_flush_max_bytes(),
+            decoded_bytes: self.context.inline_flush_max_decoded_bytes(),
+        }
     }
 
-    /// The memtable-pressure limits `(rows, segments, ipc_bytes)` of the inline
-    /// corpus: the configured caps, with the row and entry caps set by the
-    /// decoded-bytes budget where it applies (see [`decoded_budget_flush_limits`]).
-    fn inline_flush_limits(&self) -> (i64, i64, i64) {
-        let max_rows = self.context.inline_flush_max_rows();
-        let max_segments = self.context.inline_flush_max_segments();
-        let max_bytes = self.context.inline_flush_max_bytes();
-        let Some(budget) = self.inline_flush_decoded_budget() else {
-            return (max_rows, max_segments, max_bytes);
-        };
-        let (max_rows, max_segments) = decoded_budget_flush_limits(
-            budget,
-            self.inline_flush_row_bytes.load(Ordering::Relaxed),
-            max_rows,
-            max_segments,
-        );
-        (max_rows, max_segments, max_bytes)
+    /// Whether an inline flush writes its rows in the Hilbert order compaction
+    /// gives this table's files, so a new file prunes on the `cluster_by`
+    /// columns as a compacted one does. Only a keyless table's rows may be
+    /// reordered: nothing records their positions. And only a partitioned
+    /// flush keeps the order in its files: an unpartitioned one is sharded
+    /// across files by size (`EncodeFanOut::Sized`), and each shard would span
+    /// the whole curve.
+    fn inline_flush_writes_cluster_order(&self) -> bool {
+        self.is_position_based() && self.partition_key.is_some() && self.context.has_cluster_by()
     }
 
     /// Whether a checkpoint pass would flush or reclaim, read without
@@ -53343,11 +53313,7 @@ impl CayenneTableProvider {
             .catalog
             .get_inlined_data_stats(&self.table_metadata.table_id)
             .await?;
-        let (max_rows, max_segments, max_bytes) = self.inline_flush_limits();
-        Ok(
-            inline_memtable_pressure_with_thresholds(stats, max_rows, max_segments, max_bytes)
-                .is_some(),
-        )
+        Ok(inline_memtable_pressure_with_thresholds(stats, self.inline_flush_limits()).is_some())
     }
 
     /// Flush the inline level-0 memtable when accumulated entries would make reads or
@@ -53433,9 +53399,9 @@ impl CayenneTableProvider {
         self.inlined_tombstone_bytes
             .store(stats.tombstone_metastore_bytes(), Ordering::Relaxed);
 
-        let (max_rows, max_segments, max_bytes) = self.inline_flush_limits();
+        self.context.observe_inline_row_width(&stats);
         let Some(pressure) =
-            inline_memtable_pressure_with_thresholds(stats, max_rows, max_segments, max_bytes)
+            inline_memtable_pressure_with_thresholds(stats, self.inline_flush_limits())
         else {
             return Ok(InlineFlushOutcome::default());
         };
@@ -53445,6 +53411,7 @@ impl CayenneTableProvider {
             rows = stats.record_count,
             segments = stats.entry_count,
             ipc_bytes = stats.ipc_bytes,
+            decoded_bytes = stats.decoded_bytes,
             tombstone_ipc_bytes = stats.tombstone_ipc_bytes,
             reason = pressure.as_str(),
             "Checkpointing inline memtable to Vortex"
@@ -68219,33 +68186,34 @@ mod tests {
 
     #[test]
     fn inline_checkpoint_safe_skip_rows_is_the_smallest_limit() {
+        let skip = |ipc_bytes, decoded_bytes, rows, segments| {
+            inline_checkpoint_safe_skip_rows(
+                InlineFlushLimits {
+                    rows,
+                    segments,
+                    ipc_bytes,
+                    decoded_bytes,
+                },
+                1 << 20,
+            )
+        };
         // Bytes dominate: 1 GiB / 1 MiB = 1024 rows, under the row and segment limits.
-        assert_eq!(
-            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 1_000_000, 1_000_000),
-            1024
-        );
+        assert_eq!(skip(1 << 30, 0, 1_000_000, 1_000_000), 1024);
+        // A decoded limit under the stored one: 64 MiB / 1 MiB = 64 commits.
+        assert_eq!(skip(1 << 30, 64 << 20, 1_000_000, 1_000_000), 64);
+        // A decoded limit above the stored one leaves the stored bound.
+        assert_eq!(skip(1 << 30, 4 << 30, 1_000_000, 1_000_000), 1024);
         // One allowed segment: a second entry is pressure, so only 1 row may skip.
-        assert_eq!(
-            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 1_000_000, 1),
-            2
-        );
+        assert_eq!(skip(1 << 30, 0, 1_000_000, 1), 2);
         // A row limit under the others.
-        assert_eq!(
-            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 100, 1_000_000),
-            100
-        );
+        assert_eq!(skip(1 << 30, 0, 100, 1_000_000), 100);
         // Zero row limit: every cached count is pressure, so nothing skips.
-        assert_eq!(inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 0, 5), 0);
+        assert_eq!(skip(1 << 30, 0, 0, 5), 0);
         // Zero segment limit: any entry is pressure; only an empty corpus skips.
-        assert_eq!(
-            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 1_000_000, 0),
-            1
-        );
+        assert_eq!(skip(1 << 30, 0, 1_000_000, 0), 1);
         // A byte limit under one commit still skips an empty corpus, and no overflow.
-        assert_eq!(
-            inline_checkpoint_safe_skip_rows(10, 1 << 20, i64::MAX, i64::MAX),
-            1
-        );
+        assert_eq!(skip(10, 0, i64::MAX, i64::MAX), 1);
+        assert_eq!(skip(i64::MAX, 10, i64::MAX, i64::MAX), 1);
     }
 
     #[test]
@@ -68270,6 +68238,42 @@ mod tests {
                 ..InlinedDataStats::default()
             }),
             Some(InlineMemtablePressure::IpcBytes)
+        );
+        // Decoded bytes at the limit, with every other count under its own.
+        let decoded_limit = InlineFlushLimits {
+            rows: INLINE_FLUSH_MAX_ROWS,
+            segments: INLINE_FLUSH_MAX_SEGMENTS,
+            ipc_bytes: INLINE_FLUSH_MAX_BYTES,
+            decoded_bytes: 4 * INLINE_FLUSH_MAX_BYTES,
+        };
+        let under = InlinedDataStats {
+            record_count: 1,
+            entry_count: 1,
+            ipc_bytes: INLINE_FLUSH_MAX_BYTES - 1,
+            decoded_bytes: 4 * INLINE_FLUSH_MAX_BYTES - 1,
+            ..InlinedDataStats::default()
+        };
+        assert_eq!(
+            inline_memtable_pressure_with_thresholds(under, decoded_limit),
+            None
+        );
+        assert_eq!(
+            inline_memtable_pressure_with_thresholds(
+                InlinedDataStats {
+                    decoded_bytes: 4 * INLINE_FLUSH_MAX_BYTES,
+                    ..under
+                },
+                decoded_limit
+            ),
+            Some(InlineMemtablePressure::DecodedBytes)
+        );
+        // Without a decoded limit, decoded bytes alone never flush.
+        assert_eq!(
+            inline_memtable_pressure(InlinedDataStats {
+                decoded_bytes: i64::MAX,
+                ..InlinedDataStats::default()
+            }),
+            None
         );
         // Tombstones over budget: the reclaim-only checkpoint #13621 added,
         // which no corpus threshold can reach.
@@ -68296,6 +68300,7 @@ mod tests {
                 record_count: 1,
                 entry_count: 1,
                 ipc_bytes: 64,
+                decoded_bytes: 64,
                 tombstone_ipc_bytes: INLINE_FLUSH_MAX_BYTES,
                 tombstone_entry_count: 1,
             }),

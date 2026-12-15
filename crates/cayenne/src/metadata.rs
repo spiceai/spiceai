@@ -36,6 +36,28 @@ pub const DEFAULT_INLINE_FLUSH_MAX_ROWS: i64 = 10_000;
 pub const DEFAULT_INLINE_FLUSH_MAX_SEGMENTS: i64 = 64;
 /// Default maximum serialized IPC bytes to keep inline before flushing to Vortex.
 pub const DEFAULT_INLINE_FLUSH_MAX_BYTES: i64 = 8 * 1_048_576;
+/// Fewest inline entries a byte budget sets as the flush's entry limit.
+pub const INLINE_FLUSH_SEGMENTS_FLOOR: i64 = 16;
+/// Most inline entries a byte budget sets as the flush's entry limit. Each
+/// entry is a separate decode, statistics check and cached view entry on every
+/// scan.
+pub const INLINE_FLUSH_SEGMENTS_CEILING: i64 = 256;
+
+/// The row and entry limits `(rows, segments)` that a byte budget for the
+/// inline tier sets: the rows of `bytes_per_row` that fill `budget_bytes`
+/// (at least 64), and one entry per `bytes_per_segment`, between
+/// [`INLINE_FLUSH_SEGMENTS_FLOOR`] and [`INLINE_FLUSH_SEGMENTS_CEILING`].
+#[must_use]
+pub fn inline_flush_limits_for_budget(
+    budget_bytes: i64,
+    bytes_per_row: i64,
+    bytes_per_segment: i64,
+) -> (i64, i64) {
+    let rows = (budget_bytes / bytes_per_row.max(1)).max(64);
+    let segments = (budget_bytes / bytes_per_segment.max(1))
+        .clamp(INLINE_FLUSH_SEGMENTS_FLOOR, INLINE_FLUSH_SEGMENTS_CEILING);
+    (rows, segments)
+}
 /// Default maximum age of buffered streaming-append data before the sink cuts
 /// the segment and publishes it (bounds ingest-to-queryable latency for
 /// long-lived insert streams).
@@ -1140,14 +1162,11 @@ pub struct VortexConfig {
         alias = "inline_memtable_max_bytes"
     )]
     pub inline_flush_max_bytes: i64,
-    /// Decoded Arrow bytes of inline rows at which a keyless, partitioned table
-    /// without authoritative `sort_columns` checkpoints its inline data to Vortex,
-    /// in place of `inline_flush_max_rows`; 0 leaves the row cap in charge.
-    ///
-    /// The bytes are estimated as inline rows times the decoded bytes per row of
-    /// the table's previous flush, so a table's first flush after open still
-    /// fires at `inline_flush_max_rows`. Such a table with `cluster_by` also
-    /// writes each flush in cluster order. Scans read every inline row, so this
+    /// Decoded bytes of inline rows (their uncompressed Arrow IPC streams,
+    /// [`InlinedDataStats::decoded_bytes`]) before checkpointing inline data to
+    /// Vortex; 0 sets no decoded limit. When set, it is the budget
+    /// `inline_flush_max_rows` and `inline_flush_max_segments` derive from (see
+    /// [`inline_flush_limits_for_budget`]). Scans read every inline row, so this
     /// bounds the inline rows a scan reads.
     #[serde(default)]
     pub inline_flush_max_decoded_bytes: i64,
@@ -2710,6 +2729,9 @@ pub struct InlinedDataStats {
     pub entry_count: i64,
     /// Total serialized Arrow IPC bytes stored inline.
     pub ipc_bytes: i64,
+    /// Total uncompressed Arrow IPC stream bytes of the inline entries: the
+    /// size their rows decode to. Equal to `ipc_bytes` for raw entries.
+    pub decoded_bytes: i64,
     /// Number of inline tombstone rows (`cayenne_inlined_delete`).
     pub tombstone_entry_count: i64,
     /// Total serialized tombstone-key bytes stored inline.

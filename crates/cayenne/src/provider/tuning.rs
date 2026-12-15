@@ -1726,6 +1726,11 @@ pub(crate) struct LiveActuators {
     /// this is an IPC-segmentation artifact, not directly observable from ingest,
     /// so it stays fixed. Immutable, so a plain int.
     bytes_per_segment: i64,
+    /// Decoded inline bytes at which the inline tier flushes (`0`: no decoded
+    /// limit). When set, it is the budget the row and segment caps derive from,
+    /// at the relearned [`Self::bytes_per_row`]. Fixed for the table's life: the
+    /// controller moves the IPC byte budget, and a table it tunes sets none.
+    inline_flush_max_decoded_bytes: i64,
 }
 
 impl LiveActuators {
@@ -1750,7 +1755,27 @@ impl LiveActuators {
             bytes_per_segment: (init.inline_flush_max_bytes
                 / init.inline_flush_max_segments.max(1))
             .max(1),
+            inline_flush_max_decoded_bytes: 0,
         }
+    }
+
+    /// These actuators with `budget` decoded inline bytes as the flush budget
+    /// the row and segment caps derive from. The initial caps are taken as
+    /// derived from it, so the row width and bytes per segment are its ratios
+    /// to them. A `budget` of 0 changes nothing.
+    #[must_use]
+    pub fn with_inline_flush_decoded_budget(mut self, budget: i64) -> Self {
+        if budget > 0 {
+            let rows = self.inline_flush_max_rows.load(Ordering::Relaxed).max(1);
+            let segments = self
+                .inline_flush_max_segments
+                .load(Ordering::Relaxed)
+                .max(1);
+            *self.bytes_per_row.get_mut() = (budget / rows).max(1);
+            self.bytes_per_segment = (budget / segments).max(1);
+            self.inline_flush_max_decoded_bytes = budget;
+        }
+        self
     }
 
     #[must_use]
@@ -1801,14 +1826,34 @@ impl LiveActuators {
     pub fn target_vortex_file_size_bytes(&self) -> i64 {
         self.target_vortex_file_size_bytes.load(Ordering::Relaxed)
     }
+    pub fn inline_flush_max_decoded_bytes(&self) -> i64 {
+        self.inline_flush_max_decoded_bytes
+    }
 
-    /// Relearn the observed bytes-per-row from live ingest so a later byte-budget
-    /// change derives a row cap matching the table's real row width. Clamped to a
-    /// sane `[1 B, 16 MiB]` per row; callers pass the EWMA `bytes_per_sec /
-    /// rows_per_sec`. Cheap (one atomic store), called on the background tick.
+    /// Set the row and segment caps from the byte budget `bytes`, at the
+    /// relearned row width and the static bytes per segment.
+    fn derive_inline_flush_counts(&self, bytes: i64) {
+        let (rows, segments) = crate::metadata::inline_flush_limits_for_budget(
+            bytes,
+            self.bytes_per_row.load(Ordering::Relaxed),
+            self.bytes_per_segment,
+        );
+        self.inline_flush_max_rows.store(rows, Ordering::Relaxed);
+        self.inline_flush_max_segments
+            .store(segments, Ordering::Relaxed);
+    }
+
+    /// Relearn the observed bytes-per-row so the row cap a byte budget implies
+    /// matches the table's real row width. Clamped to a sane `[1 B, 16 MiB]` per
+    /// row. The closed loop passes the EWMA `bytes_per_sec / rows_per_sec` on its
+    /// tick, for its next byte-budget change; a table with a decoded budget
+    /// passes its inline rows' decoded width, and its caps follow at once.
     pub fn observe_mean_row_bytes(&self, bytes_per_row: i64) {
         let clamped = bytes_per_row.clamp(1, 16 * MIB);
         self.bytes_per_row.store(clamped, Ordering::Relaxed);
+        if self.inline_flush_max_decoded_bytes > 0 {
+            self.derive_inline_flush_counts(self.inline_flush_max_decoded_bytes);
+        }
     }
 
     /// Apply a controller decision. The new value is already clamped to bounds
@@ -1822,12 +1867,7 @@ impl LiveActuators {
                 // from live ingest) and the static bytes-per-segment ratio, so
                 // growing the byte budget doesn't reset the row cap to the ~1 KiB/
                 // row fallback and prematurely flush a narrow-row table by rows.
-                let bytes_per_row = self.bytes_per_row.load(Ordering::Relaxed).max(1);
-                let rows = (bytes / bytes_per_row).max(64);
-                let segs = (bytes / self.bytes_per_segment).clamp(16, 256);
-                self.inline_flush_max_rows.store(rows, Ordering::Relaxed);
-                self.inline_flush_max_segments
-                    .store(segs, Ordering::Relaxed);
+                self.derive_inline_flush_counts(bytes);
             }
             Actuator::MemTierMaxBytes => {
                 let bytes = i64::try_from(adj.new_value).unwrap_or(i64::MAX);
@@ -4702,6 +4742,42 @@ mod tests {
         let v = live.values();
         assert_eq!(v.inline_flush_max_rows, 16 * 1024 * 1024 / 256);
         assert_ne!(v.inline_flush_max_rows, 16 * 1024 * 1024 / 1024);
+    }
+
+    #[test]
+    fn a_decoded_budget_sets_the_caps_at_the_observed_row_width() {
+        // 1 GiB of decoded inline rows, seeded at the ~1 KiB/row fallback width.
+        const BUDGET: i64 = 1024 * MIB;
+        let live = LiveActuators::new(ActuatorValues {
+            inline_flush_max_rows: BUDGET / 1024,
+            inline_flush_max_segments: crate::metadata::INLINE_FLUSH_SEGMENTS_CEILING,
+            ..actuators()
+        })
+        .with_inline_flush_decoded_budget(BUDGET);
+        assert_eq!(live.inline_flush_max_decoded_bytes(), BUDGET);
+
+        // The inline rows turn out 830 B wide: the row cap is the rows of that
+        // width that fill the decoded budget, not the 8 MiB IPC cap.
+        live.observe_mean_row_bytes(830);
+        let v = live.values();
+        assert_eq!(v.inline_flush_max_rows, 1_293_664);
+        assert_eq!(
+            v.inline_flush_max_segments,
+            crate::metadata::INLINE_FLUSH_SEGMENTS_CEILING
+        );
+        assert_eq!(v.inline_flush_max_bytes, actuators().inline_flush_max_bytes);
+
+        // Wider rows lower it at once.
+        live.observe_mean_row_bytes(4096);
+        assert_eq!(live.values().inline_flush_max_rows, 262_144);
+
+        // Without a decoded budget, an observation waits for a byte-budget move.
+        let plain = LiveActuators::new(actuators());
+        plain.observe_mean_row_bytes(256);
+        assert_eq!(
+            plain.values().inline_flush_max_rows,
+            actuators().inline_flush_max_rows
+        );
     }
 
     #[test]

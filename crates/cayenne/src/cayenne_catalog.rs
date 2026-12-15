@@ -5833,10 +5833,14 @@ impl MetadataCatalog for CayenneCatalog {
                     params: vec![MetastoreValue::Text(table_id.to_string())],
                 },
                 |row| {
+                    let ipc_bytes = row.get_i64(2)?;
                     Ok(InlinedDataStats {
                         record_count: row.get_i64(0)?,
                         entry_count: row.get_i64(1)?,
-                        ipc_bytes: row.get_i64(2)?,
+                        ipc_bytes,
+                        // This metastore holds raw IPC streams only
+                        // (`inline_payload`), so they decode to their own length.
+                        decoded_bytes: ipc_bytes,
                         tombstone_entry_count: row.get_i64(3)?,
                         tombstone_ipc_bytes: row.get_i64(4)?,
                     })

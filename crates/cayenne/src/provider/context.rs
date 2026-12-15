@@ -220,20 +220,23 @@ impl CayenneContext {
                 .saturating_mul(1024 * 1024),
         )
         .unwrap_or(i64::MAX);
-        let live_actuators = Arc::new(LiveActuators::new(ActuatorValues {
-            inline_flush_max_bytes: config.inline_flush_max_bytes,
-            inline_flush_max_rows: config.inline_flush_max_rows,
-            inline_flush_max_segments: config.inline_flush_max_segments,
-            compaction_background_interval_ms: config.compaction_background_interval_ms,
-            compaction_trigger_files: config.compaction_trigger_files,
-            bake_deletion_index_trigger: config.bake_deletion_index_trigger,
-            write_concurrency: wc_init,
-            mem_tier_max_bytes: config.cdc_mem_tier_max_bytes,
-            target_vortex_file_size_bytes: target_file_size_bytes_init,
-            // Starts at 0 (no queries shed). Only a violated lag/freshness goal
-            // under CPU contention drives it up — inert otherwise.
-            query_admission_reserve: 0,
-        }));
+        let live_actuators = Arc::new(
+            LiveActuators::new(ActuatorValues {
+                inline_flush_max_bytes: config.inline_flush_max_bytes,
+                inline_flush_max_rows: config.inline_flush_max_rows,
+                inline_flush_max_segments: config.inline_flush_max_segments,
+                compaction_background_interval_ms: config.compaction_background_interval_ms,
+                compaction_trigger_files: config.compaction_trigger_files,
+                bake_deletion_index_trigger: config.bake_deletion_index_trigger,
+                write_concurrency: wc_init,
+                mem_tier_max_bytes: config.cdc_mem_tier_max_bytes,
+                target_vortex_file_size_bytes: target_file_size_bytes_init,
+                // Starts at 0 (no queries shed). Only a violated lag/freshness goal
+                // under CPU contention drives it up — inert otherwise.
+                query_admission_reserve: 0,
+            })
+            .with_inline_flush_decoded_budget(config.inline_flush_max_decoded_bytes),
+        );
         // Bounds keep the controller within sane, memory-/cpu-safe ranges. The
         // memtable and mem-tier ceilings are derived from the runtime-installed
         // memory budget so adaptive can use more RAM on large hosts while still
@@ -642,11 +645,21 @@ impl CayenneContext {
         self.live_actuators.inline_flush_max_bytes().max(0)
     }
 
-    /// Decoded inline bytes before checkpointing to Vortex; see
+    /// Decoded inline bytes before checkpointing to Vortex; 0 sets no limit. See
     /// [`crate::metadata::VortexConfig::inline_flush_max_decoded_bytes`].
     #[must_use]
     pub(crate) fn inline_flush_max_decoded_bytes(&self) -> i64 {
-        self.config.inline_flush_max_decoded_bytes.max(0)
+        self.live_actuators.inline_flush_max_decoded_bytes().max(0)
+    }
+
+    /// Relearn the row width a decoded inline budget turns into a row cap from
+    /// the inline rows `stats` describes. Without a decoded budget the row cap
+    /// stays as configured.
+    pub(crate) fn observe_inline_row_width(&self, stats: &crate::metadata::InlinedDataStats) {
+        if self.live_actuators.inline_flush_max_decoded_bytes() > 0 && stats.record_count > 0 {
+            self.live_actuators
+                .observe_mean_row_bytes(stats.decoded_bytes / stats.record_count);
+        }
     }
 
     /// How primary-key deletions are recorded and applied for PK tables, as
