@@ -12,8 +12,9 @@
 # legal versions, which the source's final row determines. The checks of those
 # versions and of gaps have no ledger entry: while the changes are stuck, only
 # rows the source has not yet delivered may differ. The ledger lets the
-# timing-dependent checks pass, and bounds what they may show: under 1,000
-# lost loaded keys (#17520) and under 10 extra rows (#17341).
+# timing-dependent checks pass, and bounds what they may show: at most 1,000
+# lost loaded keys (#17520) and at most 9 extra rows (#17341), before and
+# after the restart.
 name: object-native-cdc-short-outage-stops-changes
 duration: 189s
 description: >
@@ -172,8 +173,7 @@ steps:
 
   # A restart applies every change the source holds: no source row is
   # missing (including keys #17520 lost), and every row is still legal. Each
-  # dataset holds at most one row beyond one per key; #17341 sometimes leaves
-  # more.
+  # key has one row; the duplicates #17341 leaves survive the restart.
   - stop: {}
   - start: {}
   - query: >-
@@ -196,9 +196,9 @@ steps:
         OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE
     expect: { rows: [[0]] }
     eventually: 30s
-  - query: SELECT count(*) - count(DISTINCT id) <= 1 AS at_most_one_extra FROM orders
-    expect: { rows: [[true]] }
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows_after_restart FROM orders
+    expect: { rows: [[0]] }
     eventually: 30s
-  - query: SELECT count(*) - count(DISTINCT id) <= 1 AS at_most_one_extra FROM lines
-    expect: { rows: [[true]] }
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows_after_restart FROM lines
+    expect: { rows: [[0]] }
     eventually: 30s
