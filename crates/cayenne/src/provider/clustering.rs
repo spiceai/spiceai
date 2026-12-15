@@ -923,12 +923,15 @@ mod tests {
                         .collect();
                     // One bounds shape per call, rotated so that every batch, every
                     // `k`, and every (type, `k`) pair still meets all seven shapes,
-                    // each pair at two row counts (`batch / 7` shifts the second
-                    // pass over the row counts). A pair meets a shape on a sliced
-                    // or an unsliced array, not both; slicing reaches only
+                    // each pair at two row counts. The second pass over the row
+                    // counts is shifted by three shapes so that the batches with
+                    // at most one non-NULL row (0, 1, 7, 8) never take the same
+                    // shape for a pair: each (type, `k`, shape) meets a batch of at
+                    // least 255 rows. A pair meets a shape on a sliced or an
+                    // unsliced array, not both; slicing reaches only
                     // `column_order_keys`, which the reference shares. Every shape
                     // on every call would take 7x the time.
-                    let mode = (first + k + batch + batch / 7) % 7;
+                    let mode = (first + k + batch + 3 * (batch / 7)) % 7;
                     let bounds: Vec<_> = if mode == 0 {
                         vec![]
                     } else {
