@@ -748,7 +748,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     use cayenne_text_search::{FullTextColumn, Header};
     use futures::StreamExt;
     use object_store::ObjectStoreExt;
-    use tantivy::tokenizer::{SimpleTokenizer, TextAnalyzer, TokenStream};
+    use tantivy::tokenizer::{SimpleTokenizer, TextAnalyzer};
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
     use vortex::arrow::ArrowSessionExt;
