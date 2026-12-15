@@ -428,6 +428,9 @@ pub(super) async fn stop_background(
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
+    // The report's own checks (an iteration ran, one succeeded, a measured
+    // value stayed below its bound) are other failures, so they come first.
+    let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
     ensure!(
         known_failures.is_empty(),
         "{} of {} iterations failed with the known failure; first: {}\nfailed from {} to {}",
@@ -439,7 +442,6 @@ pub(super) async fn stop_background(
         known_failures.first().map_or(String::new(), |(t, _)| at(t)),
         known_failures.last().map_or(String::new(), |(t, _)| at(t)),
     );
-    let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
     let Some(lag) = background.lag else {
         instance
             .stopped_background

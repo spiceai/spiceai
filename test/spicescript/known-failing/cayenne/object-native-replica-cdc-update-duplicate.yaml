@@ -128,31 +128,31 @@ steps:
   # Each instance reads both datasets ten times a second. A read lists every
   # key it sees more than once: `pair <key>` when the key has exactly two rows
   # that differ only in the column the update sets, one before the update and
-  # one after it, and `other <key> ...` for anything else. Reads of the dataset
+  # one after it, with every other column equal and not NULL, and `other <key> ...` for anything else. Reads of the dataset
   # an instance writes must list nothing. Reads of the dataset it serves as a
   # replica may list pairs, the known defect, which fails the step once for the
   # ledger; anything else, `other` included, fails as itself.
   - background:
       id: orders-written
-      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND line_counts = 1 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(DISTINCT o_ol_cnt) AS line_counts FROM orders GROUP BY o_id HAVING count(*) > 1)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND customer_rows = 2 AND line_counts = 1 AND line_count_rows = 2 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(o_c_id) AS customer_rows, count(DISTINCT o_ol_cnt) AS line_counts, count(o_ol_cnt) AS line_count_rows FROM orders GROUP BY o_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: a
   - background:
       id: lines-written
-      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND numbers = 1 AND amounts = 1 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(DISTINCT ol_number) AS numbers, count(DISTINCT ol_amount) AS amounts FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND order_rows = 2 AND numbers = 1 AND number_rows = 2 AND amounts = 1 AND amount_rows = 2 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(ol_o_id) AS order_rows, count(DISTINCT ol_number) AS numbers, count(ol_number) AS number_rows, count(DISTINCT ol_amount) AS amounts, count(ol_amount) AS amount_rows FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: b
   - background:
       id: lines-served
-      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND numbers = 1 AND amounts = 1 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(DISTINCT ol_number) AS numbers, count(DISTINCT ol_amount) AS amounts FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND order_rows = 2 AND numbers = 1 AND number_rows = 2 AND amounts = 1 AND amount_rows = 2 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(ol_o_id) AS order_rows, count(DISTINCT ol_number) AS numbers, count(ol_number) AS number_rows, count(DISTINCT ol_amount) AS amounts, count(ol_amount) AS amount_rows FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: a
   - background:
       id: orders-served
-      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND line_counts = 1 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(DISTINCT o_ol_cnt) AS line_counts FROM orders GROUP BY o_id HAVING count(*) > 1)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND customer_rows = 2 AND line_counts = 1 AND line_count_rows = 2 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(o_c_id) AS customer_rows, count(DISTINCT o_ol_cnt) AS line_counts, count(o_ol_cnt) AS line_count_rows FROM orders GROUP BY o_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: b
