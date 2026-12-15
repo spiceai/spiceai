@@ -4611,7 +4611,14 @@ async fn a_subset_compaction_copies_nothing() {
     let table_id = table.metadata().table_id.clone();
     // No pass runs during the appends: the one below is the one measured.
     let held = table.hold_compaction().await;
-    for first in (1..=6000).step_by(500) {
+    // One file of 10,000 rows, too large for the pass to merge beside the files it
+    // picks, so the pass carries it under its key, then twelve files of 500 rows.
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    for first in (10_001..=16_000).step_by(500) {
         run(
             &ctx,
             &format!(
@@ -4626,10 +4633,22 @@ async fn a_subset_compaction_copies_nothing() {
         .await
         .expect("stored table")
         .current_snapshot_id;
-    let source_files: std::collections::BTreeSet<String> = catalog
+    let source_manifest = catalog
         .get_snapshot_files(&table_id, &before)
         .await
-        .expect("source manifest")
+        .expect("source manifest");
+    // A pass of a table with no primary key merges, past the files it picks, only
+    // files under a sixteenth of the Small tier's bound (256 KiB at a 1 MiB target).
+    let large: Vec<i64> = source_manifest
+        .iter()
+        .map(|file| file.file_size_bytes)
+        .filter(|size| *size >= 16 * 1024)
+        .collect();
+    assert!(
+        large.len() == 1 && large[0] < 256 * 1024,
+        "precondition: one small file too large to merge past the pick ({large:?})"
+    );
+    let source_files: std::collections::BTreeSet<String> = source_manifest
         .into_iter()
         .map(|file| file.file_path)
         .collect();
@@ -4719,8 +4738,8 @@ async fn a_subset_compaction_copies_nothing() {
             true,
             true,
             true,
-            (6000, expected_sum(1, 6000)),
-            (6000, expected_sum(1, 6000)),
+            (16_000, expected_sum(1, 16_000)),
+            (16_000, expected_sum(1, 16_000)),
         ),
         "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
@@ -4741,7 +4760,7 @@ async fn a_subset_compaction_copies_nothing() {
     );
     assert_eq!(
         count_and_sum(&ctx, "events").await,
-        (6000, expected_sum(1, 6000))
+        (16_000, expected_sum(1, 16_000))
     );
     drop(settled);
 }

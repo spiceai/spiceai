@@ -1251,9 +1251,19 @@ impl Domain {
                 seq: dv.seq,
             })
             .collect();
+        // A retired file keeps its row until its delete, so it is told apart.
+        let live = table.live_snapshots();
+        let unpublished = table
+            .files
+            .keys()
+            .filter(|(snapshot, _)| !live.contains(snapshot.as_ref()))
+            .map(|(_, path)| cayenne_metastore_actions::TableState::file_key(path))
+            .filter(|key| !table.retired.contains(key))
+            .collect();
         Ok(Some(super::CacheableFiles {
             data,
             deletions,
+            unpublished,
             retired: table.retired.iter().cloned().collect(),
         }))
     }

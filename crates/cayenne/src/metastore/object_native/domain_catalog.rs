@@ -1457,6 +1457,26 @@ impl MetadataCatalog for Domain {
     fn keeps_retirement_record(&self) -> bool {
         true
     }
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        // The state as of the last change that returned
+        // ([`super::slot::StateSlot::published`]): a commit in flight is not in it.
+        // Only the instance that writes the log answers: a replica commits no
+        // pass, so it owes none.
+        Some(
+            self.inner
+                .published_by_writer()?
+                .state
+                .tables
+                .get(table_id)?
+                .files
+                .files_below(snapshot_id, size),
+        )
+    }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         let inner = self.inner.take().await;
         // Only committed state may license a delete: a buffered change is applied

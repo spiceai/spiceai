@@ -2084,6 +2084,22 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`Self::retired_files`] reads.
     fn keeps_retirement_record(&self) -> bool;
 
+    /// How many committed files of snapshot `snapshot_id` of `table_id` are below
+    /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's
+    /// state keeps them while records apply
+    /// ([`cayenne_metastore_actions::DataFiles`]). `None` when the catalog keeps
+    /// no such count, cannot read its committed state without waiting, holds no
+    /// table `table_id`, or is a replica of a log another instance writes.
+    ///
+    /// Reads without waiting: a compaction trigger asks it on every write.
+    /// Wrappers must forward it to the state their commits apply to.
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow>;
+
     /// Forget retired files of `table_id` that are deleted, by key, with their
     /// manifest rows and file statistics, in one commit. Returns `false` and
     /// commits nothing when the catalog keeps no retirement record or an

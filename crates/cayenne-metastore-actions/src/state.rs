@@ -52,6 +52,7 @@ impl<K: Ord + Clone, V: Clone> Retain<K, V> for SharedMap<K, V> {
 use prost::Message;
 use snafu::{Snafu, ensure};
 
+use crate::data_files::DataFiles;
 use crate::proto::{
     Action, ColdEntry, DvEntry, FileEntry, ObjRef, PartitionField, Record, Select,
     action::Kind,
@@ -132,8 +133,9 @@ pub struct TableState {
     pub vortex_config_json: Option<String>,
     pub current_snapshot_id: String,
     pub seq: i64,
-    /// Data files by `(snapshot, path)`.
-    pub files: SharedMap<FileKey, Arc<FileEntry>>,
+    /// Data files by `(snapshot, path)`, with how many of each snapshot fall in
+    /// each size range ([`DataFiles`]).
+    pub files: DataFiles,
     /// Protected snapshots ("groups") and their delete fences.
     pub groups: SharedMap<String, i64>,
     /// Deletion vectors by id.
@@ -777,7 +779,7 @@ impl DatasetState {
             {
                 before.entry(table_id.to_string()).or_insert_with(|| {
                     (
-                        table.files.clone(),
+                        table.files.as_map().clone(),
                         table.replaced.clone(),
                         table.live_snapshots().into_iter().map(Arc::from).collect(),
                     )
