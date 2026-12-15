@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //! A compaction pass whose subset rewrite fails ends there: it leaves the table as
-//! it was, and the table's compaction triggers pause before the pass runs again.
+//! it was, and the small-file pass pauses before it runs again.
 
 use super::*;
 use crate::provider::compaction::COMPACTION_FAILURE_BACKOFF_MIN;
@@ -104,11 +104,11 @@ async fn current_files(provider: &CayenneTableProvider) -> (String, Vec<(String,
 
 /// The small-file pass whose subset rewrite fails returns the failure and leaves
 /// the snapshot, its files, its rows and its position delete as they were, now
-/// and after a reopen. A trigger that fails pauses the table's triggers: one in
-/// the pause runs nothing, the next failure doubles the pause, and once the
-/// rewrite can run the first trigger after the pause compacts.
+/// and after a reopen. The failed pass pauses: a trigger in the pause skips it,
+/// the next failure doubles the pause, and once the rewrite can run the first
+/// trigger after the pause compacts.
 #[tokio::test]
-async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_its_triggers() {
+async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_the_pass() {
     const NAME: &str = "failed_small_file_subset";
     let (provider, _temp_dir, _ctx) = five_files_and_a_delete(NAME).await;
     let rows: Vec<i64> = (10..400).collect();
@@ -140,19 +140,19 @@ async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_its_trig
     assert_eq!(
         provider.compaction_backoff.last_pause(),
         Some(COMPACTION_FAILURE_BACKOFF_MIN),
-        "a failed trigger pauses the table's triggers"
+        "the failed pass pauses"
     );
     assert!(
         !provider
             .run_compaction_trigger()
             .await
-            .expect("a paused trigger runs nothing"),
-        "a paused trigger compacts nothing"
+            .expect("a trigger in the pause skips the pass"),
+        "a trigger in the pause compacts nothing"
     );
     assert_eq!(
         provider.compaction_backoff.last_pause(),
         Some(COMPACTION_FAILURE_BACKOFF_MIN),
-        "a paused trigger does not run the pass, which would fail again"
+        "a trigger in the pause does not run the pass, which would fail again"
     );
     provider.compaction_backoff.end_pause();
     provider
@@ -217,5 +217,50 @@ async fn a_failed_tiered_subset_rewrite_leaves_the_table() {
         scan_sorted_ids(&provider).await,
         (10..400).collect::<Vec<i64>>(),
         "rows and delete kept"
+    );
+}
+
+/// While the small-file pass is paused, a trigger still runs the table's other
+/// passes: here the bake, which prunes a tombstone its prefix applied.
+#[tokio::test]
+async fn a_paused_small_file_pass_leaves_the_bake_running() {
+    const SEQS: [i64; 9] = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+    let ctx = SessionContext::new();
+    let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+        "paused_small_file_pass_bake",
+        ctx.runtime_env(),
+        &SEQS,
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            bake_deletion_index_trigger: 1,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    install_int64_deletes(&provider, &[(0, 15)]);
+    provider.compaction_backoff.record(&Err::<bool, ()>(()));
+    assert!(
+        provider.compaction_backoff.paused(),
+        "fixture: the small-file pass is paused"
+    );
+
+    assert!(
+        provider
+            .run_compaction_trigger()
+            .await
+            .expect("the trigger runs"),
+        "the bake reports work"
+    );
+    assert_eq!(
+        int64_tombstones(&provider).delete_len(),
+        0,
+        "the bake pruned the tombstone its prefix applied"
+    );
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "the trigger skipped the paused pass"
     );
 }

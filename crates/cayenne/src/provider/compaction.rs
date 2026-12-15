@@ -531,18 +531,18 @@ impl CompactionPickerConfig {
 /// See [`CompactionPickerConfig::mid_pick_max_bytes`].
 pub(crate) const MID_PICK_TARGET_MULTIPLE: u64 = 4;
 
-/// The shortest pause [`CompactionBackoff`] holds compaction triggers for after a
-/// failed trigger.
+/// The shortest pause [`CompactionBackoff`] holds the small-file pass for after
+/// it fails.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(30);
-/// The longest pause [`CompactionBackoff`] holds compaction triggers for.
+/// The longest pause [`CompactionBackoff`] holds the small-file pass for.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
-/// Pauses a table's compaction triggers after one fails, for
+/// Pauses a table's small-file pass after it fails, for
 /// [`COMPACTION_FAILURE_BACKOFF_MIN`], doubling with each failure in a row up to
 /// [`COMPACTION_FAILURE_BACKOFF_MAX`]. A pass that fails again each time it runs
 /// (a sort the memory pool cannot hold) would otherwise run after every write. A
-/// paused trigger spends no file credit, so the first trigger after the pause
-/// runs the pass; a committed pass ends the doubling.
+/// paused pass spends no file credit, so the first trigger after the pause runs
+/// it; a pass that succeeds ends the doubling.
 #[derive(Debug, Default)]
 pub(crate) struct CompactionBackoff {
     /// When the pause ends, and how long it was.
@@ -556,12 +556,11 @@ impl CompactionBackoff {
             .is_some_and(|(until, _)| Instant::now() < until)
     }
 
-    /// Record the outcome of a trigger that ran.
-    pub(crate) fn record<E>(&self, outcome: &Result<bool, E>) {
+    /// Record the outcome of a pass that ran.
+    pub(crate) fn record<T, E>(&self, outcome: &Result<T, E>) {
         let mut pause = self.pause.lock();
         match outcome {
-            Ok(true) => *pause = None,
-            Ok(false) => {}
+            Ok(_) => *pause = None,
             Err(_) => {
                 let next = pause.map_or(COMPACTION_FAILURE_BACKOFF_MIN, |(_, last)| {
                     last.saturating_mul(2).min(COMPACTION_FAILURE_BACKOFF_MAX)
@@ -1878,6 +1877,28 @@ mod tests {
         let files = entries(&[64 * 1024 * 1024; 8]);
         let candidate = pick_candidates(files.iter().cloned(), &cfg).expect("expected a candidate");
         assert_eq!(candidate.tier, Tier::Mid);
+    }
+
+    /// Failures in a row double the pause; a pass that succeeds, with or without
+    /// work, ends it, so the next failure pauses for the shortest time again.
+    #[test]
+    fn a_pass_that_succeeds_ends_the_failure_pause() {
+        let backoff = CompactionBackoff::default();
+        backoff.record(&Err::<bool, ()>(()));
+        backoff.record(&Err::<bool, ()>(()));
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2)
+        );
+        backoff.record(&Ok::<bool, ()>(false));
+        assert_eq!(
+            backoff.last_pause(),
+            None,
+            "a pass with no work ends the pause"
+        );
+        assert!(!backoff.paused());
+        backoff.record(&Err::<bool, ()>(()));
+        assert_eq!(backoff.last_pause(), Some(COMPACTION_FAILURE_BACKOFF_MIN));
     }
 
     /// A Mid pick stops at four target files of bytes: a store that aged for hours

@@ -7089,7 +7089,7 @@ fn post_write_compaction_failed_message(
     } else {
         format!(
             "Failed to compact table '{table}' after a write, so queries read its unmerged files \
-             until a later compaction succeeds; compaction pauses, then runs again after later writes. See \
+             until a later compaction succeeds; compaction runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
         )
     }
@@ -60900,10 +60900,9 @@ impl Drop for MaintenanceTickRunning<'_> {
     }
 }
 
-impl CayenneTableProvider {
-    /// One compaction trigger's passes, outside the pause that follows a failed
-    /// trigger.
-    async fn run_compaction_passes(&self) -> std::result::Result<bool, String> {
+#[async_trait::async_trait]
+impl super::compaction::CompactionRunner for CayenneTableProvider {
+    async fn run_compaction_trigger(&self) -> std::result::Result<bool, String> {
         // A quiesced instance has been replaced or removed; its periodic tick may
         // still fire until the last copy drops, and must do nothing.
         if self.is_maintenance_closed() {
@@ -61125,11 +61124,15 @@ impl CayenneTableProvider {
             return Ok(baked);
         }
         // Attempt a pass of compacting current (i.e. append-based) data files.
-        // When compaction runs, protected snapshots are folded in.
-        let compaction_ran = self
-            .compact_current_snapshot_small_files()
-            .await
-            .map_err(|e| e.to_string())?;
+        // When compaction runs, protected snapshots are folded in. A failed pass
+        // sits out the pause that follows it; the other passes still run.
+        let compaction_ran = if self.compaction_backoff.paused() {
+            false
+        } else {
+            let outcome = self.compact_current_snapshot_small_files().await;
+            self.compaction_backoff.record(&outcome);
+            outcome.map_err(|e| e.to_string())?
+        };
         if compaction_ran {
             // Because that re-encode also folds in any protected snapshots and
             // clears them (`clear_all_deletion_caches`), a committed pass leaves
@@ -61186,18 +61189,6 @@ impl CayenneTableProvider {
             .await
             .map_err(|e| e.to_string())?;
         Ok(baked || leveled)
-    }
-}
-
-#[async_trait::async_trait]
-impl super::compaction::CompactionRunner for CayenneTableProvider {
-    async fn run_compaction_trigger(&self) -> std::result::Result<bool, String> {
-        if self.compaction_backoff.paused() {
-            return Ok(false);
-        }
-        let outcome = self.run_compaction_passes().await;
-        self.compaction_backoff.record(&outcome);
-        outcome
     }
 
     fn compaction_target_name(&self) -> &str {
@@ -68250,7 +68241,7 @@ mod tests {
         assert_eq!(
             post_write_compaction_failed_message("orders", &"Object store error: timed out", None),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
-             until a later compaction succeeds; compaction pauses, then runs again after later writes. See \
+             until a later compaction succeeds; compaction runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
              error: timed out"
         );
