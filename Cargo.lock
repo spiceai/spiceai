@@ -629,9 +629,6 @@ name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
-dependencies = [
- "derive_arbitrary",
-]
 
 [[package]]
 name = "arc-swap"
@@ -1478,15 +1475,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a8bbe9949e43a1edaa043038c68703b04774156afdfb62ba2cef5bf93d67be"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "atoi_simd"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a49e05797ca52e312a0c658938b7d00693ef037799ef7187678f212d7684cf"
-dependencies = [
- "debug_unsafe",
 ]
 
 [[package]]
@@ -3473,28 +3461,11 @@ checksum = "ade8366b8bd5ba243f0a58f036cc0ca8a2f069cff1a2351ef1cac6b083e16fc0"
 
 [[package]]
 name = "calamine"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15e02a18e79de779a78b0a6ec84a3deed1ff0607dd970a11369f993263f99f1a"
-dependencies = [
- "atoi_simd 0.16.1",
- "byteorder",
- "codepage",
- "encoding_rs",
- "fast-float2",
- "log",
- "quick-xml 0.37.5",
- "serde",
- "zip 4.6.1",
-]
-
-[[package]]
-name = "calamine"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9398389a38765d5f346e2c6fff6515d2b222b3d1578c1177bc2222e9e5f17710"
 dependencies = [
- "atoi_simd 0.18.1",
+ "atoi_simd",
  "byteorder",
  "cfb",
  "codepage",
@@ -3503,7 +3474,7 @@ dependencies = [
  "log",
  "quick-xml 0.42.0",
  "serde",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -3557,7 +3528,7 @@ dependencies = [
  "tokenizers 0.22.2",
  "yoke 0.8.2",
  "zerocopy",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -4794,7 +4765,7 @@ dependencies = [
  "url",
  "util",
  "wiremock",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -6519,7 +6490,7 @@ dependencies = [
  "util",
  "uuid 1.23.2",
  "wiremock",
- "zip 9.1.2",
+ "zip",
  "zstd 0.13.6",
 ]
 
@@ -7429,7 +7400,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=bc28b14282501d7c3bb9ee8ae7a941f86d707910#bc28b14282501d7c3bb9ee8ae7a941f86d707910"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=4c82bc189ebfbd959035b22e8d05d734727c5b75#4c82bc189ebfbd959035b22e8d05d734727c5b75"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
@@ -7713,17 +7684,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "derive_arbitrary"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e567bd82dcff979e4b03460c307b3cdc9e96fde3d73bed1496d2bc75d9dd62a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "derive_builder"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7946,7 +7906,7 @@ version = "2.4.5-unstable"
 dependencies = [
  "async-trait",
  "bytes",
- "calamine 0.39.0",
+ "calamine",
  "docx-rs",
  "flate2",
  "liteparse",
@@ -7957,7 +7917,7 @@ dependencies = [
  "tar",
  "tokio",
  "ureq 2.12.1",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -7971,7 +7931,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "xml-rs",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -8023,10 +7983,10 @@ checksum = "ab23e69df104e2fd85ee63a533a22d2132ef5975dc6b36f9f3e5a7305e4a8ed7"
 [[package]]
 name = "duckdb"
 version = "1.4.4"
-source = "git+https://github.com/spiceai/duckdb-rs.git?rev=40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9#40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9"
+source = "git+https://github.com/spiceai/duckdb-rs.git?rev=98ef70b19cd9200573198620169b93661e930a71#98ef70b19cd9200573198620169b93661e930a71"
 dependencies = [
  "arrow",
- "calamine 0.28.0",
+ "calamine",
  "cast",
  "fallible-iterator 0.3.0",
  "fallible-streaming-iterator",
@@ -11667,7 +11627,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 [[package]]
 name = "libduckdb-sys"
 version = "1.4.4"
-source = "git+https://github.com/spiceai/duckdb-rs.git?rev=40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9#40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9"
+source = "git+https://github.com/spiceai/duckdb-rs.git?rev=98ef70b19cd9200573198620169b93661e930a71#98ef70b19cd9200573198620169b93661e930a71"
 dependencies = [
  "cc",
  "flate2",
@@ -11677,7 +11637,7 @@ dependencies = [
  "serde_json",
  "tar",
  "vcpkg",
- "zip 6.0.0",
+ "zip",
 ]
 
 [[package]]
@@ -14803,7 +14763,7 @@ dependencies = [
  "spicepod",
  "tracing",
  "yaml",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -16213,16 +16173,6 @@ name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
-
-[[package]]
-name = "quick-xml"
-version = "0.37.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
-dependencies = [
- "encoding_rs",
- "memchr",
-]
 
 [[package]]
 name = "quick-xml"
@@ -20280,7 +20230,7 @@ dependencies = [
  "wiremock",
  "yaml",
  "zeroize",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -23668,7 +23618,7 @@ dependencies = [
  "url",
  "utoipa 6.0.0",
  "utoipa-swagger-ui-vendored",
- "zip 9.1.2",
+ "zip",
 ]
 
 [[package]]
@@ -26171,34 +26121,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70b40401a28d86ce16a330b863b86fd7dbee4d7c940587ab09ab8c019f9e3fdf"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "zip"
-version = "4.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
-dependencies = [
- "arbitrary",
- "crc32fast",
- "flate2",
- "indexmap 2.14.0",
- "memchr",
- "zopfli",
-]
-
-[[package]]
-name = "zip"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb2a05c7c36fde6c09b08576c9f7fb4cda705990f73b58fe011abf7dfb24168b"
-dependencies = [
- "arbitrary",
- "crc32fast",
- "flate2",
- "indexmap 2.14.0",
- "memchr",
- "zopfli",
 ]
 
 [[package]]
