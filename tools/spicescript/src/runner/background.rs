@@ -43,7 +43,8 @@ pub(super) fn start_background(
     const ROUND: &str = "\u{0}round\u{0}";
     const NOW: &str = "\u{0}now_us\u{0}";
     ensure!(
-        !instance.background.contains_key(&spec.id),
+        !instance.background.contains_key(&spec.id)
+            && !instance.pending_http.contains_key(&spec.id),
         "background '{}' is already running",
         spec.id
     );
@@ -51,8 +52,19 @@ pub(super) fn start_background(
     let stats = Arc::new(parking_lot::Mutex::new(BackgroundStats::default()));
     let round = Arc::new(AtomicU64::new(0));
     let endpoint = format!("{}/v1/sql", instance.spiced.http_endpoint());
+    let mut otlp = None;
     let (sql, target, lag) = match &spec.work {
         BackgroundWork::Query(sql) => (sql.clone(), None, None),
+        BackgroundWork::OtlpLogs { exports, records } => {
+            otlp = Some(Arc::new(OtlpLogs {
+                endpoint: format!("{}/v1/logs", instance.spiced.http_endpoint()),
+                tag: format!("{}/{}", instance.variant, spec.id),
+                exports: *exports,
+                records: *records,
+                acked: parking_lot::Mutex::new(Vec::new()),
+            }));
+            (String::new(), None, None)
+        }
         BackgroundWork::SourceExec { source, sql } => (
             sql.clone(),
             Some((
@@ -79,6 +91,7 @@ pub(super) fn start_background(
     let mut tasks = Vec::new();
     for _ in 0..spec.concurrency {
         let client = background_client(instance.spiced.api_key())?;
+        let otlp = otlp.as_ref().map(Arc::clone);
         let (halt, stats, round, sql, target, endpoint, every, expect, measure, lag) = (
             Arc::clone(&halt),
             Arc::clone(&stats),
@@ -94,14 +107,18 @@ pub(super) fn start_background(
         tasks.push(tokio::spawn(async move {
             while !halt.load(Ordering::Relaxed) {
                 let n = round.fetch_add(1, Ordering::Relaxed) + 1;
+                if otlp.as_ref().is_some_and(|otlp| n > otlp.exports) {
+                    break;
+                }
                 let sql = sql
                     .replace(ROUND, &n.to_string())
                     .replace(NOW, &now_us().to_string());
                 let began = Instant::now();
-                let outcome: Result<()> = match (&target, &lag) {
-                    (_, Some(lag)) => lag.poll(&client).await,
-                    (Some((source, namespace)), None) => source.exec(namespace, &sql).await,
-                    (None, None) => {
+                let outcome: Result<()> = match (&target, &lag, &otlp) {
+                    (_, _, Some(otlp)) => otlp.export(&client, n).await,
+                    (_, Some(lag), None) => lag.poll(&client).await,
+                    (Some((source, namespace)), None, None) => source.exec(namespace, &sql).await,
+                    (None, None, None) => {
                         async {
                             let body = post_sql(&client, &endpoint, &sql).await?;
                             if let Some(expect) = &expect {
@@ -142,10 +159,103 @@ pub(super) fn start_background(
             lag,
             started: Instant::now(),
             every: spec.every,
+            otlp,
         },
     );
     Ok(())
 }
+
+/// A background's OTLP log exports ([`BackgroundWork::OtlpLogs`]).
+pub(super) struct OtlpLogs {
+    endpoint: String,
+    /// `<variant>/<id>`, which starts the body of every record.
+    tag: String,
+    exports: u64,
+    records: u64,
+    /// The numbers of the exports accepted so far.
+    acked: parking_lot::Mutex<Vec<u64>>,
+}
+
+impl OtlpLogs {
+    /// Sends export `n` (from 1) and fails unless it is accepted.
+    async fn export(&self, client: &reqwest::Client, n: u64) -> Result<()> {
+        let time = now_us().saturating_mul(1000).to_string();
+        let records: Vec<Value> = (0..self.records)
+            .map(|i| {
+                serde_json::json!({
+                    "timeUnixNano": time,
+                    "body": { "stringValue": format!("{}/{n}/{i}", self.tag) },
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "resourceLogs": [{ "scopeLogs": [{ "logRecords": records }] }]
+        });
+        let response = client
+            .post(&self.endpoint)
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .with_context(|| format!("export {n} got no answer"))?;
+        let code = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("export {n}: connection lost while reading the answer: {e:#}"))?;
+        ensure!(
+            code.is_success(),
+            "export {n} refused: {code}: {}",
+            one_line(&text, 200)
+        );
+        self.acked.lock().push(n);
+        Ok(())
+    }
+
+    /// Once its loops are done: what it sent, and the placeholders later
+    /// steps check the stored records with, `${captured.<id>_acked_records}`
+    /// (how many records were acknowledged) and
+    /// `${captured.<id>_acked_exports}` (the acknowledged exports' numbers,
+    /// comma-separated, `-1` for none, for an SQL `IN` list).
+    fn finish(&self, instance: &mut Instance, id: &str, stats: &BackgroundStats) -> Result<String> {
+        let mut acked = std::mem::take(&mut *self.acked.lock());
+        acked.sort_unstable();
+        let records = u64::try_from(acked.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(self.records);
+        let list = if acked.is_empty() {
+            "-1".to_string()
+        } else {
+            acked
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let Value::Object(context) = &mut instance.context else {
+            bail!("the instance's placeholders are not a mapping");
+        };
+        let Value::Object(captured) = context
+            .entry("captured")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        else {
+            bail!("`captured` is not a mapping");
+        };
+        captured.insert(format!("{id}_acked_records"), Value::from(records));
+        captured.insert(format!("{id}_acked_exports"), Value::String(list));
+        Ok(format!(
+            "{} of {} exports acknowledged ({records} records), {} failed with allowed errors; {}",
+            acked.len(),
+            self.exports,
+            stats.errors.len(),
+            super::timing::summary(&stats.latencies, "acknowledged exports")
+        ))
+    }
+}
+
+/// How long a `stop-background` waits for a bounded background's loops to
+/// finish their work.
+const BOUNDED_LIMIT: Duration = Duration::from_secs(600);
 
 /// Sends `sql` to `/v1/sql` and returns the JSON answer.
 /// A client for a background's `POST /v1/sql`, presenting `key`, the instance's default key, as
@@ -391,11 +501,22 @@ pub(super) async fn stop_background(
         .remove(id)
         .ok_or_else(|| anyhow!("no background '{id}' is running"))?;
     let measure = background.measure.clone();
-    background
-        .stop
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // A bounded background's loops end once its work is done: wait for them.
+    if background.otlp.is_none() {
+        background
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     for task in background.tasks {
-        task.await.context("background task panicked")?;
+        tokio::time::timeout(BOUNDED_LIMIT, task)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "background '{id}' did not finish within {}s",
+                    BOUNDED_LIMIT.as_secs()
+                )
+            })?
+            .context("background task panicked")?;
     }
     if let Some(lag) = &background.lag
         && let Err(e) = lag
@@ -431,6 +552,9 @@ pub(super) async fn stop_background(
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
+    if let Some(otlp) = &background.otlp {
+        return otlp.finish(instance, id, &stats);
+    }
     let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
     let Some(lag) = background.lag else {
         instance
