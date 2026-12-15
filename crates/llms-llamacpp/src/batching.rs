@@ -60,6 +60,7 @@ use async_openai::types::chat::FinishReason;
 use llama_cpp::{Batch, Context, DraftKind, DraftRequest, Model, Mtp, Token};
 use tokio::sync::mpsc;
 
+use super::decode_thread::Work;
 use super::{
     CHECKPOINT_BEFORE_END, CachedPrompt, DECODE_STOPPED, Decoder, Event, HOST_CACHE_BYTES, Job,
     Output, PROMPT_BATCH, Picker, PromptCache, Target, read_prompt, read_tokens,
@@ -92,21 +93,22 @@ pub(super) enum CacheLayout {
     PerSequence,
 }
 
-/// Serves `jobs` up to `running` at a time, each request in its own sequence of a cache laid out
-/// as `layout`, one per entry of `caches`, until the queue closes and every request has
-/// finished. Idle prompts move to host memory and back as requests need them.
+/// Serves the jobs of `queue` up to `running` at a time, each request in its own sequence of a
+/// cache laid out as `layout`, one per entry of `caches`, until it is `stopping`, which ends every
+/// request. Idle prompts move to host memory and back as requests need them.
 pub(super) fn serve<'m>(
     model: &'m Model,
     decoder: &mut Decoder<'m>,
     split: bool,
     (caches, running, layout): (Vec<PromptCache>, usize, CacheLayout),
-    jobs: &std_mpsc::Receiver<Job>,
+    (queue, stopping): (&std_mpsc::Receiver<Work>, &AtomicBool),
     eog: &[Token],
 ) {
     let serving = (caches, running, layout);
+    let work = (queue, stopping);
     match decoder {
-        Decoder::Plain(context) => run(model, context, split, serving, jobs, eog),
-        Decoder::Mtp(spec) => run(model, spec.as_mut(), split, serving, jobs, eog),
+        Decoder::Plain(context) => run(model, context, split, serving, work, eog),
+        Decoder::Mtp(spec) => run(model, spec.as_mut(), split, serving, work, eog),
     }
 }
 
@@ -388,7 +390,7 @@ fn run<'m, S: Shared<'m>>(
     shared: &mut S,
     split: bool,
     (caches, max_running, layout): (Vec<PromptCache>, usize, CacheLayout),
-    jobs: &std_mpsc::Receiver<Job>,
+    (queue, stopping): (&std_mpsc::Receiver<Work>, &AtomicBool),
     eog: &[Token],
 ) {
     let mut slots: Vec<Slot<'m>> = caches
@@ -405,23 +407,20 @@ fn run<'m, S: Shared<'m>>(
     let mut waiting: VecDeque<Job> = VecDeque::new();
     // requests preempted for room, in the order they were admitted
     let mut preempted: VecDeque<Running<'m>> = VecDeque::new();
-    let mut open = true;
     let mut tick: u64 = 0;
-    loop {
+    // A stop ends the requests too: their clients are told when this returns and drops them.
+    while !stopping.load(Ordering::Relaxed) {
         let idle = slots.iter().all(|slot| slot.running.is_none());
         if idle && waiting.is_empty() && preempted.is_empty() {
-            if !open {
-                return;
-            }
-            match jobs.recv() {
-                Ok(job) => waiting.push_back(job),
-                Err(_) => return,
+            match queue.recv() {
+                Ok(Work::Decode(job)) => waiting.push_back(*job),
+                Ok(Work::Stop) | Err(_) => return,
             }
         }
         // a few at a time, so requests arriving faster than they are taken cannot hold off the
         // steps of the running ones
         let limit = slots.len();
-        open &= receive(jobs, &mut waiting, limit);
+        receive(queue, &mut waiting, limit);
         admit(
             model,
             shared,
@@ -430,9 +429,7 @@ fn run<'m, S: Shared<'m>>(
             (
                 &mut preempted,
                 &mut waiting,
-                &mut |waiting: &mut VecDeque<Job>| {
-                    open &= receive(jobs, waiting, limit);
-                },
+                &mut |waiting: &mut VecDeque<Job>| receive(queue, waiting, limit),
             ),
             eog,
             &mut tick,
@@ -454,16 +451,12 @@ fn run<'m, S: Shared<'m>>(
 type Arrivals<'a> = &'a mut dyn FnMut(&mut VecDeque<Job>);
 
 /// Moves up to `limit` requests that have arrived into `waiting`, without waiting for any.
-/// Returns false once no request can arrive any more.
-fn receive(jobs: &std_mpsc::Receiver<Job>, waiting: &mut VecDeque<Job>, limit: usize) -> bool {
-    for _ in 0..limit {
-        match jobs.try_recv() {
-            Ok(job) => waiting.push_back(job),
-            Err(std_mpsc::TryRecvError::Empty) => break,
-            Err(std_mpsc::TryRecvError::Disconnected) => return false,
-        }
-    }
-    true
+fn receive(queue: &std_mpsc::Receiver<Work>, waiting: &mut VecDeque<Job>, limit: usize) {
+    let arrived = queue.try_iter().take(limit);
+    waiting.extend(arrived.filter_map(|work| match work {
+        Work::Decode(job) => Some(*job),
+        Work::Stop => None,
+    }));
 }
 
 /// Resumes the preempted requests, then starts the waiting ones, each in order, as there are
@@ -535,6 +528,9 @@ fn admit<'m, S: Shared<'m>>(
         resume(shared, argmax, &mut slots[free], request);
     }
     while let Some(job) = waiting.front() {
+        if job.stopping.load(Ordering::Relaxed) {
+            return;
+        }
         // A client that has gone, as one that stopped reading before a later choice's turn,
         // is not decoded for.
         if job.events.is_closed() {
@@ -544,10 +540,7 @@ fn admit<'m, S: Shared<'m>>(
         if slots.iter().filter(|slot| slot.running.is_some()).count() >= max_running {
             return;
         }
-        let tokens = model
-            .vocab()
-            .tokenize(&job.prompt, false, true)
-            .unwrap_or_default();
+        let tokens = job.prompt.tokenize(model.vocab()).unwrap_or_default();
         let room = admission_room(job.limit.unwrap_or(usize::MAX), shared.n_draft());
         if !fits(slots, tokens.len(), room, n_ctx, layout) {
             return;
