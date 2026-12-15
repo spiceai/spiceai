@@ -1303,7 +1303,8 @@ pub fn ticks(
 }
 
 /// Reads `runs` (`(path, range)`) as class `c`, `in_flight` at a time, each
-/// timed from when it is sent.
+/// timed from when it is sent. Each read is its own task, so checking one
+/// read's bytes does not delay its siblings and add to their latency.
 pub async fn reads_in_flight(
     env: &Arc<Env>,
     ph: &Arc<Phase>,
@@ -1315,7 +1316,10 @@ pub async fn reads_in_flight(
         .for_each_concurrent(in_flight, |(p, r)| {
             let env = Arc::clone(env);
             let ph = Arc::clone(ph);
-            async move { env.read(&ph, c, &p, r, Instant::now()).await }
+            let sent = Instant::now();
+            async move {
+                note_join(tokio::spawn(async move { env.read(&ph, c, &p, r, sent).await }).await);
+            }
         })
         .await;
 }

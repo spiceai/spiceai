@@ -77,6 +77,9 @@ pub struct MixArgs {
     pub write_mib_s: f64,
     #[arg(long, default_value_t = 15.0)]
     pub refresh_secs: f64,
+    /// First reads of table `f` take the newest file committed at least this long ago (0: the newest).
+    #[arg(long, default_value_t = 0.0)]
+    pub fresh_min_age_secs: f64,
 }
 
 struct Table {
@@ -104,8 +107,9 @@ fn scaled(mib: u64, scale: f64) -> u64 {
     (b - b % (4 * KIB)).max(64 * KIB)
 }
 
-/// Committed files of table `f` not read yet, newest last: beyond this many,
-/// the oldest are counted (`fresh_never_read`) and forgotten.
+/// Committed files of table `f` not read yet, newest last: beyond this many
+/// that are old enough for a first read (`--fresh-min-age-secs`), the oldest
+/// are counted (`fresh_never_read`) and forgotten.
 const UNREAD_KEPT: usize = 4096;
 
 /// Table `f`'s committed files: the newest 16 for repeat lookups, and those
@@ -132,6 +136,10 @@ fn skewed(rng: &mut Rng, n: u64) -> u64 {
 pub async fn run(a: MixArgs) -> Result<()> {
     anyhow::ensure!(a.size_scale > 0.0, "--size-scale must be above 0");
     anyhow::ensure!(a.refresh_secs > 0.0, "--refresh-secs must be above 0");
+    anyhow::ensure!(
+        a.fresh_min_age_secs >= 0.0 && a.fresh_min_age_secs.is_finite(),
+        "--fresh-min-age-secs must be finite and at least 0"
+    );
     let env = Env::open(a.common.clone(), "mix", 6144, None).await?;
     let table = |name, files, mib| Table {
         name,
@@ -171,6 +179,7 @@ pub async fn run(a: MixArgs) -> Result<()> {
         );
         let counter = Arc::new(AtomicU64::new(0));
         let seed = a.common.seed;
+        let min_age = Duration::from_secs_f64(a.fresh_min_age_secs);
         tasks.spawn(open_loop(
             a.lookup_rate,
             start,
@@ -193,7 +202,13 @@ pub async fn run(a: MixArgs) -> Result<()> {
                         let nth = rng.below(16) as usize;
                         let picked = {
                             let mut f = newest_f.lock();
-                            match f.unread.pop_back() {
+                            // `unread` is oldest first, so the entries old enough
+                            // are a prefix and the last of them is the newest.
+                            let old_enough = f.unread.partition_point(|(_, _, committed)| {
+                                committed.elapsed() >= min_age
+                            });
+                            let first = old_enough.checked_sub(1).and_then(|i| f.unread.remove(i));
+                            match first {
                                 Some((p, size, committed)) => {
                                     class = C::Fresh;
                                     ph.record_fresh_age(committed.elapsed());
@@ -341,6 +356,7 @@ pub async fn run(a: MixArgs) -> Result<()> {
     {
         let (env, newest_f) = (Arc::clone(&env), Arc::clone(&newest_f));
         let per_tick = (280 * KIB) as f64;
+        let min_age = Duration::from_secs_f64(a.fresh_min_age_secs);
         let tick_rate = (write_bps / 2.0) / per_tick;
         let n = Arc::new(AtomicU64::new(0));
         tasks.spawn(open_loop(
@@ -370,7 +386,11 @@ pub async fn run(a: MixArgs) -> Result<()> {
                                 f.newest.pop_front();
                             }
                             f.unread.push_back((p, size, committed));
-                            if f.unread.len() > UNREAD_KEPT {
+                            // Files still waiting out the minimum age are not counted.
+                            let old_enough = f.unread.partition_point(|(_, _, committed)| {
+                                committed.elapsed() >= min_age
+                            });
+                            if old_enough > UNREAD_KEPT {
                                 f.unread.pop_front();
                                 drop(f);
                                 ph.note_add("fresh_never_read", 1);
@@ -478,5 +498,58 @@ mod tests {
             "{measured}"
         );
         assert_eq!(measured["run_wrong_reads"], 0);
+    }
+
+    /// With `--fresh-min-age-secs 1` a first read takes a file committed at
+    /// least a second ago, so every recorded age is at least a second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn late_first_reads_take_files_of_the_minimum_age() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("r.jsonl");
+        let flags = [
+            "t",
+            "--store",
+            "mem",
+            "--profile",
+            "none",
+            "--size-scale",
+            "0.01",
+            "--warm-secs",
+            "0.3",
+            "--secs",
+            "2",
+            "--lookup-rate",
+            "1200",
+            "--query-rate",
+            "0",
+            "--write-mib-s",
+            "8",
+            "--disk-mb",
+            "256",
+            "--fresh-min-age-secs",
+            "1",
+        ];
+        let mut argv: Vec<String> = flags.iter().map(ToString::to_string).collect();
+        argv.extend(["--out".to_string(), out.display().to_string()]);
+        let a = Cli::try_parse_from(argv).expect("arguments").a;
+        run(a).await.expect("mix workload");
+        let lines: Vec<Value> = std::fs::read_to_string(&out)
+            .expect("results")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a JSON line"))
+            .collect();
+        let measured = lines
+            .iter()
+            .find(|l| l["phase"] == "measured")
+            .expect("a measured phase");
+        let fresh = measured["classes"]["fresh"]["n"].as_u64().unwrap_or(0);
+        assert!(fresh > 0, "no fresh reads: {measured}");
+        assert_eq!(
+            measured["fresh_age"]["n"].as_u64(),
+            Some(fresh),
+            "{measured}"
+        );
+        let p50 = measured["fresh_age"]["p50_ms"].as_f64().unwrap_or(0.0);
+        assert!(p50 >= 1000.0, "fresh age p50 {p50} ms: {measured}");
     }
 }
