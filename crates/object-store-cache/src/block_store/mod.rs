@@ -273,6 +273,16 @@ impl StoredMeta {
         }
     }
 
+    /// True when both name an e-tag or both a version, those that are named
+    /// on both sides are equal, and any sizes named on both sides are equal:
+    /// the two are proven to be one version, not merely not known to differ.
+    #[must_use]
+    pub fn proves_same_version(&self, other: &StoredMeta) -> bool {
+        let both = |a: &Option<String>, b: &Option<String>| a.is_some() && b.is_some();
+        (both(&self.e_tag, &other.e_tag) || both(&self.version, &other.version))
+            && self.same_version(other)
+    }
+
     /// False when `other` reports a size, an e-tag or a version that
     /// differs from one this metadata reports: the two name different
     /// versions.
@@ -441,7 +451,9 @@ pub trait BlockStore: Send + Sync + Debug {
     /// blocks are of one version: an entry whose `meta` names another version
     /// than theirs ([`StoredMeta::same_version`]) is refused with
     /// [`Error::OtherVersion`](crate::Error::OtherVersion) and never listed.
-    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()>;
+    /// Returns `false` when nothing was written because the block is already
+    /// listed from a copy proven to be of the same object version.
+    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<bool>;
 
     /// The block's bytes, verified, or `None`. The entry is returned at the
     /// length it was stored with, whatever its object's metadata holds.

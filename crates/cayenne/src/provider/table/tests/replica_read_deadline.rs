@@ -747,6 +747,95 @@ async fn a_write_statements_read_of_a_replica_confirms_the_head_within_the_lag()
     );
 }
 
+/// The replica's view build publishes its view for other queries whether or
+/// not the query that started it is still there. A query that reuses that view
+/// within the lag reads it: the head was confirmed before the build, so its
+/// files are kept for the retention from then.
+#[test]
+fn a_view_whose_first_query_went_away_still_serves_the_next() {
+    // One blocking thread, so occupying it holds the view build back.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a runtime with one blocking thread")
+        .block_on(async {
+            let (_writer, replica, table) = writer_and_replica().await;
+            table.set_replica_view_lag(Duration::from_hours(1));
+            // Views build in the background, as on a served table.
+            table
+                .weak_self
+                .set(Arc::downgrade(&table))
+                .expect("the table has no self-reference yet");
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            *table.test_post_scan_input_validation_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    task::spawn_blocking(move || held.recv());
+                })
+            }));
+            let mut first = Box::pin(plan_scan(&replica));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while table.scan_view_cache.in_flight.lock().is_empty() {
+                    assert!(
+                        futures::poll!(first.as_mut()).is_pending(),
+                        "precondition: the first query waits for its view"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the first query starts a view build");
+            drop(first);
+            assert!(
+                table.scan_view_cache.latest_complete.load().is_none(),
+                "precondition: the first query went away before its view was built"
+            );
+            release.send(()).expect("release the view build");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while table.scan_view_cache.latest_complete.load().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the build publishes its view without the first query");
+            assert_ne!(
+                cached_view(&table).raw.scan_guard.current_at_boot_ns(),
+                0,
+                "the view was published without when its files were known current"
+            );
+            let rows = tokio::time::timeout(Duration::from_secs(30), plan_and_run(&replica))
+                .await
+                .expect("the second query finishes")
+                .expect("a query of the published view");
+            assert_eq!(rows, ROWS);
+        });
+}
+
+/// A view captured without a head read, as one under way when the table lost
+/// its write lease is, proves nothing about its files. A replica's query
+/// confirms the head rather than reuse it, whatever its age, and answers.
+#[tokio::test]
+async fn a_replica_query_never_reuses_a_view_captured_without_a_head_read() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    table
+        .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
+        .await
+        .expect("capture a view without a head read");
+    assert_eq!(
+        cached_view(&table).raw.scan_guard.current_at_boot_ns(),
+        0,
+        "precondition: the cached view was never known current"
+    );
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query after an unconfirmed capture"),
+        ROWS
+    );
+}
+
 /// Plan the replica's scan of every row and run it.
 async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usize> {
     let plan = replica

@@ -1,0 +1,29 @@
+[package]
+name = "otlp-logs-decode"
+description = "Decodes OTLP logs exports with their log records decoded in parallel, exactly as prost's sequential decode would"
+edition.workspace = true
+exclude.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+opentelemetry-proto = { version = "0.32", default-features = false, features = [
+    "gen-tonic-messages",
+    "logs",
+] }
+prost.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+criterion = "0.7"
+snmalloc-rs = "0.3.6"
+
+[[bench]]
+harness = false
+name = "decode"
+
+[lints]
+workspace = true

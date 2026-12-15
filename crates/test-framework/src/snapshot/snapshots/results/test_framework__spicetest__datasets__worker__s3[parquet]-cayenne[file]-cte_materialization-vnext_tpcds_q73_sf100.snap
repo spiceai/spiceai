@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q73"
+---
++-------------+--------------+--------------+-----------------------+------------------+-----+
+| c_last_name | c_first_name | c_salutation | c_preferred_cust_flag | ss_ticket_number | cnt |
++-------------+--------------+--------------+-----------------------+------------------+-----+
+| Abel        | Troy         | Mr.          | Y                     | 21911901         | 5   |
+| Altman      | Sadie        | Ms.          | N                     | 4788349          | 5   |
+| Blank       | Johnny       | Mr.          | Y                     | 16721064         | 5   |
+| Brown       | Julio        | Dr.          | N                     | 14585433         | 5   |
+| Brown       | Elizabeth    | Mrs.         | N                     | 2146989          | 5   |
+| Cox         | Betty        | Dr.          | N                     | 23354532         | 5   |
+| Durham      | Linda        | Dr.          | Y                     | 13191019         | 5   |
+| Dwyer       | Betty        | Mrs.         | Y                     | 7474351          | 5   |
+| Ford        | Joshua       | Mr.          | N                     | 23242579         | 5   |
+| Gay         | Dorothy      | Dr.          | N                     | 20152685         | 5   |
++-------------+--------------+--------------+-----------------------+------------------+-----+

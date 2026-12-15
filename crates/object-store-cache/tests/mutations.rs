@@ -795,7 +795,7 @@ async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
     );
     let last = cache.last_error().expect("an error is recorded");
     assert!(
-        last.contains("discarded when it next opens"),
+        last.contains("the warm tier's blocks must be discarded when it next opens"),
         "the recorded error names the unwritten record: {last}"
     );
     assert!(

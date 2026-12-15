@@ -67,6 +67,7 @@ pub mod builder;
 pub use builder::QueryBuilder;
 mod cache;
 mod cache_warming;
+mod search_dependencies;
 mod warmup_plan;
 pub(crate) use cache_warming::{
     ResultsCacheWarmer, build_results_cache_warmer, default_warmup_store_path,
@@ -3154,23 +3155,28 @@ async fn query_datasets(
     Arc<std::collections::HashSet<TableReference>>,
     Option<QueryTracker>,
 ) {
-    let datasets = Arc::new(get_logical_plan_input_tables(plan));
+    let input_tables = Arc::new(get_logical_plan_input_tables(plan));
     span.record(
         "runtime_query",
-        datasets
+        input_tables
             .iter()
             .any(|t| matches!(t.schema(), Some(SPICE_RUNTIME_SCHEMA))),
     );
     let mut accelerated = false;
-    for table in datasets.iter() {
+    for table in input_tables.iter() {
         if df.is_accelerated(table).await {
             accelerated = true;
             break;
         }
     }
+    // The tables a search table function reads are recorded for the results
+    // cache (see `search_dependencies`), and reported as datasets.
+    let datasets = search_dependencies::with_searched_tables(plan, &input_tables);
     let tracker = tracker.map(|mut t| {
         t.is_accelerated = accelerated.then_some(true);
-        t.datasets(Arc::clone(&datasets))
+        t.datasets(search_dependencies::without_search_function_dependencies(
+            Arc::clone(&datasets),
+        ))
     });
     (datasets, tracker)
 }

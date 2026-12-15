@@ -1395,15 +1395,15 @@ impl CpuBudget {
         if reserved == 0 { 1 } else { reserved }
     }
 
-    /// Worker threads for the interactive query runtime, which runs queries
-    /// that read a bounded set of rows by primary key apart from the analytical
-    /// queries on the `cpu` runtime: a fifth of the cores, at least two. A key
-    /// lookup costs milliseconds of CPU, so a few threads keep up with a high
-    /// lookup rate, and they are runnable beside the `cpu` runtime's rather
-    /// than queued behind its tasks.
+    /// Worker threads for the interactive query runtime, which plans uncached SQL
+    /// to classify it and runs the queries that read a bounded set of rows by
+    /// primary key, so a lookup does not queue behind the `cpu` runtime's
+    /// analytical tasks. Sized like the other dedicated runtimes, because lookups
+    /// alone can be a pod's whole load, and never below two, so one long poll
+    /// cannot stall every lookup.
     #[must_use]
     pub const fn interactive_query_worker_threads(&self) -> usize {
-        let threads = self.cores / 5;
+        let threads = self.dedicated_runtime_worker_threads();
         if threads < 2 { 2 } else { threads }
     }
 
@@ -3223,6 +3223,7 @@ mod tests {
                     b.cores(),
                     b.main_runtime_worker_threads(),
                     b.dedicated_runtime_worker_threads(),
+                    b.interactive_query_worker_threads(),
                     b.target_partitions(),
                     b.cayenne_encode_permits(),
                     b.cayenne_write_concurrency_ceiling(),
@@ -3236,13 +3237,13 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                //  cores main dedicated partitions encode wc pool embed duckdb
-                vec![1, 1, 1, 1, 1, 1, 2, 1, 1],
-                vec![2, 2, 1, 2, 1, 2, 2, 2, 2],
-                vec![4, 4, 3, 4, 2, 4, 4, 4, 4],
-                vec![16, 16, 15, 16, 12, 16, 16, 16, 16],
-                vec![64, 64, 63, 64, 48, 64, 32, 64, 64],
-                vec![384, 384, 383, 384, 288, 384, 32, 384, 384],
+                //  cores main dedicated interactive partitions encode wc pool embed duckdb
+                vec![1, 1, 1, 2, 1, 1, 1, 2, 1, 1],
+                vec![2, 2, 1, 2, 2, 1, 2, 2, 2, 2],
+                vec![4, 4, 3, 3, 4, 2, 4, 4, 4, 4],
+                vec![16, 16, 15, 15, 16, 12, 16, 16, 16, 16],
+                vec![64, 64, 63, 63, 64, 48, 64, 32, 64, 64],
+                vec![384, 384, 383, 383, 384, 288, 384, 32, 384, 384],
             ]
         );
     }

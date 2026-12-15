@@ -819,6 +819,47 @@ impl TestFixture {
         Self::with_data_store(backend, None).await
     }
 
+    /// An object-native fixture whose location is a local directory under its
+    /// temporary directory, in the store the runtime builds for a `file://`
+    /// `runtime.state.location`, whatever `CAYENNE_TEST_DATA_STORE` says: each
+    /// table's data files are files on disk, in the directory
+    /// [`Self::local_data_dir`] returns, for a test that opens them.
+    /// # Errors
+    /// The directory or the catalog could not be created.
+    pub async fn object_native_on_local_disk() -> Result<Self, Box<dyn std::error::Error>> {
+        let temp_dir = Arc::new(TempDir::new()?);
+        let location = ObjectNativeLocation::local(&temp_dir.path().join("state"))?;
+        Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await
+    }
+
+    /// The local directory holding table `table`'s data files: the one its
+    /// recorded path names, a `file://` URL on
+    /// [`Self::object_native_on_local_disk`].
+    /// # Errors
+    /// The table is not in the catalog, or its data files are not on local disk.
+    pub async fn local_data_dir(
+        &self,
+        table: &str,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let path = self.catalog.get_table(table).await?.path;
+        if !path.contains("://") {
+            return Ok(std::path::PathBuf::from(path));
+        }
+        let url = url::Url::parse(&path)?;
+        if url.scheme() != "file" {
+            return Err(format!(
+                "table '{table}' keeps its data files at '{path}', not on local disk"
+            )
+            .into());
+        }
+        url.to_file_path().map_err(|()| {
+            format!(
+                "table '{table}' keeps its data files at '{path}', which names no local directory"
+            )
+            .into()
+        })
+    }
+
     /// A fixture on `backend`; with `store`, an object-native one whose catalog and
     /// data files are in `store`. The SQLite backend takes no store
     /// ([`UNSUPPORTED_PAIRING`]).
@@ -1062,6 +1103,27 @@ where
     F: FnOnce(TestFixture) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + 'static,
 {
+    run_blocking_on(move || TestFixture::new(backend), test_fn)
+}
+
+/// [`run_with_backend_blocking`] on [`TestFixture::object_native_on_local_disk`].
+pub fn run_object_native_on_local_disk_blocking<F, Fut>(test_fn: F) -> Result<(), String>
+where
+    F: FnOnce(TestFixture) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + 'static,
+{
+    run_blocking_on(TestFixture::object_native_on_local_disk, test_fn)
+}
+
+/// Runs `test_fn` on the fixture `make_fixture` builds, as
+/// [`run_with_backend_blocking`] describes.
+fn run_blocking_on<M, MFut, F, Fut>(make_fixture: M, test_fn: F) -> Result<(), String>
+where
+    M: FnOnce() -> MFut + Send + 'static,
+    MFut: std::future::Future<Output = Result<TestFixture, Box<dyn std::error::Error>>> + 'static,
+    F: FnOnce(TestFixture) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + 'static,
+{
     let outcome = std::thread::Builder::new()
         .stack_size(TEST_STACK_SIZE)
         .spawn(move || {
@@ -1071,9 +1133,11 @@ where
                 .build()
                 .map_err(|e| format!("failed to build tokio runtime: {e}"))?
                 .block_on(async move {
-                    run_with_backend(backend, test_fn)
-                        .await
-                        .map_err(|e| e.to_string())
+                    let fixture = make_fixture().await.map_err(|e| e.to_string())?;
+                    // Keep the directory until the test's future completes, as
+                    // [`run_with_backend`] does.
+                    let _directory = Arc::clone(&fixture.temp_dir);
+                    test_fn(fixture).await.map_err(|e| e.to_string())
                 })
         })
         .map_err(|e| format!("failed to spawn test thread: {e}"))?

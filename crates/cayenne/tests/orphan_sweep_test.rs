@@ -22,7 +22,7 @@ limitations under the License.
 //! that is never written again is swept when it opens, the sweep deletes in
 //! batched requests, and it counts what it reclaimed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
@@ -1296,4 +1296,208 @@ async fn the_orphan_sweep_leaves_the_lookup_index_alone() {
         .data_files(&format!("{dir}/_lookup_index"), |_| true)
         .await;
     assert_eq!(index, runs.to_vec(), "the lookup index is untouched");
+}
+
+/// A retired file is deleted once its retention has passed, even when a later
+/// retirement scheduled the table's follow-up sweep for a later time: a sweep
+/// asked for sooner moves the follow-up earlier instead of being dropped.
+///
+/// A restart adopts the files a compaction retired, which wait out their
+/// retention with no sweep scheduled. Partway through it, the orphan sweep
+/// retires an orphan and schedules the follow-up sweep a full retention later.
+/// Another compaction's cleanup then sweeps, and asks for a sweep when the
+/// first inputs' retention ends, which is sooner. Those inputs go when their
+/// own retention ends, and the orphan and the second inputs stay until theirs
+/// do.
+///
+/// The retention runs on the real clock, shortened for this process, because
+/// when the follow-up sweep runs is what the test checks.
+#[test]
+fn a_retired_file_is_deleted_at_its_retention_when_a_later_retirement_scheduled_the_sweep() {
+    crate::common::require_process_per_test("it shortens the process-wide data file retention");
+    // SAFETY: the process runs this test alone (checked above), and the
+    // runtime that starts the other threads is built after the variable is set.
+    unsafe { std::env::set_var("SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS", "36") };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(retired_file_is_deleted_at_its_retention());
+}
+
+async fn retired_file_is_deleted_at_its_retention() {
+    let reclaim_after = cayenne::metastore_layout::data_file_reclaim_after();
+    assert_eq!(
+        reclaim_after,
+        Duration::from_secs(39),
+        "the shortened retention is in effect: 36 s, plus a twelfth"
+    );
+    let rig = Rig::new();
+    let placed = rig.place(rig.catalog().await, "orders", None).await;
+    for i in 0..3 {
+        placed
+            .insert(i * 1000 + 1, (i + 1) * 1000)
+            .await
+            .expect("append");
+    }
+    placed
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    for _ in 0..40 {
+        if placed
+            .table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compaction")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    placed
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    let dir = table_dir(&placed).await;
+    let table_id = placed
+        .native
+        .get_table("orders")
+        .await
+        .expect("table")
+        .table_id;
+    let retired: Vec<String> = placed
+        .native
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled");
+    assert!(
+        retired.len() >= 2,
+        "the compaction retired its inputs: {retired:?}"
+    );
+    let inputs: Vec<String> = retired.iter().map(|key| format!("{dir}/{key}")).collect();
+    // The instance stops before the restart, so no sweep of its own runs.
+    placed.table.quiesce().await;
+    let data_url = placed.data_url.clone();
+    drop(placed);
+
+    // The restart adopts the retired inputs as the table opens.
+    let reopened = rig
+        .place(rig.catalog().await, "orders", Some(data_url))
+        .await;
+    let opened = std::time::Instant::now();
+    reopened.table.wait_for_orphan_sweep().await;
+
+    // Halfway through the inputs' retention, the orphan sweep retires an
+    // orphan, and with it schedules the follow-up sweep a retention from now.
+    let orphan = format!("{dir}/{}_00000.vortex", uuid::Uuid::now_v7().simple());
+    plant(&rig, &orphan).await;
+    rig.tracking
+        .aged
+        .lock()
+        .insert(orphan.clone(), Duration::from_hours(2));
+    tokio::time::sleep(reclaim_after / 2).await;
+    let swept = reopened
+        .table
+        .sweep_orphan_files_now()
+        .await
+        .expect("sweep");
+    assert_eq!(
+        swept.retired,
+        vec![orphan[dir.len() + 1..].to_string()],
+        "the orphan sweep retires the orphan"
+    );
+    // More writes, and a compaction of them, whose cleanup sweeps the retired
+    // files and asks for a sweep when the first inputs' retention ends.
+    for i in 3..6 {
+        reopened
+            .insert(i * 1000 + 1, (i + 1) * 1000)
+            .await
+            .expect("append");
+    }
+    reopened
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    for _ in 0..40 {
+        if reopened
+            .table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compaction")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reopened
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    let orphan_key = orphan[dir.len() + 1..].to_string();
+    let later: BTreeSet<String> = reopened
+        .native
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled")
+        .into_iter()
+        .filter(|key| !retired.contains(key) && *key != orphan_key)
+        .collect();
+    assert!(
+        later.len() >= 2,
+        "the second compaction retired its inputs: {later:?}"
+    );
+    let stored = rig.data_files(&dir, |key| key.ends_with(".vortex")).await;
+    assert!(
+        inputs.iter().all(|key| stored.contains(key)),
+        "the first inputs are kept inside their retention: {inputs:?} in {stored:?}"
+    );
+
+    // The first inputs go once their own retention has passed, and leave the
+    // retirement record: well before the orphan's retention, which the
+    // follow-up sweep was first scheduled for.
+    let deadline = opened + reclaim_after + reclaim_after / 4;
+    let (stored, recorded) = loop {
+        let stored = rig.data_files(&dir, |key| key.ends_with(".vortex")).await;
+        let recorded = reopened
+            .native
+            .retired_files(&table_id)
+            .await
+            .expect("retired files");
+        let deleted = inputs.iter().all(|key| !stored.contains(key));
+        let forgotten = recorded
+            .as_ref()
+            .is_some_and(|keys| retired.iter().all(|key| !keys.contains(key)));
+        if deleted && forgotten {
+            break (stored, recorded);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retired inputs are deleted and forgotten within {:?} of the restart, their retention of {reclaim_after:?} and a margin; still stored: {:?}, still retired: {recorded:?}",
+            deadline - opened,
+            inputs
+                .iter()
+                .filter(|key| stored.contains(key))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut kept = later;
+    kept.insert(orphan_key);
+    assert_eq!(
+        (
+            kept.iter()
+                .all(|key| stored.contains(&format!("{dir}/{key}"))),
+            recorded.map(|keys| keys.into_iter().collect::<BTreeSet<String>>()),
+            reopened.count().await.expect("count")
+        ),
+        (true, Some(kept), (6000, 6000)),
+        "the orphan and the second inputs are kept inside their own retention and are the only files still retired, and every row is kept"
+    );
 }

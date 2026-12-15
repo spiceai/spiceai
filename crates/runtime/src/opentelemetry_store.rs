@@ -26,6 +26,7 @@ limitations under the License.
 //! writes rows that a primary key deduplicates. It hashes a typed encoding of the attributes
 //! rather than their JSON, which renders some distinct values alike.
 
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
@@ -43,6 +44,7 @@ use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{
     ExponentialHistogramDataPoint, HistogramDataPoint, NumberDataPoint, SummaryDataPoint,
 };
+#[cfg(test)]
 use serde_json::Value as JsonValue;
 
 /// Dataset param that routes OTLP metrics into a dataset. The only accepted value is `all`.
@@ -99,12 +101,137 @@ pub static METRICS_STORE_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-/// JSON form of an OTLP attribute value. Integers, doubles, booleans and strings keep their
-/// JSON type; arrays and key-value lists nest. Bytes become `{"bytes": "<base64>"}` and NaN or
-/// an infinity becomes `{"double": "NaN"}`, so neither reads as a string attribute carrying
-/// the same text. A key-value list can still render the same JSON, so `series_hash` hashes
-/// [`encode_attributes`] instead.
-pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
+/// JSON form of an OTLP attribute value, as its [`fmt::Display`]. Integers, doubles, booleans
+/// and strings keep their JSON type; arrays and key-value lists nest. Bytes become
+/// `{"bytes": "<base64>"}` and NaN or an infinity becomes `{"double": "NaN"}`, so neither reads
+/// as a string attribute carrying the same text. A key-value list can still render the same
+/// JSON, so `series_hash` hashes [`encode_attributes`] instead.
+///
+/// The JSON is written straight from the value, with no JSON value built first: the logs and
+/// metrics stores render one per record or data point. It is byte-for-byte what serializing
+/// the equivalent `serde_json::Value` writes (the tests compare the two).
+pub(crate) struct AnyValueJson<'a>(pub(crate) Option<&'a AnyValue>);
+
+impl fmt::Display for AnyValueJson<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_any_value_json(f, self.0)
+    }
+}
+
+/// Attributes as a JSON object with keys in sorted order, as its [`fmt::Display`], so equal
+/// attribute sets always serialize, and hash, the same way. A repeated key keeps its last
+/// value. Written as [`AnyValueJson`] is.
+pub(crate) struct AttributesJson<'a>(Vec<(&'a str, Option<&'a AnyValue>)>);
+
+impl<'a> AttributesJson<'a> {
+    pub(crate) fn new(attributes: &'a [KeyValue]) -> Self {
+        Self(sorted_attributes(attributes))
+    }
+}
+
+impl fmt::Display for AttributesJson<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_sorted_attributes_json(f, &self.0)
+    }
+}
+
+fn write_sorted_attributes_json(
+    f: &mut fmt::Formatter<'_>,
+    sorted: &[(&str, Option<&AnyValue>)],
+) -> fmt::Result {
+    f.write_char('{')?;
+    for (i, (key, value)) in sorted.iter().enumerate() {
+        if i > 0 {
+            f.write_char(',')?;
+        }
+        write_json_string(f, key)?;
+        f.write_char(':')?;
+        write_any_value_json(f, *value)?;
+    }
+    f.write_char('}')
+}
+
+fn write_any_value_json(f: &mut fmt::Formatter<'_>, value: Option<&AnyValue>) -> fmt::Result {
+    let Some(value) = value.and_then(|v| v.value.as_ref()) else {
+        return f.write_str("null");
+    };
+    match value {
+        any_value::Value::StringValue(s) => write_json_string(f, s),
+        any_value::Value::BoolValue(b) => f.write_str(if *b { "true" } else { "false" }),
+        any_value::Value::IntValue(i) => write!(f, "{i}"),
+        // NaN and infinities have no JSON number form; tag them so they stay distinct from
+        // strings such as "NaN". A finite double is written as serde_json writes it.
+        any_value::Value::DoubleValue(d) => {
+            if let Some(number) = serde_json::Number::from_f64(*d) {
+                write!(f, "{number}")
+            } else {
+                f.write_str("{\"double\":")?;
+                write_json_string(f, &d.to_string())?;
+                f.write_char('}')
+            }
+        }
+        // Standard base64 has no character JSON escapes.
+        any_value::Value::BytesValue(b) => {
+            f.write_str("{\"bytes\":\"")?;
+            f.write_str(&base64::engine::general_purpose::STANDARD.encode(b))?;
+            f.write_str("\"}")
+        }
+        any_value::Value::ArrayValue(a) => {
+            f.write_char('[')?;
+            for (i, v) in a.values.iter().enumerate() {
+                if i > 0 {
+                    f.write_char(',')?;
+                }
+                write_any_value_json(f, Some(v))?;
+            }
+            f.write_char(']')
+        }
+        any_value::Value::KvlistValue(kv) => {
+            write_sorted_attributes_json(f, &sorted_attributes(&kv.values))
+        }
+        // String-table references are a profiling-signal encoding; metrics never carry them.
+        any_value::Value::StringValueStrindex(_) => f.write_str("null"),
+    }
+}
+
+/// `s` as a JSON string, escaped as `serde_json` escapes it: `"` and `\`, the control
+/// characters with a short escape (`\b`, `\t`, `\n`, `\f`, `\r`) by it, every other control
+/// character as `\u00XX` in lowercase hex, and everything else as is.
+fn write_json_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    f.write_char('"')?;
+    let mut start = 0;
+    for (i, byte) in s.bytes().enumerate() {
+        let short = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => "",
+            _ => continue,
+        };
+        // Every escaped byte is ASCII, so both slices start and end on character boundaries.
+        f.write_str(&s[start..i])?;
+        if short.is_empty() {
+            f.write_str("\\u00")?;
+            f.write_char(char::from(HEX[usize::from(byte >> 4)]))?;
+            f.write_char(char::from(HEX[usize::from(byte & 0x0f)]))?;
+        } else {
+            f.write_str(short)?;
+        }
+        start = i + 1;
+    }
+    f.write_str(&s[start..])?;
+    f.write_char('"')
+}
+
+/// The `serde_json::Value` an attribute value serializes to: the reference [`AnyValueJson`] is
+/// tested against.
+#[cfg(test)]
+fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
     let Some(value) = value.and_then(|v| v.value.as_ref()) else {
         return JsonValue::Null;
     };
@@ -112,8 +239,6 @@ pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
         any_value::Value::StringValue(s) => JsonValue::String(s.clone()),
         any_value::Value::BoolValue(b) => JsonValue::Bool(*b),
         any_value::Value::IntValue(i) => JsonValue::from(*i),
-        // NaN and infinities have no JSON number form; tag them so they stay distinct from
-        // strings such as "NaN".
         any_value::Value::DoubleValue(d) => serde_json::Number::from_f64(*d).map_or_else(
             || serde_json::json!({ "double": d.to_string() }),
             JsonValue::Number,
@@ -128,21 +253,17 @@ pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
                 .collect(),
         ),
         any_value::Value::KvlistValue(kv) => attributes_to_json(&kv.values),
-        // String-table references are a profiling-signal encoding; metrics never carry them.
         any_value::Value::StringValueStrindex(_) => JsonValue::Null,
     }
 }
 
-/// Attributes as a JSON object with keys in sorted order, so equal attribute sets always
-/// serialize, and hash, the same way. A repeated key keeps its last value.
-pub(crate) fn attributes_to_json(attributes: &[KeyValue]) -> JsonValue {
-    sorted_attributes_to_json(&sorted_attributes(attributes))
-}
-
-fn sorted_attributes_to_json(sorted: &[(&str, Option<&AnyValue>)]) -> JsonValue {
-    let mut map = serde_json::Map::with_capacity(sorted.len());
-    for (key, value) in sorted {
-        map.insert((*key).to_string(), any_value_to_json(*value));
+/// The `serde_json::Value` attributes serialize to: the reference [`AttributesJson`] is tested
+/// against.
+#[cfg(test)]
+fn attributes_to_json(attributes: &[KeyValue]) -> JsonValue {
+    let mut map = serde_json::Map::new();
+    for (key, value) in sorted_attributes(attributes) {
+        map.insert(key.to_string(), any_value_to_json(value));
     }
     JsonValue::Object(map)
 }
@@ -172,12 +293,12 @@ fn sorted_attributes(attributes: &[KeyValue]) -> Vec<(&str, Option<&AnyValue>)> 
 fn serialize_attributes(attributes: &[KeyValue], encoded: &mut Vec<u8>) -> String {
     let sorted = sorted_attributes(attributes);
     encode_sorted_attributes(&sorted, encoded);
-    sorted_attributes_to_json(&sorted).to_string()
+    AttributesJson(sorted).to_string()
 }
 
 #[cfg(test)]
 fn attributes_to_json_string(attributes: &[KeyValue]) -> String {
-    attributes_to_json(attributes).to_string()
+    AttributesJson::new(attributes).to_string()
 }
 
 /// Attributes as the stored JSON and as the [`encode_attributes`] bytes `series_hash` hashes.
@@ -206,7 +327,7 @@ fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 /// Appends an unambiguous encoding of `attributes` to `out`: every value is tagged with its
 /// `AnyValue` kind and every string, byte string and collection is length-prefixed, so two
 /// encodings are equal only for equal attributes. Keys are sorted and a repeated key keeps its
-/// last value, as in [`attributes_to_json`].
+/// last value, as in [`AttributesJson`].
 fn encode_attributes(attributes: &[KeyValue], out: &mut Vec<u8>) {
     encode_sorted_attributes(&sorted_attributes(attributes), out);
 }
@@ -908,7 +1029,7 @@ mod tests {
     use super::*;
     use arrow::array::{Array, AsArray};
     use arrow::datatypes::{Float64Type, Int64Type, UInt64Type};
-    use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValueList};
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, InstrumentationScope, KeyValueList};
     use opentelemetry_proto::tonic::metrics::v1::{
         ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint,
         Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary, SummaryDataPoint,
@@ -1325,6 +1446,133 @@ mod tests {
         let mut expected = Vec::new();
         encode_attributes(&[s("b", "x"), s("a", "3")], &mut expected);
         assert_eq!(encoded, expected);
+    }
+
+    /// A small seeded generator, so a failing case names the seed that rebuilds it.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn bits(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 11
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.bits() % n
+        }
+
+        /// A string mixing what JSON escapes (quotes, backslashes, every control character,
+        /// DEL) with ASCII, multi-byte and astral characters.
+        fn string(&mut self) -> String {
+            const PIECES: &[&str] = &[
+                "a", "Z", "0", " ", "/", "\"", "\\", "\n", "\r", "\t", "\u{8}", "\u{c}", "\u{0}",
+                "\u{1}", "\u{1f}", "\u{7f}", "é", "→", "日本", "🦀", "\u{2028}", "url.path", "k",
+            ];
+            let len = self.below(9);
+            (0..len)
+                .map(|_| match self.below(4) {
+                    0 => char::from_u32(u32::try_from(self.below(0x20)).unwrap_or(0))
+                        .map_or_else(String::new, String::from),
+                    _ => PIECES[usize::try_from(self.below(PIECES.len() as u64)).unwrap_or(0)]
+                        .to_string(),
+                })
+                .collect()
+        }
+
+        fn double(&mut self) -> f64 {
+            const SPECIAL: &[f64] = &[
+                0.0,
+                -0.0,
+                1.5,
+                -2.25,
+                1e21,
+                1e-7,
+                123_456_789.012_345_68,
+                f64::MIN_POSITIVE,
+                5e-324,
+                f64::MAX,
+                f64::MIN,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            if self.below(2) == 0 {
+                SPECIAL[usize::try_from(self.below(SPECIAL.len() as u64)).unwrap_or(0)]
+            } else {
+                f64::from_bits((self.bits() << 11) | self.below(1 << 11))
+            }
+        }
+
+        fn value(&mut self, depth: u32) -> Option<AnyValue> {
+            let kinds = if depth == 0 { 7 } else { 9 };
+            let value = match self.below(kinds) {
+                0 => return None,
+                1 => any_value::Value::StringValue(self.string()),
+                2 => any_value::Value::BoolValue(self.below(2) == 0),
+                3 => any_value::Value::IntValue(match self.below(4) {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    _ => i64::from_ne_bytes((self.bits() << 11).to_ne_bytes()) >> self.below(64),
+                }),
+                4 => any_value::Value::DoubleValue(self.double()),
+                5 => any_value::Value::BytesValue(
+                    (0..self.below(7))
+                        .map(|_| u8::try_from(self.bits() & 0xff).unwrap_or(0))
+                        .collect(),
+                ),
+                6 => any_value::Value::StringValueStrindex(1),
+                7 => any_value::Value::ArrayValue(ArrayValue {
+                    values: (0..self.below(4))
+                        .filter_map(|_| self.value(depth - 1))
+                        .collect(),
+                }),
+                _ => any_value::Value::KvlistValue(KeyValueList {
+                    values: self.attributes(depth - 1),
+                }),
+            };
+            Some(AnyValue { value: Some(value) })
+        }
+
+        /// Attributes whose keys repeat often, so the last-value-wins rule is exercised.
+        fn attributes(&mut self, depth: u32) -> Vec<KeyValue> {
+            (0..self.below(7))
+                .map(|_| KeyValue {
+                    key: if self.below(3) == 0 {
+                        ["a", "b", "service.name"][usize::try_from(self.below(3)).unwrap_or(0)]
+                            .to_string()
+                    } else {
+                        self.string()
+                    },
+                    value: self.value(depth),
+                    key_strindex: 0,
+                })
+                .collect()
+        }
+    }
+
+    /// The JSON written straight from the attributes is byte-for-byte what serializing the
+    /// equivalent `serde_json::Value` writes, over seeded random attribute sets of every value
+    /// kind, nested, with repeated keys and every character JSON escapes.
+    #[test]
+    fn attribute_json_matches_serde_json_byte_for_byte() {
+        for seed in 0..20_000_u64 {
+            let mut rng = Lcg(seed);
+            let attributes = rng.attributes(3);
+            let written = AttributesJson::new(&attributes).to_string();
+            let reference = attributes_to_json(&attributes).to_string();
+            assert_eq!(written, reference, "seed {seed}: {attributes:?}");
+            serde_json::from_str::<JsonValue>(&written)
+                .unwrap_or_else(|e| panic!("seed {seed}: {written} is not JSON: {e}"));
+            let value = rng.value(3);
+            assert_eq!(
+                AnyValueJson(value.as_ref()).to_string(),
+                any_value_to_json(value.as_ref()).to_string(),
+                "seed {seed}: {value:?}"
+            );
+        }
     }
 
     #[test]

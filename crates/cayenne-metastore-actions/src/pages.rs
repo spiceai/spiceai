@@ -354,8 +354,8 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
     }
     entries(
         visit,
-        old.map(|o| &o.files),
-        &s.files,
+        old.map(|o| o.files.as_map()),
+        s.files.as_map(),
         |(snapshot, path)| item_key(t, 2, &[snapshot.as_bytes(), path.as_bytes()]),
         |(snapshot, _), file| {
             Action::new(Kind::AddFiles(p::AddFiles {
@@ -487,6 +487,7 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
                 id: id.clone(),
                 partition_key: row.partition_key.clone(),
                 payload: row.raw_payload.to_vec(),
+                encoding: row.encoding,
                 count: row.count,
                 seq: row.seq,
             }))

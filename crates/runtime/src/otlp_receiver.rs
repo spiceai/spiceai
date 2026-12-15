@@ -63,6 +63,12 @@ pub trait Signal: Send + Sync + 'static {
     /// The path of the gRPC service's `Export` method.
     const GRPC_EXPORT_PATH: &'static str;
 
+    /// Decodes an OTLP protobuf export of this signal, refusing a body of more than
+    /// `max_values` protobuf values (see [`MAX_PROTOBUF_VALUES`]). Runs on the blocking pool.
+    fn decode_protobuf(body: &[u8], max_values: usize) -> Result<Self::Request, String> {
+        decode_protobuf(body, max_values)
+    }
+
     /// Decodes an OTLP JSON export of this signal.
     fn decode_json(body: &[u8]) -> Result<Self::Request, String>;
 
@@ -116,6 +122,17 @@ impl Signal for LogsIngestService {
         opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::SERVICE_NAME;
     const GRPC_EXPORT_PATH: &'static str =
         "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+
+    /// A large export's log records decode in parallel (`otlp_logs_decode`) under the same bound
+    /// on protobuf values, to the request prost's own decode gives. An export the parallel decode
+    /// declines, including one it would read more values of than the bound, decodes
+    /// sequentially, which gives the error.
+    fn decode_protobuf(body: &[u8], max_values: usize) -> Result<Self::Request, String> {
+        match otlp_logs_decode::decode_parallel_within(body, max_values) {
+            Some(request) => Ok(request),
+            None => decode_protobuf(body, max_values),
+        }
+    }
 
     fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
         decode_json_as::<
@@ -553,7 +570,7 @@ impl Buf for BoundedReads<'_> {
 
 pub fn decode<S: Signal>(encoding_kind: Encoding, body: &[u8]) -> Result<S::Request, String> {
     match encoding_kind {
-        Encoding::Protobuf => decode_protobuf(body, MAX_PROTOBUF_VALUES),
+        Encoding::Protobuf => S::decode_protobuf(body, MAX_PROTOBUF_VALUES),
         Encoding::Json => S::decode_json(body),
     }
 }
@@ -1211,6 +1228,66 @@ mod tests {
                 decode_protobuf::<ExportLogsServiceRequest>(&body, max).expect_err("invalid");
             assert!(error.starts_with("Invalid OTLP protobuf body"), "{error}");
         }
+    }
+
+    /// A logs export large enough for the parallel decode is held to the same cap on protobuf
+    /// values as a sequential decode: decoded as prost decodes it at exactly the values a
+    /// sequential decode reads, and refused one value short of them.
+    #[test]
+    fn a_parallel_logs_decode_is_held_to_the_value_cap() {
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+
+        let records = u64::try_from(otlp_logs_decode::PARALLEL_MIN_RECORDS).expect("fits");
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: (0..records)
+                        .map(|record| LogRecord {
+                            time_unix_nano: record,
+                            severity_text: format!("severity {record}"),
+                            ..LogRecord::default()
+                        })
+                        .collect(),
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            }],
+        };
+        let body = request.encode_to_vec();
+
+        // The fewest values a sequential decode of the body reads.
+        let (mut low, mut high) = (0, body.len() * 2);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if decode_protobuf::<ExportLogsServiceRequest>(&body, middle).is_ok() {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        let needed = low;
+        assert!(
+            otlp_logs_decode::decode_parallel_within(
+                &body,
+                needed + otlp_logs_decode::MAX_TASKS_PER_EXPORT * otlp_logs_decode::BUDGET_CLAIM
+            )
+            .is_some(),
+            "the export decodes in parallel"
+        );
+
+        assert_eq!(
+            LogsIngestService::decode_protobuf(&body, needed).expect("at the cap"),
+            request
+        );
+        let error = LogsIngestService::decode_protobuf(&body, needed - 1).expect_err("over");
+        assert!(
+            error.contains(&format!("more than {} protobuf values", needed - 1)),
+            "{error}"
+        );
+        assert!(
+            otlp_logs_decode::decode_parallel_within(&body, needed - 1).is_none(),
+            "the parallel decode reads no more values than the cap"
+        );
     }
 
     #[test]

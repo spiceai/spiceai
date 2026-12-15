@@ -23,6 +23,10 @@ spicepod.yaml
 
 target/
 
+# warm-tier-bench data and results (tools/warm-tier-bench)
+warm-tier-bench-data/
+warm-tier-bench-results/
+
 # Debug binaries
 __debug_bin
 

@@ -54,6 +54,17 @@ pub(crate) fn add_files(
                     .map(|recorded| proto::RecordedStats {
                         blob: recorded.blob.clone(),
                         schema: recorded.schema,
+                        dictionary_columns: recorded.dictionary_columns.as_deref().map(|columns| {
+                            proto::DictionaryColumns {
+                                columns: columns
+                                    .iter()
+                                    .map(|column| proto::DictionaryColumn {
+                                        name: column.name.clone(),
+                                        max_values: column.max_values,
+                                    })
+                                    .collect(),
+                            }
+                        }),
                     }),
                 partition: f
                     .partition_values
@@ -229,6 +240,7 @@ pub(crate) fn add_inlined(table_id: &str, data: &InlinedData, id: &str, seq: i64
         id: id.to_string(),
         partition_key: data.partition_key.clone(),
         payload: data.data_ipc.clone(),
+        encoding: data.encoding.to_recorded(),
         count: data.record_count,
         seq,
         created_at: String::new(),

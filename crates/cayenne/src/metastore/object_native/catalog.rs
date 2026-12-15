@@ -804,6 +804,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
         self.for_table(table_id)
             .commit_inlined_mutation(
@@ -812,6 +813,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 deleted_inlined_ids,
                 data,
                 assigned_sequence,
+                delete_files,
             )
             .await
     }
@@ -822,6 +824,15 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     fn keeps_retirement_record(&self) -> bool {
         true
+    }
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        self.for_table(table_id)
+            .committed_files_below(table_id, snapshot_id, size)
     }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         self.for_table(table_id).retired_files(table_id).await

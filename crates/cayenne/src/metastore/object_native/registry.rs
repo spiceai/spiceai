@@ -178,6 +178,9 @@ pub struct CacheableFiles {
     pub data: Vec<CommittedFile>,
     /// Every deletion vector.
     pub deletions: Vec<CommittedFile>,
+    /// The keys of data files recorded for a snapshot no scan reads yet, such
+    /// as a compaction's output before the table switches to it.
+    pub unpublished: Vec<String>,
     /// The keys of files that left the live set and are not deleted yet.
     pub retired: Vec<String>,
 }

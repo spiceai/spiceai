@@ -43,6 +43,10 @@ class FlaggedTest(unittest.TestCase):
     def test_multi_line_call(self):
         self.assertEqual(self.flagged(DF + "fn f(n: &str) {\n    col(\n        n,\n    );\n}\n"), [3])
 
+    def test_message_puts_a_multi_line_argument_on_one_line(self):
+        text = DF + "fn f(a: &str, b: &str) {\n    col(\n        a\n            .to_string()\n            + b,\n    );\n}\n"
+        self.assertEqual(guard.findings(text), [(3, "col(a .to_string() + b)")])
+
     def test_call_after_url_literal_on_same_line(self):
         self.assertEqual(self.flagged(DF + 'fn f(n: &str) { let u = "s3://b"; col(n); }\n'), [2])
 

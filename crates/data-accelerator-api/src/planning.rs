@@ -24,6 +24,32 @@ use datafusion_dml::MergeParams;
 pub type TableProviderPredicate =
     std::sync::Arc<dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync>;
 
+/// A table whose scans read an acceleration in its place: the runtime's
+/// accelerated table, which the engine's rules cannot name.
+pub trait AccelerationRead: Send + Sync {
+    /// The acceleration a scan planned now reads in this table's place, when
+    /// that scan returns exactly the acceleration's rows: the acceleration has
+    /// loaded, is not a cache, and answers an empty result itself rather than
+    /// asking the source. `None` while a scan may read or fall back to the
+    /// source.
+    fn acceleration_read_in_place(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn datafusion::catalog::TableProvider>>;
+
+    /// The schema this table's scan of the columns `projection` selects
+    /// returns, which a plan reading the acceleration is cast to.
+    fn scan_output_schema(&self, projection: &[usize]) -> arrow_schema::SchemaRef;
+}
+
+/// The [`AccelerationRead`] a scan of a table provider reads through, peeling
+/// the runtime's own wrapper layers that change no row, column or type; handed
+/// to the engine's logical rules.
+pub type AccelerationReadLookup = std::sync::Arc<
+    dyn for<'a> Fn(&'a dyn datafusion::catalog::TableProvider) -> Option<&'a dyn AccelerationRead>
+        + Send
+        + Sync,
+>;
+
 /// Sizing inputs for the engine's optimizer configuration, from the runtime's
 /// query settings and memory limit.
 #[derive(Clone, Copy, Debug)]

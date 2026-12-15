@@ -424,6 +424,7 @@ pub(super) fn rewrite_inline(
                 table_id: table_id.to_string(),
                 id: entry.inlined_id.clone(),
                 payload: entry.data_ipc.clone(),
+                encoding: entry.encoding.to_recorded(),
                 count: entry.record_count,
                 require_present,
             },

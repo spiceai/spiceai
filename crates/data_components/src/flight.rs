@@ -31,6 +31,7 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{Expr, TableProviderFilterPushDown},
+    optimizer::AnalyzerRule,
     physical_expr::EquivalenceProperties,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -103,6 +104,11 @@ pub enum Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// The analyzer rules a sidecar runs on a plan it federates to another Spice
+/// runtime as Substrait, before checking and encoding it: the rules that settle
+/// the plan's types, which the runtime runs only after federation.
+pub type SubstraitCoercion = Arc<[Arc<dyn AnalyzerRule + Send + Sync>]>;
+
 #[derive(Clone)]
 pub struct FlightFactory {
     name: &'static str,
@@ -110,7 +116,7 @@ pub struct FlightFactory {
     dialect: Arc<dyn Dialect>,
     extra_compute_context: Option<Arc<str>>,
     function_support: Option<FunctionSupport>,
-    substrait: bool,
+    substrait: Option<SubstraitCoercion>,
 }
 
 impl std::fmt::Debug for FlightFactory {
@@ -132,7 +138,7 @@ impl FlightFactory {
             dialect,
             extra_compute_context: None,
             function_support: None,
-            substrait: false,
+            substrait: None,
         }
     }
 
@@ -141,10 +147,11 @@ impl FlightFactory {
         self.client.clone()
     }
 
-    /// Use plan federation for reads from another Spice runtime.
+    /// Use plan federation for reads from another Spice runtime, settling each
+    /// federated plan's types with `coercion` before it is checked and encoded.
     #[must_use]
-    pub fn with_substrait(mut self, substrait: bool) -> Self {
-        self.substrait = substrait;
+    pub fn with_substrait(mut self, coercion: SubstraitCoercion) -> Self {
+        self.substrait = Some(coercion);
         self
     }
 
@@ -182,11 +189,11 @@ impl FlightFactory {
             )
             .await?
             .with_function_support(self.function_support.clone())
-            .with_substrait(self.substrait),
+            .with_substrait(self.substrait.clone()),
         );
 
-        let table_provider = if self.substrait {
-            Arc::new(substrait::federated_provider(table_provider))
+        let table_provider = if let Some(coercion) = self.substrait.clone() {
+            Arc::new(substrait::federated_provider(table_provider, coercion))
         } else {
             Arc::new(table_provider.create_federated_table_provider())
         };
@@ -232,7 +239,8 @@ pub struct FlightTable {
     /// as `json_get_str`) are evaluated locally instead of pushed into the SQL
     /// sent to the Flight server. See issue #10703.
     function_support: Option<FunctionSupport>,
-    substrait: bool,
+    /// Set when reads go to another Spice runtime as Substrait plans.
+    substrait: Option<SubstraitCoercion>,
 }
 
 impl std::fmt::Debug for FlightTable {
@@ -274,7 +282,7 @@ impl FlightTable {
             dialect,
             table_reference,
             function_support: None,
-            substrait: false,
+            substrait: None,
         })
     }
 
@@ -302,7 +310,7 @@ impl FlightTable {
             dialect,
             table_reference,
             function_support: None,
-            substrait: false,
+            substrait: None,
         }
     }
 
@@ -313,7 +321,7 @@ impl FlightTable {
         self
     }
 
-    fn with_substrait(mut self, substrait: bool) -> Self {
+    fn with_substrait(mut self, substrait: Option<SubstraitCoercion>) -> Self {
         self.substrait = substrait;
         self
     }
@@ -426,7 +434,7 @@ impl TableProvider for FlightTable {
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        if self.substrait {
+        if self.substrait.is_some() {
             // Unsupported expressions remain local. Federation handles supported
             // filters as part of a typed logical plan, including fallback scans.
             return Ok(vec![
@@ -434,8 +442,18 @@ impl TableProvider for FlightTable {
                 filters.len()
             ]);
         }
+        // A filter is written into the remote query only when the remote can
+        // evaluate every function in it, as the federated plan check requires.
+        // No scope is given: a check that needs an operand's type then refuses
+        // the call, which keeps the filter local.
         let mut filter_push_down = vec![];
         for filter in filters {
+            if let Some(function_support) = &self.function_support
+                && !function_support.supports(filter, None)
+            {
+                filter_push_down.push(TableProviderFilterPushDown::Unsupported);
+                continue;
+            }
             match to_sql_preserving_precedence(filter) {
                 Ok(_) => {
                     // Keep remote filtering for performance, but mark it inexact so
@@ -456,7 +474,7 @@ impl TableProvider for FlightTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if self.substrait {
+        if self.substrait.is_some() {
             return substrait::scan(self, projection, filters, limit);
         }
         return self.create_physical_plan(projection, &self.schema(), filters, limit);

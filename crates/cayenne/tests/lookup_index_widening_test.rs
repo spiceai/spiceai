@@ -83,24 +83,29 @@ async fn open(
     .await
 }
 
-/// The integer keys a user's data could hold: the extremes, zero and its
-/// neighbours, values repeated across many rows, scattered values, and NULLs.
+/// The keys picked by hand for the data: the extremes, zero and its
+/// neighbours, and a few more, among them 16,777,217, the first integer `f32`
+/// cannot hold. Every one is probed.
+const PICKED_KEYS: [i32; 12] = [
+    i32::MIN,
+    i32::MIN + 1,
+    -1_000_000,
+    -1,
+    0,
+    1,
+    7,
+    42,
+    16_777_217,
+    1_000_000,
+    i32::MAX - 1,
+    i32::MAX,
+];
+
+/// The integer keys a user's data could hold: the hand-picked ones, values
+/// repeated across many rows, scattered values, and NULLs.
 fn integer_keys() -> Vec<Option<i32>> {
-    let mut keys = vec![
-        Some(i32::MIN),
-        Some(i32::MIN + 1),
-        Some(-1_000_000),
-        Some(-1),
-        Some(0),
-        Some(1),
-        Some(7),
-        Some(42),
-        Some(16_777_217),
-        Some(1_000_000),
-        Some(i32::MAX - 1),
-        Some(i32::MAX),
-        None,
-    ];
+    let mut keys: Vec<Option<i32>> = PICKED_KEYS.iter().copied().map(Some).collect();
+    keys.push(None);
     let mut rng = SplitMix64(7);
     for i in 0..6_000 {
         keys.push(match i % 4 {
@@ -271,11 +276,15 @@ fn integer_probes(keys: &[Option<i32>]) -> Vec<String> {
     let mut distinct: Vec<i32> = keys.iter().flatten().copied().collect();
     distinct.sort_unstable();
     distinct.dedup();
-    // Every extreme and small value, and a sample of the scattered ones.
+    // Every hand-picked value, every tenth of the repeated small values
+    // (-50..=50, ends included), and a sample of the scattered ones. The
+    // repeated small values are one class of key, and each probe is up to 18
+    // queries per stage (two literals, three forms, three tables), so probing
+    // all hundred of them adds time but no class of value.
     let mut probes: Vec<i32> = distinct
         .iter()
         .copied()
-        .filter(|v| v.unsigned_abs() <= 1_000_000 || v.unsigned_abs() >= (i32::MAX as u32) - 1)
+        .filter(|v| PICKED_KEYS.contains(v) || (v.unsigned_abs() <= 50 && v % 10 == 0))
         .collect();
     probes.extend(distinct.iter().step_by(97).copied());
     probes.extend([2, -7_777_777, 13, 16_777_216]);

@@ -62,6 +62,11 @@ pub mod catalog_provider;
 pub mod cayenne_catalog;
 pub mod ddl;
 pub mod hll;
+/// The stored form of an inline entry's rows. Public for the crate's integration
+/// tests, which read stored entries back; not a stable API.
+#[doc(hidden)]
+pub mod inline_payload;
+pub mod json_shred;
 pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
@@ -78,6 +83,15 @@ pub mod metastore_layout;
 #[doc(hidden)]
 pub mod __bench_clustering {
     pub use crate::provider::clustering::cluster_keys;
+}
+
+/// The write strategies Cayenne encodes its files with, re-exported for benchmarks only. Not a
+/// stable API.
+#[doc(hidden)]
+pub mod __bench_write_strategy {
+    pub use crate::provider::delta_encoding::{
+        AUTO_LIGHT_LEVEL, FULL_LEVEL, full_strategy_builder_for, write_strategy_for,
+    };
 }
 
 /// In-memory segment statistics pruning, re-exported for benchmarks only. Not a stable API.
@@ -110,6 +124,20 @@ pub(crate) mod resource_starvation;
 pub mod lookup_index {
     pub use crate::provider::IndexPersistence;
     pub use crate::provider::lookup_index::{LookupIndexCounters, LookupIndexVerification};
+}
+
+/// Predicate cache accounting, so a check can prove a scan answered an
+/// expensive conjunct from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod predicate_cache {
+    pub use crate::provider::predicate_cache::PredicateCacheCounters;
+}
+
+/// Per-file aggregate cache accounting, so a check can prove a query answered
+/// data files from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod file_aggregate_cache {
+    pub use crate::provider::file_aggregate_cache::FileAggregateCacheCounters;
 }
 
 /// Per-file scan statistics accounting, so a check can prove concurrent cold

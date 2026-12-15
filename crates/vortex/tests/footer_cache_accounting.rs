@@ -101,7 +101,9 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 const FILES: usize = 8;
-const ROWS_PER_CHUNK: usize = 2_048;
+/// A footer's size depends on its columns and chunks far more than on the rows
+/// in a chunk, so small chunks measure nearly the same footers, faster.
+const ROWS_PER_CHUNK: usize = 512;
 const CHUNKS: usize = 4;
 
 /// Which columns a file carries. The per-column cost of a footer depends on

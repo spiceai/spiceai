@@ -167,9 +167,16 @@ fn splitmix64(mut x: u64) -> u64 {
 
 #[derive(Debug, Clone, Parser)]
 pub struct ScenarioArgs {
-    /// Spice OTLP gRPC endpoint (`host:port` or `http(s)://host:port`).
-    #[arg(long, env = "SPICE_FLIGHT_ENDPOINT", default_value = "127.0.0.1:50051")]
-    pub flight_endpoint: String,
+    /// Spice OTLP gRPC endpoints (`host:port` or `http(s)://host:port`), comma-separated. Ingest
+    /// workers and the offered rate are split evenly across the endpoints; freshness probes write
+    /// to the first one.
+    #[arg(
+        long,
+        env = "SPICE_FLIGHT_ENDPOINT",
+        value_delimiter = ',',
+        default_value = "127.0.0.1:50051"
+    )]
+    pub flight_endpoint: Vec<String>,
 
     /// Spice HTTP endpoint URL.
     #[arg(
@@ -239,11 +246,11 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = 48.0)]
     pub unit_memory_gib: f64,
 
-    /// Concurrent OTLP gRPC ingest workers.
+    /// Concurrent OTLP gRPC ingest workers, rounded up to a multiple of the endpoint count.
     #[arg(long, default_value_t = 16)]
     pub ingest_workers: usize,
 
-    /// Pooled OTLP gRPC HTTP/2 channels.
+    /// Pooled OTLP gRPC HTTP/2 channels per flight endpoint.
     #[arg(long, default_value_t = 4)]
     pub grpc_conns: usize,
 
@@ -374,6 +381,7 @@ struct RampStepResult {
     offered_mib_per_sec: f64,
     achieved_mib_per_sec: f64,
     tb_per_day_per_unit: f64,
+    tb_per_day_total: f64,
     ingest_requests: u64,
     ingest_errors: u64,
     ingest_p99_ms: Option<f64>,
@@ -435,6 +443,7 @@ struct Headline {
     soak_offered_mib_per_sec: f64,
     soak_achieved_mib_per_sec: f64,
     tb_per_day_per_unit: f64,
+    tb_per_day_total: f64,
     mb_per_sec_per_core: f64,
     soak_rows: u64,
     soak_raw_bytes: u64,
@@ -456,6 +465,19 @@ struct Headline {
     ramp_steps: Vec<RampStepResult>,
     families: BTreeMap<String, FamilySummary>,
     queries: BTreeMap<String, QuerySummary>,
+    endpoints: Vec<EndpointSummary>,
+}
+
+/// Ingest totals for one flight endpoint over the whole run (ramp and soak). `rows` and
+/// `raw_bytes` count acknowledged exports only.
+#[derive(Debug, Clone, Serialize)]
+struct EndpointSummary {
+    endpoint: String,
+    ingest_workers: usize,
+    rows: u64,
+    raw_bytes: u64,
+    ingest_requests: u64,
+    ingest_errors: u64,
 }
 
 #[expect(
@@ -531,9 +553,10 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
         String::new()
     };
     eprintln!(
-        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core) | query_errors={} ingest_errors={} cache_hits={} cross_tenant_leaks={}{status_suffix}",
+        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core), {:.1} GB/day total | query_errors={} ingest_errors={} cache_hits={} cross_tenant_leaks={}{status_suffix}",
         headline.tb_per_day_per_unit * 1000.0,
         headline.mb_per_sec_per_core,
+        headline.tb_per_day_total * 1000.0,
         headline.query_errors,
         headline.ingest_errors,
         headline.query_cache_hits,
@@ -953,8 +976,7 @@ struct MetricsRegistry {
     unit_cores: f64,
     multi_tenant: bool,
     state: Mutex<MetricsState>,
-    ingest_hist_ramp: Histogram,
-    ingest_hist_soak: Histogram,
+    ingest: Vec<EndpointIngest>,
     freshness_hist_ramp: Histogram,
     freshness_hist_soak: Histogram,
     query_hists: BTreeMap<(&'static str, &'static str), Histogram>,
@@ -966,14 +988,12 @@ struct MetricsState {
     offered_mib_per_sec: f64,
     achieved_mib_per_sec: f64,
     tb_per_day_per_unit: f64,
+    tb_per_day_total: f64,
     soak_tb_per_day: f64,
+    soak_tb_per_day_total: f64,
     mb_per_sec_per_core: f64,
     has_soak_tb: bool,
     soak_cancelled: bool,
-    raw_bytes: PhaseCounters,
-    rows: PhaseCounters,
-    ingest_ok: PhaseCounters,
-    ingest_err: PhaseCounters,
     query_ok: PhaseCounters,
     query_err: PhaseCounters,
     query_cache: PhaseCounters,
@@ -1004,6 +1024,44 @@ impl PhaseCounters {
             self.ramp
         }
     }
+
+    fn total(self) -> u64 {
+        self.ramp.saturating_add(self.soak)
+    }
+}
+
+struct EndpointIngest {
+    endpoint: String,
+    counts: Mutex<IngestCounts>,
+    hist_ramp: Histogram,
+    hist_soak: Histogram,
+}
+
+#[derive(Default, Clone, Copy)]
+struct IngestCounts {
+    raw_bytes: PhaseCounters,
+    rows: PhaseCounters,
+    ok: PhaseCounters,
+    err: PhaseCounters,
+}
+
+impl EndpointIngest {
+    fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            counts: Mutex::new(IngestCounts::default()),
+            hist_ramp: Histogram::new(100_000),
+            hist_soak: Histogram::new(200_000),
+        }
+    }
+
+    fn counts(&self) -> IngestCounts {
+        *lock_unpoisoned(&self.counts)
+    }
+
+    fn attrs(&self) -> Vec<KeyValue> {
+        vec![kv_str("endpoint", &self.endpoint)]
+    }
 }
 
 impl MetricsRegistry {
@@ -1012,6 +1070,7 @@ impl MetricsRegistry {
         units: f64,
         unit_cores: f64,
         multi_tenant: bool,
+        endpoints: &[String],
     ) -> Self {
         let mut query_hists = BTreeMap::new();
         for phase in ["ramp", "soak"] {
@@ -1032,14 +1091,12 @@ impl MetricsRegistry {
                 offered_mib_per_sec: 0.0,
                 achieved_mib_per_sec: 0.0,
                 tb_per_day_per_unit: 0.0,
+                tb_per_day_total: 0.0,
                 soak_tb_per_day: 0.0,
+                soak_tb_per_day_total: 0.0,
                 mb_per_sec_per_core: 0.0,
                 has_soak_tb: false,
                 soak_cancelled: false,
-                raw_bytes: PhaseCounters::default(),
-                rows: PhaseCounters::default(),
-                ingest_ok: PhaseCounters::default(),
-                ingest_err: PhaseCounters::default(),
                 query_ok: PhaseCounters::default(),
                 query_err: PhaseCounters::default(),
                 query_cache: PhaseCounters::default(),
@@ -1047,8 +1104,10 @@ impl MetricsRegistry {
                 cross_tenant_leaks: PhaseCounters::default(),
                 freshness_err: PhaseCounters::default(),
             }),
-            ingest_hist_ramp: Histogram::new(100_000),
-            ingest_hist_soak: Histogram::new(200_000),
+            ingest: endpoints
+                .iter()
+                .map(|ep| EndpointIngest::new(ep.clone()))
+                .collect(),
             freshness_hist_ramp: Histogram::new(50_000),
             freshness_hist_soak: Histogram::new(50_000),
             query_hists,
@@ -1075,28 +1134,39 @@ impl MetricsRegistry {
         st.achieved_mib_per_sec = achieved_mib;
         let raw_bps = achieved_mib * 1024.0 * 1024.0;
         st.tb_per_day_per_unit = (raw_bps * 86_400.0) / 1e12 / self.units;
+        st.tb_per_day_total = st.tb_per_day_per_unit * self.units;
         st.mb_per_sec_per_core = (raw_bps / 1e6) / (self.units * self.unit_cores);
         if mark_soak_headline {
             st.soak_tb_per_day = st.tb_per_day_per_unit;
+            st.soak_tb_per_day_total = st.tb_per_day_total;
             st.has_soak_tb = true;
         }
     }
 
-    fn record_ingest(&self, phase: &str, rows: u64, raw_bytes: u64, dur_ms: f64, ok: bool) {
+    fn record_ingest(
+        &self,
+        endpoint: usize,
+        phase: &str,
+        rows: u64,
+        raw_bytes: u64,
+        dur_ms: f64,
+        ok: bool,
+    ) {
+        let ep = &self.ingest[endpoint];
         {
-            let mut st = lock_unpoisoned(&self.state);
+            let mut c = lock_unpoisoned(&ep.counts);
             if !ok {
-                st.ingest_err.add(phase, 1);
+                c.err.add(phase, 1);
                 return;
             }
-            st.ingest_ok.add(phase, 1);
-            st.rows.add(phase, rows);
-            st.raw_bytes.add(phase, raw_bytes);
+            c.ok.add(phase, 1);
+            c.rows.add(phase, rows);
+            c.raw_bytes.add(phase, raw_bytes);
         }
         if phase == "soak" {
-            self.ingest_hist_soak.observe(dur_ms);
+            ep.hist_soak.observe(dur_ms);
         } else {
-            self.ingest_hist_ramp.observe(dur_ms);
+            ep.hist_ramp.observe(dur_ms);
         }
     }
 
@@ -1148,13 +1218,12 @@ impl MetricsRegistry {
             offered,
             achieved,
             tb_day,
+            tb_day_total,
             soak_tb,
+            soak_tb_total,
             has_soak_tb,
             soak_cancelled,
             mb_core,
-            raw_bytes,
-            rows,
-            in_err,
             q_err,
             q_cache,
             q_drop,
@@ -1168,13 +1237,12 @@ impl MetricsRegistry {
                 st.offered_mib_per_sec,
                 st.achieved_mib_per_sec,
                 st.tb_per_day_per_unit,
+                st.tb_per_day_total,
                 st.soak_tb_per_day,
+                st.soak_tb_per_day_total,
                 st.has_soak_tb,
                 st.soak_cancelled,
                 st.mb_per_sec_per_core,
-                st.raw_bytes,
-                st.rows,
-                st.ingest_err,
                 st.query_err,
                 st.query_cache,
                 st.query_dropped,
@@ -1184,10 +1252,31 @@ impl MetricsRegistry {
         };
 
         let phase_attr = vec![kv_str("phase", phase)];
-        let in_hists = [
-            ("ramp", self.ingest_hist_ramp.snapshot()),
-            ("soak", self.ingest_hist_soak.snapshot()),
-        ];
+        let in_counts: Vec<(Vec<KeyValue>, IngestCounts)> = self
+            .ingest
+            .iter()
+            .map(|ep| (ep.attrs(), ep.counts()))
+            .collect();
+        let in_series =
+            |pick: fn(&IngestCounts) -> PhaseCounters| -> Vec<(Vec<KeyValue>, PhaseCounters)> {
+                in_counts
+                    .iter()
+                    .map(|(attrs, c)| (attrs.clone(), pick(c)))
+                    .collect()
+            };
+        let in_hists: Vec<(Vec<KeyValue>, PhaseHistograms)> = self
+            .ingest
+            .iter()
+            .map(|ep| {
+                (
+                    ep.attrs(),
+                    [
+                        ("ramp", ep.hist_ramp.snapshot()),
+                        ("soak", ep.hist_soak.snapshot()),
+                    ],
+                )
+            })
+            .collect();
         let f_hists = [
             ("ramp", self.freshness_hist_ramp.snapshot()),
             ("soak", self.freshness_hist_soak.snapshot()),
@@ -1197,6 +1286,12 @@ impl MetricsRegistry {
             gauge_metric(
                 "log_ingest_query_tb_per_day_per_unit",
                 tb_day,
+                now_ns,
+                phase_attr.clone(),
+            ),
+            gauge_metric(
+                "log_ingest_query_tb_per_day_total",
+                tb_day_total,
                 now_ns,
                 phase_attr.clone(),
             ),
@@ -1219,21 +1314,21 @@ impl MetricsRegistry {
                 phase_attr,
             ),
             gauge_metric("log_ingest_query_phase", phase_num, now_ns, Vec::new()),
-            sum_phase_metric(
+            sum_phase_series_metric(
                 "log_ingest_query_raw_bytes_total",
-                raw_bytes,
+                &in_series(|c| c.raw_bytes),
                 self.start_time_ns,
                 now_ns,
             ),
-            sum_phase_metric(
+            sum_phase_series_metric(
                 "log_ingest_query_rows_total",
-                rows,
+                &in_series(|c| c.rows),
                 self.start_time_ns,
                 now_ns,
             ),
-            sum_phase_metric(
+            sum_phase_series_metric(
                 "log_ingest_query_ingest_errors_total",
-                in_err,
+                &in_series(|c| c.err),
                 self.start_time_ns,
                 now_ns,
             ),
@@ -1261,7 +1356,7 @@ impl MetricsRegistry {
                 self.start_time_ns,
                 now_ns,
             ),
-            hist_phase_metric(
+            hist_phase_series_metric(
                 "log_ingest_query_ingest_duration_ms",
                 &in_hists,
                 self.start_time_ns,
@@ -1299,6 +1394,12 @@ impl MetricsRegistry {
             metrics.push(gauge_metric(
                 "log_ingest_query_soak_tb_per_day_per_unit",
                 soak_tb,
+                now_ns,
+                vec![kv_str("cancelled", cancelled_str)],
+            ));
+            metrics.push(gauge_metric(
+                "log_ingest_query_soak_tb_per_day_total",
+                soak_tb_total,
                 now_ns,
                 vec![kv_str("cancelled", cancelled_str)],
             ));
@@ -1380,16 +1481,33 @@ fn gauge_metric(name: &str, val: f64, now_ns: u64, attrs: Vec<KeyValue>) -> Metr
 }
 
 fn sum_phase_metric(name: &str, counts: PhaseCounters, start_ns: u64, now_ns: u64) -> Metric {
-    let data_points = ["ramp", "soak"]
-        .into_iter()
-        .map(|phase| NumberDataPoint {
-            attributes: vec![kv_str("phase", phase)],
-            start_time_unix_nano: start_ns,
-            time_unix_nano: now_ns,
-            value: Some(number_data_point::Value::AsInt(
-                i64::try_from(counts.get(phase)).unwrap_or(i64::MAX),
-            )),
-            ..NumberDataPoint::default()
+    sum_phase_series_metric(name, &[(Vec::new(), counts)], start_ns, now_ns)
+}
+
+/// Cumulative sum with one data point per phase for each series, labeled `phase` plus the
+/// series attributes.
+fn sum_phase_series_metric(
+    name: &str,
+    series: &[(Vec<KeyValue>, PhaseCounters)],
+    start_ns: u64,
+    now_ns: u64,
+) -> Metric {
+    let data_points = series
+        .iter()
+        .flat_map(|(attrs, counts)| {
+            ["ramp", "soak"].into_iter().map(move |phase| {
+                let mut attributes = vec![kv_str("phase", phase)];
+                attributes.extend(attrs.iter().cloned());
+                NumberDataPoint {
+                    attributes,
+                    start_time_unix_nano: start_ns,
+                    time_unix_nano: now_ns,
+                    value: Some(number_data_point::Value::AsInt(
+                        i64::try_from(counts.get(phase)).unwrap_or(i64::MAX),
+                    )),
+                    ..NumberDataPoint::default()
+                }
+            })
         })
         .collect();
     Metric {
@@ -1403,23 +1521,36 @@ fn sum_phase_metric(name: &str, counts: PhaseCounters, start_ns: u64, now_ns: u6
     }
 }
 
-fn hist_phase_metric(
+/// Ramp and soak snapshots of one latency histogram.
+type PhaseHistograms = [(&'static str, HistogramSnapshot); 2];
+
+fn hist_phase_metric(name: &str, by_phase: &PhaseHistograms, start_ns: u64, now_ns: u64) -> Metric {
+    hist_phase_series_metric(name, &[(Vec::new(), by_phase.clone())], start_ns, now_ns)
+}
+
+fn hist_phase_series_metric(
     name: &str,
-    by_phase: &[(&str, HistogramSnapshot); 2],
+    series: &[(Vec<KeyValue>, PhaseHistograms)],
     start_ns: u64,
     now_ns: u64,
 ) -> Metric {
-    let data_points = by_phase
+    let data_points = series
         .iter()
-        .map(|(phase, snap)| HistogramDataPoint {
-            attributes: vec![kv_str("phase", phase)],
-            start_time_unix_nano: start_ns,
-            time_unix_nano: now_ns,
-            count: snap.count,
-            sum: Some(snap.sum),
-            explicit_bounds: LATENCY_BOUNDS_MS.to_vec(),
-            bucket_counts: snap.buckets.clone(),
-            ..HistogramDataPoint::default()
+        .flat_map(|(attrs, by_phase)| {
+            by_phase.iter().map(move |(phase, snap)| {
+                let mut attributes = vec![kv_str("phase", phase)];
+                attributes.extend(attrs.iter().cloned());
+                HistogramDataPoint {
+                    attributes,
+                    start_time_unix_nano: start_ns,
+                    time_unix_nano: now_ns,
+                    count: snap.count,
+                    sum: Some(snap.sum),
+                    explicit_bounds: LATENCY_BOUNDS_MS.to_vec(),
+                    bucket_counts: snap.buckets.clone(),
+                    ..HistogramDataPoint::default()
+                }
+            })
         })
         .collect();
     Metric {
@@ -1809,14 +1940,38 @@ async fn run_benchmark(
     ring: &Arc<ScenarioCorpusRing>,
     cancel: Arc<CancelToken>,
 ) -> Result<Headline> {
+    let endpoints: Vec<String> = cfg
+        .args
+        .flight_endpoint
+        .iter()
+        .map(|ep| ep.trim())
+        .filter(|ep| !ep.is_empty())
+        .map(str::to_string)
+        .collect();
+    anyhow::ensure!(
+        !endpoints.is_empty(),
+        "--flight-endpoint needs at least one endpoint"
+    );
     let n_conns = cfg.args.grpc_conns.max(1);
-    let grpc_uri = normalize_grpc_endpoint(&cfg.args.flight_endpoint);
-    let mut channels = Vec::with_capacity(n_conns);
-    for _ in 0..n_conns {
-        let ep = Endpoint::from_shared(grpc_uri.clone())
-            .with_context(|| format!("Invalid flight endpoint '{grpc_uri}'"))?
-            .connect_timeout(Duration::from_secs(10));
-        channels.push(ep.connect_lazy());
+    let mut channels: Vec<Vec<Channel>> = Vec::with_capacity(endpoints.len());
+    for endpoint in &endpoints {
+        let grpc_uri = normalize_grpc_endpoint(endpoint);
+        let mut conns = Vec::with_capacity(n_conns);
+        for _ in 0..n_conns {
+            let ep = Endpoint::from_shared(grpc_uri.clone())
+                .with_context(|| format!("Invalid flight endpoint '{grpc_uri}'"))?
+                .connect_timeout(Duration::from_secs(10));
+            conns.push(ep.connect_lazy());
+        }
+        channels.push(conns);
+    }
+    let workers_per_endpoint = cfg.args.ingest_workers.max(1).div_ceil(endpoints.len());
+    let n_workers = workers_per_endpoint * endpoints.len();
+    if endpoints.len() > 1 {
+        eprintln!(
+            "ingest: {n_workers} workers, {workers_per_endpoint} per endpoint across {} endpoints, {n_conns} channels each",
+            endpoints.len()
+        );
     }
 
     let sql_client = reqwest::Client::builder()
@@ -1851,11 +2006,28 @@ async fn run_benchmark(
         cfg.args.units,
         cfg.args.unit_cores,
         cfg.tenant_pool.is_some(),
+        &endpoints,
     ));
 
     let work_cancel = Arc::new(CancelToken::new());
     let active_win = Arc::new(ActiveWindow::new());
-    let limiter = Arc::new(ByteRateLimiter::new(cfg.ramp_steps_mib[0]));
+    // Each endpoint gets its own limiter at an equal share of the offered rate, so a slower
+    // endpoint's workers do not lose tokens to the others.
+    #[expect(clippy::cast_precision_loss, reason = "endpoint count fits in f64")]
+    let endpoint_rate_share = 1.0 / endpoints.len() as f64;
+    let limiters: Vec<Arc<ByteRateLimiter>> = endpoints
+        .iter()
+        .map(|_| {
+            Arc::new(ByteRateLimiter::new(
+                cfg.ramp_steps_mib[0] * endpoint_rate_share,
+            ))
+        })
+        .collect();
+    let set_offered_rate = |total_mib: f64| {
+        for limiter in &limiters {
+            limiter.set_rate_mib(total_mib * endpoint_rate_share);
+        }
+    };
     let frame_cursor = Arc::new(AtomicU64::new(0));
     let total_ack_bytes = Arc::new(AtomicU64::new(0));
     let logged_ingest_err = Arc::new(AtomicU64::new(0));
@@ -1873,10 +2045,11 @@ async fn run_benchmark(
         })
         .transpose()?;
 
-    for i in 0..cfg.args.ingest_workers.max(1) {
-        let ch = channels[i % channels.len()].clone();
+    for i in 0..n_workers {
+        let (endpoint_idx, conn_idx) = ingest_worker_slot(i, endpoints.len(), n_conns);
+        let ch = channels[endpoint_idx][conn_idx].clone();
         let ring = Arc::clone(ring);
-        let limiter = Arc::clone(&limiter);
+        let limiter = Arc::clone(&limiters[endpoint_idx]);
         let work_cancel = Arc::clone(&work_cancel);
         let metrics = Arc::clone(&metrics);
         let active_win = Arc::clone(&active_win);
@@ -1929,7 +2102,7 @@ async fn run_benchmark(
                         false
                     }
                 };
-                metrics.record_ingest(phase, frame.rows, frame.raw_bytes, dur_ms, ok);
+                metrics.record_ingest(endpoint_idx, phase, frame.rows, frame.raw_bytes, dur_ms, ok);
                 active_win
                     .get()
                     .record_ingest(frame.rows, frame.raw_bytes, dur_ms, ok);
@@ -2052,7 +2225,7 @@ async fn run_benchmark(
 
     // 3. End-to-end freshness probe loop (write unique sentinel -> poll SQL until visible).
     if cfg.args.freshness_interval_seconds > 0 {
-        let ch = channels[0].clone();
+        let ch = channels[0][0].clone();
         let sql_client = sql_client.clone();
         let cfg_clone = cfg.clone();
         let work_cancel = Arc::clone(&work_cancel);
@@ -2140,7 +2313,7 @@ async fn run_benchmark(
 
     for (i, &step_mib) in cfg.ramp_steps_mib.iter().enumerate() {
         current_offered_bits.store(step_mib.to_bits(), Ordering::Relaxed);
-        limiter.set_rate_mib(step_mib);
+        set_offered_rate(step_mib);
         let step_win = Arc::new(WindowCounters::new());
         active_win.swap(Arc::clone(&step_win));
         let step_start = Instant::now();
@@ -2196,7 +2369,7 @@ async fn run_benchmark(
     if !cancelled {
         metrics.set_phase("soak");
         current_offered_bits.store(last_passing_rate.to_bits(), Ordering::Relaxed);
-        limiter.set_rate_mib(last_passing_rate);
+        set_offered_rate(last_passing_rate);
         let soak_win = Arc::new(WindowCounters::new());
         active_win.swap(Arc::clone(&soak_win));
         let soak_start = Instant::now();
@@ -2236,6 +2409,7 @@ async fn run_benchmark(
     let units = cfg.args.units.max(1e-6);
     let unit_cores = cfg.args.unit_cores.max(1e-6);
     let tb_per_day_per_unit = (soak_raw_bps * 86_400.0) / 1e12 / units;
+    let tb_per_day_total = tb_per_day_per_unit * units;
     let mb_per_sec_per_core = (soak_raw_bps / 1e6) / (units * unit_cores);
 
     metrics.set_cancelled(cancelled);
@@ -2320,6 +2494,7 @@ async fn run_benchmark(
         soak_offered_mib_per_sec: round2(final_offered),
         soak_achieved_mib_per_sec: round2(soak_achieved_mib),
         tb_per_day_per_unit: round4(tb_per_day_per_unit),
+        tb_per_day_total: round4(tb_per_day_total),
         mb_per_sec_per_core: round2(mb_per_sec_per_core),
         soak_rows: s.rows,
         soak_raw_bytes: s.raw_bytes,
@@ -2341,7 +2516,28 @@ async fn run_benchmark(
         ramp_steps,
         families,
         queries,
+        endpoints: metrics
+            .ingest
+            .iter()
+            .map(|ep| {
+                let c = ep.counts();
+                EndpointSummary {
+                    endpoint: ep.endpoint.clone(),
+                    ingest_workers: workers_per_endpoint,
+                    rows: c.rows.total(),
+                    raw_bytes: c.raw_bytes.total(),
+                    ingest_requests: c.ok.total().saturating_add(c.err.total()),
+                    ingest_errors: c.err.total(),
+                }
+            })
+            .collect(),
     })
+}
+
+/// Maps ingest worker `i` to `(endpoint, channel)` so that every endpoint gets the same number
+/// of workers and each endpoint's workers spread over its channels.
+fn ingest_worker_slot(i: usize, n_endpoints: usize, n_conns: usize) -> (usize, usize) {
+    (i % n_endpoints, (i / n_endpoints) % n_conns)
 }
 
 fn evaluate_step_sla(
@@ -2356,7 +2552,8 @@ fn evaluate_step_sla(
     #[expect(clippy::cast_precision_loss, reason = "byte count fits in f64")]
     let raw_bps = s.raw_bytes as f64 / dur;
     let achieved_mib = raw_bps / (1024.0 * 1024.0);
-    let tb_per_day = (raw_bps * 86_400.0) / 1e12 / cfg.args.units.max(1e-6);
+    let units = cfg.args.units.max(1e-6);
+    let tb_per_day = (raw_bps * 86_400.0) / 1e12 / units;
     let in_p99 = win.ingest_hist.percentile(0.99);
     let q_p99 = win.query_hist.percentile(0.99);
     let f_p99 = win.freshness_hist.percentile(0.99);
@@ -2421,6 +2618,7 @@ fn evaluate_step_sla(
         offered_mib_per_sec: round2(offered),
         achieved_mib_per_sec: round2(achieved_mib),
         tb_per_day_per_unit: round4(tb_per_day),
+        tb_per_day_total: round4(tb_per_day * units),
         ingest_requests: total_in,
         ingest_errors: s.ingest_err,
         ingest_p99_ms: in_p99,
@@ -3556,6 +3754,63 @@ mod tests {
         }
     }
 
+    /// Holds each export for `hold` and records the peak number of exports in flight at once.
+    struct HoldingLogsServer {
+        hold: Duration,
+        in_flight: Arc<AtomicU64>,
+        peak: Arc<AtomicU64>,
+    }
+
+    struct InFlightGuard(Arc<AtomicU64>);
+
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tonic::async_trait]
+    impl LogsService for HoldingLogsServer {
+        async fn export(
+            &self,
+            _request: Request<ExportLogsServiceRequest>,
+        ) -> std::result::Result<Response<ExportLogsServiceResponse>, Status> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let _guard = InFlightGuard(Arc::clone(&self.in_flight));
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.hold).await;
+            Ok(Response::new(ExportLogsServiceResponse::default()))
+        }
+    }
+
+    async fn start_holding_server(
+        hold: Duration,
+    ) -> Result<(String, Arc<AtomicU64>, tokio::task::JoinHandle<()>)> {
+        let lis = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = lis.local_addr()?;
+        let peak = Arc::new(AtomicU64::new(0));
+        let srv = HoldingLogsServer {
+            hold,
+            in_flight: Arc::new(AtomicU64::new(0)),
+            peak: Arc::clone(&peak),
+        };
+        let handle = tokio::spawn(async move {
+            let incoming = futures::stream::unfold(lis, |lis| async move {
+                let res = lis.accept().await.map(|(s, _)| s);
+                Some((res, lis))
+            });
+            let _ = Server::builder()
+                .add_service(
+                    LogsServiceServer::new(srv)
+                        .accept_compressed(CompressionEncoding::Gzip)
+                        .max_decoding_message_size(MAX_GRPC_MSG_BYTES),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        Ok((format!("{addr}"), peak, handle))
+    }
+
     struct MockServers {
         grpc_ep: String,
         http_ep: String,
@@ -3665,7 +3920,7 @@ mod tests {
         soak_seconds: u64,
     ) -> ScenarioConfig {
         let args = ScenarioArgs {
-            flight_endpoint: grpc_ep,
+            flight_endpoint: vec![grpc_ep],
             http_endpoint: http_ep.clone(),
             otel_metrics_endpoint: format!("{http_ep}/v1/metrics"),
             run_id: "unit-test-run".to_string(),
@@ -3753,7 +4008,9 @@ mod tests {
             .collect();
         for required in [
             "log_ingest_query_tb_per_day_per_unit",
+            "log_ingest_query_tb_per_day_total",
             "log_ingest_query_soak_tb_per_day_per_unit",
+            "log_ingest_query_soak_tb_per_day_total",
             "log_ingest_query_cancelled",
             "log_ingest_query_ingest_duration_ms",
             "log_ingest_query_query_duration_ms",
@@ -3822,6 +4079,145 @@ mod tests {
             _ => false,
         };
         assert!(has_cancelled_true, "soak gauge must carry cancelled=true");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_spreads_ingest_workers_evenly_across_endpoints() -> Result<()> {
+        let srv = start_mock_servers(false, false).await?;
+        let mut sinks = Vec::new();
+        for _ in 0..3 {
+            sinks.push(start_holding_server(Duration::from_millis(300)).await?);
+        }
+        let mut cfg = base_scenario_config(String::new(), srv.http_ep.clone(), 1, 1);
+        cfg.args.flight_endpoint = sinks.iter().map(|(ep, _, _)| ep.clone()).collect();
+        cfg.args.ingest_workers = 16;
+        cfg.args.grpc_conns = 2;
+        cfg.args.query_qps = 0.0;
+        cfg.args.freshness_interval_seconds = 0;
+        cfg.ramp_steps_mib = vec![1000.0];
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        for (_, _, handle) in &sinks {
+            handle.abort();
+        }
+
+        // 16 workers over 3 endpoints round up to 6 per endpoint. Each export is held long
+        // enough that every worker assigned to an endpoint is in flight there at once.
+        for (ep, peak, _) in &sinks {
+            assert_eq!(
+                peak.load(Ordering::SeqCst),
+                6,
+                "peak exports in flight at {ep}"
+            );
+        }
+        let summary: Vec<(String, usize, u64)> = headline
+            .endpoints
+            .iter()
+            .map(|e| (e.endpoint.clone(), e.ingest_workers, e.ingest_errors))
+            .collect();
+        let expected: Vec<(String, usize, u64)> =
+            sinks.iter().map(|(ep, _, _)| (ep.clone(), 6, 0)).collect();
+        assert_eq!(summary, expected);
+        assert!(headline.endpoints.iter().all(|e| e.rows > 0));
+
+        let pushed = lock_unpoisoned(&srv.metrics_reqs);
+        let last = pushed.last().context("final metrics push")?;
+        for name in [
+            "log_ingest_query_rows_total",
+            "log_ingest_query_raw_bytes_total",
+            "log_ingest_query_ingest_errors_total",
+            "log_ingest_query_ingest_duration_ms",
+        ] {
+            let metric = last.resource_metrics[0].scope_metrics[0]
+                .metrics
+                .iter()
+                .find(|m| m.name == name)
+                .with_context(|| format!("metric {name}"))?;
+            let attrs: Vec<&Vec<KeyValue>> = match metric.data.as_ref() {
+                Some(metric::Data::Sum(sum)) => {
+                    sum.data_points.iter().map(|p| &p.attributes).collect()
+                }
+                Some(metric::Data::Histogram(h)) => {
+                    h.data_points.iter().map(|p| &p.attributes).collect()
+                }
+                other => anyhow::bail!("unexpected data for {name}: {other:?}"),
+            };
+            let mut points: Vec<Vec<(&str, &str)>> = attrs
+                .iter()
+                .map(|a| {
+                    let mut kvs: Vec<(&str, &str)> = a
+                        .iter()
+                        .map(|kv| {
+                            let val = match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                                Some(any_value::Value::StringValue(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            (kv.key.as_str(), val)
+                        })
+                        .collect();
+                    kvs.sort_unstable();
+                    kvs
+                })
+                .collect();
+            points.sort();
+            let mut want: Vec<Vec<(&str, &str)>> = sinks
+                .iter()
+                .flat_map(|(ep, _, _)| {
+                    ["ramp", "soak"].map(|phase| vec![("endpoint", ep.as_str()), ("phase", phase)])
+                })
+                .collect();
+            want.sort();
+            assert_eq!(points, want, "data point attributes on {name}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scenario_splits_offered_rate_evenly_across_endpoints() -> Result<()> {
+        let srv = start_mock_servers(false, false).await?;
+        // The last endpoint holds each export for 200 ms: its 12 workers can take 60 exports/s,
+        // twice its share of the offered rate, but far less than the two instant endpoints.
+        let mut sinks = Vec::new();
+        for hold_ms in [0, 0, 200] {
+            sinks.push(start_holding_server(Duration::from_millis(hold_ms)).await?);
+        }
+        let mut cfg = base_scenario_config(String::new(), srv.http_ep.clone(), 1, 3);
+        cfg.args.flight_endpoint = sinks.iter().map(|(ep, _, _)| ep.clone()).collect();
+        cfg.args.ingest_workers = 36;
+        cfg.args.grpc_conns = 1;
+        cfg.args.query_qps = 0.0;
+        cfg.args.freshness_interval_seconds = 0;
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let frame_raw_bytes = ring.frames[0].raw_bytes;
+        assert!(ring.frames.iter().all(|f| f.raw_bytes == frame_raw_bytes));
+        // 30 exports/s per endpoint.
+        #[expect(clippy::cast_precision_loss, reason = "test frame size fits in f64")]
+        let total_mib = 3.0 * 30.0 * frame_raw_bytes as f64 / (1024.0 * 1024.0);
+        cfg.ramp_steps_mib = vec![total_mib];
+
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        for (_, _, handle) in &sinks {
+            handle.abort();
+        }
+
+        let total: u64 = headline.endpoints.iter().map(|e| e.rows).sum();
+        assert!(total > 0);
+        for e in &headline.endpoints {
+            #[expect(clippy::cast_precision_loss, reason = "row counts fit in f64")]
+            let share = e.rows as f64 / total as f64;
+            assert!(
+                (share - 1.0 / 3.0).abs() < 0.04,
+                "endpoint {} got {share:.3} of {total} rows: {:?}",
+                e.endpoint,
+                headline.endpoints
+            );
+        }
         Ok(())
     }
 

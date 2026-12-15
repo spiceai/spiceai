@@ -133,6 +133,15 @@ spec:
                   resource: requests.cpu
                   divisor: 1m
             {{- end }}
+            {{- /* The pod's ephemeral-storage limit in bytes; spiced sizes the Cayenne
+                   warm tier from it. Absent when no limit is set. */}}
+            {{- if and .Values.resources .Values.resources.limits (index .Values.resources.limits "ephemeral-storage") }}
+            - name: SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: spiceai
+                  resource: limits.ephemeral-storage
+            {{- end }}
             {{- if .Values.additionalEnv }}
             {{- .Values.additionalEnv | toYaml | nindent 12 }}
             {{- end }}

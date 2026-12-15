@@ -18,6 +18,8 @@ limitations under the License.
 //! Protocol Buffers, the dataset state, a deterministic `apply`, and the
 //! checkpoint that encodes a state as one record.
 
+pub mod data_files;
+pub use data_files::{DataFiles, FilesBelow};
 pub mod proto;
 pub mod snapshots;
 pub mod state;

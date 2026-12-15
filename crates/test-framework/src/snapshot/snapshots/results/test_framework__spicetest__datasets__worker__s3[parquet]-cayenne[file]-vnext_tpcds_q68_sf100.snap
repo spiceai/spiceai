@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q68"
+---
++-------------+--------------+-------------+-------------+------------------+----------------+--------------+------------+
+| c_last_name | c_first_name | ca_city     | bought_city | ss_ticket_number | extended_price | extended_tax | list_price |
++-------------+--------------+-------------+-------------+------------------+----------------+--------------+------------+
+| Aaron       | Georgia      | Fairfield   | Centerville | 18440065         | 48116.99       | 2542.66      | 68714.54   |
+| Aaron       | Agnes        | Oakwood     | Five Points | 22001953         | 24565.92       | 1485.56      | 48419.74   |
+| Abbott      | Erika        | Watkins     | Oak Hill    | 143191           | 22323.23       | 1411.24      | 45537.99   |
+| Abbott      | Diane        | Belmont     | Hurricane   | 950650           | 16105.85       | 599.42       | 47699.75   |
+| Abbott      | Lenora       | Brownsville | Pine Grove  | 7879652          | 13762.08       | 668.68       | 29381.15   |
+| Abbott      | Lionel       | Wilton      | Plainview   | 8790557          | 30781.76       | 1432.45      | 51491.57   |
+| Abbott      | Sophie       | Brownsville | Hamilton    | 8828429          | 21534.66       | 1318.54      | 46315.23   |
+| Abbott      | Michael      | Macedonia   | Salem       | 9186320          | 18121.36       | 454.39       | 29413.58   |
+| Abbott      | Robert       | Snug Harbor | Enterprise  | 11917253         | 17471.17       | 677.61       | 45821.08   |
+| Abbott      | Jeremy       | Glenwood    | Riverview   | 12104933         | 7403.84        | 314.49       | 18945.28   |
++-------------+--------------+-------------+-------------+------------------+----------------+--------------+------------+

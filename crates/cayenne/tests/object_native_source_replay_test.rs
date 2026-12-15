@@ -244,6 +244,7 @@ impl Replay {
                     partition_key: None,
                     data_ipc: serde_json::to_vec(&(&rows, " ".repeat(self.padding)))
                         .map_err(|e| e.to_string())?,
+                    encoding: cayenne::inline_payload::Encoding::ArrowIpc,
                     record_count: i64::try_from(rows.len()).map_err(|e| e.to_string())?,
                     sequence_number: self.sequence,
                     created_at: String::new(),

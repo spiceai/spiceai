@@ -41,5 +41,8 @@ url = { workspace = true }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
+[dev-dependencies]
+spiced-args = { path = "../../crates/spiced-args" }
+
 [lints]
 workspace = true

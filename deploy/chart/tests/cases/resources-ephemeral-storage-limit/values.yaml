@@ -1,0 +1,6 @@
+auth:
+  apiKey:
+    existingSecret: spice-key
+resources:
+  limits:
+    ephemeral-storage: 20Gi

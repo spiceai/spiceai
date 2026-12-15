@@ -968,6 +968,48 @@ pub(crate) fn merge_serialized_stats(
     }
 }
 
+/// `existing_blob` with each column's minimum and maximum widened to take in
+/// `new_column_stats`, and everything else as it is: for rows the existing
+/// statistics already count, whose nulls [`merge_serialized_stats`] would add
+/// a second time.
+///
+/// A bound widens only when both sides state it. Where the new rows state
+/// none (a column that is all null in them), the existing bound stands; where
+/// the existing statistics state none, none is added, since the rows they
+/// describe may lie outside the new rows' bound. `None` as
+/// [`merge_serialized_stats`] returns it.
+pub(crate) fn widen_serialized_bounds(
+    existing_blob: &[u8],
+    new_column_stats: &[StatsSet],
+    dtypes: &[DType],
+    schema: &Schema,
+) -> Option<Vec<u8>> {
+    if new_column_stats.len() != dtypes.len() || new_column_stats.len() != schema.fields().len() {
+        return None;
+    }
+    let existing = deserialize_file_statistics(existing_blob, schema).ok()?;
+    let widened: Vec<StatsSet> = column_stats_sets(&existing, schema)
+        .into_iter()
+        .map(|(set, _)| set)
+        .zip(new_column_stats.iter())
+        .zip(dtypes.iter())
+        .map(|((mut existing, new), dtype)| {
+            for bound in [Stat::Min, Stat::Max] {
+                let merged = StatsSet::of(bound, existing.get(bound))
+                    .merge_unordered(&StatsSet::of(bound, new.get(bound)), dtype)
+                    .get(bound);
+                if !matches!(merged, VortexPrecision::Absent) {
+                    existing.set(bound, merged);
+                }
+            }
+            existing
+        })
+        .collect();
+    build_file_statistics(&widened, schema)
+        .and_then(|file_stats| serialize_file_statistics(&file_stats))
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1637,6 +1679,105 @@ mod tests {
         assert_eq!(
             col.max_value,
             DfPrecision::Exact(ScalarValue::Int64(Some(30)))
+        );
+    }
+
+    /// Statistics of rows the record already counts widen its bounds and add
+    /// no nulls. A bound the new rows do not state (a column all null in them)
+    /// leaves the record's standing, and a bound the record does not state
+    /// stays absent: the rows it describes may lie outside the new rows'.
+    #[test]
+    fn widening_bounds_takes_new_rows_in_and_keeps_every_other_statistic() {
+        let schema = Schema::new(vec![
+            Field::new("widened", DataType::Int64, true),
+            Field::new("all_null_in_new_rows", DataType::Int64, true),
+            Field::new("unbounded_in_record", DataType::Int64, true),
+        ]);
+        let stats = |nulls: usize, bounds: Option<(i64, i64)>| ColumnStatistics {
+            null_count: DfPrecision::Exact(nulls),
+            min_value: bounds.map_or(DfPrecision::Absent, |(min, _)| {
+                DfPrecision::Exact(ScalarValue::Int64(Some(min)))
+            }),
+            max_value: bounds.map_or(DfPrecision::Absent, |(_, max)| {
+                DfPrecision::Exact(ScalarValue::Int64(Some(max)))
+            }),
+            sum_value: DfPrecision::Absent,
+            distinct_count: DfPrecision::Absent,
+            byte_size: DfPrecision::Absent,
+        };
+        let sets = |columns: [ColumnStatistics; 3]| -> Vec<StatsSet> {
+            columns.iter().map(column_stats_to_stats_set).collect()
+        };
+        let record = serialize_file_statistics(
+            &build_file_statistics(
+                &sets([
+                    stats(1, Some((10, 20))),
+                    stats(2, Some((10, 20))),
+                    stats(3, None),
+                ]),
+                &schema,
+            )
+            .expect("statistics types convert"),
+        )
+        .expect("serialize ok");
+        let new_rows = sets([
+            stats(4, Some((1, 30))),
+            stats(5, None),
+            stats(6, Some((1, 30))),
+        ]);
+        let dtypes: Vec<DType> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                ARROW_SESSION
+                    .from_arrow_datatype(field.data_type(), Nullability::Nullable)
+                    .expect("supported type")
+            })
+            .collect();
+
+        let widened = widen_serialized_bounds(&record, &new_rows, &dtypes, &schema)
+            .expect("the bounds widen");
+        let widened = file_statistics_to_df(
+            &deserialize_file_statistics(&widened, &schema).expect("deserialize ok"),
+            &schema,
+            6,
+        );
+        let read: Vec<_> = widened
+            .column_statistics
+            .iter()
+            .map(|column| {
+                (
+                    column.null_count,
+                    column.min_value.clone(),
+                    column.max_value.clone(),
+                )
+            })
+            .collect();
+        let bound = |value: i64| DfPrecision::Exact(ScalarValue::Int64(Some(value)));
+        assert_eq!(
+            read,
+            vec![
+                (DfPrecision::Exact(1), bound(1), bound(30)),
+                (DfPrecision::Exact(2), bound(10), bound(20)),
+                (
+                    DfPrecision::Exact(3),
+                    DfPrecision::Absent,
+                    DfPrecision::Absent
+                ),
+            ]
+        );
+
+        // The whole merge, for the same rows, counts their nulls again.
+        let merged = merge_serialized_stats(&record, &new_rows, &dtypes, &schema)
+            .expect("the statistics merge");
+        let merged = file_statistics_to_df(
+            &deserialize_file_statistics(&merged, &schema).expect("deserialize ok"),
+            &schema,
+            6,
+        );
+        assert_eq!(
+            merged.column_statistics[0].null_count,
+            DfPrecision::Exact(5)
         );
     }
 

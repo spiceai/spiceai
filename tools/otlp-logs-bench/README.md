@@ -93,3 +93,5 @@ otlp-logs-bench scenario \
   --headline-path /results/headline.json \
   --summary-path /results/summary.json
 ```
+
+`--flight-endpoint` takes a comma-separated list, such as the per-pod DNS names of a headless Service (`sink-0.sink-headless:50051,sink-1.sink-headless:50051`). Each endpoint gets `--grpc-conns` channels and an equal share of the offered rate and of the ingest workers (`--ingest-workers` is rounded up to a multiple of the endpoint count). Freshness probes write to the first endpoint. The ingest metrics (`*_rows_total`, `*_raw_bytes_total`, `*_ingest_errors_total`, `*_ingest_duration_ms`) carry an `endpoint` attribute with the address as given, and `headline.json` `endpoints` lists the workers and the acknowledged rows, raw bytes, requests and errors for each endpoint. `*_tb_per_day_total` is `*_tb_per_day_per_unit` × `--units`.

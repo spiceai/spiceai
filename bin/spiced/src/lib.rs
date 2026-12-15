@@ -728,7 +728,7 @@ pub async fn run(
             rt.datafusion().set_cpu_runtime(cpu_runtime);
 
             // Queries that read a bounded set of rows by primary key run on their own
-            // small runtime, so a lookup does not queue behind the analytical queries
+            // runtime, so a lookup does not queue behind the analytical queries
             // that keep the CPU runtime's workers busy.
             let interactive_runtime = ManagedTokioRuntime::builder()
                 .with_thread_name("query-interactive")

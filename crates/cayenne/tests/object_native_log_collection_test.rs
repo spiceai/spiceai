@@ -111,6 +111,7 @@ async fn sustained(retention: Duration) -> (Vec<usize>, Arc<dyn ObjectStore>, St
                     table_id: table_id.clone(),
                     partition_key: None,
                     data_ipc: payload(sequence, size),
+                    encoding: cayenne::inline_payload::Encoding::ArrowIpc,
                     record_count: 1,
                     sequence_number: sequence,
                     created_at: String::new(),

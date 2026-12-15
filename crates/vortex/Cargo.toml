@@ -30,11 +30,15 @@ datafusion-physical-expr-common = { workspace = true }
 datafusion-physical-plan = { workspace = true }
 datafusion-pruning = { workspace = true }
 futures = { workspace = true }
+# The XXH3-128 digest a written file reports (`StreamingHash128`), with the seed
+# Cayenne's data-file digests use.
+hash-index = { path = "../hash-index" }
 itertools = { workspace = true }
 moka = { workspace = true, features = ["future"] }
 object_store = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
+roaring = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true, features = ["std", "attributes"] }

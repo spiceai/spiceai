@@ -129,8 +129,7 @@ fn cached_inline_rows_of_id_1(provider: &CayenneTableProvider) -> usize {
     provider
         .inlined_cache
         .load()
-        .batches
-        .iter()
+        .batches()
         .map(|batch| {
             let ids = batch
                 .column(0)

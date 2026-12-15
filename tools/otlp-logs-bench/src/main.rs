@@ -262,7 +262,7 @@ struct RunArgs {
     #[arg(long, default_value_t = 20)]
     post_query_runs: usize,
 
-    /// Optional CPU budget per `spiced` node (passed via `--cpu`). When set, `total_cores = nodes * cpu_per_node`; otherwise uses the host's CPU count.
+    /// Optional CPU budget per `spiced` node (passed via `--cpu-cores`). When set, `total_cores = nodes * cpu_per_node`; otherwise uses the host's CPU count.
     #[arg(long)]
     cpu_per_node: Option<usize>,
 

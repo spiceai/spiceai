@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q79"
+---
++-------------+--------------+--------------------------------------+------------------+---------+-----------+
+| c_last_name | c_first_name | substr(ms.s_city,Int64(1),Int64(30)) | ss_ticket_number | amt     | profit    |
++-------------+--------------+--------------------------------------+------------------+---------+-----------+
+| Aaron       | Bradley      | New Hope                             | 11784990         | 19.44   | -1412.48  |
+| Aaron       | Brian        | Mount Pleasant                       | 23946370         | 3341.92 | -6953.95  |
+| Aaron       | Charlene     | Riverside                            | 11154656         | 1809.46 | -13786.54 |
+| Aaron       | Charles      | New Hope                             | 18679418         | 2661.22 | -4942.13  |
+| Aaron       | Charles      | Shady Grove                          | 11353238         | 530.37  | -4660.18  |
+| Aaron       | Charlie      | Riverside                            | 21750645         | 1562.98 | -7585.32  |
+| Aaron       | Christopher  | Five Points                          | 22358858         | 716.32  | -10806.72 |
+| Aaron       | Duncan       | Liberty                              | 21086067         | 263.00  | -8700.72  |
+| Aaron       | Evelyn       | Fairview                             | 22422534         | 4378.49 | -13611.66 |
+| Aaron       | Florence     | Bethel                               | 20126202         | 0.00    | -6338.73  |
++-------------+--------------+--------------------------------------+------------------+---------+-----------+

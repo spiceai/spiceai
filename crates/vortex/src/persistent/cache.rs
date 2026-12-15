@@ -94,6 +94,7 @@ impl CachedVortexMetadata {
 
     /// Create a cached metadata entry directly from a just-written file's footer,
     /// so the write path can populate the cache without reading the file back.
+    #[must_use]
     pub fn from_footer(footer: Footer) -> Self {
         let memory_size = footer_memory_size(&footer);
         Self {
@@ -103,6 +104,7 @@ impl CachedVortexMetadata {
     }
 
     /// Get the cached footer.
+    #[must_use]
     pub fn footer(&self) -> &Footer {
         &self.footer
     }

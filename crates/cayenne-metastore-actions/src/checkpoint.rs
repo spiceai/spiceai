@@ -115,6 +115,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             id: id.clone(),
             partition_key: row.partition_key.clone(),
             payload: row.raw_payload.to_vec(),
+            encoding: row.encoding,
             count: row.count,
             seq: row.seq,
         })));
@@ -285,6 +286,7 @@ mod tests {
                 partition_key: Some("p".into()),
                 payload: ObjRef::of(b"data"),
                 raw_payload: b"data".as_slice().into(),
+                encoding: crate::proto::InlineEncoding::ArrowIpcZstdFramed as i32,
                 count: 1,
                 seq: 10,
             },
