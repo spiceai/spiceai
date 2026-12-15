@@ -101,6 +101,18 @@ pub(crate) fn reserve_argument_sized_outputs(state: &mut SessionState, pool: &Ar
     }
 }
 
+/// Whether this is a memory-reserved instance of the built-in `replace`.
+pub(super) fn is_reserved_replace(implementation: &dyn ScalarUDFImpl) -> bool {
+    implementation
+        .downcast_ref::<ReservedOutput>()
+        .is_some_and(|reserved| {
+            reserved.prepare_args.is_none()
+                && reserved
+                    .inner
+                    .is::<datafusion::functions::string::replace::ReplaceFunc>()
+        })
+}
+
 /// Whether `registered` runs `udf`, also when it is wrapped to reserve its
 /// output.
 #[cfg(test)]

@@ -6,6 +6,7 @@
 
 use std::fmt::Debug;
 
+use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::RecordBatch;
 use object_store::path::Path;
 use vortex::file::Footer;
@@ -42,5 +43,21 @@ pub trait VortexWriteObserver: Debug + Send + Sync + 'static {
     /// `footer`. Called once per file the write produced, after the last batch
     /// it holds and before the write returns, so a caller can name exactly the
     /// files it wrote, and describe them, without listing or reading them.
-    fn file_written(&self, file_path: &Path, size: u64, footer: &Footer);
+    ///
+    /// `partition` is the partition key every row of the file has, one value per
+    /// key expression, when the write splits its rows by partition key; `None`
+    /// otherwise, when a file may hold rows of any key, and for a file whose key
+    /// is too large to report ([`crate::MAX_REPORTED_PARTITION_KEY_BYTES`]).
+    ///
+    /// `digest` is the XXH3-128 digest of the file's `size` bytes
+    /// (`hash_index::hash_key_128` of them), hashed as the writer handed them
+    /// to the store, or `None` when the writer cannot vouch for it.
+    fn file_written(
+        &self,
+        file_path: &Path,
+        size: u64,
+        footer: &Footer,
+        partition: Option<&[ScalarValue]>,
+        digest: Option<u128>,
+    );
 }

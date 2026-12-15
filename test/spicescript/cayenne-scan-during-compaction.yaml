@@ -1,0 +1,178 @@
+name: cayenne-scan-during-compaction
+duration: 185s
+tags: [long]
+description: >
+  Scans of file-mode Cayenne CDC accelerations that race compactions never
+  return deleted rows: while PostgreSQL moves value between rows and deletes
+  then re-inserts rows in single transactions, and compactions commit over
+  and over, every read of the row count, the distinct keys and the total
+  holds the invariant, and no read fails for a missing deletion vector; with
+  key deletes and with position deletes. With the object-native metastore in
+  an S3-compatible store, read-only queries afterwards write nothing to the
+  state location. Each table then equals the source.
+
+sources:
+  src: { kind: postgres }
+  # The state location of object-native-s3-latency.
+  slow-lake: { kind: rustfs, latency: 20ms }
+
+# The SQLite metastore, the prototype object-native metastore, and the same
+# with the state location in an S3-compatible store 20 ms away.
+variants:
+  sqlite: {}
+  object-native: object-native
+  object-native-s3-latency: object-native-s3-latency
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-scan-during-compaction
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.accounts
+      name: by_key
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          # Flush the in-memory tier often and compact as soon as two files wait.
+          cayenne_deletion_mode: key
+          cayenne_cdc_mem_tier_max_age_ms: '200'
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          cayenne_inline_max_rows: '0'
+          cayenne_compaction_trigger_files: '2'
+          cayenne_compaction_background_interval_ms: '200'
+    - from: postgres:public.accounts
+      name: by_position
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          cayenne_deletion_mode: position
+          cayenne_cdc_mem_tier_max_age_ms: '200'
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          cayenne_inline_max_rows: '0'
+          cayenne_compaction_trigger_files: '2'
+          cayenne_compaction_background_interval_ms: '200'
+
+defaults:
+  expect: { oracle: src }
+  # The writers are timed, so each variant's rows differ; each is checked
+  # against its own source instead.
+  compare-variants: false
+
+steps:
+  # 2000 accounts holding 1,000,000 in all.
+  - source-exec:
+      src: |
+        CREATE TABLE accounts (id bigint PRIMARY KEY, v bigint NOT NULL, note text);
+        INSERT INTO accounts SELECT g, 500, 'n' || g FROM generate_series(1, 2000) g;
+  - start: {}
+  - query: SELECT id, v, note FROM by_key
+    oracle-sql: SELECT id, v, note FROM accounts
+    eventually: 60s
+  - query: SELECT id, v, note FROM by_position
+    oracle-sql: SELECT id, v, note FROM accounts
+    eventually: 60s
+
+  # Each transaction keeps the count and the total: it moves 3 from one row to
+  # another, and deletes a row and inserts it again, with its value and a new
+  # note.
+  # One writer: two would race an UPDATE against a delete and re-insert of
+  # the same key, and PostgreSQL then skips the UPDATE, so the source itself
+  # would lose 3.
+  - background:
+      id: writes
+      source-exec:
+        src: >
+          BEGIN;
+          UPDATE accounts SET v = v - 3 WHERE id = (${round} * 37) % 2000 + 1;
+          UPDATE accounts SET v = v + 3 WHERE id = (${round} * 91 + 7) % 2000 + 1;
+          CREATE TEMP TABLE moved (id bigint, v bigint, note text) ON COMMIT DROP;
+          WITH d AS (DELETE FROM accounts WHERE id = (${round} * 53 + 11) % 2000 + 1 RETURNING *) INSERT INTO moved SELECT * FROM d;
+          INSERT INTO accounts SELECT id, v, 'r' || ${round} FROM moved;
+          COMMIT;
+  - background:
+      id: read-key
+      concurrency: 4
+      query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM by_key
+      expect: { n: '2000', ids: '2000', total: '1000000' }
+  - background:
+      id: read-position
+      concurrency: 4
+      query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM by_position
+      expect: { n: '2000', ids: '2000', total: '1000000' }
+  # The planner may answer count(*) alone from statistics.
+  - background:
+      id: count-key
+      query: SELECT count(*) AS n FROM by_key
+      expect: { n: '2000' }
+  - background:
+      id: count-position
+      query: SELECT count(*) AS n FROM by_position
+      expect: { n: '2000' }
+
+  # Five committed compactions of each table while the readers run.
+  - &compacted-key
+    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: by_key, outcome: committed }, increases: true, timeout: 300s }
+  - &compacted-position
+    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: by_position, outcome: committed }, increases: true, timeout: 300s }
+  - *compacted-key
+  - *compacted-position
+  - *compacted-key
+  - *compacted-position
+  - *compacted-key
+  - *compacted-position
+  - *compacted-key
+  - *compacted-position
+
+  - stop-background: { id: writes, allow: deadlock detected }
+  - stop-background: read-key
+  - stop-background: read-position
+  - stop-background: count-key
+  - stop-background: count-position
+
+  - query: SELECT id, v, note FROM by_key
+    oracle-sql: SELECT id, v, note FROM accounts
+    eventually: 300s
+  - query: SELECT id, v, note FROM by_position
+    oracle-sql: SELECT id, v, note FROM accounts
+    eventually: 300s
+
+  # Read-only queries write nothing to the state location: once compaction has
+  # settled, the count and size of its objects do not grow while queries run.
+  - sleep: 10s
+    only: object-native-s3-latency
+  - background:
+      id: read-only
+      concurrency: 4
+      query: SELECT count(*) AS n, sum(v) AS total, max(note) AS m FROM by_position WHERE id % 3 = 0
+    only: object-native-s3-latency
+  - background:
+      id: read-only-key
+      concurrency: 4
+      query: SELECT id, v FROM by_key WHERE id IN (1, 500, 1999)
+    only: object-native-s3-latency
+  - sample-objects: { source: slow-lake, prefix: state/, every: 10s, for: 90s }
+    only: object-native-s3-latency
+  - stop-background: read-only
+    only: object-native-s3-latency
+  - stop-background: read-only-key
+    only: object-native-s3-latency
+  - restart: {}
+  - query: SELECT id, v, note FROM by_key
+    oracle-sql: SELECT id, v, note FROM accounts
+    eventually: 60s
+  - query: SELECT id, v, note FROM by_position
+    oracle-sql: SELECT id, v, note FROM accounts
+    eventually: 60s
