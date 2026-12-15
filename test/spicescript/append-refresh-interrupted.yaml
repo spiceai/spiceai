@@ -19,6 +19,9 @@ variants:
   cayenne-file: cayenne-file
   # The object-native Cayenne metastore with its state location in S3.
   object-native-s3: object-native-s3
+  # Partitioned: each partition is a Cayenne table of its own, fed by one read.
+  partitioned:
+    datasets: { events: { acceleration: { partition_by: ['bucket(4, id)'] } } }
 
 spicepod:
   version: v1
@@ -61,8 +64,10 @@ steps:
   - query: SELECT count(*) > 1000 AND count(*) < 21000 AS partial FROM events
     expect: { rows: [['false']] }
     consistently: 22s
-  # The source fails mid-read: the connection serving this instance's refresh is closed.
-  - source-exec: { src: "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%events_slow%' AND pid <> pg_backend_pid()" }
+  # The source fails mid-read: the connection serving this instance's refresh,
+  # and only that one, is closed.
+  - source-query: { src: "WITH reads AS MATERIALIZED (SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%events_slow%' AND pid <> pg_backend_pid()) SELECT count(*) AS closed FROM reads WHERE pg_terminate_backend(pid)" }
+    expect: { rows: [['1']] }
   # Time for the refresh to see the closed connection and fail.
   - sleep: 3s
   # The failed refresh left no new row behind.
