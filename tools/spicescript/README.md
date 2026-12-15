@@ -271,7 +271,9 @@ beside what was taken from it; a later run hashes the kept archive again and tak
 file from it afresh, so a file or archive changed in the cache between runs is never run.
 That does not cover a change made while a run is using the file: another job on the same
 host, as the same user, can still replace it then. A release or platform with no recorded
-checksum is refused. Download and unpack directories that a killed run left behind are
+checksum is refused. A release older than the minimum Spice accepts, which a script starts
+only to show that Spice refuses it, is recorded under `below_minimum` in the same file: it
+is checked the same way, and is never a default. Download and unpack directories that a killed run left behind are
 removed once they are older than four times the longest a download may take.
 `SPICESCRIPT_DUCKDB_CLI` (`duckdb` sources), `SPICESCRIPT_DUCKLAKE_DUCKDB`
 (`ducklake` sources) and `SPICESCRIPT_DUCKDB_LIBRARY` name local builds

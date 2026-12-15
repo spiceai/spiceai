@@ -23,6 +23,7 @@
     "docker.io/library/postgres:18": "sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b",
     "docker.io/library/python:3.12-alpine": "sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89",
     "docker.io/library/python:3.12-slim": "sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b",
+    "docker.io/library/python:3.14-slim": "sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e",
     "docker.io/library/rust:1.91-slim-trixie": "sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8",
     "docker.io/library/ubuntu:26.04": "sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db",
     "docker.io/localstack/localstack:4.9": "sha256:59373b4a27dba3ec15c4db0b7455f0cb68c8a42300e2cbbe362b440f9a131697",

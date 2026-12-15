@@ -153,19 +153,38 @@ fn releases(versions: &str) -> Result<Vec<serde_json::Value>> {
         .with_context(|| format!("{VERSIONS_FILE} has no `versions` list"))
 }
 
+/// The releases older than the minimum Spice accepts, which
+/// `test/duckdb_versions.json` lists under `below_minimum` with the same
+/// checksums. A script starts one only to show that Spice refuses it, so one
+/// is never a default ([`version`]) and CI never runs the scripts on one.
+fn below_minimum(versions: &str) -> Result<Vec<serde_json::Value>> {
+    let listed: serde_json::Value = serde_json::from_str(versions)
+        .with_context(|| format!("{VERSIONS_FILE} is not valid JSON"))?;
+    match listed.get("below_minimum") {
+        None => Ok(Vec::new()),
+        Some(entries) => entries
+            .as_array()
+            .cloned()
+            .with_context(|| format!("`below_minimum` in {VERSIONS_FILE} is not a list")),
+    }
+}
+
 /// The archive holding `part` of `DuckDB` `version` for `platform`, with the
 /// SHA-256 `versions` (the JSON of `test/duckdb_versions.json`) records for
-/// it. A release, or a platform of one, with no recorded checksum is refused:
+/// it, under `versions` or `below_minimum`. A release, or a platform of one,
+/// with no recorded checksum is refused:
 /// its download could not be checked. Releases from 2.0 name their archives
 /// `duckdb-{cli,shared-libs}-<platform>.tar.gz`; earlier ones
 /// `duckdb_cli-<platform>.zip` and `libduckdb-<platform>.zip`.
 fn archive(versions: &str, version: &str, part: Part, platform: &str) -> Result<Archive> {
     let releases = releases(versions)?;
-    let Some(release) = releases.iter().find(|release| {
+    let below_minimum = below_minimum(versions)?;
+    let Some(release) = releases.iter().chain(&below_minimum).find(|release| {
         release.get("version").and_then(serde_json::Value::as_str) == Some(version)
     }) else {
-        let listed: Vec<&str> = releases
+        let listed: Vec<&str> = below_minimum
             .iter()
+            .chain(&releases)
             .filter_map(|release| release.get("version").and_then(serde_json::Value::as_str))
             .collect();
         bail!(
@@ -540,15 +559,19 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        Archive, DOWNLOAD_MAX, Part, VERSIONS_JSON, archive, copy_to, fetch_into, parse, releases,
-        remove_stale_scratch, sha256_file,
+        Archive, DOWNLOAD_MAX, Part, VERSIONS_JSON, archive, below_minimum, copy_to, fetch_into,
+        parse, releases, remove_stale_scratch, sha256_file,
     };
 
     const PLATFORMS: [&str; 3] = ["linux-amd64", "linux-arm64", "osx-universal"];
 
     #[test]
     fn every_listed_release_records_both_archives_for_every_platform() {
-        for release in releases(VERSIONS_JSON).expect("versions") {
+        let listed = releases(VERSIONS_JSON)
+            .expect("versions")
+            .into_iter()
+            .chain(below_minimum(VERSIONS_JSON).expect("below the minimum"));
+        for release in listed {
             let version = release["version"].as_str().expect("version");
             for platform in PLATFORMS {
                 for part in [Part::Cli, Part::Library] {
@@ -574,6 +597,93 @@ mod tests {
                 sha256: "b845005f5132a7d8180057c35e14a7626632258782f871a90861b19c1c03841b".into(),
                 file: Part::Library.file().into(),
             }
+        );
+    }
+
+    #[test]
+    fn a_release_below_the_minimum_is_checked_like_any_other() {
+        // The SHA-256 digests GitHub publishes for the v1.5.1 release assets.
+        assert_eq!(
+            archive(VERSIONS_JSON, "1.5.1", Part::Cli, "osx-universal").expect("listed"),
+            Archive {
+                version: "1.5.1".into(),
+                asset: "duckdb_cli-osx-universal.zip".into(),
+                sha256: "fa6bddb0e1ce80cb0ea40201b8f5fc1a28693b2a2aec3295ed4cfc41b770485d".into(),
+                file: "duckdb".into(),
+            }
+        );
+        assert_eq!(
+            archive(VERSIONS_JSON, "1.5.1", Part::Library, "linux-arm64").expect("listed"),
+            Archive {
+                version: "1.5.1".into(),
+                asset: "libduckdb-linux-arm64.zip".into(),
+                sha256: "203b58511255b37328d3c2673798552af84ea73a5b1e29e8e9e1813ffd3dd064".into(),
+                file: Part::Library.file().into(),
+            }
+        );
+    }
+
+    /// `major.minor.patch` as numbers, so 1.5.10 sorts after 1.5.2.
+    fn numbers(version: &str) -> Vec<u32> {
+        version
+            .split('.')
+            .map(|part| part.parse().expect("a numeric version part"))
+            .collect()
+    }
+
+    #[test]
+    fn a_release_below_the_minimum_is_never_a_default_or_a_supported_release() {
+        let supported: Vec<String> = releases(VERSIONS_JSON)
+            .expect("versions")
+            .iter()
+            .map(|release| release["version"].as_str().expect("version").to_string())
+            .collect();
+        let minimum = numbers(supported.first().expect("a minimum"));
+        let below = below_minimum(VERSIONS_JSON).expect("below the minimum");
+        assert!(
+            !below.is_empty(),
+            "duckdb-minimum-version.yaml starts 1.5.1"
+        );
+        for release in below {
+            let version = release["version"].as_str().expect("version");
+            assert!(
+                numbers(version) < minimum,
+                "DuckDB {version} is listed below the minimum, but the minimum is {}",
+                supported[0]
+            );
+            assert!(
+                !supported.iter().any(|listed| listed == version),
+                "DuckDB {version} is listed both as supported and as below the minimum"
+            );
+        }
+        // The default is the newest supported release, whatever is listed below the minimum.
+        let versions =
+            r#"{"versions": [{"version": "1.5.2"}], "below_minimum": [{"version": "9.9.9"}]}"#;
+        let newest = releases(versions).expect("versions");
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0]["version"], "1.5.2");
+        // A list that is not one is an error, not an empty list.
+        assert_eq!(
+            below_minimum(r#"{"versions": [], "below_minimum": {"version": "1.5.1"}}"#)
+                .expect_err("not a list")
+                .to_string(),
+            "`below_minimum` in test/duckdb_versions.json is not a list"
+        );
+        assert_eq!(
+            below_minimum(r#"{"versions": []}"#).expect("no such list"),
+            Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[test]
+    fn an_unlisted_release_is_refused_with_every_release_that_is_listed() {
+        let versions =
+            r#"{"versions": [{"version": "1.5.2"}], "below_minimum": [{"version": "1.5.1"}]}"#;
+        assert_eq!(
+            archive(versions, "1.5.0", Part::Cli, "linux-amd64")
+                .expect_err("refused")
+                .to_string(),
+            "DuckDB 1.5.0 is not listed in test/duckdb_versions.json (it lists 1.5.1, 1.5.2), so its download could not be checked. Add it there with the SHA-256 of each of its archives"
         );
     }
 
