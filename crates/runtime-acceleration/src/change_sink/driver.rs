@@ -39,7 +39,7 @@ use super::source_policy::SchemaDecision;
 use super::{
     BackendWrite, CdcRows, ChangeBatch, ChangeCapabilities, ChangeSinkBackend, ChangeWrite,
     DurabilityObserver, PositionWrite, Recovery, RowsWrite, SchemaEvolutionSupport, ScopedWrite,
-    StorageDurability, WriteOptions,
+    SourcePosition, StorageDurability, WriteOptions,
 };
 
 type SharedResult = std::result::Result<(), Arc<DataFusionError>>;
@@ -143,7 +143,7 @@ struct Reply {
     result: Option<oneshot::Sender<Result<WriteReceipt>>>,
     completion: Option<Completion>,
     /// The input's source position, for a backend that commits it with the write.
-    position: Option<PositionWrite>,
+    position: Option<SourcePosition>,
 }
 
 impl Reply {
@@ -155,6 +155,21 @@ impl Reply {
             let _ = result.send(Err(DataFusionError::Shared(Arc::clone(error))));
         }
     }
+}
+
+/// The position writes one apply runs, in input order. A superseding write is
+/// dropped when a later one follows: all of them commit in the apply's one record
+/// to the same key, and the later write stores the same forward-only cursor further on.
+fn newest_positions(positions: Vec<SourcePosition>) -> Vec<PositionWrite> {
+    let newest = positions
+        .iter()
+        .rposition(|position| position.superseded_by_later);
+    positions
+        .into_iter()
+        .enumerate()
+        .filter(|(index, position)| !position.superseded_by_later || Some(*index) == newest)
+        .map(|(_, position)| position.write)
+        .collect()
 }
 
 /// Exactly one charge per queued CDC input. Dequeue and queue destruction both
@@ -238,7 +253,7 @@ impl ChangePermit {
         self,
         batch: ChangeBatch,
         options: WriteOptions,
-        position: Option<PositionWrite>,
+        position: Option<SourcePosition>,
     ) -> Result<Submission> {
         let (result, receiver) = oneshot::channel();
         self.send(
@@ -1014,10 +1029,12 @@ impl Owner {
             }
             return Ok(false);
         }
-        let positions = replies
-            .iter_mut()
-            .filter_map(|reply| reply.position.take())
-            .collect();
+        let positions = newest_positions(
+            replies
+                .iter_mut()
+                .filter_map(|reply| reply.position.take())
+                .collect(),
+        );
         match self
             .backend
             .apply(batch, options, &self.context, positions)

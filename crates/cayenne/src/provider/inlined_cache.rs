@@ -23,7 +23,18 @@ use crate::metadata::InlinedData;
 use arrow::record_batch::RecordBatch;
 use arrow_tools::batch_bytes::RetainedBytes;
 use datafusion_common::Statistics;
+use std::collections::HashSet;
 use std::sync::Arc;
+
+/// The primary keys stored in one metastore inline-data entry, taken before
+/// tombstone filtering, so a key of a hidden row stays until a checkpoint
+/// removes the entry.
+pub(crate) enum InlinedPkMembership {
+    Int64(HashSet<i64>),
+    RowKeys(HashSet<Box<[u8]>>),
+    /// Not recorded, so absence of a key cannot be shown.
+    Unknown,
+}
 
 /// Per-entry decoded view of one metastore inline-data row.
 ///
@@ -56,6 +67,8 @@ pub(crate) struct InlinedViewEntry {
     pub(crate) batches: Vec<RecordBatch>,
     /// Conservative min/max over the decoded IPC batches (pre-tombstone filter).
     pub(crate) statistics: Arc<Statistics>,
+    /// The entry's primary keys, before deletion filtering.
+    pub(crate) physical_pk_membership: Arc<InlinedPkMembership>,
 }
 
 /// Cached result of [`CayenneTableProvider::read_inlined_batches`] and

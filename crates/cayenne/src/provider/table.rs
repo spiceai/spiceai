@@ -41,7 +41,9 @@ use super::delete::{
     DeletionVectorWriter, FileBasedDeletionSink, InsertRecordHandling, Int64PkDeletionFilterExec,
     KeyBasedDeletionFilterExec,
 };
-use super::inlined_cache::{self, InlinedCache, InlinedDurableCommit, InlinedViewEntry};
+use super::inlined_cache::{
+    self, InlinedCache, InlinedDurableCommit, InlinedPkMembership, InlinedViewEntry,
+};
 use super::maintenance::{
     OutstandingLiveRowsDelta, PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT, PostWriteMaintenance,
     PostWriteMaintenanceHold, PostWriteMaintenanceState, PublishedLiveRowsDelta, QueuedStatistics,
@@ -25275,11 +25277,17 @@ impl CayenneTableProvider {
             delete_specs,
             deleted_pk_i64,
             deleted_row_keys,
-            deleted_inlined_pk_i64,
-            deleted_inlined_row_keys,
+            mut deleted_inlined_pk_i64,
+            mut deleted_inlined_row_keys,
             // Already folded into `superseded` above; not needed past this point.
             reinserted_over_tombstone: _,
         } = on_conflict_deletions;
+
+        self.retain_inline_tombstone_keys_in_corpus(
+            &mut deleted_inlined_pk_i64,
+            &mut deleted_inlined_row_keys,
+        )
+        .await?;
 
         // Inline-bearing batches now STAGE inert (Option D): the tombstone is
         // written below with `published = false` and flipped at finalize. See
@@ -25954,12 +25962,18 @@ impl CayenneTableProvider {
             delete_specs,
             deleted_pk_i64,
             deleted_row_keys,
-            deleted_inlined_pk_i64,
-            deleted_inlined_row_keys,
+            mut deleted_inlined_pk_i64,
+            mut deleted_inlined_row_keys,
             // Live-row-delta accounting only (see `total_superseded`); the actual
             // delete/reinsert I/O below works off the key lists.
             reinserted_over_tombstone: _,
         } = on_conflict_deletions;
+
+        self.retain_inline_tombstone_keys_in_corpus(
+            &mut deleted_inlined_pk_i64,
+            &mut deleted_inlined_row_keys,
+        )
+        .await?;
 
         let has_file_key_deletions = !deleted_pk_i64.is_empty() || !deleted_row_keys.is_empty();
         let has_file_deletions = !delete_specs.is_empty() || has_file_key_deletions;
@@ -44317,9 +44331,77 @@ impl CayenneTableProvider {
         Ok(Arc::new(view))
     }
 
+    /// Keep only the conflict keys that are stored inline.
+    ///
+    /// A key whose location is unknown (a Bloom hit) is on both the file and the
+    /// inline list, so without this every upsert of a large table tombstones all
+    /// its keys inline, and each inline view rebuild loads them all.
+    ///
+    /// The caller holds `write_lock`, so no inline write lands between this check
+    /// and the caller's commit. Keeps every key when the view cannot be shown to
+    /// hold every inline row. Object-native only: its inline corpus is small,
+    /// while elsewhere it can hold millions of rows and this walks all of them.
+    async fn retain_inline_tombstone_keys_in_corpus(
+        &self,
+        deleted_inlined_pk_i64: &mut Vec<i64>,
+        deleted_inlined_row_keys: &mut Vec<Box<[u8]>>,
+    ) -> Result<()> {
+        // In-memory CDC commits inline rows that no view shows until a restart.
+        if !self.catalog().commits_source_positions()
+            || self.cdc_durability().is_memory()
+            || (deleted_inlined_pk_i64.is_empty() && deleted_inlined_row_keys.is_empty())
+        {
+            return Ok(());
+        }
+
+        // Another scope's committed inline rows are in no view this can read, and
+        // waiting for their publish can deadlock a caller that holds the listing fence.
+        let scope = crate::catalog::same_record_scope_id();
+        if self.held_publishes.borrow().publishes_of_others(scope) > 0 {
+            return Ok(());
+        }
+
+        let view = if self.scope_has_unpublished_changes() {
+            self.writer_inlined_view().await?
+        } else {
+            let is_current = |cached: &InlinedCache| {
+                cached.generation != u64::MAX
+                    && cached.structural_epoch
+                        == self.inlined_structural_epoch.load(Ordering::Acquire)
+                    && cached.materialized_through_sequence
+                        == self.published_inlined_seq.load(Ordering::Acquire)
+            };
+            let mut cached = self.inlined_cache.load_full();
+            if !is_current(&cached) {
+                self.cached_inlined_view().await?;
+                // A slower reader can store an older view over the one just built.
+                cached = self.inlined_cache.load_full();
+                if !is_current(&cached) {
+                    return Ok(());
+                }
+            }
+            Arc::clone(&cached.view)
+        };
+
+        let mut inline_pk_i64: HashSet<i64> = HashSet::new();
+        let mut inline_row_keys: HashSet<&[u8]> = HashSet::new();
+        for entry in view.iter() {
+            match entry.physical_pk_membership.as_ref() {
+                InlinedPkMembership::Int64(keys) => inline_pk_i64.extend(keys),
+                InlinedPkMembership::RowKeys(keys) => {
+                    inline_row_keys.extend(keys.iter().map(AsRef::as_ref));
+                }
+                InlinedPkMembership::Unknown => return Ok(()),
+            }
+        }
+        deleted_inlined_pk_i64.retain(|key| inline_pk_i64.contains(key));
+        deleted_inlined_row_keys.retain(|key| inline_row_keys.contains(key.as_ref()));
+        Ok(())
+    }
+
     /// Write small batches directly to the metastore, optionally atomically
     /// rewriting inline rows they replace. Returns `None` when the batches do
-    /// not fit inline, and otherwise the write's publish, which makes its rows
+    /// not fit inline or must be staged, and otherwise the write's publish, which makes its rows
     /// visible: run it once the write's catalog change has committed
     /// ([`Self::publish_when_committed`]).
     pub(crate) async fn try_inline_batches_with_inlined_deletions(
@@ -44337,6 +44419,20 @@ impl CayenneTableProvider {
         let inline_max_rows = self.context.inline_max_rows();
         let inline_max_bytes = self.context.inline_max_bytes();
         if inline_max_rows == 0 || inline_max_bytes == 0 || total_rows > inline_max_rows {
+            return Ok(None);
+        }
+        let mut deleted_inlined_pk_i64 = deleted_inlined_pk_i64.to_vec();
+        let mut deleted_inlined_row_keys = deleted_inlined_row_keys.to_vec();
+        self.retain_inline_tombstone_keys_in_corpus(
+            &mut deleted_inlined_pk_i64,
+            &mut deleted_inlined_row_keys,
+        )
+        .await?;
+        // In the object-native metastore, rewriting inline rows rebuilds the inline view, which
+        // loads every inline tombstone (millions under sustained CDC); staging supersedes them without it.
+        if self.catalog().commits_source_positions()
+            && (!deleted_inlined_pk_i64.is_empty() || !deleted_inlined_row_keys.is_empty())
+        {
             return Ok(None);
         }
         // Coalesce before serializing. A CDC write arrives as one RecordBatch per
@@ -44393,8 +44489,8 @@ impl CayenneTableProvider {
 
         let rewrite = self
             .build_inlined_data_rewrite_for_pk_keys(
-                deleted_inlined_pk_i64,
-                deleted_inlined_row_keys,
+                &deleted_inlined_pk_i64,
+                &deleted_inlined_row_keys,
             )
             .await?;
         let removed_rows = rewrite.removed_rows;
@@ -44991,6 +45087,7 @@ impl CayenneTableProvider {
             batches: filtered_batches,
             envelope: Arc::clone(&entry.envelope),
             statistics: Arc::clone(&entry.statistics),
+            physical_pk_membership: Arc::clone(&entry.physical_pk_membership),
         })
     }
 
@@ -45053,6 +45150,7 @@ impl CayenneTableProvider {
         let entry_batches = deserialize_ipc_to_batch(&entry.data_ipc)
             .map_err(|e| super::Error::Arrow { source: e })?;
         let entry_batches = self.adapt_inlined_batches_to_live_schema(entry_batches)?;
+        let physical_pk_membership = Arc::new(self.inlined_pk_membership(&entry_batches)?);
         // Pre-filter stats are a conservative superset: tombstone removal can only
         // shrink row ranges, never widen min/max.
         let schema = entry_batches
@@ -45076,7 +45174,53 @@ impl CayenneTableProvider {
             batches: filtered_batches,
             envelope: Arc::new(entry),
             statistics,
+            physical_pk_membership,
         })
+    }
+
+    /// The primary keys stored in decoded inline batches, before any deletion
+    /// filter hides rows. [`InlinedPkMembership::Unknown`] on catalogs where no
+    /// write asks for it, and when a key cannot be read, so every key is kept.
+    fn inlined_pk_membership(&self, batches: &[RecordBatch]) -> Result<InlinedPkMembership> {
+        if !self.catalog().commits_source_positions() || self.pk_column_indices.is_empty() {
+            return Ok(InlinedPkMembership::Unknown);
+        }
+        match &self.pk_deletion_strategy {
+            PkDeletionStrategyWithCache::Int64Pk { .. } => {
+                let mut keys = HashSet::new();
+                for batch in batches {
+                    match batch
+                        .column(self.pk_column_indices[0])
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                    {
+                        Some(column) if column.null_count() == 0 => {
+                            keys.extend(column.values().iter().copied());
+                        }
+                        _ => return Ok(InlinedPkMembership::Unknown),
+                    }
+                }
+                Ok(InlinedPkMembership::Int64(keys))
+            }
+            PkDeletionStrategyWithCache::RowConverterBased { .. } => {
+                let converter = self.build_pk_converter(&self.pk_column_indices)?;
+                let mut keys = HashSet::new();
+                for batch in batches {
+                    let pk_columns: Vec<ArrayRef> = self
+                        .pk_column_indices
+                        .iter()
+                        .map(|&index| Arc::clone(batch.column(index)))
+                        .collect();
+                    if pk_columns.iter().any(|column| column.null_count() > 0) {
+                        return Ok(InlinedPkMembership::Unknown);
+                    }
+                    let rows = converter.convert_columns(&pk_columns)?;
+                    keys.extend(rows.iter().map(|row| bytes_key(row.as_ref())));
+                }
+                Ok(InlinedPkMembership::RowKeys(keys))
+            }
+            PkDeletionStrategyWithCache::PositionBased { .. } => Ok(InlinedPkMembership::Unknown),
+        }
     }
 
     /// Flatten a per-entry view into the cached [`InlinedCache`] (shared tail of
