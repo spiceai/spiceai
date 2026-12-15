@@ -1647,6 +1647,17 @@ impl Script {
             if let Action::Background(b) = &step.action {
                 backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
             }
+            // A `lag` sampler's own checks run after its errors are
+            // classified, so a known failure would hide them.
+            if let Action::StopBackground { id, known, .. } = &step.action
+                && !known.is_empty()
+            {
+                ensure!(
+                    backgrounds.get(id) != Some(&true),
+                    "step {}: `known` does not apply to a `lag` background, whose own checks it would hide",
+                    step.index
+                );
+            }
             if let Action::StopBackground {
                 id,
                 expect_samples,
@@ -2802,12 +2813,6 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                         }
                     };
                     let writer = inner.string("writer")?;
-                    // A `lag` sampler's own checks run after its errors are
-                    // classified, so a known failure would hide them.
-                    ensure!(
-                        known.is_empty() || (expect_samples.is_none() && writer.is_none()),
-                        "`known` does not combine with `expect-samples` or `writer`"
-                    );
                     inner.finish()?;
                     (
                         id,
@@ -4208,8 +4213,8 @@ mod tests {
                 "step 2: `writer: nobody` names no earlier background",
             ),
             (
-                "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, known: pair, expect-samples: { src: SELECT 1 } }\n",
-                "step 2: `known` does not combine with `expect-samples` or `writer`",
+                "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, known: pair }\n",
+                "step 2: `known` does not apply to a `lag` background, whose own checks it would hide",
             ),
         ] {
             assert_eq!(

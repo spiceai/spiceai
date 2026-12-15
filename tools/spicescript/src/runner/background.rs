@@ -430,7 +430,14 @@ pub(super) async fn stop_background(
     );
     // The report's own checks (an iteration ran, one succeeded, a measured
     // value stayed below its bound) are other failures, so they come first.
-    let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
+    let (shown, per_second) = report(
+        id,
+        &stats,
+        known_failures.len(),
+        ran,
+        background.every,
+        measure.as_ref(),
+    )?;
     ensure!(
         known_failures.is_empty(),
         "{} of {} iterations failed with the known failure; first: {}\nfailed from {} to {}",
@@ -517,6 +524,7 @@ fn classify<'a>(
 fn report(
     id: &str,
     stats: &BackgroundStats,
+    known: usize,
     ran: Duration,
     every: Option<Duration>,
     measure: Option<&crate::script::Measure>,
@@ -527,8 +535,13 @@ fn report(
     );
     ensure!(
         !stats.latencies.is_empty(),
-        "background '{id}' had no successful iteration: all {} failed with allowed errors, so it measured nothing",
-        stats.iterations
+        "background '{id}' had no successful iteration: all {} failed with allowed errors{}, so it measured nothing",
+        stats.iterations,
+        if known == 0 {
+            String::new()
+        } else {
+            format!(" or the known failure ({known} of them)")
+        }
     );
     // The commonest allowed errors, numbers aside, so that what was allowed
     // is seen rather than only counted.
@@ -644,10 +657,18 @@ mod tests {
         assert_eq!(
             format!(
                 "{:#}",
-                report("b", &failed, Duration::from_secs(1), None, None)
+                report("b", &failed, 0, Duration::from_secs(1), None, None)
                     .expect_err("nothing measured")
             ),
             "background 'b' had no successful iteration: all 3 failed with allowed errors, so it measured nothing"
+        );
+        assert_eq!(
+            format!(
+                "{:#}",
+                report("b", &failed, 2, Duration::from_secs(1), None, None)
+                    .expect_err("nothing measured")
+            ),
+            "background 'b' had no successful iteration: all 3 failed with allowed errors or the known failure (2 of them), so it measured nothing"
         );
         let paced = BackgroundStats {
             iterations: 2,
@@ -658,6 +679,7 @@ mod tests {
         let (shown, per_second) = report(
             "b",
             &paced,
+            0,
             Duration::from_secs(1),
             Some(Duration::from_millis(500)),
             None,
@@ -688,7 +710,7 @@ mod tests {
             measured: (1..=n).map(f64::from).collect(),
         };
         let shown = |n| {
-            report("b", &stats(n), Duration::from_secs(1), None, Some(&measure))
+            report("b", &stats(n), 0, Duration::from_secs(1), None, Some(&measure))
                 .expect("measured")
                 .0
         };
