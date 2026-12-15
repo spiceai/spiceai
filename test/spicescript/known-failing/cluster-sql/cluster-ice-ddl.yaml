@@ -5,7 +5,9 @@ description: >
   with a partitioned Cayenne acceleration returns each row once after an
   `INSERT … UNION ALL`, as DuckDB reads the same table. After
   `CREATE TABLE IF NOT EXISTS` on that existing table, the scheduler returns
-  the rows of some partitions twice (9 rows instead of 6).
+  the rows of some partitions twice (9 rows instead of 6). In some runs that
+  query instead returns no rows, or fails because a Vortex file it reads no
+  longer exists, for at least 30 s, while `count(*)` returns 6.
 
 sources:
   lake: { kind: iceberg }

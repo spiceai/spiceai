@@ -41,11 +41,9 @@ the first load:
   It is never inferred for other refresh modes because a configured `on_conflict`
   redirects writes to the accelerator only — inferring one would silently reroute
   `write_mode: write_through` DML away from the federated source.
-- **Sort** order is *not* applied for `refresh_mode: changes` on refresh-time-sorted
-  engines (Arrow): CDC is driven by the upsert (primary) key rather than a
-  refresh-time sort, and applying one can perturb the initial snapshot. Cayenne is
-  the exception — its `cayenne_sort_columns` orders the background compaction
-  rewrite, not the change stream, so it applies in every refresh mode.
+- **Sort** order applies in every refresh mode, `refresh_mode: changes` included:
+  Cayenne's `cayenne_sort_columns` orders the background compaction rewrite, not
+  the change stream.
 
 ## Supported connectors
 
@@ -163,20 +161,13 @@ those keys — no other change required.
 
 ## How sort columns are applied
 
-Sort columns map to the engine's existing sort parameter, only when you have not
-set one yourself:
+Sort columns map to Cayenne's `cayenne_sort_columns` (bare column names; Cayenne
+sorts by column and ignores direction), only when you have not set
+`cayenne_sort_columns` or `sort_columns` yourself.
 
-- **Arrow** → `arrow_sort_columns` (direction-qualified, e.g.
-  `"created_at DESC, id ASC"`).
-- **Cayenne** → `cayenne_sort_columns` (bare column names; Cayenne sorts by
-  column and ignores direction).
-- **SQLite / PostgreSQL accelerators** have no sort parameter, so sort
-  inference is skipped.
-- **`refresh_mode: changes` (CDC)** — sort inference is skipped for the
-  refresh-time-sorted engines (Arrow); the change-stream accelerator is
-  driven by the upsert key, not a refresh-time sort. Cayenne's
-  `cayenne_sort_columns` orders the background compaction rewrite instead, so it
-  still applies for CDC.
+- **`refresh_mode: changes` (CDC)** — sort inference still applies:
+  `cayenne_sort_columns` orders the background compaction rewrite, not the
+  change stream.
 
 ## Notes & limitations
 

@@ -45,12 +45,14 @@ use datafusion::optimizer::OptimizerRule;
 use planning::{
     CayennePhysicalCodec, insert_cayenne_cross_join_reassociation_rule,
     insert_cayenne_cte_materialization, insert_cayenne_filter_propagation_rule,
-    insert_cayenne_inlist_to_range_rewrite, insert_cayenne_push_down_semi_join,
+    insert_cayenne_inlist_to_range_rewrite, insert_cayenne_json_key_rewrite,
+    insert_cayenne_push_down_semi_join, seeing_through_json_key_scans,
 };
 
 use cayenne::optimizer_rules::{
-    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
-    CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter,
+    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing,
+    CayenneFileAggregateCacheRewriter, CayenneJoinRewriter, CayenneMaintainedAggregateRewriter,
+    CayenneStatsAggregateRewriter,
 };
 use datafusion::common::TableReference;
 use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
@@ -674,175 +676,165 @@ fn compaction_budget_snapshot() -> (u64, u64) {
     )
 }
 
-/// The node disk cache's counters and contents
-/// ([`cayenne::disk_cache::process_disk_cache`]), read at scrape time. A
-/// process without the cache reports none of them.
+/// The warm tier's counters and contents
+/// ([`cayenne::disk_cache::process_disk_cache_metrics`]) and the bytes the
+/// memory segment cache served, read at scrape time. A process where the warm
+/// tier does not apply reports none of them.
 fn register_disk_cache_metrics(meter: &opentelemetry::metrics::Meter) {
-    register_disk_cache_instruments(meter, || {
-        cayenne::disk_cache::process_disk_cache().map(|cache| cache.stats())
-    });
+    register_disk_cache_instruments(
+        meter,
+        cayenne::disk_cache::process_disk_cache_metrics,
+        vortex_datafusion::segment_cache_hit_bytes,
+    );
 }
 
-/// Whether a disk-cache instrument is an observable counter or gauge.
+/// Whether a tier instrument is an observable counter or gauge.
 #[derive(Clone, Copy)]
 enum DiskCacheInstrumentKind {
     Counter,
     Gauge,
 }
 
-/// One series of a disk-cache instrument: its value in the cache's stats, and
-/// its one label, if any.
+/// The tier a series describes: memory, local disk or the object store.
+#[derive(Clone, Copy)]
+enum Tier {
+    Hot,
+    Warm,
+    Cold,
+}
+
+impl Tier {
+    /// The `tier` label of the tier's series.
+    const fn label(self) -> (&'static str, &'static str) {
+        (
+            "tier",
+            match self {
+                Self::Hot => "hot",
+                Self::Warm => "warm",
+                Self::Cold => "cold",
+            },
+        )
+    }
+}
+
+/// What one scrape reads for a warm tier that holds data.
+struct TierReadings {
+    /// The warm tier's statistics, which count its warm and cold read bytes.
+    warm: Box<object_store_cache::NodeCacheStats>,
+    /// Bytes every Vortex segment cache of the process has served since it
+    /// started, in whole segment buffers.
+    hot_read_bytes: u64,
+}
+
+/// One series of a tier instrument: its value in a scrape's readings, and its
+/// labels.
 type DiskCacheSeries = (
-    fn(&object_store_cache::NodeCacheStats) -> u64,
-    Option<(&'static str, &'static str)>,
+    fn(&TierReadings) -> u64,
+    &'static [(&'static str, &'static str)],
 );
 
-/// One disk-cache instrument and the series it reports.
+/// One tier instrument and the series it reports.
 struct DiskCacheInstrument {
     name: &'static str,
     kind: DiskCacheInstrumentKind,
     description: &'static str,
-    unit: Option<&'static str>,
+    unit: &'static str,
     series: &'static [DiskCacheSeries],
+    /// Whether a warm tier that holds nothing publishes the series, at `0`.
+    published_when_holding_nothing: bool,
 }
+
+const HOT: (&str, &str) = Tier::Hot.label();
+const WARM: (&str, &str) = Tier::Warm.label();
+const COLD: (&str, &str) = Tier::Cold.label();
 
 const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_accesses",
+        name: "cayenne_read_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative cache blocks (1 MiB) looked up by reads through the Cayenne disk cache.",
-        unit: Some("{block}"),
-        series: &[(|stats| stats.accesses, None)],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_hits",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative cache blocks (1 MiB) served without an object-store read, including blocks served from another read's in-flight fetch.",
-        unit: Some("{block}"),
-        series: &[(|stats| stats.hits, None)],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_inserted_bytes",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes added to the Cayenne disk cache, by cause: a read that fetched them from the object store, or a write of the file through Spice.",
-        unit: Some("By"),
+        description: "Cumulative bytes reads of Cayenne data were served, by tier: hot is every Vortex segment cache hit in the process since it started, in whole segment buffers; warm and cold are the bytes reads of data files asked for from the local disk and from the object store, footers included. Bytes taken from another read's download in flight count as cold.",
+        unit: "By",
         series: &[
-            (|stats| stats.read_fill_bytes, Some(("cause", "read"))),
+            (|r| r.hot_read_bytes, &[HOT]),
+            (|r| r.warm.warm_read_bytes, &[WARM]),
+            (|r| r.warm.cold_read_bytes, &[COLD]),
+        ],
+        published_when_holding_nothing: false,
+    },
+    DiskCacheInstrument {
+        name: "cayenne_tier_errors",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative errors of a Cayenne tier, by operation: reading byte ranges it holds, filling it, removing from it, or a block it held but did not read from its disk within 1 s (read_timeout). The read goes to the object store and still succeeds; a read_timeout read waited up to 1 s first.",
+        unit: "{error}",
+        series: &[
+            (|r| r.warm.read_errors, &[WARM, ("operation", "read")]),
+            (|r| r.warm.fill_errors, &[WARM, ("operation", "fill")]),
+            (|r| r.warm.evict_errors, &[WARM, ("operation", "evict")]),
             (
-                |stats| stats.written_through_bytes,
-                Some(("cause", "write")),
+                |r| r.warm.lookup_timeouts,
+                &[WARM, ("operation", "read_timeout")],
             ),
         ],
+        published_when_holding_nothing: false,
     },
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_evicted_bytes",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative block payload bytes the Cayenne disk cache evicted, by reason: to stay within its capacity, because no table references the file any more, or because an entry did not verify.",
-        unit: Some("By"),
-        series: &[
-            (|stats| stats.evicted_bytes_size, Some(("reason", "size"))),
-            (
-                |stats| stats.evicted_bytes_unreferenced,
-                Some(("reason", "unreferenced")),
-            ),
-            (
-                |stats| stats.evicted_bytes_corrupt,
-                Some(("reason", "corrupt")),
-            ),
-        ],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_dropped_bytes",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes a read fetched or an upload wrote that the Cayenne disk cache did not keep, by reason: the disk-write queue or write-through backlog was full, admission found no room, or the file changed while a block was fetched or uploaded. The read or upload is unaffected. A queue-full block is fetched from the object store again on its next read.",
-        unit: Some("By"),
-        series: &[
-            (
-                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::QueueFull),
-                Some((
-                    "reason",
-                    object_store_cache::DroppedReason::QueueFull.label(),
-                )),
-            ),
-            (
-                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::NoRoom),
-                Some(("reason", object_store_cache::DroppedReason::NoRoom.label())),
-            ),
-            (
-                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::Changed),
-                Some(("reason", object_store_cache::DroppedReason::Changed.label())),
-            ),
-        ],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_errors",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative Cayenne disk cache errors, by operation: reading cached byte ranges, filling the cache, or evicting from it. A read that hits one is served from the object store.",
-        unit: Some("{error}"),
-        series: &[
-            (|stats| stats.read_errors, Some(("operation", "read"))),
-            (|stats| stats.fill_errors, Some(("operation", "fill"))),
-            (|stats| stats.evict_errors, Some(("operation", "evict"))),
-        ],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_timeouts",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative cache blocks the Cayenne disk cache held but did not read from its own disk within 1 s, so the read went to the object store instead and still succeeded. A rise means the cache disk is slow or stuck: each such read waited up to 1 s first.",
-        unit: Some("{block}"),
-        series: &[(|stats| stats.lookup_timeouts, None)],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_used_bytes",
+        name: "cayenne_resident_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
-        description: "Bytes on disk the Cayenne disk cache's files take.",
-        unit: Some("By"),
-        series: &[(|stats| stats.used_bytes, None)],
+        description: "Bytes on disk a Cayenne tier's files take, the number cayenne_capacity_bytes limits.",
+        unit: "By",
+        series: &[(|r| r.warm.used_bytes, &[WARM])],
+        published_when_holding_nothing: true,
     },
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_capacity_bytes",
+        name: "cayenne_capacity_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
-        description: "Bytes the Cayenne disk cache may hold now: its budget, or less while its volume is short of free space.",
-        unit: Some("By"),
-        series: &[(|stats| stats.capacity_bytes, None)],
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_entries",
-        kind: DiskCacheInstrumentKind::Gauge,
-        description: "Entries resident in the Cayenne disk cache.",
-        unit: Some("{entry}"),
-        series: &[(|stats| stats.entries, None)],
+        description: "Bytes a Cayenne tier may hold now: its size, or less while its volume is short of free space; 0 for a tier that holds nothing.",
+        unit: "By",
+        series: &[(|r| r.warm.capacity_bytes, &[WARM])],
+        published_when_holding_nothing: true,
     },
 ];
 
-/// Register [`DISK_CACHE_INSTRUMENTS`] on `meter`, each observing the stats
-/// `stats` reads at scrape time; none when it reads none.
+/// Register [`DISK_CACHE_INSTRUMENTS`] on `meter`, each observing what
+/// `metrics` and `hot_read_bytes` read at scrape time: every series for a
+/// warm tier that holds data, only those published when holding nothing, at
+/// `0`, for one that holds nothing, and none where there is no warm tier.
 fn register_disk_cache_instruments(
     meter: &opentelemetry::metrics::Meter,
-    stats: fn() -> Option<object_store_cache::NodeCacheStats>,
+    metrics: fn() -> Option<cayenne::disk_cache::ProcessDiskCacheMetrics>,
+    hot_read_bytes: fn() -> u64,
 ) {
     fn configure<'a, I>(
         builder: opentelemetry::metrics::AsyncInstrumentBuilder<'a, I, u64>,
         instrument: &'static DiskCacheInstrument,
-        stats: fn() -> Option<object_store_cache::NodeCacheStats>,
+        metrics: fn() -> Option<cayenne::disk_cache::ProcessDiskCacheMetrics>,
+        hot_read_bytes: fn() -> u64,
     ) -> opentelemetry::metrics::AsyncInstrumentBuilder<'a, I, u64> {
-        let builder = builder.with_description(instrument.description);
-        let builder = match instrument.unit {
-            Some(unit) => builder.with_unit(unit),
-            None => builder,
-        };
-        builder.with_callback(move |obs| {
-            let Some(stats) = stats() else {
-                return;
-            };
-            for (value, label) in instrument.series {
-                if let Some((key, label)) = label {
-                    obs.observe(value(&stats), &[opentelemetry::KeyValue::new(*key, *label)]);
-                } else {
-                    obs.observe(value(&stats), &[]);
+        use cayenne::disk_cache::ProcessDiskCacheMetrics;
+        builder
+            .with_description(instrument.description)
+            .with_unit(instrument.unit)
+            .with_callback(move |obs| {
+                let readings = match metrics() {
+                    Some(ProcessDiskCacheMetrics::HoldsData(warm)) => Some(TierReadings {
+                        warm,
+                        hot_read_bytes: hot_read_bytes(),
+                    }),
+                    Some(ProcessDiskCacheMetrics::HoldsNothing)
+                        if instrument.published_when_holding_nothing =>
+                    {
+                        None
+                    }
+                    Some(ProcessDiskCacheMetrics::HoldsNothing) | None => return,
+                };
+                for (value, labels) in instrument.series {
+                    let labels: Vec<opentelemetry::KeyValue> = labels
+                        .iter()
+                        .map(|(key, label)| opentelemetry::KeyValue::new(*key, *label))
+                        .collect();
+                    obs.observe(readings.as_ref().map_or(0, value), &labels);
                 }
-            }
-        })
+            })
     }
     for instrument in DISK_CACHE_INSTRUMENTS {
         match instrument.kind {
@@ -850,7 +842,8 @@ fn register_disk_cache_instruments(
                 let _ = configure(
                     meter.u64_observable_counter(instrument.name),
                     instrument,
-                    stats,
+                    metrics,
+                    hot_read_bytes,
                 )
                 .build();
             }
@@ -858,7 +851,8 @@ fn register_disk_cache_instruments(
                 let _ = configure(
                     meter.u64_observable_gauge(instrument.name),
                     instrument,
-                    stats,
+                    metrics,
+                    hot_read_bytes,
                 )
                 .build();
             }
@@ -868,14 +862,18 @@ fn register_disk_cache_instruments(
 
 #[cfg(test)]
 mod disk_cache_metrics_tests {
+    use cayenne::disk_cache::ProcessDiskCacheMetrics;
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::Resource;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
 
     use super::register_disk_cache_instruments;
 
+    /// Bytes the memory segment cache served, in every scrape of these tests.
+    const HOT_READ_BYTES: u64 = 11;
+
     /// Each `name{label}` series a scrape reports, with its value.
-    fn scrape(stats: fn() -> Option<object_store_cache::NodeCacheStats>) -> Vec<String> {
+    fn scrape(metrics: fn() -> Option<ProcessDiskCacheMetrics>) -> Vec<String> {
         let registry = prometheus::Registry::new();
         let exporter = opentelemetry_prometheus::exporter()
             .with_registry(registry.clone())
@@ -889,7 +887,7 @@ mod disk_cache_metrics_tests {
             .with_resource(Resource::builder_empty().build())
             .with_reader(exporter)
             .build();
-        register_disk_cache_instruments(&provider.meter("cayenne"), stats);
+        register_disk_cache_instruments(&provider.meter("cayenne"), metrics, || HOT_READ_BYTES);
         let mut series = Vec::new();
         for family in registry.gather() {
             for metric in family.get_metric() {
@@ -909,41 +907,90 @@ mod disk_cache_metrics_tests {
         series
     }
 
-    /// Without an open cache a scrape reports no disk-cache series; with one,
-    /// every series and label value is reported from the start, at 0.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the metrics source it stands in for returns an `Option`"
+    )]
+    fn holding(stats: object_store_cache::NodeCacheStats) -> Option<ProcessDiskCacheMetrics> {
+        Some(ProcessDiskCacheMetrics::HoldsData(Box::new(stats)))
+    }
+
+    /// Where the warm tier does not apply a scrape reports no tier series;
+    /// where it holds nothing, only its capacity and resident bytes, at 0;
+    /// where it holds data, exactly the four tier families with every series
+    /// and label value from the start, the warm tier's at 0.
     #[test]
     fn series_are_absent_without_a_cache_and_all_published_with_one() {
         assert_eq!(scrape(|| None), Vec::<String>::new());
         assert_eq!(
-            scrape(|| Some(object_store_cache::NodeCacheStats::default())),
+            scrape(|| Some(ProcessDiskCacheMetrics::HoldsNothing)),
             [
-                "cayenne_disk_cache_accesses{} 0",
-                "cayenne_disk_cache_capacity_bytes{} 0",
-                "cayenne_disk_cache_dropped_bytes{reason=changed} 0",
-                "cayenne_disk_cache_dropped_bytes{reason=no_room} 0",
-                "cayenne_disk_cache_dropped_bytes{reason=queue_full} 0",
-                "cayenne_disk_cache_entries{} 0",
-                "cayenne_disk_cache_errors{operation=evict} 0",
-                "cayenne_disk_cache_errors{operation=fill} 0",
-                "cayenne_disk_cache_errors{operation=read} 0",
-                "cayenne_disk_cache_evicted_bytes{reason=corrupt} 0",
-                "cayenne_disk_cache_evicted_bytes{reason=size} 0",
-                "cayenne_disk_cache_evicted_bytes{reason=unreferenced} 0",
-                "cayenne_disk_cache_hits{} 0",
-                "cayenne_disk_cache_inserted_bytes{cause=read} 0",
-                "cayenne_disk_cache_inserted_bytes{cause=write} 0",
-                "cayenne_disk_cache_timeouts{} 0",
-                "cayenne_disk_cache_used_bytes{} 0",
+                "cayenne_capacity_bytes{tier=warm} 0",
+                "cayenne_resident_bytes{tier=warm} 0",
+            ]
+        );
+        assert_eq!(
+            scrape(|| holding(object_store_cache::NodeCacheStats::default())),
+            [
+                "cayenne_capacity_bytes{tier=warm} 0",
+                "cayenne_read_bytes{tier=cold} 0",
+                &format!("cayenne_read_bytes{{tier=hot}} {HOT_READ_BYTES}"),
+                "cayenne_read_bytes{tier=warm} 0",
+                "cayenne_resident_bytes{tier=warm} 0",
+                "cayenne_tier_errors{operation=evict,tier=warm} 0",
+                "cayenne_tier_errors{operation=fill,tier=warm} 0",
+                "cayenne_tier_errors{operation=read,tier=warm} 0",
+                "cayenne_tier_errors{operation=read_timeout,tier=warm} 0",
             ]
         );
     }
 
-    /// `timeouts` publishes the cache's lookup timeouts, not its shared-fetch
-    /// wait timeouts.
+    /// Each series reads its own counter: read bytes per tier, capacity,
+    /// resident bytes and each error operation. The warm tier's block counts
+    /// and copy counters are not published.
+    #[test]
+    fn tier_series_read_their_own_counters() {
+        let series = scrape(|| {
+            holding(object_store_cache::NodeCacheStats {
+                warm_read_bytes: 9,
+                cold_read_bytes: 10,
+                capacity_bytes: 7,
+                used_bytes: 6,
+                read_errors: 1,
+                fill_errors: 2,
+                evict_errors: 4,
+                lookup_timeouts: 3,
+                accesses: 12,
+                hits: 13,
+                entries: 14,
+                read_fill_bytes: 15,
+                written_through_bytes: 16,
+                evicted_bytes_size: 17,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        assert_eq!(
+            series,
+            [
+                "cayenne_capacity_bytes{tier=warm} 7",
+                "cayenne_read_bytes{tier=cold} 10",
+                &format!("cayenne_read_bytes{{tier=hot}} {HOT_READ_BYTES}"),
+                "cayenne_read_bytes{tier=warm} 9",
+                "cayenne_resident_bytes{tier=warm} 6",
+                "cayenne_tier_errors{operation=evict,tier=warm} 4",
+                "cayenne_tier_errors{operation=fill,tier=warm} 2",
+                "cayenne_tier_errors{operation=read,tier=warm} 1",
+                "cayenne_tier_errors{operation=read_timeout,tier=warm} 3",
+            ]
+        );
+    }
+
+    /// `read_timeout` publishes the cache's lookup timeouts, not its
+    /// shared-fetch wait timeouts.
     #[test]
     fn timeouts_are_the_lookup_timeouts() {
         let series = scrape(|| {
-            Some(object_store_cache::NodeCacheStats {
+            holding(object_store_cache::NodeCacheStats {
                 lookup_timeouts: 3,
                 shared_wait_timeouts: 5,
                 ..object_store_cache::NodeCacheStats::default()
@@ -951,39 +998,11 @@ mod disk_cache_metrics_tests {
         });
         let timeouts: Vec<&String> = series
             .iter()
-            .filter(|s| s.starts_with("cayenne_disk_cache_timeouts"))
-            .collect();
-        assert_eq!(timeouts, ["cayenne_disk_cache_timeouts{} 3"]);
-    }
-
-    /// `inserted_bytes{cause="read"}` is the bytes reads added to the cache:
-    /// fetched blocks that were dropped instead of written are not in it.
-    #[test]
-    fn read_inserted_bytes_exclude_dropped_bytes() {
-        const MIB: u64 = 1 << 20;
-        let series = scrape(|| {
-            Some(object_store_cache::NodeCacheStats {
-                fetched_bytes_query: 8 * MIB,
-                fill_bytes: 3 * MIB,
-                written_through_bytes: MIB,
-                read_fill_bytes: 2 * MIB,
-                dropped_bytes_queue_full: 6 * MIB,
-                ..object_store_cache::NodeCacheStats::default()
-            })
-        });
-        let inserted: Vec<&String> = series
-            .iter()
-            .filter(|s| s.starts_with("cayenne_disk_cache_inserted_bytes"))
+            .filter(|s| s.contains("operation=read_timeout"))
             .collect();
         assert_eq!(
-            inserted,
-            [
-                &format!(
-                    "cayenne_disk_cache_inserted_bytes{{cause=read}} {}",
-                    2 * MIB
-                ),
-                &format!("cayenne_disk_cache_inserted_bytes{{cause=write}} {MIB}"),
-            ]
+            timeouts,
+            ["cayenne_tier_errors{operation=read_timeout,tier=warm} 3"]
         );
     }
 }
@@ -1008,7 +1027,8 @@ pub fn register_cayenne_telemetry() {
     // well before the real meter provider replaces the startup noop one.
     vortex_datafusion::register_segment_cache_metrics();
 
-    // The node disk cache, when the runtime opened one: with no cache, no series.
+    // The warm tier, and the bytes each tier served while it holds data; no
+    // series where the warm tier does not apply.
     register_disk_cache_metrics(&meter);
 
     // --- Replicas: how far each dataset served from another instance's
@@ -1274,6 +1294,17 @@ const SMALL_WRITE_INLINE_MAX_ROWS: usize = cayenne::metadata::DEFAULT_INLINE_MAX
 const SMALL_WRITE_INLINE_MAX_BYTES: usize = cayenne::metadata::DEFAULT_INLINE_MAX_BYTES;
 const SMALL_WRITE_INLINE_MAX_BUFFER_BYTES: usize =
     cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES;
+/// The connector whose datasets have no source: rows arrive only through writes.
+const SINK_CONNECTOR: &str = "sink";
+/// Per-write inline admission caps of a [`RefreshWriteProfile::StreamAppend`] table:
+/// the most rows and bytes of a small group of concurrent appends the runtime writes
+/// to one dataset (`SMALL_GROUP_MAX_ROWS` and `SMALL_GROUP_MAX_BYTES` in the runtime's
+/// append coalescer), so a small group is inlined whole. The runtime writes a larger
+/// group only for a backlog the size of a data file, and that group is written as
+/// data files: its rows skip the inline tier and its flush. What a scan reads from
+/// the inline tier is bounded by the flush caps, not these.
+const STREAM_APPEND_INLINE_MAX_ROWS: usize = 32_768;
+const STREAM_APPEND_INLINE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Longest `refresh_check_interval` at which a scheduled `append` still counts as
 /// a small-write (CDC-shaped) stream rather than a bulk load. Shared by both
 /// classification entry points ([`refresh_write_profile`] and
@@ -1544,6 +1575,16 @@ pub(crate) enum RefreshWriteProfile {
     /// `snapshot`, or refresh `disabled` with writes arriving another way). Files
     /// build up across writes, so compaction stays on at the conservative cadence.
     BulkAppend,
+    /// Rows arrive only through writes to a `sink` dataset (OpenTelemetry exports,
+    /// `INSERT INTO`), many small appends at a time. No source refreshes the table,
+    /// so the appends are the whole load: each one that fits the admission caps is
+    /// inlined into the metastore and the inline tier is flushed to Vortex in large
+    /// files, instead of every append writing a Vortex file of its own. The caps admit
+    /// a whole group of appends the runtime writes together, short of a backlog the
+    /// size of a data file, which is written as one. Durability stays `file`:
+    /// there is no source to replay an acknowledged write from, so the in-memory CDC
+    /// tier does not apply.
+    StreamAppend,
 }
 
 impl RefreshWriteProfile {
@@ -1552,7 +1593,15 @@ impl RefreshWriteProfile {
     pub(crate) fn classify(
         refresh_mode: RefreshMode,
         refresh_check_interval: Option<Duration>,
+        connector: Option<&str>,
     ) -> Self {
+        // A sink has no source, so its refresh mode only says how its writes are
+        // applied: `append` and `disabled` both mean rows arrive as appends.
+        if connector == Some(SINK_CONNECTOR)
+            && matches!(refresh_mode, RefreshMode::Append | RefreshMode::Disabled)
+        {
+            return Self::StreamAppend;
+        }
         match refresh_mode {
             RefreshMode::Caching | RefreshMode::Changes => Self::SmallWrite,
             RefreshMode::Append => {
@@ -1593,6 +1642,7 @@ impl RefreshWriteProfile {
     pub(crate) fn from_spicepod(
         accel: &spicepod::acceleration::Acceleration,
         unset_refresh_mode: RefreshMode,
+        connector: Option<&str>,
     ) -> Self {
         let refresh_mode = accel
             .refresh_mode
@@ -1602,7 +1652,7 @@ impl RefreshWriteProfile {
             .refresh_check_interval
             .as_deref()
             .and_then(|raw| fundu::parse_duration(raw).ok());
-        Self::classify(refresh_mode, interval)
+        Self::classify(refresh_mode, interval, connector)
     }
 
     /// Whether a table on this profile ever accumulates files for compaction to
@@ -1630,8 +1680,35 @@ impl RefreshWriteProfile {
     pub(crate) const fn inlines_small_writes(self) -> bool {
         matches!(
             self,
-            RefreshWriteProfile::SmallWrite | RefreshWriteProfile::BulkOverwrite
+            RefreshWriteProfile::SmallWrite
+                | RefreshWriteProfile::BulkOverwrite
+                | RefreshWriteProfile::StreamAppend
         )
+    }
+
+    /// Whether inlined writes accumulate in the inline tier until a flush, so its
+    /// flush caps are sized from the host: true for the profiles that inline and keep
+    /// files across writes. A whole-table replace leaves one inline entry.
+    pub(crate) const fn accumulates_inline_writes(self) -> bool {
+        self.inlines_small_writes() && self.needs_compaction()
+    }
+
+    /// The per-write inline admission caps `(rows, entry bytes, buffer bytes)` this
+    /// profile applies when no param sets them; all zero when it inlines nothing.
+    pub(crate) const fn inline_admission_caps(self) -> (usize, usize, usize) {
+        match self {
+            RefreshWriteProfile::SmallWrite | RefreshWriteProfile::BulkOverwrite => (
+                SMALL_WRITE_INLINE_MAX_ROWS,
+                SMALL_WRITE_INLINE_MAX_BYTES,
+                SMALL_WRITE_INLINE_MAX_BUFFER_BYTES,
+            ),
+            RefreshWriteProfile::StreamAppend => (
+                STREAM_APPEND_INLINE_MAX_ROWS,
+                STREAM_APPEND_INLINE_MAX_BYTES,
+                STREAM_APPEND_INLINE_MAX_BYTES,
+            ),
+            RefreshWriteProfile::BulkAppend => (0, 0, 0),
+        }
     }
 }
 
@@ -1641,8 +1718,9 @@ fn apply_refresh_mode_defaults(
     acceleration: &Acceleration,
     inline_flush_caps: autotune::InlineFlushCaps,
 ) {
-    match refresh_write_profile(source, acceleration) {
-        RefreshWriteProfile::SmallWrite => {
+    let profile = refresh_write_profile(source, acceleration);
+    match profile {
+        RefreshWriteProfile::SmallWrite | RefreshWriteProfile::StreamAppend => {
             config.compaction_trigger_files = SMALL_WRITE_COMPACTION_TRIGGER_FILES;
             config.compaction_trigger_protected_snapshots =
                 SMALL_WRITE_COMPACTION_TRIGGER_PROTECTED_SNAPSHOTS;
@@ -1650,12 +1728,17 @@ fn apply_refresh_mode_defaults(
                 SMALL_WRITE_COMPACTION_TRIGGER_SNAPSHOT_AGE_MS;
             config.compaction_background_interval_ms =
                 SMALL_WRITE_COMPACTION_BACKGROUND_INTERVAL_MS;
-            // Per-entry inline-admission caps stay static by design: inlined entries
-            // are re-read on every scan with no zone-map pruning, so raising them is
-            // pure read-amp (see `provider::table` inlining-caps comment).
-            config.inline_max_rows = SMALL_WRITE_INLINE_MAX_ROWS;
-            config.inline_max_bytes = SMALL_WRITE_INLINE_MAX_BYTES;
-            config.inline_max_buffer_bytes = SMALL_WRITE_INLINE_MAX_BUFFER_BYTES;
+            // The per-write inline admission caps are fixed per profile, not sized
+            // from the host: a small write admits one CDC delta, and a stream append
+            // a whole group of appends the runtime writes together (a backlog the
+            // size of a data file is written as files instead). Inlined entries
+            // are re-read on every scan with no zone-map pruning, so how much a scan
+            // reads from the inline tier is bounded by the flush caps below.
+            (
+                config.inline_max_rows,
+                config.inline_max_bytes,
+                config.inline_max_buffer_bytes,
+            ) = profile.inline_admission_caps();
             // Memtable flush caps scale with machine memory + metastore storage class
             // (see `autotune::HardwareProfile::inline_flush_caps`). Explicit operator
             // params still override these in the param-resolution pass below.
@@ -1680,14 +1763,18 @@ fn apply_refresh_mode_defaults(
             // `inline_flush_*` memtable caps are deliberately left at their
             // defaults: a whole-table replace leaves exactly one inline entry, so
             // the flush caps never bind.
-            config.inline_max_rows = SMALL_WRITE_INLINE_MAX_ROWS;
-            config.inline_max_bytes = SMALL_WRITE_INLINE_MAX_BYTES;
-            config.inline_max_buffer_bytes = SMALL_WRITE_INLINE_MAX_BUFFER_BYTES;
+            (
+                config.inline_max_rows,
+                config.inline_max_bytes,
+                config.inline_max_buffer_bytes,
+            ) = profile.inline_admission_caps();
         }
         RefreshWriteProfile::BulkAppend => {
-            config.inline_max_rows = 0;
-            config.inline_max_bytes = 0;
-            config.inline_max_buffer_bytes = 0;
+            (
+                config.inline_max_rows,
+                config.inline_max_bytes,
+                config.inline_max_buffer_bytes,
+            ) = profile.inline_admission_caps();
         }
     }
 }
@@ -1704,15 +1791,24 @@ fn apply_refresh_mode_defaults(
 fn refresh_write_profile_for(
     acceleration: &Acceleration,
     resolved_refresh_mode: RefreshMode,
+    connector: Option<&str>,
 ) -> RefreshWriteProfile {
-    RefreshWriteProfile::classify(resolved_refresh_mode, acceleration.refresh_check_interval)
+    RefreshWriteProfile::classify(
+        resolved_refresh_mode,
+        acceleration.refresh_check_interval,
+        connector,
+    )
 }
 
 fn refresh_write_profile(
     source: &dyn AccelerationSource,
     acceleration: &Acceleration,
 ) -> RefreshWriteProfile {
-    refresh_write_profile_for(acceleration, resolved_refresh_mode(source, acceleration))
+    refresh_write_profile_for(
+        acceleration,
+        resolved_refresh_mode(source, acceleration),
+        source.connector_name(),
+    )
 }
 
 /// Whether the dataset writes small batches continuously, which is what the
@@ -2750,13 +2846,15 @@ impl CayenneAccelerator {
             );
 
             // Inline-memtable flush caps scale with memory + the metastore's
-            // storage medium; only the small-write/CDC profile inlines, so other
-            // profiles keep the floor (the caps are then ignored downstream).
-            let inline_flush_caps = if small_write {
-                hw.inline_flush_caps(workload)
-            } else {
-                autotune::InlineFlushCaps::FLOOR
-            };
+            // storage medium on every profile whose inline tier accumulates writes
+            // until a flush; the others keep the floor (the caps are then ignored
+            // downstream, or bind on a single entry).
+            let inline_flush_caps =
+                if refresh_write_profile(source, acceleration).accumulates_inline_writes() {
+                    hw.inline_flush_caps(workload)
+                } else {
+                    autotune::InlineFlushCaps::FLOOR
+                };
             apply_refresh_mode_defaults(&mut config, source, acceleration, inline_flush_caps);
 
             // In-RAM CDC tier caps (`cdc_durability: memory`) scale with host
@@ -4659,7 +4757,9 @@ impl DataAccelerator for CayenneAccelerator {
         flags: CayenneOptimizerRules,
         cte: spicepod::component::runtime::CteMaterialization,
         is_engine_table: data_accelerator_api::TableProviderPredicate,
+        acceleration_read: data_accelerator_api::AccelerationReadLookup,
     ) {
+        let is_engine_table = seeing_through_json_key_scans(is_engine_table);
         if cte.is_auto() {
             insert_cayenne_cte_materialization(rules, Arc::clone(&is_engine_table));
         }
@@ -4675,6 +4775,9 @@ impl DataAccelerator for CayenneAccelerator {
         if flags.semi_join_pushdown() {
             insert_cayenne_push_down_semi_join(rules, Arc::clone(&is_engine_table));
         }
+        // Not one of the selectable rules: a key column answers what the JSON
+        // read it replaces does.
+        insert_cayenne_json_key_rewrite(rules, acceleration_read);
     }
     fn install_physical_rules(
         &self,
@@ -4693,6 +4796,10 @@ impl DataAccelerator for CayenneAccelerator {
         if flags.stats_aggregate() {
             state =
                 state.with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()));
+            // A partial aggregate the statistics could not answer may still take
+            // the states of files it aggregated before from the per-file cache.
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()));
         }
         if flags.anti_join_sort_merge() {
             state = state
@@ -4720,6 +4827,15 @@ impl DataAccelerator for CayenneAccelerator {
     }
     fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
         Arc::new(CayennePhysicalCodec)
+    }
+
+    fn prepare_append(&self, batches: &[arrow::array::RecordBatch]) {
+        // A prepared payload is a compressed write-buffer entry, which only a
+        // table on the object-native metastore stores: until one opens there,
+        // preparing it would be work no write takes.
+        if self.native_catalog.get().is_some() {
+            cayenne::provider::prepared_append::prepare_on_compute_pool(batches);
+        }
     }
 
     fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
@@ -5006,13 +5122,6 @@ impl DataAccelerator for CayenneAccelerator {
         cayenne::set_sqlite_metastore_config(metastore_cfg);
     }
 
-    fn inline_buffer_defaults(&self) -> (u64, u64) {
-        (
-            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BYTES).unwrap_or(u64::MAX),
-            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES).unwrap_or(u64::MAX),
-        )
-    }
-
     fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>) {
         cayenne::set_compaction_runtime_handle(handle);
         if let Some(env) = env {
@@ -5218,6 +5327,7 @@ impl DataAccelerator for CayenneAccelerator {
         &self,
         acceleration: &spicepod::acceleration::Acceleration,
         unset_refresh_mode: runtime_acceleration::acceleration::RefreshMode,
+        connector: Option<&str>,
     ) -> Option<data_accelerator_api::SpicepodWriteProfile> {
         // The contract is `None` unless the acceleration uses this engine. The runtime
         // enumerates Cayenne accelerations before asking, so this is the implementation
@@ -5227,11 +5337,15 @@ impl DataAccelerator for CayenneAccelerator {
             return None;
         }
 
-        let profile = RefreshWriteProfile::from_spicepod(acceleration, unset_refresh_mode);
+        let profile =
+            RefreshWriteProfile::from_spicepod(acceleration, unset_refresh_mode, connector);
+        let (_, inline_max_bytes, inline_max_buffer_bytes) = profile.inline_admission_caps();
         Some(data_accelerator_api::SpicepodWriteProfile {
             uses_cdc_tier: profile.uses_cdc_tier(),
             needs_compaction: profile.needs_compaction(),
             inlines_small_writes: profile.inlines_small_writes(),
+            inline_max_bytes,
+            inline_max_buffer_bytes,
         })
     }
 
@@ -6503,6 +6617,19 @@ impl DataAccelerator for CayenneAccelerator {
                     )),
                 }));
             }
+        }
+        // Only a table whose data is in the object-native location stores JSON
+        // key columns in its files.
+        if cayenne::metastore_layout::is_object_native_data_path(&table.path)
+            && let Some(column) =
+                cayenne::json_shred::added_stored_column_name(&table.schema, &evolved)
+        {
+            return Err(Box::new(Error::InvalidConfiguration {
+                detail: Arc::from(format!(
+                    "Cannot evolve Cayenne schema for '{table_name}' in place: {}",
+                    cayenne::json_shred::stored_column_name_refusal(column)
+                )),
+            }));
         }
 
         if plan.reinterprets_stored_bounds() {
@@ -8275,19 +8402,19 @@ mod tests {
 
         assert!(
             accelerator
-                .spicepod_write_profile(&named(Some("cayenne")), RefreshMode::Full)
+                .spicepod_write_profile(&named(Some("cayenne")), RefreshMode::Full, None)
                 .is_some(),
             "the engine must classify its own acceleration"
         );
         assert!(
             accelerator
-                .spicepod_write_profile(&named(Some("CAYENNE")), RefreshMode::Full)
+                .spicepod_write_profile(&named(Some("CAYENNE")), RefreshMode::Full, None)
                 .is_some(),
             "the engine name is matched the way the runtime matches it: case-insensitively"
         );
         assert!(
             accelerator
-                .spicepod_write_profile(&named(None), RefreshMode::Full)
+                .spicepod_write_profile(&named(None), RefreshMode::Full, None)
                 .is_some(),
             "an acceleration that names no engine uses Cayenne, the default engine"
         );
@@ -8295,7 +8422,7 @@ mod tests {
         for other in [Some("duckdb"), Some("arrow"), Some("sqlite")] {
             assert!(
                 accelerator
-                    .spicepod_write_profile(&named(other), RefreshMode::Full)
+                    .spicepod_write_profile(&named(other), RefreshMode::Full, None)
                     .is_none(),
                 "engine {other:?} is not Cayenne, so this engine must not classify it"
             );
@@ -11733,6 +11860,98 @@ mod tests {
         assert!((2 * 1_048_576..=256 * 1_048_576).contains(&config.inline_flush_max_bytes));
         assert!((2_048..=262_144).contains(&config.inline_flush_max_rows));
         assert!((16..=256).contains(&config.inline_flush_max_segments));
+    }
+
+    /// A sink's rows arrive only as appends, so each whole group of appends is
+    /// inlined and flushed in large files, and every acknowledged write stays durable:
+    /// there is no source to replay it from, so the in-memory CDC tier never applies,
+    /// not even with a refresh interval that would make another append stream
+    /// small-write.
+    #[tokio::test]
+    async fn test_vortex_config_defaults_inline_a_sinks_appends_durably() {
+        for (table_name, refresh_mode, interval) in [
+            ("sink_append", Some(RefreshMode::Append), None),
+            ("sink_disabled", Some(RefreshMode::Disabled), None),
+            (
+                "sink_append_fast",
+                Some(RefreshMode::Append),
+                Some(APPEND_SMALL_WRITE_REFRESH_INTERVAL_THRESHOLD),
+            ),
+        ] {
+            let mut dataset = TestAccelerationSource::new(table_name).with_connector_name("sink");
+            dataset.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode,
+                refresh_check_interval: interval,
+                ..Default::default()
+            });
+
+            let config = CayenneAccelerator::get_vortex_config(table_name, &dataset)
+                .await
+                .expect("config should be valid");
+
+            assert_eq!(
+                config.inline_max_rows, STREAM_APPEND_INLINE_MAX_ROWS,
+                "{table_name}"
+            );
+            assert_eq!(
+                config.inline_max_bytes, STREAM_APPEND_INLINE_MAX_BYTES,
+                "{table_name}"
+            );
+            assert_eq!(
+                config.inline_max_buffer_bytes, STREAM_APPEND_INLINE_MAX_BYTES,
+                "{table_name}"
+            );
+            assert_eq!(
+                config.cdc_durability,
+                cayenne::metadata::CdcDurability::File,
+                "{table_name}"
+            );
+            assert_eq!(
+                config.compaction_trigger_files, SMALL_WRITE_COMPACTION_TRIGGER_FILES,
+                "{table_name}"
+            );
+            // The inline tier holds many appends between flushes, so its flush caps
+            // are sized from the host exactly as a small-write table's, not the floor.
+            let mut small_write = TestAccelerationSource::new("cdc_reference");
+            small_write.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode: Some(RefreshMode::Changes),
+                ..Default::default()
+            });
+            let reference = CayenneAccelerator::get_vortex_config("cdc_reference", &small_write)
+                .await
+                .expect("config should be valid");
+            assert_eq!(
+                (
+                    config.inline_flush_max_bytes,
+                    config.inline_flush_max_rows,
+                    config.inline_flush_max_segments
+                ),
+                (
+                    reference.inline_flush_max_bytes,
+                    reference.inline_flush_max_rows,
+                    reference.inline_flush_max_segments
+                ),
+                "{table_name}"
+            );
+        }
+
+        // The same append from a source with a refresh keeps the bulk-append profile.
+        let mut dataset = TestAccelerationSource::new("s3_append").with_connector_name("s3");
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            refresh_mode: Some(RefreshMode::Append),
+            ..Default::default()
+        });
+        let config = CayenneAccelerator::get_vortex_config("s3_append", &dataset)
+            .await
+            .expect("config should be valid");
+        assert_eq!(config.inline_max_rows, 0);
+        assert_eq!(config.inline_max_bytes, 0);
     }
 
     #[tokio::test]
