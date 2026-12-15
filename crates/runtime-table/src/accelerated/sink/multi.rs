@@ -189,7 +189,8 @@ impl MultiSink {
             overwrite,
         ));
 
-        // Spawn child tasks
+        // Spawn child tasks. Each child publishes the refresh whole, as the
+        // dataset's own table does; the row counts and versions stay the parent's.
         for provider in self
             .synchronized_tables
             .iter()
@@ -197,7 +198,7 @@ impl MultiSink {
         {
             join_set.spawn(Self::spawn_child_task(
                 provider,
-                ctx.state(),
+                util::session_state::with_publish_at_end(&ctx.state()),
                 tx.subscribe(),
                 Arc::clone(&schema),
                 Arc::clone(&child_barrier),

@@ -41,14 +41,16 @@ pub struct RefreshWrite {
 }
 
 impl RefreshWrite {
-    /// `state` carrying this write to the table it runs against.
+    /// `state` carrying this write to the table it runs against. A refresh's
+    /// write is published whole when its input ends, or not at all.
     pub(crate) fn state(
         &self,
         state: &datafusion::execution::SessionState,
     ) -> datafusion::execution::SessionState {
+        let state = util::session_state::with_publish_at_end(state);
         let state = match &self.superseded {
-            Some(rows) => util::session_state::with_superseded_rows(state, Arc::clone(rows)),
-            None => state.clone(),
+            Some(rows) => util::session_state::with_superseded_rows(&state, Arc::clone(rows)),
+            None => state,
         };
         match &self.row_versions {
             Some(versions) => util::session_state::with_row_versions(&state, Arc::clone(versions)),

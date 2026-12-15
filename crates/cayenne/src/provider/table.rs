@@ -56873,12 +56873,15 @@ impl TableProvider for CayenneTableProvider {
             .clone_for_write()
             .with_superseded_rows(util::session_state::superseded_rows(state.config()));
         table.row_versions = util::session_state::row_versions(state.config());
-        let sink = Arc::new(CayenneDataSink::new(
-            table,
-            overwrite,
-            self.table_schema(),
-            Arc::clone(&self.context),
-        ));
+        let sink = Arc::new(
+            CayenneDataSink::new(
+                table,
+                overwrite,
+                self.table_schema(),
+                Arc::clone(&self.context),
+            )
+            .publishing_at_end(util::session_state::publishes_at_end(state.config())),
+        );
 
         Ok(Arc::new(DataSinkExec::new(input, sink, None)))
     }

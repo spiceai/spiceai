@@ -53,6 +53,27 @@ pub fn session_context() -> SessionContext {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CurrentScanView;
 
+/// Session config extension asking the accelerator to publish a write's rows in
+/// one commit when its input ends, or none of them, rather than in parts while it
+/// reads. The runtime sets it for a refresh's write: a refresh that fails part way
+/// must leave no rows behind, since the next one resumes from the rows stored.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PublishAtEnd;
+
+/// `state` marked [`PublishAtEnd`].
+#[must_use]
+pub fn with_publish_at_end(state: &SessionState) -> SessionState {
+    let mut state = state.clone();
+    state.config_mut().set_extension(Arc::new(PublishAtEnd));
+    state
+}
+
+/// Whether `config` is marked [`PublishAtEnd`].
+#[must_use]
+pub fn publishes_at_end(config: &SessionConfig) -> bool {
+    config.get_extension::<PublishAtEnd>().is_some()
+}
+
 /// Why a write did not keep a row it received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersededReason {
