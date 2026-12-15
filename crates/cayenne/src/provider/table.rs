@@ -2883,6 +2883,10 @@ impl ScanViewCache {
                     // instance's own acknowledged commit is stale at any age.
                     && (!(current.view.captured_nothing || current_input_only)
                         || (version_before == version_after && current.order == version_after))
+                    // A view never known current has no read deadline to meet, so a
+                    // replica's scan of it would stop at once (see `ReadDeadline`).
+                    && (!current_input_only
+                        || current.view.raw.scan_guard.current_at_boot_ns() != 0)
             }
         };
         if !servable {
@@ -46566,6 +46570,10 @@ impl CayenneTableProvider {
                         captured_at,
                     }
                 } else {
+                    // Recorded before the build starts: its driver publishes the
+                    // view for other scans whether or not this one is still here,
+                    // and a replica's scan of a view never known current stops.
+                    raw.scan_guard.files_current_at(files_current_at);
                     let build = self.spawn_scan_view_build(
                         raw,
                         structural_version,
