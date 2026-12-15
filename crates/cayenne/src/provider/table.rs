@@ -24721,8 +24721,9 @@ impl CayenneTableProvider {
         rewrite: InlinedDataRewrite,
         data: Vec<InlinedData>,
         assigned_sequence: Option<i64>,
+        delete_files: Vec<crate::metadata::DeleteFile>,
     ) -> CatalogResult<Option<InlinedDurableCommit>> {
-        if rewrite.is_empty() && data.is_empty() {
+        if rewrite.is_empty() && data.is_empty() && delete_files.is_empty() {
             return Ok(None);
         }
 
@@ -24748,6 +24749,7 @@ impl CayenneTableProvider {
                 rewrite.deleted_inlined_ids,
                 data,
                 stamp_sequence,
+                delete_files,
             )
             .await?;
 
@@ -24958,9 +24960,8 @@ impl CayenneTableProvider {
 
     /// Write key-based deletion vectors to disk and commit them to the catalog.
     ///
-    /// This is the shared mechanical step used by both the snapshot upsert path
-    /// ([`Self::apply_on_conflict_deletions`]) and the inline upsert path
-    /// ([`Self::persist_file_deletions_after_inlined_insert`]). It handles:
+    /// This is the mechanical step of the snapshot upsert path
+    /// ([`Self::apply_on_conflict_deletions`]). It handles:
     ///
     /// 1. Building deletion vector specs from raw row keys
     /// 2. Writing deletion vector files via [`DeletionVectorWriter`]
@@ -26745,28 +26746,30 @@ impl CayenneTableProvider {
     /// writes the durable deletion vectors and commits them to the catalog so
     /// that the deletions survive a restart; it does not touch the in-memory
     /// cache, so its ordering relative to the cache publish is irrelevant.
-    pub(crate) async fn persist_file_deletions_after_inlined_insert(
+    /// Write the deletion vectors that hide the file-backed copies of keys an
+    /// inline write replaces, without committing them: the inline write commits
+    /// them with its rows ([`MetadataCatalog::commit_inlined_mutation`]).
+    async fn write_file_deletions_for_inlined_insert(
         &self,
         deleted_pk_i64: &[i64],
         deleted_row_keys: &[Box<[u8]>],
         delete_sequence: i64,
-    ) -> CatalogResult<()> {
-        let has_file_deletions = !deleted_pk_i64.is_empty() || !deleted_row_keys.is_empty();
-
-        if !has_file_deletions {
-            return Ok(());
+    ) -> CatalogResult<Vec<crate::metadata::DeleteFile>> {
+        if deleted_pk_i64.is_empty() && deleted_row_keys.is_empty() {
+            return Ok(Vec::new());
         }
 
         let row_keys = self
             .build_pk_deletion_row_keys(deleted_pk_i64, Cow::Borrowed(deleted_row_keys))
             .into_owned();
 
-        // Commit delete files only — no insert records (inline data bypasses
-        // the deletion filter, so no protected insert sequence is needed).
-        self.write_and_commit_deletion_vectors(delete_sequence, row_keys, vec![], 0)
-            .await?;
-
-        Ok(())
+        Ok(self
+            .write_key_deletion_vectors(delete_sequence, row_keys)
+            .await?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|result| result.delete_file)
+            .collect())
     }
 
     /// Orders a whole-table replace by the table's configured `sort_columns`,
@@ -44684,7 +44687,25 @@ impl CayenneTableProvider {
         // `delete_seq`) is passed in; `commit_inlined_mutation` no longer mutates
         // the DB counter. Until the publish, readers see the entries the rewrite
         // replaces as they were (`inlined_entries_awaiting_publish`).
+        //
+        // The deletion vectors that hide the file-backed rows it supersedes are
+        // written first and commit in the same change as the rows. Committed
+        // apart, another commit of the table made while the vectors upload (a
+        // background statistics record, or another write's record) can carry
+        // the rows without them, and a crash then leaves both copies of each
+        // replaced key, which replaying the change cannot repair.
         let durable = async {
+            let delete_files = match delete_seq {
+                Some(delete_seq) => self
+                    .write_file_deletions_for_inlined_insert(
+                        file_deleted_pk_i64,
+                        file_deleted_row_keys,
+                        delete_seq,
+                    )
+                    .await
+                    .map_err(|err| Error::Catalog { source: err })?,
+                None => Vec::new(),
+            };
             let inlined_commit = self
                 .commit_inlined_data_durable(
                     rewrite,
@@ -44695,21 +44716,9 @@ impl CayenneTableProvider {
                         i64::try_from(total_rows).unwrap_or(i64::MAX),
                     )],
                     Some(inline_seq),
+                    delete_files,
                 )
                 .await?;
-
-            // Persist file-backed deletion vectors durably BEFORE the in-memory
-            // publish, so all durable I/O is complete by the time the write guard
-            // is taken and the guard is held only for the synchronous cache flips.
-            if let Some(delete_seq) = delete_seq {
-                self.persist_file_deletions_after_inlined_insert(
-                    file_deleted_pk_i64,
-                    file_deleted_row_keys,
-                    delete_seq,
-                )
-                .await
-                .map_err(|err| Error::Catalog { source: err })?;
-            }
             Ok::<_, Error>(inlined_commit)
         }
         .await;

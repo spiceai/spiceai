@@ -1388,8 +1388,13 @@ impl MetadataCatalog for Domain {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
-        if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
+        if updated_data.is_empty()
+            && deleted_inlined_ids.is_empty()
+            && data.is_empty()
+            && delete_files.is_empty()
+        {
             return Ok(None);
         }
         let mut batch = rewrite_inline(table_id, &updated_data, &deleted_inlined_ids, false)?;
@@ -1409,7 +1414,9 @@ impl MetadataCatalog for Domain {
                 assigned_sequence,
             ));
         }
-        self.inner.take().await.commit(batch).await?;
+        let mut inner = self.inner.take().await;
+        batch.extend(inner.conflict_batch(delete_files, table_id, &[], None, None)?);
+        inner.commit(batch).await?;
         Ok((!data.is_empty()).then_some(assigned_sequence))
     }
     async fn clear_inlined_deletes(&self, table_id: &str) -> CatalogResult<()> {

@@ -989,6 +989,25 @@ impl CayenneCatalog {
         Ok(())
     }
 
+    /// Insert `delete_files` as delete-file rows inside `txn`.
+    async fn insert_delete_files_in_txn(
+        txn: &dyn MetastoreTransaction,
+        delete_files: &[DeleteFile],
+    ) -> CatalogResult<()> {
+        // Each row binds 10 parameters; stay under SQLite's limit.
+        const MAX_DELETE_FILE_ROWS_PER_CHUNK: usize = 32_000 / 10;
+        for chunk in delete_files.chunks(MAX_DELETE_FILE_ROWS_PER_CHUNK) {
+            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+            txn.execute(ExecuteParams { sql: &sql, params })
+                .await
+                .map_err(|e| CatalogError::InvalidOperation {
+                    message: "Failed to execute inline mutation transaction".to_string(),
+                    source: Box::new(e),
+                })?;
+        }
+        Ok(())
+    }
+
     /// Apply a compaction commit's catalog mutations inside the caller's
     /// `MetastoreTransaction`, without opening a new transaction.
     ///
@@ -6054,10 +6073,35 @@ impl MetadataCatalog for CayenneCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
-        if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
+        if updated_data.is_empty()
+            && deleted_inlined_ids.is_empty()
+            && data.is_empty()
+            && delete_files.is_empty()
+        {
             return Ok(None);
         }
+
+        for delete_file in &delete_files {
+            if delete_file.table_id != table_id {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "Delete-file table_id '{}' does not match commit table_id '{table_id}'",
+                        delete_file.table_id
+                    ),
+                });
+            }
+        }
+        // Delete-only: the appended rows are inline, which the deletion filter
+        // does not read, so no key needs a reinsert sequence.
+        let delete_files: Vec<DeleteFile> = delete_files
+            .into_iter()
+            .map(|delete_file| DeleteFile {
+                reinsert_sequence: None,
+                ..delete_file
+            })
+            .collect();
 
         for updated in &updated_data {
             if updated.table_id != table_id {
@@ -6109,7 +6153,7 @@ impl MetadataCatalog for CayenneCatalog {
             // at-or-ahead by the allocator's reserve-ahead refill, so the
             // appended row is stamped directly from `assigned_sequence`
             // (a bound parameter) instead of bumping + reading back the counter.
-            let applied = Self::apply_inlined_mutation_in_txn(
+            let applied = match Self::apply_inlined_mutation_in_txn(
                 &*tx,
                 table_id,
                 &updated_data,
@@ -6117,7 +6161,11 @@ impl MetadataCatalog for CayenneCatalog {
                 &data,
                 assigned_sequence,
             )
-            .await;
+            .await
+            {
+                Ok(()) => Self::insert_delete_files_in_txn(&*tx, &delete_files).await,
+                Err(e) => Err(e),
+            };
             if let Err(e) = applied {
                 if is_retryable_write_conflict(&e)
                     && end_conflicted_attempt(tx, attempt, max_attempts, "commit inline mutation")
