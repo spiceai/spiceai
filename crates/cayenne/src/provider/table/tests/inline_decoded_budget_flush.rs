@@ -342,7 +342,10 @@ async fn the_decoded_budget_sets_the_row_limit_once_a_flush_measures_the_row_wid
     table.insert(0..400).await;
     table.flush().await;
 
-    let row_bytes = table.provider.inline_flush_row_bytes.load(Ordering::Relaxed);
+    let row_bytes = table
+        .provider
+        .inline_flush_row_bytes
+        .load(Ordering::Relaxed);
     let row_limit = table.provider.inline_flush_limits().0;
     assert!(row_bytes > 0, "the flush measured the row width");
     assert_eq!(
@@ -452,4 +455,3 @@ async fn a_reopened_table_reads_every_row_of_a_full_inline_tier() {
     );
     assert_eq!(scanned, expected, "every row once");
 }
-

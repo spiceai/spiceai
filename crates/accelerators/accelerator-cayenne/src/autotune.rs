@@ -931,8 +931,9 @@ mod tests {
 
     #[test]
     fn inline_flush_decoded_budget_scales_with_memory_up_to_one_gib() {
-        let budget = |mem| profile(16, mem, ResolvedAccelerationStorage::LocalSsd)
-            .inline_flush_decoded_budget();
+        let budget = |mem| {
+            profile(16, mem, ResolvedAccelerationStorage::LocalSsd).inline_flush_decoded_budget()
+        };
         assert_eq!(budget(0), 64 * 1024 * 1024);
         assert_eq!(budget(16 * GIB), 357_913_941);
         assert_eq!(budget(48 * GIB), 1024 * 1024 * 1024);
