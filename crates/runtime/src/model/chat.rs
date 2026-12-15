@@ -731,7 +731,6 @@ async fn databricks(
             &format!("model '{model_name}' (databricks)"),
             endpoint,
             identity,
-            &token_provider_registry,
         )
         .await
         .map_err(model_error)?;
