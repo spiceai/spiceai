@@ -170,7 +170,7 @@ use super::{
     StagedBatchNotPublisherSnafu, StagedBatchOutOfOrderSnafu, StagedBatchRefusedSnafu,
     StagedCommitStoppedSnafu,
 };
-use crate::metadata::{PartitionSpecField, RecordedFileStatistics};
+use crate::metadata::{DictionaryColumn, PartitionSpecField, RecordedFileStatistics};
 use crate::metastore::object_native::ObjectNativeCatalog;
 
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
@@ -912,6 +912,23 @@ struct RecordedStatisticsRecord {
     blob: bytes::Bytes,
     #[prost(uint64, tag = "3")]
     schema: u64,
+    /// Absent when the writer recorded none.
+    #[prost(message, optional, tag = "4")]
+    dictionary_columns: Option<DictionaryColumnsRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DictionaryColumnsRecord {
+    #[prost(message, repeated, tag = "1")]
+    columns: Vec<DictionaryColumnRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DictionaryColumnRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint64, tag = "2")]
+    max_values: u64,
 }
 
 impl StagedBatch {
@@ -943,6 +960,17 @@ impl StagedBatch {
                         rows: statistics.rows,
                         blob: statistics.blob,
                         schema: statistics.schema,
+                        dictionary_columns: statistics.dictionary_columns.map(|columns| {
+                            DictionaryColumnsRecord {
+                                columns: columns
+                                    .into_iter()
+                                    .map(|column| DictionaryColumnRecord {
+                                        name: column.name,
+                                        max_values: column.max_values,
+                                    })
+                                    .collect(),
+                            }
+                        }),
                     }),
                     partition_values: file
                         .partition_values
@@ -1002,6 +1030,16 @@ impl StagedBatch {
                         rows: statistics.rows,
                         blob: statistics.blob,
                         schema: statistics.schema,
+                        dictionary_columns: statistics.dictionary_columns.map(|record| {
+                            record
+                                .columns
+                                .into_iter()
+                                .map(|column| DictionaryColumn {
+                                    name: column.name,
+                                    max_values: column.max_values,
+                                })
+                                .collect()
+                        }),
                     }),
                     partition_values: file.partition_values.map(|record| record.values),
                 })

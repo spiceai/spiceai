@@ -784,6 +784,7 @@ impl Inner {
         if !matches!(self.head, Head::Writer(_)) {
             return Ok(());
         }
+        self.fold_sealed_batches()?;
         // A staged checkpoint uploads beside the commits. Its floor is recorded
         // once the upload has finished, and publishes with the next commit;
         // until then no other checkpoint starts. The head lists a bounded number
@@ -805,37 +806,18 @@ impl Inner {
         };
         let floor = head.floor.max(self.staged_checkpoint);
         let listed = head.batches.iter().filter(|&&end| end > floor).count();
-        if at <= floor || listed < self.config.checkpoint_after_batches {
+        if at <= floor || listed < self.checkpoint_after_batches() {
             return Ok(());
-        }
-        // Fold the records up to `at` into the floor state in place. They leave
-        // `since_floor` even if the checkpoint does not land: the floor state now
-        // holds them, and a later checkpoint is at `at` or past it.
-        let folded = self
-            .since_floor
-            .partition_point(|(commit, _)| *commit <= at);
-        for (_, records) in self.since_floor.drain(..folded) {
-            for record in &records {
-                if let Err(error) = self.floor_state.apply_in_place(record) {
-                    // These records already applied to the live state from the
-                    // same floor, so the floor state no longer describes the log.
-                    self.stop = Some(Stop::Refused);
-                    tracing::error!(
-                        "{}",
-                        refused_change_message(&self.dataset, &error.to_string())
-                    );
-                    return Err(invalid(error));
-                }
-            }
         }
         // The floor state shares its structure with this copy, so the copy is
         // cheap. The encoding runs on a blocking thread inside the upload, and
         // re-encodes only the pages whose content changed since the last one.
         let state = self.floor_state.clone();
         let encoder = Arc::clone(&self.page_encoder);
+        let page_uploads = self.config.checkpoint_page_uploads;
         let staged = self
             .writer_mut()?
-            .stage_paged_checkpoint(at, move || {
+            .stage_paged_checkpoint(at, page_uploads, move || {
                 encoder
                     .lock()
                     .encode(&state)
@@ -873,6 +855,55 @@ impl Inner {
         }
         self.checkpoint_upload = Some((at, upload));
         Ok(())
+    }
+
+    /// Fold the records of every sealed batch into the floor state, the state
+    /// the next checkpoint encodes.
+    ///
+    /// This runs at each commit, whether or not a checkpoint is due or one is
+    /// uploading: the fold is on the commit's path and takes time with what the
+    /// records hold, so a batch at a time keeps it short, and no record is held
+    /// in memory past its batch. (The first commit after a log opens folds
+    /// every sealed batch the open replayed.) The records leave `since_floor`
+    /// whether or not
+    /// a checkpoint at this batch end lands: the floor state now holds them,
+    /// and a later checkpoint is at this batch end or past it. An upload in
+    /// flight encodes its own copy of the state, which this leaves as it was.
+    fn fold_sealed_batches(&mut self) -> CatalogResult<()> {
+        let Head::Writer(writer) = &self.head else {
+            return Ok(());
+        };
+        let Some(&at) = writer.state().head.batches.last() else {
+            return Ok(());
+        };
+        let folded = self
+            .since_floor
+            .partition_point(|(commit, _)| *commit <= at);
+        for (_, records) in self.since_floor.drain(..folded) {
+            for record in &records {
+                if let Err(error) = self.floor_state.apply_in_place(record) {
+                    // These records already applied to the live state from the
+                    // same floor, so the floor state no longer describes the log.
+                    self.stop = Some(Stop::Refused);
+                    tracing::error!(
+                        "{}",
+                        refused_change_message(&self.dataset, &error.to_string())
+                    );
+                    return Err(invalid(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many sealed batches the head lists before this catalog checkpoints:
+    /// its configured cadence, and never more than half of what the head can
+    /// list, so a log with a small batch index checkpoints before it fills.
+    fn checkpoint_after_batches(&self) -> usize {
+        self.config
+            .checkpoint_after_batches
+            .min(self.config.log.max_listed_batches / 2)
+            .max(1)
     }
 
     /// Wait for the checkpoint upload at `at`, then record its floor, which
@@ -1650,9 +1681,16 @@ impl Domain {
         drop_statistics: bool,
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
-        if !inner.reader.state.tables.contains_key(table_id) {
+        let Some(name) = inner
+            .reader
+            .state
+            .tables
+            .get(table_id)
+            .map(|t| t.name.clone())
+        else {
             return Ok(());
-        }
+        };
+        refuse_stored_column_name(&inner.reader.get_table(&name).await?, schema)?;
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
         let reference = inner.blob(schema.as_bytes()).await?;
         let mut batch = vec![Action::new(Kind::SetSchema(proto::SetSchema {
@@ -1669,6 +1707,32 @@ impl Domain {
         inner.commit(batch).await
     }
 }
+
+/// Refuses `evolved` as the schema of `stored` when it adds a column named like
+/// the JSON key columns the table's data files store
+/// ([`crate::json_shred::added_stored_column_name`]): the files written before
+/// it would read their stored values for it instead of NULL. Every schema this
+/// metastore commits for an existing table passes here, whichever path widened
+/// it.
+fn refuse_stored_column_name(
+    stored: &crate::metadata::TableMetadata,
+    evolved: &arrow_schema::Schema,
+) -> CatalogResult<()> {
+    if !crate::metastore_layout::is_object_native_data_path(&stored.path) {
+        return Ok(());
+    }
+    match crate::json_shred::added_stored_column_name(&stored.schema, evolved) {
+        Some(column) => Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Cannot evolve the schema of table '{}' in place: {}",
+                stored.table_name,
+                crate::json_shred::stored_column_name_refusal(column)
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
 impl Inner {
     /// Reopen an existing table under `options`, then check its live snapshots'
     /// data files on disk, as the SQLite catalog does.
@@ -1819,6 +1883,7 @@ impl Inner {
                 classify(&stored.schema, &options.schema, &context)
                 && options.vortex_config.schema_evolution.allows(&plan)
             {
+                refuse_stored_column_name(&stored, &plan.evolved_schema)?;
                 let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(
                     plan.evolved_schema.as_ref(),
                 )?;
@@ -2713,7 +2778,7 @@ mod tests {
     use super::super::unit::Units;
     use super::super::{LeaseSettings, WriteUnits};
     use super::{
-        Access, Arc, DatasetState, DatasetStateReader, Domain, NativeCatalogConfig, Reader,
+        Access, Arc, DatasetState, DatasetStateReader, Domain, Head, NativeCatalogConfig, Reader,
         replay_state,
     };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
@@ -2879,6 +2944,218 @@ mod tests {
             .expect("a leased log has a unit")
             .keep()
             .await;
+    }
+
+    /// A log of two-record batches, for the tests of what a commit folds.
+    async fn two_record_batches(
+        store: &Arc<dyn ObjectStore>,
+        checkpoint_after_batches: usize,
+        max_listed_batches: usize,
+    ) -> Arc<Domain> {
+        Arc::new(
+            Domain::create_with_config(
+                Arc::clone(store),
+                Path::from("catalog"),
+                NativeCatalogConfig {
+                    log: object_store_occ::headlog::HeadLogConfig {
+                        batch_max_records: 2,
+                        max_listed_batches,
+                        ..object_store_occ::headlog::HeadLogConfig::default()
+                    },
+                    checkpoint_after_batches,
+                    ..NativeCatalogConfig::default()
+                },
+                false,
+                None,
+                "",
+                None,
+            )
+            .await
+            .expect("create the log"),
+        )
+    }
+
+    /// Commit `value` under [`KEY`], then check what the commit left to fold:
+    /// exactly the records after the newest sealed batch, with the floor state
+    /// holding the value the last record of that batch wrote. `written` maps
+    /// each commit to its value, and gains this one. Returns the head's floor
+    /// and how many batches it lists.
+    async fn commit_and_check_the_fold(
+        domain: &Arc<Domain>,
+        value: u8,
+        written: &mut std::collections::BTreeMap<u64, Vec<u8>>,
+    ) -> (u64, usize) {
+        domain
+            .set_sidecar_value(KEY, Some(vec![value]))
+            .await
+            .expect("commit a record");
+        let inner = domain.inner.take().await;
+        let Head::Writer(writer) = &inner.head else {
+            panic!("the log's creator writes it");
+        };
+        let head = &writer.state().head;
+        written.insert(head.commit, vec![value]);
+        let folded_through = head.batches.last().copied().unwrap_or(head.floor);
+        let waiting: Vec<u64> = inner.since_floor.iter().map(|(at, _)| *at).collect();
+        assert_eq!(
+            waiting,
+            (folded_through + 1..=head.commit).collect::<Vec<_>>(),
+            "after value {value}: the records still to fold, with batches ending at {:?}",
+            head.batches
+        );
+        assert_eq!(
+            inner
+                .floor_state
+                .positions
+                .get(&(KEY.to_string(), String::new())),
+            written
+                .range(..=folded_through)
+                .next_back()
+                .map(|(_, value)| value),
+            "after value {value}: the floor state holds the records through commit {folded_through}"
+        );
+        (head.floor, head.batches.len())
+    }
+
+    /// The records of each sealed batch are folded into the checkpoint's state
+    /// when the batch seals, also while no checkpoint is due. A commit then
+    /// folds one batch of records, not every batch since the last checkpoint,
+    /// and no record is held in memory until the next one.
+    #[tokio::test]
+    async fn each_sealed_batch_is_folded_whether_or_not_a_checkpoint_is_due() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // No checkpoint comes due within the test.
+        let domain = two_record_batches(&store, usize::MAX, 1024).await;
+        let mut written = std::collections::BTreeMap::new();
+        let mut sealed_batches = 0;
+        for value in 0..24 {
+            let (floor, batches) = commit_and_check_the_fold(&domain, value, &mut written).await;
+            assert_eq!(floor, 0, "no checkpoint was recorded");
+            sealed_batches = batches;
+        }
+        assert!(
+            sealed_batches >= 8,
+            "the records sealed batches: {sealed_batches}"
+        );
+    }
+
+    /// Batches that seal while a checkpoint uploads are folded as they seal
+    /// too, and the checkpoint that upload publishes, with the ones after it,
+    /// reopens to the state the writer holds.
+    #[tokio::test]
+    async fn sealed_batches_are_folded_while_a_checkpoint_uploads() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+        let domain = two_record_batches(&store, 1, 1024).await;
+        requests.arm(
+            Op::Create,
+            |path| path.as_ref().contains("/pages/"),
+            Fault::Hold,
+        );
+        let mut written = std::collections::BTreeMap::new();
+        let mut next = 0;
+        // The first checkpoint's upload holds at its first page.
+        let held = loop {
+            commit_and_check_the_fold(&domain, next, &mut written).await;
+            next += 1;
+            assert!(next < 16, "no checkpoint upload reached a page");
+            if domain.inner.take().await.checkpoint_upload.is_some() {
+                break tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    requests.wait_held(None),
+                )
+                .await
+                .expect("the checkpoint upload reaches its first page");
+            }
+        };
+        let batches_when_held = {
+            let inner = domain.inner.take().await;
+            assert!(inner.checkpoint_upload.is_some(), "the upload is in flight");
+            let Head::Writer(writer) = &inner.head else {
+                panic!("the log's creator writes it");
+            };
+            writer.state().head.batches.len()
+        };
+        for _ in 0..12 {
+            let (floor, _) = commit_and_check_the_fold(&domain, next, &mut written).await;
+            next += 1;
+            assert_eq!(floor, 0, "the held checkpoint publishes no floor");
+        }
+        let batches_folded_during_the_upload = {
+            let inner = domain.inner.take().await;
+            let Head::Writer(writer) = &inner.head else {
+                panic!("the log's creator writes it");
+            };
+            writer.state().head.batches.len() - batches_when_held
+        };
+        assert!(
+            batches_folded_during_the_upload >= 4,
+            "batches sealed while the upload was held: {batches_folded_during_the_upload}"
+        );
+
+        requests.deliver(held).await.expect("the page lands");
+        requests.respond(held).expect("release its response");
+        let mut floor = 0;
+        for _ in 0..12 {
+            (floor, _) = commit_and_check_the_fold(&domain, next, &mut written).await;
+            next += 1;
+            // The upload's task finishes between commits.
+            tokio::task::yield_now().await;
+        }
+        assert!(floor > 0, "a checkpoint published its floor");
+
+        let last = written.values().next_back().cloned();
+        assert_eq!(
+            value(&domain.read().await.expect("the writer's state")),
+            last
+        );
+        let (reader, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        let floor = reader.state().head.floor;
+        assert!(floor > 0, "the log opens from a checkpoint");
+        let replayed = replay_state(opened).expect("replay the log");
+        // Each commit wrote its own value, so the checkpoint's root alone
+        // shows which commit's state it encodes.
+        assert_eq!(
+            replayed
+                .floor_state
+                .positions
+                .get(&(KEY.to_string(), String::new())),
+            written.get(&floor),
+            "the checkpoint at commit {floor} holds the state that commit left"
+        );
+        assert_eq!(
+            replayed
+                .state
+                .positions
+                .get(&(KEY.to_string(), String::new()))
+                .cloned(),
+            last,
+            "the checkpoint and the records after it replay to the writer's state"
+        );
+    }
+
+    /// A log whose head can list fewer batches than the default cadence waits
+    /// for still checkpoints before its batch index fills.
+    #[tokio::test]
+    async fn a_small_batch_index_checkpoints_before_it_fills() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let default_cadence = NativeCatalogConfig::default().checkpoint_after_batches;
+        assert!(default_cadence > 4, "the cadence exceeds the index below");
+        let domain = two_record_batches(&store, default_cadence, 4).await;
+        let mut written = std::collections::BTreeMap::new();
+        let mut floor = 0;
+        for value in 0..40 {
+            (floor, _) = commit_and_check_the_fold(&domain, value, &mut written).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(floor > 0, "a checkpoint published its floor");
     }
 
     /// Buffered commits publish joined into one record, whose steps run once
