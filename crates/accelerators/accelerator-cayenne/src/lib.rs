@@ -3483,12 +3483,13 @@ impl CayenneAccelerator {
             // order flushes its inline rows by their decoded size, and its row and
             // entry caps derive from that budget, unless an operator-set flush cap
             // or the closed loop sizes the flush.
+            let user_sorted = !config.sort_columns.is_empty()
+                && config.sort_columns_origin == cayenne::metadata::SortColumnsOrigin::User;
             config.inline_flush_max_decoded_bytes = if refresh_write_profile(source, acceleration)
                 == RefreshWriteProfile::StreamAppend
                 && !workload.has_primary_key
                 && !acceleration.partition_by.is_empty()
-                && !(!config.sort_columns.is_empty()
-                    && config.sort_columns_origin == cayenne::metadata::SortColumnsOrigin::User)
+                && !user_sorted
                 && !config.pinned_tuning_actuators.inline_flush
                 && !config.dynamic_tuning
             {

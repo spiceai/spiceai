@@ -481,16 +481,19 @@ impl DatasetStateReader {
                 .values()
                 .map(|r| count(r.raw_payload.len()))
                 .collect::<CatalogResult<Vec<_>>>()?)?,
+            // An entry this build cannot read counts its stored bytes: the
+            // table still opens, and its read or flush reports the refusal.
             decoded_bytes: sum(t
                 .inlined_data
                 .values()
                 .map(|r| {
-                    crate::inline_payload::stream_len(
-                        crate::inline_payload::Encoding::from_recorded(r.encoding),
-                        &r.raw_payload,
+                    count(
+                        crate::inline_payload::stream_len(
+                            crate::inline_payload::Encoding::from_recorded(r.encoding),
+                            &r.raw_payload,
+                        )
+                        .unwrap_or(r.raw_payload.len()),
                     )
-                    .map_err(invalid)
-                    .and_then(count)
                 })
                 .collect::<CatalogResult<Vec<_>>>()?)?,
             tombstone_entry_count: count(t.inlined_deletes.len())?,
