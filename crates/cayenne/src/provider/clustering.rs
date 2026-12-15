@@ -76,7 +76,8 @@ limitations under the License.
 //! partition concurrently, sorts on it, then projects it away again
 //! ([`without_cluster_key`], or [`strip_cluster_key_column`] per batch) — so the
 //! key is never materialized into a written file. A single clustering column
-//! skips the curve: its own values are the key ([`with_cluster_key`]).
+//! needs no key: a rewrite sorts on the column itself
+//! ([`single_clustering_column`]).
 
 use std::sync::Arc;
 
@@ -637,15 +638,25 @@ impl PhysicalExpr for ClusterKeyExpr {
     }
 }
 
-/// Return a plan with `input`'s columns first, and the name of the column whose
-/// ascending order clusters its rows over the columns at `clustering_indices`.
-/// Keep only `input`'s columns after the sort ([`without_cluster_key`]).
-///
-/// Several columns key on the Hilbert curve ([`ClusterKeyExpr`]), projected as a
-/// trailing column ([`cluster_key_column_name`]). A single clusterable column is
-/// its own key, so the plan is `input` and the name is that column's: a
+/// The column a rewrite sorts on in place of the Hilbert key: the one column
+/// at `clustering_indices` when there is exactly one and it is clusterable. A
 /// one-dimensional curve is that column's order, and the curve key would merge
-/// strings that share their first 16 bytes and clamp values outside `bounds`.
+/// strings that share their first 16 bytes and clamp values outside the bounds.
+pub(crate) fn single_clustering_column(
+    schema: &Schema,
+    clustering_indices: &[usize],
+) -> Option<String> {
+    let &[i] = clustering_indices else {
+        return None;
+    };
+    let field = schema.fields().get(i)?;
+    is_clusterable(field.data_type()).then(|| field.name().clone())
+}
+
+/// Project `input`'s columns plus its Hilbert clustering key over the columns
+/// at `clustering_indices`, as a trailing `Binary` column. Returns the plan and
+/// the key column's name ([`cluster_key_column_name`]); sorting the plan by that
+/// column ascending clusters its rows along the curve.
 ///
 /// A projection runs in each of `input`'s partitions, so the key is computed in
 /// all of them concurrently. `bounds` positionally matches
@@ -661,13 +672,6 @@ pub(crate) fn with_cluster_key(
     bounds: Vec<ColumnBounds>,
 ) -> DFResult<(Arc<dyn ExecutionPlan>, String)> {
     let schema = input.schema();
-    if let &[i] = clustering_indices
-        && let Some(field) = schema.fields().get(i)
-        && is_clusterable(field.data_type())
-    {
-        let name = field.name().clone();
-        return Ok((input, name));
-    }
     let key_name = cluster_key_column_name(&schema);
     let column = |i: usize| -> DFResult<Arc<dyn PhysicalExpr>> {
         let field = schema.fields().get(i).ok_or_else(|| {
@@ -678,22 +682,22 @@ pub(crate) fn with_cluster_key(
         })?;
         Ok(Arc::new(Column::new(field.name(), i)))
     };
-    let key: Arc<dyn PhysicalExpr> = Arc::new(ClusterKeyExpr {
+    let key = ClusterKeyExpr {
         columns: clustering_indices
             .iter()
             .map(|&i| column(i))
             .collect::<DFResult<_>>()?,
         bounds: bounds.into(),
-    });
+    };
     let mut exprs = (0..schema.fields().len())
         .map(|i| Ok(ProjectionExpr::new(column(i)?, schema.field(i).name())))
         .collect::<DFResult<Vec<_>>>()?;
-    exprs.push(ProjectionExpr::new(key, key_name.clone()));
+    exprs.push(ProjectionExpr::new(Arc::new(key), key_name.clone()));
     Ok((Arc::new(ProjectionExec::try_new(exprs, input)?), key_name))
 }
 
-/// Keep the first `columns` columns of a [`with_cluster_key`] plan, dropping
-/// the key column it added, if any.
+/// Project away the trailing key column [`with_cluster_key`] added, keeping
+/// the first `columns` columns.
 ///
 /// # Errors
 ///
@@ -718,8 +722,8 @@ pub(crate) fn without_cluster_key(
     Ok(Arc::new(ProjectionExec::try_new(exprs, keyed)?))
 }
 
-/// Keep a [`with_cluster_key`] batch's first columns as a batch in `original`
-/// schema, dropping the key column the plan added, if any.
+/// Drop the trailing clustering key column, returning a batch in `original`
+/// schema.
 ///
 /// # Errors
 ///

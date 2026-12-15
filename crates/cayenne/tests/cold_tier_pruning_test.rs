@@ -30,12 +30,14 @@ limitations under the License.
 
 use crate::common;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::{BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use cayenne::metadata::{CreateTableOptions, DeletionMode, VortexConfig};
+use cayenne::provider::partition_key::PartitionKeyField;
 use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::physical_plan::ExecutionPlan;
@@ -57,17 +59,29 @@ test_with_backends!(test_cold_tier_selective_query_prunes_files_impl);
 
 /// Data files the planned scan will open, over every file-scan node in the tree.
 /// The warm snapshot is empty after promotion, so every file counted is a
-/// datalake file.
+/// datalake file. A file split into byte ranges across partitions counts once.
 fn planned_file_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
-    if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
-        return exec
-            .data_source()
-            .downcast_ref::<FileScanConfig>()
-            .map_or(0, |config| {
-                config.file_groups.iter().map(FileGroup::len).sum()
-            });
+    fn collect(plan: &Arc<dyn ExecutionPlan>, files: &mut HashSet<String>) {
+        if let Some(config) = plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+        {
+            files.extend(
+                config
+                    .file_groups
+                    .iter()
+                    .flat_map(FileGroup::iter)
+                    .map(|file| file.object_meta.location.to_string()),
+            );
+            return;
+        }
+        for child in plan.children() {
+            collect(child, files);
+        }
     }
-    plan.children().into_iter().map(planned_file_count).sum()
+    let mut files = HashSet::new();
+    collect(plan, &mut files);
+    files.len()
 }
 
 /// Plan `sql` and count the datalake files it would open.
@@ -371,8 +385,12 @@ async fn test_warm_tier_normalized_clustering_prunes_both_dimensions_impl(
 }
 
 test_with_backends!(test_warm_tier_single_column_clustering_separates_shared_prefixes_impl);
+test_with_backends!(test_cold_tier_single_column_clustering_separates_shared_prefixes_impl);
 
 const PREFIX_TENANTS: i64 = 32;
+const PREFIX_SLOTS: i64 = 2;
+/// The tenant whose rows have a NULL `scope_name`.
+const NULL_TENANT: i64 = PREFIX_TENANTS - 1;
 
 fn prefixed_tenant_of(row: i64) -> i64 {
     (row * 7) % PREFIX_TENANTS
@@ -383,48 +401,111 @@ fn prefixed_tenant_name(tenant: i64) -> String {
     format!("io.opentelemetry.instrumentation.tenant-{tenant:02}")
 }
 
-/// A warm-tier rewrite clustered on one string column must give each file a
-/// narrow range of that column even when every value shares a long prefix, so a
-/// tenant filter skips most files.
+/// The rewrite [`assert_shared_prefix_tenants_prune`] runs over the inserted rows.
+#[derive(Clone, Copy)]
+enum PrefixRewrite {
+    WarmCompaction,
+    ColdPromotion,
+}
+
 async fn test_warm_tier_single_column_clustering_separates_shared_prefixes_impl(
     fixture: common::TestFixture,
 ) -> TestResult<()> {
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::WarmCompaction, false).await
+}
+
+async fn test_cold_tier_single_column_clustering_separates_shared_prefixes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::ColdPromotion, false).await
+}
+
+#[tokio::test]
+async fn test_partitioned_warm_tier_single_column_clustering_separates_shared_prefixes()
+-> TestResult<()> {
+    let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::WarmCompaction, true).await
+}
+
+/// A rewrite clustered on one string column must give each file a narrow range
+/// of that column even when every value shares a long prefix, so a tenant filter
+/// skips most files. A partitioned table splits rows by `id % PREFIX_SLOTS`,
+/// and its files are clustered within each partition.
+async fn assert_shared_prefix_tenants_prune(
+    fixture: &common::TestFixture,
+    rewrite: PrefixRewrite,
+    partitioned: bool,
+) -> TestResult<()> {
+    const TABLE: &str = "prefix_cluster_t";
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
-        Field::new("scope_name", DataType::Utf8, false),
+        Field::new("scope_name", DataType::Utf8, true),
         Field::new("pad", DataType::Binary, false),
     ]));
-    let table_options = CreateTableOptions {
-        table_name: "prefix_cluster_t".to_string(),
-        schema: Arc::clone(&schema),
-        primary_key: vec!["id".to_string()],
-        on_conflict: None,
-        base_path: fixture.data_path.to_string_lossy().to_string(),
-        partition_column: None,
-        vortex_config: VortexConfig {
+    let cold_dir = fixture.temp_dir.path().join("cold");
+    std::fs::create_dir_all(&cold_dir)?;
+    let vortex_config = match rewrite {
+        PrefixRewrite::WarmCompaction => VortexConfig {
             cluster_by: vec!["scope_name".to_string()],
             target_vortex_file_size_mb: 1,
+            ..VortexConfig::default()
+        },
+        PrefixRewrite::ColdPromotion => VortexConfig {
+            cold_tier_location: Some(format!("file://{}", cold_dir.to_string_lossy())),
+            cluster_by: vec!["scope_name".to_string()],
+            cold_tier_warm_max_files: 1,
+            cold_target_file_size_mb: 1,
+            // One sort run: separately sorted runs each hold every tenant.
+            cold_clustering_run_size_mb: Some(1024),
+            deletion_mode: DeletionMode::Key,
             ..VortexConfig::default()
         },
     };
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
-    let table = Arc::new(
-        CayenneTableProvider::create_table(catalog, table_options, ctx.runtime_env()).await?,
-    );
-    ctx.register_table(
-        "prefix_cluster_t",
-        Arc::clone(&table) as Arc<dyn TableProvider>,
-    )?;
+    let table = Arc::new(if partitioned {
+        let options = CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: fixture.data_store.base_path(TABLE),
+            partition_column: None,
+            vortex_config,
+        };
+        fixture
+            .data_store
+            .create_with(catalog, ctx.runtime_env(), options, |builder| {
+                builder.with_partition_key(vec![PartitionKeyField {
+                    name: "slot".to_string(),
+                    expression: format!("id % {PREFIX_SLOTS}"),
+                    expr: col("id") % lit(PREFIX_SLOTS),
+                }])
+            })
+            .await?
+    } else {
+        let options = CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: fixture.data_path.to_string_lossy().to_string(),
+            partition_column: None,
+            vortex_config,
+        };
+        CayenneTableProvider::create_table(catalog, options, ctx.runtime_env()).await?
+    });
+    ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
 
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
             Arc::new(Int64Array::from((0..CLUSTER_ROWS).collect::<Vec<_>>())),
-            Arc::new(StringArray::from_iter_values(
-                (0..CLUSTER_ROWS).map(|row| prefixed_tenant_name(prefixed_tenant_of(row))),
-            )),
+            Arc::new(StringArray::from_iter((0..CLUSTER_ROWS).map(|row| {
+                let tenant = prefixed_tenant_of(row);
+                (tenant != NULL_TENANT).then(|| prefixed_tenant_name(tenant))
+            }))),
             Arc::new(BinaryArray::from_iter_values(
                 (0..CLUSTER_ROWS).map(cluster_pad),
             )),
@@ -434,24 +515,32 @@ async fn test_warm_tier_single_column_clustering_separates_shared_prefixes_impl(
     table.flush_pending_maintenance().await?;
     table.checkpoint_inlined_data().await?;
     table.checkpoint_mem_tier().await?;
-    assert!(
-        table.force_full_compaction().await?,
-        "the full compaction must commit"
-    );
+    match rewrite {
+        PrefixRewrite::WarmCompaction => assert!(
+            table.force_full_compaction().await?,
+            "the full compaction must commit"
+        ),
+        PrefixRewrite::ColdPromotion => assert!(
+            table.promote_warm_to_cold().await?,
+            "promotion should fire with cold_tier_warm_max_files = 1"
+        ),
+    }
 
-    let all_files = planned_files_for(&ctx, "SELECT id FROM prefix_cluster_t").await?;
+    let all_files = planned_files_for(&ctx, &format!("SELECT id FROM {TABLE}")).await?;
     assert!(
         all_files >= 8,
-        "the warm rewrite must roll several files so pruning is observable, got {all_files}"
+        "the rewrite must roll several files so pruning is observable, got {all_files}"
     );
 
+    // A tenant's rows are one contiguous range of the clustered order in each partition.
+    let per_tenant_limit = if partitioned { 2 * PREFIX_SLOTS } else { 2 };
     let mut planned = 0;
-    for tenant in 0..PREFIX_TENANTS {
+    for tenant in 0..NULL_TENANT {
         let name = prefixed_tenant_name(tenant);
-        let sql = format!("SELECT id FROM prefix_cluster_t WHERE scope_name = '{name}'");
+        let sql = format!("SELECT id FROM {TABLE} WHERE scope_name = '{name}'");
         let files = planned_files_for(&ctx, &sql).await?;
         assert!(
-            files <= 2,
+            i64::try_from(files)? <= per_tenant_limit,
             "{name} planned {files} of {all_files} files; each file must hold a narrow tenant range"
         );
         planned += files;
@@ -460,12 +549,17 @@ async fn test_warm_tier_single_column_clustering_separates_shared_prefixes_impl(
             .collect();
         assert_eq!(collect_ids(&ctx, &sql).await?, expected, "{name} rows");
     }
-    let probed = all_files * usize::try_from(PREFIX_TENANTS)?;
+    let probed = all_files * usize::try_from(NULL_TENANT)?;
     assert!(
         planned * 100 <= probed * 15,
         "tenant filters pruned only {} of {probed} planned files",
         probed - planned
     );
+    let expected: Vec<i64> = (0..CLUSTER_ROWS)
+        .filter(|&row| prefixed_tenant_of(row) == NULL_TENANT)
+        .collect();
+    let sql = format!("SELECT id FROM {TABLE} WHERE scope_name IS NULL");
+    assert_eq!(collect_ids(&ctx, &sql).await?, expected, "NULL tenant rows");
     Ok(())
 }
 

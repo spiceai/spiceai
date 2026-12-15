@@ -8268,7 +8268,7 @@ pub(crate) enum RewriteOrder {
     /// `util::stream_utils::sort_plan`).
     Sorted(Vec<String>),
     /// Along the Hilbert curve over the columns at these schema indices, or by
-    /// the values of a single column (see `clustering::with_cluster_key`).
+    /// the values of a single column (see `clustering::single_clustering_column`).
     Curve(Vec<usize>),
 }
 
@@ -35436,10 +35436,10 @@ impl CayenneTableProvider {
         //     stay lexicographic — an operator's explicit order is a stated
         //     intent whose ordering the scan may advertise, and an
         //     inference-derived key still attests today.
-        //   * Two or more columns. A one-column curve is just an ascending
-        //     sort, but it places NULLs first where a bare sort column is
-        //     NULLS LAST, and it discards ASC/DESC — so it would change the
-        //     physical order for no gain.
+        //   * Two or more columns. One column orders the rows the same either
+        //     way, and the lexicographic sort also merges the sorted runs its
+        //     input already holds (`merge_sorted_runs`) instead of sorting them
+        //     again.
         //   * All clusterable. `is_row_sortable_type` admits `Decimal256`,
         //     `Dictionary` and `FixedSizeBinary`, which the curve kernel maps
         //     to the reserved zero key; such a dimension would cost a transpose
@@ -35478,7 +35478,7 @@ impl CayenneTableProvider {
                     target: "cayenne::compaction",
                     table = self.table_metadata.table_name.as_str(),
                     clustering_columns = ?clustering_columns,
-                    "Clustering compaction rewrite along a curve before writing consolidated output files"
+                    "Clustering compaction rewrite on its clustering columns before writing consolidated output files"
                 );
             }
             RewriteOrder::Sorted(_) => {
@@ -36550,6 +36550,11 @@ impl CayenneTableProvider {
                 task_ctx,
             )?),
             RewriteOrder::Curve(indices) => {
+                if let Some(column) =
+                    super::clustering::single_clustering_column(&plan.schema(), indices)
+                {
+                    return Ok(util::stream_utils::sort_plan(plan, &[column], task_ctx)?);
+                }
                 let columns = plan.schema().fields().len();
                 // One set of bounds for every partition, so all keys share one
                 // coordinate scale and order against each other.
@@ -36706,14 +36711,16 @@ impl CayenneTableProvider {
             .collect()
     }
 
-    /// Cluster `plan`'s rows along the Hilbert curve over `clustering_indices`
-    /// in byte-capped runs, each sorted on its own: the key is projected in
-    /// every partition of `plan` concurrently, the partitions are coalesced,
-    /// and `bounded_sort_stream` sorts the runs, capping per-run memory and
+    /// Cluster `plan`'s rows over `clustering_indices` in byte-capped runs, each
+    /// sorted on its own: the Hilbert key is projected in every partition of
+    /// `plan` concurrently, the partitions are coalesced, and
+    /// `bounded_sort_stream` sorts the runs, capping per-run memory and
     /// first-batch latency. Key ranges overlap ACROSS runs, so the result is
     /// not globally ordered — only safe where the files advertise no ordering,
-    /// as cold-tier files do. The key column is stripped again. Empty
-    /// `clustering_indices` returns the rows unclustered.
+    /// as cold-tier files do. The key column is stripped again. A single
+    /// clustering column sorts on itself, with no key
+    /// (`clustering::single_clustering_column`). Empty `clustering_indices`
+    /// returns the rows unclustered.
     ///
     /// # Errors
     ///
@@ -36730,7 +36737,23 @@ impl CayenneTableProvider {
                 Arc::clone(task_ctx),
             )?);
         }
+        let run_size_bytes = self
+            .table_metadata
+            .vortex_config
+            .cold_clustering_run_size_bytes();
         let original_schema = plan.schema();
+        if let Some(column) =
+            super::clustering::single_clustering_column(&original_schema, clustering_indices)
+        {
+            let stream = datafusion_physical_plan::execute_stream(plan, Arc::clone(task_ctx))?;
+            return Ok(super::streaming::bounded_sort_stream(
+                &self.table_metadata.table_name,
+                stream,
+                vec![column],
+                task_ctx,
+                run_size_bytes,
+            ));
+        }
         let (keyed, key) = super::clustering::with_cluster_key(
             plan,
             clustering_indices,
@@ -36742,9 +36765,7 @@ impl CayenneTableProvider {
             keyed,
             vec![key],
             task_ctx,
-            self.table_metadata
-                .vortex_config
-                .cold_clustering_run_size_bytes(),
+            run_size_bytes,
         );
         let schema = Arc::clone(&original_schema);
         let stripped = sorted.map(move |res| {
@@ -37467,15 +37488,23 @@ impl CayenneTableProvider {
         }
 
         let promotion_start = Instant::now();
+        let clustering = self.resolve_cold_clustering_indices();
+        let clustering_columns: Vec<String> = {
+            let schema = self.table_schema();
+            clustering
+                .iter()
+                .filter_map(|&i| schema.fields().get(i).map(|field| field.name().clone()))
+                .collect()
+        };
         tracing::info!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
             source_tier = "warm",
             target_tier = "datalake",
-            clustering = "hilbert",
+            clustering_columns = ?clustering_columns,
             warm_bytes,
             warm_files,
-            "Moving warm-tier data to the datalake (Hilbert clustered)"
+            "Moving warm-tier data to the datalake"
         );
 
         // Exclude writers for the whole graduation (mirrors begin_overwrite),
@@ -37555,8 +37584,7 @@ impl CayenneTableProvider {
             "Planned the cross-tier read stream for the data move"
         );
 
-        // Cluster along the curve for a read-optimized cold layout.
-        let clustering = self.resolve_cold_clustering_indices();
+        // Cluster for a read-optimized cold layout.
         let clustering_is_empty = clustering.is_empty();
         let task_ctx = ctx.task_ctx();
         // Bounded runs: cold files advertise no ordering, so trading a global
