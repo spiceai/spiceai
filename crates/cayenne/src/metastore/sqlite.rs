@@ -23,7 +23,8 @@ limitations under the License.
 
 use super::{
     ExecuteParams, MetastoreBackend, MetastoreGetValue, MetastoreRow, MetastoreTransaction,
-    MetastoreValue, QueryParams, QueryRowParams, duplicate_delete_file_index_error_message,
+    MetastoreValue, QueryParams, QueryRowParams, TransactionStepError,
+    duplicate_delete_file_index_error_message,
 };
 use crate::catalog::{CatalogError, CatalogResult};
 use async_trait::async_trait;
@@ -642,6 +643,17 @@ impl Writer {
         }
     }
 
+    /// Wait until every write queued on the writer before the call has run or
+    /// been withdrawn: a started write or session runs to its end on the
+    /// writer's thread first. The marker this queues never expires, so a write
+    /// queued after it, by this file's other tables included, never adds to
+    /// the wait. It writes nothing; it rolls back a transaction a failed
+    /// `ROLLBACK` left open, as every write does before it runs, so nothing
+    /// queued before it can still commit once it returns.
+    async fn settle(&self) -> Result<(), tokio_rusqlite::Error<rusqlite::Error>> {
+        self.conn.call(end_leftover_transaction).await
+    }
+
     /// [`Self::try_run`], failing with [`writer_timeout`] when the write's
     /// turn does not come within the busy timeout.
     async fn run<F, R>(
@@ -789,6 +801,10 @@ impl Session {
                 if matches!(step, SessionStep::End) && result_tx.is_closed() {
                     return SessionStep::Abort;
                 }
+                #[cfg(test)]
+                if matches!(step, SessionStep::End) {
+                    commit_pause::at_commit(conn);
+                }
                 let _ = result_tx.send(function(conn));
                 step
             }))
@@ -797,6 +813,57 @@ impl Session {
             .await
             .map_err(|_| tokio_rusqlite::Error::ConnectionClosed)?
             .map_err(tokio_rusqlite::Error::Error)
+    }
+}
+
+/// Test-only pause of a transaction's `COMMIT` on the writer thread, after the
+/// check that its caller still waits and before it runs, so a test can cancel
+/// the caller while the `COMMIT` is bound to run.
+#[cfg(test)]
+pub(crate) mod commit_pause {
+    use std::sync::mpsc;
+
+    struct Armed {
+        path: std::path::PathBuf,
+        reached: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    static ARMED: parking_lot::Mutex<Option<Armed>> = parking_lot::Mutex::new(None);
+
+    /// Pause the next `COMMIT` on the database file at `path`. Returns the
+    /// signal that it is paused, and the sender that lets it run.
+    pub(crate) fn arm(path: &std::path::Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, reached_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *ARMED.lock() = Some(Armed {
+            path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            reached,
+            resume: resume_rx,
+        });
+        (reached_rx, resume)
+    }
+
+    /// Blocks the writer thread while a `COMMIT` on the armed file is paused.
+    pub(super) fn at_commit(conn: &rusqlite::Connection) {
+        let Some(file) = conn
+            .path()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into()))
+        else {
+            return;
+        };
+        let armed = {
+            let mut slot = ARMED.lock();
+            if slot.as_ref().is_some_and(|armed| armed.path == file) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(armed) = armed {
+            let _ = armed.reached.send(());
+            let _ = armed.resume.recv();
+        }
     }
 }
 
@@ -1236,6 +1303,21 @@ impl SqliteMetastore {
         });
         *writer = Arc::downgrade(&opened);
         Ok(opened)
+    }
+
+    /// Wait until every write queued on this file's [`Writer`] before the call
+    /// has run or been withdrawn. That includes a write whose caller stopped
+    /// waiting, which runs to its end once started, and a transaction whose
+    /// caller dropped it, which ends with its abort, or with its `COMMIT` when
+    /// that had already begun.
+    pub(crate) async fn settle_writes(&self) -> CatalogResult<()> {
+        let pool = self.pool().await?;
+        pool.writer
+            .settle()
+            .await
+            .map_err(|e| CatalogError::Database {
+                message: format!("Failed to wait for the catalog's queued writes to finish: {e}"),
+            })
     }
 
     /// Return the connection pool, initialising it lazily on first call.
@@ -1709,6 +1791,78 @@ fn to_sqlite_value(value: MetastoreValue) -> rusqlite::types::Value {
     }
 }
 
+/// A [`MetastoreValue`] bound by reference, as [`to_sqlite_value`] would bind
+/// it, so a statement shared across attempts binds its blobs without copying
+/// them.
+struct BorrowedValue<'a>(&'a MetastoreValue);
+
+impl rusqlite::ToSql for BorrowedValue<'_> {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, ValueRef};
+        Ok(ToSqlOutput::Borrowed(match self.0 {
+            MetastoreValue::Integer(i) => ValueRef::Integer(*i),
+            MetastoreValue::Text(s) => ValueRef::Text(s.as_bytes()),
+            MetastoreValue::Bool(b) => ValueRef::Integer(i64::from(*b)),
+            MetastoreValue::Blob(b) => ValueRef::Blob(b),
+            MetastoreValue::Null => ValueRef::Null,
+        }))
+    }
+}
+
+/// The error a [`MetastoreBackend::execute_in_transaction`] job ends with when
+/// its caller went away before the commit: nobody reads it, the transaction
+/// is rolled back.
+fn caller_gone_before_commit() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
+        Some("the caller stopped waiting before the commit".to_string()),
+    )
+}
+
+/// A [`MetastoreBackend::execute_in_transaction`] on the writer's thread:
+/// `BEGIN IMMEDIATE`, each statement, then `COMMIT` while `caller` is still
+/// alive, or `ROLLBACK` when a statement fails or the caller is gone. The outer
+/// error is a `BEGIN` that failed, so nothing ran; the inner one a statement or
+/// commit that failed, after which the transaction was rolled back. Records the
+/// writer wait (from `queued`) once the transaction has begun, and the writer
+/// hold once it has ended.
+fn run_transaction_job(
+    conn: &mut rusqlite::Connection,
+    statements: &[ExecuteParams<'static>],
+    caller: &std::sync::Weak<()>,
+    queued: std::time::Instant,
+) -> Result<Result<(), rusqlite::Error>, rusqlite::Error> {
+    begin_immediate(conn)?;
+    let began = std::time::Instant::now();
+    telemetry::cayenne::track_metastore_writer_wait(
+        began.duration_since(queued),
+        &[telemetry::KeyValue::new("txn", "other")],
+    );
+    let ran = statements.iter().try_for_each(|statement| {
+        conn.prepare_cached(statement.sql)?
+            .execute(rusqlite::params_from_iter(
+                statement.params.iter().map(BorrowedValue),
+            ))
+            .map(|_| ())
+    });
+    // As a session's last statement: a commit whose caller has gone away does
+    // not run, so a cancelled write never commits behind its caller's back.
+    let ended = ran.and_then(|()| {
+        if caller.strong_count() == 0 {
+            return Err(caller_gone_before_commit());
+        }
+        conn.execute_batch("COMMIT")
+    });
+    if ended.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    telemetry::cayenne::track_metastore_writer_held(
+        began.elapsed(),
+        &[telemetry::KeyValue::new("txn", "other")],
+    );
+    Ok(ended)
+}
+
 #[async_trait]
 impl MetastoreBackend for SqliteMetastore {
     async fn init_schema(&self) -> CatalogResult<()> {
@@ -2053,6 +2207,33 @@ impl MetastoreBackend for SqliteMetastore {
                     message: format!("Failed to execute transaction batch: {e}"),
                 },
             )
+    }
+
+    async fn execute_in_transaction(
+        &self,
+        statements: Arc<[ExecuteParams<'static>]>,
+    ) -> Result<(), TransactionStepError> {
+        // METRIC 1 (writer wait) runs from here, as `begin_transaction`'s does.
+        let queued = std::time::Instant::now();
+        let pool = self.pool().await.map_err(TransactionStepError::Begin)?;
+        // Alive while this call waits; the job commits only while it is.
+        let caller = Arc::new(());
+        let caller_alive = Arc::downgrade(&caller);
+        let ran = pool
+            .writer
+            .run(move |conn| run_transaction_job(conn, &statements, &caller_alive, queued))
+            .await;
+        drop(caller);
+        match ran {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(TransactionStepError::Apply(convert_tokio_rusqlite_error(
+                tokio_rusqlite::Error::Error(e),
+                "Failed to execute transaction",
+            ))),
+            Err(e) => Err(TransactionStepError::Begin(CatalogError::Database {
+                message: format!("Failed to begin transaction: {e}"),
+            })),
+        }
     }
 
     async fn query_row<F, T>(&self, params: QueryRowParams<'_>, f: F) -> CatalogResult<T>
@@ -2969,6 +3150,100 @@ mod tests {
         ]
     }
 
+    /// The barrier a take-over settles a `SQLite` catalog with waits for the
+    /// writes queued on the file's writer before it, and for none queued after
+    /// it, however long the earlier ones hold the writer: past the busy timeout
+    /// it keeps its place in the queue, so a write queued behind it that then
+    /// holds the writer does not hold it off. A barrier that gave its place up
+    /// at each busy timeout and queued again went behind that write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_waits_for_earlier_writes_only_past_the_busy_timeout() {
+        let _guard = CONFIG_LOCK.lock().await;
+        set_sqlite_metastore_config(SqliteMetastoreConfig {
+            busy_timeout_ms: 200,
+            ..SqliteMetastoreConfig::default()
+        });
+        let (_dir, metastore) = temp_metastore();
+        let conn = metastore
+            .pool()
+            .await
+            .expect("open the pool")
+            .writer
+            .conn
+            .clone();
+        // A job that holds the writer's thread from when it starts until it is
+        // released, queued with no turn timeout of its own.
+        let hold = |conn: tokio_rusqlite::Connection| {
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (start, started) = tokio::sync::oneshot::channel::<()>();
+            let job = Box::pin(async move {
+                conn.call(move |_| {
+                    let _ = start.send(());
+                    let _ = released.recv();
+                    Ok::<(), rusqlite::Error>(())
+                })
+                .await
+            });
+            (job, release, started)
+        };
+        let (first, release_first, first_started) = hold(conn.clone());
+        let first = tokio::spawn(first);
+        tokio::time::timeout(std::time::Duration::from_secs(30), first_started)
+            .await
+            .expect("the first job starts")
+            .expect("the first job reports its start");
+        // One poll queues each on the writer, in this order.
+        let mut settling = Box::pin(metastore.settle_writes());
+        let queued_behind_first = futures::poll!(settling.as_mut()).is_pending();
+        let (mut second, release_second, second_started) = hold(conn.clone());
+        let second_queued = futures::poll!(second.as_mut()).is_pending();
+        let second = tokio::spawn(second);
+        // Past the busy timeout, with the barrier polled throughout.
+        let past_the_timeout = tokio::time::sleep(std::time::Duration::from_millis(700));
+        tokio::pin!(past_the_timeout);
+        let settled_while_first_held = tokio::select! {
+            settled = &mut settling => Some(settled.is_ok()),
+            () = &mut past_the_timeout => None,
+        };
+        release_first
+            .send(())
+            .expect("the first job holds the writer");
+        tokio::time::timeout(std::time::Duration::from_secs(30), second_started)
+            .await
+            .expect("the second job starts once the first ends")
+            .expect("the second job reports its start");
+        let settled_while_second_held =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut settling)
+                .await
+                .map(|settled| settled.is_ok());
+        release_second
+            .send(())
+            .expect("the second job holds the writer");
+        let first = first.await.expect("the first job's task").is_ok();
+        let second = second.await.expect("the second job's task").is_ok();
+        set_sqlite_metastore_config(SqliteMetastoreConfig::default());
+
+        assert!(
+            queued_behind_first && second_queued,
+            "precondition: the barrier and then the second job queued behind the first \
+             (barrier: {queued_behind_first}; second: {second_queued})"
+        );
+        assert_eq!(
+            settled_while_first_held, None,
+            "the barrier waits for the write queued before it"
+        );
+        assert_eq!(
+            settled_while_second_held,
+            Ok(true),
+            "the barrier returns once the writes before it end, while the write queued \
+             after it still holds the writer"
+        );
+        assert!(
+            first && second,
+            "both jobs ran (first: {first}; second: {second})"
+        );
+    }
+
     /// A write that waits out its turn on the writer connection gets exactly the
     /// error it gets when `SQLite`'s busy handler times out on a lock held by
     /// another process, on every write path, including an `UPDATE … RETURNING`
@@ -3573,6 +3848,165 @@ mod tests {
             )
             .await
             .expect("read ids")
+    }
+
+    fn insert_param(id: i64) -> ExecuteParams<'static> {
+        ExecuteParams {
+            sql: "INSERT INTO t (id) VALUES (?1)",
+            params: vec![MetastoreValue::Integer(id)],
+        }
+    }
+
+    /// `execute_in_transaction` applies all of its statements or none: a
+    /// statement that fails rolls back the ones before it, is reported as
+    /// `Apply`, and leaves the writer ready for the next transaction.
+    #[tokio::test]
+    async fn test_execute_in_transaction_is_all_or_nothing() {
+        let (_dir, metastore) = temp_metastore();
+        metastore
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .await
+            .expect("create table");
+        metastore
+            .execute_in_transaction(Arc::from(vec![insert_param(1), insert_param(2)]))
+            .await
+            .expect("both inserts commit");
+        assert_eq!(ids(&metastore).await, vec![1, 2]);
+
+        // 3 is new and 1 breaks the key, so the whole transaction rolls back.
+        let failed = metastore
+            .execute_in_transaction(Arc::from(vec![insert_param(3), insert_param(1)]))
+            .await;
+        assert!(
+            matches!(
+                failed,
+                Err(TransactionStepError::Apply(
+                    CatalogError::ConstraintViolation { .. }
+                ))
+            ),
+            "a failed statement must be reported as Apply: {failed:?}"
+        );
+        assert_eq!(ids(&metastore).await, vec![1, 2]);
+
+        metastore
+            .execute_in_transaction(Arc::from(vec![insert_param(3)]))
+            .await
+            .expect("the next transaction commits");
+        assert_eq!(ids(&metastore).await, vec![1, 2, 3]);
+    }
+
+    /// A statement stores the same values through `execute_in_transaction`'s
+    /// borrowed binding as through `execute`'s owned one: every
+    /// `MetastoreValue` kind reads back identically, storage class included.
+    #[tokio::test]
+    async fn test_execute_in_transaction_binds_values_as_execute_does() {
+        let (_dir, metastore) = temp_metastore();
+        metastore
+            .execute_batch("CREATE TABLE v (path TEXT, i, t, b, x, n)")
+            .await
+            .expect("create table");
+        let sql = "INSERT INTO v (path, i, t, b, x, n) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+        let params = |path: &str| {
+            vec![
+                MetastoreValue::Text(path.to_string()),
+                MetastoreValue::Integer(-7),
+                MetastoreValue::Text("é'x".to_string()),
+                MetastoreValue::Bool(true),
+                MetastoreValue::Blob(vec![0, 255, 1]),
+                MetastoreValue::Null,
+            ]
+        };
+        metastore
+            .execute(ExecuteParams {
+                sql,
+                params: params("execute"),
+            })
+            .await
+            .expect("execute");
+        metastore
+            .execute_in_transaction(Arc::from(vec![ExecuteParams {
+                sql,
+                params: params("transaction"),
+            }]))
+            .await
+            .expect("execute_in_transaction");
+
+        let rows = metastore
+            .query(
+                QueryParams {
+                    sql: "SELECT path, typeof(i), i, typeof(t), t, typeof(b), b, typeof(x), x, \
+                          typeof(n) FROM v ORDER BY path",
+                    params: vec![],
+                },
+                |row| {
+                    (0..10)
+                        .map(|i| row.get_value(i).map(|value| format!("{value:?}")))
+                        .collect::<CatalogResult<Vec<_>>>()
+                },
+            )
+            .await
+            .expect("read back");
+        let expected = |path: &str| {
+            vec![
+                format!("{:?}", MetastoreValue::Text(path.to_string())),
+                format!("{:?}", MetastoreValue::Text("integer".to_string())),
+                format!("{:?}", MetastoreValue::Integer(-7)),
+                format!("{:?}", MetastoreValue::Text("text".to_string())),
+                format!("{:?}", MetastoreValue::Text("é'x".to_string())),
+                format!("{:?}", MetastoreValue::Text("integer".to_string())),
+                format!("{:?}", MetastoreValue::Integer(1)),
+                format!("{:?}", MetastoreValue::Text("blob".to_string())),
+                format!("{:?}", MetastoreValue::Blob(vec![0, 255, 1])),
+                format!("{:?}", MetastoreValue::Text("null".to_string())),
+            ]
+        };
+        assert_eq!(rows, vec![expected("execute"), expected("transaction")]);
+    }
+
+    /// A transaction whose caller went away before its commit is rolled back
+    /// rather than committed behind the caller's back, and leaves the
+    /// connection outside any transaction; one whose caller still waits
+    /// commits.
+    #[test]
+    fn test_a_transaction_whose_caller_is_gone_rolls_back() {
+        let mut conn = rusqlite::Connection::open_in_memory().expect("open");
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .expect("create table");
+        let statements = [insert_param(1)];
+        let count = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0))
+                .expect("count")
+        };
+
+        let caller = Arc::new(());
+        let gone = Arc::downgrade(&caller);
+        drop(caller);
+        let refused = run_transaction_job(&mut conn, &statements, &gone, std::time::Instant::now())
+            .expect("the transaction begins");
+        let Err(rusqlite::Error::SqliteFailure(error, _)) = &refused else {
+            panic!("the commit of a caller that is gone must be refused: {refused:?}");
+        };
+        assert_eq!(error.code, rusqlite::ErrorCode::OperationAborted);
+        assert!(
+            conn.is_autocommit(),
+            "the refused transaction must have ended"
+        );
+        assert_eq!(
+            count(&conn),
+            0,
+            "the refused transaction must have rolled back"
+        );
+
+        let caller = Arc::new(());
+        run_transaction_job(
+            &mut conn,
+            &statements,
+            &Arc::downgrade(&caller),
+            std::time::Instant::now(),
+        )
+        .expect("the transaction begins")
+        .expect("a waiting caller's transaction commits");
+        assert_eq!(count(&conn), 1);
     }
 
     /// A write whose turn does not come within the busy timeout fails with the

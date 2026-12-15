@@ -29,7 +29,7 @@ use datafusion::{
         LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, TableProviderFilterPushDown,
     },
     physical_plan::ExecutionPlan,
-    prelude::{Expr, array_element, binary_expr, cast, col, ident, lit, substring},
+    prelude::{Expr, array_element, binary_expr, cast, ident, lit, substring},
 };
 use datafusion_expr::select_expr::SelectExpr;
 use futures::future::BoxFuture;
@@ -152,6 +152,17 @@ impl SearchQueryProvider {
     ) -> Self {
         self.scan_callback = Some(func);
         self
+    }
+
+    /// The table the `text_search` or `vector_search` call that built this provider
+    /// searches, or `None` for a provider no table function built.
+    #[must_use]
+    pub fn searched_table(&self) -> Option<TableReference> {
+        let (UdtfSource::TextSearch { table, .. } | UdtfSource::VectorSearch { table, .. }) =
+            self.udtf_source.as_ref()?;
+        // `table` is the call's table reference as displayed, unquoted, so its
+        // parts keep their case.
+        Some(TableReference::parse_str_normalized(table, true))
     }
 
     /// Sets the UDTF source for distributed serialization.
@@ -407,8 +418,8 @@ impl SearchQueryProvider {
             return Ok(input);
         }
 
-        let first = array_element(col(&search_offset), lit(1));
-        let second = array_element(col(&search_offset), lit(2));
+        let first = array_element(ident(&search_offset), lit(1));
+        let second = array_element(ident(&search_offset), lit(2));
 
         let input_with_match: Vec<Expr> = [
             input

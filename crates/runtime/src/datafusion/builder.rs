@@ -34,8 +34,8 @@ use crate::{
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 pub(crate) use data_accelerator_api::CayenneOptimizerRules;
-use data_accelerator_api::DataAccelerator;
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
+use data_accelerator_api::{AccelerationRead, DataAccelerator};
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;
@@ -45,7 +45,6 @@ use datafusion::{
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
         disk_manager::DiskManagerMode,
-        memory_pool::{GreedyMemoryPool, TrackConsumersPool},
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -1274,6 +1273,7 @@ fn with_spice_logical_optimizers(
             cayenne_optimizer_rules,
             cte_materialization,
             Arc::new(is_cayenne_accelerated_table_provider),
+            Arc::new(acceleration_read),
         );
     }
     if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
@@ -1323,6 +1323,13 @@ fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send
         .map_or(rules.len(), |position| position + 1);
         rules.insert(insert_at, Arc::new(ReorderJoinRule::default()));
     }
+}
+
+/// The accelerated table a scan of `provider` reads through, past layers that
+/// change no row, column or type.
+fn acceleration_read(provider: &dyn TableProvider) -> Option<&dyn AccelerationRead> {
+    spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Passthrough)
+        .map(|table| table as &dyn AccelerationRead)
 }
 
 fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
@@ -1677,11 +1684,17 @@ fn validate_compaction_memory_fraction(fraction: f64) -> Option<f64> {
 
 /// Build a dedicated [`RuntimeEnv`] for background Cayenne compaction.
 ///
-/// Sizes a separate [`GreedyMemoryPool`] to `compaction_memory_bytes` (carved
-/// from the query memory limit) wrapped in a [`TrackConsumersPool`] for
-/// accounting, while sharing the query environment's object-store registry so
+/// Sizes a separate pool to `compaction_memory_bytes` (carved from the query
+/// memory limit), sharing the query environment's object-store registry so
 /// compaction reads and writes the same stores. The query and compaction pools
 /// together never exceed the operator's configured memory limit.
+///
+/// The pool is the query pool's kind (`tracked_query_memory_pool`), not a plain
+/// `GreedyMemoryPool`: a sorted rewrite runs `ExternalSorter`s that spill only
+/// when a grow fails, so on a greedy pool they grow until it is full and the
+/// `cayenne_scan` feeding them cannot reserve its next batch ("Out of query
+/// memory"), failing every pass. Holding back the same slice of the pool from
+/// spillable consumers leaves the scan room and makes the sorters spill.
 fn build_compaction_runtime_env(
     compaction_memory_bytes: u64,
     object_store_registry: Arc<dyn ObjectStoreRegistry>,
@@ -1703,10 +1716,7 @@ fn build_compaction_runtime_env(
     #[expect(clippy::cast_possible_truncation)]
     let compaction_bytes = compaction_memory_bytes as usize;
 
-    let memory_pool = Arc::new(TrackConsumersPool::new(
-        GreedyMemoryPool::new(compaction_bytes),
-        topn,
-    ));
+    let memory_pool = super::query_memory_pool::tracked_query_memory_pool(compaction_bytes, topn);
 
     let runtime_env_builder = RuntimeEnvBuilder::default()
         // Share the query environment's object-store registry so the stores
@@ -2059,6 +2069,16 @@ mod tests {
         DataFusionBuilder::new(status, registry, handle).accelerator_engine(Some(Arc::new(
             accelerator_cayenne::CayenneAccelerator::default(),
         )))
+    }
+
+    /// The logical rule the Cayenne engine installs whatever rules are selected:
+    /// rewriting JSON reads to key columns answers the same rows, so it is not one
+    /// of the rules `CayenneOptimizerRules` selects.
+    const CAYENNE_JSON_KEY_REWRITE: &str = "cayenne_json_key_rewrite";
+
+    /// Whether `name` is a Cayenne logical rule `CayenneOptimizerRules` selects.
+    fn is_selectable_cayenne_logical_rule(name: &str) -> bool {
+        name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
     }
 
     use arrow::datatypes::{DataType, Field, Schema};
@@ -2493,6 +2513,50 @@ mod tests {
             ),
             "compaction env must share the query object-store registry"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_pool_keeps_scan_headroom_from_sorters() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+
+        let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
+            SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
+        );
+        let pool_size: usize = 64 * 1024 * 1024;
+        let compaction_env =
+            build_compaction_runtime_env(pool_size as u64, object_store_registry, None)
+                .expect("compaction RuntimeEnv should build");
+        let pool = &compaction_env.memory_pool;
+
+        // A sorted rewrite: two per-partition sorters grow until the pool refuses
+        // them, which is what makes an `ExternalSorter` spill.
+        let mut sorters: Vec<_> = (0..2)
+            .map(|partition| {
+                MemoryConsumer::new(format!("ExternalSorter[{partition}]"))
+                    .with_can_spill(true)
+                    .register(pool)
+            })
+            .collect();
+        loop {
+            let mut grew = false;
+            for sorter in &mut sorters {
+                grew |= sorter.try_grow(1024 * 1024).is_ok();
+            }
+            if !grew {
+                break;
+            }
+        }
+        assert!(
+            pool.reserved() < pool_size,
+            "spillable sorters must not fill the compaction pool"
+        );
+
+        // The scan feeding them still reserves its next batch.
+        let scan = MemoryConsumer::new("cayenne_scan[t, partition=0]")
+            .with_can_spill(false)
+            .register(pool);
+        scan.try_grow(2 * 1024 * 1024)
+            .expect("the compaction scan must get a batch while the sorters hold the pool");
     }
 
     #[test]
@@ -4090,7 +4154,7 @@ mod tests {
             .optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("cayenne_"))
+            .filter(|name| is_selectable_cayenne_logical_rule(name))
             .collect();
         let physical_rule_names: Vec<&str> = state
             .physical_optimizers()
@@ -4113,6 +4177,7 @@ mod tests {
                 "CayenneDynamicFilterSharing",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
+                "CayenneFileAggregateCacheRewriter",
                 "CayenneAntiJoinSortMergeRewriter",
             ],
             "Default Cayenne physical optimizer selection should preserve prior safe defaults (now including the metadata-only stats aggregate fold) without re-enabling the exact join filter"
@@ -4214,8 +4279,15 @@ mod tests {
             !state
                 .optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("cayenne_")),
+                .any(|r| is_selectable_cayenne_logical_rule(r.name())),
             "No Cayenne logical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_JSON_KEY_REWRITE),
+            "The Cayenne engine installs the JSON key rewrite whatever rules are selected"
         );
         assert!(
             !state
@@ -4336,7 +4408,10 @@ mod tests {
             (
                 stats_aggregate,
                 vec![],
-                vec!["CayenneStatsAggregateRewriter"],
+                vec![
+                    "CayenneStatsAggregateRewriter",
+                    "CayenneFileAggregateCacheRewriter",
+                ],
             ),
             (
                 anti_join_sort_merge,
@@ -4917,7 +4992,9 @@ mod tests {
             .map(|rule| rule.name().to_string())
             // Cayenne-gated logical rules are `cayenne_*`, plus `reorder_join`
             // (the join-reorder rule, which keeps its DataFusion-style name).
-            .filter(|rule_name| rule_name.starts_with("cayenne_") || rule_name == "reorder_join")
+            .filter(|rule_name| {
+                is_selectable_cayenne_logical_rule(rule_name) || rule_name == "reorder_join"
+            })
             .collect();
         let physical_rule_names = state
             .physical_optimizers()
