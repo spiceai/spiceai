@@ -265,7 +265,7 @@ reclaim removes them.
   removing the blocks queued and written.
 - **Crash.** Blocks written before a crash have no size on record, so they
   are not served until a read learns the object's size from the store. The
-  next reconcile removes them if the file is not in committed state; a file
+  next reconcile removes them if the catalog does not record the file; a file
   whose upload completed and committed keeps them, and its write-once name
   means they hold its bytes. An overwrite of the path followed by a crash
   mid-upload could serve stale blocks once a read learns the new size;
@@ -283,10 +283,19 @@ the store; readers never delete data files at all.
 ### Reconciliation
 
 What happens: each table periodically compares the warm tier with its committed
-state and evicts every held file its current snapshot does not name.
+state and evicts every held file its current snapshot does not name, except
+files a commit is about to make readable.
 
 The table reads its files from the object-native catalog
-(`cacheable_files`): live data files and deletion vectors. The crate's
+(`cacheable_files`): live data files and deletion vectors. It adds the files
+its own writes hold (`uncommitted_files.rs`) and those the catalog records for
+a snapshot that is not live yet, such as a compaction's output. Both were
+written through the warm tier before the commit that makes them readable, and
+evicting them would leave that commit's first queries to the object store. A
+write holds its files once all of them are uploaded, so a round that overlaps
+that moment can still evict them. A cancelled write or an interrupted
+commit can leave files kept with no commit to come; their blocks leave when
+their space is needed. The crate's
 `evict_unreferenced` takes the namespace, the dataset prefix and that keep
 set, walks only the objects under the prefix (resident or with reads in
 progress), and evicts the rest durably. Objects of other datasets are left
