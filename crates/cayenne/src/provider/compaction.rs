@@ -515,21 +515,7 @@ impl CompactionPickerConfig {
             tiers: CompactionTiers::from_target_file_size_bytes(target_file_size_bytes),
         }
     }
-
-    /// The most compressed bytes a Mid-tier pick merges, past its first two files:
-    /// [`MID_PICK_TARGET_MULTIPLE`] target files. A store that aged for hours holds
-    /// Mid files near the target size, and a pick of `max_files_per_pick` of them
-    /// is a rewrite too large for the compaction memory pool to sort.
-    #[must_use]
-    pub(crate) fn mid_pick_max_bytes(&self) -> u64 {
-        self.tiers
-            .mid_max_bytes
-            .saturating_mul(MID_PICK_TARGET_MULTIPLE)
-    }
 }
-
-/// See [`CompactionPickerConfig::mid_pick_max_bytes`].
-pub(crate) const MID_PICK_TARGET_MULTIPLE: u64 = 4;
 
 /// The shortest pause [`CompactionBackoff`] holds the small-file pass for after
 /// it fails.
@@ -540,7 +526,7 @@ pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(
 /// Pauses a table's small-file pass after it fails, for
 /// [`COMPACTION_FAILURE_BACKOFF_MIN`], doubling with each failure in a row up to
 /// [`COMPACTION_FAILURE_BACKOFF_MAX`]. A pass that fails again each time it runs
-/// (a sort the memory pool cannot hold) would otherwise run after every write. A
+/// (a rewrite the memory pool cannot hold) would otherwise run after every write. A
 /// paused pass spends no file credit, so the first trigger after the pause runs
 /// it. A pass that commits ends the pause; one that declines (a write in flight,
 /// the compaction lock held) keeps it. A failure more than
@@ -616,9 +602,8 @@ pub(crate) struct CompactionCandidate<P> {
 ///    `mid_max_bytes` is settled).
 /// 2. For each tier in order Small → Mid:
 ///    - if `count >= trigger_files` AND tier bytes reach that tier's threshold,
-///      sort ascending by size, take the first `max_files_per_pick` (a Mid pick
-///      no more than [`CompactionPickerConfig::mid_pick_max_bytes`] past its
-///      first two), return them as the candidate.
+///      sort ascending by size, take the first `max_files_per_pick`, return
+///      them as the candidate.
 /// 3. Otherwise return `None`.
 ///
 /// Picking the smallest files first keeps the candidate focused on the tier
@@ -682,23 +667,9 @@ fn pick_from_bucket<P: Clone>(
     // in O(N) expected time vs O(N log N) for a full sort, and the candidate
     // downstream consumers (path collection + byte sum) don't depend on
     // ordering within the picked set. See `compaction_picker` bench.
-    let mut max_pick = cfg.max_files_per_pick.min(bucket.len());
+    let max_pick = cfg.max_files_per_pick.min(bucket.len());
     if max_pick < bucket.len() {
         let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
-    }
-    if tier == Tier::Mid {
-        let picked = &mut bucket[..max_pick];
-        picked.sort_unstable_by_key(|entry| entry.size_bytes);
-        let max_bytes = cfg.mid_pick_max_bytes();
-        let mut bytes = 0_u64;
-        max_pick = picked
-            .iter()
-            .take_while(|entry| {
-                bytes = bytes.saturating_add(entry.size_bytes);
-                bytes <= max_bytes
-            })
-            .count()
-            .max(2);
     }
     let picked = &bucket[..max_pick];
     let picked_bytes: u64 = picked.iter().map(|entry| entry.size_bytes).sum();
@@ -725,8 +696,7 @@ fn pick_from_bucket<P: Clone>(
 /// unpartitioned pass's (which merged files that no key holds two of) still
 /// merges; a pass never merges more than the unpartitioned picker merges at
 /// most, `max_files_per_pick` files of the tier, plus files within `max_bytes`.
-/// A Mid pass stops at [`CompactionPickerConfig::mid_pick_max_bytes`] past its
-/// first two files. A key that would add fewer than two files is skipped. `None` when no key has
+/// A key that would add fewer than two files is skipped. `None` when no key has
 /// two files of `tier`. Pure function — no IO.
 #[must_use]
 pub(crate) fn pick_keyed_candidates<P>(
@@ -767,10 +737,7 @@ pub(crate) fn pick_keyed_candidates<P>(
             let bytes = total_bytes
                 .saturating_add(picked_bytes)
                 .saturating_add(entry.size_bytes);
-            if count >= max_files
-                || (count >= unbounded_files && bytes > max_bytes)
-                || (tier == Tier::Mid && count >= 2 && bytes > cfg.mid_pick_max_bytes())
-            {
+            if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
                 break;
             }
             picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
@@ -1995,35 +1962,6 @@ mod tests {
             Some(COMPACTION_FAILURE_BACKOFF_MIN),
             "a failure past the window starts over"
         );
-    }
-
-    /// A Mid pick stops at four target files of bytes: a store that aged for hours
-    /// holds Mid files near the target size, and a full pick of them is a rewrite
-    /// too large for the compaction memory pool to sort.
-    #[test]
-    fn a_mid_pick_holds_at_most_four_target_files_of_bytes() {
-        const MIB: u64 = 1024 * 1024;
-        let cfg = default_cfg();
-        let files = entries(&[200 * MIB; 32]);
-        let candidate = pick_candidates(files.iter().cloned(), &cfg).expect("expected a candidate");
-        assert_eq!(candidate.tier, Tier::Mid);
-        assert_eq!(candidate.paths.len(), 5, "five 200 MiB files fit in 1 GiB");
-        assert_eq!(candidate.total_bytes, 5 * 200 * MIB);
-
-        let keyed = pick_keyed_candidates(
-            vec![entries(&[200 * MIB; 10]), entries(&[100 * MIB; 2])],
-            Tier::Mid,
-            32,
-            u64::MAX,
-            &cfg,
-        )
-        .expect("a key holds two mid files");
-        assert_eq!(
-            keyed.paths.len(),
-            5,
-            "a keyed Mid pass stops at the same bytes, and a key past them is skipped"
-        );
-        assert_eq!(keyed.total_bytes, 5 * 200 * MIB);
     }
 
     #[test]
