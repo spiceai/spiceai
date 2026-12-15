@@ -385,8 +385,13 @@ async fn the_decoded_budget_sets_the_row_limit_once_a_flush_measures_the_row_wid
 #[tokio::test]
 async fn the_decoded_budget_raises_the_entry_limit() {
     let table = table("entries", Shape::Keyless).await;
-    let writes = MAX_SEGMENTS + 4;
-    for write in 0..writes {
+    let entry_limit = table.provider.inline_flush_limits().1;
+    assert_eq!(
+        entry_limit,
+        DECODED_BUDGET / (256 * 1024),
+        "the budget allows one entry per 256 KiB, past the configured entry limit"
+    );
+    for write in 0..entry_limit {
         insert_batch(&table.provider, rows(write * 10..(write + 1) * 10)).await;
     }
     table
@@ -396,8 +401,15 @@ async fn the_decoded_budget_raises_the_entry_limit() {
         .expect("drain the writes' maintenance");
     assert_eq!(
         table.inline_rows().await,
-        writes * 10,
-        "more entries than the configured limit, fewer than the budget's, stay inline"
+        entry_limit * 10,
+        "more entries than the configured limit, up to the budget's, stay inline"
+    );
+
+    table.insert(entry_limit * 10..(entry_limit + 1) * 10).await;
+    assert_eq!(
+        table.inline_rows().await,
+        0,
+        "the entry past the budget's limit flushed the rows"
     );
 }
 
