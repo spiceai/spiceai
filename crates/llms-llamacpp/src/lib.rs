@@ -2659,15 +2659,17 @@ impl ToolSplit {
         }
         let (text, separated) = self.text_beside_calls(held);
         // The blocks found have to be the ones the parser took out: the text with its separators
-        // is then the parser's, which leaves out only the white space it starts with. Should they
-        // differ, the parser's text stands, separators and all.
-        let parsed = content.as_deref().unwrap_or_default();
-        let content = if separated.trim_start() == parsed.trim_start() {
-            Some(text)
+        // is then the parser's, which leaves out only the white space the reply starts with.
+        // Where they differ, as for calls in another format, the parser's text stands after that
+        // white space, which is the text's own.
+        let parsed = content.as_deref().unwrap_or_default().trim_start();
+        let text = if separated.trim_start() == parsed {
+            text
         } else {
-            content
+            let start = held.len() - held.trim_start().len();
+            format!("{}{parsed}", &held[..start])
         };
-        Ok((content.filter(|text| !text.is_empty()), calls))
+        Ok(((!text.is_empty()).then_some(text), calls))
     }
 
     /// The text of `held` beside the DSML blocks that make calls, as the model wrote it: without
@@ -3844,8 +3846,14 @@ mod tests {
                     (String::new(), String::new(), Vec::new());
                 while let Ok(event) = rx.try_recv() {
                     match event {
-                        Event::Reasoning(text) => reasoning.push_str(&text),
-                        Event::Content(text) => content.push_str(&text),
+                        Event::Reasoning(text) => {
+                            assert!(content.is_empty() && read.is_empty(), "{}", case["case"]);
+                            reasoning.push_str(&text);
+                        }
+                        Event::Content(text) => {
+                            assert!(read.is_empty(), "text after the calls: {}", case["case"]);
+                            content.push_str(&text);
+                        }
                         Event::ToolCalls(calls) => read.extend(calls.iter().map(|call| {
                             serde_json::json!({
                                 "name": call.function.name,
@@ -3898,8 +3906,11 @@ mod tests {
         // an argument that holds the separator and the markup
         const QUOTING: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">a\n\n<｜DSML｜ calls> b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         const QUOTED: &str = "a\n\n<｜DSML｜ calls> b";
+        // a call in another format
+        const OTHER: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
 
-        fn split(pieces: &[String]) -> (String, Vec<(String, serde_json::Value)>) {
+        // the text, the calls, and whether the calls end generation
+        fn split(pieces: &[String]) -> (String, Vec<(String, serde_json::Value)>, bool) {
             let matcher = ToolCallingMatcher::new_with_format(
                 ToolChoice::Auto,
                 Some(&[weather_tool()]),
@@ -3920,6 +3931,7 @@ mod tests {
                     }
                 }
             }
+            let ended = read.is_some();
             let (content, calls) = read.unwrap_or_else(|| split.finish().expect("the reply ends"));
             assert_ne!(content.as_deref(), Some(""), "{pieces:?}");
             text.push_str(&content.unwrap_or_default());
@@ -3930,7 +3942,7 @@ mod tests {
                     (call.function.name, arguments)
                 })
                 .collect();
-            (text, calls)
+            (text, calls, ended)
         }
 
         // the reply up to and with its first calls, what follows them, the text, and the city
@@ -4011,9 +4023,10 @@ mod tests {
                 "get_weather".to_string(),
                 serde_json::json!({ "city": city }),
             )];
-            let (read, made) = split(&[format!("{reply}{after}")]);
+            let (read, made, ended) = split(&[format!("{reply}{after}")]);
             assert_eq!(read, format!("{text}{after}"), "{reply:?} then {after:?}");
             assert_eq!(made, calls, "{reply:?} then {after:?}");
+            assert!(ended, "{reply:?} then {after:?}");
             // split in two at each place, and character by character
             let whole = format!("{reply}{after}");
             let pairs = reply
@@ -4021,15 +4034,17 @@ mod tests {
                 .skip(1)
                 .map(|(at, _)| vec![whole[..at].to_string(), whole[at..reply.len()].to_string()]);
             for pieces in pairs.chain([reply.chars().map(String::from).collect()]) {
-                let (read, made) = split(&pieces);
+                let (read, made, ended) = split(&pieces);
                 assert_eq!(read, text, "{pieces:?}");
                 assert_eq!(made, calls, "{pieces:?}");
+                assert!(ended, "{pieces:?}");
             }
         }
 
         // two blocks that make calls, of which a reply in one piece gives both
-        let (text, calls) = split(&[format!("One.\n\n{CALL}\n\nTwo.\n\n{QUOTING}")]);
+        let (text, calls, ended) = split(&[format!("One.\n\n{CALL}\n\nTwo.\n\n{QUOTING}")]);
         assert_eq!(text, "One.\n\nTwo.");
+        assert!(ended);
         assert_eq!(
             calls,
             ["Paris", QUOTED].map(|city| (
@@ -4037,6 +4052,28 @@ mod tests {
                 serde_json::json!({ "city": city })
             ))
         );
+
+        // which nothing sets apart: the line breaks are the text's
+        for pieces in [
+            vec![format!("One.\n\n{OTHER}")],
+            vec!["One.\n\n".to_string(), OTHER.to_string()],
+            vec!["One.".to_string(), format!("\n\n{OTHER}")],
+            format!("One.\n\n{OTHER}")
+                .chars()
+                .map(String::from)
+                .collect(),
+        ] {
+            let (text, calls, _) = split(&pieces);
+            assert_eq!(text, "One.\n\n", "{pieces:?}");
+            assert_eq!(
+                calls,
+                [(
+                    "get_weather".to_string(),
+                    serde_json::json!({ "city": "Paris" })
+                )],
+                "{pieces:?}"
+            );
+        }
     }
 
     /// Line breaks that could set a DSML block apart are the reply's own when none follows.

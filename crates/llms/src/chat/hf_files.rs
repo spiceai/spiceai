@@ -334,11 +334,12 @@ async fn names_a_drafter(snapshot: &Snapshot, path: &str) -> Result<bool, Downlo
     super::gguf_header::names_a_drafter(|len| snapshot.read_prefix(path, len)).await
 }
 
-/// Takes out of `quantizations` each drafter that [`choose_quantization`] would load by `budget`,
-/// or name as the smallest when nothing fits, so that it falls on the model's weights. A drafter
-/// need not be named as llama.cpp names one ([`gguf_files::is_model_weights`]), and as a small file
-/// of its repository it can be what fits when no weights do. Only the header of that one file is
-/// read, so no other file can keep the model from loading.
+/// Takes out of `quantizations` each drafter that [`choose_quantization`] would take by `budget`
+/// for the default, the file to load or the smallest, so that each is the model's weights. A
+/// drafter need not be named as llama.cpp names one ([`gguf_files::is_model_weights`]), and as a
+/// small file of its repository it can be what fits when no weights do. Only the headers of those
+/// files are read, and only the one that loads has to be: another whose header cannot be read is
+/// taken for the model's, so that it does not keep the model from loading.
 async fn set_drafters_aside(
     snapshot: &Snapshot,
     listing: &[ListedFile],
@@ -346,27 +347,35 @@ async fn set_drafters_aside(
     budget: Budget,
 ) -> Result<(), DownloadError> {
     let first = |q: &Quantization| q.files.first().cloned().unwrap_or_default();
+    let fits = match budget {
+        Budget::Free(memory) => gguf_files::weights_budget(memory),
+        Budget::Unmeasured | Budget::Split => u64::MAX,
+    };
+    let mut read_defaults = BTreeSet::new();
     while let Some(default) = gguf_files::default_quantization(listing, quantizations) {
-        let chosen = match budget {
-            Budget::Free(memory) if default.bytes > gguf_files::weights_budget(memory) => {
-                gguf_files::choose(quantizations, gguf_files::weights_budget(memory))
-            }
-            Budget::Free(_) | Budget::Unmeasured | Budget::Split => Ok(default),
-        };
-        let (file, drafter) = match chosen {
-            Ok(loads) => {
-                let file = first(loads);
-                let drafter = names_a_drafter(snapshot, &file).await?;
-                (file, drafter)
-            }
-            // Nothing loads: an unread header leaves the error that says so as it is.
-            Err(Some(smallest)) => {
-                let file = first(smallest);
-                let drafter = names_a_drafter(snapshot, &file).await.unwrap_or(false);
-                (file, drafter)
-            }
-            Err(None) => break,
-        };
+        let too_large = default.bytes > fits;
+        let mut file = first(default);
+        let mut drafter = too_large
+            && read_defaults.insert(file.clone())
+            && names_a_drafter(snapshot, &file).await.unwrap_or(false);
+        if !drafter {
+            let chosen = if too_large {
+                gguf_files::choose(quantizations, fits)
+            } else {
+                Ok(default)
+            };
+            drafter = match chosen {
+                Ok(loads) => {
+                    file = first(loads);
+                    names_a_drafter(snapshot, &file).await?
+                }
+                Err(Some(smallest)) => {
+                    file = first(smallest);
+                    names_a_drafter(snapshot, &file).await.unwrap_or(false)
+                }
+                Err(None) => false,
+            };
+        }
         if !drafter {
             break;
         }

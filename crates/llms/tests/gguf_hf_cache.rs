@@ -340,24 +340,54 @@ async fn a_model_with_no_files_does_not_load_a_drafter_as_the_model() {
         assert_eq!(downloaded.gguf, [expected], "{bytes}");
     }
 
-    // only a drafter fits
+    // Only a drafter fits, or not even that: the error names the smallest of the model's, and
+    // offers no drafter to load instead.
     write_padded(&snapshot, "Model-DSpark.gguf", "dflash", 2048);
-    let error = load(Budget::Free(memory_for(4095)))
-        .await
-        .expect_err("no quantization of the model fits")
-        .to_string();
-    assert!(
-        error.contains("none of its GGUF quantizations fits")
-            && error.contains("the smallest, Model-IQ1_S.gguf, is 0.0 GB"),
-        "{error}"
-    );
-    // nor is a drafter offered to load instead
-    assert!(!error.contains("DSpark"), "{error}");
+    for bytes in [4095, 2047] {
+        let error = load(Budget::Free(memory_for(bytes)))
+            .await
+            .expect_err("no quantization of the model fits")
+            .to_string();
+        assert!(
+            error.contains("none of its GGUF quantizations fits")
+                && error.contains("the smallest, Model-IQ1_S.gguf, is 0.0 GB"),
+            "{bytes}: {error}"
+        );
+        assert!(!error.contains("DSpark"), "{bytes}: {error}");
+    }
 }
 
-/// Whether a file is a drafter has to be known only of the one that loads. So a model loads from
-/// the cache whatever becomes of the read of another's header, be it a larger quantization that
-/// fits too or a default that does not fit, and does not load a file that cannot be read.
+/// A drafter that is too large to load is not the default either, though it carries the
+/// default's tag: the model's own default loads where it fits, not the largest that does.
+#[tokio::test]
+async fn a_drafter_that_does_not_fit_is_not_the_default() {
+    crate::require_process_per_test(WHY);
+    let cache = tempfile::tempdir().expect("creates a cache directory");
+    let snapshot = offline_snapshot(cache.path());
+    write_padded(&snapshot, "Model-assistant-Q4_K_M.gguf", "dflash", 16384);
+    write_padded(&snapshot, "Model-Q8_0.gguf", "qwen3", 4096);
+    write_padded(&snapshot, "Model-BF16.gguf", "qwen3", 8192);
+
+    let budget = Budget::Free(memory_for(8192));
+    let (downloaded, log) = logged(download_model(
+        REPO_ID,
+        &[],
+        budget,
+        HubParams::default(),
+        "test",
+    ))
+    .await;
+    assert_eq!(
+        downloaded.expect("the default loads").gguf,
+        ["Model-Q8_0.gguf"]
+    );
+    assert!(log.contains("Model-BF16.gguf"), "{log}");
+    assert!(!log.contains("assistant"), "{log}");
+}
+
+/// A model loads from the cache whatever becomes of the read of another file's header, be it a
+/// larger quantization that fits too or a default that does not fit. Only the file that loads has
+/// to be read: whether it is a drafter has to be known.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_model_loads_though_the_header_of_another_quantization_cannot_be_read() {
