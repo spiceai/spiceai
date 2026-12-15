@@ -624,8 +624,8 @@ impl RefreshPublication {
     }
 
     /// Ends the publication without recording a change: for a write that is known
-    /// to have published nothing (a retention check that deleted no row, a group of
-    /// change batches that changed none). The caches keep what they had.
+    /// to have published nothing, such as a group of change batches that changed no
+    /// row. The caches keep what they had.
     pub fn abandon(mut self) {
         self.changed = false;
     }
@@ -2123,9 +2123,9 @@ mod tests {
         );
     }
 
-    /// A publication known to have changed nothing (a retention check that deleted no
-    /// row) lets the table back in without recording a change, so the cache keeps
-    /// serving what it had.
+    /// A publication known to have changed nothing (a group of change batches that
+    /// changed no row) lets the table back in without recording a change, so the cache
+    /// keeps serving what it had.
     #[test]
     fn an_abandoned_refresh_publication_leaves_the_search_cache_as_it_was() {
         let search = lru_cache::build_from_config::<CachedSearchResult>(
