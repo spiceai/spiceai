@@ -72,6 +72,10 @@ async fn five_files_and_a_delete(
         ctx.runtime_env(),
     )
     .await;
+    // No write-driven pass: it would race the passes these tests run.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
     for i in 0..4 {
         insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
     }
@@ -90,6 +94,12 @@ async fn five_files_and_a_delete(
         provider.pk_deletion_strategy().is_position_based(),
         "fixture: a table with no primary key uses position deletes"
     );
+    // The writes' maintenance rebuilds manifests under the compaction lock, which
+    // would turn away a pass the test runs.
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' maintenance runs");
     (provider, temp_dir, ctx)
 }
 
