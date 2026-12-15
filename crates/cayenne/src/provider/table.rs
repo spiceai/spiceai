@@ -8267,7 +8267,8 @@ pub(crate) enum RewriteOrder {
     /// Lexicographic, by `sort_columns` entries (see
     /// `util::stream_utils::sort_plan`).
     Sorted(Vec<String>),
-    /// Along the Hilbert curve over the columns at these schema indices.
+    /// Along the Hilbert curve over the columns at these schema indices, or by
+    /// the values of a single column (see `clustering::with_cluster_key`).
     Curve(Vec<usize>),
 }
 

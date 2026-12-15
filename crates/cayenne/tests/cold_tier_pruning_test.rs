@@ -32,7 +32,7 @@ use crate::common;
 
 use std::sync::Arc;
 
-use arrow::array::{BinaryArray, Int64Array};
+use arrow::array::{BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use cayenne::metadata::{CreateTableOptions, DeletionMode, VortexConfig};
@@ -366,6 +366,105 @@ async fn test_warm_tier_normalized_clustering_prunes_both_dimensions_impl(
         )
         .await?,
         expected_tenant
+    );
+    Ok(())
+}
+
+test_with_backends!(test_warm_tier_single_column_clustering_separates_shared_prefixes_impl);
+
+const PREFIX_TENANTS: i64 = 32;
+
+fn prefixed_tenant_of(row: i64) -> i64 {
+    (row * 7) % PREFIX_TENANTS
+}
+
+/// Tenant names whose first 16 bytes are identical, like OTLP scope names.
+fn prefixed_tenant_name(tenant: i64) -> String {
+    format!("io.opentelemetry.instrumentation.tenant-{tenant:02}")
+}
+
+/// A warm-tier rewrite clustered on one string column must give each file a
+/// narrow range of that column even when every value shares a long prefix, so a
+/// tenant filter skips most files.
+async fn test_warm_tier_single_column_clustering_separates_shared_prefixes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("scope_name", DataType::Utf8, false),
+        Field::new("pad", DataType::Binary, false),
+    ]));
+    let table_options = CreateTableOptions {
+        table_name: "prefix_cluster_t".to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_string()],
+        on_conflict: None,
+        base_path: fixture.data_path.to_string_lossy().to_string(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            cluster_by: vec!["scope_name".to_string()],
+            target_vortex_file_size_mb: 1,
+            ..VortexConfig::default()
+        },
+    };
+    let catalog: Arc<dyn MetadataCatalog> =
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(catalog, table_options, ctx.runtime_env()).await?,
+    );
+    ctx.register_table(
+        "prefix_cluster_t",
+        Arc::clone(&table) as Arc<dyn TableProvider>,
+    )?;
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from((0..CLUSTER_ROWS).collect::<Vec<_>>())),
+            Arc::new(StringArray::from_iter_values(
+                (0..CLUSTER_ROWS).map(|row| prefixed_tenant_name(prefixed_tenant_of(row))),
+            )),
+            Arc::new(BinaryArray::from_iter_values(
+                (0..CLUSTER_ROWS).map(cluster_pad),
+            )),
+        ],
+    )?;
+    common::insert_batch(table.as_ref(), batch).await?;
+    table.flush_pending_maintenance().await?;
+    table.checkpoint_inlined_data().await?;
+    table.checkpoint_mem_tier().await?;
+    assert!(
+        table.force_full_compaction().await?,
+        "the full compaction must commit"
+    );
+
+    let all_files = planned_files_for(&ctx, "SELECT id FROM prefix_cluster_t").await?;
+    assert!(
+        all_files >= 8,
+        "the warm rewrite must roll several files so pruning is observable, got {all_files}"
+    );
+
+    let mut planned = 0;
+    for tenant in 0..PREFIX_TENANTS {
+        let name = prefixed_tenant_name(tenant);
+        let sql = format!("SELECT id FROM prefix_cluster_t WHERE scope_name = '{name}'");
+        let files = planned_files_for(&ctx, &sql).await?;
+        assert!(
+            files <= 2,
+            "{name} planned {files} of {all_files} files; each file must hold a narrow tenant range"
+        );
+        planned += files;
+        let expected: Vec<i64> = (0..CLUSTER_ROWS)
+            .filter(|&row| prefixed_tenant_of(row) == tenant)
+            .collect();
+        assert_eq!(collect_ids(&ctx, &sql).await?, expected, "{name} rows");
+    }
+    let probed = all_files * usize::try_from(PREFIX_TENANTS)?;
+    assert!(
+        planned * 100 <= probed * 15,
+        "tenant filters pruned only {} of {probed} planned files",
+        probed - planned
     );
     Ok(())
 }
