@@ -7,9 +7,9 @@
 # matches the source. #17121 (fixed by #17296) was the same symptom after a SQL
 # UPDATE on the writer; this is the CDC path.
 # B takes one of the two datasets over soon after it joins, so each instance is
-# the replica of one dataset and either one's reads can fail. Runs one at a time
-# have reproduced it in most runs; five at once, in two of five. So the ledger
-# lets each instance's read check pass; any other failure still fails.
+# the replica of one dataset and either one's reads can fail. About half the
+# runs reproduce it, so the ledger lets each instance's read check pass; any
+# other failure still fails.
 name: object-native-replica-cdc-update-duplicate
 duration: 309s
 description: >
