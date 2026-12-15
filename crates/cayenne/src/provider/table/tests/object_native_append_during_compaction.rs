@@ -2043,12 +2043,13 @@ async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, s
         "precondition: a read before the publication lands misses its rows"
     );
 
-    let waiting = {
+    let mut waiting = {
         let table = provider.clone_for_write();
         tokio::spawn(async move { table.wait_for_writes().await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let waited_for_the_publication = !waiting.is_finished();
+    let waited_for_the_publication = tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+        .await
+        .is_err();
     resume.send(()).expect("the publication waits in its hook");
     tokio::time::timeout(Duration::from_secs(30), waiting)
         .await

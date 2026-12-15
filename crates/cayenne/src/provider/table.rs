@@ -30637,16 +30637,19 @@ impl CayenneTableProvider {
     /// Waits until every write that began before this call has committed or
     /// failed, including a publication still running in a task of its own after
     /// its caller was dropped. A read that starts after this returns sees those
-    /// writes. Each such publication holds `write_lock` until it ends, so taking
-    /// and releasing it is the wait; the catalog then settles any change whose
-    /// caller went away while it was bound to land. Callers must not hold
-    /// `write_lock`.
+    /// writes. A detached publication holds `write_lock` until it ends, and a
+    /// staged append that publishes later is in flight until then, so the wait
+    /// is [`Self::lock_write_after_staged_appends`]; the catalog then settles any
+    /// change whose caller went away while it was bound to land. Callers must
+    /// not hold `write_lock`.
     ///
     /// # Errors
     ///
-    /// Returns the catalog's error when it cannot tell whether its changes settled.
+    /// Returns an error when the staged appends do not publish within the drain
+    /// timeout, or the catalog's error when it cannot tell whether its changes
+    /// settled.
     pub async fn wait_for_writes(&self) -> Result<()> {
-        drop(self.write_lock.lock().await);
+        drop(self.lock_write_after_staged_appends("this refresh").await?);
         self.catalog
             .settle_changes()
             .await
