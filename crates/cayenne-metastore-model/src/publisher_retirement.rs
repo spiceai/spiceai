@@ -6,8 +6,8 @@
 //!
 //! A stager stages its units of rows in order, each as batch `n` of its
 //! current slice, and the batch carries a stamp: a store time no later than
-//! its files were written, the store's time on the log head as the stager
-//! last read it, up to `FLOOR_LAG` ticks stale. The stamp is taken once and
+//! its files were written (the store's time on its own files, or on files
+//! staged moments before), up to `FLOOR_LAG` ticks stale. The stamp is taken once and
 //! every copy of the batch carries it. Every clock here runs at one rate
 //! (`now`); the store's time is compared only with the store's. The stager sends each
 //! batch to the publisher and, once per tick, sends again every batch it has
@@ -51,10 +51,9 @@
 //! answered `expired`, as a copy its slice's counter covers is acknowledged
 //! before the mark is consulted; a stamp far behind may expire a fresh batch,
 //! so that property alone is not checked there; two units).
-//! Controls: `delay-equals-deadline` (retirement delay `DEADLINE`, no margin
-//! for the stamp's lag: a batch committed in a fresh slice, stamped a tick
-//! early, is answered `expired` once an older slice retires, and its rows
-//! are staged again), `stamp-at-arrival` (the publisher stamps each copy as it
+//! Controls: `delay-equals-deadline` (retirement delay `DEADLINE`, no margin:
+//! a slice retires while a copy of its batch is still being resent, and that
+//! copy, now out of order, gets no answer by its deadline), `stamp-at-arrival` (the publisher stamps each copy as it
 //! arrives: a copy held back past a retirement commits a second time),
 //! `stale-floor` (a stamp may trail by the retirement delay: a batch staged
 //! after a slice's last batch is expired), `counter-overwrites` (a slice's
@@ -295,34 +294,32 @@ impl Protocol {
             state.to_stager.push((batch, Answer::Expired));
             return;
         }
-        {
-            state.log.push(Committed {
-                batch,
-                mark: state.mark,
-            });
-            if let Some(c) = state.counters.iter_mut().find(|c| c.0 == slice) {
-                // The counter only advances: a later batch's stamp may be
-                // earlier than its predecessor's. `counter-overwrites` keeps
-                // the last batch's stamp instead.
-                let time = if self.mode("counter-overwrites") {
-                    written
-                } else {
-                    c.2.max(written)
-                };
-                *c = (slice, n, time);
+        state.log.push(Committed {
+            batch,
+            mark: state.mark,
+        });
+        if let Some(c) = state.counters.iter_mut().find(|c| c.0 == slice) {
+            // The counter only advances: a later batch's stamp may be
+            // earlier than its predecessor's. `counter-overwrites` keeps
+            // the last batch's stamp instead.
+            let time = if self.mode("counter-overwrites") {
+                written
             } else {
-                state.counters.push((slice, n, written));
-                state.counters.sort_unstable();
-            }
-            let now = state.now;
-            if let Some(t) = state.touched.iter_mut().find(|t| t.0 == slice) {
-                t.1 = now;
-            } else {
-                state.touched.push((slice, now));
-                state.touched.sort_unstable();
-            }
-            state.to_stager.push((batch, Answer::Acked));
+                c.2.max(written)
+            };
+            *c = (slice, n, time);
+        } else {
+            state.counters.push((slice, n, written));
+            state.counters.sort_unstable();
         }
+        let now = state.now;
+        if let Some(t) = state.touched.iter_mut().find(|t| t.0 == slice) {
+            t.1 = now;
+        } else {
+            state.touched.push((slice, now));
+            state.touched.sort_unstable();
+        }
+        state.to_stager.push((batch, Answer::Acked));
     }
 
     /// The stager receives `answer` for `batch`.
