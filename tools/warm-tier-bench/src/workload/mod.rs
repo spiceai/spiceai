@@ -527,8 +527,14 @@ impl Phase {
             .lock()
             .push(u64::try_from(late.as_micros()).unwrap_or(u64::MAX));
         widen(&mut class.window.lock().due, due);
+        InFlight(self.busy(), c)
+    }
+
+    /// Keeps the phase from counting as drained until the guard drops, without
+    /// counting a request.
+    pub fn busy(self: &Arc<Self>) -> Busy {
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        InFlight(Arc::clone(self), c)
+        Busy(Arc::clone(self))
     }
 
     async fn drained(&self, limit: Duration) -> bool {
@@ -545,18 +551,26 @@ impl Phase {
     }
 }
 
-pub struct InFlight(Arc<Phase>, C);
+pub struct Busy(Arc<Phase>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if self.0.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+pub struct InFlight(Busy, C);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0
+            (self.0)
+                .0
                 .class(self.1)
                 .panicked
                 .fetch_add(1, Ordering::Relaxed);
-        }
-        if self.0.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.idle.notify_waiters();
         }
     }
 }
@@ -931,6 +945,7 @@ impl Env {
                     "fresh_age".into(),
                     json!({
                         "n": ages.len(),
+                        "min_ms": ages.first(),
                         "p50_ms": ages.get(ages.len() / 2),
                         "p99_ms": pct(&ages, 0.99),
                         "max_ms": ages.last(),
@@ -1304,7 +1319,9 @@ pub fn ticks(
 
 /// Reads `runs` (`(path, range)`) as class `c`, `in_flight` at a time, each
 /// timed from when it is sent. Each read is its own task, so checking one
-/// read's bytes does not delay its siblings and add to their latency.
+/// read's bytes does not delay its siblings and add to their latency. The phase
+/// counts as busy throughout, including between one read's end and the next
+/// one's start.
 pub async fn reads_in_flight(
     env: &Arc<Env>,
     ph: &Arc<Phase>,
@@ -1312,6 +1329,7 @@ pub async fn reads_in_flight(
     runs: Vec<(Path, Range<u64>)>,
     in_flight: usize,
 ) {
+    let _busy = ph.busy();
     futures::stream::iter(runs)
         .for_each_concurrent(in_flight, |(p, r)| {
             let env = Arc::clone(env);
@@ -1370,6 +1388,24 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         c: Common,
+    }
+
+    /// A phase held busy is not drained, whatever requests it counts, and is
+    /// drained once the hold and every request guard dropped.
+    #[tokio::test]
+    async fn a_busy_phase_is_not_drained() {
+        let ph = Arc::new(Phase::default());
+        let limit = Duration::from_millis(20);
+        let busy = ph.busy();
+        let request = ph.begin(C::Scan, Instant::now());
+        drop(request);
+        assert!(!ph.drained(limit).await, "drained while held busy");
+        assert_eq!(ph.class(C::Scan).scheduled.load(Ordering::Relaxed), 1);
+        drop(busy);
+        assert!(
+            ph.drained(limit).await,
+            "not drained after the hold dropped"
+        );
     }
 
     /// The write-path knobs reach the cache's tuning, and their absence

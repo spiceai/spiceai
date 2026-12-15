@@ -23,12 +23,13 @@ limitations under the License.
 //! | `b` | 8 × 64 MiB | lookups and analytical reads (1 of 3 queries) |
 //! | `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
 //! | `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` through the cache |
-//! | `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick; lookups take the newest file not read yet (class `fresh`, its age recorded), else one of the newest 16 |
+//! | `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick; lookups take the newest file old enough and not read yet (class `fresh`, its age recorded), else one of the 16 files read first most recently |
 //! | `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
 //!
 //! Lookups pick one of `b c d e f g` uniformly and a file 90 % of the time in
 //! its first quarter. An analytical query reads 4 runs of 1–16 MiB per file of
-//! its table, 8 in flight. Uploads (`e` and `f`) share `--write-mib-s`, half
+//! its table, 8 in flight; each read, of a query or of the scan of `h`, runs as
+//! its own task. Uploads (`e` and `f`) share `--write-mib-s`, half
 //! each. Phases: `warm` then `measured`.
 
 use std::collections::VecDeque;
@@ -107,17 +108,97 @@ fn scaled(mib: u64, scale: f64) -> u64 {
     (b - b % (4 * KIB)).max(64 * KIB)
 }
 
-/// Committed files of table `f` not read yet, newest last: beyond this many
-/// that are old enough for a first read (`--fresh-min-age-secs`), the oldest
-/// are counted (`fresh_never_read`) and forgotten.
+/// Files of table `f` that are old enough for a first read and unread: beyond
+/// this many (`--fresh-min-age-secs`), the oldest are counted
+/// (`fresh_never_read`) and forgotten.
 const UNREAD_KEPT: usize = 4096;
 
-/// Table `f`'s committed files: the newest 16 for repeat lookups, and those
-/// no lookup read yet, with their commit time, for first reads.
+/// Files of table `f` kept for repeat reads.
+const READ_KEPT: usize = 16;
+
+type Committed = (Path, u64, Instant);
+
+/// A lookup's pick of a file of table `f`.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    /// The file's first read, `age` after its commit.
+    First {
+        path: Path,
+        size: u64,
+        age: Duration,
+    },
+    /// A file an earlier lookup already read.
+    Repeat { path: Path, size: u64 },
+}
+
+/// Table `f`'s committed files by what a lookup may do with them. A file is
+/// `young` until it is `min_age` old, then `eligible` for its first read, then
+/// `read`; a repeat read takes only a file already read, so a file's first read
+/// is always its first. Times are passed in so the pick needs no clock.
 #[derive(Default)]
-struct Ingested {
-    newest: VecDeque<(Path, u64)>,
-    unread: VecDeque<(Path, u64, Instant)>,
+struct FreshPool {
+    /// Committed, not old enough yet, oldest first.
+    young: VecDeque<Committed>,
+    /// Old enough and unread, oldest first, at most `UNREAD_KEPT` after a commit.
+    eligible: VecDeque<Committed>,
+    /// The files most recently read for the first time, oldest first.
+    read: VecDeque<(Path, u64)>,
+}
+
+impl FreshPool {
+    fn promote(&mut self, now: Instant, min_age: Duration) {
+        while self
+            .young
+            .front()
+            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) >= min_age)
+        {
+            self.eligible.extend(self.young.pop_front());
+        }
+    }
+
+    /// Adds a file committed at `at`. Returns how many old-enough files were
+    /// dropped unread to stay within `UNREAD_KEPT`.
+    fn committed(
+        &mut self,
+        path: Path,
+        size: u64,
+        at: Instant,
+        now: Instant,
+        min_age: Duration,
+    ) -> u64 {
+        self.young.push_back((path, size, at));
+        self.promote(now, min_age);
+        let mut dropped = 0;
+        while self.eligible.len() > UNREAD_KEPT {
+            self.eligible.pop_front();
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// The newest old-enough unread file (its first read), else the `nth`
+    /// newest file already read (`nth` wraps), else `None`.
+    fn pick(&mut self, now: Instant, min_age: Duration, nth: usize) -> Option<Pick> {
+        self.promote(now, min_age);
+        if let Some((path, size, at)) = self.eligible.pop_back() {
+            self.read.push_back((path.clone(), size));
+            if self.read.len() > READ_KEPT {
+                self.read.pop_front();
+            }
+            return Some(Pick::First {
+                path,
+                size,
+                age: now.saturating_duration_since(at),
+            });
+        }
+        let i = self
+            .read
+            .len()
+            .checked_sub(1)?
+            .checked_sub(nth % self.read.len())?;
+        let (path, size) = self.read.get(i)?.clone();
+        Some(Pick::Repeat { path, size })
+    }
 }
 
 /// 90 % of picks in the first quarter of `n`.
@@ -136,10 +217,12 @@ fn skewed(rng: &mut Rng, n: u64) -> u64 {
 pub async fn run(a: MixArgs) -> Result<()> {
     anyhow::ensure!(a.size_scale > 0.0, "--size-scale must be above 0");
     anyhow::ensure!(a.refresh_secs > 0.0, "--refresh-secs must be above 0");
-    anyhow::ensure!(
-        a.fresh_min_age_secs >= 0.0 && a.fresh_min_age_secs.is_finite(),
-        "--fresh-min-age-secs must be finite and at least 0"
-    );
+    let min_age = Duration::try_from_secs_f64(a.fresh_min_age_secs).map_err(|e| {
+        anyhow::anyhow!(
+            "--fresh-min-age-secs {} is not a duration: {e}",
+            a.fresh_min_age_secs
+        )
+    })?;
     let env = Env::open(a.common.clone(), "mix", 6144, None).await?;
     let table = |name, files, mib| Table {
         name,
@@ -163,7 +246,7 @@ pub async fn run(a: MixArgs) -> Result<()> {
     let end = m0 + Duration::from_secs_f64(a.secs);
     let never = Arc::new(AtomicBool::new(false));
     let e_gen = Arc::new(AtomicU64::new(0));
-    let newest_f: Arc<Mutex<Ingested>> = Arc::new(Mutex::new(Ingested::default()));
+    let newest_f: Arc<Mutex<FreshPool>> = Arc::new(Mutex::new(FreshPool::default()));
     let write_bps = a.write_mib_s * MIB as f64;
     let small = a.lookup_sizes == LookupSizes::Small;
     env.next_phase("warm");
@@ -179,7 +262,6 @@ pub async fn run(a: MixArgs) -> Result<()> {
         );
         let counter = Arc::new(AtomicU64::new(0));
         let seed = a.common.seed;
-        let min_age = Duration::from_secs_f64(a.fresh_min_age_secs);
         tasks.spawn(open_loop(
             a.lookup_rate,
             start,
@@ -200,22 +282,14 @@ pub async fn run(a: MixArgs) -> Result<()> {
                     let (path, size) = if pick == 4 {
                         #[expect(clippy::cast_possible_truncation, reason = "below 16")]
                         let nth = rng.below(16) as usize;
-                        let picked = {
-                            let mut f = newest_f.lock();
-                            // `unread` is oldest first, so the entries old enough
-                            // are a prefix and the last of them is the newest.
-                            let old_enough = f.unread.partition_point(|(_, _, committed)| {
-                                committed.elapsed() >= min_age
-                            });
-                            let first = old_enough.checked_sub(1).and_then(|i| f.unread.remove(i));
-                            match first {
-                                Some((p, size, committed)) => {
-                                    class = C::Fresh;
-                                    ph.record_fresh_age(committed.elapsed());
-                                    Some((p, size))
-                                }
-                                None => f.newest.iter().rev().nth(nth).cloned(),
+                        let picked = match newest_f.lock().pick(Instant::now(), min_age, nth) {
+                            Some(Pick::First { path, size, age }) => {
+                                class = C::Fresh;
+                                ph.record_fresh_age(age);
+                                Some((path, size))
                             }
+                            Some(Pick::Repeat { path, size }) => Some((path, size)),
+                            None => None,
                         };
                         picked.unwrap_or_else(|| {
                             let g = &tables[5];
@@ -236,8 +310,9 @@ pub async fn run(a: MixArgs) -> Result<()> {
                     let len = lookup_size(&mut rng, small).min(size);
                     let off = rng.below(size - len + 1);
                     env.read(&ph, class, &path, off..off + len, due).await;
-                    // A first read is the only read of its file so far, so a
-                    // GET of the file is this read's.
+                    // A first read is the only read of its file so far (a repeat
+                    // takes only files already read), so a GET of the file is
+                    // this read's.
                     if class == C::Fresh && env.remote.fetched_any(&path) {
                         ph.note_add("fresh_store_reads", 1);
                     }
@@ -356,7 +431,6 @@ pub async fn run(a: MixArgs) -> Result<()> {
     {
         let (env, newest_f) = (Arc::clone(&env), Arc::clone(&newest_f));
         let per_tick = (280 * KIB) as f64;
-        let min_age = Duration::from_secs_f64(a.fresh_min_age_secs);
         let tick_rate = (write_bps / 2.0) / per_tick;
         let n = Arc::new(AtomicU64::new(0));
         tasks.spawn(open_loop(
@@ -380,20 +454,11 @@ pub async fn run(a: MixArgs) -> Result<()> {
                         // Only a written file is looked up.
                         if env.upload_as(&ph, &store, &p, size, at).await {
                             let committed = Instant::now();
-                            let mut f = newest_f.lock();
-                            f.newest.push_back((p.clone(), size));
-                            if f.newest.len() > 16 {
-                                f.newest.pop_front();
-                            }
-                            f.unread.push_back((p, size, committed));
-                            // Files still waiting out the minimum age are not counted.
-                            let old_enough = f.unread.partition_point(|(_, _, committed)| {
-                                committed.elapsed() >= min_age
-                            });
-                            if old_enough > UNREAD_KEPT {
-                                f.unread.pop_front();
-                                drop(f);
-                                ph.note_add("fresh_never_read", 1);
+                            let dropped = newest_f
+                                .lock()
+                                .committed(p, size, committed, committed, min_age);
+                            if dropped > 0 {
+                                ph.note_add("fresh_never_read", dropped);
                             }
                         }
                         at = Instant::now();
@@ -501,7 +566,8 @@ mod tests {
     }
 
     /// With `--fresh-min-age-secs 1` a first read takes a file committed at
-    /// least a second ago, so every recorded age is at least a second.
+    /// least a second ago, so no recorded age is under a second, and every
+    /// other read of `f` is a repeat of a file already read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn late_first_reads_take_files_of_the_minimum_age() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -549,7 +615,173 @@ mod tests {
             Some(fresh),
             "{measured}"
         );
-        let p50 = measured["fresh_age"]["p50_ms"].as_f64().unwrap_or(0.0);
-        assert!(p50 >= 1000.0, "fresh age p50 {p50} ms: {measured}");
+        let min = measured["fresh_age"]["min_ms"].as_f64().unwrap_or(0.0);
+        assert!(min >= 1000.0, "youngest fresh read {min} ms: {measured}");
+        // About 29 files are committed per second (8 MiB/s, half to `f`, 280 KiB
+        // per pair of data file and deletion vector). Measured runs
+        // from t = 0.3 s to 2.3 s, and a file is read first at 1 s old or more,
+        // so the files committed from t = 0 to 1.3 s are the ones first read in
+        // it: about 38, and 20 to 50 allows for upload and scheduling jitter.
+        assert!(
+            (20..=50).contains(&fresh),
+            "fresh {fresh}, expected about 38: {measured}"
+        );
+        assert_eq!(measured["run_wrong_reads"], 0, "{measured}");
+    }
+
+    /// A minimum age that is not a duration is an error naming the flag.
+    #[tokio::test]
+    async fn a_minimum_age_that_is_not_a_duration_is_refused() {
+        for bad in ["1e20", "-1", "NaN", "inf"] {
+            let a = Cli::try_parse_from([
+                "t",
+                "--store",
+                "mem",
+                &format!("--fresh-min-age-secs={bad}"),
+            ])
+            .expect("arguments")
+            .a;
+            let e = run(a).await.expect_err("an invalid minimum age");
+            assert!(e.to_string().contains("--fresh-min-age-secs"), "{bad}: {e}");
+        }
+    }
+
+    const MIN: Duration = Duration::from_secs(10);
+
+    fn file(i: u64) -> Path {
+        Path::from(format!("f/{i}"))
+    }
+
+    fn secs(t0: Instant, s: u64) -> Instant {
+        t0 + Duration::from_secs(s)
+    }
+
+    /// At `min_age` 0 the newest file is the first pick; with nothing unread
+    /// left, a pick is a repeat of a file already read.
+    #[test]
+    fn without_a_minimum_age_the_newest_file_is_read_first_then_repeats() {
+        let t0 = Instant::now();
+        let mut pool = FreshPool::default();
+        for i in 0..3 {
+            pool.committed(file(i), 100 + i, secs(t0, i), secs(t0, i), Duration::ZERO);
+        }
+        let now = secs(t0, 5);
+        assert_eq!(
+            pool.pick(now, Duration::ZERO, 0),
+            Some(Pick::First {
+                path: file(2),
+                size: 102,
+                age: Duration::from_secs(3)
+            })
+        );
+        for expect in [1, 0] {
+            assert!(matches!(
+                pool.pick(now, Duration::ZERO, 0),
+                Some(Pick::First { path, .. }) if path == file(expect)
+            ));
+        }
+        // Everything was read; repeats start from the file read last.
+        assert_eq!(
+            pool.pick(now, Duration::ZERO, 0),
+            Some(Pick::Repeat {
+                path: file(0),
+                size: 100
+            })
+        );
+        assert_eq!(
+            pool.pick(now, Duration::ZERO, 2),
+            Some(Pick::Repeat {
+                path: file(2),
+                size: 102
+            })
+        );
+        assert_eq!(FreshPool::default().pick(now, Duration::ZERO, 0), None);
+    }
+
+    /// A file younger than `min_age` is never returned, as a first read or as a
+    /// repeat, however many picks are made.
+    #[test]
+    fn a_file_younger_than_the_minimum_age_is_never_picked() {
+        let t0 = Instant::now();
+        let mut pool = FreshPool::default();
+        // Files 0..20 committed at t0 + i; at t0 + 25 only those of age >= 10
+        // (committed at or before t0 + 15) are old enough.
+        for i in 0..20 {
+            pool.committed(file(i), 1, secs(t0, i), secs(t0, i), MIN);
+        }
+        let now = secs(t0, 25);
+        let mut firsts = Vec::new();
+        for nth in 0..64 {
+            let path = match pool.pick(now, MIN, nth) {
+                Some(Pick::First { path, age, .. }) => {
+                    assert!(age >= MIN, "first read of age {age:?}");
+                    firsts.push(path.clone());
+                    path
+                }
+                Some(Pick::Repeat { path, .. }) => path,
+                None => panic!("pick {nth} found no file"),
+            };
+            let n: u64 = path.filename().expect("name").parse().expect("number");
+            assert!(n <= 15, "file {n} is younger than the minimum age");
+        }
+        let want: Vec<_> = (0..=15).rev().map(file).collect();
+        assert_eq!(
+            firsts, want,
+            "every old-enough file is read first once, newest first"
+        );
+    }
+
+    /// Of several old-enough files the newest is read first, and its age is
+    /// `now` minus its commit time.
+    #[test]
+    fn the_newest_old_enough_file_is_taken_with_its_age() {
+        let t0 = Instant::now();
+        let mut pool = FreshPool::default();
+        for (i, at) in [(0, 0), (1, 4), (2, 9), (3, 30)] {
+            pool.committed(file(i), i, secs(t0, at), secs(t0, at), MIN);
+        }
+        // At t0 + 40 files 0, 1, 2 (ages 40, 36, 31) and 3 (age 10) are old
+        // enough: file 3 is the newest.
+        assert_eq!(
+            pool.pick(secs(t0, 40), MIN, 0),
+            Some(Pick::First {
+                path: file(3),
+                size: 3,
+                age: Duration::from_secs(10)
+            })
+        );
+        // File 3 was read; file 2 is next, read at t0 + 41: age 41 - 9 = 32.
+        assert_eq!(
+            pool.pick(secs(t0, 41), MIN, 0),
+            Some(Pick::First {
+                path: file(2),
+                size: 2,
+                age: Duration::from_secs(32)
+            })
+        );
+    }
+
+    /// Beyond `UNREAD_KEPT` old-enough files the oldest are dropped and
+    /// counted; files still too young are not.
+    #[test]
+    fn the_oldest_unread_files_beyond_the_cap_are_counted_and_young_ones_are_not() {
+        let t0 = Instant::now();
+        let mut pool = FreshPool::default();
+        let total = u64::try_from(UNREAD_KEPT).expect("fits") + 7;
+        let mut dropped = 0;
+        for i in 0..total {
+            // Committed at t0, observed at t0 + 10 (old enough).
+            dropped += pool.committed(file(i), 1, t0, secs(t0, 10), MIN);
+        }
+        assert_eq!(dropped, 7);
+        assert_eq!(pool.eligible.len(), UNREAD_KEPT);
+        assert_eq!(pool.eligible.front().map(|c| c.0.clone()), Some(file(7)));
+        // Files committed at t0 + 10 are young at t0 + 10: nothing dropped.
+        for i in 0..100 {
+            let n = pool.committed(file(total + i), 1, secs(t0, 10), secs(t0, 10), MIN);
+            assert_eq!(n, 0);
+        }
+        assert_eq!(pool.young.len(), 100);
+        assert_eq!(pool.eligible.len(), UNREAD_KEPT);
     }
 }
