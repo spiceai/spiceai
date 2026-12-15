@@ -500,6 +500,16 @@ impl SharedSegmentCache {
         self.capacity_bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn accesses(&self) -> u64 {
+        self.accesses.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
     fn observe_accesses(&self, observe: impl FnOnce(u64)) {
         let mut last_observed_accesses = self.last_observed_accesses.lock();
         let accesses = self.accesses.load(Ordering::Relaxed);

@@ -2863,3 +2863,36 @@ fn test_insert_or_replace_length_consistency() {
         assert_eq!(loc.batch, 1, "Key {i} should have been replaced to batch 1");
     }
 }
+
+/// A writer that hashes its output as it goes reports the digest a read back
+/// computes: `StreamingHash128` over any split of the bytes equals
+/// `hash_key_128` and `hash_reader_128` of the whole, with the byte count.
+#[test]
+fn streaming_hash_128_equals_the_one_shot_hash_of_the_concatenation() {
+    use crate::{StreamingHash128, hash_key_128, hash_reader_128};
+
+    let empty = StreamingHash128::new();
+    assert!(empty.is_empty());
+    assert_eq!(empty.finish(), hash_key_128(&[]));
+
+    // Lengths around XXH3's internal stripe (64 bytes) and block (1,024 bytes)
+    // boundaries, split into chunks of several sizes.
+    for len in [1_usize, 63, 64, 65, 240, 241, 1_023, 1_024, 1_025, 100_000] {
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i * 31 % 251).expect("below 251"))
+            .collect();
+        let whole = hash_key_128(&bytes);
+        assert_eq!(
+            hash_reader_128(bytes.as_slice()).expect("read from a slice"),
+            whole
+        );
+        for chunk in [1_usize, 7, 64, 1_000, len] {
+            let mut streaming = StreamingHash128::new();
+            for part in bytes.chunks(chunk) {
+                streaming.write(part);
+            }
+            assert_eq!(streaming.len(), len as u64, "length {len}, chunk {chunk}");
+            assert_eq!(streaming.finish(), whole, "length {len}, chunk {chunk}");
+        }
+    }
+}
