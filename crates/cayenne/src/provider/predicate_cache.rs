@@ -571,6 +571,11 @@ impl PredicateCache {
         entries
     }
 
+    /// Fills of this table that have not finished.
+    pub(crate) fn pending_fills(&self) -> usize {
+        self.fills.lock().len()
+    }
+
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
         let id = self.id;

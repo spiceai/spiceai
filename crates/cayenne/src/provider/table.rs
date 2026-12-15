@@ -56988,6 +56988,13 @@ impl CayenneTableProvider {
         self.context.predicate_cache().drop_entries();
     }
 
+    /// Predicate cache fills of this table that have not finished. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_pending_fills(&self) -> usize {
+        self.context.predicate_cache().pending_fills()
+    }
+
     /// Per-file aggregate cache accounting for this table: aggregate runs that
     /// used the cache, files answered from it, files computed to fill it, and
     /// entries resident. Exposed so tests can require that a query answered
