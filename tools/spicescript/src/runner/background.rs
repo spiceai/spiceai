@@ -710,9 +710,16 @@ mod tests {
             measured: (1..=n).map(f64::from).collect(),
         };
         let shown = |n| {
-            report("b", &stats(n), 0, Duration::from_secs(1), None, Some(&measure))
-                .expect("measured")
-                .0
+            report(
+                "b",
+                &stats(n),
+                0,
+                Duration::from_secs(1),
+                None,
+                Some(&measure),
+            )
+            .expect("measured")
+            .0
         };
         let few = shown(384);
         assert!(
