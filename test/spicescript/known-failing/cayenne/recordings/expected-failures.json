@@ -1412,5 +1412,27 @@
       "signature": "the query succeeded, but the script expected an error:",
       "group": "cayenne"
     }
+  ],
+  "object-native-replica-cdc-update-duplicate": [
+    {
+      "run": "object-native-replica-cdc-update-duplicate",
+      "who": "a",
+      "key": "stop-background: keys-twice",
+      "kind": "other",
+      "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"order 21392 carrier 3 order 21392 carrier null\"), expected Some(\"none\")",
+      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(\"(order|line) [0-9]+ ",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-replica-cdc-update-duplicate",
+      "who": "b",
+      "key": "stop-background: keys-twice",
+      "kind": "other",
+      "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"order 21392 carrier 3 order 21392 carrier null\"), expected Some(\"none\")",
+      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(\"(order|line) [0-9]+ ",
+      "group": "cayenne",
+      "may-pass": true
+    }
   ]
 }

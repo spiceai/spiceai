@@ -1,0 +1,145 @@
+# Known failing: while PostgreSQL CDC updates rows of an object-native dataset,
+# a query on an instance that does not write the dataset (a replica) sometimes
+# returns two rows for one key: the row before the update and the row after
+# it, a few hundred milliseconds after the source commits. Reads on the
+# instance that writes the dataset never have, nor has a single instance of
+# plain Cayenne under the same changes. Every answer after the changes stop
+# matches the source. #17121 (fixed by #17296) was the same symptom after a SQL
+# UPDATE on the writer; this is the CDC path.
+# B takes one of the two datasets over soon after it joins, so each instance is
+# the replica of one dataset and either one's reads can fail. Runs one at a time
+# have reproduced it in most runs; five at once, in two of five. So the ledger
+# lets each instance's read check pass; any other failure still fails.
+name: object-native-replica-cdc-update-duplicate
+duration: 309s
+description: >
+  Two instances share one S3 state location and two PostgreSQL CDC
+  datasets; each dataset is written by one instance and served by the other
+  as a replica. For five minutes the source runs
+  ten transactions a second, each inserting an order with its lines and
+  delivering the oldest open order, which updates that order and its lines.
+  Every read on either instance sees each key once, and afterwards both
+  instances answer as PostgreSQL does.
+
+sources:
+  # One database for both instances: they share its replication slots.
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-cdc-update-duplicate
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    # Defaults only, as a user writes it.
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+    - from: postgres:public.order_line
+      name: order_line
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: ol_id
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_c_id int NOT NULL, o_carrier_id int, o_ol_cnt int NOT NULL);
+        CREATE TABLE new_order (no_o_id bigint PRIMARY KEY);
+        CREATE TABLE order_line (ol_id bigint PRIMARY KEY, ol_o_id bigint NOT NULL, ol_number int NOT NULL,
+          ol_amount numeric(12, 2) NOT NULL, ol_delivery_d timestamptz);
+        CREATE INDEX order_line_o ON order_line (ol_o_id);
+        CREATE SEQUENCE o_seq START 30001;
+        INSERT INTO orders SELECT i, 1 + (i * 7919) % 3000, CASE WHEN i <= 21000 THEN 1 + i % 10 END, 5 + i % 11
+          FROM generate_series(1, 30000) AS i;
+        INSERT INTO new_order SELECT i FROM generate_series(21001, 30000) AS i;
+        INSERT INTO order_line SELECT o * 16 + n, o, n, ((o * n) % 10000) / 100.0,
+          CASE WHEN o <= 21000 THEN TIMESTAMPTZ '2026-01-01 00:00:00+00' + o * INTERVAL '1 minute' END
+          FROM generate_series(1, 30000) AS o, generate_series(1, 5 + o % 11) AS n;
+        -- One transaction: a new order with its lines, and the delivery of
+        -- the oldest open order, which updates the order and all its lines.
+        CREATE FUNCTION tick() RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE
+          o bigint := nextval('o_seq');
+          n int := 5 + (o % 11)::int;
+          d bigint;
+        BEGIN
+          INSERT INTO orders VALUES (o, 1 + (o * 7919) % 3000, NULL, n);
+          INSERT INTO new_order VALUES (o);
+          INSERT INTO order_line SELECT o * 16 + i, o, i, ((o * i) % 10000) / 100.0, NULL FROM generate_series(1, n) AS i;
+          DELETE FROM new_order WHERE no_o_id = (SELECT min(no_o_id) FROM new_order) RETURNING no_o_id INTO d;
+          IF d IS NOT NULL THEN
+            UPDATE orders SET o_carrier_id = 1 + d % 10 WHERE o_id = d;
+            UPDATE order_line SET ol_delivery_d = now() WHERE ol_o_id = d;
+          END IF;
+        END $$;
+    only: a
+
+  # A starts first and writes both datasets; B joins and takes one over.
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n, count(o_carrier_id) AS delivered FROM orders
+    eventually: 90s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT count(*) AS n, count(ol_delivery_d) AS delivered FROM order_line
+    eventually: 90s
+    only: b
+
+  - background: { id: changes, source-exec: { src: SELECT tick() }, every: 100ms }
+    only: a
+  # Each instance reads both datasets ten times a second. A read names any
+  # key it sees twice, with the column the update sets, so a failure shows
+  # both versions.
+  - background:
+      id: keys-twice
+      query: >-
+        SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (
+          SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k
+          FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id
+          UNION ALL
+          SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k
+          FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)
+      every: 100ms
+      expect: { keys_seen_twice: none }
+  - sleep: 300s
+  - stop-background: { id: changes }
+    only: a
+  - stop-background: { id: keys-twice }
+
+  # Once the changes stop, both instances hold exactly the source's rows.
+  - query: SELECT * FROM orders
+    eventually: 120s
+  - query: SELECT count(*) AS n, count(DISTINCT ol_id) AS ids, sum(ol_amount) AS amount, count(ol_delivery_d) AS delivered FROM order_line
+    eventually: 60s
