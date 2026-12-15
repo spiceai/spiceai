@@ -1067,7 +1067,7 @@ async fn close_with_no_time_left_still_seals_the_cache() {
     cached.get_range(&path, 0..1000).await.expect("read");
     cache.wait_idle().await;
     let idx = |dir: &TempDir| {
-        std::fs::read_dir(dir.path().join("slabs"))
+        std::fs::read_dir(dir.path().join("blocks").join("slabs"))
             .expect("list")
             .filter(|e| {
                 e.as_ref()

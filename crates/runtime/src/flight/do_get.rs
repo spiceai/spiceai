@@ -14,18 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow_flight::{
-    Ticket,
-    flight_service_server::FlightService,
-    sql::{Any, Command},
-};
+use arrow_flight::{Ticket, flight_service_server::FlightService, sql::Command};
 use flight_client::parameterized_ticket::PARAMETERIZED_SUBSTRAIT_PLAN_TYPE_URL;
-use prost::Message;
 use tonic::{Request, Response, Status};
 
 use crate::{
     datafusion::request_context_extension::get_current_datafusion,
-    flight::{metrics, server_timing, traced_ticket, util::attach_cache_metadata},
+    flight::{
+        metrics, server_timing, traced_ticket,
+        util::{attach_cache_metadata, decode_command},
+    },
 };
 use runtime_request_context::{AsyncMarker, RequestContext};
 use telemetry::timing::TimedStream;
@@ -50,7 +48,7 @@ pub(crate) async fn handle(
         &mut request,
     );
 
-    let Ok(msg) = Any::decode(&*request.get_ref().ticket) else {
+    let Some(msg) = decode_command(&request.get_ref().ticket) else {
         server_timing::time_do_get(ticket).await;
         return Box::pin(do_get_simple(request)).await;
     };

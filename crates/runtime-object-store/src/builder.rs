@@ -873,7 +873,7 @@ mod tests {
              <AWSAccessKeyId>{key}</AWSAccessKeyId>\
              <StringToSign>AWS4-HMAC-SHA256\n20261130T031900Z\n20261130/us-east-1/s3/aws4_request\ncanonical-hash</StringToSign>\
              <StringToSignBytes>41 57 53 34 2d 48 4d 41 43 2d 53 48 41 32 35 36</StringToSignBytes>\
-             <CanonicalRequest>GET\n/tpch/nation/\n\nhost:spiceai-demo-datasets.s3.amazonaws.com\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20261130T031900Z\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD</CanonicalRequest>\
+             <CanonicalRequest>GET\n/tpch/nation/\n\nhost:spice-datasets-gjezag77s0hu.s3.amazonaws.com\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20261130T031900Z\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD</CanonicalRequest>\
              <CanonicalRequestBytes>47 45 54 0a 2f 74 70 63 68</CanonicalRequestBytes>\
              <SignatureProvided>{signature}</SignatureProvided>\
              <RequestId>EXAMPLEREQUESTID</RequestId>\

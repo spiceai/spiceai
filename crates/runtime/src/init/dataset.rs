@@ -2160,6 +2160,28 @@ impl Runtime {
             .await
     }
 
+    /// Whether `ds` waits to drop its acceleration for `mode: file_create`
+    /// (see `DataAccelerator::recreate_awaits_writer`) and this instance now
+    /// writes it.
+    async fn recreate_awaits_writer_and_writes(&self, ds: &Dataset) -> bool {
+        let Some(acceleration) = &ds.acceleration else {
+            return false;
+        };
+        let Some(engine) = self
+            .df
+            .accelerator_engine_registry()
+            .get_accelerator_engine(acceleration.engine)
+            .await
+        else {
+            return false;
+        };
+        engine.recreate_awaits_writer(ds)
+            && engine
+                .writer_role(ds)
+                .await
+                .is_some_and(|role| *role.writes.borrow())
+    }
+
     /// Returns the bootstrap to load the dataset with, retrying, when the full
     /// reload unregistered the dataset and then failed to load its new
     /// configuration. An acceleration that cannot be initialized is not retried,
@@ -2198,6 +2220,13 @@ impl Runtime {
         // starts after it and still lands on the old registration.
         self.invalidate_cached_results_for(&ds.name).await;
 
+        // A `mode: file_create` that waited for this instance to write the
+        // dataset drops the acceleration now that it does: the accelerator
+        // initializes the dataset again, rather than the table being swapped
+        // for one over the same committed state.
+        let recreate = cause == ReloadCause::WriterChanged
+            && self.recreate_awaits_writer_and_writes(&ds).await;
+
         match Arc::clone(&self)
             .load_dataset_connector(Arc::clone(&ds))
             .await
@@ -2210,7 +2239,8 @@ impl Runtime {
                 // acceleration shared through one location, which the table it
                 // replaces has stopped writing: the replacement is built while
                 // that table keeps serving queries, so none fails meanwhile.
-                if self.df.table_exists(&ds.name)
+                if !recreate
+                    && self.df.table_exists(&ds.name)
                     && (cause == ReloadCause::WriterChanged
                         || Self::accelerated_dataset_supports_hot_reload(&ds, &*connector))
                 {
@@ -2254,7 +2284,7 @@ impl Runtime {
 
                 // A consumed bootstrap cannot describe storage after a failed replacement.
                 // Drain that generation and initialize a fresh one rather than reuse its status.
-                let bootstrap = if bootstrap.is_consumed() {
+                let bootstrap = if bootstrap.is_consumed() || recreate {
                     if !Arc::clone(&self)
                         .remove_dataset(
                             ds.name.clone(),
@@ -2265,14 +2295,18 @@ impl Runtime {
                     {
                         return None;
                     }
-                    let Some(Ok(bootstrap)) = self
+                    // The dataset is removed now, so a failed initialization
+                    // is retried as at startup when it is transient, rather
+                    // than leave the dataset unloaded until the next restart.
+                    match self
                         .initialize_datasets_accelerators(std::slice::from_ref(&ds))
                         .await
                         .remove(&ds.name)
-                    else {
-                        return None;
-                    };
-                    bootstrap
+                    {
+                        Some(Ok(bootstrap)) => bootstrap,
+                        Some(Err(err)) => return self.retried_initialization(&ds, &err),
+                        None => return None,
+                    }
                 } else {
                     bootstrap
                 };
@@ -6676,6 +6710,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             _is_engine_table: Arc<
                 dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
             >,
+            _acceleration_read: data_accelerator_api::AccelerationReadLookup,
         ) {
         }
         fn install_physical_rules(
@@ -6696,6 +6731,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -6751,9 +6787,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         fn configure(&self, _: &data_accelerator_api::EngineConfig<'_>) {}
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
-        fn inline_buffer_defaults(&self) -> (u64, u64) {
-            (0, 0)
-        }
         fn set_compaction_runtime(
             &self,
             _: tokio::runtime::Handle,
@@ -6795,6 +6828,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         ) -> Option<data_accelerator_api::WriterRole> {
             // Only this instance writes this engine's accelerations.
             None
+        }
+
+        fn recreate_awaits_writer(
+            &self,
+            _source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> bool {
+            false
         }
 
         async fn shared_location_id(

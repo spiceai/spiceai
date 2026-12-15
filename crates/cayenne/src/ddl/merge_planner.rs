@@ -26,7 +26,7 @@ use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::prelude::{Column, Expr, JoinType, col};
+use datafusion::prelude::{Column, Expr, JoinType};
 use datafusion_common::ResolvedTableReference;
 use datafusion_dml::{CatalogDmlHandler, MergeParams};
 
@@ -210,7 +210,7 @@ pub async fn build_local_merge_plan_input(
             let expr = if let Some(assignment) = assignment_map.get(col_name.as_str()) {
                 (*assignment).clone()
             } else {
-                col(Column::new(Some(target_qualifier.to_string()), col_name))
+                Expr::Column(Column::new(Some(target_qualifier.to_string()), col_name))
             };
             Ok(expr.alias(col_name))
         })

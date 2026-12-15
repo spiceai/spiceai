@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::net::TcpListener;
@@ -161,21 +162,17 @@ impl LocalCluster {
 
             let mut cmd = Command::new(spiced_path);
             cmd.current_dir(&work_dir)
-                .arg(&spicepod_path)
-                .arg("--http")
-                .arg(format!("127.0.0.1:{http_port}"))
-                .arg("--flight")
-                .arg(format!("127.0.0.1:{flight_port}"))
-                .arg("--node-bind-address")
-                .arg(format!("127.0.0.1:{node_port}"))
+                .args(node_args(
+                    &spicepod_path,
+                    http_port,
+                    flight_port,
+                    node_port,
+                    cpu_per_node,
+                ))
                 .env("SPICE_INSTANCE_ID", &node_id)
                 .env("RUST_LOG", "warn,runtime=info")
                 .stdout(Stdio::from(stdout_file))
                 .stderr(Stdio::from(stderr_file));
-
-            if let Some(cpus) = cpu_per_node {
-                cmd.arg("--cpu").arg(cpus.to_string());
-            }
 
             let child = cmd.spawn().with_context(|| {
                 format!(
@@ -363,6 +360,30 @@ fn spawn_resource_monitor(
     })
 }
 
+/// The `spiced` command line for one local node.
+fn node_args(
+    spicepod_path: &Path,
+    http_port: u16,
+    flight_port: u16,
+    node_port: u16,
+    cpu_per_node: Option<usize>,
+) -> Vec<OsString> {
+    let mut args = vec![
+        spicepod_path.as_os_str().to_owned(),
+        "--http".into(),
+        format!("127.0.0.1:{http_port}").into(),
+        "--flight".into(),
+        format!("127.0.0.1:{flight_port}").into(),
+        "--node-bind-address".into(),
+        format!("127.0.0.1:{node_port}").into(),
+    ];
+    if let Some(cpus) = cpu_per_node {
+        args.push("--cpu-cores".into());
+        args.push(cpus.to_string().into());
+    }
+    args
+}
+
 fn free_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
@@ -375,4 +396,18 @@ fn read_log_tail(path: &Path, lines: usize) -> String {
     let all: Vec<&str> = content.lines().collect();
     let start = all.len().saturating_sub(lines);
     all[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spiced_accepts_node_args_with_cpu_budget() {
+        let args = node_args(Path::new("spicepod.yaml"), 8090, 50051, 50052, Some(2));
+        let parsed =
+            spiced_args::try_parse_from(std::iter::once(OsString::from("spiced")).chain(args))
+                .unwrap_or_else(|err| panic!("spiced rejects the node command line: {err}"));
+        assert_eq!(parsed.cpu_cores.as_deref(), Some("2"));
+    }
 }

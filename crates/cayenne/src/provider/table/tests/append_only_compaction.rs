@@ -571,12 +571,11 @@ async fn pk_less_table_compacts_its_whole_file_set_by_subset() {
     );
 }
 
-/// An inline flush writes the inlined rows to a file in the current snapshot without
+/// An inline flush publishes its file into the current snapshot as an append does,
 /// moving `current_dir_generation`. One that lands while the pass encodes is carried
 /// into the pass's snapshot like an append: its rows stay visible, now and after a
-/// reopen. A commit that looked for appends only when the generation moved published a
-/// snapshot without the file, and the rows the flush had already removed from the
-/// inline corpus were gone.
+/// reopen. A snapshot published without the file would lose the rows, because the
+/// flush has already removed them from the inline corpus.
 #[tokio::test]
 async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
     const NAME: &str = "pk_less_subset_inline_flush";
@@ -618,10 +617,10 @@ async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
                 .checkpoint_inlined_data()
                 .await
                 .expect("flush the inline rows to a file");
-            assert_eq!(
+            assert_ne!(
                 racer.current_dir_generation.load(Ordering::Relaxed),
                 listed_generation,
-                "precondition: the flush published a file without moving the generation"
+                "precondition: the flush published its file as an append does"
             );
         })
     }));
@@ -897,6 +896,13 @@ async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
         )
         .await;
     }
+    // The writes' post-write maintenance rebuilds the snapshot manifests under
+    // `compaction_lock`, and a pass that reaches the lock inside that window
+    // declines as `DeclinedLockBusy` before it lists (as in #16128): wait it out.
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' post-write maintenance");
     let snapshot_before = provider.get_current_snapshot_id();
     let cfg = provider.context.compaction_picker_config();
     provider
@@ -1502,5 +1508,311 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
             expected,
         ),
         "committed, the append raced the pass, copies, the late file named in the new snapshot {named:?}, the unpicked files named, rows now and after a reopen"
+    );
+}
+
+/// A flush writes the inline rows of the generation it read, never an older
+/// generation another reader stored into the shared inline cache meanwhile. Readers
+/// populate that cache concurrently and the last store wins, so a scan that began
+/// before an append can store its view after the flush populated the cache for the
+/// append. The flush then clears every inline row; had it flushed the older view,
+/// the append's rows would be in no file and no longer inline: acknowledged and
+/// gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_writes_the_inline_rows_it_read_not_an_older_view_another_reader_stored() {
+    const NAME: &str = "inline_flush_stale_view";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        // Inlining on (an append below the row cap lands inline), no background pass.
+        VortexConfig {
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+
+    // A: inline, then read, so the shared cache holds A's generation.
+    insert_batch(&provider, id_value_rows(&schema, 0, 100)).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        100,
+        "precondition: A is inlined"
+    );
+    let read_a = provider.read_inlined_batches().await.expect("read A");
+    assert_eq!(read_a.iter().map(RecordBatch::num_rows).sum::<usize>(), 100);
+    let view_of_a = provider.inlined_cache.load_full();
+
+    // B: inline, acknowledged, a newer generation.
+    insert_batch(&provider, id_value_rows(&schema, 100, 100)).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        200,
+        "precondition: B is inlined"
+    );
+
+    // A reader that built its view before B stores it after the flush populated the
+    // cache for B, before the flush takes the rows to write.
+    let cache = Arc::clone(&provider.inlined_cache);
+    *provider.test_after_inline_populate_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            cache.store(view_of_a);
+        })
+    }));
+    provider
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the inline rows to a file");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        0,
+        "the flush emptied the inline tier"
+    );
+
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        expected,
+        "every acknowledged row, scanned"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every acknowledged row, after a restart"
+    );
+}
+
+/// Build a batch with pseudo-random high-entropy strings sized to survive Zstd
+/// compression at roughly `rows * bytes_per_row * 0.75` bytes on disk.
+fn high_entropy_rows(
+    schema: &SchemaRef,
+    start: i64,
+    rows: i64,
+    bytes_per_row: usize,
+) -> RecordBatch {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let ids: Vec<i64> = (start..start + rows).collect();
+    let values: Vec<String> = ids
+        .iter()
+        .map(|&id| {
+            let mut state = u64::from_ne_bytes(id.to_ne_bytes())
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0xA076_1D64_78BD_642F;
+            let mut out = String::with_capacity(bytes_per_row);
+            while out.len() < bytes_per_row {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let mut v = state;
+                for _ in 0..10 {
+                    if out.len() == bytes_per_row {
+                        break;
+                    }
+                    let idx = usize::try_from(v & 63).unwrap_or(0);
+                    out.push(char::from(ALPHABET[idx]));
+                    v >>= 6;
+                }
+            }
+            out
+        })
+        .collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(values)),
+        ],
+    )
+    .expect("high-entropy batch")
+}
+
+/// Settled files (`size >= mid_max_bytes`) left unpicked by a subset compaction
+/// and newly written compaction outputs do not credit `new_files_since_last_compaction`.
+#[tokio::test]
+async fn subset_compaction_excludes_settled_unpicked_files_from_trigger_credit() {
+    const NAME: &str = "subset_excludes_settled_credit";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        target_vortex_file_size_mb: 1,
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+
+    // Two small files plus five settled files (`>= 1 MiB` each even under Zstd).
+    insert_batch(&provider, id_value_rows(&schema, 0, 50)).await;
+    insert_batch(&provider, id_value_rows(&schema, 50, 50)).await;
+    for i in 0_i64..5 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 10_000 + i * 6_000, 6_000, 320),
+        )
+        .await;
+    }
+
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        listed.files.len(),
+        7,
+        "fixture: two small + five settled files"
+    );
+    let target_bytes =
+        u64::try_from(provider.context.target_file_size_bytes()).expect("target bytes fit in u64");
+    let tiers =
+        crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+    let mut small_files: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(_, size)| crate::provider::compaction::Tier::classify(*size, &tiers).is_some())
+        .cloned()
+        .collect();
+    let settled_count = listed.files.len() - small_files.len();
+    assert_eq!(
+        settled_count, 5,
+        "fixture: five files must exceed mid_max_bytes"
+    );
+    assert_eq!(small_files.len(), 2, "fixture: two files must be small");
+    small_files.sort_by_key(|(_, size)| *size);
+
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: small_files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: small_files.iter().map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("subset rewrite runs"),
+        "subset rewrite commits"
+    );
+    assert_eq!(
+        provider
+            .new_files_since_last_compaction
+            .load(Ordering::Relaxed),
+        0,
+        "neither settled unpicked files nor the newly written merged output are credited"
+    );
+}
+
+/// Unpicked compaction-eligible (`Small` or `Mid`) files stay credited on
+/// `new_files_since_last_compaction`, while settled unpicked files and newly
+/// written compaction outputs are excluded.
+#[tokio::test]
+async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
+    const NAME: &str = "subset_retains_unpicked_mid";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        target_vortex_file_size_mb: 1,
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+
+    // 3 Mid files (~400-600 KiB each), 4 Small files (~100 KiB each -> merge into 1 Mid),
+    // plus 2 settled files (`>= 1 MiB` each).
+    for i in 0_i64..3 {
+        insert_batch(&provider, high_entropy_rows(&schema, i * 2_000, 2_000, 320)).await;
+    }
+    for i in 0_i64..4 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 20_000 + i * 500, 500, 320),
+        )
+        .await;
+    }
+    for i in 0_i64..2 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 40_000 + i * 6_000, 6_000, 320),
+        )
+        .await;
+    }
+
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        listed.files.len(),
+        9,
+        "fixture: 3 Mid + 4 Small + 2 settled"
+    );
+    let target_bytes =
+        u64::try_from(provider.context.target_file_size_bytes()).expect("target bytes fit in u64");
+    let tiers =
+        crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+    let mut small_files: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(_, size)| {
+            crate::provider::compaction::Tier::classify(*size, &tiers)
+                == Some(crate::provider::compaction::Tier::Small)
+        })
+        .cloned()
+        .collect();
+    let mid_count = listed
+        .files
+        .iter()
+        .filter(|(_, size)| {
+            crate::provider::compaction::Tier::classify(*size, &tiers)
+                == Some(crate::provider::compaction::Tier::Mid)
+        })
+        .count();
+    let settled_count = listed.files.len() - small_files.len() - mid_count;
+    assert_eq!(mid_count, 3, "fixture: 3 Mid files");
+    assert_eq!(small_files.len(), 4, "fixture: 4 Small files");
+    assert_eq!(settled_count, 2, "fixture: 2 settled files");
+    small_files.sort_by_key(|(_, size)| *size);
+
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: small_files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: small_files.iter().map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("subset rewrite runs"),
+        "subset rewrite commits"
+    );
+    assert_eq!(
+        provider
+            .new_files_since_last_compaction
+            .load(Ordering::Relaxed),
+        3,
+        "only the 3 unpicked Mid files stay credited (excluding the 2 settled files and the newly written output)"
     );
 }

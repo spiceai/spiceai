@@ -1002,9 +1002,37 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.keeps_retirement_record()
     }
 
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        self.inner
+            .committed_files_below(table_id, snapshot_id, size)
+    }
+
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool> {
         let _change = self.admit_change()?;
         self.inner.forget_retired_files(table_id, keys).await
+    }
+
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        self.inner.replaced_snapshots(table_id).await
+    }
+
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner
+            .forget_replaced_snapshots(table_id, snapshots)
+            .await
     }
 
     async fn clear_snapshot_cached_metadata(

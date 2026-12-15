@@ -126,18 +126,47 @@ pub struct LeaseSettings {
     pub identity: Option<&'static str>,
     /// The process the lease names; `None` for this process's
     /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
-    /// of one identity give each its own.
+    /// of one identity give each its own, unique in the test binary: whether a
+    /// process has seen a lease before is recorded per process name for the
+    /// whole binary.
     pub process: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
     fn default() -> Self {
         Self {
-            duration: std::time::Duration::from_secs(30),
+            duration: writer_lease_duration(),
             identity: None,
             process: None,
         }
     }
+}
+
+/// How long a writer lease lasts without renewal, unless an end-to-end test
+/// shortens it.
+pub const WRITER_LEASE_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Replaces [`WRITER_LEASE_DURATION`], in seconds, for end-to-end tests that
+/// wait for writing to move between instances; it only shortens the lease.
+/// Every timing of the lease derives from it: renewal, the writer's gate, the
+/// lapse, balancing and the wait for another instance's registration. Not a
+/// setting: the lease is fixed.
+const TEST_WRITER_LEASE_ENV: &str = "SPICE_TEST_CAYENNE_WRITER_LEASE_SECS";
+
+/// The writer lease duration: [`WRITER_LEASE_DURATION`], unless an end-to-end
+/// test shortens it. Every instance on one location should use the same value:
+/// another instance judges the lease lapsed after the duration its holder
+/// wrote into it, so a mismatch changes only how soon writing moves.
+#[must_use]
+pub fn writer_lease_duration() -> std::time::Duration {
+    static DURATION: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+        std::env::var(TEST_WRITER_LEASE_ENV)
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .filter(|secs| *secs > 0 && *secs < WRITER_LEASE_DURATION.as_secs())
+            .map_or(WRITER_LEASE_DURATION, std::time::Duration::from_secs)
+    });
+    *DURATION
 }
 
 /// A commit whose outcome is unknown: the prepared attempt, whose bytes and
@@ -208,6 +237,10 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// Encodes each checkpoint's pages from the pages of the last one, so only
+    /// the content that changed is encoded and uploaded again; reset whenever
+    /// an upload fails or the floor state is replaced.
+    page_encoder: Arc<parking_lot::Mutex<cayenne_metastore_actions::PageEncoder>>,
     /// The checkpoint uploading beside the commits, and its commit. Its floor
     /// is recorded at the first commit after the upload finishes. A commit
     /// waits for the upload only once the head lists as many batches above its
@@ -250,6 +283,35 @@ impl Pending {
     }
 }
 
+/// Sealed batches a catalog lets the head list before it checkpoints.
+///
+/// A checkpoint uploads every page of the state that changed since the last
+/// one, and a table's write buffer is part of that state: its entries hold the
+/// rows of the appends not yet moved to data files, and a flush replaces them
+/// all every few dozen commits. A checkpoint after each batch therefore writes
+/// most buffered rows a second time, megabytes every 64 commits, beside the
+/// commits that wait on the same store. Eight batches is one such upload per
+/// 512 commits at the batch record limit. A log that opens replays the batches
+/// above its floor: eight in the steady state, up to the 32 a commit lets an
+/// upload fall behind, and every record of a short run that sealed fewer.
+///
+/// A catalog whose head can list fewer than twice this many batches
+/// checkpoints at half of what it can list instead, so its batch index never
+/// fills first.
+pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
+
+/// How many of a checkpoint's pages upload at once to a local directory.
+///
+/// A local store makes each page durable with a flush of the device, which the
+/// device takes one at a time. Many at once only form a queue, and the next
+/// commit's own flushes wait behind all of it; two keep the upload moving
+/// while a commit waits behind at most those two. An object store takes pages
+/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
+/// on one local disk; a directory on a network file system gets the same two,
+/// which its upload outlasts well within the batches a commit lets it fall
+/// behind.
+pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
+
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCatalogConfig {
@@ -258,8 +320,12 @@ pub struct NativeCatalogConfig {
     /// Whether this catalog writes its logs or follows another instance's.
     pub access: Access,
     /// Sealed batches listed in the head before the catalog checkpoints at the
-    /// newest one.
+    /// newest one; at most half of what the head can list
+    /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
+    /// How many of a checkpoint's pages upload at once
+    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
+    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -303,8 +369,8 @@ impl Default for NativeCatalogConfig {
         Self {
             log: HeadLogConfig::default(),
             access: Access::Writer,
-            // One batch, so even short CDC runs checkpoint.
-            checkpoint_after_batches: 1,
+            checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
+            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
@@ -459,6 +525,15 @@ pub(crate) fn fenced_message(dataset: &str) -> String {
 pub(crate) fn not_writer_message(dataset: &str) -> String {
     format!(
         "{} accepts no change from this table: either another Spice instance writes the dataset, or this instance took it over after the table opened and reloads it before writing. Retry the change.",
+        subject(dataset)
+    )
+}
+
+/// The refusal of a write while the renewal of this instance's writer lease
+/// has not landed before the lease could lapse.
+pub(crate) fn late_renewal_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change for now: the renewal of this instance's writer lease is late (the state location answered slowly or not at all), so this instance stops writing until the renewal lands. Retry the change.",
         subject(dataset)
     )
 }

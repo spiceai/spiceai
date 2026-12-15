@@ -498,7 +498,7 @@ fn the_exports_own_events_are_not_exported() {
     .expect("install the subscriber");
     let config = app::spicepod::component::runtime::OtelExporterConfig {
         enabled: true,
-        endpoint: format!("http://{receiver}"),
+        endpoint: Some(format!("http://{receiver}")),
         push_interval: "60s".to_string(),
         metrics: vec![],
         headers: std::collections::HashMap::new(),
@@ -554,7 +554,7 @@ fn shutdown_delivers_a_full_queue_to_a_slow_endpoint() {
     let sink = LogsSink::default();
     let config = app::spicepod::component::runtime::OtelExporterConfig {
         enabled: true,
-        endpoint: receiver.to_string(),
+        endpoint: Some(receiver.to_string()),
         push_interval: "60s".to_string(),
         metrics: vec![],
         headers: std::collections::HashMap::new(),
@@ -665,6 +665,8 @@ struct Received {
     span_id: String,
     /// The `service.name` of the resource it was sent under.
     service: String,
+    /// Every string attribute of the resource it was sent under.
+    resource: BTreeMap<String, String>,
     /// The [`TOKEN_HEADER`] of the request that carried it.
     token: Option<String>,
 }
@@ -709,6 +711,17 @@ impl Inbox {
                     },
                 )
                 .unwrap_or_default();
+            let resource_attributes: BTreeMap<String, String> = resource
+                .resource
+                .iter()
+                .flat_map(|resource| &resource.attributes)
+                .filter_map(
+                    |kv| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                        Some(Value::StringValue(value)) => Some((kv.key.clone(), value.clone())),
+                        _ => None,
+                    },
+                )
+                .collect();
             for scope_logs in resource.scope_logs {
                 let scope = scope_logs.scope.map(|s| s.name).unwrap_or_default();
                 for record in scope_logs.log_records {
@@ -728,6 +741,7 @@ impl Inbox {
                         trace_id: hex(&record.trace_id),
                         span_id: hex(&record.span_id),
                         service: service.clone(),
+                        resource: resource_attributes.clone(),
                         token: token.map(str::to_string),
                     });
                 }
@@ -943,6 +957,16 @@ fn spiced_in(dir: &Path, http: SocketAddr) -> Command {
         .args(["--http", &http.to_string()])
         .args(["--flight", &unused_local_addr().to_string()])
         .current_dir(dir)
+        // A developer's own settings must not reach the resource under test.
+        .env_remove("OTEL_SERVICE_NAME")
+        .env_remove("OTEL_RESOURCE_ATTRIBUTES")
+        .env_remove("SPICE_INSTANCE_ID")
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_PROTOCOL")
+        .env_remove("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
+        .env_remove("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
         .stdout(Stdio::from(log(STDOUT_LOG)))
         .stderr(Stdio::from(log(STDERR_LOG)));
     command
@@ -1531,4 +1555,302 @@ catalogs:
         Duration::from_secs(5),
         |r| r.service == "executor" && r.body == "Goodbye!",
     );
+}
+
+/// The resource `spiced` exports its "OTEL logs exporter enabled" record under,
+/// started with `env` set and `properties` (YAML under `telemetry:`) as given.
+#[cfg(unix)]
+fn exported_resource(env: &[(&str, &str)], properties: &str) -> BTreeMap<String, String> {
+    let rt = tokio::runtime::Runtime::new().expect("receiver runtime");
+    let inbox = Inbox::default();
+    let (receiver, _metrics_exports) = serve_grpc(&rt, inbox.clone());
+
+    let dir = tempfile::tempdir().expect("create the spicepod directory");
+    std::fs::write(
+        dir.path().join("spicepod.yaml"),
+        format!(
+            "version: v1
+kind: Spicepod
+name: otel-logs-resource
+runtime:
+  telemetry:
+{properties}    otel_exporter:
+      endpoint: {receiver}
+      push_interval: 1s
+      signals: [logs]
+"
+        ),
+    )
+    .expect("write the spicepod");
+
+    let mut command = spiced_in(dir.path(), unused_local_addr());
+    command.envs(env.iter().copied());
+    let mut child = spawn(&mut command);
+    let enabled = inbox.wait_for_spiced(
+        Some(&mut child),
+        "saying the logs exporter is enabled",
+        STARTUP,
+        |r| r.body == "OTEL logs exporter enabled",
+    );
+    let status = terminate(&mut child);
+    assert!(status.success(), "spiced exits cleanly: {status}");
+    enabled.resource
+}
+
+/// Starts `spiced` with `otel_exporter` set to `exporter` and `env` added, and
+/// returns the startup record a gRPC collector receives from it.
+fn exporter_enabled_record(exporter: &str, env: &[(&str, &str)]) -> Received {
+    let rt = tokio::runtime::Runtime::new().expect("receiver runtime");
+    let inbox = Inbox::default();
+    let (receiver, _metrics_exports) = serve_grpc(&rt, inbox.clone());
+
+    let dir = tempfile::tempdir().expect("create the spicepod directory");
+    std::fs::write(
+        dir.path().join("spicepod.yaml"),
+        format!(
+            "version: v1
+kind: Spicepod
+name: otel-logs-env-endpoint
+runtime:
+  telemetry:
+    otel_exporter:
+{exporter}      signals: [logs]
+"
+        )
+        .replace("{receiver}", &receiver.to_string()),
+    )
+    .expect("write the spicepod");
+
+    let env: Vec<(&str, String)> = env
+        .iter()
+        .map(|(name, value)| (*name, value.replace("{receiver}", &receiver.to_string())))
+        .collect();
+    let mut command = spiced_in(dir.path(), unused_local_addr());
+    command.envs(env.iter().map(|(name, value)| (*name, value.as_str())));
+    let mut child = spawn(&mut command);
+    let enabled = inbox.wait_for_spiced(
+        Some(&mut child),
+        "saying the logs exporter is enabled",
+        STARTUP,
+        |r| r.body == "OTEL logs exporter enabled",
+    );
+    let status = terminate(&mut child);
+    assert!(status.success(), "spiced exits cleanly: {status}");
+    enabled
+}
+
+/// Without a Spicepod `endpoint`, the standard variables name the collector,
+/// and `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` sends gRPC to an `http://` address,
+/// the form platforms inject.
+#[cfg(unix)]
+#[test]
+fn the_standard_otlp_variables_name_the_collector_when_the_spicepod_does_not() {
+    // `host:port` reads as it does in `endpoint`; an `http://` address with
+    // `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` is the form platforms inject.
+    for env in [
+        vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "{receiver}")],
+        vec![
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://{receiver}"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+        ],
+    ] {
+        let enabled = exporter_enabled_record("", &env);
+        assert_eq!(
+            enabled.attributes.get("protocol").map(String::as_str),
+            Some("string:grpc"),
+            "{env:?}: {enabled:?}"
+        );
+    }
+}
+
+/// One address sends both signals, whether the Spicepod `endpoint` or
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` names it.
+#[cfg(unix)]
+#[test]
+fn one_collector_address_sends_both_metrics_and_logs() {
+    for (endpoint_line, env) in [
+        ("      endpoint: {receiver}\n", vec![]),
+        ("", vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "{receiver}")]),
+    ] {
+        let rt = tokio::runtime::Runtime::new().expect("receiver runtime");
+        let inbox = Inbox::default();
+        let (receiver, metrics_exports) = serve_grpc(&rt, inbox.clone());
+        let receiver = receiver.to_string();
+
+        let dir = tempfile::tempdir().expect("create the spicepod directory");
+        std::fs::write(
+            dir.path().join("spicepod.yaml"),
+            format!(
+                "version: v1
+kind: Spicepod
+name: otel-both-signals
+runtime:
+  telemetry:
+    otel_exporter:
+{endpoint_line}      push_interval: 1s
+      signals: [metrics, logs]
+"
+            )
+            .replace("{receiver}", &receiver),
+        )
+        .expect("write the spicepod");
+
+        let mut command = spiced_in(dir.path(), unused_local_addr());
+        command.envs(
+            env.iter()
+                .map(|(name, value)| (*name, value.replace("{receiver}", &receiver))),
+        );
+        let mut child = spawn(&mut command);
+        inbox.wait_for_spiced(
+            Some(&mut child),
+            "saying the logs exporter is enabled",
+            STARTUP,
+            |r| r.body == "OTEL logs exporter enabled",
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while metrics_exports.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let status = terminate(&mut child);
+        assert!(status.success(), "spiced exits cleanly: {status}");
+        assert!(
+            metrics_exports.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{endpoint_line:?} {env:?}: the collector received no metrics"
+        );
+    }
+}
+
+/// An exporter with no collector address anywhere stops startup, as a missing
+/// `endpoint` always has, rather than running without exporting.
+#[cfg(unix)]
+#[test]
+fn an_exporter_without_a_collector_address_stops_startup() {
+    let dir = tempfile::tempdir().expect("create the spicepod directory");
+    std::fs::write(
+        dir.path().join("spicepod.yaml"),
+        "version: v1
+kind: Spicepod
+name: otel-logs-no-address
+runtime:
+  telemetry:
+    otel_exporter:
+      signals: [metrics, logs]
+",
+    )
+    .expect("write the spicepod");
+
+    let mut child = start_spiced(dir.path(), unused_local_addr());
+    let status = exit_status(&mut child, STARTUP);
+    assert_eq!(status.code(), Some(1), "{}", child.report());
+    let output = std::fs::read_to_string(dir.path().join(STDOUT_LOG)).expect("read stdout")
+        + &std::fs::read_to_string(dir.path().join(STDERR_LOG)).expect("read stderr");
+    assert!(
+        output.contains(
+            "`runtime.telemetry.otel_exporter` has no collector address. Set `endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` to it: 'host:4317' for gRPC, 'http://host:4318' for HTTP. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimetelemetryotel_exporter"
+        ),
+        "{output}"
+    );
+}
+
+/// A Spicepod `endpoint` still wins over the standard endpoint variables.
+#[cfg(unix)]
+#[test]
+fn a_spicepod_endpoint_wins_over_the_standard_otlp_variables() {
+    let enabled = exporter_enabled_record(
+        "      endpoint: {receiver}\n",
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"),
+            (
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "http://127.0.0.1:9/v1/logs",
+            ),
+        ],
+    );
+    assert_eq!(
+        enabled.attributes.get("protocol").map(String::as_str),
+        Some("string:grpc"),
+        "{enabled:?}"
+    );
+}
+
+/// `OTEL_EXPORTER_OTLP_PROTOCOL` applies to a Spicepod endpoint as it does to
+/// one from the environment: `http://host:port` with `grpc` is sent over gRPC.
+#[cfg(unix)]
+#[test]
+fn the_otlp_protocol_variable_applies_to_a_spicepod_endpoint() {
+    let enabled = exporter_enabled_record(
+        "      endpoint: http://{receiver}\n",
+        &[("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")],
+    );
+    assert_eq!(
+        enabled.attributes.get("protocol").map(String::as_str),
+        Some("string:grpc"),
+        "{enabled:?}"
+    );
+}
+
+fn attribute<'a>(resource: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    resource.get(key).map(String::as_str)
+}
+
+/// With nothing set, the resource names the service, its version and the instance.
+#[cfg(unix)]
+#[test]
+fn the_resource_defaults_to_the_service_name_version_and_host_name() {
+    let resource = exported_resource(&[("HOSTNAME", "pod-7")], "");
+    assert_eq!(attribute(&resource, "service.name"), Some("spiced"));
+    assert_eq!(
+        attribute(&resource, "service.version"),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(attribute(&resource, "service.instance.id"), Some("pod-7"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_resource_instance_id_is_the_spice_instance_id() {
+    let resource = exported_resource(
+        &[("SPICE_INSTANCE_ID", "inst-a"), ("HOSTNAME", "pod-7")],
+        "",
+    );
+    assert_eq!(attribute(&resource, "service.instance.id"), Some("inst-a"));
+}
+
+const OTEL_ENV: [(&str, &str); 2] = [
+    ("OTEL_SERVICE_NAME", "from-var"),
+    (
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "service.name=from-attrs,service.version=9.9.9,service.instance.id=env-inst",
+    ),
+];
+
+/// `OTEL_SERVICE_NAME` beats `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, and
+/// no default replaces a value the environment set.
+#[cfg(unix)]
+#[test]
+fn the_resource_keeps_what_the_otel_environment_sets() {
+    let resource = exported_resource(&OTEL_ENV, "");
+    assert_eq!(attribute(&resource, "service.name"), Some("from-var"));
+    assert_eq!(attribute(&resource, "service.version"), Some("9.9.9"));
+    assert_eq!(
+        attribute(&resource, "service.instance.id"),
+        Some("env-inst")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_telemetry_property_overrides_the_environment_in_the_resource() {
+    let resource = exported_resource(
+        &OTEL_ENV,
+        "    properties:\n      service.instance.id: prop-inst\n      service.name: prop-name\n",
+    );
+    assert_eq!(
+        attribute(&resource, "service.instance.id"),
+        Some("prop-inst")
+    );
+    assert_eq!(attribute(&resource, "service.name"), Some("prop-name"));
+    assert_eq!(attribute(&resource, "service.version"), Some("9.9.9"));
 }

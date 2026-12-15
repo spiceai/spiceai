@@ -111,10 +111,11 @@ pub(crate) enum TombstoneActivation {
     /// It commits inactive; the publish activates it in memory and queues its
     /// durable flip.
     AtPublish,
-    /// It commits active, in the record that makes the replacement live (a
-    /// keyed write into a new protected snapshot at final keys), and its id is
-    /// in the table's `inlined_tombstones_awaiting_publish` until the publish,
-    /// which then neither activates it in memory nor queues a flip.
+    /// It commits active, in the record that makes the replacement live, and
+    /// the publish neither activates it in memory nor queues a flip. Its id is
+    /// in the table's `inlined_tombstones_awaiting_publish` from before the
+    /// commit until the publish, which removes it; a write that did not commit
+    /// removes it too, and one whose outcome is unknown keeps it.
     Committed,
 }
 
@@ -1380,6 +1381,10 @@ pub(crate) struct ProtectedSnapshotScan<'a> {
     /// each protected snapshot's files as to the current snapshot's.
     pub(crate) lookup_selection: Option<super::lookup_index::LookupSelection>,
     pub(crate) pinned_lookup_index: Option<Arc<super::lookup_index::LookupIndexView>>,
+    /// JSON key columns each protected snapshot's scan appends after `projection`.
+    pub(crate) json_keys: &'a [crate::json_shred::JsonKeyColumn],
+    /// The query's predicate cache view, shared with its main branch.
+    pub(crate) predicate_scan: Option<&'a Arc<super::predicate_cache::PredicateCacheScan>>,
 }
 
 pub(crate) struct PreparedProtectedSnapshotUpdate {
