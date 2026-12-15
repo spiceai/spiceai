@@ -927,6 +927,13 @@ mod tests {
             "captured_output",
             captured_output.to_string(),
         )];
+        let mut events = SpanEvents::default();
+        events.events = vec![Event::new(
+            "event",
+            SystemTime::UNIX_EPOCH,
+            event_attributes,
+            0,
+        )];
         SpanData {
             span_context: SpanContext::new(
                 TraceId::from(1),
@@ -947,15 +954,7 @@ mod tests {
                 KeyValue::new("prompt", input.to_string()),
             ],
             dropped_attributes_count: 0,
-            events: SpanEvents {
-                events: vec![Event::new(
-                    "event",
-                    SystemTime::UNIX_EPOCH,
-                    event_attributes,
-                    0,
-                )],
-                ..SpanEvents::default()
-            },
+            events,
             links: SpanLinks::default(),
             status: Status::Unset,
             instrumentation_scope: InstrumentationScope::builder("test").build(),
