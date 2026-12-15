@@ -1710,8 +1710,8 @@ impl SlabStore {
         #[cfg(not(feature = "test-util"))]
         let by_recency = false;
         tokio::task::spawn_blocking(move || {
-            // (value, bytes on disk, id).
-            let mut weighed: Vec<(u128, u64, u32)> = candidates
+            // (value, the bytes it is compared per, id, bytes on disk).
+            let mut weighed: Vec<(u128, u64, u32, u64)> = candidates
                 .iter()
                 .map(|(id, disk, entries)| {
                     // The index lock is taken per slab, never across the whole
@@ -1724,12 +1724,12 @@ impl SlabStore {
                     });
                     if by_recency {
                         let last = live.map(|e| u128::from(heat(&e.digest))).max();
-                        return (last.unwrap_or(0), 1, *id);
+                        return (last.unwrap_or(0), 1, *id, *disk);
                     }
                     let value: u128 = live
                         .map(|e| u128::from(e.data_len) * (1 + u128::from(heat(&e.digest))))
                         .sum();
-                    (value, *disk, *id)
+                    (value, *disk, *id, *disk)
                 })
                 .collect();
             // Value per byte, compared by cross-multiplying.
@@ -1740,7 +1740,7 @@ impl SlabStore {
             });
             weighed
                 .into_iter()
-                .map(|(_, disk, id)| (id, disk))
+                .map(|(_, _, id, disk)| (id, disk))
                 .collect()
         })
         .await

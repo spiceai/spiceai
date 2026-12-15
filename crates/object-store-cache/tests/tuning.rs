@@ -72,7 +72,7 @@ async fn read_blocks(cached: &Arc<dyn ObjectStore>, path: &str, want: &Bytes) {
     }
 }
 
-/// 12 one-MiB blocks fill one default slab (a quarter of 64 MiB holds 15
+/// 12 one-MiB blocks fill two default slabs (an eighth of 64 MiB holds 7
 /// entries), and four slabs of three entries each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slab_size_override_sets_the_slab_size() {
@@ -96,7 +96,7 @@ async fn slab_size_override_sets_the_slab_size() {
         assert_eq!(cache.stats().entries, 12);
         files.push(dat_files(dir.path()));
     }
-    assert_eq!(files, vec![1, 4], "slab files: default, then 3-entry slabs");
+    assert_eq!(files, vec![2, 4], "slab files: default, then 3-entry slabs");
 }
 
 /// An upload through the wrapper is copied into the cache by default and not

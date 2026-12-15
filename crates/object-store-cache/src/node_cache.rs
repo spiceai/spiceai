@@ -377,17 +377,6 @@ impl Tuning {
         not(feature = "test-util"),
         expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
     )]
-    fn slab_override(&self) -> Option<u64> {
-        #[cfg(feature = "test-util")]
-        return self.slab_bytes;
-        #[cfg(not(feature = "test-util"))]
-        None
-    }
-
-    #[cfg_attr(
-        not(feature = "test-util"),
-        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
-    )]
     fn writes_through(&self) -> bool {
         #[cfg(feature = "test-util")]
         return self.write_through;
@@ -3790,18 +3779,6 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
         }
     );
     ensure!(
-        tuning.slab_override().is_none_or(|s| {
-            s >= entry_len(tuning.block_bytes)
-                && s <= config.budget_bytes / 2
-                && s % HEADER_LEN as u64 == 0
-        }),
-        InvalidConfigSnafu {
-            reason: "a slab must hold one entry, be at most half the budget (a reclaim \
-                     frees a whole slab), and be a multiple of 4 KiB"
-                .to_string(),
-        }
-    );
-    ensure!(
         tuning.gets_in_flight > 0 && tuning.write_queue > 0 && tuning.concurrent_writes > 0,
         InvalidConfigSnafu {
             reason: "GETs in flight, the write queue and concurrent writes must each be at least 1"
@@ -3831,19 +3808,20 @@ fn validate_streams(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
             reason: format!("{} write streams; 1 or 2 are supported", tuning.streams),
         }
     );
-    // Room for a slab to reclaim beside each stream's active one.
-    let largest = config.budget_bytes / tuning.streams.max(1) as u64;
     ensure!(
         tuning
             .slab_bytes
             .into_iter()
             .chain(tuning.fill_slab_bytes)
-            .all(|bytes| bytes <= largest),
+            .all(|s| {
+                s >= entry_len(tuning.block_bytes)
+                    && s <= config.budget_bytes / 2
+                    && s % HEADER_LEN as u64 == 0
+            }),
         InvalidConfigSnafu {
-            reason: format!(
-                "a slab size override must be at most {largest} bytes: the budget over {} write streams",
-                tuning.streams
-            ),
+            reason: "a slab must hold one entry, be at most half the budget (a reclaim \
+                     frees a whole slab), and be a multiple of 4 KiB"
+                .to_string(),
         }
     );
     Ok(())
@@ -3946,9 +3924,8 @@ mod tests {
         }
     }
 
-    /// A slab size override must leave room for another slab beside each
-    /// active one: at most half the budget with two streams, the whole
-    /// budget with one.
+    /// A slab size override, of either stream, is at most half the budget
+    /// with one stream or two: a reclaim frees a whole slab.
     #[test]
     fn slab_size_overrides_are_bounded_by_the_budget() {
         let config = NodeCacheConfig::new("/nonexistent", 64 << 20);
@@ -3967,8 +3944,8 @@ mod tests {
         assert!(check(2, Some(32 << 20), Some(32 << 20)));
         assert!(!check(2, Some((32 << 20) + 4096), None));
         assert!(!check(2, None, Some((32 << 20) + 4096)));
-        assert!(check(1, Some(64 << 20), None));
-        assert!(!check(1, Some((64 << 20) + 4096), None));
+        assert!(check(1, Some(32 << 20), None));
+        assert!(!check(1, Some((32 << 20) + 4096), None));
     }
 
     /// Each stream's slab is 16 MiB at any budget that holds eight of them
