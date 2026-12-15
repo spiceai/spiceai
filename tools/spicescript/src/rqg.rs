@@ -29,7 +29,7 @@ limitations under the License.
 //! can find others.
 
 use crate::generate::SplitMix64;
-use crate::tlp::{Avoid, Column, Defect, Family, Generator as Predicates};
+use crate::tlp::{Avoid, Column, Defect, Family, Generator as Predicates, quote};
 
 /// A table the queries read, with the column whose values are unique in it.
 #[derive(Debug, Clone)]
@@ -156,14 +156,15 @@ impl<'a> Generator<'a> {
         picked
     }
 
-    /// `SELECT` items renaming each of `columns` to a fresh name.
+    /// `SELECT` items renaming each of `columns` to a fresh name. Names of source
+    /// tables are quoted to keep their case; the fresh names are lowercase.
     fn renamed(&mut self, columns: &[Column]) -> (String, Vec<Column>, Vec<(String, String)>) {
         let mut items = Vec::new();
         let mut out = Vec::new();
         let mut map = Vec::new();
         for c in columns {
             let name = self.fresh("c");
-            items.push(format!("{} AS {name}", c.name));
+            items.push(format!("{} AS {name}", quote(&c.name)));
             map.push((c.name.clone(), name.clone()));
             out.push(Column {
                 name,
@@ -231,7 +232,11 @@ impl<'a> Generator<'a> {
             let expr = match self.rng.int(first, 2) {
                 0 => {
                     self.touch(Defect::CaseWidening);
-                    format!("CASE WHEN {condition} THEN {} ELSE {} END", a.name, b.name)
+                    format!(
+                        "CASE WHEN {condition} THEN {} ELSE {} END",
+                        quote(&a.name),
+                        quote(&b.name)
+                    )
                 }
                 1 => format!("coalesce({}, {})", a.name, b.name),
                 _ => format!("({} + {})", a.name, b.name),
@@ -458,7 +463,7 @@ impl<'a> Generator<'a> {
             for c in &table.columns {
                 if self.chance(0.6) {
                     let name = self.fresh("c");
-                    items.push(format!("{side}.{} AS {name}", c.name));
+                    items.push(format!("{side}.{} AS {name}", quote(&c.name)));
                     columns.push(Column {
                         name,
                         family: c.family,
@@ -468,7 +473,7 @@ impl<'a> Generator<'a> {
         }
         if items.is_empty() {
             let name = self.fresh("c");
-            items.push(format!("a.{} AS {name}", join.left_column));
+            items.push(format!("a.{} AS {name}", quote(&join.left_column)));
             let family = left
                 .columns
                 .iter()
@@ -482,8 +487,8 @@ impl<'a> Generator<'a> {
                 items.join(", "),
                 left.name,
                 right.name,
-                join.left_column,
-                join.right_column
+                quote(&join.left_column),
+                quote(&join.right_column)
             ),
             columns,
             unique: None,
@@ -711,5 +716,41 @@ impl<'a> Generator<'a> {
                 None => format!("SELECT count(*) AS n{reads} FROM {}", r.from),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queries_with_limit(key: Option<&str>) -> usize {
+        let tables = vec![Table {
+            name: "t".to_string(),
+            columns: vec![
+                Column {
+                    name: "Id".to_string(),
+                    family: Family::Int,
+                },
+                Column {
+                    name: "BigValue".to_string(),
+                    family: Family::Int,
+                },
+            ],
+            key: key.map(str::to_string),
+        }];
+        let mut generator = Generator::new(7, &tables, &[], Avoid::default());
+        (0..500)
+            .filter(|_| generator.query(3).contains(" LIMIT "))
+            .count()
+    }
+
+    /// A unique key named in mixed case lets the generator order and page on
+    /// the base table, beyond the `LIMIT`s that groupings make possible.
+    #[test]
+    fn mixed_case_key_adds_limit_queries() {
+        let with_key = queries_with_limit(Some("Id"));
+        let without_key = queries_with_limit(None);
+        eprintln!("queries with LIMIT: {with_key} with key `Id`, {without_key} without");
+        assert!(with_key > without_key);
     }
 }

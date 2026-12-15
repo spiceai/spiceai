@@ -823,6 +823,15 @@ impl MetadataCatalog for ObjectNativeCatalog {
     fn keeps_retirement_record(&self) -> bool {
         true
     }
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        self.for_table(table_id)
+            .committed_files_below(table_id, snapshot_id, size)
+    }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         self.for_table(table_id).retired_files(table_id).await
     }
@@ -835,6 +844,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool> {
         self.for_table(table_id)
             .forget_retired_files(table_id, keys)
+            .await
+    }
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        self.for_table(table_id).replaced_snapshots(table_id).await
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .forget_replaced_snapshots(table_id, snapshots)
             .await
     }
     async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {

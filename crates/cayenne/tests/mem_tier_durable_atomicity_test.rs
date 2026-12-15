@@ -50,8 +50,9 @@ use tempfile::TempDir;
 
 const TABLE: &str = "atomic";
 const PREFIX: &str = crate::common::LOCATION_CATALOG;
-/// A snapshot other than the current one, whose per-file statistics a
-/// checkpoint drops.
+/// A staged snapshot other than the current one, holding one file, whose
+/// per-file statistics a checkpoint drops. The object-native catalog keeps
+/// statistics only for a snapshot that is live or holds files.
 const STALE_SNAPSHOT: &str = "01900000-0000-7000-8000-000000000001";
 const STALE_FILE: &str = "stale.vortex";
 
@@ -68,8 +69,8 @@ fn table_options(base_path: String) -> CreateTableOptions {
 }
 
 /// The table's state before the seal or checkpoint: one inline row, one
-/// published inline tombstone, one durable vector, and per-file statistics of a
-/// stale snapshot.
+/// published inline tombstone, one durable vector, and a stale staged snapshot
+/// with one file and its per-file statistics.
 async fn plant(catalog: &dyn MetadataCatalog, table_id: &str) {
     catalog
         .add_inlined_data(inline(table_id))
@@ -91,6 +92,10 @@ async fn plant(catalog: &dyn MetadataCatalog, table_id: &str) {
         .add_delete_file(vector(table_id, "old", 1))
         .await
         .expect("plant vector");
+    catalog
+        .upsert_snapshot_files(&[manifest_row(table_id, STALE_SNAPSHOT, STALE_FILE)])
+        .await
+        .expect("plant the stale snapshot's file");
     catalog
         .upsert_snapshot_file_statistics(&SnapshotFileStatistics {
             table_id: table_id.to_string(),

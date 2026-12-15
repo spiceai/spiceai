@@ -16,7 +16,7 @@
 //!
 //! Proves that **out-of-Spice** DuckDB and SQLite return equivalent results for
 //! the same SQL on identical data. This is the external-oracle baseline used
-//! when comparing Spice accelerators (Cayenne, SQLite accel).
+//! when comparing Spice's Cayenne accelerator with them.
 //!
 //! Requires `--features result-correctness-duckdb` (DuckDB side). SQLite uses
 //! always-on `rusqlite`.
