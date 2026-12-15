@@ -545,6 +545,14 @@ impl CompactionBackoff {
             .is_some_and(|(until, _)| Instant::now() < until)
     }
 
+    /// While paused: how long the pause lasts, and how much of it is left.
+    pub(crate) fn current_pause(&self) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        self.pause
+            .lock()
+            .and_then(|(until, length)| (now < until).then(|| (length, until - now)))
+    }
+
     /// Record the outcome of a pass that ran: `Ok(true)` when it committed.
     pub(crate) fn record<E>(&self, outcome: &Result<bool, E>) {
         self.record_at(outcome, Instant::now());

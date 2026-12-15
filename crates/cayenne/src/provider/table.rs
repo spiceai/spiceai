@@ -7096,11 +7096,14 @@ fn protected_snapshot_size_tier(bytes: u64, base_bytes: u64, growth: u64) -> u32
 /// with `error`. `refuses_queries` is set when a commit's outcome is unknown,
 /// and says whether the table refuses queries as well as writes until it
 /// reloads ([`refused_until_reload`]); the warning names that refusal unless
-/// `error`, the failed commit's own error, already does.
+/// `error`, the failed commit's own error, already does. `paused` is the
+/// small-file pass's pause after a failure, its length and what is left of it
+/// ([`super::compaction::CompactionBackoff::current_pause`]).
 fn post_write_compaction_failed_message(
     table: &str,
     error: &dyn std::fmt::Display,
     refuses_queries: Option<bool>,
+    paused: Option<(Duration, Duration)>,
 ) -> String {
     let cause = error.to_string();
     if let Some(refuses_queries) = refuses_queries {
@@ -7122,6 +7125,15 @@ fn post_write_compaction_failed_message(
                  https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
             )
         }
+    } else if let Some((length, left)) = paused {
+        format!(
+            "Failed to compact table '{table}' after a write, so queries read its unmerged files \
+             until a later compaction succeeds. Merging its small files is paused for {} s after \
+             a failure; it runs again with the first write after {} s. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}",
+            length.as_secs(),
+            left.as_secs().max(1)
+        )
     } else {
         format!(
             "Failed to compact table '{table}' after a write, so queries read its unmerged files \
@@ -28921,7 +28933,13 @@ impl CayenneTableProvider {
     ///
     /// Returns `Ok(true)` if a compaction committed, `Ok(false)` on any no-op
     /// (neither trigger fired, no qualifying small-file tier, compaction lock
-    /// busy, inflight staged append, or a concurrent-append abort).
+    /// busy, inflight staged append, a concurrent-append abort, or a small-file
+    /// pass paused after a failure).
+    ///
+    /// A subset rewrite that fails ends the pass with its error, and a failed
+    /// small-file pass pauses the ones after it
+    /// ([`super::compaction::CompactionBackoff`]). A deletion index over its
+    /// trigger is reclaimed whatever the pause.
     ///
     /// Callers must NOT hold `write_lock`: on a position-delete table this pass
     /// acquires it blockingly, and it is not reentrant.
@@ -28970,7 +28988,7 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        // A small-file pass sits out the pause after a failed pass; a deletion index
+        // A small-file pass sits out the pause after a failed one; a deletion index
         // over its trigger is reclaimed all the same.
         if deletion_index_trigger.is_none() && self.compaction_backoff.paused() {
             return Ok(false);
@@ -29118,6 +29136,12 @@ impl CayenneTableProvider {
             }
         }
 
+        // Checked again now the trigger is final: a reclaim due before the lock
+        // may not be due now, and what runs instead is the small-file pass.
+        if deletion_index_trigger.is_none() && self.compaction_backoff.paused() {
+            return Ok(false);
+        }
+
         // Position-delete-mode tables: serialize against writers + visibility
         // flips for the whole pass, identical to the protected-snapshot subset
         // path. Their position tombstones are file-path scoped and the
@@ -29161,6 +29185,23 @@ impl CayenneTableProvider {
             return Ok(committed);
         }
 
+        let outcome = self
+            .compact_current_small_files(compaction_guard, position_guards)
+            .await;
+        self.compaction_backoff.record(&outcome);
+        outcome
+    }
+
+    /// The small-file pass of [`Self::compact_current_snapshot_small_files`], run
+    /// holding the compaction lock and, on a position-delete table, the writers'
+    /// guards: merge the files the picker chose as a subset where that applies,
+    /// or rewrite the snapshot whole.
+    async fn compact_current_small_files(
+        &self,
+        compaction_guard: CompactionLockGuard<'_>,
+        position_guards: Option<PositionRewriteGuards>,
+    ) -> Result<bool> {
+        let table_name = self.table_metadata.table_name.as_str();
         let cfg = self.context.compaction_picker_config();
 
         // Pick over the CURRENT snapshot's files only (not the protected set):
@@ -38583,7 +38624,12 @@ impl CayenneTableProvider {
                 tracing::warn!(
                     table,
                     "{}",
-                    post_write_compaction_failed_message(table, error, refuses_queries)
+                    post_write_compaction_failed_message(
+                        table,
+                        error,
+                        refuses_queries,
+                        self.compaction_backoff.current_pause(),
+                    )
                 );
             }
         }
@@ -61419,11 +61465,11 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             return Ok(baked);
         }
         // Attempt a pass of compacting current (i.e. append-based) data files.
-        // When compaction runs, protected snapshots are folded in. A failed pass
-        // pauses the small-file pass that follows it; the other passes still run.
-        let outcome = self.compact_current_snapshot_small_files().await;
-        self.compaction_backoff.record(&outcome);
-        let compaction_ran = outcome.map_err(|e| e.to_string())?;
+        // When compaction runs, protected snapshots are folded in.
+        let compaction_ran = self
+            .compact_current_snapshot_small_files()
+            .await
+            .map_err(|e| e.to_string())?;
         if compaction_ran {
             // Because that re-encode also folds in any protected snapshots and
             // clears them (`clear_all_deletion_caches`), a committed pass leaves
@@ -68550,11 +68596,31 @@ mod tests {
     #[test]
     fn the_post_write_compaction_warning_names_the_table_its_impact_and_its_cause() {
         assert_eq!(
-            post_write_compaction_failed_message("orders", &"Object store error: timed out", None),
+            post_write_compaction_failed_message(
+                "orders",
+                &"Object store error: timed out",
+                None,
+                None
+            ),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
              until a later compaction succeeds; compaction runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
              error: timed out"
+        );
+        // The small-file pass is paused after a failure: the warning says for how
+        // long, and when it runs again.
+        assert_eq!(
+            post_write_compaction_failed_message(
+                "orders",
+                &"Not enough memory to continue external sort",
+                None,
+                Some((Duration::from_secs(60), Duration::from_millis(59_400)))
+            ),
+            "Failed to compact table 'orders' after a write, so queries read its unmerged files \
+             until a later compaction succeeds. Merging its small files is paused for 60 s after \
+             a failure; it runs again with the first write after 59 s. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Not enough \
+             memory to continue external sort"
         );
         // An earlier change's outcome is unknown and the cause is another failure:
         // the warning names what the table refuses and how it reloads.
@@ -68567,7 +68633,8 @@ mod tests {
                 post_write_compaction_failed_message(
                     "orders",
                     &"Object store error: timed out",
-                    Some(refuses_queries)
+                    Some(refuses_queries),
+                    None
                 ),
                 format!(
                     "Failed to compact table 'orders' after a write, and the outcome of an \
@@ -68585,8 +68652,12 @@ mod tests {
                 &"timed out",
                 refuses_queries,
             );
-            let warning =
-                post_write_compaction_failed_message("orders", &unresolved, Some(refuses_queries));
+            let warning = post_write_compaction_failed_message(
+                "orders",
+                &unresolved,
+                Some(refuses_queries),
+                None,
+            );
             assert_eq!(
                 (warning.clone(), warning.matches(refusal).count()),
                 (

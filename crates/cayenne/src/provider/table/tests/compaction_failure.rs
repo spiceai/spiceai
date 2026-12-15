@@ -142,11 +142,6 @@ async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_the_pass
         rows,
         "rows and delete kept"
     );
-
-    provider
-        .run_compaction_trigger()
-        .await
-        .expect_err("the trigger returns the pass's failure");
     assert_eq!(
         provider.compaction_backoff.last_pause(),
         Some(COMPACTION_FAILURE_BACKOFF_MIN),
@@ -168,7 +163,7 @@ async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_the_pass
     provider
         .run_compaction_trigger()
         .await
-        .expect_err("the pass fails again once the pause ends");
+        .expect_err("the trigger returns the pass's failure once the pause ends");
     assert_eq!(
         provider.compaction_backoff.last_pause(),
         Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
@@ -322,6 +317,11 @@ async fn a_paused_small_file_pass_leaves_the_reclaim_running() {
     assert!(
         provider.deletion_index_reclaim_trigger().is_none(),
         "the reclaim cleared the index"
+    );
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "the reclaim's outcome is not the small-file pass's: the pause stands"
     );
     assert_eq!(
         collect_id_value_pairs(&ctx, &provider, NAME).await,
