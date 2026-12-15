@@ -77,19 +77,19 @@ limitations under the License.
 //! ([`without_cluster_key`], or [`strip_cluster_key_column`] per batch) — so the
 //! key is never materialized into a written file. A single clustering column
 //! needs no key: a rewrite sorts on the column itself
-//! ([`single_clustering_column`]).
+//! ([`single_column_ordering`]).
 
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, RecordBatch};
-use arrow::compute::cast;
+use arrow::compute::{SortOptions, cast};
 use arrow::datatypes::{Decimal128Type, Float64Type, Int64Type, UInt64Type};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionExpr;
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use range_rescale::Rescaler;
@@ -638,19 +638,28 @@ impl PhysicalExpr for ClusterKeyExpr {
     }
 }
 
-/// The column a rewrite sorts on in place of the Hilbert key: the one column
-/// at `clustering_indices` when there is exactly one and it is clusterable. A
-/// one-dimensional curve is that column's order, and the curve key would merge
-/// strings that share their first 16 bytes and clamp values outside the bounds.
-pub(crate) fn single_clustering_column(
-    schema: &Schema,
-    clustering_indices: &[usize],
-) -> Option<String> {
-    let &[i] = clustering_indices else {
-        return None;
-    };
-    let field = schema.fields().get(i)?;
-    is_clusterable(field.data_type()).then(|| field.name().clone())
+/// The order a rewrite clustered on the one column at `index` sorts in: that
+/// column ascending, NULLs last. A one-dimensional curve is the column's own
+/// order, and the curve key would merge strings that share their first 16 bytes
+/// and clamp values outside the bounds.
+///
+/// # Errors
+///
+/// Returns an error if `index` is outside `schema`.
+pub(crate) fn single_column_ordering(schema: &Schema, index: usize) -> DFResult<LexOrdering> {
+    let field = schema.fields().get(index).ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "clustering column index {index} is outside a {}-column schema",
+            schema.fields().len()
+        ))
+    })?;
+    Ok(LexOrdering::from([PhysicalSortExpr {
+        expr: Arc::new(Column::new(field.name(), index)),
+        options: SortOptions {
+            descending: false,
+            nulls_first: false,
+        },
+    }]))
 }
 
 /// Project `input`'s columns plus its Hilbert clustering key over the columns

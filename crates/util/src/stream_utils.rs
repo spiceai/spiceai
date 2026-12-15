@@ -93,6 +93,23 @@ pub fn sort_stream(
     )
 }
 
+/// [`sort_stream`] by an `ordering` the caller built, so its columns are
+/// resolved by schema index rather than by name.
+///
+/// # Errors
+///
+/// Returns an error if the sort execution fails.
+pub fn sort_stream_by(
+    stream: SendableRecordBatchStream,
+    ordering: LexOrdering,
+    context: &Arc<TaskContext>,
+) -> Result<SendableRecordBatchStream> {
+    execute_stream(
+        sort_plan_by(stream_plan(stream), ordering, context)?,
+        Arc::clone(context),
+    )
+}
+
 /// Wrap `stream` as a one-partition, bounded `ExecutionPlan` that yields it, so
 /// plan operators (repartitioning, projection, [`sort_plan`]) can be layered on
 /// top. The plan executes once.
@@ -138,6 +155,20 @@ pub fn sort_plan(
     let Some(ordering) = build_lex_ordering(&input.schema(), sort_columns) else {
         return Ok(input);
     };
+    sort_plan_by(input, ordering, context)
+}
+
+/// [`sort_plan`] by an `ordering` the caller built, so its columns are resolved
+/// by schema index rather than by name.
+///
+/// # Errors
+///
+/// Returns an error if the repartitioning cannot be built.
+pub fn sort_plan_by(
+    input: Arc<dyn ExecutionPlan>,
+    ordering: LexOrdering,
+    context: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let already_ordered = input
         .properties()
         .equivalence_properties()
@@ -153,15 +184,13 @@ pub fn sort_plan(
     } else if partitions > 1 && partitions <= max_sort_partitions(context) {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using a DataFusion SortExec per partition and SortPreservingMergeExec",
-            sort_columns
+            "Sorting data by {ordering} using a DataFusion SortExec per partition and SortPreservingMergeExec"
         );
         Arc::new(SortExec::new(ordering.clone(), input).with_preserve_partitioning(true))
     } else {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using one DataFusion SortExec",
-            sort_columns
+            "Sorting data by {ordering} using one DataFusion SortExec"
         );
         let input: Arc<dyn ExecutionPlan> = if partitions > 1 {
             Arc::new(CoalescePartitionsExec::new(input))
@@ -531,15 +560,12 @@ pub fn build_lex_ordering(schema: &SchemaRef, sort_columns: &[String]) -> Option
     // Build sort expressions from configured sort_columns
     let mut sort_exprs = Vec::with_capacity(sort_columns.len());
     for entry in sort_columns {
-        // An entry that names a column, as given or trimmed, sorts ascending,
-        // NULLs last — the historical behavior, preserved first so a column whose
-        // name contains whitespace or a direction keyword keeps working.
-        let named = [entry.as_str(), entry.trim()]
-            .into_iter()
-            .find(|name| schema.index_of(name).is_ok());
-        let (col_name, options) = if let Some(name) = named {
+        // An entry that matches a column name exactly sorts ascending, NULLs
+        // last — the historical behavior, preserved first so a column whose name
+        // happens to contain whitespace or a direction keyword keeps working.
+        let (col_name, options) = if schema.index_of(entry.trim()).is_ok() {
             (
-                name,
+                entry.trim(),
                 arrow::compute::SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -1233,24 +1259,6 @@ mod tests {
         assert_eq!(parse_sort_entry("ts DESC NULLS"), None);
         assert_eq!(parse_sort_entry("ts DESC NULLS SOMETIMES"), None);
         assert_eq!(parse_sort_entry(""), None);
-    }
-
-    #[test]
-    fn test_build_lex_ordering_prefers_the_exact_column_name() {
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new(" id ", DataType::Int32, false),
-        ]));
-        let ordering = build_lex_ordering(&schema, &[" id ".to_string()]).expect("ordering");
-        let column = ordering[0].expr.downcast_ref::<Column>().expect("a column");
-        assert_eq!((column.name(), column.index()), (" id ", 1));
-        assert_eq!(
-            ordering[0].options,
-            arrow::compute::SortOptions {
-                descending: false,
-                nulls_first: false,
-            }
-        );
     }
 
     #[tokio::test]

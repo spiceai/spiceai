@@ -30,7 +30,6 @@ limitations under the License.
 
 use crate::common;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::{BinaryArray, Int64Array, StringArray};
@@ -46,6 +45,7 @@ use datafusion_common::ScalarValue;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_expr::dml::InsertOp;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -59,29 +59,17 @@ test_with_backends!(test_cold_tier_selective_query_prunes_files_impl);
 
 /// Data files the planned scan will open, over every file-scan node in the tree.
 /// The warm snapshot is empty after promotion, so every file counted is a
-/// datalake file. A file split into byte ranges across partitions counts once.
+/// datalake file.
 fn planned_file_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
-    fn collect(plan: &Arc<dyn ExecutionPlan>, files: &mut HashSet<String>) {
-        if let Some(config) = plan
-            .downcast_ref::<DataSourceExec>()
-            .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
-        {
-            files.extend(
-                config
-                    .file_groups
-                    .iter()
-                    .flat_map(FileGroup::iter)
-                    .map(|file| file.object_meta.location.to_string()),
-            );
-            return;
-        }
-        for child in plan.children() {
-            collect(child, files);
-        }
+    if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
+        return exec
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .map_or(0, |config| {
+                config.file_groups.iter().map(FileGroup::len).sum()
+            });
     }
-    let mut files = HashSet::new();
-    collect(plan, &mut files);
-    files.len()
+    plan.children().into_iter().map(planned_file_count).sum()
 }
 
 /// Plan `sql` and count the datalake files it would open.
@@ -386,6 +374,7 @@ async fn test_warm_tier_normalized_clustering_prunes_both_dimensions_impl(
 
 test_with_backends!(test_warm_tier_single_column_clustering_separates_shared_prefixes_impl);
 test_with_backends!(test_cold_tier_single_column_clustering_separates_shared_prefixes_impl);
+test_with_backends!(test_replace_single_column_clustering_separates_shared_prefixes_impl);
 
 const PREFIX_TENANTS: i64 = 32;
 const PREFIX_SLOTS: i64 = 2;
@@ -406,6 +395,8 @@ fn prefixed_tenant_name(tenant: i64) -> String {
 enum PrefixRewrite {
     WarmCompaction,
     ColdPromotion,
+    /// A whole-table replace writes the rows in one `INSERT OVERWRITE`.
+    Replace,
 }
 
 async fn test_warm_tier_single_column_clustering_separates_shared_prefixes_impl(
@@ -418,6 +409,12 @@ async fn test_cold_tier_single_column_clustering_separates_shared_prefixes_impl(
     fixture: common::TestFixture,
 ) -> TestResult<()> {
     assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::ColdPromotion, false).await
+}
+
+async fn test_replace_single_column_clustering_separates_shared_prefixes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::Replace, false).await
 }
 
 #[tokio::test]
@@ -445,7 +442,7 @@ async fn assert_shared_prefix_tenants_prune(
     let cold_dir = fixture.temp_dir.path().join("cold");
     std::fs::create_dir_all(&cold_dir)?;
     let vortex_config = match rewrite {
-        PrefixRewrite::WarmCompaction => VortexConfig {
+        PrefixRewrite::WarmCompaction | PrefixRewrite::Replace => VortexConfig {
             cluster_by: vec!["scope_name".to_string()],
             target_vortex_file_size_mb: 1,
             ..VortexConfig::default()
@@ -511,7 +508,11 @@ async fn assert_shared_prefix_tenants_prune(
             )),
         ],
     )?;
-    common::insert_batch(table.as_ref(), batch).await?;
+    if matches!(rewrite, PrefixRewrite::Replace) {
+        common::write_batches(table.as_ref(), vec![batch], InsertOp::Overwrite).await?;
+    } else {
+        common::insert_batch(table.as_ref(), batch).await?;
+    }
     table.flush_pending_maintenance().await?;
     table.checkpoint_inlined_data().await?;
     table.checkpoint_mem_tier().await?;
@@ -524,9 +525,10 @@ async fn assert_shared_prefix_tenants_prune(
             table.promote_warm_to_cold().await?,
             "promotion should fire with cold_tier_warm_max_files = 1"
         ),
+        PrefixRewrite::Replace => {}
     }
 
-    let all_files = planned_files_for(&ctx, &format!("SELECT id FROM {TABLE}")).await?;
+    let all_files = planned_distinct_files_for(&ctx, &format!("SELECT id FROM {TABLE}")).await?;
     assert!(
         all_files >= 8,
         "the rewrite must roll several files so pruning is observable, got {all_files}"
@@ -538,7 +540,7 @@ async fn assert_shared_prefix_tenants_prune(
     for tenant in 0..NULL_TENANT {
         let name = prefixed_tenant_name(tenant);
         let sql = format!("SELECT id FROM {TABLE} WHERE scope_name = '{name}'");
-        let files = planned_files_for(&ctx, &sql).await?;
+        let files = planned_distinct_files_for(&ctx, &sql).await?;
         assert!(
             i64::try_from(files)? <= per_tenant_limit,
             "{name} planned {files} of {all_files} files; each file must hold a narrow tenant range"
