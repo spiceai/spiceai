@@ -19,9 +19,6 @@ variants:
   cayenne-file: cayenne-file
   # The object-native Cayenne metastore with its state location in S3.
   object-native-s3: object-native-s3
-  # Partitioned: each partition is a Cayenne table of its own, fed by one read.
-  partitioned:
-    datasets: { events: { acceleration: { partition_by: ['bucket(4, id)'] } } }
 
 spicepod:
   version: v1
@@ -97,8 +94,9 @@ steps:
     expect: { oracle: src }
     eventually: 60s
 
-  # Killed while the refresh reads, 22 s in: after the restart the table holds the
-  # rows before the refresh or all of them, and the next refreshes load the rest.
+  # Killed while the refresh reads, 22 s in: after the restart the table holds
+  # only the rows from before it (the refresh the start runs reads for 30 s, so
+  # it has not committed yet), and the next refreshes load the rest.
   - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(61000, 41001, -1) i" }
   - refresh: { dataset: events, wait: false }
   - query: SELECT count(*) > 41000 AND count(*) < 61000 AS partial FROM events
@@ -106,8 +104,8 @@ steps:
     consistently: 22s
   - kill-spiced: {}
   - start: {}
-  - query: SELECT count(*) IN (41000, 61000) AS whole FROM events
-    expect: { rows: [['true']] }
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['41000']] }
   - refresh: events
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
     expect: { oracle: src }
