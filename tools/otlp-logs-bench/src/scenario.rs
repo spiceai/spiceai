@@ -43,8 +43,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
@@ -246,9 +246,23 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = 48.0)]
     pub unit_memory_gib: f64,
 
-    /// Concurrent OTLP gRPC ingest workers, rounded up to a multiple of the endpoint count.
+    /// Minimum concurrent OTLP gRPC ingest workers, rounded up to a multiple of the endpoint count.
+    /// Each ramp step adds workers until the step's offered rate needs a mean Export latency of
+    /// at most `--max-ingest-p99-ms`, up to 1024 workers.
     #[arg(long, default_value_t = 16)]
     pub ingest_workers: usize,
+
+    /// Spreads ingest frames over the current hour and the hours before it, this many hours in
+    /// all, so that a prefill writes that many hourly partitions. Freshness probes keep current
+    /// timestamps.
+    #[arg(long, default_value_t = 1)]
+    pub backfill_hours: u64,
+
+    /// Hours added to every ingest timestamp; negative values write into the past. Rows shifted
+    /// into the future stay inside the queries' `now() - INTERVAL` windows until the clock passes
+    /// them.
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    pub ingest_time_shift_hours: i64,
 
     /// Pooled OTLP gRPC HTTP/2 channels per flight endpoint.
     #[arg(long, default_value_t = 4)]
@@ -290,13 +304,24 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = 30)]
     pub freshness_timeout_seconds: u64,
 
-    /// Ramp SLA ceiling for ingest error ratio.
+    /// Ramp and soak SLA ceiling for ingest error ratio.
     #[arg(long, default_value_t = 0.005)]
     pub max_ingest_error_ratio: f64,
 
-    /// Ramp SLA floor for achieved/offered ingest throughput ratio.
+    /// Ramp and soak SLA floor for achieved/offered ingest throughput ratio.
     #[arg(long, default_value_t = 0.85)]
     pub min_achieved_ratio: f64,
+
+    /// Ramp and soak SLA ceiling for the ratio of offered SQL queries dropped because
+    /// `--max-query-in-flight` queries were already running.
+    #[arg(long, default_value_t = 0.05)]
+    pub max_query_drop_ratio: f64,
+
+    /// Ramp and soak SLA floor for freshness probe coverage: probes visible within
+    /// `--freshness-timeout-seconds` over all probes run plus the times, scheduled every
+    /// `--freshness-interval-seconds`, that passed while a failed probe ran.
+    #[arg(long, default_value_t = 0.9)]
+    pub min_freshness_coverage: f64,
 
     /// Ramp SLA ceiling for ingest write p99 (ms).
     #[arg(long, default_value_t = 2000.0)]
@@ -317,6 +342,11 @@ pub struct ScenarioArgs {
     /// Output path for `summary.json`.
     #[arg(long, env = "SUMMARY_PATH", default_value = "/results/summary.json")]
     pub summary_path: PathBuf,
+
+    /// Output path for the per-minute JSON Lines time series. Defaults to `timeseries.jsonl` in
+    /// the directory of `--summary-path`; disabled when both are empty.
+    #[arg(long, env = "TIMESERIES_PATH", default_value = "")]
+    pub timeseries_path: PathBuf,
 
     /// Local directory containing `manifest/chunks.jsonl` and `.otlp.zst` chunks.
     #[arg(long, env = "CORPUS_DIR", default_value = "")]
@@ -375,6 +405,21 @@ struct ScenarioConfig {
     corpus_s3_secret_key: String,
 }
 
+/// Version of the `summary.json` layout. Version 2 records every OTLP Export in the ingest
+/// latency percentiles, failed ones at their elapsed time; version 1 recorded only successful
+/// Exports, so its ingest percentiles are not comparable with version 2's.
+const SUMMARY_SCHEMA_VERSION: u32 = 2;
+
+/// Upper bound on ingest workers, whatever the offered rate.
+const MAX_INGEST_WORKERS: usize = 1024;
+
+/// Worker utilization at or above which every ingest worker is inside an Export nearly all the
+/// time, so the generator cannot offer more than it does.
+const GENERATOR_SATURATED_UTILIZATION: f64 = 0.95;
+
+/// Length of one row of the per-minute time series; ramp step and soak boundaries also end a row.
+const TIMESERIES_BUCKET: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Serialize)]
 struct RampStepResult {
     step: usize,
@@ -385,14 +430,33 @@ struct RampStepResult {
     ingest_requests: u64,
     ingest_errors: u64,
     ingest_p99_ms: Option<f64>,
+    ingest_p999_ms: Option<f64>,
+    ingest_stall_seconds: f64,
+    ingest_workers: usize,
+    ingest_worker_utilization: f64,
+    generator_saturated: bool,
     query_requests: u64,
     query_errors: u64,
+    query_offered: u64,
+    query_dropped: u64,
     query_p99_ms: Option<f64>,
     freshness_p99_ms: Option<f64>,
+    freshness_scheduled: u64,
+    freshness_coverage: Option<f64>,
     cross_tenant_leaks: u64,
     passed: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     breach_reason: String,
+}
+
+/// Occurrences of one kind of error over the whole run. Offsets are seconds since the scenario
+/// started; `soak_start_offset_seconds` in the summary places them against the soak.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct ErrorKindSummary {
+    count: u64,
+    first_offset_seconds: f64,
+    last_offset_seconds: f64,
+    example: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,7 +482,13 @@ struct QuerySummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat JSON summary read by harness scripts"
+)]
 struct Headline {
+    schema_version: u32,
+    ingest_latency_includes_failed: bool,
     run_id: String,
     profile: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -448,21 +518,45 @@ struct Headline {
     soak_rows: u64,
     soak_raw_bytes: u64,
     soak_rows_per_second: f64,
+    soak_start_offset_seconds: Option<f64>,
     ingest_p99_ms: Option<f64>,
+    ingest_p999_ms: Option<f64>,
     ingest_errors: u64,
     ingest_requests: u64,
+    /// Worker-seconds spent inside failed Exports.
+    ingest_stall_seconds: f64,
+    /// `ingest_stall_seconds` over the time all soak Exports took.
+    ingest_stall_ratio: f64,
+    ingest_workers: usize,
+    ingest_worker_utilization: f64,
+    /// Ingest workers were inside Exports at least 95% of the soak, so the offered rate is an
+    /// upper bound on what the generator sent. Below the 1024-worker limit, workers are sized for
+    /// Exports that take `--max-ingest-p99-ms`, so this means Exports took longer than that.
+    generator_saturated: bool,
     query_requests: u64,
     query_offered: u64,
     query_dropped: u64,
+    query_drop_ratio: Option<f64>,
     query_achieved_qps: f64,
     query_p99_ms: Option<f64>,
     query_errors: u64,
     query_cache_hits: u64,
     freshness_samples: u64,
     freshness_errors: u64,
+    /// Scheduled probe times that passed while a failed probe ran.
+    freshness_skipped: u64,
+    freshness_scheduled: u64,
+    freshness_coverage: Option<f64>,
     freshness_p99_ms: Option<f64>,
+    /// Soak load gates: achieved rate, ingest errors, query drops, freshness coverage and
+    /// cross-tenant leaks, with the thresholds the ramp steps use.
+    soak_passed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    soak_breach_reason: String,
     ramp_ceiling_reached: bool,
     ramp_steps: Vec<RampStepResult>,
+    ingest_error_kinds: BTreeMap<String, ErrorKindSummary>,
+    query_error_kinds: BTreeMap<String, ErrorKindSummary>,
     families: BTreeMap<String, FamilySummary>,
     queries: BTreeMap<String, QuerySummary>,
     endpoints: Vec<EndpointSummary>,
@@ -553,15 +647,21 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
         String::new()
     };
     eprintln!(
-        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core), {:.1} GB/day total | query_errors={} ingest_errors={} cache_hits={} cross_tenant_leaks={}{status_suffix}",
+        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core), {:.1} GB/day total | query_errors={} ingest_errors={} ingest_stall={:.0}s ({:.1}% of Export time) cache_hits={} cross_tenant_leaks={} soak_passed={}{status_suffix}",
         headline.tb_per_day_per_unit * 1000.0,
         headline.mb_per_sec_per_core,
         headline.tb_per_day_total * 1000.0,
         headline.query_errors,
         headline.ingest_errors,
+        headline.ingest_stall_seconds,
+        headline.ingest_stall_ratio * 100.0,
         headline.query_cache_hits,
-        headline.cross_tenant_leaks
+        headline.cross_tenant_leaks,
+        headline.soak_passed
     );
+    if !headline.soak_passed {
+        eprintln!("SOAK BREACH: {}", headline.soak_breach_reason);
+    }
 
     Ok(headline.cancelled)
 }
@@ -634,6 +734,8 @@ impl CancelToken {
 
 struct ByteRateLimiter {
     inner: Mutex<RateLimiterState>,
+    /// Waiters take tokens one at a time in arrival order, so only the first one polls `inner`.
+    turn: tokio::sync::Mutex<()>,
 }
 
 struct RateLimiterState {
@@ -653,6 +755,7 @@ impl ByteRateLimiter {
                 max_burst: (bps * 0.5).max(4.0 * 1024.0 * 1024.0),
                 last_refill: Instant::now(),
             }),
+            turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -672,6 +775,10 @@ impl ByteRateLimiter {
             reason = "batch raw byte size fits in f64"
         )]
         let need = n_bytes as f64;
+        let _turn = tokio::select! {
+            turn = self.turn.lock() => turn,
+            () = cancel.cancelled() => return false,
+        };
         loop {
             if cancel.is_cancelled() {
                 return false;
@@ -847,12 +954,16 @@ struct WindowCounters {
     per_query: BTreeMap<&'static str, QueryStat>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 struct WindowScalarCounters {
     raw_bytes: u64,
     rows: u64,
     ingest_ok: u64,
     ingest_err: u64,
+    /// Sum of every Export's duration: the worker-milliseconds spent waiting on the sink.
+    ingest_busy_ms: f64,
+    /// Sum of failed Exports' durations.
+    ingest_stall_ms: f64,
     query_ok: u64,
     query_err: u64,
     query_dropped: u64,
@@ -860,6 +971,13 @@ struct WindowScalarCounters {
     query_cache_hit: u64,
     cross_tenant_leaks: u64,
     freshness_err: u64,
+    freshness_skipped: u64,
+}
+
+impl WindowScalarCounters {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl WindowCounters {
@@ -885,13 +1003,15 @@ impl WindowCounters {
     fn record_ingest(&self, rows: u64, raw_bytes: u64, dur_ms: f64, ok: bool) {
         {
             let mut st = lock_unpoisoned(&self.inner);
-            if !ok {
+            st.ingest_busy_ms += dur_ms;
+            if ok {
+                st.ingest_ok += 1;
+                st.rows += rows;
+                st.raw_bytes += raw_bytes;
+            } else {
                 st.ingest_err += 1;
-                return;
+                st.ingest_stall_ms += dur_ms;
             }
-            st.ingest_ok += 1;
-            st.rows += rows;
-            st.raw_bytes += raw_bytes;
         }
         self.ingest_hist.observe(dur_ms);
     }
@@ -936,36 +1056,120 @@ impl WindowCounters {
         self.freshness_hist.observe(dur_ms);
     }
 
+    fn record_freshness_skipped(&self, n: u64) {
+        lock_unpoisoned(&self.inner).freshness_skipped += n;
+    }
+
     fn scalars(&self) -> WindowScalarCounters {
         *lock_unpoisoned(&self.inner)
     }
+
+    /// The load numbers of this window as the SLA gates read them, from the snapshot `s` of its
+    /// scalars.
+    fn gate_input(
+        &self,
+        s: &WindowScalarCounters,
+        offered_mib: f64,
+        dur_sec: f64,
+    ) -> WindowGateInput {
+        let dur = if dur_sec <= 0.0 { 1.0 } else { dur_sec };
+        #[expect(clippy::cast_precision_loss, reason = "byte count fits in f64")]
+        let achieved_mib = s.raw_bytes as f64 / dur / (1024.0 * 1024.0);
+        let freshness_samples = self.freshness_hist.snapshot().count;
+        WindowGateInput {
+            offered_mib,
+            achieved_mib,
+            ingest_requests: s.ingest_ok + s.ingest_err,
+            ingest_errors: s.ingest_err,
+            query_requests: s.query_ok + s.query_err,
+            query_errors: s.query_err,
+            query_offered: s.query_offered,
+            query_dropped: s.query_dropped,
+            freshness_samples,
+            freshness_scheduled: freshness_samples + s.freshness_err + s.freshness_skipped,
+            cross_tenant_leaks: s.cross_tenant_leaks,
+        }
+    }
 }
 
-struct ActiveWindow {
-    cur: RwLock<Arc<WindowCounters>>,
+/// The current ramp step or soak window and the current row of the per-minute time series.
+/// Between phases both are windows that nothing reads.
+struct ActiveWindows {
+    cur: Mutex<[Arc<WindowCounters>; 2]>,
 }
 
-impl ActiveWindow {
+impl ActiveWindows {
     fn new() -> Self {
         Self {
-            cur: RwLock::new(Arc::new(WindowCounters::new())),
+            cur: Mutex::new([
+                Arc::new(WindowCounters::new()),
+                Arc::new(WindowCounters::new()),
+            ]),
         }
     }
 
-    fn swap(&self, next: Arc<WindowCounters>) -> Arc<WindowCounters> {
-        let mut guard = self
-            .cur
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::replace(&mut *guard, next)
+    /// Both current windows. Events that belong together, such as a query offered and then
+    /// dropped, are recorded through one pair so that they land in the same windows.
+    fn current(&self) -> RecordingWindows {
+        let [phase, minute] = &*lock_unpoisoned(&self.cur);
+        RecordingWindows([Arc::clone(phase), Arc::clone(minute)])
     }
 
-    fn get(&self) -> Arc<WindowCounters> {
-        let guard = self
-            .cur
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(&guard)
+    /// Replaces the time series window and returns the one it replaced.
+    fn swap_minute(&self, next: Arc<WindowCounters>) -> Arc<WindowCounters> {
+        std::mem::replace(&mut lock_unpoisoned(&self.cur)[1], next)
+    }
+
+    /// Replaces both windows at once and returns the time series window it replaced.
+    fn swap_both(
+        &self,
+        phase: Arc<WindowCounters>,
+        minute: Arc<WindowCounters>,
+    ) -> Arc<WindowCounters> {
+        let mut cur = lock_unpoisoned(&self.cur);
+        cur[0] = phase;
+        std::mem::replace(&mut cur[1], minute)
+    }
+}
+
+/// Records each event into a ramp step or soak window and a time series row.
+struct RecordingWindows([Arc<WindowCounters>; 2]);
+
+impl RecordingWindows {
+    fn record_ingest(&self, rows: u64, raw_bytes: u64, dur_ms: f64, ok: bool) {
+        for w in &self.0 {
+            w.record_ingest(rows, raw_bytes, dur_ms, ok);
+        }
+    }
+
+    fn record_query_offered(&self) {
+        for w in &self.0 {
+            w.record_query_offered();
+        }
+    }
+
+    fn record_query_dropped(&self) {
+        for w in &self.0 {
+            w.record_query_dropped();
+        }
+    }
+
+    fn record_query(&self, spec: &QuerySpec, res: &QueryResult) {
+        for w in &self.0 {
+            w.record_query(spec, res);
+        }
+    }
+
+    fn record_freshness(&self, dur_ms: f64, ok: bool) {
+        for w in &self.0 {
+            w.record_freshness(dur_ms, ok);
+        }
+    }
+
+    fn record_freshness_skipped(&self, n: u64) {
+        for w in &self.0 {
+            w.record_freshness_skipped(n);
+        }
     }
 }
 
@@ -1155,13 +1359,13 @@ impl MetricsRegistry {
         let ep = &self.ingest[endpoint];
         {
             let mut c = lock_unpoisoned(&ep.counts);
-            if !ok {
+            if ok {
+                c.ok.add(phase, 1);
+                c.rows.add(phase, rows);
+                c.raw_bytes.add(phase, raw_bytes);
+            } else {
                 c.err.add(phase, 1);
-                return;
             }
-            c.ok.add(phase, 1);
-            c.rows.add(phase, rows);
-            c.raw_bytes.add(phase, raw_bytes);
         }
         if phase == "soak" {
             ep.hist_soak.observe(dur_ms);
@@ -1833,7 +2037,187 @@ struct QueryResult {
     rows: usize,
     cache_hit: bool,
     cross_tenant_leaks: u64,
-    err: Option<String>,
+    err: Option<ScenarioError>,
+}
+
+struct ScenarioError {
+    /// Grouping key for the error summary: the error class and its root cause, digits folded.
+    kind: String,
+    message: String,
+}
+
+impl ScenarioError {
+    fn from_reqwest(err: &reqwest::Error) -> Self {
+        let class = if err.is_timeout() {
+            "timeout"
+        } else if err.is_connect() {
+            "connect"
+        } else if err.is_body() {
+            "body"
+        } else if err.is_decode() {
+            "decode"
+        } else if err.is_request() {
+            "request"
+        } else {
+            "other"
+        };
+        Self {
+            kind: format!("{class}: {}", error_kind_text(&root_cause(err))),
+            message: error_chain(err),
+        }
+    }
+
+    fn from_status(status: &tonic::Status) -> Self {
+        let code = status.code();
+        let root = std::error::Error::source(status)
+            .map_or_else(|| status.message().to_string(), root_cause);
+        let mut message = format!("{code:?}: {}", status.message());
+        if let Some(source) = std::error::Error::source(status) {
+            let chain = error_chain(source);
+            if !message.contains(&chain) {
+                message.push_str(": ");
+                message.push_str(&chain);
+            }
+        }
+        Self {
+            kind: format!("{code:?}: {}", error_kind_text(&root)),
+            message,
+        }
+    }
+
+    fn http_status(code: u16, body: &str) -> Self {
+        Self {
+            kind: format!("HTTP {code}: {}", error_kind_text(body)),
+            message: format!("HTTP {code}: {body}"),
+        }
+    }
+
+    fn other(kind: &str, message: String) -> Self {
+        Self {
+            kind: kind.to_string(),
+            message,
+        }
+    }
+}
+
+/// The error's message followed by each source's message, so a transport error keeps its root
+/// cause, such as `operation timed out` or `connection closed before message completed`.
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(e) = source {
+        let msg = e.to_string();
+        if !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        source = e.source();
+    }
+    out
+}
+
+fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut cur = err;
+    while let Some(next) = cur.source() {
+        cur = next;
+    }
+    cur.to_string()
+}
+
+/// Folds each number, and each word of hex digits that contains a digit (such as each part of a
+/// UUID), to `N` and keeps the first 80 bytes, so errors that differ only in numbers or ids share
+/// one kind.
+fn error_kind_text(s: &str) -> String {
+    let is_word = |c: char| c.is_ascii_alphanumeric();
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if out.len() >= 80 {
+            break;
+        }
+        if !is_word(c) {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let end = rest.find(|c: char| !is_word(c)).unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(end);
+        rest = tail;
+        if word.contains(|c: char| c.is_ascii_digit())
+            && word.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            out.push('N');
+            continue;
+        }
+        let mut in_digits = false;
+        for c in word.chars() {
+            if c.is_ascii_digit() {
+                if !in_digits {
+                    out.push('N');
+                }
+                in_digits = true;
+            } else {
+                in_digits = false;
+                out.push(c);
+            }
+        }
+    }
+    out.truncate(out.floor_char_boundary(80));
+    out.trim().to_string()
+}
+
+fn truncate_chars(s: &str, max_bytes: usize) -> String {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Most distinct error kinds kept; later kinds count under `other`.
+const MAX_ERROR_KINDS: usize = 32;
+
+/// Run-wide error counts by kind, with the first and last time each kind was seen.
+struct ErrorKinds {
+    start: Instant,
+    kinds: Mutex<BTreeMap<String, ErrorKindSummary>>,
+}
+
+impl ErrorKinds {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            kinds: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Counts one error and returns its offset in seconds since the scenario started.
+    fn record(&self, err: &ScenarioError) -> f64 {
+        let mut kinds = lock_unpoisoned(&self.kinds);
+        let offset = round2(self.start.elapsed().as_secs_f64());
+        let kind = if kinds.len() >= MAX_ERROR_KINDS && !kinds.contains_key(&err.kind) {
+            "other".to_string()
+        } else {
+            err.kind.clone()
+        };
+        kinds
+            .entry(kind)
+            .and_modify(|k| {
+                k.count += 1;
+                k.last_offset_seconds = k.last_offset_seconds.max(offset);
+            })
+            .or_insert_with(|| ErrorKindSummary {
+                count: 1,
+                first_offset_seconds: offset,
+                last_offset_seconds: offset,
+                example: truncate_chars(&err.message, 300),
+            });
+        offset
+    }
+
+    fn snapshot(&self) -> BTreeMap<String, ErrorKindSummary> {
+        lock_unpoisoned(&self.kinds).clone()
+    }
 }
 
 async fn execute_sql(
@@ -1863,7 +2247,7 @@ async fn execute_sql(
                 rows: 0,
                 cache_hit: false,
                 cross_tenant_leaks: 0,
-                err: Some(err.to_string()),
+                err: Some(ScenarioError::from_reqwest(&err)),
             };
         }
     };
@@ -1884,26 +2268,19 @@ async fn execute_sql(
                 rows: 0,
                 cache_hit,
                 cross_tenant_leaks: 0,
-                err: Some(err.to_string()),
+                err: Some(ScenarioError::from_reqwest(&err)),
             };
         }
     };
     let dur = start.elapsed().as_secs_f64() * 1000.0;
     if !status.is_success() {
-        let mut msg = String::from_utf8_lossy(&body).trim().to_string();
-        if msg.len() > 200 {
-            let mut end = 200;
-            while end > 0 && !msg.is_char_boundary(end) {
-                end -= 1;
-            }
-            msg.truncate(end);
-        }
+        let msg = truncate_chars(String::from_utf8_lossy(&body).trim(), 200);
         return QueryResult {
             duration_ms: dur,
             rows: 0,
             cache_hit,
             cross_tenant_leaks: 0,
-            err: Some(format!("HTTP {}: {msg}", status.as_u16())),
+            err: Some(ScenarioError::http_status(status.as_u16(), &msg)),
         };
     }
     match serde_json::from_slice::<Vec<serde_json::Value>>(&body) {
@@ -1930,7 +2307,10 @@ async fn execute_sql(
             rows: 0,
             cache_hit,
             cross_tenant_leaks: 0,
-            err: Some(format!("decode SQL JSON: {err}")),
+            err: Some(ScenarioError::other(
+                "decode SQL JSON",
+                format!("decode SQL JSON: {err}"),
+            )),
         },
     }
 }
@@ -1965,15 +2345,6 @@ async fn run_benchmark(
         }
         channels.push(conns);
     }
-    let workers_per_endpoint = cfg.args.ingest_workers.max(1).div_ceil(endpoints.len());
-    let n_workers = workers_per_endpoint * endpoints.len();
-    if endpoints.len() > 1 {
-        eprintln!(
-            "ingest: {n_workers} workers, {workers_per_endpoint} per endpoint across {} endpoints, {n_conns} channels each",
-            endpoints.len()
-        );
-    }
-
     let sql_client = reqwest::Client::builder()
         .pool_max_idle_per_host(cfg.args.max_query_in_flight.max(1) * 2)
         .pool_idle_timeout(Duration::from_secs(60))
@@ -2009,8 +2380,11 @@ async fn run_benchmark(
         &endpoints,
     ));
 
+    let run_start = Instant::now();
     let work_cancel = Arc::new(CancelToken::new());
-    let active_win = Arc::new(ActiveWindow::new());
+    let windows = Arc::new(ActiveWindows::new());
+    let ingest_error_kinds = Arc::new(ErrorKinds::new(run_start));
+    let query_error_kinds = Arc::new(ErrorKinds::new(run_start));
     // Each endpoint gets its own limiter at an equal share of the offered rate, so a slower
     // endpoint's workers do not lose tokens to the others.
     #[expect(clippy::cast_precision_loss, reason = "endpoint count fits in f64")]
@@ -2028,94 +2402,62 @@ async fn run_benchmark(
             limiter.set_rate_mib(total_mib * endpoint_rate_share);
         }
     };
-    let frame_cursor = Arc::new(AtomicU64::new(0));
+    let current_offered_bits = Arc::new(AtomicU64::new(cfg.ramp_steps_mib[0].to_bits()));
     let total_ack_bytes = Arc::new(AtomicU64::new(0));
-    let logged_ingest_err = Arc::new(AtomicU64::new(0));
     let logged_query_err = Arc::new(AtomicU64::new(0));
     let logged_tenant_leak = Arc::new(AtomicU64::new(0));
     let tenant_pool = cfg.tenant_pool.clone().map(Arc::new);
 
     let mut worker_tasks = JoinSet::new();
 
-    // 1. Ingest worker pool replaying real corpus frames across pooled OTLP/gRPC channels.
+    // 1. Ingest worker pool replaying real corpus frames across pooled OTLP/gRPC channels. It
+    // grows at each ramp step so that the generator does not cap the offered rate.
     let auth_header = (!cfg.write_key.is_empty())
         .then(|| {
             MetadataValue::try_from(format!("Bearer {}", cfg.write_key))
                 .context("Invalid SPICE_WRITE_KEY metadata value")
         })
         .transpose()?;
-
-    for i in 0..n_workers {
-        let (endpoint_idx, conn_idx) = ingest_worker_slot(i, endpoints.len(), n_conns);
-        let ch = channels[endpoint_idx][conn_idx].clone();
-        let ring = Arc::clone(ring);
-        let limiter = Arc::clone(&limiters[endpoint_idx]);
-        let work_cancel = Arc::clone(&work_cancel);
-        let metrics = Arc::clone(&metrics);
-        let active_win = Arc::clone(&active_win);
-        let frame_cursor = Arc::clone(&frame_cursor);
-        let total_ack_bytes = Arc::clone(&total_ack_bytes);
-        let logged_ingest_err = Arc::clone(&logged_ingest_err);
-        let run_id = cfg.args.run_id.clone();
-        let auth_header = auth_header.clone();
-        let tenant_pool = tenant_pool.clone();
-
-        worker_tasks.spawn(async move {
-            let mut client = LogsServiceClient::new(ch)
-                .send_compressed(CompressionEncoding::Gzip)
-                .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
-            while !work_cancel.is_cancelled() {
-                let idx = frame_cursor.fetch_add(1, Ordering::Relaxed);
-                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
-                let frame = &ring.frames[(idx % ring.frames.len() as u64) as usize];
-                if !limiter.wait(&work_cancel, frame.raw_bytes).await {
-                    return;
-                }
-                let tenant = tenant_pool
-                    .as_deref()
-                    .map(|p| p.pick(idx, INGEST_TENANT_SALT));
-                let payload = clone_for_replay(frame, &run_id, now_unix_nanos(), tenant);
-                let mut req = tonic::Request::new(payload);
-                req.set_timeout(Duration::from_secs(30));
-                if let Some(ref auth) = auth_header {
-                    req.metadata_mut().insert("authorization", auth.clone());
-                }
-                let start = Instant::now();
-                let res = tokio::select! {
-                    () = work_cancel.cancelled() => return,
-                    r = client.export(req) => r,
-                };
-                let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
-                if work_cancel.is_cancelled() {
-                    return;
-                }
-                let phase = metrics.phase();
-                let ok = match res {
-                    Ok(_) => {
-                        total_ack_bytes.fetch_add(frame.raw_bytes, Ordering::Relaxed);
-                        true
-                    }
-                    Err(err) => {
-                        if logged_ingest_err.fetch_add(1, Ordering::Relaxed) < 5 {
-                            eprintln!("warn: ingest export error: {err}");
-                        }
-                        false
-                    }
-                };
-                metrics.record_ingest(endpoint_idx, phase, frame.rows, frame.raw_bytes, dur_ms, ok);
-                active_win
-                    .get()
-                    .record_ingest(frame.rows, frame.raw_bytes, dur_ms, ok);
-            }
-        });
-    }
+    #[expect(clippy::cast_precision_loss, reason = "ring sizes fit in f64")]
+    let frame_mib =
+        ring.total_raw_bytes as f64 / ring.frames.len().max(1) as f64 / (1024.0 * 1024.0);
+    let mut pool = IngestPool {
+        channels: channels.clone(),
+        n_conns,
+        ring: Arc::clone(ring),
+        limiters: limiters.clone(),
+        work_cancel: Arc::clone(&work_cancel),
+        metrics: Arc::clone(&metrics),
+        windows: Arc::clone(&windows),
+        error_kinds: Arc::clone(&ingest_error_kinds),
+        frame_cursor: Arc::new(AtomicU64::new(0)),
+        total_ack_bytes: Arc::clone(&total_ack_bytes),
+        logged_errors: Arc::new(AtomicU64::new(0)),
+        run_id: cfg.args.run_id.clone(),
+        backfill_hours: cfg.args.backfill_hours,
+        ingest_time_shift_hours: cfg.args.ingest_time_shift_hours,
+        auth_header: auth_header.clone(),
+        tenant_pool: tenant_pool.clone(),
+        workers: 0,
+    };
+    let workers_for_rate = |mib: f64| {
+        ingest_workers_for_rate(
+            cfg.args.ingest_workers,
+            endpoints.len(),
+            mib,
+            frame_mib,
+            cfg.args.max_ingest_p99_ms,
+        )
+    };
+    let worker_count = Arc::new(AtomicUsize::new(0));
 
     // 2. Concurrent log-analytics SQL query loop (open-loop ticker, bounded in-flight semaphore).
     if cfg.args.query_qps > 0.0 {
         let work_cancel = Arc::clone(&work_cancel);
         let ring = Arc::clone(ring);
         let metrics = Arc::clone(&metrics);
-        let active_win = Arc::clone(&active_win);
+        let windows = Arc::clone(&windows);
+        let query_error_kinds = Arc::clone(&query_error_kinds);
         let sql_client = sql_client.clone();
         let http_endpoint = cfg.args.http_endpoint.clone();
         let read_key = cfg.read_key.clone();
@@ -2139,8 +2481,8 @@ async fn run_benchmark(
                     () = work_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         while in_flight.try_join_next().is_some() {}
-                        let w = active_win.get();
-                        w.record_query_offered();
+                        let tick_windows = windows.current();
+                        tick_windows.record_query_offered();
                         if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                             let (spec, seq) = picker.next();
                             let chosen_tenant = tenant_pool
@@ -2152,19 +2494,21 @@ async fn run_benchmark(
                             let sql = match build_scenario_sql(&spec, seq, &ring, scope) {
                                 Ok(s) => s,
                                 Err(err) => {
+                                    let err = ScenarioError::other("query build", err.to_string());
+                                    query_error_kinds.record(&err);
                                     if logged_query_err.fetch_add(1, Ordering::Relaxed) < 5 {
-                                        eprintln!("warn: query {} build error: {err}", spec.name);
+                                        eprintln!("warn: query {} build error: {}", spec.name, err.message);
                                     }
                                     let res = QueryResult {
                                         duration_ms: 0.0,
                                         rows: 0,
                                         cache_hit: false,
                                         cross_tenant_leaks: 0,
-                                        err: Some(err.to_string()),
+                                        err: Some(err),
                                     };
                                     let phase = metrics.phase();
                                     metrics.record_query(phase, spec.family, &res);
-                                    active_win.get().record_query(&spec, &res);
+                                    tick_windows.record_query(&spec, &res);
                                     drop(permit);
                                     continue;
                                 }
@@ -2174,7 +2518,8 @@ async fn run_benchmark(
                             let read_key = read_key.clone();
                             let work_cancel = Arc::clone(&work_cancel);
                             let metrics = Arc::clone(&metrics);
-                            let active_win = Arc::clone(&active_win);
+                            let windows = Arc::clone(&windows);
+                            let query_error_kinds = Arc::clone(&query_error_kinds);
                             let logged_query_err = Arc::clone(&logged_query_err);
                             let logged_tenant_leak = Arc::clone(&logged_tenant_leak);
                             in_flight.spawn(async move {
@@ -2193,10 +2538,14 @@ async fn run_benchmark(
                                     return;
                                 }
                                 let phase = metrics.phase();
-                                if let Some(ref err) = res.err
-                                    && logged_query_err.fetch_add(1, Ordering::Relaxed) < 5
-                                {
-                                    eprintln!("warn: query {} error: {err}", spec.name);
+                                if let Some(ref err) = res.err {
+                                    let offset = query_error_kinds.record(err);
+                                    if logged_query_err.fetch_add(1, Ordering::Relaxed) < 5 {
+                                        eprintln!(
+                                            "warn: query {} error at {offset:.1}s after {:.0} ms: {}",
+                                            spec.name, res.duration_ms, err.message
+                                        );
+                                    }
                                 }
                                 if res.cross_tenant_leaks > 0
                                     && logged_tenant_leak.fetch_add(1, Ordering::Relaxed) < 5
@@ -2209,12 +2558,12 @@ async fn run_benchmark(
                                     );
                                 }
                                 metrics.record_query(phase, spec.family, &res);
-                                active_win.get().record_query(&spec, &res);
+                                windows.current().record_query(&spec, &res);
                             });
                         } else {
                             let phase = metrics.phase();
                             metrics.record_query_dropped(phase);
-                            w.record_query_dropped();
+                            tick_windows.record_query_dropped();
                         }
                     }
                 }
@@ -2223,14 +2572,16 @@ async fn run_benchmark(
         });
     }
 
-    // 3. End-to-end freshness probe loop (write unique sentinel -> poll SQL until visible).
+    // 3. End-to-end freshness probe loop (write unique sentinel -> poll SQL until visible). Probes
+    // start on a fixed schedule. Scheduled times that pass while a failed probe runs count as
+    // skipped; a probe that becomes visible late only delays the schedule.
     if cfg.args.freshness_interval_seconds > 0 {
         let ch = channels[0][0].clone();
         let sql_client = sql_client.clone();
         let cfg_clone = cfg.clone();
         let work_cancel = Arc::clone(&work_cancel);
         let metrics = Arc::clone(&metrics);
-        let active_win = Arc::clone(&active_win);
+        let windows = Arc::clone(&windows);
         let auth_header = auth_header.clone();
 
         worker_tasks.spawn(async move {
@@ -2238,9 +2589,15 @@ async fn run_benchmark(
                 .send_compressed(CompressionEncoding::Gzip)
                 .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
             let interval = Duration::from_secs(cfg_clone.args.freshness_interval_seconds);
+            let schedule_start = Instant::now();
+            let mut tick: u32 = 1;
             let mut probe_seq = 0u64;
             loop {
-                if !work_cancel.sleep(interval).await {
+                let due = schedule_start + interval.saturating_mul(tick);
+                if !work_cancel
+                    .sleep(due.saturating_duration_since(Instant::now()))
+                    .await
+                {
                     return;
                 }
                 probe_seq += 1;
@@ -2258,14 +2615,20 @@ async fn run_benchmark(
                 }
                 let phase = metrics.phase();
                 metrics.record_freshness(phase, dur_ms, ok);
-                active_win.get().record_freshness(dur_ms, ok);
+                let probe_windows = windows.current();
+                probe_windows.record_freshness(dur_ms, ok);
+                let (skipped, next_tick) =
+                    freshness_schedule_after(tick, schedule_start.elapsed(), interval, ok);
+                if skipped > 0 {
+                    probe_windows.record_freshness_skipped(u64::from(skipped));
+                }
+                tick = next_tick;
             }
         });
     }
 
     // 4. Periodic OTLP/HTTP metrics pusher (every 15s, keeping Grafana live during the run).
     let push_cancel = Arc::new(CancelToken::new());
-    let current_offered_bits = Arc::new(AtomicU64::new(cfg.ramp_steps_mib[0].to_bits()));
     let push_task = if cfg.args.otel_metrics_endpoint.is_empty() {
         None
     } else {
@@ -2300,6 +2663,45 @@ async fn run_benchmark(
         }))
     };
 
+    // 5. Per-minute time series, also cut at every ramp step and soak boundary.
+    let series = Arc::new(Timeseries::open(&timeseries_path(&cfg.args), run_start));
+    let series_cancel = Arc::new(CancelToken::new());
+    let series_task = {
+        let series = Arc::clone(&series);
+        let series_cancel = Arc::clone(&series_cancel);
+        let windows = Arc::clone(&windows);
+        let metrics = Arc::clone(&metrics);
+        let current_offered_bits = Arc::clone(&current_offered_bits);
+        let worker_count = Arc::clone(&worker_count);
+        tokio::spawn(async move {
+            while series_cancel.sleep(Duration::from_secs(1)).await {
+                series.tick(
+                    &windows,
+                    Instant::now(),
+                    metrics.phase(),
+                    f64::from_bits(current_offered_bits.load(Ordering::Relaxed)),
+                    worker_count.load(Ordering::Relaxed),
+                );
+            }
+        })
+    };
+    // A ramp step or soak window starts once its rate and workers are set and stops before it is
+    // read, so events completing while a step is judged and the next one is set up count nowhere.
+    let begin_phase = |planned: Duration| {
+        let win = Arc::new(WindowCounters::new());
+        series.begin(&windows, Arc::clone(&win), planned);
+        (win, Instant::now())
+    };
+    let end_phase = |pool: &IngestPool, phase_start: Instant| {
+        let ended = series.end(
+            &windows,
+            metrics.phase(),
+            f64::from_bits(current_offered_bits.load(Ordering::Relaxed)),
+            pool.workers,
+        );
+        ended.saturating_duration_since(phase_start).as_secs_f64()
+    };
+
     // Phase 1: Adaptive ramp (find highest SLA-passing step).
     metrics.set_phase("ramp");
     let mut ramp_steps = Vec::new();
@@ -2310,25 +2712,27 @@ async fn run_benchmark(
     let mut final_win: Option<Arc<WindowCounters>> = None;
     let mut final_dur_sec = 0.0;
     let mut final_offered = cfg.ramp_steps_mib[0];
+    let mut soak_start_offset_seconds = None;
 
     for (i, &step_mib) in cfg.ramp_steps_mib.iter().enumerate() {
+        pool.grow_to(workers_for_rate(step_mib), &mut worker_tasks);
+        worker_count.store(pool.workers, Ordering::Relaxed);
         current_offered_bits.store(step_mib.to_bits(), Ordering::Relaxed);
         set_offered_rate(step_mib);
-        let step_win = Arc::new(WindowCounters::new());
-        active_win.swap(Arc::clone(&step_win));
-        let step_start = Instant::now();
+        let (step_win, step_start) = begin_phase(Duration::from_secs(cfg.args.ramp_step_seconds));
 
         eprintln!(
-            "[ramp step {}/{}] offering {step_mib:.1} MiB/s raw for {}s",
+            "[ramp step {}/{}] offering {step_mib:.1} MiB/s raw for {}s with {} ingest workers",
             i + 1,
             cfg.ramp_steps_mib.len(),
-            cfg.args.ramp_step_seconds
+            cfg.args.ramp_step_seconds,
+            pool.workers
         );
         let step_completed = cancel
             .sleep(Duration::from_secs(cfg.args.ramp_step_seconds))
             .await;
-        let dur_sec = step_start.elapsed().as_secs_f64();
-        let res = evaluate_step_sla(cfg, i, step_mib, dur_sec, &step_win);
+        let dur_sec = end_phase(&pool, step_start);
+        let res = evaluate_step_sla(cfg, i, step_mib, dur_sec, &step_win, pool.workers);
         metrics.update_rates(step_mib, res.achieved_mib_per_sec, false);
         if !step_completed {
             cancelled = true;
@@ -2346,12 +2750,21 @@ async fn run_benchmark(
             break;
         }
         eprintln!(
-            "[ramp step {}] achieved={:.2} MiB/s ({:.1} GB/day/unit) in_err={} q_err={} passed={} {}",
+            "[ramp step {}] achieved={:.2} MiB/s ({:.1} GB/day/unit) in_err={} stall={:.0}s q_err={} q_drop={} workers={} util={:.2}{} passed={} {}",
             res.step,
             res.achieved_mib_per_sec,
             res.tb_per_day_per_unit * 1000.0,
             res.ingest_errors,
+            res.ingest_stall_seconds,
             res.query_errors,
+            res.query_dropped,
+            res.ingest_workers,
+            res.ingest_worker_utilization,
+            if res.generator_saturated {
+                " (generator saturated)"
+            } else {
+                ""
+            },
             res.passed,
             res.breach_reason
         );
@@ -2370,31 +2783,33 @@ async fn run_benchmark(
         metrics.set_phase("soak");
         current_offered_bits.store(last_passing_rate.to_bits(), Ordering::Relaxed);
         set_offered_rate(last_passing_rate);
-        let soak_win = Arc::new(WindowCounters::new());
-        active_win.swap(Arc::clone(&soak_win));
-        let soak_start = Instant::now();
+        let (soak_win, soak_start) = begin_phase(Duration::from_secs(cfg.args.soak_seconds));
+        soak_start_offset_seconds = Some(round2(
+            soak_start
+                .saturating_duration_since(run_start)
+                .as_secs_f64(),
+        ));
         eprintln!(
             "[soak] holding {last_passing_rate:.1} MiB/s raw for {}s",
             cfg.args.soak_seconds
         );
-        if !cancel
+        let soak_completed = cancel
             .sleep(Duration::from_secs(cfg.args.soak_seconds))
-            .await
-        {
+            .await;
+        final_dur_sec = end_phase(&pool, soak_start);
+        if !soak_completed {
             cancelled = true;
             cancelled_phase = "soak".to_string();
-            eprintln!(
-                "[soak] cancelled after {:.1}s; flushing partial metrics",
-                soak_start.elapsed().as_secs_f64()
-            );
+            eprintln!("[soak] cancelled after {final_dur_sec:.1}s; flushing partial metrics");
         }
         final_win = Some(soak_win);
-        final_dur_sec = soak_start.elapsed().as_secs_f64();
         final_offered = last_passing_rate;
     }
 
     work_cancel.cancel();
     while worker_tasks.join_next().await.is_some() {}
+    series_cancel.cancel();
+    let _ = series_task.await;
 
     let soak_win = final_win.unwrap_or_else(|| Arc::new(WindowCounters::new()));
     let soak_dur_sec = if final_dur_sec <= 0.0 {
@@ -2462,7 +2877,15 @@ async fn run_benchmark(
         );
     }
 
-    let f_snap = soak_win.freshness_hist.snapshot();
+    let soak_gate = soak_win.gate_input(&s, final_offered, soak_dur_sec);
+    let mut soak_breaches = Vec::new();
+    if cancelled {
+        soak_breaches.push(format!("run cancelled during the {cancelled_phase}"));
+    }
+    soak_breaches.extend(load_gate_breaches(&cfg.args, &soak_gate));
+    // A leak fails the ramp step it happens in, so the soak can run clean after one.
+    soak_breaches.extend(cross_tenant_breach(metrics.total_cross_tenant_leaks()));
+    let soak_utilization = worker_utilization(s.ingest_busy_ms, pool.workers, soak_dur_sec);
     #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
     let soak_rows_per_sec = round2(s.rows as f64 / soak_dur_sec);
     #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
@@ -2472,8 +2895,11 @@ async fn run_benchmark(
         || (String::new(), String::new()),
         |p| (p.column.clone(), p.distribution.as_str().to_string()),
     );
+    let workers_per_endpoint = pool.workers / endpoints.len();
 
     Ok(Headline {
+        schema_version: SUMMARY_SCHEMA_VERSION,
+        ingest_latency_includes_failed: true,
         run_id: cfg.args.run_id.clone(),
         profile: cfg.args.profile.clone(),
         cancelled,
@@ -2499,21 +2925,40 @@ async fn run_benchmark(
         soak_rows: s.rows,
         soak_raw_bytes: s.raw_bytes,
         soak_rows_per_second: soak_rows_per_sec,
+        soak_start_offset_seconds,
         ingest_p99_ms: soak_win.ingest_hist.percentile(0.99),
+        ingest_p999_ms: soak_win.ingest_hist.percentile(0.999),
         ingest_errors: s.ingest_err,
         ingest_requests: s.ingest_ok + s.ingest_err,
+        ingest_stall_seconds: round2(s.ingest_stall_ms / 1000.0),
+        ingest_stall_ratio: if s.ingest_busy_ms > 0.0 {
+            round4(s.ingest_stall_ms / s.ingest_busy_ms)
+        } else {
+            0.0
+        },
+        ingest_workers: pool.workers,
+        ingest_worker_utilization: soak_utilization,
+        generator_saturated: soak_utilization >= GENERATOR_SATURATED_UTILIZATION,
         query_requests: s.query_ok + s.query_err,
         query_offered: s.query_offered,
         query_dropped: s.query_dropped,
+        query_drop_ratio: soak_gate.query_drop_ratio().map(round4),
         query_achieved_qps,
         query_p99_ms: soak_win.query_hist.percentile(0.99),
         query_errors: s.query_err,
         query_cache_hits: s.query_cache_hit,
-        freshness_samples: f_snap.count,
+        freshness_samples: soak_gate.freshness_samples,
         freshness_errors: s.freshness_err,
+        freshness_skipped: s.freshness_skipped,
+        freshness_scheduled: soak_gate.freshness_scheduled,
+        freshness_coverage: soak_gate.freshness_coverage().map(round4),
         freshness_p99_ms: soak_win.freshness_hist.percentile(0.99),
+        soak_passed: soak_breaches.is_empty(),
+        soak_breach_reason: soak_breaches.join("; "),
         ramp_ceiling_reached: any_passed,
         ramp_steps,
+        ingest_error_kinds: ingest_error_kinds.snapshot(),
+        query_error_kinds: query_error_kinds.snapshot(),
         families,
         queries,
         endpoints: metrics
@@ -2534,10 +2979,279 @@ async fn run_benchmark(
     })
 }
 
+/// Replays corpus frames to the flight endpoints, one worker per in-flight Export.
+struct IngestPool {
+    channels: Vec<Vec<Channel>>,
+    n_conns: usize,
+    ring: Arc<ScenarioCorpusRing>,
+    limiters: Vec<Arc<ByteRateLimiter>>,
+    work_cancel: Arc<CancelToken>,
+    metrics: Arc<MetricsRegistry>,
+    windows: Arc<ActiveWindows>,
+    error_kinds: Arc<ErrorKinds>,
+    frame_cursor: Arc<AtomicU64>,
+    total_ack_bytes: Arc<AtomicU64>,
+    logged_errors: Arc<AtomicU64>,
+    run_id: String,
+    backfill_hours: u64,
+    ingest_time_shift_hours: i64,
+    auth_header: Option<MetadataValue<tonic::metadata::Ascii>>,
+    tenant_pool: Option<Arc<TenantPool>>,
+    workers: usize,
+}
+
+impl IngestPool {
+    /// Starts workers until the pool holds `target`. Worker `i` goes to the endpoint and
+    /// channel `ingest_worker_slot` gives, so a `target` that is a multiple of the endpoint
+    /// count keeps every endpoint at the same worker count.
+    fn grow_to(&mut self, target: usize, tasks: &mut JoinSet<()>) {
+        while self.workers < target {
+            self.spawn_worker(self.workers, tasks);
+            self.workers += 1;
+        }
+    }
+
+    fn spawn_worker(&self, i: usize, tasks: &mut JoinSet<()>) {
+        let (endpoint_idx, conn_idx) = ingest_worker_slot(i, self.channels.len(), self.n_conns);
+        let ch = self.channels[endpoint_idx][conn_idx].clone();
+        let ring = Arc::clone(&self.ring);
+        let limiter = Arc::clone(&self.limiters[endpoint_idx]);
+        let work_cancel = Arc::clone(&self.work_cancel);
+        let metrics = Arc::clone(&self.metrics);
+        let windows = Arc::clone(&self.windows);
+        let error_kinds = Arc::clone(&self.error_kinds);
+        let frame_cursor = Arc::clone(&self.frame_cursor);
+        let total_ack_bytes = Arc::clone(&self.total_ack_bytes);
+        let logged_errors = Arc::clone(&self.logged_errors);
+        let run_id = self.run_id.clone();
+        let backfill_hours = self.backfill_hours;
+        let ingest_time_shift_hours = self.ingest_time_shift_hours;
+        let auth_header = self.auth_header.clone();
+        let tenant_pool = self.tenant_pool.clone();
+
+        tasks.spawn(async move {
+            let mut client = LogsServiceClient::new(ch)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
+            while !work_cancel.is_cancelled() {
+                let idx = frame_cursor.fetch_add(1, Ordering::Relaxed);
+                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+                let frame = &ring.frames[(idx % ring.frames.len() as u64) as usize];
+                if !limiter.wait(&work_cancel, frame.raw_bytes).await {
+                    return;
+                }
+                let tenant = tenant_pool
+                    .as_deref()
+                    .map(|p| p.pick(idx, INGEST_TENANT_SALT));
+                let base_ns = ingest_timestamp_ns(
+                    now_unix_nanos(),
+                    idx,
+                    backfill_hours,
+                    ingest_time_shift_hours,
+                );
+                let payload = clone_for_replay(frame, &run_id, base_ns, tenant);
+                let mut req = tonic::Request::new(payload);
+                req.set_timeout(Duration::from_secs(30));
+                if let Some(ref auth) = auth_header {
+                    req.metadata_mut().insert("authorization", auth.clone());
+                }
+                let start = Instant::now();
+                let res = tokio::select! {
+                    () = work_cancel.cancelled() => return,
+                    r = client.export(req) => r,
+                };
+                let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
+                if work_cancel.is_cancelled() {
+                    return;
+                }
+                let phase = metrics.phase();
+                let ok = match res {
+                    Ok(_) => {
+                        total_ack_bytes.fetch_add(frame.raw_bytes, Ordering::Relaxed);
+                        true
+                    }
+                    Err(status) => {
+                        let err = ScenarioError::from_status(&status);
+                        let offset = error_kinds.record(&err);
+                        if logged_errors.fetch_add(1, Ordering::Relaxed) < 5 {
+                            eprintln!(
+                                "warn: ingest export error at {offset:.1}s after {dur_ms:.0} ms: {}",
+                                err.message
+                            );
+                        }
+                        false
+                    }
+                };
+                metrics.record_ingest(endpoint_idx, phase, frame.rows, frame.raw_bytes, dur_ms, ok);
+                windows
+                    .current()
+                    .record_ingest(frame.rows, frame.raw_bytes, dur_ms, ok);
+            }
+        });
+    }
+}
+
+/// The first timestamp of frame `idx`: `now_ns` shifted by `shift_hours`, then moved back by
+/// fewer than `backfill_hours` whole hours, picked by a hash of `idx` so that the hour does not
+/// follow the frame's place in the corpus ring.
+fn ingest_timestamp_ns(now_ns: u64, idx: u64, backfill_hours: u64, shift_hours: i64) -> u64 {
+    const HOUR_NS: u64 = 3_600_000_000_000;
+    let shift = shift_hours.unsigned_abs().saturating_mul(HOUR_NS);
+    let shifted = if shift_hours < 0 {
+        now_ns.saturating_sub(shift)
+    } else {
+        now_ns.saturating_add(shift)
+    };
+    shifted.saturating_sub((splitmix64(idx) % backfill_hours.max(1)).saturating_mul(HOUR_NS))
+}
+
+/// Ingest workers to run at `offered_mib`: enough that, holding one `frame_mib` Export each for
+/// `latency_budget_ms`, they still offer the whole rate. At least `floor`, at most
+/// `MAX_INGEST_WORKERS` unless `floor` asks for more, rounded up to a multiple of `n_endpoints`.
+fn ingest_workers_for_rate(
+    floor: usize,
+    n_endpoints: usize,
+    offered_mib: f64,
+    frame_mib: f64,
+    latency_budget_ms: f64,
+) -> usize {
+    let n_endpoints = n_endpoints.max(1);
+    let needed = offered_mib * (latency_budget_ms / 1000.0) / frame_mib;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "clamped to MAX_INGEST_WORKERS before the cast"
+    )]
+    let needed = if needed.is_finite() && needed > 0.0 {
+        needed.ceil().min(MAX_INGEST_WORKERS as f64) as usize
+    } else {
+        0
+    };
+    floor.max(needed).max(1).div_ceil(n_endpoints) * n_endpoints
+}
+
+/// Share of `workers × dur_sec` worker-seconds that `busy_ms` covers, at most 1.
+fn worker_utilization(busy_ms: f64, workers: usize, dur_sec: f64) -> f64 {
+    if workers == 0 || dur_sec <= 0.0 {
+        return 0.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "worker count fits in f64")]
+    let capacity_ms = workers as f64 * dur_sec * 1000.0;
+    round4((busy_ms / capacity_ms).min(1.0))
+}
+
+/// For the freshness probe scheduled at `tick` that ended `elapsed` after the schedule started:
+/// the later scheduled times it overran, which count as skipped only when the probe failed, and
+/// the next tick to probe at.
+fn freshness_schedule_after(
+    tick: u32,
+    elapsed: Duration,
+    interval: Duration,
+    ok: bool,
+) -> (u32, u32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "elapsed schedule ticks fit in u32"
+    )]
+    let passed = (elapsed.as_secs_f64() / interval.as_secs_f64()) as u32;
+    let overran = passed.saturating_sub(tick);
+    (if ok { 0 } else { overran }, passed.max(tick) + 1)
+}
+
 /// Maps ingest worker `i` to `(endpoint, channel)` so that every endpoint gets the same number
 /// of workers and each endpoint's workers spread over its channels.
 fn ingest_worker_slot(i: usize, n_endpoints: usize, n_conns: usize) -> (usize, usize) {
     (i % n_endpoints, (i / n_endpoints) % n_conns)
+}
+
+/// Load and SLA numbers of one ramp step or the soak, as the gates read them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct WindowGateInput {
+    offered_mib: f64,
+    achieved_mib: f64,
+    ingest_requests: u64,
+    ingest_errors: u64,
+    query_requests: u64,
+    query_errors: u64,
+    query_offered: u64,
+    query_dropped: u64,
+    freshness_samples: u64,
+    freshness_scheduled: u64,
+    cross_tenant_leaks: u64,
+}
+
+impl WindowGateInput {
+    fn ingest_error_ratio(&self) -> f64 {
+        if self.ingest_requests == 0 {
+            return 0.0;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "request counts fit in f64")]
+        let ratio = self.ingest_errors as f64 / self.ingest_requests as f64;
+        ratio
+    }
+
+    fn query_drop_ratio(&self) -> Option<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "query counts fit in f64")]
+        (self.query_offered > 0).then(|| self.query_dropped as f64 / self.query_offered as f64)
+    }
+
+    fn freshness_coverage(&self) -> Option<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "probe counts fit in f64")]
+        (self.freshness_scheduled > 0)
+            .then(|| self.freshness_samples as f64 / self.freshness_scheduled as f64)
+    }
+}
+
+/// Breaches of the load gates that ramp steps and the soak share.
+fn load_gate_breaches(args: &ScenarioArgs, w: &WindowGateInput) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if w.ingest_requests == 0 {
+        reasons.push("zero ingest requests completed".to_string());
+    }
+    let err_ratio = w.ingest_error_ratio();
+    if err_ratio > args.max_ingest_error_ratio {
+        reasons.push(format!(
+            "ingest error ratio {err_ratio:.4} > {:.4}",
+            args.max_ingest_error_ratio
+        ));
+    }
+    if w.achieved_mib < w.offered_mib * args.min_achieved_ratio {
+        reasons.push(format!(
+            "achieved {:.2} MiB/s < {:.0}% of {:.2} MiB/s offered",
+            w.achieved_mib,
+            args.min_achieved_ratio * 100.0,
+            w.offered_mib
+        ));
+    }
+    if w.query_requests > 0 && w.query_errors == w.query_requests {
+        reasons.push(format!(
+            "no SQL query succeeded ({} failed)",
+            w.query_errors
+        ));
+    }
+    if let Some(ratio) = w.query_drop_ratio()
+        && ratio > args.max_query_drop_ratio
+    {
+        reasons.push(format!(
+            "query drop ratio {ratio:.4} > {:.4} ({} of {} offered)",
+            args.max_query_drop_ratio, w.query_dropped, w.query_offered
+        ));
+    }
+    if let Some(coverage) = w.freshness_coverage()
+        && coverage < args.min_freshness_coverage
+    {
+        reasons.push(format!(
+            "freshness coverage {coverage:.4} < {:.2} ({} of {} probes visible)",
+            args.min_freshness_coverage, w.freshness_samples, w.freshness_scheduled
+        ));
+    }
+    reasons
+}
+
+fn cross_tenant_breach(leaks: u64) -> Option<String> {
+    (leaks > 0).then(|| format!("cross-tenant leaks detected: {leaks}"))
 }
 
 fn evaluate_step_sla(
@@ -2546,42 +3260,18 @@ fn evaluate_step_sla(
     offered: f64,
     dur_sec: f64,
     win: &WindowCounters,
+    workers: usize,
 ) -> RampStepResult {
     let s = win.scalars();
-    let dur = if dur_sec <= 0.0 { 1.0 } else { dur_sec };
-    #[expect(clippy::cast_precision_loss, reason = "byte count fits in f64")]
-    let raw_bps = s.raw_bytes as f64 / dur;
-    let achieved_mib = raw_bps / (1024.0 * 1024.0);
+    let gate = win.gate_input(&s, offered, dur_sec);
+    let raw_bps = gate.achieved_mib * 1024.0 * 1024.0;
     let units = cfg.args.units.max(1e-6);
     let tb_per_day = (raw_bps * 86_400.0) / 1e12 / units;
     let in_p99 = win.ingest_hist.percentile(0.99);
     let q_p99 = win.query_hist.percentile(0.99);
     let f_p99 = win.freshness_hist.percentile(0.99);
 
-    let total_in = s.ingest_ok + s.ingest_err;
-    #[expect(clippy::cast_precision_loss, reason = "request counts fit in f64")]
-    let err_ratio = if total_in > 0 {
-        s.ingest_err as f64 / total_in as f64
-    } else {
-        0.0
-    };
-
-    let mut reasons = Vec::new();
-    if total_in == 0 {
-        reasons.push("zero ingest requests completed".to_string());
-    }
-    if err_ratio > cfg.args.max_ingest_error_ratio {
-        reasons.push(format!(
-            "ingest error ratio {err_ratio:.4} > {:.4}",
-            cfg.args.max_ingest_error_ratio
-        ));
-    }
-    if achieved_mib < offered * cfg.args.min_achieved_ratio {
-        reasons.push(format!(
-            "achieved {achieved_mib:.2} MiB/s < {:.0}% of {offered:.2} MiB/s offered",
-            cfg.args.min_achieved_ratio * 100.0
-        ));
-    }
+    let mut reasons = load_gate_breaches(&cfg.args, &gate);
     if let Some(p) = in_p99
         && p > cfg.args.max_ingest_p99_ms
     {
@@ -2606,29 +3296,222 @@ fn evaluate_step_sla(
             cfg.args.max_freshness_p99_ms
         ));
     }
-    if s.cross_tenant_leaks > 0 {
-        reasons.push(format!(
-            "cross-tenant leaks detected: {}",
-            s.cross_tenant_leaks
-        ));
-    }
+    reasons.extend(cross_tenant_breach(s.cross_tenant_leaks));
+    let utilization = worker_utilization(s.ingest_busy_ms, workers, dur_sec);
 
     RampStepResult {
         step: step_idx + 1,
         offered_mib_per_sec: round2(offered),
-        achieved_mib_per_sec: round2(achieved_mib),
+        achieved_mib_per_sec: round2(gate.achieved_mib),
         tb_per_day_per_unit: round4(tb_per_day),
         tb_per_day_total: round4(tb_per_day * units),
-        ingest_requests: total_in,
+        ingest_requests: gate.ingest_requests,
         ingest_errors: s.ingest_err,
         ingest_p99_ms: in_p99,
+        ingest_p999_ms: win.ingest_hist.percentile(0.999),
+        ingest_stall_seconds: round2(s.ingest_stall_ms / 1000.0),
+        ingest_workers: workers,
+        ingest_worker_utilization: utilization,
+        generator_saturated: utilization >= GENERATOR_SATURATED_UTILIZATION,
         query_requests: s.query_ok + s.query_err,
         query_errors: s.query_err,
+        query_offered: s.query_offered,
+        query_dropped: s.query_dropped,
         query_p99_ms: q_p99,
         freshness_p99_ms: f_p99,
+        freshness_scheduled: gate.freshness_scheduled,
+        freshness_coverage: gate.freshness_coverage().map(round4),
         cross_tenant_leaks: s.cross_tenant_leaks,
         passed: reasons.is_empty(),
         breach_reason: reasons.join("; "),
+    }
+}
+
+/// `--timeseries-path`, or `timeseries.jsonl` beside `--summary-path`; empty when both are.
+fn timeseries_path(args: &ScenarioArgs) -> PathBuf {
+    if !args.timeseries_path.as_os_str().is_empty() {
+        return args.timeseries_path.clone();
+    }
+    if args.summary_path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    args.summary_path
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf)
+        .join("timeseries.jsonl")
+}
+
+/// One row of the time series: the numbers of one minute, or of the part of a minute before a
+/// ramp step or soak boundary. Offsets are seconds since the scenario started.
+#[derive(Debug, Serialize)]
+struct TimeseriesRow {
+    start_offset_seconds: f64,
+    duration_seconds: f64,
+    phase: &'static str,
+    offered_mib_per_sec: f64,
+    achieved_mib_per_sec: f64,
+    ingest_requests: u64,
+    ingest_errors: u64,
+    ingest_stall_seconds: f64,
+    ingest_p99_ms: Option<f64>,
+    ingest_workers: usize,
+    ingest_worker_utilization: f64,
+    query_offered: u64,
+    query_dropped: u64,
+    query_errors: u64,
+    query_p99_ms: Option<f64>,
+    freshness_samples: u64,
+    freshness_errors: u64,
+    freshness_skipped: u64,
+    freshness_p99_ms: Option<f64>,
+}
+
+/// Appends one JSON line per time series row and flushes it, so a run that dies keeps the rows
+/// written before.
+struct Timeseries {
+    run_start: Instant,
+    state: Mutex<TimeseriesState>,
+}
+
+struct TimeseriesState {
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    /// The start of the current row and the planned end of its phase; none between phases.
+    row: Option<(Instant, Instant)>,
+}
+
+impl Timeseries {
+    fn open(path: &Path, run_start: Instant) -> Self {
+        let out = if path.as_os_str().is_empty() {
+            None
+        } else {
+            let opened = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::File::create(path));
+            match opened {
+                Ok(file) => Some(std::io::BufWriter::new(file)),
+                Err(err) => {
+                    eprintln!("warn: time series disabled: {}: {err}", path.display());
+                    None
+                }
+            }
+        };
+        Self {
+            run_start,
+            state: Mutex::new(TimeseriesState { out, row: None }),
+        }
+    }
+
+    /// Starts a ramp step or soak that should last `planned`: `phase_win` and a new row start
+    /// receiving events. Events recorded between phases are dropped.
+    fn begin(&self, windows: &ActiveWindows, phase_win: Arc<WindowCounters>, planned: Duration) {
+        let mut st = lock_unpoisoned(&self.state);
+        windows.swap_both(phase_win, Arc::new(WindowCounters::new()));
+        let now = Instant::now();
+        st.row = Some((now, now + planned));
+    }
+
+    /// Ends the current row once it spans `TIMESERIES_BUCKET`, unless its phase ends within a
+    /// second, so that no row is a sliver before a phase boundary.
+    fn tick(
+        &self,
+        windows: &ActiveWindows,
+        now: Instant,
+        phase: &'static str,
+        offered_mib: f64,
+        workers: usize,
+    ) {
+        let mut st = lock_unpoisoned(&self.state);
+        let Some((row_start, phase_end)) = st.row else {
+            return;
+        };
+        if now.saturating_duration_since(row_start) < TIMESERIES_BUCKET
+            || now + Duration::from_secs(1) >= phase_end
+        {
+            return;
+        }
+        let win = windows.swap_minute(Arc::new(WindowCounters::new()));
+        st.row = Some((now, phase_end));
+        self.write_row(&mut st, &win, row_start, now, phase, offered_mib, workers);
+    }
+
+    /// Ends the current ramp step or soak: its window stops receiving events, and the last row
+    /// is written. Returns when the phase ended.
+    fn end(
+        &self,
+        windows: &ActiveWindows,
+        phase: &'static str,
+        offered_mib: f64,
+        workers: usize,
+    ) -> Instant {
+        let mut st = lock_unpoisoned(&self.state);
+        let win = windows.swap_both(
+            Arc::new(WindowCounters::new()),
+            Arc::new(WindowCounters::new()),
+        );
+        let now = Instant::now();
+        if let Some((row_start, _)) = st.row.take() {
+            self.write_row(&mut st, &win, row_start, now, phase, offered_mib, workers);
+        }
+        now
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one row's context")]
+    fn write_row(
+        &self,
+        st: &mut TimeseriesState,
+        win: &WindowCounters,
+        row_start: Instant,
+        row_end: Instant,
+        phase: &'static str,
+        offered_mib: f64,
+        workers: usize,
+    ) {
+        use std::io::Write;
+        let dur_sec = row_end.saturating_duration_since(row_start).as_secs_f64();
+        let s = win.scalars();
+        if st.out.is_none()
+            || (dur_sec < 1.0 && s.is_empty() && win.freshness_hist.snapshot().count == 0)
+        {
+            return;
+        }
+        let gate = win.gate_input(&s, offered_mib, dur_sec);
+        let row = TimeseriesRow {
+            start_offset_seconds: round2(
+                row_start
+                    .saturating_duration_since(self.run_start)
+                    .as_secs_f64(),
+            ),
+            duration_seconds: round2(dur_sec),
+            phase,
+            offered_mib_per_sec: round2(offered_mib),
+            achieved_mib_per_sec: round2(gate.achieved_mib),
+            ingest_requests: gate.ingest_requests,
+            ingest_errors: s.ingest_err,
+            ingest_stall_seconds: round2(s.ingest_stall_ms / 1000.0),
+            ingest_p99_ms: win.ingest_hist.percentile(0.99),
+            ingest_workers: workers,
+            ingest_worker_utilization: worker_utilization(s.ingest_busy_ms, workers, dur_sec),
+            query_offered: s.query_offered,
+            query_dropped: s.query_dropped,
+            query_errors: s.query_err,
+            query_p99_ms: win.query_hist.percentile(0.99),
+            freshness_samples: gate.freshness_samples,
+            freshness_errors: s.freshness_err,
+            freshness_skipped: s.freshness_skipped,
+            freshness_p99_ms: win.freshness_hist.percentile(0.99),
+        };
+        let written = st.out.as_mut().map(|out| {
+            serde_json::to_writer(&mut *out, &row)
+                .map_err(std::io::Error::other)
+                .and_then(|()| out.write_all(b"\n"))
+                .and_then(|()| out.flush())
+        });
+        if let Some(Err(err)) = written {
+            eprintln!("warn: time series disabled after a write error: {err}");
+            st.out = None;
+        }
     }
 }
 
@@ -3618,7 +4501,8 @@ mod tests {
         chunk: Bytes,
         metrics_reqs: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
         require_tenant_predicate: bool,
-        inject_tenant_leak: bool,
+        /// Fetch queries still to answer with another tenant's row.
+        tenant_leaks: Arc<AtomicU64>,
         seen_queries: Arc<Mutex<Vec<String>>>,
     }
 
@@ -3718,7 +4602,11 @@ mod tests {
             return (StatusCode::OK, format!("[{{\"n\":{n}}}]"));
         }
         if body.starts_with("SELECT timestamp, scope_name,") {
-            let returned_tenant = if st.inject_tenant_leak {
+            let leak = st
+                .tenant_leaks
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            let returned_tenant = if leak {
                 "tenant-leaked"
             } else {
                 tenant.unwrap_or("")
@@ -3824,7 +4712,7 @@ mod tests {
 
     async fn start_mock_servers(
         require_tenant_predicate: bool,
-        inject_tenant_leak: bool,
+        tenant_leaks: u64,
     ) -> Result<MockServers> {
         let markers = Arc::new(Mutex::new(HashSet::new()));
         let records = Arc::new(AtomicU64::new(0));
@@ -3865,7 +4753,7 @@ mod tests {
             chunk,
             metrics_reqs: Arc::clone(&metrics_reqs),
             require_tenant_predicate,
-            inject_tenant_leak,
+            tenant_leaks: Arc::new(AtomicU64::new(tenant_leaks)),
             seen_queries: Arc::clone(&seen_queries),
         };
         let manifest_route = "/log-corpus/manifest/chunks.jsonl";
@@ -3937,6 +4825,8 @@ mod tests {
             unit_cores: 16.0,
             unit_memory_gib: 48.0,
             ingest_workers: 2,
+            backfill_hours: 1,
+            ingest_time_shift_hours: 0,
             grpc_conns: 1,
             ramp_step_seconds,
             soak_seconds,
@@ -3948,11 +4838,14 @@ mod tests {
             freshness_timeout_seconds: 5,
             max_ingest_error_ratio: 0.05,
             min_achieved_ratio: 0.5,
+            max_query_drop_ratio: 0.05,
+            min_freshness_coverage: 0.9,
             max_ingest_p99_ms: 5000.0,
             max_query_p99_ms: 5000.0,
             max_freshness_p99_ms: 5000.0,
             headline_path: PathBuf::new(),
             summary_path: PathBuf::new(),
+            timeseries_path: PathBuf::new(),
             corpus_dir: String::new(),
             corpus_s3_endpoint: http_ep,
             corpus_s3_bucket: "log-corpus".to_string(),
@@ -3977,7 +4870,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_e2e_s3_corpus_ramp_soak_and_otlp_metrics() -> Result<()> {
-        let srv = start_mock_servers(false, false).await?;
+        let srv = start_mock_servers(false, 0).await?;
         let cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
 
         let ring = Arc::new(load_scenario_corpus(&cfg).await?);
@@ -4027,7 +4920,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_e2e_graceful_cancel_preserves_metrics_and_marks_cancelled() -> Result<()> {
-        let srv = start_mock_servers(false, false).await?;
+        let srv = start_mock_servers(false, 0).await?;
         let cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 30);
 
         let ring = Arc::new(load_scenario_corpus(&cfg).await?);
@@ -4044,6 +4937,14 @@ mod tests {
 
         assert!(headline.cancelled);
         assert_eq!(headline.cancelled_phase, "soak");
+        assert!(!headline.soak_passed);
+        assert!(
+            headline
+                .soak_breach_reason
+                .starts_with("run cancelled during the soak"),
+            "{}",
+            headline.soak_breach_reason
+        );
         assert!(headline.tb_per_day_per_unit > 0.0);
         assert!(headline.soak_duration_seconds < 10.0);
 
@@ -4084,7 +4985,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_spreads_ingest_workers_evenly_across_endpoints() -> Result<()> {
-        let srv = start_mock_servers(false, false).await?;
+        let srv = start_mock_servers(false, 0).await?;
         let mut sinks = Vec::new();
         for _ in 0..3 {
             sinks.push(start_holding_server(Duration::from_millis(300)).await?);
@@ -4095,9 +4996,13 @@ mod tests {
         cfg.args.grpc_conns = 2;
         cfg.args.query_qps = 0.0;
         cfg.args.freshness_interval_seconds = 0;
-        cfg.ramp_steps_mib = vec![1000.0];
-
         let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        // At a 100 ms latency budget, 17.5 frames per 100 ms need 18 workers: 6 per endpoint.
+        cfg.args.max_ingest_p99_ms = 100.0;
+        #[expect(clippy::cast_precision_loss, reason = "test ring sizes fit in f64")]
+        let frame_mib = ring.total_raw_bytes as f64 / ring.frames.len() as f64 / (1024.0 * 1024.0);
+        cfg.ramp_steps_mib = vec![17.5 * frame_mib / 0.1];
+
         let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
         srv.grpc_handle.abort();
         srv.http_handle.abort();
@@ -4105,8 +5010,14 @@ mod tests {
             handle.abort();
         }
 
-        // 16 workers over 3 endpoints round up to 6 per endpoint. Each export is held long
-        // enough that every worker assigned to an endpoint is in flight there at once.
+        // Each export is held long enough that every worker assigned to an endpoint is in
+        // flight there at once, and the workers are busy for most of the step.
+        assert_eq!(headline.ramp_steps[0].ingest_workers, 18);
+        assert!(
+            headline.ramp_steps[0].ingest_worker_utilization > 0.5,
+            "{:?}",
+            headline.ramp_steps[0]
+        );
         for (ep, peak, _) in &sinks {
             assert_eq!(
                 peak.load(Ordering::SeqCst),
@@ -4178,9 +5089,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn scenario_splits_offered_rate_evenly_across_endpoints() -> Result<()> {
-        let srv = start_mock_servers(false, false).await?;
-        // The last endpoint holds each export for 200 ms: its 12 workers can take 60 exports/s,
-        // twice its share of the offered rate, but far less than the two instant endpoints.
+        let srv = start_mock_servers(false, 0).await?;
+        // A 400 ms latency budget keeps the pool at 36 workers, 12 per endpoint. The last endpoint
+        // holds each export for 200 ms: its 12 workers can take 60 exports/s, twice its share of
+        // the offered rate, but far less than the two instant endpoints.
         let mut sinks = Vec::new();
         for hold_ms in [0, 0, 200] {
             sinks.push(start_holding_server(Duration::from_millis(hold_ms)).await?);
@@ -4188,6 +5100,7 @@ mod tests {
         let mut cfg = base_scenario_config(String::new(), srv.http_ep.clone(), 1, 3);
         cfg.args.flight_endpoint = sinks.iter().map(|(ep, _, _)| ep.clone()).collect();
         cfg.args.ingest_workers = 36;
+        cfg.args.max_ingest_p99_ms = 400.0;
         cfg.args.grpc_conns = 1;
         cfg.args.query_qps = 0.0;
         cfg.args.freshness_interval_seconds = 0;
@@ -4206,6 +5119,7 @@ mod tests {
             handle.abort();
         }
 
+        assert_eq!(headline.ingest_workers, 36);
         let total: u64 = headline.endpoints.iter().map(|e| e.rows).sum();
         assert!(total > 0);
         for e in &headline.endpoints {
@@ -4299,7 +5213,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_e2e_multi_tenant_scoping() -> Result<()> {
-        let srv = start_mock_servers(true, false).await?;
+        let srv = start_mock_servers(true, 0).await?;
         let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
         cfg.args.tenants = 8;
         cfg.args.tenant_column = "scope_name".to_string();
@@ -4353,7 +5267,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_e2e_cross_tenant_leak_detected() -> Result<()> {
-        let leak_srv = start_mock_servers(true, true).await?;
+        let leak_srv = start_mock_servers(true, 1).await?;
         let mut leak_cfg = base_scenario_config(leak_srv.grpc_ep, leak_srv.http_ep, 1, 1);
         leak_cfg.args.tenants = 8;
         leak_cfg.args.tenant_column = "scope_name".to_string();
@@ -4367,8 +5281,8 @@ mod tests {
         leak_srv.grpc_handle.abort();
         leak_srv.http_handle.abort();
 
-        assert!(
-            leak_headline.cross_tenant_leaks > 0,
+        assert_eq!(
+            leak_headline.cross_tenant_leaks, 1,
             "leaked rows from another tenant must be counted"
         );
         assert!(
@@ -4379,6 +5293,518 @@ mod tests {
             "cross-tenant leak must fail the ramp step SLA: {:?}",
             leak_headline.ramp_steps[0]
         );
+        assert!(
+            !leak_headline.soak_passed
+                && leak_headline
+                    .soak_breach_reason
+                    .contains("cross-tenant leaks detected: 1"),
+            "a leak during the ramp must fail the soak: {}",
+            leak_headline.soak_breach_reason
+        );
+        Ok(())
+    }
+
+    /// Rejects every Export with `UNAVAILABLE` after holding it for `hold`.
+    struct FailingLogsServer {
+        hold: Duration,
+    }
+
+    #[tonic::async_trait]
+    impl LogsService for FailingLogsServer {
+        async fn export(
+            &self,
+            _request: Request<ExportLogsServiceRequest>,
+        ) -> std::result::Result<Response<ExportLogsServiceResponse>, Status> {
+            tokio::time::sleep(self.hold).await;
+            Err(Status::unavailable("sink stalled"))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_exports_enter_latency_stall_and_error_kinds() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let lis = TcpListener::bind("127.0.0.1:0").await?;
+        let grpc_ep = format!("{}", lis.local_addr()?);
+        let sink = tokio::spawn(async move {
+            let incoming = futures::stream::unfold(lis, |lis| async move {
+                let res = lis.accept().await.map(|(s, _)| s);
+                Some((res, lis))
+            });
+            let _ = Server::builder()
+                .add_service(
+                    LogsServiceServer::new(FailingLogsServer {
+                        hold: Duration::from_millis(50),
+                    })
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .max_decoding_message_size(MAX_GRPC_MSG_BYTES),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let mut cfg = base_scenario_config(grpc_ep, srv.http_ep.clone(), 1, 1);
+        cfg.args.query_qps = 0.0;
+        cfg.args.freshness_interval_seconds = 0;
+        cfg.args.ingest_workers = 2;
+        cfg.args.max_ingest_p99_ms = 1.0;
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        sink.abort();
+
+        assert_eq!(headline.schema_version, 2);
+        assert!(headline.ingest_latency_includes_failed);
+        let step = &headline.ramp_steps[0];
+        assert!(step.ingest_errors > 0 && step.ingest_errors == step.ingest_requests);
+        assert!(
+            step.ingest_p99_ms.is_some_and(|p| p >= 50.0),
+            "failed exports must enter the step's latency percentiles: {step:?}"
+        );
+        assert!(headline.ingest_errors > 0);
+        assert_eq!(headline.ingest_errors, headline.ingest_requests);
+        assert!(headline.ingest_p99_ms.is_some_and(|p| p >= 50.0));
+        assert!(headline.ingest_p999_ms.is_some_and(|p| p >= 50.0));
+        #[expect(clippy::cast_precision_loss, reason = "test counts fit in f64")]
+        let min_stall = headline.ingest_errors as f64 * 0.05;
+        assert!(
+            headline.ingest_stall_seconds >= min_stall - 0.01,
+            "stall {} < {min_stall}",
+            headline.ingest_stall_seconds
+        );
+        assert!(
+            (headline.ingest_stall_ratio - 1.0).abs() < f64::EPSILON,
+            "{}",
+            headline.ingest_stall_ratio
+        );
+
+        let kinds: Vec<&String> = headline.ingest_error_kinds.keys().collect();
+        assert_eq!(kinds, vec!["Unavailable: sink stalled"]);
+        let kind = &headline.ingest_error_kinds["Unavailable: sink stalled"];
+        assert_eq!(kind.count, step.ingest_errors + headline.ingest_errors);
+        assert!(kind.first_offset_seconds <= kind.last_offset_seconds);
+        assert!(
+            headline
+                .soak_start_offset_seconds
+                .is_some_and(|soak| kind.last_offset_seconds >= soak)
+        );
+        assert_eq!(kind.example, "Unavailable: sink stalled");
+
+        assert!(!headline.soak_passed);
+        assert!(
+            headline
+                .soak_breach_reason
+                .starts_with("ingest error ratio 1.0000 > 0.0500; achieved 0.00 MiB/s < 50% of"),
+            "{}",
+            headline.soak_breach_reason
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_errors_keep_their_root_cause() -> Result<()> {
+        let app = Router::new()
+            .route(
+                "/slow/v1/sql",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    "[]"
+                }),
+            )
+            .route(
+                "/oom/v1/sql",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Resources exhausted: Failed to allocate 10485760 bytes",
+                    )
+                }),
+            );
+        let http_lis = TcpListener::bind("127.0.0.1:0").await?;
+        let http_addr = http_lis.local_addr()?;
+        let http = tokio::spawn(async move {
+            let _ = axum::serve(http_lis, app).await;
+        });
+        // Accepts each connection, reads the request, then closes without answering.
+        let closing = TcpListener::bind("127.0.0.1:0").await?;
+        let closing_addr = closing.local_addr()?;
+        let close_server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = closing.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                drop(sock);
+            }
+        });
+        let client = reqwest::Client::new();
+        let run = |endpoint: String| {
+            let client = client.clone();
+            async move {
+                execute_sql(
+                    &client,
+                    &endpoint,
+                    "",
+                    "SELECT 1",
+                    Duration::from_millis(200),
+                    None,
+                )
+                .await
+                .err
+                .context("query must fail")
+            }
+        };
+
+        let timeout = run(format!("http://{http_addr}/slow")).await?;
+        assert_eq!(timeout.kind, "timeout: operation timed out");
+        assert!(
+            timeout.message.ends_with(": operation timed out"),
+            "{}",
+            timeout.message
+        );
+
+        let closed = run(format!("http://{closing_addr}")).await?;
+        assert_eq!(
+            closed.kind, "request: connection closed before message completed",
+            "{}",
+            closed.message
+        );
+
+        let oom = run(format!("http://{http_addr}/oom")).await?;
+        assert_eq!(
+            oom.kind,
+            "HTTP 500: Resources exhausted: Failed to allocate N bytes"
+        );
+        assert_eq!(
+            oom.message,
+            "HTTP 500: Resources exhausted: Failed to allocate 10485760 bytes"
+        );
+
+        let deadline =
+            ScenarioError::from_status(&Status::from_error(Box::new(tonic::TimeoutExpired(()))));
+        assert_eq!(deadline.kind, "Cancelled: Timeout expired");
+
+        let kinds = ErrorKinds::new(Instant::now());
+        for i in 0..(MAX_ERROR_KINDS + 3) {
+            kinds.record(&ScenarioError::other(
+                &format!("kind-{i:03}"),
+                "boom".to_string(),
+            ));
+        }
+        kinds.record(&timeout);
+        kinds.record(&timeout);
+        let snap = kinds.snapshot();
+        assert_eq!(snap.len(), MAX_ERROR_KINDS + 1);
+        assert_eq!(snap["other"].count, 5);
+        http.abort();
+        close_server.abort();
+        Ok(())
+    }
+
+    fn production_gate_args() -> ScenarioArgs {
+        let mut args = base_scenario_config(String::new(), String::new(), 60, 3600).args;
+        args.max_ingest_error_ratio = 0.005;
+        args.min_achieved_ratio = 0.85;
+        args.max_query_drop_ratio = 0.05;
+        args.min_freshness_coverage = 0.9;
+        args.max_ingest_p99_ms = 2000.0;
+        args
+    }
+
+    /// Records a soak with the given outcome counts into a fresh window. Every successful export
+    /// takes `ok_ms`, every failed one `failed_ms`; `raw_bytes` is the soak's acknowledged total.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per replayed counter"
+    )]
+    fn replay_soak(
+        ok: u64,
+        ok_ms: f64,
+        failed: u64,
+        failed_ms: f64,
+        raw_bytes: u64,
+        query_offered: u64,
+        query_dropped: u64,
+        freshness: (u64, u64, u64),
+    ) -> WindowCounters {
+        let win = WindowCounters::new();
+        for i in 0..ok {
+            win.record_ingest(1, if i == 0 { raw_bytes } else { 0 }, ok_ms, true);
+        }
+        for _ in 0..failed {
+            win.record_ingest(0, 0, failed_ms, false);
+        }
+        for i in 0..query_offered {
+            win.record_query_offered();
+            if i < query_dropped {
+                win.record_query_dropped();
+            }
+        }
+        let (samples, errors, skipped) = freshness;
+        for _ in 0..samples {
+            win.record_freshness(500.0, true);
+        }
+        for _ in 0..errors {
+            win.record_freshness(30_000.0, false);
+        }
+        win.record_freshness_skipped(skipped);
+        win
+    }
+
+    #[test]
+    fn live_runs_fail_the_soak_and_step_gates_with_their_causes() {
+        let args = production_gate_args();
+
+        // The counts each run recorded. Their runner did not count skipped probe times, so the
+        // freshness coverage here is an upper bound.
+        // Run 49345569617 (`recommended`): 1,848 of 1,955 soak exports timed out, 0.03 MiB/s
+        // of 5 offered, one of 277 freshness probes became visible.
+        let soak = replay_soak(
+            107,
+            500.0,
+            1848,
+            29_925.0,
+            115_116_542,
+            7200,
+            0,
+            (1, 276, 0),
+        );
+        let gate = soak.gate_input(&soak.scalars(), 5.0, 3600.0);
+        assert_eq!(
+            load_gate_breaches(&args, &gate),
+            vec![
+                "ingest error ratio 0.9453 > 0.0050",
+                "achieved 0.03 MiB/s < 85% of 5.00 MiB/s offered",
+                "freshness coverage 0.0036 < 0.90 (1 of 277 probes visible)",
+            ]
+        );
+        // Its ramp step 1: 16 of 16 exports timed out at 30 s. The step's Export p99 was empty.
+        let cfg = ScenarioConfig {
+            args: args.clone(),
+            ..base_scenario_config(String::new(), String::new(), 60, 3600)
+        };
+        let step_win = replay_soak(0, 0.0, 16, 30_000.0, 0, 0, 0, (0, 0, 0));
+        let step = evaluate_step_sla(&cfg, 0, 5.0, 60.0, &step_win, 16);
+        assert_eq!(
+            step.breach_reason,
+            "ingest error ratio 1.0000 > 0.0050; achieved 0.00 MiB/s < 85% of 5.00 MiB/s offered; ingest p99 30000.0 ms > 2000 ms"
+        );
+        assert!((step.ingest_stall_seconds - 480.0).abs() < f64::EPSILON);
+        assert!(!step.generator_saturated);
+
+        // Run 49345067659 (`experiment-dev`): 796 of 189,884 soak exports timed out at 30 s,
+        // 49.77 MiB/s of 75 offered, 1,934 of 7,200 queries dropped, 814 of 838 probes visible.
+        let soak = replay_soak(
+            189_088,
+            178.0,
+            796,
+            30_000.0,
+            187_870_618_893,
+            7200,
+            1934,
+            (814, 24, 0),
+        );
+        let gate = soak.gate_input(&soak.scalars(), 75.0, 3600.0);
+        assert_eq!(
+            load_gate_breaches(&args, &gate),
+            vec![
+                "achieved 49.77 MiB/s < 85% of 75.00 MiB/s offered",
+                "query drop ratio 0.2686 > 0.0500 (1934 of 7200 offered)",
+            ]
+        );
+        assert_eq!(gate.freshness_coverage().map(round4), Some(0.9714));
+        let s = soak.scalars();
+        // 41% of the 16 workers' time, and of the time all Exports took, was spent in timeouts.
+        assert!((worker_utilization(s.ingest_stall_ms, 16, 3600.0) - 0.4146).abs() < 1e-9);
+        assert!((s.ingest_stall_ms / s.ingest_busy_ms - 0.4150).abs() < 1e-4);
+
+        // Every query of a window failed.
+        let all_failed = WindowGateInput {
+            query_requests: 40,
+            query_errors: 40,
+            ..gate
+        };
+        assert!(
+            load_gate_breaches(&args, &all_failed)
+                .contains(&"no SQL query succeeded (40 failed)".to_string())
+        );
+        assert_eq!(soak.ingest_hist.percentile(0.99), Some(178.0));
+        assert_eq!(soak.ingest_hist.percentile(0.999), Some(30_000.0));
+    }
+
+    #[test]
+    fn step_reports_generator_saturation() {
+        let cfg = ScenarioConfig {
+            args: production_gate_args(),
+            ..base_scenario_config(String::new(), String::new(), 60, 3600)
+        };
+        // 16 workers each busy for the whole 60 s step with 229 ms exports.
+        let win = replay_soak(4184, 229.0, 0, 0.0, 4184 * 1_000_000, 0, 0, (0, 0, 0));
+        let step = evaluate_step_sla(&cfg, 5, 125.0, 60.0, &win, 16);
+        assert!(step.generator_saturated, "{step:?}");
+        assert!(step.ingest_worker_utilization > 0.99);
+        let idle = replay_soak(4184, 50.0, 0, 0.0, 4184 * 1_000_000, 0, 0, (0, 0, 0));
+        assert!(!evaluate_step_sla(&cfg, 5, 125.0, 60.0, &idle, 16).generator_saturated);
+    }
+
+    #[test]
+    fn error_kinds_fold_numbers_and_ids() {
+        let timeout = |id: &str| {
+            error_kind_text(&format!(
+                "Query {id} exceeded the configured timeout of 30s and was cancelled. \
+                 Increase 'runtime.query.timeout' or optimize the query."
+            ))
+        };
+        let kind = timeout("0b7f6a2e-3c1d-4e5f-9a8b-7c6d5e4f3a2b");
+        assert_eq!(kind, timeout("f3e2d1c0-b9a8-4765-8432-10fedcba9876"));
+        assert_eq!(
+            kind,
+            "Query N-N-N-N-N exceeded the configured timeout of Ns and was cancelled. Increas"
+        );
+        assert_eq!(
+            error_kind_text("request req-0b7f6a2e-3c1d timed out"),
+            error_kind_text("request req-f3e2d1c0-b9a8 timed out")
+        );
+        assert_eq!(
+            error_kind_text("Failed to allocate 1048576 bytes for batch 12"),
+            "Failed to allocate N bytes for batch N"
+        );
+    }
+
+    #[test]
+    fn ingest_timestamps_backfill_whole_hours_and_shift() {
+        let hour = 3_600_000_000_000;
+        let now = 1_000 * hour;
+        assert_eq!(ingest_timestamp_ns(now, 5, 1, 0), now);
+        assert_eq!(ingest_timestamp_ns(now, 5, 0, 0), now);
+        // Every frame of a 4-frame ring reaches each of 8 hours.
+        for frame in 0..4 {
+            let mut hours = [0u32; 8];
+            for i in (frame..4_000).step_by(4) {
+                let back = now - ingest_timestamp_ns(now, i, 8, 0);
+                assert_eq!(back % hour, 0);
+                hours[usize::try_from(back / hour).expect("hour index")] += 1;
+            }
+            assert!(hours.iter().all(|&n| n > 80), "{hours:?}");
+        }
+        assert_eq!(ingest_timestamp_ns(now, 0, 1, 24), now + 24 * hour);
+        let back = now + 24 * hour - ingest_timestamp_ns(now, 1, 2, 24);
+        assert!(back == 0 || back == hour);
+        assert_eq!(ingest_timestamp_ns(now, 0, 1, -6), now - 6 * hour);
+    }
+
+    #[test]
+    fn ingest_workers_scale_with_the_offered_rate() {
+        // 125 MiB/s of 0.95 MiB frames within a 2 s mean latency needs 264 workers.
+        assert_eq!(ingest_workers_for_rate(16, 1, 125.0, 0.95, 2000.0), 264);
+        assert_eq!(ingest_workers_for_rate(16, 1, 5.0, 0.95, 2000.0), 16);
+        assert_eq!(ingest_workers_for_rate(16, 3, 5.0, 0.95, 2000.0), 18);
+        assert_eq!(
+            ingest_workers_for_rate(16, 1, 2500.0, 0.95, 2000.0),
+            MAX_INGEST_WORKERS
+        );
+        assert_eq!(ingest_workers_for_rate(2000, 1, 1.0, 0.95, 2000.0), 2000);
+        assert_eq!(ingest_workers_for_rate(16, 1, 125.0, 0.0, 2000.0), 16);
+    }
+
+    #[test]
+    fn failed_freshness_probes_skip_the_times_they_overran() {
+        let interval = Duration::from_secs(3);
+        // Ends before the next scheduled time: nothing skipped.
+        assert_eq!(
+            freshness_schedule_after(4, Duration::from_millis(12_500), interval, false),
+            (0, 5)
+        );
+        // Scheduled at 12 s, failed at 19.5 s: the 15 s and 18 s times passed unprobed.
+        assert_eq!(
+            freshness_schedule_after(4, Duration::from_millis(19_500), interval, false),
+            (2, 7)
+        );
+        // The same overrun by a probe that became visible only delays the schedule.
+        assert_eq!(
+            freshness_schedule_after(4, Duration::from_millis(19_500), interval, true),
+            (0, 7)
+        );
+    }
+
+    #[tokio::test]
+    async fn timeseries_has_a_row_per_phase_boundary() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 2, 2);
+        cfg.args.summary_path = dir.path().join("summary.json");
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        let raw = std::fs::read_to_string(dir.path().join("timeseries.jsonl"))?;
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let phases: Vec<&str> = rows.iter().filter_map(|r| r["phase"].as_str()).collect();
+        assert_eq!(phases, vec!["ramp", "soak"], "{raw}");
+        let total = |key: &str| rows.iter().filter_map(|r| r[key].as_u64()).sum::<u64>();
+        assert_eq!(
+            total("ingest_requests"),
+            headline.ramp_steps[0].ingest_requests + headline.ingest_requests
+        );
+        assert_eq!(
+            total("query_offered"),
+            headline.ramp_steps[0].query_offered + headline.query_offered
+        );
+        assert!(total("query_offered") > 0);
+        assert!(
+            rows.iter()
+                .all(|r| r["duration_seconds"].as_f64() >= Some(1.0))
+        );
+        assert!(rows[1]["start_offset_seconds"].as_f64() >= rows[0]["duration_seconds"].as_f64());
+        Ok(())
+    }
+
+    #[test]
+    fn timeseries_rows_end_each_minute_but_not_just_before_a_phase_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("timeseries.jsonl");
+        let series = Timeseries::open(&path, Instant::now());
+        let windows = ActiveWindows::new();
+        let rows = || -> Result<usize> { Ok(std::fs::read_to_string(&path)?.lines().count()) };
+        let record = || windows.current().record_ingest(10, 1024, 5.0, true);
+
+        series.begin(
+            &windows,
+            Arc::new(WindowCounters::new()),
+            Duration::from_secs(122),
+        );
+        let start = Instant::now();
+        record();
+        series.tick(&windows, start + Duration::from_secs(30), "ramp", 1.0, 1);
+        assert_eq!(rows()?, 0);
+        series.tick(&windows, start + Duration::from_secs(61), "ramp", 1.0, 1);
+        assert_eq!(rows()?, 1);
+        record();
+        // The step ends at 122 s: a row ending at 121.5 s would leave a sliver after it.
+        series.tick(
+            &windows,
+            start + Duration::from_millis(121_500),
+            "ramp",
+            1.0,
+            1,
+        );
+        assert_eq!(rows()?, 1);
+        series.end(&windows, "ramp", 1.0, 1);
+        assert_eq!(rows()?, 2);
+
+        // Between phases nothing is written.
+        record();
+        series.tick(&windows, start + Duration::from_secs(300), "ramp", 1.0, 1);
+        assert_eq!(rows()?, 2);
+        // The next phase drops what was recorded before it began.
+        series.begin(
+            &windows,
+            Arc::new(WindowCounters::new()),
+            Duration::from_secs(60),
+        );
+        series.end(&windows, "soak", 1.0, 1);
+        assert_eq!(rows()?, 2);
         Ok(())
     }
 }
