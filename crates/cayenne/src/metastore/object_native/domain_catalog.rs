@@ -1457,6 +1457,9 @@ impl MetadataCatalog for Domain {
     fn keeps_retirement_record(&self) -> bool {
         true
     }
+    fn saves_scan_file_statistics(&self) -> bool {
+        false
+    }
     fn committed_files_below(
         &self,
         table_id: &str,
@@ -1802,7 +1805,10 @@ impl Domain {
     /// for them. Refused while the log accepts no change, so a replica uploads
     /// nothing; the commit checks again, since the log may stop accepting
     /// changes in between.
-    async fn blobs(&self, table_id: &str) -> CatalogResult<(Blobs, Option<object_store::path::Path>)> {
+    async fn blobs(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<(Blobs, Option<object_store::path::Path>)> {
         let inner = self.inner.take().await;
         inner.ensure_accepting()?;
         Ok((inner.blobs(), inner.reader.table_dir(table_id)))
@@ -1816,11 +1822,14 @@ impl Domain {
         &self,
         stats: &'a TableStatistics,
     ) -> CatalogResult<StagedStats<'a>> {
-        let state = self.read().await?;
+        let dataset = self.read().await?;
         let (blobs, dir) = self.blobs(&stats.table_id).await?;
         let holds = &self.inner.held_blobs;
         let stage = async |bytes: &[u8]| -> CatalogResult<(Option<ObjRef>, Option<BlobHold>)> {
-            if state.stored_table_stats_blob(&stats.table_id, bytes).is_some() {
+            if dataset
+                .stored_table_stats_blob(&stats.table_id, bytes)
+                .is_some()
+            {
                 return Ok((None, None));
             }
             let (reference, hold) = blobs
@@ -1828,21 +1837,21 @@ impl Domain {
                 .await?;
             Ok((Some(reference), hold))
         };
-        let ((blob, blob_hold), ndv) = futures::try_join!(
-            stage(&stats.statistics_blob),
-            async {
-                match &stats.ndv_sketches {
-                    Some(bytes) => stage(bytes).await.map(Some),
-                    None => Ok(None),
-                }
+        let ((blob, blob_hold), ndv) = futures::try_join!(stage(&stats.statistics_blob), async {
+            match &stats.ndv_sketches {
+                Some(bytes) => stage(bytes).await.map(Some),
+                None => Ok(None),
             }
-        )?;
+        })?;
         let (ndv, ndv_hold) = ndv.unzip();
         Ok(StagedStats {
             stats,
             blob,
             ndv: ndv.flatten(),
-            _holds: [blob_hold, ndv_hold.flatten()].into_iter().flatten().collect(),
+            _holds: [blob_hold, ndv_hold.flatten()]
+                .into_iter()
+                .flatten()
+                .collect(),
         })
     }
 }
@@ -1867,7 +1876,11 @@ impl StagedStats<'_> {
         let table_id = &self.stats.table_id;
         let blob = match &self.blob {
             Some(uploaded) => uploaded.clone(),
-            None => inner.stats_blob(table_id, &self.stats.statistics_blob).await?,
+            None => {
+                inner
+                    .stats_blob(table_id, &self.stats.statistics_blob)
+                    .await?
+            }
         };
         let ndv = match (&self.ndv, &self.stats.ndv_sketches) {
             (Some(uploaded), _) => Some(uploaded.clone()),

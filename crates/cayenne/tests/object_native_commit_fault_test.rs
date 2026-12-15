@@ -3249,10 +3249,7 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
             .expect("read committed keys"),
     );
     assert_eq!(
-        (
-            while_held.len(),
-            while_held.is_superset(&schema_only)
-        ),
+        (while_held.len(), while_held.is_superset(&schema_only)),
         (3, true),
         "the schema blob and both held uploads: {while_held:?}"
     );

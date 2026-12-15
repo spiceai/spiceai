@@ -70,13 +70,15 @@ pub const NDV_PUBLISH_CHANGE_PERCENT: u64 = 10;
 /// while newer writes' sketches wait unpublished below
 /// [`NDV_PUBLISH_CHANGE_PERCENT`]. Bounds how much of that drift a crash can
 /// lose on a table that keeps writing.
-pub const NDV_PUBLISH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+pub const NDV_PUBLISH_MAX_AGE: std::time::Duration = std::time::Duration::from_mins(10);
 
 /// Why serialized NDV sketches could not be read.
 #[derive(Debug, Snafu)]
 pub enum NdvSketchError {
     /// Written by a build with a format this one does not know.
-    #[snafu(display("the NDV sketches use format version {version}, which this build cannot read"))]
+    #[snafu(display(
+        "the NDV sketches use format version {version}, which this build cannot read"
+    ))]
     UnknownVersion {
         /// The leading version byte.
         version: u8,
@@ -298,6 +300,18 @@ impl NdvSketches {
         })
     }
 
+    /// Whether every column `self` has a value for holds exactly the
+    /// registers `published` has for it: `self`, merged onto `published`,
+    /// adds nothing a reader would see. Empty columns are ignored, as
+    /// [`Self::serialize`] drops them.
+    #[must_use]
+    pub fn adds_nothing_to(&self, published: &Self) -> bool {
+        self.columns
+            .iter()
+            .filter(|(_, hll)| !hll.is_empty())
+            .all(|(idx, hll)| published.columns.get(idx) == Some(hll))
+    }
+
     /// Merge `other` into `self` (per-column register-wise max; union of columns).
     pub fn merge(&mut self, other: &Self) {
         for (idx, hll) in &other.columns {
@@ -378,12 +392,13 @@ impl NdvSketches {
             }
         );
         let record = 4 + (1usize << precision);
-        let num_columns =
-            usize::try_from(u32::from_le_bytes([header[2], header[3], header[4], header[5]]))
-                .ok()
-                .context(MalformedSnafu {
-                    reason: "column count out of range",
-                })?;
+        let num_columns = usize::try_from(u32::from_le_bytes([
+            header[2], header[3], header[4], header[5],
+        ]))
+        .ok()
+        .context(MalformedSnafu {
+            reason: "column count out of range",
+        })?;
         let expected = num_columns.checked_mul(record).context(MalformedSnafu {
             reason: "column count out of range",
         })?;
@@ -394,7 +409,9 @@ impl NdvSketches {
             // Read at most one byte past the declared size, so a corrupt or
             // hostile header cannot make this allocate more than the payload
             // decompresses to, and extra output shows as a wrong length.
-            let limit = u64::try_from(expected).unwrap_or(u64::MAX).saturating_add(1);
+            let limit = u64::try_from(expected)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
             let mut records = Vec::new();
             zstd::stream::read::Decoder::new(body)
                 .context(DecompressSnafu)?
@@ -735,7 +752,7 @@ mod tests {
         truncated.truncate(truncated.len() - 10);
         // A v2 header declaring one column over a payload that decompresses
         // to two: refused without reading the second.
-        let mut oversized = good.clone();
+        let mut oversized = good;
         oversized.truncate(SKETCH_HEADER_LEN);
         let mut records = Vec::new();
         for idx in 0..2u32 {
@@ -797,7 +814,12 @@ mod tests {
 
     #[test]
     fn deserialize_rejects_bad_input() {
-        assert!(NdvSketches::deserialize(&[]).is_err());
+        assert!(matches!(
+            NdvSketches::deserialize(&[]),
+            Err(NdvSketchError::Malformed {
+                reason: "shorter than its header"
+            })
+        ));
         assert!(matches!(
             NdvSketches::deserialize(&[99, 12, 0, 0, 0, 0]),
             Err(NdvSketchError::UnknownVersion { version: 99 })
@@ -806,7 +828,17 @@ mod tests {
         s.entry(0).add_i128(1);
         let mut blob = s.serialize().expect("serialize non-empty sketch");
         blob.truncate(blob.len() - 10); // corrupt length
-        assert!(NdvSketches::deserialize(&blob).is_err());
+        let refused = NdvSketches::deserialize(&blob);
+        assert!(
+            matches!(
+                refused,
+                Err(NdvSketchError::Decompress { .. }
+                    | NdvSketchError::Malformed {
+                        reason: "payload length does not match its column count"
+                    })
+            ),
+            "a truncated payload is refused: {refused:?}"
+        );
     }
 
     #[test]

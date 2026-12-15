@@ -57,7 +57,9 @@ limitations under the License.
 
 use super::PartitionedWal;
 use super::Result;
+use super::column_stats::ColumnStatsAccumulator;
 use super::constants::{STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME};
+use super::maintenance::OutstandingLiveRowsDelta;
 use super::on_conflict::{PostValidationState, PreparedOnConflictDeletionPublish};
 use super::table::{CayenneTableProvider, PreparedAppendSnapshotPublish};
 use super::uncommitted_files::DiscardedFinalKeyWrite;
@@ -103,6 +105,9 @@ pub struct CayenneStagedAppend {
     /// or is dropped (see [`super::hand_over`]); `None` for an append that is
     /// part of a write holding one.
     permit: Option<super::hand_over::WritePermit>,
+    /// The statistics of the rows it staged, recorded once they are visible;
+    /// `None` for an append whose write records its own.
+    statistics: Option<Arc<ColumnStatsAccumulator>>,
 }
 
 impl std::fmt::Debug for CayenneStagedAppend {
@@ -117,6 +122,7 @@ impl std::fmt::Debug for CayenneStagedAppend {
             .field("row_count", &self.row_count)
             .field("writes_at_final_keys", &self.final_key_write.is_some())
             .field("admitted", &self.permit.is_some())
+            .field("has_statistics", &self.statistics.is_some())
             .finish()
     }
 }
@@ -190,6 +196,7 @@ impl CayenneStagedAppend {
             row_count,
             final_key_write: None,
             permit: None,
+            statistics: None,
         }
     }
 
@@ -212,7 +219,16 @@ impl CayenneStagedAppend {
             row_count,
             final_key_write: None,
             permit: None,
+            statistics: None,
         }
+    }
+
+    /// Records `statistics`, the staged rows' statistics, in the table's
+    /// statistics once the append makes them visible.
+    #[must_use]
+    pub(crate) fn with_statistics(mut self, statistics: Arc<ColumnStatsAccumulator>) -> Self {
+        self.statistics = Some(statistics);
+        self
     }
 
     /// Holds the append's write at final keys (its guard from
@@ -445,6 +461,10 @@ impl CayenneStagedAppend {
         if let Some(write) = self.final_key_write {
             write.disarm();
         }
+        // Reserved before the rows are published, as a write's claim is.
+        let statistics = self
+            .statistics
+            .map(|statistics| (statistics, self.table.reserve_live_rows_delta()));
         Ok(PreparedStagedAppend {
             table: self.table,
             // Retain the per-table write guard through finalize ONLY for the
@@ -477,6 +497,8 @@ impl CayenneStagedAppend {
             append_sequence: None,
             overlay: false,
             permit: self.permit,
+            statistics,
+            published_epoch: parking_lot::Mutex::new(None),
         })
     }
 
@@ -537,6 +559,12 @@ pub struct PreparedStagedAppend {
     /// The append's admission as a write of its table, until the prepared
     /// append drops (see [`super::hand_over`]).
     permit: Option<super::hand_over::WritePermit>,
+    /// The staged rows' statistics, with the live-rows claim reserved before
+    /// they are published, queued by [`Self::finish`].
+    statistics: Option<(Arc<ColumnStatsAccumulator>, OutstandingLiveRowsDelta)>,
+    /// The statistics epoch the rows were published in, set under the
+    /// listing fence that publishes them.
+    published_epoch: parking_lot::Mutex<Option<u64>>,
 }
 
 /// Object-store handle, table-level WAL prefix, and canonical backend identity.
@@ -562,6 +590,8 @@ impl std::fmt::Debug for PreparedStagedAppend {
             .field("append_sequence", &self.append_sequence)
             .field("overlay", &self.overlay)
             .field("admitted", &self.permit.is_some())
+            .field("has_statistics", &self.statistics.is_some())
+            .field("published_epoch", &*self.published_epoch.lock())
             .finish()
     }
 }
@@ -745,6 +775,14 @@ impl PreparedStagedAppend {
         self.table.ensure_no_incomplete_write().await
     }
 
+    /// The files the statistics this append records name as sketched.
+    #[cfg(test)]
+    pub(crate) fn sketched_file_names(&self) -> Option<Vec<String>> {
+        self.statistics
+            .as_ref()
+            .map(|(statistics, _)| statistics.sketched_files())
+    }
+
     /// Return the exact manifest prepared for this deferred snapshot.
     #[must_use]
     pub fn deferred_manifest(&self) -> Option<&[SnapshotFile]> {
@@ -838,7 +876,7 @@ impl PreparedStagedAppend {
                         digest: None,
                         recorded_statistics: record.statistics,
                         partition_values: record.partition_values,
-                        sketch_pending: false,
+                        sketch_pending: record.sketch_pending,
                     }
                 }),
         );
@@ -859,7 +897,7 @@ impl PreparedStagedAppend {
                         digest: None,
                         recorded_statistics: record.statistics,
                         partition_values: record.partition_values,
-                        sketch_pending: false,
+                        sketch_pending: record.sketch_pending,
                     }
                 }),
         );
@@ -943,7 +981,7 @@ impl PreparedStagedAppend {
                 digest,
                 recorded_statistics: record.statistics,
                 partition_values: record.partition_values,
-                sketch_pending: false,
+                sketch_pending: record.sketch_pending,
             });
         }
         manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
@@ -1095,7 +1133,9 @@ impl PreparedStagedAppend {
         // (non-IVM table, or a non-incremental write) marks stale instead.
         self.table
             .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
-        Ok(self.table.statistics_epoch())
+        let epoch = self.table.statistics_epoch();
+        *self.published_epoch.lock() = Some(epoch);
+        Ok(epoch)
     }
 
     /// Apply the staged write ASSUMING the caller already holds this
@@ -1139,6 +1179,7 @@ impl PreparedStagedAppend {
         // (non-IVM table, or a non-incremental write) marks stale instead.
         self.table
             .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
+        *self.published_epoch.lock() = Some(self.table.statistics_epoch());
         Ok(())
     }
 
@@ -1323,11 +1364,28 @@ impl PreparedStagedAppend {
         clippy::unused_async_trait_impl,
         reason = "API symmetry / forward-compat — see body"
     )]
-    pub async fn finish(self) -> Result<u64> {
+    pub async fn finish(mut self) -> Result<u64> {
         // Async kept so a future cross-partition coordinator can call
         // `prep.finish().await` uniformly without callers having to know
         // whether finish is sync or async for this mode.
         self.mark_inflight_complete();
+        // The rows are visible: queue their statistics and their count,
+        // stamped with the epoch they were published in, so an overwrite or
+        // full rewrite since then drops them. `row_count` is the rows the
+        // append made live, after its repeats of one key were folded; the
+        // drain counts it exact only on a table without `on_conflict`, where
+        // an append supersedes no stored row.
+        if let Some((statistics, reserved)) = self.statistics.take()
+            && let Some(epoch) = *self.published_epoch.lock()
+        {
+            self.table.schedule_post_write_maintenance(
+                Some(statistics),
+                false,
+                false,
+                i64::try_from(self.row_count).unwrap_or(i64::MAX),
+                reserved.published(epoch),
+            );
+        }
         Ok(self.row_count)
     }
 
@@ -1517,7 +1575,7 @@ impl CayenneTableProvider {
             self.mark_staging_may_have_files(&staging_snapshot_id);
         }
 
-        let (row_count, _writer_ops, _stats_acc) = match self
+        let (row_count, _writer_ops, statistics) = match self
             .write_to_snapshot(
                 prepared_insert.stream,
                 self.target_file_size_bytes(),
@@ -1526,12 +1584,7 @@ impl CayenneTableProvider {
                 // The prepared insert is a lazily-consumed stream of unknown
                 // size; shard across the full write concurrency (prior behavior).
                 None,
-                // This append records no statistics, so no record would clear
-                // its files from the unsketched set.
-                super::delta_encoding::WritePolicy {
-                    marks_unsketched: false,
-                    ..super::delta_encoding::WritePolicy::DELTA
-                },
+                super::delta_encoding::WritePolicy::DELTA,
             )
             .await
         {
@@ -1555,6 +1608,7 @@ impl CayenneTableProvider {
             staging_snapshot_id,
             row_count,
         )
+        .with_statistics(statistics)
         .holding_final_key_write(final_key_write)
         .holding_permit(permit))
     }
@@ -1709,8 +1763,8 @@ impl CayenneTableProvider {
                 .await
             }
         };
-        let row_count = match staged {
-            Ok(row_count) => row_count,
+        let (row_count, statistics) = match staged {
+            Ok(staged) => staged,
             Err(error) => {
                 self.clear_staging_snapshot_dir(&staging_snapshot_id)
                     .await?;
@@ -1761,6 +1815,7 @@ impl CayenneTableProvider {
             StagingWalTargetKind::ProtectedSnapshot,
             row_count,
         )
+        .with_statistics(statistics)
         .holding_permit(permit);
         let mut prepared = staged.prepare().await?;
         if let Some(on_conflict) = prepared_on_conflict {

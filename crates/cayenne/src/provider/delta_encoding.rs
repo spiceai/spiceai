@@ -272,6 +272,15 @@ impl WritePolicy {
         marks_unsketched: false,
     };
 
+    /// This policy, for a write of new rows: its files are committed as
+    /// unsketched, and named in its statistics.
+    pub(crate) const fn marking_unsketched(self) -> Self {
+        Self {
+            marks_unsketched: true,
+            ..self
+        }
+    }
+
     /// This policy, for a stream already in the table's configured sort order.
     pub(crate) const fn with_sorted_input(self) -> Self {
         Self {

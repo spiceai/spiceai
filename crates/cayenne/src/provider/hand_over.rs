@@ -1006,6 +1006,10 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.keeps_retirement_record()
     }
 
+    fn saves_scan_file_statistics(&self) -> bool {
+        self.inner.saves_scan_file_statistics()
+    }
+
     fn committed_files_below(
         &self,
         table_id: &str,

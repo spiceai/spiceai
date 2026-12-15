@@ -105,7 +105,7 @@ pub struct FileEntry {
     /// Set by the writer of a new file whose rows are in no published NDV
     /// sketch yet: applying the entry adds its key to the table's unsketched
     /// files ([`crate::state::TableState::unsketched`]). Never stored with the
-    /// entry; a checkpoint sets it on the entries whose keys are unsketched.
+    /// entry; a checkpoint states the unsketched set with `MarkUnsketched`.
     #[prost(bool, tag = "9")]
     pub sketch_pending: bool,
 }

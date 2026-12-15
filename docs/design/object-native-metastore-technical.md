@@ -733,7 +733,8 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   retires an unsketched file marks the data files it makes live, which may hold
   that file's rows: the files it adds, and the files of a snapshot an earlier
   record added and this one makes current, as a compaction commits. A
-  checkpoint states the set (`MarkUnsketched`).
+  `ClearTableStats` marks every live data file, since no published sketch is
+  left. A checkpoint states the set (`MarkUnsketched`).
 - **The PK index:** a blob reference recorded with the snapshot it describes
   (`SetPkIndex`, `ClearPkIndex`).
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
@@ -1291,7 +1292,19 @@ hint (`statistics_to_inexact`).
   statistics: it sketches every row it rewrites, plus the rows of any write
   that lands during it (inline rows and file groups, read again), and
   publishes the result, which names every file it read or wrote. If it cannot
-  read those late writes, it merges onto the existing record instead.
+  read those late writes, it merges onto the existing record instead, and
+  it reads them after releasing the listing fence, so writes are not held
+  behind the read. A staged append (dual-write, partitioned) records its rows'
+  statistics once they are visible, as a direct write does. Carrying sketches
+  in memory needs the open at the next start to find the unsketched files, so
+  a table outside the object-native location publishes every change. The
+  sketch at open records nothing if an overwrite or full rewrite recorded its
+  count while it read (the counted statistics epoch moved), however early that
+  rewrite began. A write's files are unsketched until a statistics record
+  names them, so an instance that opens a table with unsketched files cannot
+  trust that the record counts their rows: it stops serving the count as
+  exact before serving a query, and the writer records that, until a
+  compaction or overwrite sets an authoritative count.
 - **Deletes.** A scan lowers each file's row count by its position deletes and
   makes its bounds inexact. A key delete hides rows by key, not by position, so
   no per-file count can know which rows it hides: the delete filter above the
@@ -1367,7 +1380,8 @@ table's live keys (`TableState::live_keys`) include every blob key the state
 references, so the record that replaces or drops a reference (`SetSchema`,
 `SetTableStats`, `ClearTableStats`, `SetPkIndex`, `ClearPkIndex`,
 `AddColdFiles`, `ClearColdFiles`, `ClearColdStats`) retires the key in that
-record, and the retirement sweep deletes it once T has passed, as it does a
+record (a record that changes no data file's liveness compares only the
+table's blob keys, so a statistics record costs nothing per file), and the retirement sweep deletes it once T has passed, as it does a
 data file (decision G1): never by a listing of what is live. A record that
 names the same bytes again (statistics republishing unchanged NDV sketches)
 reuses the stored reference instead of uploading, and keeps it live. A reuse

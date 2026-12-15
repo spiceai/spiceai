@@ -2084,6 +2084,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`Self::retired_files`] reads.
     fn keeps_retirement_record(&self) -> bool;
 
+    /// Whether [`Self::upsert_snapshot_file_statistics`] saves the statistics
+    /// a scan read from a data file's footer. A catalog that records a file's
+    /// statistics only in the commit that adds it does not, and a scan does
+    /// not offer them.
+    fn saves_scan_file_statistics(&self) -> bool;
+
     /// How many committed files of snapshot `snapshot_id` of `table_id` are below
     /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's
     /// state keeps them while records apply

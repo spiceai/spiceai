@@ -31,7 +31,9 @@ use bytes::Bytes;
 use cayenne::metadata::{
     CdcDurability, CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig,
 };
-use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use cayenne::metastore::object_native::{
+    Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
@@ -5382,7 +5384,9 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
     let blob_puts: Vec<usize> = requests
         .iter()
         .enumerate()
-        .filter(|(_, request)| request.op == Op::Create && request.path.as_ref().starts_with(&blobs))
+        .filter(|(_, request)| {
+            request.op == Op::Create && request.path.as_ref().starts_with(&blobs)
+        })
         .map(|(position, _)| position)
         .collect();
     assert_eq!(
@@ -5463,19 +5467,11 @@ async fn a_full_compaction_publishes_and_sketches_every_file_it_writes() {
         Vec::<String>::new(),
         "the compaction's record names every file it wrote"
     );
-    let estimate = |bytes: &[u8]| {
-        cayenne::hll::NdvSketches::deserialize(bytes)
-            .expect("the sketches read")
-            .estimate(0)
-            .expect("the id column has a sketch")
-    };
-    let (before, after) = (
-        estimate(&first),
-        estimate(&published_ndv(&catalog, &table_id).await),
-    );
-    assert!(
-        after > before,
-        "the published estimate holds the second write's ids: {before} before, {after} after"
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&catalog, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=10_600),
+        "the published sketches hold every row the compaction rewrote"
     );
     table.quiesce().await;
 }
@@ -5543,19 +5539,420 @@ async fn distinct_counts_a_stopped_writer_did_not_publish_are_sketched_again_at_
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let after = published_ndv(&reopened, &table_id).await;
-    let estimate = |bytes: &[u8]| {
-        cayenne::hll::NdvSketches::deserialize(bytes)
-            .expect("the sketches read")
-            .estimate(0)
-            .expect("the id column has a sketch")
-    };
-    let (before, after) = (estimate(&first), estimate(&after));
-    assert!(
-        after > before,
-        "the published estimate holds the second write's ids: {before} before, {after} after"
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&reopened, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=10_600),
+        "the published sketches hold the rows of both writes"
     );
     table.quiesce().await;
 }
 
+/// A writer that stops after its rows commit but before any statistics record
+/// leaves the table with no record and its files unsketched. The re-sketch at
+/// the next open publishes their distinct counts, but it measured only those
+/// files, so the count it records is never claimed exact.
+#[tokio::test]
+async fn a_re_sketch_with_no_statistics_record_claims_no_exact_count() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read")
+            .map(|s| (s.num_rows, s.num_rows_exact)),
+        None,
+        "precondition: no statistics record is persisted yet"
+    );
+    assert!(
+        !catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read")
+            .is_empty(),
+        "precondition: the write's files are unsketched"
+    );
 
+    // Stop without quiescing, then open from the store alone.
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let reopened: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&setup.store).await);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        builder(&setup, Arc::clone(&reopened), &ctx)
+            .open("events")
+            .await
+            .expect("reopen the table"),
+    );
+    ctx.register_table("events", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the reopened table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reopened
+        .unsketched_files(&table_id)
+        .await
+        .expect("read")
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the open sketches the unsketched files again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let stored = reopened
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert!(
+        !matches!(stored, Some((_, true))),
+        "the re-sketch measured only the unsketched files, so it claims no exact count; stored {stored:?} with 100 rows live"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (100, expected_sum(1, 100))
+    );
+    table.quiesce().await;
+}
+
+/// A writer that stops after an append's rows commit but before its count is
+/// recorded leaves the table's exact count short of the live rows. The writer
+/// that opens the table next finds the append's files unsketched and never
+/// serves or records the short count as exact: `COUNT(*)` counts every live
+/// row, before and after the re-sketch.
+#[tokio::test]
+async fn an_append_whose_count_was_never_recorded_is_not_served_exact_after_a_restart() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    let stored = |catalog: Arc<dyn MetadataCatalog>| {
+        let table_id = table_id.clone();
+        async move {
+            catalog
+                .get_table_statistics(&table_id)
+                .await
+                .expect("read the statistics")
+                .map(|stats| (stats.num_rows, stats.num_rows_exact))
+        }
+    };
+    assert_eq!(
+        stored(Arc::clone(&catalog)).await,
+        Some((10_000, true)),
+        "precondition: the first write's count is recorded exact"
+    );
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    assert_eq!(
+        stored(Arc::clone(&catalog)).await,
+        Some((10_000, true)),
+        "precondition: the second write's count is not recorded yet"
+    );
+
+    // Stop without quiescing, then open from the store alone.
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let (reopened_catalog, reopened, reopened_ctx) =
+        reopen_in(&setup.store, &setup.data_url, "events").await;
+    let optimizer_rows = reopened.optimizer_table_statistics().map(|s| s.num_rows);
+    assert!(
+        !matches!(optimizer_rows, Some(Precision::Exact(rows)) if rows != 10_600),
+        "the open serves no short exact count: {optimizer_rows:?}"
+    );
+    assert_eq!(
+        count_star_and_scanned(&reopened_ctx, "events").await,
+        (10_600, 10_600),
+        "COUNT(*) after the restart counts every live row"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !reopened_catalog
+        .unsketched_files(&table_id)
+        .await
+        .expect("read")
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the open sketches the unsketched files again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = stored(Arc::clone(&reopened_catalog)).await;
+    assert!(
+        after.is_none_or(|(rows, exact)| rows == 10_600 || !exact),
+        "the record counts the live rows or claims no exact count: {after:?}"
+    );
+    assert_eq!(
+        count_star_and_scanned(&reopened_ctx, "events").await,
+        (10_600, 10_600),
+        "COUNT(*) after the re-sketch counts every live row"
+    );
+    reopened.quiesce().await;
+}
+
+/// [`an_append_whose_count_was_never_recorded_is_not_served_exact_after_a_restart`]
+/// for a replica: it cannot record the distrust, and following the head
+/// reloads the record that still claims the short count exact, which must
+/// not make it exact again.
+#[tokio::test]
+async fn a_replica_does_not_serve_a_short_exact_count_after_following_the_head() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((10_000, true)),
+        "precondition: the second write's count is not recorded yet"
+    );
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+
+    let replica_catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(&setup.store),
+        Path::from(CATALOG),
+        "s3://bucket/state/cayenne/v1",
+        NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("open the replica catalog");
+    replica_catalog.init().await.expect("init");
+    let replica_catalog: Arc<dyn MetadataCatalog> = Arc::new(replica_catalog);
+    let replica_ctx = SessionContext::new();
+    let replica = Arc::new(
+        builder(&setup, Arc::clone(&replica_catalog), &replica_ctx)
+            .open("events")
+            .await
+            .expect("open the replica's table"),
+    );
+    replica_ctx
+        .register_table("events", Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register the replica's table");
+    let short_exact = |replica: &CayenneTableProvider| {
+        matches!(
+            replica.optimizer_table_statistics().map(|s| s.num_rows),
+            Some(Precision::Exact(rows)) if rows != 10_600
+        )
+    };
+    assert!(
+        !short_exact(&replica),
+        "the open serves no short exact count"
+    );
+    replica
+        .follow_committed_revision()
+        .await
+        .expect("follow the head");
+    assert!(
+        !short_exact(&replica),
+        "following the head serves no short exact count: {:?}",
+        replica.optimizer_table_statistics().map(|s| s.num_rows)
+    );
+    assert_eq!(
+        count_star_and_scanned(&replica_ctx, "events").await,
+        (10_600, 10_600),
+        "COUNT(*) on the replica counts every live row"
+    );
+}
+
+/// Sketches of `ids` in column 0 and of `id * 10` in column 1, built straight
+/// from the values rather than through a write.
+fn id_and_value_sketches(ids: std::ops::RangeInclusive<i64>) -> cayenne::hll::NdvSketches {
+    let mut sketches = cayenne::hll::NdvSketches::new();
+    for id in ids {
+        sketches.entry(0).add_i128(i128::from(id));
+        sketches.entry(1).add_i128(i128::from(id * 10));
+    }
+    sketches
+}
+
+/// A staged append (the path a write-through dataset takes) records its rows'
+/// statistics once they are visible: the published sketches hold every row,
+/// and its files are not left unsketched.
+#[tokio::test]
+async fn a_staged_append_publishes_its_distinct_counts() {
+    let (_setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+
+    // 20% more distinct values: past the publish threshold.
+    let rows: Vec<(i64, i64)> = (10_001..=12_000).map(|id| (id, id * 10)).collect();
+    let batch = rows_batch(&rows);
+    let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ),
+    );
+    let staged = table
+        .begin_staged_append(stream, 1)
+        .await
+        .expect("stage the append");
+    staged.commit().await.expect("commit the append");
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (12_000, expected_sum(1, 12_000))
+    );
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&catalog, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=12_000),
+        "the published sketches hold the staged rows"
+    );
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((12_000, true)),
+        "the record counts the staged rows"
+    );
+    assert_eq!(
+        catalog.unsketched_files(&table_id).await.expect("read"),
+        Vec::<String>::new(),
+        "the published record names the staged append's files"
+    );
+    table.quiesce().await;
+}
+
+/// A staged append into an empty table records the rows it made live as the
+/// table's exact count, not the empty table's zero.
+#[tokio::test]
+async fn a_staged_append_into_an_empty_table_counts_its_rows() {
+    let (_setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    let rows: Vec<(i64, i64)> = (1..=2_000).map(|id| (id, id * 10)).collect();
+    let batch = rows_batch(&rows);
+    let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ),
+    );
+    table
+        .begin_staged_append(stream, 1)
+        .await
+        .expect("stage the append")
+        .commit()
+        .await
+        .expect("commit the append");
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (2_000, expected_sum(1, 2_000))
+    );
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((2_000, true)),
+        "the record counts the staged rows"
+    );
+    table.quiesce().await;
+}
+
+/// One unsketched file the store lost does not keep the open from sketching
+/// the others again: they are named, and only the lost one stays unsketched.
+#[tokio::test]
+async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    // Two writes of 3% each: carried, so their files stay unsketched.
+    for (first, last) in [(10_001, 10_300), (10_301, 10_600)] {
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+        table.flush_pending_maintenance().await.expect("flush");
+    }
+    let unsketched = catalog.unsketched_files(&table_id).await.expect("read");
+    assert!(
+        unsketched.len() >= 2,
+        "precondition: both writes' files are unsketched: {unsketched:?}"
+    );
+    let lost = unsketched[0].clone();
+    let victim = data_objects(&setup)
+        .await
+        .into_iter()
+        .find(|key| key.ends_with(&lost))
+        .expect("the lost file's object");
+    setup
+        .counting
+        .inner
+        .delete(&Path::from(victim.as_str()))
+        .await
+        .expect("delete one unsketched file");
+
+    drop((table, ctx, catalog));
+    let reopened: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&setup.store).await);
+    let ctx = SessionContext::new();
+    let table = builder(&setup, Arc::clone(&reopened), &ctx)
+        .open("events")
+        .await
+        .expect("reopen the table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let left = reopened.unsketched_files(&table_id).await.expect("read");
+        if left == [lost.clone()] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only the lost file stays unsketched; still {left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    table.quiesce().await;
+}

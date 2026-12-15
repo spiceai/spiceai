@@ -5091,6 +5091,9 @@ impl MetadataCatalog for CayenneCatalog {
     fn keeps_retirement_record(&self) -> bool {
         false
     }
+    fn saves_scan_file_statistics(&self) -> bool {
+        true
+    }
     fn committed_files_below(
         &self,
         _table_id: &str,

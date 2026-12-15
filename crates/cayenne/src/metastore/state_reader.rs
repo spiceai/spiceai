@@ -158,10 +158,9 @@ impl DatasetStateReader {
             })?;
             crate::object_child(&dir, key)
         } else {
-            let digest = blake3::Hash::from_bytes(
-                reference.digest.as_slice().try_into().map_err(invalid)?,
-            )
-            .to_hex();
+            let digest =
+                blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
+                    .to_hex();
             self.prefix
                 .clone()
                 .join("objects")
@@ -373,8 +372,26 @@ impl DatasetStateReader {
         }))
     }
     /// The table's data files whose rows are in no published NDV sketch.
+    /// The live data files whose rows are in no published NDV sketch. A file
+    /// of a snapshot not yet live (a compaction's output before its commit)
+    /// is left out: its rows are another live file's.
     pub(crate) fn unsketched_files(&self, table_id: &str) -> Vec<String> {
-        self.rows(table_id).unsketched.iter().cloned().collect()
+        let t = self.rows(table_id);
+        if t.unsketched.is_empty() {
+            return Vec::new();
+        }
+        let live = t.live_snapshots();
+        let live_keys: std::collections::BTreeSet<String> = t
+            .files
+            .keys()
+            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
+            .map(|(_, path)| TableState::file_key(path))
+            .collect();
+        t.unsketched
+            .iter()
+            .filter(|key| live_keys.contains(*key))
+            .cloned()
+            .collect()
     }
     /// Every snapshot's files: the rows of live and staged snapshots, and
     /// each replaced snapshot the state keeps, resolved through its delta.

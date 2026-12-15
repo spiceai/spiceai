@@ -54,8 +54,7 @@ use snafu::{Snafu, ensure};
 
 use crate::data_files::DataFiles;
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, ObjRef, PartitionField, Record, Select,
-    action::Kind,
+    Action, ColdEntry, DvEntry, FileEntry, ObjRef, PartitionField, Record, Select, action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
@@ -167,8 +166,10 @@ pub struct TableState {
     /// entry adds its key (`FileEntry::sketch_pending`); a statistics record
     /// whose sketches hold its rows removes it (`SetTableStats::sketched`); so
     /// does the key leaving the table's files. A record that retires an
-    /// unsketched file adds the keys of the files it writes, which may hold
-    /// that file's rows (a compaction's output).
+    /// unsketched file adds the keys of the data files it makes live, which
+    /// may hold that file's rows (a compaction's output, written by an earlier
+    /// record). Clearing the statistics (`ClearTableStats`) adds every live
+    /// data file's key.
     pub unsketched: SharedSet<String>,
     /// Snapshots a record took out of the live set and no sweep has forgotten,
     /// each kept as a delta from its successor ([`crate::snapshots`]). `files`
@@ -253,7 +254,11 @@ impl TableState {
     pub fn blob_keys(&self) -> impl Iterator<Item = &str> {
         self.schema
             .iter()
-            .chain(self.stats.iter().flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)))
+            .chain(
+                self.stats
+                    .iter()
+                    .flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)),
+            )
             .chain(self.pk_index.iter().map(|(_, index)| index))
             .chain(
                 self.cold
@@ -574,14 +579,18 @@ impl DatasetState {
                     })?;
             }
         }
-        for (table_id, (action, live_before)) in before {
+        for (table_id, (action, files_change, live_before)) in before {
             if self.unknown.contains(&table_id) {
                 continue;
             }
             let Some(table) = self.tables.get_mut(&table_id) else {
                 continue;
             };
-            let live_after = table.live_keys();
+            let live_after = if files_change {
+                table.live_keys()
+            } else {
+                table.blob_keys().map(str::to_string).collect()
+            };
             if let Some(key) = live_after.iter().find(|key| table.retired.contains(*key)) {
                 return GuardSnafu {
                     action,
@@ -590,7 +599,11 @@ impl DatasetState {
                 }
                 .fail();
             }
-            sketches.apply(&table_id, table, &live_before, &live_after);
+            if files_change {
+                sketches.apply(&table_id, table, &live_before, &live_after);
+            } else {
+                sketches.apply_sketched(&table_id, table);
+            }
             let left: BTreeSet<String> = live_before.difference(&live_after).cloned().collect();
             table.retired.extend(left);
         }
@@ -600,11 +613,14 @@ impl DatasetState {
     /// The live keys, before `actions` apply, of every table one of them can
     /// take a file out of the live set of, or bring a whole snapshot into it,
     /// with the first such action's name. The actions of a `Resolve` that
-    /// commits count as the record's own.
+    /// commits count as the record's own. A table whose actions change only
+    /// its blob references (a statistics record) has only its blob keys
+    /// listed, and `false` beside them: its data files and deletion vectors
+    /// keep their liveness, so the record need not list every file.
     fn live_keys_before(
         &self,
         actions: &[Action],
-    ) -> BTreeMap<String, (&'static str, BTreeSet<String>)> {
+    ) -> BTreeMap<String, (&'static str, bool, BTreeSet<String>)> {
         let mut resolved = Vec::new();
         for action in actions {
             if let Some(Kind::Resolve(a)) = &action.kind
@@ -615,17 +631,24 @@ impl DatasetState {
                 resolved.extend(inner.actions);
             }
         }
-        let mut before = BTreeMap::new();
+        // Per table: the first action that changes its live set, and whether
+        // any changes which data files or deletion vectors are live.
+        let mut changed: BTreeMap<&str, (&'static str, bool)> = BTreeMap::new();
         for action in actions.iter().chain(&resolved) {
-            let changes_live = matches!(
+            let changes_files = matches!(
                 action.kind,
                 Some(
                     Kind::SetCurrentSnapshot(_)
                         | Kind::SetGroup(_)
                         | Kind::RemoveGroups(_)
                         | Kind::RemoveFiles(_)
-                        // Each replaces or drops a blob reference.
-                        | Kind::SetSchema(_)
+                )
+            ) || matches!(&action.kind, Some(Kind::RemoveDeleteFiles(a)) if a.select != Select::Listed as i32 || !a.ids.is_empty());
+            // Each replaces or drops a blob reference.
+            let changes_blobs = matches!(
+                action.kind,
+                Some(
+                    Kind::SetSchema(_)
                         | Kind::SetTableStats(_)
                         | Kind::ClearTableStats(_)
                         | Kind::SetPkIndex(_)
@@ -634,20 +657,28 @@ impl DatasetState {
                         | Kind::ClearColdFiles(_)
                         | Kind::ClearColdStats(_)
                 )
-            ) || matches!(&action.kind, Some(Kind::RemoveDeleteFiles(a)) if a.select != Select::Listed as i32 || !a.ids.is_empty());
-            if let (true, Some(table_id)) = (changes_live, action.table_id()) {
-                before.entry(table_id.to_string()).or_insert_with(|| {
-                    (
-                        action.name(),
-                        self.tables
-                            .get(table_id)
-                            .map(TableState::live_keys)
-                            .unwrap_or_default(),
-                    )
-                });
+            );
+            if let (true, Some(table_id)) = (changes_files || changes_blobs, action.table_id()) {
+                changed.entry(table_id).or_insert((action.name(), false)).1 |= changes_files;
             }
         }
-        before
+        changed
+            .into_iter()
+            .map(|(table_id, (action, files_change))| {
+                let keys = self
+                    .tables
+                    .get(table_id)
+                    .map(|table| {
+                        if files_change {
+                            table.live_keys()
+                        } else {
+                            table.blob_keys().map(str::to_string).collect()
+                        }
+                    })
+                    .unwrap_or_default();
+                (table_id.to_string(), (action, files_change, keys))
+            })
+            .collect()
     }
 
     /// The actions of each prepared transaction `actions` commit.
@@ -731,7 +762,6 @@ impl DatasetState {
         Ok(restored)
     }
 
-    /// The snapshots `actions` store file statistics for, by table.
     /// The files, kept deltas and live snapshots, before `actions` apply, of
     /// every existing table one of them can change a snapshot's manifest in, or
     /// take a snapshot out of the live set of. The copies share the state's
@@ -1076,7 +1106,20 @@ impl DatasetState {
                     exact: a.exact,
                 });
             }
-            Kind::ClearTableStats(a) => self.table(name, &a.table_id)?.stats = None,
+            Kind::ClearTableStats(a) => {
+                // The cleared record's sketches held the live files' rows; with
+                // them gone, no published sketch does.
+                let table = self.table(name, &a.table_id)?;
+                table.stats = None;
+                let live = table.live_snapshots();
+                let keys: Vec<String> = table
+                    .files
+                    .keys()
+                    .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
+                    .map(|(_, path)| TableState::file_key(path))
+                    .collect();
+                table.unsketched.extend(keys);
+            }
             Kind::AddColdFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
                 for file in &a.files {
@@ -1504,6 +1547,17 @@ impl<'a> SketchChanges<'a> {
         changes
     }
 
+    /// Settle `table`'s unsketched files after a record that changes only
+    /// its blob references: the keys the record's sketches hold do not stay.
+    /// No data file entered or left the live set, so no other key changes.
+    fn apply_sketched(&self, table_id: &str, table: &mut TableState) {
+        if let Some(sketched) = self.sketched.get(table_id) {
+            for key in sketched {
+                table.unsketched.remove(*key);
+            }
+        }
+    }
+
     /// Settle `table`'s unsketched files after a record that can change its
     /// live set: `live_before` and `live_after` are its live keys before and
     /// after the record. A file that left with rows in no published sketch may
@@ -1836,7 +1890,7 @@ mod tests {
         let table = || TableRef {
             table_id: "t".into(),
         };
-        let stats = |blob: ObjRef, ndv: Option<ObjRef>| {
+        let table_stats = |blob: ObjRef, ndv: Option<ObjRef>| {
             Action::new(Kind::SetTableStats(crate::proto::SetTableStats {
                 table_id: "t".into(),
                 blob: Some(blob),
@@ -1884,7 +1938,7 @@ mod tests {
                 committed_unix_ms: 0,
                 actions: vec![
                     schema(named("schema1")),
-                    stats(named("stats1"), Some(named("ndv1"))),
+                    table_stats(named("stats1"), Some(named("ndv1"))),
                     pk_index(named("pk1")),
                     cold("c1", named("cstats1"), named("bloom1")),
                     // The empty statistics a clear of cold statistics records,
@@ -1909,7 +1963,7 @@ mod tests {
         // New statistics that republish the same NDV sketches: only the
         // replaced statistics blob retires.
         state
-            .apply(&one(stats(named("stats2"), Some(named("ndv1")))))
+            .apply(&one(table_stats(named("stats2"), Some(named("ndv1")))))
             .expect("restat");
         assert_eq!(retired(&state, "t"), ["blobs/stats1"]);
 
@@ -1932,7 +1986,12 @@ mod tests {
             .expect("clear cold stats");
         assert_eq!(
             retired(&state, "t"),
-            ["blobs/cstats1", "blobs/pk1", "blobs/schema1", "blobs/stats1"]
+            [
+                "blobs/cstats1",
+                "blobs/pk1",
+                "blobs/schema1",
+                "blobs/stats1"
+            ]
         );
         state
             .apply(&one(Action::new(Kind::ClearColdFiles(table()))))
@@ -1975,7 +2034,7 @@ mod tests {
 
         // A retired blob is never referenced again.
         let refused = state
-            .apply(&one(stats(named("stats1"), None)))
+            .apply(&one(table_stats(named("stats1"), None)))
             .expect_err("a retired blob cannot be live again");
         assert!(
             refused.to_string().contains("blobs/stats1"),
@@ -2195,7 +2254,6 @@ mod tests {
                     table_id: "t".into(),
                     select: crate::proto::Select::Listed as i32,
                     snapshot_ids: vec!["staged".into()],
-                    ..Default::default()
                 },
             ))))
             .expect("drop staged");
@@ -2209,7 +2267,11 @@ mod tests {
         state
             .apply(&one(files("t", "c3", &["merged2", "d2"])))
             .expect("add the compaction's outputs");
-        assert_eq!(unsketched(&state, "t"), ["d"], "the outputs are not live yet");
+        assert_eq!(
+            unsketched(&state, "t"),
+            ["d"],
+            "the outputs are not live yet"
+        );
         state
             .apply(&one(set_current("t", "c3")))
             .expect("commit the compaction");
@@ -2219,6 +2281,30 @@ mod tests {
             ["d2"],
             "the output the commit makes live holds d's rows; `merged2`, carried, is not marked"
         );
+    }
+
+    /// A record that clears the statistics marks every live data file: the
+    /// sketches that held their rows are gone.
+    #[test]
+    fn clearing_the_statistics_marks_every_live_file() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![new_files("t", "s", &["a", "b"]), sketched("t", &["a", "b"])],
+            })
+            .expect("append and publish");
+        state
+            .apply(&one(new_files("t", "staged", &["x"])))
+            .expect("stage a file that is not live");
+        assert_eq!(unsketched(&state, "t"), ["x"]);
+        state
+            .apply(&one(Action::new(Kind::ClearTableStats(TableRef {
+                table_id: "t".into(),
+            }))))
+            .expect("clear the statistics");
+        assert_eq!(unsketched(&state, "t"), ["a", "b", "x"]);
     }
 
     /// A compaction that carries a file in place names it in its new snapshot

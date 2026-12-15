@@ -1925,7 +1925,11 @@ impl Model for Protocol {
             let label = self.format_action(&action);
             let event = match action {
                 Action::StartUpload(w) => Event::on(w, label).to(lane_store).tone(Tone::Staged),
-                Action::StageCarry(w) => Event::on(w, label).to(lane_head),
+                Action::StageCarry(w)
+                | Action::RetireOrphan(w, _)
+                | Action::CommitTx(w)
+                | Action::AbortTx(w)
+                | Action::Takeover(w) => Event::on(w, label).to(lane_head),
                 Action::FinishUpload(i) => {
                     let w = before.puts.get(i).map_or(0, |(w, _)| *w);
                     Event::on(lane_store, label).to(w)
@@ -1936,9 +1940,6 @@ impl Model for Protocol {
                 | Action::Remove(w)
                 | Action::Prepare(w)
                 | Action::Retry(w) => Event::on(w, label).to(lane_head).tone(Tone::Staged),
-                Action::CommitTx(w) | Action::AbortTx(w) | Action::Takeover(w) => {
-                    Event::on(w, label).to(lane_head)
-                }
                 Action::Deliver(i) => {
                     let w = before.net.get(i).map_or(0, |r| r.writer);
                     let ok = after.version > before.version;
@@ -1967,7 +1968,6 @@ impl Model for Protocol {
                 Action::Sweep(_) | Action::DeleteLand(_) | Action::DeleteFail(_) => {
                     Event::on(lane_readers, label).to(lane_store)
                 }
-                Action::RetireOrphan(w, _) => Event::on(w, label).to(lane_head),
                 Action::Plan | Action::Forget => Event::on(lane_readers, label).to(lane_head),
                 Action::EndScan
                 | Action::RestoreStart

@@ -9,7 +9,10 @@ description: >
   the data-file retention has passed. Without that, the state location gains a
   blob per statistics update for as long as the table is written. The blobs
   the state still references survive: the table answers the same rows, with
-  its schema, after a restart that reads them back.
+  its schema, after a restart that reads them back. A writer killed before
+  it records an append's statistics leaves the append's files unsketched;
+  the next start does not answer `COUNT(*)` from the shorter count the record
+  still holds, and sketches those files again.
 
 sources:
   # The state location: a local directory, the same object-store interface as
@@ -65,7 +68,11 @@ steps:
       contains: /blobs/
       every: 5s
       for: 60s
-      max-objects: 200
+      # At most a statistics update a second, each saving a statistics blob
+      # and at most one NDV blob, kept for the 20 s retention before the sweep
+      # deletes them: about 40, with room for the sweep's cadence. Without
+      # retirement the count passes 100 before the first sample.
+      max-objects: 80
   - stop-background: { id: writer }
   # Every insert landed once, with its values.
   - query: >
@@ -82,3 +89,17 @@ steps:
   - restart: {}
   - query: SELECT count(*) AS n, max(id) AS last, sum(score) AS scores FROM events
     expect: { same-as: before }
+
+  # Kill the writer right after an append commits, before the debounced
+  # statistics update records its count. `COUNT(*)` after the start must
+  # count the appended rows too, not answer the shorter recorded count.
+  - query: SELECT count(*) AS n FROM events
+    id: before-kill
+    expect: {}
+  - flight-exec: INSERT INTO events SELECT value + 1000000, 'killed', 0 FROM generate_series(1, 600)
+    count: 600
+  - restart: { kill: KILL }
+  - query: SELECT count(*) - 600 AS n FROM events
+    expect: { same-as: before-kill }
+  - query: SELECT count(*) AS killed FROM events WHERE name = 'killed'
+    expect: { rows: [['600']] }

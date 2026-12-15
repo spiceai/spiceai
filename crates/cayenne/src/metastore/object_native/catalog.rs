@@ -826,6 +826,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
     fn keeps_retirement_record(&self) -> bool {
         true
     }
+    fn saves_scan_file_statistics(&self) -> bool {
+        false
+    }
     fn committed_files_below(
         &self,
         table_id: &str,

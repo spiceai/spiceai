@@ -324,7 +324,6 @@ fn resolve_in(
     None
 }
 
-
 /// The rows `files` holds for `snapshot`.
 pub(crate) fn rows_of(files: &SharedMap<FileKey, Arc<FileEntry>>, snapshot: &str) -> Manifest {
     let start: FileKey = (Arc::from(snapshot), Arc::from(""));
