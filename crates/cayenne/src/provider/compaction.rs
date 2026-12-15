@@ -571,7 +571,7 @@ impl CompactionBackoff {
             Ok(false) => {}
             Err(_) => {
                 let next = match *pause {
-                    Some((until, last)) if now < until + COMPACTION_FAILURE_BACKOFF_MAX => {
+                    Some((until, last)) if now <= until + COMPACTION_FAILURE_BACKOFF_MAX => {
                         last.saturating_mul(2).min(COMPACTION_FAILURE_BACKOFF_MAX)
                     }
                     _ => COMPACTION_FAILURE_BACKOFF_MIN,
@@ -1914,18 +1914,27 @@ mod tests {
         assert_eq!(backoff.last_pause(), None, "a pass that commits ends it");
         assert!(!backoff.paused());
 
-        backoff.record(&Err::<bool, ()>(()));
-        backoff.end_pause();
-        backoff.record(&Err::<bool, ()>(()));
-        let long_after = Instant::now()
-            + COMPACTION_FAILURE_BACKOFF_MIN * 2
-            + COMPACTION_FAILURE_BACKOFF_MAX
-            + Duration::from_secs(1);
-        backoff.record_at(&Err::<bool, ()>(()), long_after);
+        // The window runs for the longest pause from when the last pause ended.
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), start);
+        let ended = start + COMPACTION_FAILURE_BACKOFF_MIN;
+        let inside = ended + COMPACTION_FAILURE_BACKOFF_MAX.saturating_sub(second);
+        backoff.record_at(&Err::<bool, ()>(()), inside);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "a failure just inside the window doubles the pause"
+        );
+        let ended = inside + COMPACTION_FAILURE_BACKOFF_MIN * 2;
+        backoff.record_at(
+            &Err::<bool, ()>(()),
+            ended + COMPACTION_FAILURE_BACKOFF_MAX + second,
+        );
         assert_eq!(
             backoff.last_pause(),
             Some(COMPACTION_FAILURE_BACKOFF_MIN),
-            "a failure long after the last pause ended starts over"
+            "a failure past the window starts over"
         );
     }
 
