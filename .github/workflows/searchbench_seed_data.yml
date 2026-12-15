@@ -27,6 +27,8 @@ jobs:
   seed:
     name: Seed otel_logs
     runs-on: spiceai-dev-runners
+    # RustFS trusts the OIDC token of jobs in this environment, as for the other RustFS jobs.
+    environment: ci
     # Two runs writing the same objects at once would race; queue them instead.
     concurrency:
       group: searchbench-seed-data
