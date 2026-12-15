@@ -119,10 +119,10 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `4de5c0fb32972068a5078461df86a4b50eb2e182` | `spiceai-55-release-2.4` |
 | [datafusion-ballista](#datafusion-ballista) | `432924cd9644117729c7e010efc60a8cec8f0119` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `109661cc833e7f8919e1b3c65011ed9db0883312` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `bc28b14282501d7c3bb9ee8ae7a941f86d707910` | `spiceai-55-release-2.4` |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `4c82bc189ebfbd959035b22e8d05d734727c5b75` | `spiceai-55-release-2.4` |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
-| [duckdb-rs](#duckdb-rs) | `40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9` | `spiceai-1.4.4` (datafusion-table-providers pins this exact revision; the two move together) |
+| [duckdb-rs](#duckdb-rs) | `98ef70b19cd9200573198620169b93661e930a71` | `spiceai-1.4.4` (datafusion-table-providers pins this exact revision; the two move together) |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `a6b07b8b9625e552c502c3a7229fd4bb7725bd2e` | `spiceai-0.11.0-df-55` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `60d8e5b5ea5efdfa89c0d709428044b553d1b5b0` | `spiceai-release-2.4` |
@@ -462,6 +462,8 @@ requirement and its own ADBC patch lines to 0.25 (`7caad4cc`, spiceai/arrow-adbc
 cancels an ADBC statement through `get_cancel_handle().try_cancel()`, which 0.25 issues without
 the statement lock (`core/src/sql/db_connection_pool/dbconnection/adbcconn.rs`). No row below
 changes.
+Between `bc28b14` and `4c82bc1` (spiceai/datafusion-table-providers#142, squash-merged), it
+moves only its duckdb-rs pin to `98ef70b`. No row below changes.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
@@ -529,6 +531,11 @@ or build-only — every other row was re-confirmed present, unchanged, at the pi
 revision. Against the previous pin, `8ee4307` (the head of `spiceai-1.4.4-patches-2`,
 which #49 was squash-merged from), the only other source change is an equivalent
 `RecordBatch::try_from_iter(columns)` in `vtab/arrow.rs`.
+Between `40a0ad2` and `98ef70b` (fork PR #59, squash-merged), the fork moves `calamine` to
+0.39 and the `libduckdb-sys` build dependency `zip` to 9, both build-only here: Spice never
+registers the Excel table function, and builds DuckDB `bundled`, so the build script never
+unpacks a downloaded `libduckdb`. No row below changes. `cargo deny check advisories` fails
+on the `calamine` 0.28 and `zip` 4 / 6 advisories if the bump is lost.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
