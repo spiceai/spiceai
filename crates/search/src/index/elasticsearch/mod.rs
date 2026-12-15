@@ -814,6 +814,10 @@ impl VectorIndex for ElasticsearchIndex {
 
 #[async_trait]
 impl Index for ElasticsearchIndex {
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // Elasticsearch shows what it has been sent on its own refresh interval.
+        spice_table::IndexPublication::AsItWrites
+    }
     fn name(&self) -> &'static str {
         "elasticsearch_index"
     }
@@ -1119,6 +1123,10 @@ impl SearchIndex for ElasticsearchTextIndex {
 
 #[async_trait]
 impl Index for ElasticsearchTextIndex {
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // Elasticsearch shows what it has been sent on its own refresh interval.
+        spice_table::IndexPublication::AsItWrites
+    }
     fn name(&self) -> &'static str {
         "elasticsearch_text_index"
     }

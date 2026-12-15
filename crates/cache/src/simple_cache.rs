@@ -315,7 +315,12 @@ impl<
 
     /// Nothing to end or record, for the reason [`Self::begin_table_change`] has
     /// nothing to mark.
-    fn end_table_change(&self, _table_ref: &TableReference, _at: std::time::Instant) {}
+    fn end_table_change(
+        &self,
+        _table_ref: &TableReference,
+        _changed_at: Option<std::time::Instant>,
+    ) {
+    }
 }
 
 #[cfg(test)]

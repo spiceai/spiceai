@@ -641,6 +641,9 @@ mod tests {
     pub(super) struct TestIndex(pub(super) &'static str);
 
     impl Index for TestIndex {
+        fn publication(&self, _window: crate::WriteWindow) -> crate::IndexPublication {
+            crate::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             self.0
         }

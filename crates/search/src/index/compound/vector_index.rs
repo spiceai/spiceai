@@ -161,6 +161,16 @@ impl VectorIndex for CompoundVectorIndex {
 #[async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl Index for CompoundVectorIndex {
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // The write reaches both tiers, so the compound shows it as early as either does.
+        if self.primary.publication(window) == spice_table::IndexPublication::AfterInputEnds
+            && self.secondary.publication(window) == spice_table::IndexPublication::AfterInputEnds
+        {
+            spice_table::IndexPublication::AfterInputEnds
+        } else {
+            spice_table::IndexPublication::AsItWrites
+        }
+    }
     fn name(&self) -> &'static str {
         "CompoundVectorIndex"
     }

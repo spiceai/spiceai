@@ -313,6 +313,16 @@ impl std::fmt::Debug for FullTextDatabaseIndex {
 
 #[async_trait]
 impl Index for FullTextDatabaseIndex {
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // A write window stages every document until `on_write_complete` commits it
+        // (`test_deferred_commit_defers_visibility_until_write_complete`), except an `Append`
+        // window of a stream-attached index, whose stream commits as it writes.
+        if window == WriteWindow::Append && self.stream_attached.load(Ordering::Acquire) {
+            spice_table::IndexPublication::AsItWrites
+        } else {
+            spice_table::IndexPublication::AfterInputEnds
+        }
+    }
     fn name(&self) -> &'static str {
         "full_text"
     }

@@ -330,9 +330,10 @@ pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
     fn begin_table_change(&self, table_ref: &TableReference);
 
     /// Ends one [`Self::begin_table_change`] of `table_ref`, and records that the
-    /// table changed at `at`. A table begun more than once stays marked until
-    /// every begin has ended.
-    fn end_table_change(&self, table_ref: &TableReference, at: std::time::Instant);
+    /// table changed at `changed_at` when it did; a change that published nothing
+    /// passes `None`. A table begun more than once stays marked until every begin
+    /// has ended.
+    fn end_table_change(&self, table_ref: &TableReference, changed_at: Option<std::time::Instant>);
 }
 
 #[derive(Clone)]
@@ -577,6 +578,7 @@ fn first_error<const N: usize>(outcomes: [Result<()>; N]) -> Result<()> {
 pub struct RefreshPublication {
     search: Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>>,
     tables: Vec<TableReference>,
+    changed: bool,
 }
 
 impl RefreshPublication {
@@ -584,6 +586,13 @@ impl RefreshPublication {
     #[must_use]
     pub fn tables(&self) -> &[TableReference] {
         &self.tables
+    }
+
+    /// Ends the publication without recording a change: for a write that is known
+    /// to have published nothing (a retention check that deleted no row, a group of
+    /// change batches that changed none). The caches keep what they had.
+    pub fn abandon(mut self) {
+        self.changed = false;
     }
 }
 
@@ -597,10 +606,10 @@ impl std::fmt::Debug for RefreshPublication {
 
 impl Drop for RefreshPublication {
     fn drop(&mut self) {
-        let at = std::time::Instant::now();
+        let changed_at = self.changed.then(std::time::Instant::now);
         if let Some(search) = &self.search {
             for table in &self.tables {
-                search.end_table_change(table, at);
+                search.end_table_change(table, changed_at);
             }
         }
     }
@@ -701,6 +710,7 @@ impl Caching {
         RefreshPublication {
             search: self.search.clone(),
             tables,
+            changed: true,
         }
     }
 
@@ -744,11 +754,10 @@ impl Caching {
 ///
 /// Client writes (DML and Flight `do_put`), dataset reload and unload stamp
 /// the SQL results cache's clock. Accelerated refresh, CDC and retention stamp
-/// the search cache's clock once they have written. A refresh's write also marks
-/// its tables as changing while it publishes their rows
-/// ([`Caching::begin_refresh_publication`]): the rows are readable before the
-/// write returns, and the mark is what keeps a search read before them out of
-/// the cache meanwhile.
+/// the search cache's clock once they have written, and mark their tables as
+/// changing while they publish ([`Caching::begin_refresh_publication`]): the rows
+/// are readable before the write is done, and the mark is what keeps a search
+/// read before them out of the cache meanwhile.
 ///
 /// Eviction removes resident entries, but an in-flight query can publish after
 /// eviction completes. Every hit therefore consults the clock: an entry whose
@@ -838,12 +847,19 @@ impl TableChangeClock {
     }
 
     /// Ends one [`Self::begin_change`] of `table_ref` and records the change at
-    /// `at`, under one lock: no reader can see the mark gone and the stamp not
-    /// yet there, which would let a result read before the change through.
-    pub(crate) fn end_change(&self, table_ref: &TableReference, at: std::time::Instant) {
+    /// `changed_at`, if any, under one lock: no reader can see the mark gone and
+    /// the stamp not yet there, which would let a result read before the change
+    /// through.
+    pub(crate) fn end_change(
+        &self,
+        table_ref: &TableReference,
+        changed_at: Option<std::time::Instant>,
+    ) {
         let key = Self::resolved_key(table_ref);
         let mut state = self.state.write();
-        Self::record_change_locked(&mut state, key, at);
+        if let Some(at) = changed_at {
+            Self::record_change_locked(&mut state, key, at);
+        }
         if let std::collections::hash_map::Entry::Occupied(mut open) = state.changing.entry(key) {
             if *open.get() > 1 {
                 *open.get_mut() -= 1;
@@ -1903,7 +1919,7 @@ mod tests {
         );
 
         let ended = before + std::time::Duration::from_millis(5);
-        clock.end_change(&TableReference::bare("docs"), ended);
+        clock.end_change(&TableReference::bare("docs"), Some(ended));
         assert!(
             clock.changed_since(&docs, before),
             "a read that began before the change ended is refused after the mark is gone"
@@ -1926,12 +1942,12 @@ mod tests {
 
         clock.begin_change(&TableReference::bare("docs"));
         clock.begin_change(&TableReference::bare("docs"));
-        clock.end_change(&TableReference::bare("docs"), start);
+        clock.end_change(&TableReference::bare("docs"), Some(start));
         assert!(
             clock.changed_since(&docs, probe),
             "one change has ended, the other is still being published"
         );
-        clock.end_change(&TableReference::bare("docs"), start);
+        clock.end_change(&TableReference::bare("docs"), Some(start));
         assert!(
             !clock.changed_since(&docs, probe),
             "both changes ended before the probe's read began"
@@ -2004,6 +2020,29 @@ mod tests {
         assert!(
             !search.tables_changed_since(&docs, after),
             "a search read after the refresh is served"
+        );
+    }
+
+    /// A publication known to have changed nothing (a retention check that deleted no
+    /// row) lets the table back in without recording a change, so the cache keeps
+    /// serving what it had.
+    #[test]
+    fn an_abandoned_refresh_publication_leaves_the_search_cache_as_it_was() {
+        let search = lru_cache::build_from_config::<CachedSearchResult>(
+            &spicepod::component::caching::CacheConfig::default(),
+        )
+        .expect("valid search cache")
+        .as_tabled_provider();
+        let caching = Caching::new().with_search_cache(Arc::clone(&search));
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let before = std::time::Instant::now();
+
+        let publication = caching.begin_refresh_publication(vec![TableReference::bare("docs")]);
+        assert!(search.tables_changed_since(&docs, before));
+        publication.abandon();
+        assert!(
+            !search.tables_changed_since(&docs, before),
+            "a search read before an abandoned publication is still served"
         );
     }
 
@@ -3131,7 +3170,7 @@ mod tests {
             false
         }
         fn begin_table_change(&self, _table_ref: &TableReference) {}
-        fn end_table_change(&self, _table_ref: &TableReference, _at: Instant) {}
+        fn end_table_change(&self, _table_ref: &TableReference, _changed_at: Option<Instant>) {}
     }
 
     /// spiceai/spiceai#14251 review: the caches invalidated for one table each keep

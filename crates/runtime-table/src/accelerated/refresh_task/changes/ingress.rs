@@ -182,6 +182,9 @@ impl RefreshTask {
         refresh_completion: Option<RefreshCompletion>,
         initial_load_completed: Arc<AtomicBool>,
     ) -> crate::accelerated::Result<()> {
+        // However the stream stops, record a change for the batches it handed over and
+        // let the dataset back into the search cache.
+        let _publication_end = super::super::publication::ChangeStreamEnd(self);
         let dataset_name = self.dataset_name.clone();
         let labels = self.dataset_metric_labels.clone();
         let sql = refresh.read().await.display_sql();
@@ -370,6 +373,7 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
+                        self.change_submitted(context.caching);
                         match self
                             .consume_snapshot(
                                 envelope,
@@ -381,6 +385,7 @@ impl RefreshTask {
                             .await
                         {
                             Ok((boundary, rows)) => {
+                                self.change_published(context.caching, rows > 0, false);
                                 if rows > 0 {
                                     self.update_last_updated_at();
                                     if let Some(cache) = context.caching.and_then(Weak::upgrade)
@@ -500,6 +505,7 @@ impl RefreshTask {
                         },
                         delete_batch_size: config.delete_subbatch_max.max(1),
                     };
+                    self.change_submitted(context.caching);
                     match permit.submit_with_position(
                         ChangeBatch::cdc_rows(rows, Arc::clone(&ingress)),
                         options,
@@ -710,6 +716,7 @@ impl RefreshTask {
             return Ok(true);
         }
         let group = std::mem::take(group);
+        self.change_published(context.caching, group.changed, !pending.is_empty());
         if group.changed {
             self.update_last_updated_at();
         }
@@ -815,6 +822,7 @@ impl RefreshTask {
                 return false;
             }
         };
+        self.change_submitted(context.caching);
         let submission = match permit.submit_with_position(
             ChangeBatch::cdc_rows(cdc::LazyChangeBatch::ready(batch), Arc::clone(ingress)),
             options,

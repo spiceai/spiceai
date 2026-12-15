@@ -27,10 +27,15 @@ limitations under the License.
 //! only once its input has ended begins the fence then; any other write begins it
 //! before it starts.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 
 use cache::{Caching, RefreshPublication};
 use datafusion::common::TableReference;
+use tokio::task::{JoinError, JoinHandle};
 
 /// The publication of one refresh write, begun once and ended when dropped or
 /// when [`Self::end`] runs.
@@ -48,6 +53,8 @@ struct FenceState {
     caching: Option<Weak<Caching>>,
     tables: Vec<TableReference>,
     publication: parking_lot::Mutex<Fence>,
+    /// Set when the write's input has ended: from then on the write only publishes.
+    input_ended: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +77,7 @@ impl PublicationFence {
                 caching,
                 tables,
                 publication: parking_lot::Mutex::new(Fence::NotBegun),
+                input_ended: AtomicBool::new(false),
             }),
         }
     }
@@ -88,6 +96,17 @@ impl PublicationFence {
         }
     }
 
+    /// The write's input has ended: begins the fence, if it has not begun, and
+    /// marks the write as only publishing from now on (see [`WriteTask`]).
+    pub(crate) fn input_ended(&self) {
+        self.inner.input_ended.store(true, Ordering::Release);
+        self.begin();
+    }
+
+    fn input_has_ended(&self) -> bool {
+        self.inner.input_ended.load(Ordering::Acquire)
+    }
+
     /// Records that the tables changed now and lets them back into the caches.
     /// It never begins: a write that ended before its fence began published
     /// nothing, and leaves the caches as they were.
@@ -95,5 +114,109 @@ impl PublicationFence {
         let ended = std::mem::replace(&mut *self.inner.publication.lock(), Fence::Ended);
         // Dropped outside the lock: ending takes each cache's clock lock.
         drop(ended);
+    }
+}
+
+/// A refresh write running on a task of its own: aborted when dropped before its
+/// input has ended, and left to finish when dropped after.
+///
+/// Once the input has ended the write only publishes: the accelerator commits
+/// (Cayenne commits an overwrite on a task of its own) and the indexes commit their
+/// windows, some on the blocking pool. Aborting the write then would not stop that
+/// work. It would only end the fence early, and the caches would serve and store
+/// results the commits are about to overtake. So a write cancelled while it publishes
+/// runs to its end, and its task, which holds the fence and the accelerator write lock,
+/// lets them go only once the write has landed.
+pub(crate) struct WriteTask<T> {
+    handle: JoinHandle<T>,
+    fence: PublicationFence,
+}
+
+impl<T> WriteTask<T> {
+    pub(crate) fn new(handle: JoinHandle<T>, fence: PublicationFence) -> Self {
+        Self { handle, fence }
+    }
+}
+
+impl<T> Future for WriteTask<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.handle).poll(cx)
+    }
+}
+
+impl<T> Drop for WriteTask<T> {
+    fn drop(&mut self) {
+        if !self.fence.input_has_ended() {
+            self.handle.abort();
+        }
+    }
+}
+
+/// Begins a publication of `table` in `caching`, if it is still there.
+fn begin(caching: Option<&Weak<Caching>>, table: &TableReference) -> Option<RefreshPublication> {
+    caching
+        .and_then(Weak::upgrade)
+        .map(|caching| caching.begin_refresh_publication(vec![table.clone()]))
+}
+
+impl super::RefreshTask {
+    /// A change batch is about to be handed to the sink, which writes it and its
+    /// indexes in the background: keep the dataset out of the search cache until the
+    /// batches handed over so far have published.
+    pub(super) fn change_submitted(&self, caching: Option<&Weak<Caching>>) {
+        let mut open = self.change_publication.lock();
+        if open.is_none() {
+            *open = begin(caching, &self.dataset_name);
+        }
+    }
+
+    /// A group of change batches has published. `changed` says whether any of them
+    /// changed rows, and `in_flight` whether batches handed over after them are still
+    /// being written. A group that changed rows records the change now, and the
+    /// dataset stays out of the search cache while later batches are in flight. A
+    /// group that changed nothing (heartbeats) records nothing, so the cache keeps
+    /// what it had.
+    pub(super) fn change_published(
+        &self,
+        caching: Option<&Weak<Caching>>,
+        changed: bool,
+        in_flight: bool,
+    ) {
+        let ended = {
+            let mut open = self.change_publication.lock();
+            match (changed, in_flight) {
+                // Begin the next before ending this one, so the dataset is never out
+                // of the mark while batches are in flight.
+                (true, true) => std::mem::replace(&mut *open, begin(caching, &self.dataset_name)),
+                (true, false) => open.take(),
+                (false, true) => None,
+                (false, false) => {
+                    if let Some(publication) = open.take() {
+                        publication.abandon();
+                    }
+                    None
+                }
+            }
+        };
+        // Ended outside the lock: ending takes the cache's clock lock.
+        drop(ended);
+    }
+
+    /// The change stream has stopped: record a change for anything it handed over and
+    /// let the dataset back into the search cache.
+    pub(super) fn change_stream_ended(&self) {
+        let ended = self.change_publication.lock().take();
+        drop(ended);
+    }
+}
+
+/// Ends the change stream's publication however the stream stops.
+pub(super) struct ChangeStreamEnd<'a>(pub(super) &'a super::RefreshTask);
+
+impl Drop for ChangeStreamEnd<'_> {
+    fn drop(&mut self) {
+        self.0.change_stream_ended();
     }
 }

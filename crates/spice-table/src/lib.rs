@@ -64,6 +64,22 @@ pub enum WriteWindow {
     Rebuild,
 }
 
+/// When an index makes the entries a write gives it searchable, relative to that write.
+///
+/// A refresh keeps its dataset out of the search cache only from the end of a write's input
+/// when nothing the write does can be searched before then; otherwise from before the write
+/// starts. See [`Index::publication`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexPublication {
+    /// Entries can become searchable while the write is still reading its input: each
+    /// [`Index::compute_index`] commits, or the store serves what it has been sent.
+    AsItWrites,
+    /// Entries become searchable only after the write's input has ended: when
+    /// [`Index::on_write_complete`] commits them, or, for an index that keeps its entries in
+    /// the accelerated table row, when the table publishes the write.
+    AfterInputEnds,
+}
+
 impl From<InsertOp> for WriteWindow {
     fn from(op: InsertOp) -> Self {
         match op {
@@ -386,6 +402,18 @@ pub trait Index: Debug + Send + Sync + 'static {
         false
     }
 
+    /// When the entries a write of `window` gives this index become searchable.
+    ///
+    /// A refresh keeps its dataset out of the search cache from the end of a write's input
+    /// only when every index of the dataset answers [`IndexPublication::AfterInputEnds`];
+    /// otherwise it does so from before the write starts. Answering `AfterInputEnds` for an
+    /// index that shows entries earlier lets the search cache serve a result the write has
+    /// already overtaken.
+    ///
+    /// Deliberately has no default: every index says, and a wrapper answers for every index
+    /// it wraps (`AfterInputEnds` only when all of them do).
+    fn publication(&self, window: WriteWindow) -> IndexPublication;
+
     /// A replica never starts this dataset's change stream. Indexes that skip a replacing
     /// window while a stream is attached (so they would not drop the stream's documents) must
     /// clear that attachment here, so a replay of the committed acceleration can wipe and
@@ -414,6 +442,9 @@ mod tests {
     struct UnknownIndex;
 
     impl Index for UnknownIndex {
+        fn publication(&self, _window: crate::WriteWindow) -> crate::IndexPublication {
+            crate::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "unknown"
         }

@@ -97,6 +97,9 @@ pub struct ChunkedSearchIndex {
 
 #[async_trait]
 impl Index for ChunkedSearchIndex {
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        self.inner.publication(window)
+    }
     fn name(&self) -> &'static str {
         "ChunkedSearchIndex"
     }
@@ -1270,6 +1273,9 @@ impl VectorIndex for ChunkedVectorIndex {
 
 #[async_trait]
 impl Index for ChunkedVectorIndex {
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        self.inner.publication(window)
+    }
     fn name(&self) -> &'static str {
         "ChunkedVectorIndex"
     }
@@ -1737,6 +1743,9 @@ mod tests {
 
     #[async_trait]
     impl Index for RecordingInner {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "RecordingInner"
         }
@@ -2660,6 +2669,9 @@ mod tests {
 
     #[async_trait]
     impl Index for StatefulChunkInner {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "StatefulChunkInner"
         }

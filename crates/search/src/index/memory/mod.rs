@@ -338,6 +338,15 @@ fn stored_schema(
 
 #[async_trait]
 impl Index for MemoryVectorIndex {
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // A replacing window is staged and swapped in at `on_write_complete`; any other
+        // write lands in the rows readers already see.
+        if window == WriteWindow::ReplaceAll {
+            spice_table::IndexPublication::AfterInputEnds
+        } else {
+            spice_table::IndexPublication::AsItWrites
+        }
+    }
     fn name(&self) -> &'static str {
         INDEX_NAME
     }

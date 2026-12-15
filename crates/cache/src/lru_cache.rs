@@ -436,8 +436,8 @@ impl<
         self.table_changes.begin_change(table_ref);
     }
 
-    fn end_table_change(&self, table_ref: &TableReference, at: Instant) {
-        self.table_changes.end_change(table_ref, at);
+    fn end_table_change(&self, table_ref: &TableReference, changed_at: Option<Instant>) {
+        self.table_changes.end_change(table_ref, changed_at);
     }
 }
 

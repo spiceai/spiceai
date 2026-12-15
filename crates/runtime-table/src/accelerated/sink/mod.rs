@@ -336,6 +336,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Index for FinalizeIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             self.name
         }
@@ -519,6 +522,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Index for StartIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             self.name
         }

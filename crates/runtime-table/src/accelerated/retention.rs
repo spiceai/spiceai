@@ -328,14 +328,27 @@ impl super::AcceleratedTable {
             // stall every write for its duration.
             let _lock_guard = accelerator_write_mutex.lock().await;
 
-            if let Ok(num_records) = apply_retention_filters_once(
+            // The delete makes rows unreadable, and then removes their index entries,
+            // before the search cache can learn of it below: keep the dataset out of the
+            // search cache while it runs, so no search read before it is served after.
+            let publication = caching
+                .as_ref()
+                .map(|caching| caching.begin_refresh_publication(vec![dataset_name.clone()]));
+            let deleted = apply_retention_filters_once(
                 &dataset_name,
                 &accelerator,
                 &federated,
                 expr,
                 &io_runtime,
             )
-            .await
+            .await;
+            match (&deleted, publication) {
+                // Nothing was deleted, so nothing the search cache holds is stale.
+                (Ok(0), Some(publication)) => publication.abandon(),
+                (_, publication) => drop(publication),
+            }
+
+            if let Ok(num_records) = deleted
                 && num_records > 0
                 && let Some(cache_provider) = caching.as_ref()
                 && let Err(e) = cache_provider

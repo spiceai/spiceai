@@ -7005,6 +7005,9 @@ mod tests {
 
     #[async_trait]
     impl spice_table::Index for LifecycleIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "lifecycle"
         }

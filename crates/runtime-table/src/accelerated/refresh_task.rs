@@ -250,10 +250,20 @@ pub(crate) fn publishes_as_it_reads(
             LayerWalk::Write,
         )
         .is_some()
-        || !collect_all_indexes(accelerator, federated).is_empty()
-        || synchronized_tables
+        || collect_all_indexes(accelerator, federated)
             .iter()
-            .any(|table| !collect_indexes_from_provider(&table.child_accelerator()).is_empty())
+            .any(|index| publishes_while_replacing(index.as_ref()))
+        || synchronized_tables.iter().any(|table| {
+            collect_indexes_from_provider(&table.child_accelerator())
+                .iter()
+                .any(|index| publishes_while_replacing(index.as_ref()))
+        })
+}
+
+/// Whether `index` can make entries of an overwrite searchable before its input ends.
+fn publishes_while_replacing(index: &(dyn spice_table::Index + Send + Sync)) -> bool {
+    index.publication(spice_table::WriteWindow::ReplaceAll)
+        == spice_table::IndexPublication::AsItWrites
 }
 
 /// Whether a successful refresh changed the accelerator's contents.
@@ -614,6 +624,7 @@ impl RefreshTaskBuilder {
             append_cursor_store: self.append_cursor_store,
             data_update_publisher: self.data_update_publisher,
             caching: self.caching,
+            change_publication: parking_lot::Mutex::new(None),
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
         }
@@ -716,6 +727,9 @@ pub struct RefreshTask {
     data_update_publisher: Option<DataUpdatePublisher>,
     /// The caches a refresh keeps its tables out of while it publishes them.
     caching: Option<Weak<Caching>>,
+    /// While change batches the change stream has handed to the sink are still being
+    /// written, the dataset is kept out of the search cache (see `publication`).
+    change_publication: parking_lot::Mutex<Option<cache::RefreshPublication>>,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
@@ -1371,14 +1385,15 @@ impl RefreshTask {
                 .map(SynchronizedTable::child_dataset_name),
         );
         let publication = publication::PublicationFence::new(self.caching.clone(), written_tables);
-        // An overwrite of an unpartitioned table that keeps no index makes nothing
-        // readable until its input has ended: an accelerator never shows half an
-        // overwrite (`sink::table`'s tests hold Cayenne and Arrow to it), so the
-        // fence opens when the input ends and the cache keeps serving while the
-        // source is read. Any other write may publish as it reads: Cayenne writes
-        // an unkeyed append in segments, an index computes and may store its
-        // entries while the input is read, and no test holds a partitioned table
-        // to it. Those keep the tables out of the caches from before the write.
+        // An overwrite of an unpartitioned table makes nothing readable until its
+        // input has ended: an accelerator never shows half an overwrite
+        // (`sink::table`'s tests hold Cayenne and Arrow to it), and an index that
+        // answers `IndexPublication::AfterInputEnds` shows its entries no earlier.
+        // So the fence opens when the input ends, and the cache keeps serving while
+        // the source is read. Any other write may publish as it reads: Cayenne
+        // writes an unkeyed append in segments, an index that answers `AsItWrites`
+        // shows entries while the input is read, and no test holds a partitioned
+        // table to it. Those keep the tables out of the caches from before the write.
         if publishes_as_it_reads(
             overwrite,
             &self.accelerator,
@@ -1464,7 +1479,7 @@ impl RefreshTask {
                             )),
                         }
                     } else {
-                        publication.begin();
+                        publication.input_ended();
                         // The receiver lives in the refresh that reads these stats after its
                         // write, so it is gone only when that refresh ended first: cancelled,
                         // as at shutdown, or failed. Either way no one reads the stats, and the
@@ -1482,7 +1497,7 @@ impl RefreshTask {
 
         let record_batch_stream = Box::pin(observed_record_batch_stream);
 
-        let _lock_guard = self.accelerator_write_mutex.lock().await;
+        let write_lock = Arc::clone(&self.accelerator_write_mutex).lock_owned().await;
         // Ordering versions by time, the refresh may have counted the rows it did not
         // keep before the write; then the table counts none of its own.
         let (superseded, table_counts) = match counted_before_write {
@@ -1496,30 +1511,36 @@ impl RefreshTask {
             superseded: table_counts.then(|| Arc::clone(&superseded)),
             row_versions,
         };
+        let landed = publication.clone();
         let insert = async move {
-            sink_lock
+            let result = sink_lock
                 .insert_into(record_batch_stream, overwrite, &write)
-                .await
+                .await;
+            // The write has returned, so its rows and indexes are readable or it
+            // published nothing: record the change and let the tables back in. The
+            // write lock goes back to the refresh, which holds it to its end as before;
+            // a refresh that was dropped lets it go here.
+            landed.end();
+            (result, write_lock)
         };
         // The write is CPU-heavy (sort, encode): run it on the dedicated refresh runtime, when
-        // provided, to keep it off the main runtime, which serves queries.
-        let result = match self.cpu_runtime.clone() {
-            Some(refresh_runtime) => {
-                let request_context = RequestContext::current(AsyncMarker::new().await);
-                let task = refresh_runtime
-                    .spawn(request_context.scope(insert).instrument(Span::current()));
-                tokio_util::task::AbortOnDropHandle::new(task)
-                    .await
-                    .unwrap_or_else(|join_error| {
-                        Err(RetryError::transient(super::Error::FailedToWriteData {
-                            source: DataFusionError::External(Box::new(join_error)),
-                        }))
-                    })
-            }
-            None => insert.await,
-        };
-        // The write has returned, so its rows and indexes are readable or it
-        // published nothing: record the change and let the tables back in.
+        // provided, to keep it off the main runtime, which serves queries. It runs on a task of
+        // its own either way, so a refresh dropped while the write publishes lets it land
+        // (see `publication::WriteTask`).
+        let runtime = self.cpu_runtime.clone().unwrap_or_else(Handle::current);
+        let request_context = RequestContext::current(AsyncMarker::new().await);
+        let task = runtime.spawn(request_context.scope(insert).instrument(Span::current()));
+        let (result, _write_lock) =
+            match publication::WriteTask::new(task, publication.clone()).await {
+                Ok((result, write_lock)) => (result, Some(write_lock)),
+                Err(join_error) => (
+                    Err(RetryError::transient(super::Error::FailedToWriteData {
+                        source: DataFusionError::External(Box::new(join_error)),
+                    })),
+                    None,
+                ),
+            };
+        // A write task that panicked ended without ending the fence.
         publication.end();
         if let Err(e) = result {
             let error_message = format_datafusion_error(&e);
@@ -4768,6 +4789,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl spice_table::Index for TestRefreshIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "test_refresh_index"
         }
@@ -8123,7 +8147,7 @@ mod publication_tests {
         accelerator: Arc<dyn TableProvider>,
         search: Arc<dyn cache::TabledCacheProvider<CachedSearchResult> + Send + Sync>,
         // Held so the task's weak handle stays live.
-        _caching: Arc<Caching>,
+        caching: Arc<Caching>,
         published: Arc<Notify>,
         release: Arc<Notify>,
         schema: SchemaRef,
@@ -8168,7 +8192,7 @@ mod publication_tests {
             task,
             accelerator,
             search,
-            _caching: caching,
+            caching,
             published,
             release,
             schema,
@@ -8246,14 +8270,17 @@ mod publication_tests {
         );
     }
 
-    /// A refresh cancelled while it publishes (a shutdown, a dataset removed)
-    /// still records the change and lets the table back into the cache: it must
-    /// not leave the table bypassing the cache for good.
+    /// A refresh dropped while its write publishes (a new refresh request replaces
+    /// it, or the dataset goes away) lets the write land: the publishing work it has
+    /// started, such as an accelerator's commit task or an index's blocking commit,
+    /// does not stop with it. The table stays out of the cache until the write has
+    /// landed and only then is the change recorded, so no search read before that is
+    /// served after it, and the next write can start.
     #[tokio::test]
-    async fn a_refresh_cancelled_while_publishing_lets_the_table_back_into_the_cache() {
+    async fn a_refresh_cancelled_while_publishing_keeps_the_table_out_of_the_cache_until_its_write_lands()
+     {
         let f = fixture("docs");
         let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
-        let cached_before = std::time::Instant::now();
 
         let write = tokio::spawn({
             let task = Arc::clone(&f.task);
@@ -8261,24 +8288,89 @@ mod publication_tests {
             async move { task.write_streaming_data_update(None, update, None).await }
         });
         f.published.notified().await;
-        assert!(
-            f.search
-                .tables_changed_since(&docs, std::time::Instant::now())
-        );
-
         write.abort();
         assert!(
             write.await.is_err_and(|e| e.is_cancelled()),
-            "the write was cancelled"
+            "the refresh was cancelled"
         );
-        let after = std::time::Instant::now() + Duration::from_millis(1);
+        let read_while_landing = std::time::Instant::now();
         assert!(
-            f.search.tables_changed_since(&docs, cached_before),
-            "the rows it published may be readable, so a search cached before it stays refused"
+            f.search.tables_changed_since(&docs, read_while_landing),
+            "a search read while the cancelled write is still landing is neither served nor stored"
+        );
+
+        f.release.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while f
+            .search
+            .tables_changed_since(&docs, std::time::Instant::now())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cancelled write never landed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            f.search.tables_changed_since(&docs, read_while_landing),
+            "a search read before the write landed stays refused"
+        );
+        assert_eq!(
+            row_count(&f.accelerator).await,
+            3,
+            "the cancelled write landed"
+        );
+
+        // The landed write let the accelerator write lock go, so the next write runs.
+        f.release.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            f.task
+                .write_streaming_data_update(None, rows(&f.schema, vec![4, 5]), None),
+        )
+        .await
+        .expect("the next write must not wait on the cancelled one")
+        .expect("the next write should succeed");
+        assert_eq!(row_count(&f.accelerator).await, 2);
+    }
+
+    /// A refresh dropped before its write's input has ended stops the write: it has
+    /// published nothing, so the cache keeps what it had.
+    #[tokio::test]
+    async fn a_refresh_cancelled_before_its_input_ends_stops_its_write() {
+        let f = fixture("docs");
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let cached_before = std::time::Instant::now();
+        let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let update = rows_held_open(
+            &f.schema,
+            vec![1, 2, 3],
+            UpdateType::Overwrite,
+            Arc::clone(&asked),
+            Arc::clone(&release),
+        );
+        let write = tokio::spawn({
+            let task = Arc::clone(&f.task);
+            async move { task.write_streaming_data_update(None, update, None).await }
+        });
+        asked.notified().await;
+        write.abort();
+        assert!(
+            write.await.is_err_and(|e| e.is_cancelled()),
+            "the refresh was cancelled"
+        );
+        // Were the write still running, ending its input now would let it publish.
+        release.notify_one();
+        f.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            row_count(&f.accelerator).await,
+            0,
+            "the write stopped with the refresh"
         );
         assert!(
-            !f.search.tables_changed_since(&docs, after),
-            "the cancelled refresh no longer keeps the table out of the cache"
+            !f.search.tables_changed_since(&docs, cached_before),
+            "nothing was published, so the cache keeps what it had"
         );
     }
 
@@ -8340,8 +8432,31 @@ mod publication_tests {
     struct AnyIndex;
 
     impl spice_table::Index for AnyIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "any_index"
+        }
+        fn required_columns(&self) -> Vec<String> {
+            vec!["id".to_string()]
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// An index that, like the local full-text index, shows nothing of a write until
+    /// the write completes.
+    #[derive(Debug)]
+    struct AtCompletionIndex;
+
+    impl spice_table::Index for AtCompletionIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AfterInputEnds
+        }
+        fn name(&self) -> &'static str {
+            "at_completion_index"
         }
         fn required_columns(&self) -> Vec<String> {
             vec!["id".to_string()]
@@ -8451,6 +8566,35 @@ mod publication_tests {
         assert!(refused_while_input_open(indexed, UpdateType::Overwrite).await);
     }
 
+    /// An index that shows nothing of an overwrite before the write completes keeps the
+    /// fence at the end of the input, so a full-text dataset keeps its search cache while
+    /// the source is read.
+    #[tokio::test]
+    async fn an_overwrite_of_a_table_whose_index_publishes_at_completion_keeps_the_cache_until_its_input_ends()
+     {
+        let indexed: Arc<dyn TableProvider> = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![Arc::new(
+                AtCompletionIndex,
+            )])),
+            mem_table(),
+        );
+        assert!(!refused_while_input_open(indexed, UpdateType::Overwrite).await);
+    }
+
+    /// One index that shows entries as it writes is enough to fence from before the write.
+    #[tokio::test]
+    async fn an_overwrite_with_any_index_that_publishes_as_it_writes_is_fenced_from_before_it_starts()
+     {
+        let indexed: Arc<dyn TableProvider> = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::new(AtCompletionIndex),
+                Arc::new(AnyIndex),
+            ])),
+            mem_table(),
+        );
+        assert!(refused_while_input_open(indexed, UpdateType::Overwrite).await);
+    }
+
     /// An index on the source side (S3 Vectors and Elasticsearch attach there)
     /// computes and stores its entries while the refresh reads, so it is fenced
     /// from before the write as well.
@@ -8464,6 +8608,49 @@ mod publication_tests {
         );
         assert!(
             refused_while_input_open_from(mem_table(), indexed_source, UpdateType::Overwrite).await
+        );
+    }
+
+    /// The change stream's fence over the life of a stream: a heartbeat group records
+    /// nothing, a group that changed rows records the change and keeps the dataset out
+    /// of the cache while later batches are in flight, and the end of the stream lets
+    /// it back in.
+    #[tokio::test]
+    async fn the_change_stream_keeps_the_dataset_out_of_the_cache_while_batches_are_in_flight() {
+        let f = fixture("docs");
+        let caching = Arc::downgrade(&f.caching);
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let cached_before = std::time::Instant::now();
+        let later = || std::time::Instant::now() + Duration::from_millis(1);
+
+        // A heartbeat: handed over, published, changed nothing.
+        f.task.change_submitted(Some(&caching));
+        assert!(f.search.tables_changed_since(&docs, later()));
+        f.task.change_published(Some(&caching), false, false);
+        assert!(
+            !f.search.tables_changed_since(&docs, cached_before),
+            "a group that changed nothing leaves the cache as it was"
+        );
+
+        // Two batches in flight; the first group changes rows.
+        f.task.change_submitted(Some(&caching));
+        f.task.change_submitted(Some(&caching));
+        f.task.change_published(Some(&caching), true, true);
+        assert!(
+            f.search.tables_changed_since(&docs, cached_before),
+            "the change of the published group is recorded"
+        );
+        assert!(
+            f.search.tables_changed_since(&docs, later()),
+            "a batch still in flight keeps the dataset out of the cache"
+        );
+
+        // The stream stops with that batch still handed over.
+        f.task.change_stream_ended();
+        let after = later();
+        assert!(
+            !f.search.tables_changed_since(&docs, after),
+            "the end of the stream lets the dataset back in"
         );
     }
 }

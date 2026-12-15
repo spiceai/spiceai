@@ -220,6 +220,9 @@ mod tests {
 
     #[async_trait]
     impl Index for RecordingIndex {
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "recording"
         }
