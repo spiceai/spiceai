@@ -1417,20 +1417,20 @@
     {
       "run": "object-native-replica-cdc-update-duplicate",
       "who": "a",
-      "key": "stop-background: keys-twice",
+      "key": "stop-background: lines-twice",
       "kind": "other",
-      "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"order 21392 carrier 3 order 21392 carrier null\"), expected Some(\"none\")",
-      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(\"(order|line) [0-9]+ ",
+      "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"line 363633 delivered false line 363633 delivered true line 363634 delivered false line 363634 delivered true line 363635 delivered false",
+      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(.line [0-9]+ delivered false line [0-9]+ delivered true",
       "group": "cayenne",
       "may-pass": true
     },
     {
       "run": "object-native-replica-cdc-update-duplicate",
       "who": "b",
-      "key": "stop-background: keys-twice",
+      "key": "stop-background: orders-twice",
       "kind": "other",
       "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"order 21392 carrier 3 order 21392 carrier null\"), expected Some(\"none\")",
-      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(\"(order|line) [0-9]+ ",
+      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(.order [0-9]+ carrier [0-9]+ order [0-9]+ carrier null",
       "group": "cayenne",
       "may-pass": true
     }

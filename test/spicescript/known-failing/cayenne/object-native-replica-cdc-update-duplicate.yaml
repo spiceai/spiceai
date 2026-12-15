@@ -6,16 +6,15 @@
 # plain Cayenne under the same changes. Every answer after the changes stop
 # matches the source. #17121 (fixed by #17296) was the same symptom after a SQL
 # UPDATE on the writer; this is the CDC path.
-# B takes one of the two datasets over soon after it joins, so each instance is
-# the replica of one dataset and either one's reads can fail. About half the
-# runs reproduce it, so the ledger lets each instance's read check pass; any
-# other failure still fails.
+# About half the runs reproduce it, so the ledger lets each replica's recording
+# stream pass. The writer's reads, the replica's other reads (which allow only
+# this shape of duplicate), and the final comparisons have no ledger entry.
 name: object-native-replica-cdc-update-duplicate
-duration: 309s
+duration: 354s
 description: >
   Two instances share one S3 state location and two PostgreSQL CDC
-  datasets; each dataset is written by one instance and served by the other
-  as a replica. For five minutes the source runs
+  datasets; A writes one and B the other, and each serves the other's as a
+  replica. For five minutes the source runs
   ten transactions a second, each inserting an order with its lines and
   delivering the oldest open order, which updates that order and its lines.
   Every read on either instance sees each key once, and afterwards both
@@ -105,7 +104,9 @@ steps:
         END $$;
     only: a
 
-  # A starts first and writes both datasets; B joins and takes one over.
+  # A starts first and writes both datasets; B joins and asks for the half
+  # whose names sort first, `order_line`, so A writes `orders` and serves
+  # `order_line`, and B the reverse.
   - start: {}
     only: a
   - query: SELECT count(*) AS n, count(o_carrier_id) AS delivered FROM orders
@@ -113,33 +114,81 @@ steps:
     only: a
   - start: {}
     only: b
+  # The handover takes about 40 s; known-failing runs cap each wait at 30 s.
+  - sleep: 30s
+  - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }
+    eventually: 120s
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
   - query: SELECT count(*) AS n, count(ol_delivery_d) AS delivered FROM order_line
     eventually: 90s
-    only: b
 
   - background: { id: changes, source-exec: { src: SELECT tick() }, every: 100ms }
     only: a
-  # Each instance reads both datasets ten times a second. A read names any
-  # key it sees twice, with the column the update sets, so a failure shows
-  # both versions.
+  # Each instance reads both datasets ten times a second, and each read names
+  # any key it sees twice with the column the update sets, so a failure shows
+  # both versions. Reads of the dataset an instance writes must never see a key
+  # twice. Reads of the dataset it serves as a replica run twice over: the
+  # `-served` stream allows only the known defect (one key's row before and
+  # after its update) and fails on anything else, and the `-twice` stream
+  # records that defect for the ledger.
   - background:
-      id: keys-twice
-      query: >-
-        SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (
-          SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k
-          FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id
-          UNION ALL
-          SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k
-          FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)
+      id: orders-written
+      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id)"
       every: 100ms
       expect: { keys_seen_twice: none }
+    only: a
+  - background:
+      id: lines-written
+      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: b
+  - background:
+      id: lines-served
+      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: a
+  - background:
+      id: orders-served
+      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: b
+  - background:
+      id: lines-twice
+      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: a
+  - background:
+      id: orders-twice
+      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: b
   - sleep: 300s
   - stop-background: { id: changes }
     only: a
-  - stop-background: { id: keys-twice }
+  - stop-background: { id: orders-written }
+    only: a
+  - stop-background: { id: lines-written }
+    only: b
+  - stop-background: { id: lines-served, allow: ['invariant broken: keys_seen_twice = Some\(.line [0-9]+ delivered false line [0-9]+ delivered true'] }
+    only: a
+  - stop-background: { id: orders-served, allow: ['invariant broken: keys_seen_twice = Some\(.order [0-9]+ carrier [0-9]+ order [0-9]+ carrier null'] }
+    only: b
+  - stop-background: lines-twice
+    only: a
+  - stop-background: orders-twice
+    only: b
+  # The datasets were written by the same instances throughout.
+  - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
 
   # Once the changes stop, both instances hold exactly the source's rows.
   - query: SELECT * FROM orders
     eventually: 120s
-  - query: SELECT count(*) AS n, count(DISTINCT ol_id) AS ids, sum(ol_amount) AS amount, count(ol_delivery_d) AS delivered FROM order_line
+  - query: SELECT * FROM order_line
     eventually: 60s
