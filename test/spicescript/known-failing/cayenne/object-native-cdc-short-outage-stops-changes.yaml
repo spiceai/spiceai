@@ -168,8 +168,8 @@ steps:
     eventually: 60s
 
   # A restart applies every change the source holds: no source row is
-  # missing, every row is still legal, and a key duplicated before the restart
-  # (#17341) is still the only one.
+  # missing, every row is still legal, and each dataset holds at most one row
+  # beyond one per key, the duplicate #17341 can leave.
   - stop: {}
   - start: {}
   - query: >-
