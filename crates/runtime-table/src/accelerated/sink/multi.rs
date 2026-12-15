@@ -210,7 +210,17 @@ impl MultiSink {
         // Process input stream
         let mut stream = record_batch_stream;
         while let Some(batch_result) = stream.next().await {
-            let batch = batch_result.map_err(retry_from_df_error)?;
+            let batch = match batch_result {
+                Ok(batch) => batch,
+                Err(e) => {
+                    // End every table's write before closing the channel: a write that
+                    // saw it closed would take that as the end of its input and commit.
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    drop(tx);
+                    return Err(retry_from_df_error(e));
+                }
+            };
             if tx.send(batch).is_err() {
                 break;
             }
