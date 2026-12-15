@@ -462,3 +462,41 @@ async fn test_cron_view() -> Result<(), anyhow::Error> {
         })
         .await
 }
+
+/// REPRO ONLY, never merged: `test_cron_view`'s original check, with no wait for the schedule.
+#[tokio::test]
+async fn test_cron_view_repro_without_wait() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            std::fs::write("./test_cron_view_repro.csv", NAMES_CSV).expect("write file");
+
+            let spicepod = include_str!("./spicepods/test_cron_view.yaml")
+                .replace("test_cron_view.csv", "test_cron_view_repro.csv");
+            let app = test_framework::app_utils::load_app_from_spicepod_str(&spicepod)
+                .await
+                .expect("Should load app from spicepod string");
+
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
+                    return Err(anyhow::Error::msg("Timed out waiting for datasets to load"));
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+
+            runtime_ready_check(&rt).await;
+
+            let found = rt.schedulers().read().await.len();
+            rt.shutdown().await;
+            drop(rt);
+            std::fs::remove_file("./test_cron_view_repro.csv").expect("remove file");
+            assert!(found == 1, "Expected exactly one scheduler, found: {found}");
+
+            Ok(())
+        })
+        .await
+}

@@ -949,6 +949,8 @@ impl Runtime {
                         }
                     }
 
+                    // REPRO ONLY, never merged: widen the window between readiness and the schedule.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     if let Err(e) = runtime.create_dataset_or_view_schedule(view).await {
                         tracing::error!(
                             "Failed to create refresh schedule for accelerated view '{view_name}': {e}."
