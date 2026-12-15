@@ -800,18 +800,21 @@ jobs:
             exit 0
           fi
           git -c user.name='Spice Benchmark Snapshot Update Bot' -c user.email='spiceaibot@spice.ai' \
-            commit -m "fix: Update ${{ github.event.inputs.query_set }} benchmark snapshots for ${{ github.event.inputs.spicepod_path }}"
+            commit -m "fix: Update ${QUERY_SET} benchmark snapshots for ${SPICEPOD}"
           # The bundle holds only the snapshot commit; its parent is the commit push-snapshots checks out.
           mkdir -p "${RUNNER_TEMP}/snapshots"
           git bundle create "${RUNNER_TEMP}/snapshots/snapshots.bundle" HEAD~1..HEAD
           echo "committed=true" >> "${GITHUB_OUTPUT}"
+        env:
+          QUERY_SET: ${{ github.event.inputs.query_set }}
+          SPICEPOD: ${{ github.event.inputs.spicepod_path }}
 
       - name: Upload the snapshot commit
         if: steps.snapshot_commit.outputs.committed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-snapshots
-          path: ${{ runner.temp }}/snapshots/
+          path: ${{ runner.temp }}/snapshots/snapshots.bundle
           if-no-files-found: error
           retention-days: 14
 
@@ -912,12 +915,8 @@ jobs:
 
       - name: Push benchmark snapshots to branch
         run: |
-          # if the spiced commit is set, use that as the branch ID
-          if [ -n "${{ github.event.inputs.spiced_commit || '' }}" ]; then
-            BRANCH_ID=${{ github.event.inputs.spiced_commit }}
-          else
-            BRANCH_ID=${{ github.run_id }}
-          fi
+          # The spiced commit, when set, names the branch; otherwise this run does.
+          BRANCH_ID="${SPICED_COMMIT:-${GITHUB_RUN_ID}}"
 
           # One branch, and one PR, per workload: query set, scale, Spicepod and the
           # options that change the queries. The PR's evidence names the same
@@ -933,12 +932,18 @@ jobs:
           BRANCH_NAME="${BASE_BRANCH}"
 
           # The bundle comes from the benchmark job, which runs code this job must not
-          # trust with its token: accept one commit on this run's commit that changes
-          # only snapshots.
-          git fetch "${RUNNER_TEMP}/snapshots/snapshots.bundle" HEAD
+          # trust with its token: accept a plain bundle file (git fetch would read a
+          # directory as a repository, with its own config) holding one commit on this
+          # run's commit that changes only snapshots.
+          bundle="${RUNNER_TEMP}/snapshots/snapshots.bundle"
+          if [ ! -f "${bundle}" ] || [ -L "${bundle}" ] || ! git bundle verify -q "${bundle}"; then
+            echo "::error::The benchmark-snapshots artifact is not a single git bundle file."
+            exit 1
+          fi
+          git fetch "${bundle}" HEAD
           SNAPSHOT_COMMIT="$(git rev-parse FETCH_HEAD)"
           other_files="$(git diff --name-only --no-renames "${GITHUB_SHA}" "${SNAPSHOT_COMMIT}" | grep -v '\.snap$' || true)"
-          if [ "$(git rev-parse "${SNAPSHOT_COMMIT}^")" != "${GITHUB_SHA}" ] || [ -n "${other_files}" ]; then
+          if [ "$(git rev-list --parents -n 1 "${SNAPSHOT_COMMIT}")" != "${SNAPSHOT_COMMIT} ${GITHUB_SHA}" ] || [ -n "${other_files}" ]; then
             echo "::error::The snapshot commit must be one commit on ${GITHUB_SHA} that changes only .snap files; other files: ${other_files:-none}"
             exit 1
           fi
@@ -1007,7 +1012,7 @@ jobs:
               # keep the snapshots as an artifact and say so.
               printf '%s\n' "${push_log}" >"${RUNNER_TEMP}/snapshot-push.log"
               if bash "${scripts}/save_unpushable_snapshots.sh" \
-                "${RUNNER_TEMP}/snapshot-push.log" "${BRANCH_NAME}" "${{ github.ref_name }}"; then
+                "${RUNNER_TEMP}/snapshot-push.log" "${BRANCH_NAME}" "${GITHUB_REF_NAME}"; then
                 exit 1
               fi
               echo "::error::Pushing the benchmark snapshots to ${BRANCH_NAME} was rejected for a reason other than a concurrent push or a queued branch; see the git output above."
@@ -1026,28 +1031,31 @@ jobs:
             bash "${scripts}/bot_pr_evidence.sh" update "${PR_URL}" "testoperator run bench ${WORKLOAD}"
           else
             BODY=$(cat <<EOF
-          Automated benchmark snapshot update from workflow run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          Automated benchmark snapshot update from workflow run [#${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
 
-          **Query set:** \`${{ github.event.inputs.query_set }}\`
-          **Spicepod:** \`${{ github.event.inputs.spicepod_path }}\`
-          **Profile:** \`${{ github.event.inputs.profile_option || 'release' }}\`
+          **Query set:** \`${WL_QUERY_SET}\`
+          **Spicepod:** \`${WL_SPICEPOD}\`
+          **Profile:** \`${PROFILE}\`
           EOF
           )
             # Target the branch the run was dispatched on. enforce-pull-with-spice, a required
             # check, fails a PR without both a kind/ and an area/ label.
             BODY="$(printf '%s\n\n%s' "${BODY}" "$(bash "${scripts}/bot_pr_evidence.sh" section "testoperator run bench ${WORKLOAD}")")"
-            gh pr create --title "fix: Update ${{ github.event.inputs.query_set }} benchmark snapshots for ${{ github.event.inputs.spicepod_path }}" --body "${BODY}" --base "${{ github.ref_name }}" --head ${BRANCH_NAME} --label kind/bug --label area/tests
+            gh pr create --title "fix: Update ${WL_QUERY_SET} benchmark snapshots for ${WL_SPICEPOD}" --body "${BODY}" --base "${GITHUB_REF_NAME}" --head "${BRANCH_NAME}" --label kind/bug --label area/tests
             # Auto-merge only into trunk: on an unprotected feature branch
             # --auto merges immediately, before the branch owner can review
             # the snapshots.
-            if [ "${{ github.ref_name }}" = "trunk" ]; then
-              gh pr merge --squash --auto ${BRANCH_NAME}
+            if [ "${GITHUB_REF_NAME}" = "trunk" ]; then
+              gh pr merge --squash --auto "${BRANCH_NAME}"
             fi
           fi
           # Release the pull_request runs GitHub holds on a GITHUB_TOKEN push (see the script).
           bash "${scripts}/approve_bot_pr_runs.sh" "${BRANCH_NAME}" "$(git rev-parse HEAD)"
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
+          # Inputs reach the script only through the environment, never pasted into it.
+          SPICED_COMMIT: ${{ github.event.inputs.spiced_commit }}
+          PROFILE: ${{ github.event.inputs.profile_option || 'release' }}
           WL_QUERY_SET: ${{ github.event.inputs.query_set }}
           WL_SCALE_FACTOR: ${{ github.event.inputs.scale_factor }}
           WL_SPICEPOD: ${{ github.event.inputs.spicepod_path }}
