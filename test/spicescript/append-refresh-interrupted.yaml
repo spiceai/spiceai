@@ -1,15 +1,14 @@
 name: append-refresh-interrupted
-duration: 55s
+duration: 396s
 tags: [long]
 description: >
-  Known failing: silent row loss. An append refresh into a Cayenne table
-  without a primary key that already holds rows publishes what it has read
-  every 10 s while it still reads. When the source fails mid-read, the rows
-  published so far stay, and the next refresh starts after their newest time,
-  so the unpublished rows older than that are never loaded. Expected: a
-  refresh is all-or-nothing, so no new row is served while it reads or after
-  it fails, and once refreshes settle every source row is served exactly
-  once, also after a restart.
+  An append refresh into a Cayenne table without a primary key that already
+  holds rows, reading for three times the 10 s publish interval, is
+  all-or-nothing: no new row is served while it reads, a refresh that ends
+  part way (a source error, a second refresh request, a crash) leaves no new
+  row behind, and once refreshes settle every source row is served exactly
+  once, also after a restart. The next refresh resumes after the newest stored
+  time, so rows published part way would hide the older rows not yet read.
 
 sources:
   src: { kind: postgres }
@@ -62,8 +61,10 @@ steps:
   - query: SELECT count(*) > 1000 AND count(*) < 21000 AS partial FROM events
     expect: { rows: [['false']] }
     consistently: 22s
-  # The source fails mid-read: the connection serving this instance's refresh is closed.
-  - source-exec: { src: "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%events_slow%' AND pid <> pg_backend_pid()" }
+  # The source fails mid-read: the connection serving this instance's refresh,
+  # and only that one, is closed.
+  - source-query: { src: "WITH reads AS MATERIALIZED (SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%events_slow%' AND pid <> pg_backend_pid()) SELECT count(*) AS closed FROM reads WHERE pg_terminate_backend(pid)" }
+    expect: { rows: [['1']] }
   # Time for the refresh to see the closed connection and fail.
   - sleep: 3s
   # The failed refresh left no new row behind.
@@ -79,3 +80,33 @@ steps:
   - refresh: events
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
     expect: { oracle: src }
+
+  # A second refresh request while the first still reads, 22 s in, past the
+  # first 10 s publish: the first ends part way, or finishes first, and either
+  # way no rows are lost.
+  - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(41000, 21001, -1) i" }
+  - refresh: { dataset: events, wait: false }
+  - query: SELECT count(*) > 21000 AND count(*) < 41000 AS partial FROM events
+    expect: { rows: [['false']] }
+    consistently: 22s
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
+    expect: { oracle: src }
+    eventually: 60s
+
+  # Killed while the refresh reads, 22 s in: after the restart the table holds
+  # only the rows from before it (the refresh the start runs reads for 30 s, so
+  # it has not committed yet), and the next refreshes load the rest.
+  - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(61000, 41001, -1) i" }
+  - refresh: { dataset: events, wait: false }
+  - query: SELECT count(*) > 41000 AND count(*) < 61000 AS partial FROM events
+    expect: { rows: [['false']] }
+    consistently: 22s
+  - kill-spiced: {}
+  - start: {}
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['41000']] }
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
+    expect: { oracle: src }
+    eventually: 60s
