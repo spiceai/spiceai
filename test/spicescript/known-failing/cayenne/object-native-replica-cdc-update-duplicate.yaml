@@ -5,7 +5,7 @@
 # instance that writes the dataset never have, nor has a single instance of
 # plain Cayenne under the same changes. Every answer after the changes stop
 # matches the source. #17121 (fixed by #17296) was the same symptom after a SQL
-# UPDATE on the writer; this is the CDC path.
+# UPDATE on the writer; this is the CDC path, #17510.
 # Not every run reproduces it, so the ledger lets each replica's read check
 # pass. That check fails for the ledger only when every error it saw was such a
 # pair; the writer's reads and the final comparisons have no ledger entry.
