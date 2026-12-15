@@ -136,12 +136,13 @@ bounded by the byte budget H:
 | Field | Meaning | Why it is there |
 |---|---|---|
 | `format` | The encoding version of the head, records and batches. | A reader that does not know it refuses the dataset (I11), and every sealer must produce identical batch bytes. |
-| `features` | The named features the records use, beyond those `format` implies. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`. |
+| `features` | The named features the records use, beyond those `format` implies. Today one: `paged-checkpoints`, listed from the first floor whose checkpoint lists its root as pages. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`: a reader that cannot assemble pages refuses the log rather than read an empty root. |
 | `incarnation` | A random 16-byte id fixed when the log is created. | A dataset recreated under the same name never mixes with the old one's objects or attempts. |
 | `commit` | The commit number of the newest accepted record. | Names the current state. Readers, recovery and GC compare commit numbers. |
 | `window` | The newest accepted records, ending at `commit`, oldest first, each as its original bytes. | One-request polls, two-round-trip commits, and records leave in batches. |
 | `batches` | The last commit number of each sealed batch, in order, covering `floor + 1` to the window's first commit − 1. A batch is named by its first commit. | Variable-length batches cannot be named by arithmetic, and readers fetch only what is listed. |
 | `floor` | The commit number of the newest published checkpoint. | Readers start from it, and GC reclaims below it. |
+| `floor_checkpoint` | The BLAKE3 digest of the floor's checkpoint object. | A collector and a reader trust only that object: once a collection deletes a checkpoint, a fenced writer's delayed upload can create it again with other bytes. |
 | `lease` | The generation of the dataset's writer lease. Whoever takes the lease raises it, with one CAS of the head. | A stale writer learns it must stop, and a takeover changes the head even with nothing committed. Other leased units, such as maintenance units, keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). |
 
 Each record holds the attempt id, the writer's lease generation, and its
@@ -162,7 +163,8 @@ Internal constants, not head fields and not user settings:
 | B, K | Batch byte budget and record-count limit | 64 KiB, 64 records |
 | R | Largest record | 32 KiB; a record above 16 KiB stores its payload as an object |
 | M | Head content outside the window (fields, envelopes, the batch index at its largest, 1,024 entries) | Derived |
-| Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
+| Checkpoint cadence | Batches above the floor before the writer checkpoints | 8 |
+| Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
 | S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
@@ -305,8 +307,9 @@ lost record from one that never existed, because every number from the floor to
   [budgets](#protocol-constants). A sealer copies each record's original bytes.
 - **The floor moves only to a batch end,** so a batch is wholly retained or
   wholly reclaimable.
-- **A checkpoint bounds the batch index.** The writer checkpoints after each
-  sealed batch today, well before the index reaches its 1,024 entries.
+- **A checkpoint bounds the batch index.** The writer checkpoints once the
+  head lists eight sealed batches, or half of what it can list when that is
+  fewer, well before the index reaches its 1,024 entries.
 
 Model: `window-storage*`, `commits-commit-no-copy-2-exhaust`, `commits-commit-no-observed-2-exhaust`, `window-storage-no-exists-5-exhaust`, `window-storage-no-stable-cut-5-exhaust`, `window-storage-no-final-5-exhaust`, `window-storage-no-range-5-exhaust`.
 
@@ -581,7 +584,10 @@ A checkpoint at commit n is one immutable object, `checkpoints/<n>`, holding:
 
 - **the root:** the whole dataset state at n, encoded as one record of actions
   that rebuilds it from an empty state (`state_as_root`), so loading a
-  checkpoint is applying one record;
+  checkpoint is applying one record. The checkpoint lists the root as pages,
+  in order, each by its BLAKE3 digest, length and the commit of the
+  checkpoint that wrote it, and the root is their concatenation
+  ([Paged checkpoints](#paged-checkpoints));
 - **attempt evidence:** the accepted attempt ids within the evidence horizon,
   each with the store time it was first seen;
 - the log's incarnation and the commit n.
@@ -609,20 +615,75 @@ flowchart LR
 *Diagram 3: dataset state. The head names a checkpoint and the batches after it, and holds the newest records inline; `apply` folds them into the in-memory state queries read. Edge numbers give the load order: queries can start at step 4, and blobs and data files load when first used.*
 
 **Writing a checkpoint at commit n,** a batch end: encode the state at n, upload
-it by create-if-absent, and record its floor in the next commit's CAS, which
-also trims the batch index. A writer's checkpoint costs no CAS of its own; a
-separate maintenance process would need one. Two checkpoints at one commit are
-identical, because `apply` is deterministic and a commit number names one state.
+its new pages and then the checkpoint by create-if-absent, and record its floor
+in the next commit's CAS, which also trims the batch index. A writer's
+checkpoint costs no CAS of its own; a separate maintenance process would need
+one. Two checkpoints at one commit hold the same state, because `apply` is
+deterministic and a commit number names one state. The encoding and upload run
+beside the commits, on a blocking thread, and one checkpoint uploads at a time:
+its floor is recorded at the first commit after the upload finishes, and a
+commit waits for it only once the head lists half its batch index (at most 32
+batches) above its floor.
 
-**Where it is going: chunked, incremental checkpoints** (decision S1). A
-one-object checkpoint rewrites the whole state at each checkpoint, so its cost
-grows with the dataset's file count, not with what changed. The direction is a
-small root plus sorted, size-bounded pages per collection (live files, deletion
-vectors, the PK index), re-emitting only the pages that changed and loading
-pages when first needed. Pages behave like LSM levels: appends land in key order
-and are cheap, but a scattered change, such as compaction removing files across
-every key range, rewrites most pages. When to switch, and whether pages need
-deltas, are [open decisions](#open-decisions).
+A checkpoint uploads every page that changed since the last one, and a table's
+write buffer is state: its entries hold the rows of appends not yet in data
+files, and a flush replaces them all every few dozen commits. A checkpoint after
+each batch would therefore write most buffered rows a second time, so the writer
+checkpoints after eight batches: one upload per 512 commits at the batch record
+limit. A log that opens replays the batches above its floor: eight in the steady
+state, and up to the 32 a commit lets an upload fall behind. A writer whose head
+can list fewer than sixteen batches checkpoints at half of what it can list, so
+the batch index never fills first. Each commit still folds the records of the
+batch it sealed into the state the next checkpoint encodes, also while a
+checkpoint uploads, so a commit folds one batch (the first after an open, every
+batch the open replayed) and no record is held in memory past its batch. The
+pages upload 32 at a time to an object store and two at a time to a
+local directory, which makes each page durable with a flush the device takes
+one at a time: more at once only form a queue that the next commit's own writes
+wait behind.
+
+#### Paged checkpoints
+
+A one-object checkpoint rewrites the whole state at each checkpoint, so its
+upload grows with the dataset's file count, not with what changed (decision
+S1). The root is cut into pages instead, and a checkpoint uploads only the
+pages its floor's checkpoint does not list.
+
+- **Pages are cut by content.** The root is a run of items (its actions, with
+  each collection's entries one action apiece, `cayenne-metastore-actions/src/pages.rs`).
+  A page ends after an item with probability item bytes over 16 KiB, drawn from
+  the item's BLAKE3 hash, so the same run of items always cuts into the same
+  pages, and a change perturbs only the pages around it. Each page encodes a
+  record of its items, and the pages concatenated decode as one record.
+- **Encoding is incremental.** The writer keeps, from the state it last
+  encoded, each item's draw and length and each page's digest, and finds the
+  entries a collection changed with `imbl`'s diff, which skips the subtrees two
+  versions share. It re-encodes only changed items and the items of the pages
+  they fall in. A failed upload or a replaced floor state resets it, and the
+  next checkpoint encodes every page.
+- **A page is reused only from the floor.** A new page is uploaded to
+  `pages/<at>-<blake3 hex>`, named by the checkpoint at `at` that wrote it, so
+  no two attempts share a name. A page whose digest and length the floor's
+  checkpoint lists is listed again under its old name, without an upload; a
+  page found present but not listed by the floor is never reused, since a
+  collector may be deleting it. A page without bytes that the floor does not
+  list fails the upload. Readers fetch every page, check its length and digest,
+  and refuse one that does not match.
+- **The head declares it.** The first floor whose checkpoint has pages
+  publishes `paged-checkpoints` in the head's `features`, so a build that
+  cannot assemble pages refuses the log (I11).
+- **Collection follows the chain of floors** ([Log objects below the floor](#log-objects-below-the-floor)).
+
+What is left of decision S1 is loading pages when first needed and keeping
+each collection in key order, so a reader fetches only what it uses; today a
+reader fetches every page at open. That remains an [open decision](#open-decisions).
+
+Model: `checkpoint-pages` (holds), and the controls `checkpoint-pages-reuse-found-present`,
+`checkpoint-pages-reuse-older-floor`, `checkpoint-pages-collect-ignores-floor`,
+`checkpoint-pages-collect-ignores-listing` and
+`checkpoint-pages-collect-trusts-recreated` (a collector that trusts a
+checkpoint a fenced writer created again at its floor), which each fail
+"retained checkpoints are whole".
 
 Model: `naming`, `naming-no-commit-number`, `commits-storage-no-published-2-exhaust`, `dataset-byte-window-metadata-prefix*`.
 
@@ -942,9 +1003,9 @@ Model: `source-positions`, `source-ack-before-acceptance`, `source-position-befo
 Decisions D1 to D4 set how data files are written and found, and decision
 G1 reclaims them. This section gives the rules and the evidence for them;
 reclamation is under
-[Garbage collection](#data-files-retirement-and-orphans). The node disk cache
+[Garbage collection](#data-files-retirement-and-orphans). The node warm tier
 in front of the location is
-[a design of its own](object-native-disk-cache-technical.md).
+[a design of its own](object-native-warm-tier-technical.md).
 
 ### Storage: one store per dataset
 
@@ -1267,12 +1328,30 @@ list:
   batch end), spilled payloads at or below it, and checkpoints below it. The
   current checkpoint carries the attempt evidence, so resolving an uncertain
   commit never needs a deleted object.
+- It deletes the checkpoint pages written at or below the floor that the
+  floor's checkpoint does not list: those only older checkpoints list, and
+  those of attempts that never recorded. Every
+  recorded checkpoint was staged on the floor below it and reuses only pages
+  that floor lists, so an old page any later checkpoint lists is listed by
+  every floor between, the one collected at included. A page written above the
+  floor may belong to an upload still running. If the floor's checkpoint is
+  gone, a collection at a higher floor deleted it, and deletes these pages
+  too, so the collector skips the pages that time.
+- A checkpoint is created only if absent, which holds only while it exists:
+  after a collection at a higher floor deletes it, a fenced writer's delayed
+  upload can create it again, listing other pages, and a collector whose floor
+  is older than another collector's can read that one. So the head publishes
+  each floor with its checkpoint object's BLAKE3 digest (`floor_checkpoint`).
+  A collector keeps the digest from the head it first saw the floor in, and
+  reads pages against the floor's checkpoint only if it matches; otherwise it
+  skips the pages, as for a checkpoint that is gone. A reader refuses a floor
+  checkpoint that does not match its head's digest.
 - Only cold opens and polls read these objects, so the log retention (ten
   minutes) is shorter than T. A cold open that finds a listed object gone while
   the floor has moved starts over from the newer head. The catalog runs one
   collection per log at a time beside its commits, after each checkpoint.
 
-Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector.
+Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)).
 
 **Blobs are not reclaimed yet.** A schema, statistics or PK-index blob that no
 state references any more stays in `objects/blobs/`. They follow decision G1
@@ -1369,15 +1448,25 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   one it removed): a file it adds goes into the delta's `added`, and a file
   whose entry it replaces or removes goes into the delta's `own` with the
   delta's range. No later record changes what a replaced snapshot resolves to.
-- **Next: a compaction record that holds only its changes.** A compaction
-  record still lists every file it carries. `AddFiles` is to gain a `carry`
-  (the source snapshot, the files it leaves out, the range it stamps, and the
-  source's version) so the record does not repeat every carried entry. Each
-  in-place change bumps the current snapshot's version, and `apply` refuses a
-  carry whose version is stale. A compaction planned on another node, or
-  before an append, then re-plans: carried as `apply` finds the snapshot, a
-  file appended after the plan would take a range that does not cover its
-  sequence.
+- **A record that adds a snapshot carries what it shares with the current
+  one.** Before it commits a record, the writer replaces each `AddFiles` of a
+  new snapshot that is not an upsert with `AddFilesFrom`: a delta from the
+  table's current snapshot, in the same form as a kept delta, holding only
+  the entries and ranges that differ. It encodes each against a copy of its
+  state advanced action by action, which is the state the record applies to,
+  and keeps the `AddFiles` unless the delta resolves to exactly its files.
+  Buffered commits publish joined into one record, whose own steps (restoring
+  a replaced snapshot made current, rebasing deltas) run once around the whole
+  record, so a later commit could resolve its source otherwise on replay than
+  where the writer encoded it: only a commit that publishes first for its
+  tables is carried. So a carried compaction record holds only what changed. A build
+  that does not know the action refuses the record.
+- **Next: a carry planned on another node.** A compaction planned remotely
+  publishes `AddFiles` today. A carry it builds would name the source's
+  version, which each in-place change bumps, and `apply` would refuse a stale
+  one, so a plan made before an append re-plans: carried as `apply` finds the
+  snapshot, a file appended after the plan would take a range that does not
+  cover its sequence.
 - **A replaced snapshot made live again** (protected, or made current) is
   refused while it names a retired file, as before; otherwise `apply` restores
   its rows from its delta as it resolved before the record, and drops the
@@ -1409,13 +1498,25 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   snapshot keeps none, `SetFileStats` for one is dropped (the catalog skips
   its upload), removing a snapshot's rows drops its statistics, and a record
   that stores statistics for a snapshot it leaves neither live nor holding
-  rows (one it made live and took out again) drops them. A scan of
-  a replaced snapshot reads the statistics its entries record, or loses only
-  pruning.
+  rows (one it made live and took out again) drops them. A replaced
+  snapshot also keeps its own entries (the files only it names) without their
+  recorded statistics, which were most of a checkpoint's bytes: the files it
+  shares with its successor resolve with the successor's. A scan plans on a
+  live snapshot, so one of a replaced snapshot is rare; it reads those files'
+  footers, as for a file recorded without statistics, or loses only pruning.
+  A replaced snapshot made live again keeps those entries without statistics
+  too, and its scans read the same footers.
 - **Checkpoints state each kept delta** (`SetSnapshotDelta`), so a checkpoint
   grows with live files plus what changed within T. Protected snapshots still
-  repeat the files they share with the current one; encoding them as carries
-  comes with the `carry` above.
+  repeat the files they share with the current one.
+- *Alternative, not taken yet: entry ids.* The state could hold each file
+  entry once, by id, and a snapshot as runs of ids with their ranges. That
+  would drop the deltas' chains, rebases and cascades, but each snapshot would
+  list a run per gap in its ids, and in a long-lived table with scattered
+  compactions the gaps may approach its live files, which brings back
+  snapshots times live files. Keeping deltas bounds the size by what changed
+  within T; ids are worth revisiting if a simulation of a mature table shows
+  their lists stay small.
 
 Model: `snapshot-deltas`, `snapshot-deltas-revival`,
 `snapshot-deltas-forget-at-departure`,
@@ -1609,7 +1710,8 @@ Model: `window-storage*`.
     head                                   # mutable, CAS only: commit, window, batch index, floor, lease generation
     wal/<first commit>                     # batches: immutable records first..last, in order
     records/<commit>-<attempt>             # a record's payload above the spill bound
-    checkpoints/<commit>                   # the state at that commit, as one record, plus attempt evidence
+    checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
+    pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
     objects/blobs/<blake3>                 # schemas, statistics, PK index, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
@@ -1950,7 +2052,7 @@ The direction document links here; this is the one list.
 |---|---|
 | Partitioned datasets (`partition_by`), refused under the flag: how a partitioned table maps onto logs, and how a write across partitions stays atomic | A design for partitioned tables over the head log, with its protocol model |
 | What replaces per-dataset `mode: memory` (preferred: nothing; Cayenne holds a small table in memory) | Small tables against `mode: memory` on the same data and hardware (load time, resident memory, query P99 and P99.9), then [#16979](https://github.com/spiceai/spiceai/issues/16979) |
-| Chunked, incremental checkpoints: when the one-object checkpoint gives way to pages (decision S1), and whether pages need deltas | Checkpoint bytes per committed metadata byte, and open time, as file counts grow |
+| Paged checkpoints loaded on demand: whether pages keep each collection in key order so a reader fetches only what it uses (decision S1) | Open time and bytes fetched at open, as file counts grow |
 | Whether sealed rows move from inline records to data files (about 11 MB of log per minute at 2,000 rows/s inline, against 2.2 MB with a 7× slower reopen as files) | Log bytes per minute under CDC |
 | One durable local store for data and the metastore: its flush tier, a shared directory flush per commit, and whether its flushes survive a power loss | Commit latency at P99 and P99.9 on macOS and Linux; a power-loss promise only with a production local mode |
 | An S3 Express directory bucket as the location | Request cost, latency and prefix count on real S3 Express ([#16135](https://github.com/spiceai/spiceai/issues/16135)) |

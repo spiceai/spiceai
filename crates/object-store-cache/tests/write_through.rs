@@ -44,8 +44,9 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::support::{
-    AllocatedVolume, FaultStore, MIB, TestStore, allocated_under, assert_same, config, data,
-    is_not_found, names_in, open_retrying, poll_until, put, slice, to_usize,
+    AllocatedVolume, FaultStore, MIB, TestStore, allocated_under, assert_same, blocks_dir, config,
+    data, is_not_found, names_in, open_retrying, poll_until, put, slab_dir, slab_files, slice,
+    to_usize,
 };
 
 const NS: &str = "s3://bucket/";
@@ -282,9 +283,56 @@ async fn upload(cached: &Arc<dyn ObjectStore>, p: &Path, parts: &[Bytes]) -> Byt
     all.freeze()
 }
 
-/// A put is served whole and in ranges: correctly while its entry writes
-/// may still be queued (a read then may fetch from the store), and without a
-/// GET once they are on disk.
+/// A put is served whole and in ranges correctly while its entry writes may
+/// still be queued, and from the cache without a GET once they landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_is_served_while_its_writes_queue_and_after() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/put.vortex");
+    let bytes = data(1, 2 * MIB + 117);
+    cached
+        .put(&p, PutPayload::from_bytes(bytes.clone()))
+        .await
+        .expect("put");
+
+    // Right after the put, while entry writes may be queued: served correctly
+    // from the cache or the store. Counts are asserted only below.
+    let read_all = |round: &'static str| {
+        let cached = Arc::clone(&cached);
+        let (p, bytes) = (p.clone(), bytes.clone());
+        async move {
+            assert_same(&get_all(&cached, &p).await, &bytes, round);
+            for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
+                let got = cached.get_range(&p, r.clone()).await.expect("range");
+                assert_same(&got, &slice(&bytes, r), round);
+            }
+            let got = cached
+                .get_ranges(&p, &[3..9, MIB + 1..2 * MIB + 2])
+                .await
+                .expect("ranges");
+            assert_same(&got[0], &slice(&bytes, 3..9), round);
+            assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), round);
+        }
+    };
+    read_all("right after the put").await;
+    cache.wait_idle().await;
+    let (before, gets_before) = (cache.stats(), gets(&store));
+    read_all("after the entry writes").await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.fill_bytes, before.fill_bytes, "reads wrote entries");
+    assert_eq!(gets(&store), gets_before, "GETs once the blocks landed");
+    // Writes that overlap a read's fill of the same block may both land, so
+    // the totals are not asserted here; the next test asserts them exactly.
+    assert_eq!(stats.entries, 3, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
+}
+
+/// With the put's writes landed before the first read, every block is the
+/// upload's and the counts are exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn put_is_served_without_a_get() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -297,33 +345,26 @@ async fn put_is_served_without_a_get() {
         .put(&p, PutPayload::from_bytes(bytes.clone()))
         .await
         .expect("put");
+    cache.wait_idle().await;
 
-    let mut gets_after_writes = 0;
-    for round in ["right after the put", "after the entry writes"] {
-        if round == "after the entry writes" {
-            gets_after_writes = gets(&store);
-        }
-        assert_same(&get_all(&cached, &p).await, &bytes, round);
-        for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
-            let got = cached.get_range(&p, r.clone()).await.expect("range");
-            assert_same(&got, &slice(&bytes, r), round);
-        }
-        let got = cached
-            .get_ranges(&p, &[3..9, MIB + 1..2 * MIB + 2])
-            .await
-            .expect("ranges");
-        assert_same(&got[0], &slice(&bytes, 3..9), round);
-        assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), round);
-        cache.wait_idle().await;
+    assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
+    for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
+        let got = cached.get_range(&p, r.clone()).await.expect("range");
+        assert_same(&got, &slice(&bytes, r), "range");
     }
-    assert_eq!(
-        gets(&store),
-        gets_after_writes,
-        "GETs once the blocks landed"
-    );
+    let got = cached
+        .get_ranges(&p, &[3..9, MIB + 1..2 * MIB + 2])
+        .await
+        .expect("ranges");
+    assert_same(&got[0], &slice(&bytes, 3..9), "ranges");
+    assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), "ranges");
+    cache.wait_idle().await;
+    assert_eq!(gets(&store), 0, "GETs once the blocks landed");
     let stats = cache.stats();
     assert_eq!(stats.entries, 3, "{stats:?}");
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
+    assert_eq!(stats.read_fill_bytes, 0, "{stats:?}");
+    assert_eq!(stats.fill_bytes, bytes.len() as u64, "{stats:?}");
     assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 }
 
@@ -803,7 +844,9 @@ async fn metadata_learned_before_the_entries_land_is_kept() {
     let p = Path::from("t/put.vortex");
     let bytes = data(4, MIB + 117);
     let want = {
-        let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+        let slabs = SlabStore::open(&blocks_dir(tmp.path()), 64 * MIB)
+            .await
+            .expect("slabs");
         let gated = Arc::new(FaultStore::new(slabs));
         gated.gate_puts.store(true, Ordering::SeqCst);
         let cache = testing::with_block_store(
@@ -1065,17 +1108,6 @@ async fn concurrent_puts_reads_and_heads_stay_correct() {
             cached.head(&p).await.expect("head"),
             store.inner.inner.head(&p).await.expect("store head")
         );
-    }
-}
-
-/// The files under the cache's `staging/` directory, by name.
-fn staging_files(dir: &std::path::Path) -> Vec<String> {
-    match std::fs::read_dir(dir.join("staging")) {
-        Ok(entries) => entries
-            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => panic!("read staging: {e}"),
     }
 }
 
@@ -1491,10 +1523,22 @@ async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_
         cache.wait_idle().await;
         let stats = cache.stats();
         assert_eq!(stats.entries, blocks, "multipart {multipart}: {stats:?}");
-        // The read's fills are written again over the upload's copies.
+        assert!(
+            stats.read_fill_bytes > 0,
+            "multipart {multipart}: {stats:?}"
+        );
+        let tombstones: u64 = slab_files(tmp.path(), "del").iter().map(|(_, n)| n).sum();
+        assert_eq!(tombstones, 0, "multipart {multipart}: a copy was replaced");
+        // Each block is written once: a block the read filled is skipped when
+        // the upload's copy, of the same committed version, lands.
         assert_eq!(
             stats.fill_bytes,
-            bytes.len() as u64 + stats.read_fill_bytes,
+            bytes.len() as u64,
+            "multipart {multipart}: {stats:?}"
+        );
+        assert_eq!(
+            stats.written_through_bytes + stats.read_fill_bytes,
+            bytes.len() as u64,
             "multipart {multipart}: {stats:?}"
         );
         let read_gets = gets(&store);
@@ -1743,16 +1787,6 @@ async fn failed_complete_or_dropped_upload_admits_nothing() {
     }
 }
 
-/// Staged bytes left by a crash are removed when the cache opens.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn staging_left_by_a_crash_is_removed_at_open() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(tmp.path().join("staging")).expect("mkdir");
-    std::fs::write(tmp.path().join("staging").join("7.part"), b"left over").expect("write");
-    let _cache = open(tmp.path()).await;
-    assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
-}
-
 /// An upload's block queued behind a full fill queue is among the next entry
 /// writes, not behind every queued fill: read fills do not starve uploads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1818,18 +1852,24 @@ async fn upload_is_written_while_a_long_read_fills_the_queue() {
 // Uploads written as their bytes arrive
 // ---------------------------------------------------------------------------
 
-/// The entries of the cache directory other than its slabs and its lock.
+/// The entries of the cache directory other than its lock and its blocks'
+/// folder, and of the blocks' folder other than its slabs.
 fn files_outside_slabs(dir: &std::path::Path) -> Vec<String> {
+    let in_blocks = names_in(&blocks_dir(dir))
+        .into_iter()
+        .filter(|n| n != testing::SLAB_DIR)
+        .map(|n| format!("{}/{n}", testing::BLOCKS_DIR));
     names_in(dir)
         .into_iter()
-        .filter(|n| n != testing::SLAB_DIR && n != "lock")
+        .filter(|n| n != testing::BLOCKS_DIR && n != "lock")
+        .chain(in_blocks)
         .collect()
 }
 
 /// Copies the slab files of the cache in `from` into `to`: what a crash at
 /// this moment leaves on disk, with no destructor run.
 fn snapshot_slabs(from: &std::path::Path, to: &std::path::Path) {
-    let (src, dst) = (from.join(testing::SLAB_DIR), to.join(testing::SLAB_DIR));
+    let (src, dst) = (slab_dir(&blocks_dir(from)), slab_dir(&blocks_dir(to)));
     std::fs::create_dir_all(&dst).expect("slab dir");
     for name in names_in(&src) {
         std::fs::copy(src.join(&name), dst.join(&name)).expect("copy slab file");
@@ -2082,6 +2122,165 @@ async fn full_backlog_drops_only_the_blocks_that_do_not_fit() {
         all.extend_from_slice(part);
     }
     assert_same(&get_all(&cached, &p).await, &all.freeze(), "uploaded bytes");
+}
+
+/// The write path's diagnostics split queue-full drops by where they
+/// happened, and time uploads from commit to insert. With entry writes
+/// stalled, parts of a block and a half overflow a one-part backlog: the
+/// parts that do not fit are the backlog's drops and the blocks they cut
+/// short the gap's. A later small put's last block is inserted once after
+/// its commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_path_diagnostics_split_drops_by_site() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let block = 64 * 1024;
+    let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore::new(slabs));
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            block_bytes: block,
+            max_get_bytes: 8 * block,
+            write_through_backlog_bytes: 2 * block,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/diagnosed.vortex");
+    let parts: Vec<Bytes> = (0..64).map(|i| data(170 + i, 3 * block / 2)).collect();
+    let mut up = upload_parts(&cached, &p, &parts).await;
+    up.complete().await.expect("complete");
+    gated.open_gate();
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    let d = testing::take_write_path(&cache);
+    assert!(
+        d.dropped_backlog_full_bytes > 0 && d.dropped_partial_after_gap_bytes > 0,
+        "{d:?}"
+    );
+    assert_eq!(d.dropped_fill_queue_bytes, 0, "{d:?}");
+    assert_eq!(
+        d.dropped_backlog_full_bytes + d.dropped_partial_after_gap_bytes,
+        stats.dropped_bytes_queue_full,
+        "every queue-full byte has its site: {d:?} {stats:?}"
+    );
+    assert_eq!(d.backlog_held_bytes, 0, "{d:?}");
+    assert_eq!(
+        d.backlog_peak_bytes,
+        3 * block / 2,
+        "one part at a time: {d:?}"
+    );
+
+    let small = Path::from("t/small.vortex");
+    cached
+        .put(&small, PutPayload::from(data(9, block / 2)))
+        .await
+        .expect("put");
+    cache.wait_idle().await;
+    let d = testing::take_write_path(&cache);
+    assert_eq!(d.commit_to_insert_us.len(), 1, "{d:?}");
+    assert_eq!(
+        d.backlog_peak_bytes,
+        block / 2,
+        "since the last take: {d:?}"
+    );
+}
+
+/// Each queue-full drop site counts exactly its own bytes. With a two-block
+/// backlog and entry writes stalled: a part of three blocks never fits, so
+/// the backlog site drops it whole and nothing is cut short; a half-block
+/// part, then a three-block part, then a one-block part drops the big part at
+/// the backlog, and the half block the gap cuts plus the half block that
+/// follows it at the after-gap site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_path_drop_sites_count_exact_bytes() {
+    let block: u64 = 64 * 1024;
+    let cases: [(&str, &[u64], u64, u64); 2] = [
+        ("whole", &[3 * block], 3 * block, 0),
+        ("cut", &[block / 2, 3 * block, block], 3 * block, block),
+    ];
+    for (name, sizes, backlog, after_gap) in cases {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+        let gated = Arc::new(FaultStore::new(slabs));
+        gated.gate_puts.store(true, Ordering::SeqCst);
+        let cache = testing::with_block_store(
+            config(tmp.path()),
+            Tuning {
+                block_bytes: block,
+                max_get_bytes: 8 * block,
+                write_through_backlog_bytes: 2 * block,
+                ..Tuning::default()
+            },
+            Arc::clone(&gated) as Arc<dyn BlockStore>,
+        )
+        .expect("cache");
+        let store = Arc::new(UploadStore::default());
+        let cached = wrap(&cache, &store);
+        let p = Path::from(format!("t/{name}.vortex"));
+        let parts: Vec<Bytes> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| data(200 + i as u64, *n))
+            .collect();
+        let mut up = upload_parts(&cached, &p, &parts).await;
+        up.complete().await.expect("complete");
+        gated.open_gate();
+        cache.wait_idle().await;
+        let d = testing::take_write_path(&cache);
+        assert_eq!(
+            (
+                d.dropped_backlog_full_bytes,
+                d.dropped_partial_after_gap_bytes
+            ),
+            (backlog, after_gap),
+            "{name}: {d:?}"
+        );
+        assert_eq!(d.dropped_fill_queue_bytes, 0, "{name}: {d:?}");
+    }
+}
+
+/// With entry writes stalled and room in the backlog, an upload of more
+/// blocks than the upload lane holds waits for the lane, and the waits are
+/// counted; nothing is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_lane_waits_are_counted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let block = 64 * 1024;
+    let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore::new(slabs));
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            block_bytes: block,
+            max_get_bytes: 8 * block,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/lane.vortex");
+    // 128 one-block parts: twice what the lane holds.
+    let parts: Vec<Bytes> = (0..128).map(|i| data(300 + i, block)).collect();
+    let mut up = upload_parts(&cached, &p, &parts).await;
+    poll_until(Duration::from_secs(5), "the lane is full", || {
+        testing::take_write_path(&cache).upload_lane_waits > 0
+    })
+    .await;
+    up.complete().await.expect("complete");
+    gated.open_gate();
+    cache.wait_idle().await;
+    assert!(testing::take_write_path(&cache).upload_lane_wait_us > 0);
+    let stats = cache.stats();
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    assert_eq!(stats.written_through_bytes, 128 * block, "{stats:?}");
 }
 
 /// A part the backlog has no room for drops only the blocks it overlaps:

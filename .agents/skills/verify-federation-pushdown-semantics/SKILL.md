@@ -40,7 +40,7 @@ still push (`//` in `base_sql`).
 
 ## Run
 
-Needs a `spiced` with the `duckdb` feature, `curl`, and `python3`. The script
+Needs a `spiced` with the DuckDB data connector (the default `adbc` feature links it), `curl`, and `python3`. The script
 starts `spiced` unless `REUSE=1` and exits non-zero on any mismatch.
 
 ```bash

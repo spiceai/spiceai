@@ -1208,6 +1208,8 @@ impl MetadataCatalog for Domain {
             snapshot_sequence,
             inline_data,
             clear_inlined,
+            removed_inlined_ids,
+            removed_inlined_delete_ids,
             insert_records,
             table_statistics,
             keep_file_statistics_of,
@@ -1290,6 +1292,20 @@ impl MetadataCatalog for Domain {
                 &table_id,
                 proto::Select::All,
                 &[],
+            ));
+        }
+        if !removed_inlined_ids.is_empty() {
+            batch.push(actions::remove_inlined(
+                &table_id,
+                proto::Select::Listed,
+                &removed_inlined_ids,
+            ));
+        }
+        if !removed_inlined_delete_ids.is_empty() {
+            batch.push(actions::remove_inlined_deletes(
+                &table_id,
+                proto::Select::Listed,
+                &removed_inlined_delete_ids,
             ));
         }
         if !insert_records.is_empty() {
@@ -1388,8 +1404,13 @@ impl MetadataCatalog for Domain {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
-        if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
+        if updated_data.is_empty()
+            && deleted_inlined_ids.is_empty()
+            && data.is_empty()
+            && delete_files.is_empty()
+        {
             return Ok(None);
         }
         let mut batch = rewrite_inline(table_id, &updated_data, &deleted_inlined_ids, false)?;
@@ -1409,7 +1430,9 @@ impl MetadataCatalog for Domain {
                 assigned_sequence,
             ));
         }
-        self.inner.take().await.commit(batch).await?;
+        let mut inner = self.inner.take().await;
+        batch.extend(inner.conflict_batch(delete_files, table_id, &[], None, None)?);
+        inner.commit(batch).await?;
         Ok((!data.is_empty()).then_some(assigned_sequence))
     }
     async fn clear_inlined_deletes(&self, table_id: &str) -> CatalogResult<()> {
@@ -1485,6 +1508,26 @@ impl MetadataCatalog for Domain {
     }
     fn keeps_retirement_record(&self) -> bool {
         true
+    }
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        // The state as of the last change that returned
+        // ([`super::slot::StateSlot::published`]): a commit in flight is not in it.
+        // Only the instance that writes the log answers: a replica commits no
+        // pass, so it owes none.
+        Some(
+            self.inner
+                .published_by_writer()?
+                .state
+                .tables
+                .get(table_id)?
+                .files
+                .files_below(snapshot_id, size),
+        )
     }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         let inner = self.inner.take().await;
