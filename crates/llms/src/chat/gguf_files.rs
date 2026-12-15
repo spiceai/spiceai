@@ -318,6 +318,14 @@ fn is_sidecar(path: &str) -> bool {
         .any(|keyword| name.contains(keyword))
 }
 
+/// Whether the file at `path` has a name that mentions a kind of drafter, in any case and place,
+/// as `Model-DSpark.gguf` does. Only its header says whether it is one: a model's weights can
+/// mention the drafter published beside them.
+pub(crate) fn names_a_drafter(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    ["dflash", "dspark"].iter().any(|kind| name.contains(kind))
+}
+
 /// The shard series a file belongs to, `(series key, index, count)`, or `None` for a lone file.
 fn shard(path: &str) -> Option<(String, u32, u32)> {
     let caps = SHARD.as_ref()?.captures(path)?;

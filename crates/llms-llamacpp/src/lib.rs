@@ -2641,18 +2641,35 @@ impl ToolSplit {
         }
     }
 
-    /// The text before the calls read out of `held`, which the parser gives as `content`,
-    /// without what sets the calls apart from it. `None` when there is no text.
-    fn text_before_calls(&self, held: &str, content: Option<String>) -> Option<String> {
-        let mut content = content?;
-        if let Some(opener) = self.after_text
-            && let Some((before, _)) = held.split_once(opener)
-            && let Some(text) = content.strip_suffix(DSML_SEPARATOR)
-            && text == before.trim_start()
+    /// Reads the calls out of `held`, and the text beside them without what sets them apart from
+    /// it. `None` in place of no text.
+    fn read(
+        &self,
+        held: &str,
+    ) -> std::result::Result<(Option<String>, Vec<ToolCallResponse>), String> {
+        let read = |text: &str| {
+            self.matcher
+                .get_call_with_content(text)
+                .map_err(|e| e.to_string())
+        };
+        let (mut content, calls) = read(held)?;
+        // Only the parser knows which blocks made calls and so leave the text. Each separator is
+        // marked with a character the text does not hold, and the text read again: a mark that
+        // still stands before its block is that text's own line breaks, and any other goes with
+        // the block it set apart. The calls are those of the reply as it was written.
+        if !calls.is_empty()
+            && let Some(opener) = self.after_text.filter(|opener| held.contains(opener))
+            && let Some(mark) = ('\u{e000}'..='\u{f8ff}').find(|&mark| !held.contains(mark))
         {
-            content.truncate(text.len());
+            let marked = format!("{mark}{}", &opener[DSML_SEPARATOR.len()..]);
+            content = read(&held.replace(opener, &marked))?.0.map(|text| {
+                text.replace(&marked, opener)
+                    .replace(mark, "")
+                    .trim_start()
+                    .to_string()
+            });
         }
-        (!content.is_empty()).then_some(content)
+        Ok((content.filter(|text| !text.is_empty()), calls))
     }
 
     fn push(&mut self, text: &str) -> std::result::Result<ToolPush, String> {
@@ -2662,12 +2679,8 @@ impl ToolSplit {
             .prefix_could_be_tool(&self.held)
             .map_err(|e| e.to_string())?;
         if complete {
-            let (content, calls) = self
-                .matcher
-                .get_call_with_content(&self.held)
-                .map_err(|e| e.to_string())?;
+            let (content, calls) = self.read(&self.held)?;
             if !calls.is_empty() {
-                let content = self.text_before_calls(&self.held, content);
                 self.held.clear();
                 return Ok(ToolPush::Calls(content, calls));
             }
@@ -2705,14 +2718,11 @@ impl ToolSplit {
         if held.is_empty() {
             return Ok((None, Vec::new()));
         }
-        let (content, calls) = self
-            .matcher
-            .get_call_with_content(&held)
-            .map_err(|e| e.to_string())?;
+        let (content, calls) = self.read(&held)?;
         Ok(if calls.is_empty() {
             (Some(held), calls)
         } else {
-            (self.text_before_calls(&held, content), calls)
+            (content, calls)
         })
     }
 }
@@ -3731,6 +3741,8 @@ mod tests {
 
     const DEEPSEEK_V4_1_TEMPLATE: &str =
         include_str!("../tests/testdata/deepseek-v4.1-flash-1214/chat_template.jinja");
+    const DEEPSEEK_V4_1_UNSLOTH_TEMPLATE: &str =
+        include_str!("../tests/testdata/deepseek-v4.1-flash-1214/chat_template.unsloth.jinja");
 
     /// `DeepSeek-V4.1-Flash-1214`'s replies, written by the encoder `DeepSeek` publishes with the
     /// model: each comes back as the reasoning, text and calls the encoder was given, however
@@ -3755,7 +3767,18 @@ mod tests {
             let text = case["text"].as_str().expect("a reply has text");
             let calls = case["calls"].as_array().expect("a reply has calls");
             let characters: Vec<String> = text.chars().map(String::from).collect();
-            for pieces in [vec![text.to_string()], characters] {
+            let prompt = if case["thinking"].as_bool().expect("a reply thinks or not") {
+                "<｜User｜>Go.<｜Assistant｜><think>"
+            } else {
+                "<｜User｜>Go.<｜Assistant｜></think>"
+            };
+            let whole = vec![text.to_string()];
+            for (template, pieces) in [
+                (DEEPSEEK_V4_1_TEMPLATE, &whole),
+                (DEEPSEEK_V4_1_TEMPLATE, &characters),
+                (DEEPSEEK_V4_1_UNSLOTH_TEMPLATE, &whole),
+                (DEEPSEEK_V4_1_UNSLOTH_TEMPLATE, &characters),
+            ] {
                 let (events, mut rx) = mpsc::channel(text.len() + 1);
                 let matcher =
                     ToolCallingMatcher::new_with_format(ToolChoice::Auto, Some(&tools), None)
@@ -3766,12 +3789,9 @@ mod tests {
                     limit: None,
                     sampling: Sampling::default(),
                     stop: Vec::new(),
-                    reasoning: case["thinking"]
-                        .as_bool()
-                        .expect("a reply thinks or not")
-                        .then(TagReasoningContext::new_in_think_block),
+                    reasoning: reasoning_parser(template, prompt),
                     require_tool_call: false,
-                    tools: Some(ToolSplit::new(matcher, DEEPSEEK_V4_1_TEMPLATE)),
+                    tools: Some(ToolSplit::new(matcher, template)),
                     reply: None,
                     stopping: Arc::default(),
                     events,
@@ -3825,6 +3845,79 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    /// Only the line breaks that set apart a block that made calls are left out of the text:
+    /// not those before a block that stays in the text, nor any a call's argument holds.
+    #[test]
+    fn a_deepseek_reply_s_text_loses_only_the_separators_of_its_calls() {
+        const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        const UNKNOWN: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"unknown\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        const QUOTING: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">a\n\n<｜DSML｜ calls> b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        for (reply, text, city) in [
+            (
+                format!("Let me check.\n\n{CALL}"),
+                "Let me check.".to_string(),
+                "Paris",
+            ),
+            // line breaks of the text's own
+            (
+                format!("One.\n\nTwo.\n\n\n{CALL}"),
+                "One.\n\nTwo.\n".to_string(),
+                "Paris",
+            ),
+            // text after the calls, and before them
+            (
+                format!("Let me check.\n\n{CALL}\n"),
+                "Let me check.\n".to_string(),
+                "Paris",
+            ),
+            (
+                format!("\nLet me check.\n\n{CALL}"),
+                "Let me check.".to_string(),
+                "Paris",
+            ),
+            // a mention of the markup, and a call to a tool not offered, which stay in the text
+            (
+                format!("I write\n\n<｜DSML｜ here.\n\n{CALL}"),
+                "I write\n\n<｜DSML｜ here.".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Checking.\n\n{UNKNOWN}\n\n{CALL}"),
+                format!("Checking.\n\n{UNKNOWN}"),
+                "Paris",
+            ),
+            // an argument that holds the separator and the markup
+            (
+                format!("Let me check.\n\n{QUOTING}"),
+                "Let me check.".to_string(),
+                "a\n\n<｜DSML｜ calls> b",
+            ),
+        ] {
+            let matcher = ToolCallingMatcher::new_with_format(
+                ToolChoice::Auto,
+                Some(&[weather_tool()]),
+                None,
+            )
+            .expect("a matcher for one tool");
+            let mut split = ToolSplit::new(matcher, DEEPSEEK_V4_1_TEMPLATE);
+            let (content, calls) = match split.push(&reply).expect("the reply is read") {
+                ToolPush::Calls(content, calls) => (content, calls),
+                ToolPush::Hold => split.finish().expect("the reply ends"),
+                ToolPush::Content(text) => panic!("{reply:?} is all content: {text:?}"),
+            };
+            assert_eq!(content.as_deref(), Some(text.as_str()), "{reply:?}");
+            let arguments: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|call| serde_json::from_str(&call.function.arguments).expect("JSON"))
+                .collect();
+            assert_eq!(
+                arguments,
+                [serde_json::json!({ "city": city })],
+                "{reply:?}"
+            );
+        }
     }
 
     /// Line breaks that could set a DSML block apart are the reply's own when none follows.

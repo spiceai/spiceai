@@ -290,39 +290,59 @@ async fn what_the_cache_lacks_is_retried_and_says_how_to_fill_it() {
 }
 
 /// A model with no `files` never loads a drafter as the model, whatever the drafter is called:
-/// `Model-DSpark.gguf`, named as `AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF` names one, is the
-/// repository's first file by path, and the largest that fits when the weights do not.
+/// `Model-DSpark.gguf`, named as `AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF` names one, can be the
+/// repository's first file by path, and the largest that fits when the default does not.
 #[tokio::test]
 async fn a_model_with_no_files_does_not_load_a_drafter_as_the_model() {
     crate::require_process_per_test(WHY);
     let cache = tempfile::tempdir().expect("creates a cache directory");
     let snapshot = offline_snapshot(cache.path());
-    write_gguf(&snapshot, "Model-DSpark.gguf", "dflash");
-    let small = write_padded(&snapshot, "Model-IQ1_S.gguf", "deepseek41", 4096);
-    let large = write_padded(&snapshot, "Model-IQ2_XS.gguf", "deepseek41", 8192);
     let load = |budget| download_model(REPO_ID, &[], budget, HubParams::default(), "test");
 
-    for (budget, expected) in [
+    // a repository of drafters alone offers no model
+    write_padded(&snapshot, "Model-DSpark.gguf", "dflash", 6144);
+    let error = load(Budget::Unmeasured)
+        .await
+        .expect_err("a drafter is not a model")
+        .to_string();
+    assert!(
+        error.contains("it offers no complete GGUF quantization"),
+        "{error}"
+    );
+
+    write_padded(&snapshot, "Model-IQ1_S.gguf", "deepseek41", 4096);
+    write_padded(&snapshot, "Model-IQ2_XS.gguf", "deepseek41", 8192);
+    // a drafter that carries the default's tag
+    write_padded(&snapshot, "Model-assistant-Q4_K_M.gguf", "dflash", 7168);
+    for budget in [
         // the first by path that is the model's
-        (Budget::Unmeasured, "Model-IQ1_S.gguf"),
-        (Budget::Split, "Model-IQ1_S.gguf"),
-        (Budget::Free(memory_for(large)), "Model-IQ1_S.gguf"),
+        Budget::Unmeasured,
+        Budget::Split,
+        Budget::Free(memory_for(8192)),
+        Budget::Free(memory_for(4096)),
     ] {
         let downloaded = load(budget)
             .await
             .unwrap_or_else(|e| panic!("{budget:?} must load the weights: {e}"));
-        assert_eq!(downloaded.gguf, [expected], "{budget:?}");
+        assert_eq!(downloaded.gguf, ["Model-IQ1_S.gguf"], "{budget:?}");
     }
 
-    // a `Q4_K_M` is the default, and does not fit
+    // The default does not fit: past both drafters, the largest of the model's that does.
     write_padded(&snapshot, "Model-Q4_K_M.gguf", "deepseek41", 16384);
-    let downloaded = load(Budget::Free(memory_for(small)))
-        .await
-        .expect("the smallest quantization fits");
-    assert_eq!(downloaded.gguf, ["Model-IQ1_S.gguf"]);
+    for (bytes, expected) in [
+        (8192, "Model-IQ2_XS.gguf"),
+        (7168, "Model-IQ1_S.gguf"),
+        (4096, "Model-IQ1_S.gguf"),
+    ] {
+        let downloaded = load(Budget::Free(memory_for(bytes)))
+            .await
+            .unwrap_or_else(|e| panic!("weights of {bytes} bytes fit: {e}"));
+        assert_eq!(downloaded.gguf, [expected], "{bytes}");
+    }
 
-    // only the drafter fits
-    let error = load(Budget::Free(memory_for(small - 1)))
+    // only a drafter fits
+    write_padded(&snapshot, "Model-DSpark.gguf", "dflash", 2048);
+    let error = load(Budget::Free(memory_for(4095)))
         .await
         .expect_err("no quantization of the model fits")
         .to_string();
@@ -331,7 +351,49 @@ async fn a_model_with_no_files_does_not_load_a_drafter_as_the_model() {
             && error.contains("the smallest, Model-IQ1_S.gguf, is 0.0 GB"),
         "{error}"
     );
+    // nor is a drafter offered to load instead
     assert!(!error.contains("DSpark"), "{error}");
+
+    // The line of a load offers the others: no drafter, but weights whose name mentions one.
+    write_padded(&snapshot, "Model-for-DSpark.Q2_K.gguf", "deepseek41", 5120);
+    let (downloaded, log) = logged(load(Budget::Unmeasured)).await;
+    assert_eq!(
+        downloaded.expect("the default loads").gguf,
+        ["Model-Q4_K_M.gguf"]
+    );
+    assert!(log.contains("Model-for-DSpark.Q2_K.gguf"), "{log}");
+    assert!(!log.contains("Model-DSpark.gguf"), "{log}");
+}
+
+/// The header of a quantization the load does not choose is not read, so a default that fits
+/// loads from the cache whatever becomes of a larger one that fits too.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_default_that_fits_loads_without_reading_a_larger_quantization() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::require_process_per_test(WHY);
+    let cache = tempfile::tempdir().expect("creates a cache directory");
+    let snapshot = offline_snapshot(cache.path());
+    write_padded(&snapshot, "Model-Q4_K_M.gguf", "qwen3", 4096);
+    write_padded(&snapshot, "Model-BF16.gguf", "qwen3", 8192);
+    let larger = snapshot.join("Model-BF16.gguf");
+    std::fs::set_permissions(&larger, std::fs::Permissions::from_mode(0o000))
+        .expect("makes the larger quantization unreadable");
+    assert!(
+        std::fs::read(&larger).is_err(),
+        "this test needs a user that file permissions hold back, so not root"
+    );
+
+    let downloaded = download_model(
+        REPO_ID,
+        &[],
+        Budget::Free(memory_for(8192)),
+        HubParams::default(),
+        "test",
+    )
+    .await
+    .expect("the default loads");
+    assert_eq!(downloaded.gguf, ["Model-Q4_K_M.gguf"]);
 }
 
 /// A `DFlash` drafter, which the engine tells by its header, can be named beside the model's

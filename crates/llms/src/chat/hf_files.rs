@@ -335,40 +335,55 @@ async fn names_a_drafter(snapshot: &Snapshot, path: &str) -> Result<bool, Downlo
 }
 
 /// Takes out of `quantizations` each drafter the choice by `budget` falls on, so that it falls on
-/// the model's weights. A drafter need not be called one ([`gguf_files::is_model_weights`]), and
-/// as the smallest file of its repository it can be what fits when no weights do. Only the
-/// headers of what would be chosen are read.
+/// the model's weights, as [`choose_quantization`] makes it. A drafter need not be named as
+/// llama.cpp names one ([`gguf_files::is_model_weights`]), and as a small file of its repository
+/// it can be what fits when no weights do. The headers read are those of what would be chosen,
+/// and of a file that is named for a drafter all the same, which is not to be offered either.
 async fn set_drafters_aside(
     snapshot: &Snapshot,
     listing: &[ListedFile],
     quantizations: &mut Vec<Quantization>,
     budget: Budget,
 ) -> Result<(), DownloadError> {
+    let first = |q: &Quantization| q.files.first().cloned().unwrap_or_default();
     let mut read = BTreeSet::new();
-    loop {
-        let default = gguf_files::default_quantization(listing, quantizations);
-        let fitting = match budget {
-            // what fits, or the smallest, which the error names when nothing does
-            Budget::Free(memory) => {
+    let mut drafters = BTreeSet::new();
+    for file in quantizations
+        .iter()
+        .map(first)
+        .filter(|file| gguf_files::names_a_drafter(file))
+    {
+        // One that cannot be read is only offered, and is read again if it would be chosen.
+        if let Ok(drafter) = names_a_drafter(snapshot, &file).await {
+            if drafter {
+                drafters.insert(file.clone());
+            }
+            read.insert(file);
+        }
+    }
+    quantizations.retain(|q| !drafters.contains(&first(q)));
+    while let Some(default) = gguf_files::default_quantization(listing, quantizations) {
+        let chosen = match budget {
+            Budget::Free(memory) if default.bytes > gguf_files::weights_budget(memory) => {
+                // what fits, or the smallest, which the error names when nothing does
                 gguf_files::choose(quantizations, gguf_files::weights_budget(memory))
                     .map_or_else(|smallest| smallest, Some)
             }
-            Budget::Unmeasured | Budget::Split => None,
+            Budget::Free(_) | Budget::Unmeasured | Budget::Split => None,
         };
-        let Some(file) = default
-            .into_iter()
-            .chain(fitting)
-            .filter_map(|q| q.files.first())
-            .find(|file| !read.contains(*file))
-            .cloned()
+        let Some(file) = std::iter::once(default)
+            .chain(chosen)
+            .map(first)
+            .find(|file| !read.contains(file))
         else {
-            return Ok(());
+            break;
         };
         if names_a_drafter(snapshot, &file).await? {
-            quantizations.retain(|q| q.files.first() != Some(&file));
+            quantizations.retain(|q| first(q) != file);
         }
         read.insert(file);
     }
+    Ok(())
 }
 
 /// The `files` entries that load `quantization` from a listing `from` holds
