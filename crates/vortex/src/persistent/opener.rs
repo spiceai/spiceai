@@ -2798,7 +2798,9 @@ mod tests {
     }
 
     /// The bytes a key-block point read of `key` asks for, from a file of 16,384 rows with
-    /// a ~3 KB string column written with `strategy`, and the payload it returns.
+    /// a ~600-byte string column written with `strategy`, and the payload it returns.
+    /// That is wide enough for a 512 KiB cap to split an 8,192-row range into several
+    /// blocks, which the caller checks through the bytes each read asks for.
     async fn point_read_bytes(
         strategy: Option<vortex::file::WriteStrategyBuilder>,
         key: i64,
@@ -2811,7 +2813,7 @@ mod tests {
 
             let mut p = format!("{{\"id\":{row},\"items\":[");
             let mut x = u64::try_from(row).expect("row fits in u64") ^ 0x9e37_79b9_7f4a_7c15;
-            while p.len() < 3000 {
+            while p.len() < 600 {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
@@ -3029,7 +3031,7 @@ mod tests {
         // The writer's default strategy with the cap: the session's compressor, restricted to
         // the encodings its editions permit, as the writer builds it.
         let capped = vortex::file::WriteStrategyBuilder::from_session(&SESSION)
-            .with_data_block_max_bytes(Some(4 << 20));
+            .with_data_block_max_bytes(Some(512 << 10));
         let (capped_bytes, _) = point_read_bytes(Some(capped), key).await?;
         eprintln!("point read bytes: uncapped {default_bytes}, capped {capped_bytes}");
         assert!(

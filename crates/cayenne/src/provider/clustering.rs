@@ -921,37 +921,42 @@ mod tests {
                     let columns: Vec<_> = (0..k)
                         .map(|d| Arc::clone(&arrays[(first + d) % arrays.len()]))
                         .collect();
-                    for mode in 0..7 {
-                        let bounds: Vec<_> = if mode == 0 {
-                            vec![]
-                        } else {
-                            columns
-                                .iter()
-                                .enumerate()
-                                .map(|(dim, column)| {
-                                    let keys =
-                                        column_order_keys(column.as_ref()).expect("order keys");
-                                    let lo = keys.iter().copied().min().unwrap_or(0);
-                                    let hi = keys.iter().copied().max().unwrap_or(0);
-                                    match (mode + dim) % 6 {
-                                        0 => None,
-                                        1 => Some((lo, hi)),
-                                        2 => Some((lo + (hi - lo) / 3, hi - (hi - lo) / 3)),
-                                        3 => Some((hi, hi)),
-                                        4 => Some((hi, lo)),
-                                        _ => Some((0, random_wide(&mut state))),
-                                    }
-                                })
-                                .collect()
-                        };
-                        let actual = cluster_keys(&columns, &bounds).expect("keys");
-                        let expected =
-                            reference::cluster_keys(&columns, &bounds).expect("reference keys");
-                        assert_eq!(
-                            actual, expected,
-                            "seed={DIFFERENTIAL_SEED:#x}, batch={batch}, first={first}, k={k}, mode={mode}"
-                        );
-                    }
+                    // One bounds shape per call, rotated so that every batch, every
+                    // `k`, and every (type, `k`) pair still meets all seven shapes,
+                    // each pair at two row counts (`batch / 7` shifts the second
+                    // pass over the row counts). A pair meets a shape on a sliced
+                    // or an unsliced array, not both; slicing reaches only
+                    // `column_order_keys`, which the reference shares. Every shape
+                    // on every call would take 7x the time.
+                    let mode = (first + k + batch + batch / 7) % 7;
+                    let bounds: Vec<_> = if mode == 0 {
+                        vec![]
+                    } else {
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(dim, column)| {
+                                let keys = column_order_keys(column.as_ref()).expect("order keys");
+                                let lo = keys.iter().copied().min().unwrap_or(0);
+                                let hi = keys.iter().copied().max().unwrap_or(0);
+                                match (mode + dim) % 6 {
+                                    0 => None,
+                                    1 => Some((lo, hi)),
+                                    2 => Some((lo + (hi - lo) / 3, hi - (hi - lo) / 3)),
+                                    3 => Some((hi, hi)),
+                                    4 => Some((hi, lo)),
+                                    _ => Some((0, random_wide(&mut state))),
+                                }
+                            })
+                            .collect()
+                    };
+                    let actual = cluster_keys(&columns, &bounds).expect("keys");
+                    let expected =
+                        reference::cluster_keys(&columns, &bounds).expect("reference keys");
+                    assert_eq!(
+                        actual, expected,
+                        "seed={DIFFERENTIAL_SEED:#x}, batch={batch}, first={first}, k={k}, mode={mode}"
+                    );
                 }
             }
         }
