@@ -38,16 +38,22 @@ pub struct RefreshWrite {
     /// Orders the copies of a key the write repeats by version, for
     /// a refresh that orders versions by `time_column`.
     pub row_versions: Option<Arc<dyn util::session_state::RowVersions>>,
+    /// Publish the write's rows in one commit when its input ends, or none of
+    /// them: a refresh's, since the next refresh resumes from the rows stored.
+    pub publish_at_end: bool,
 }
 
 impl RefreshWrite {
-    /// `state` carrying this write to the table it runs against. A refresh's
-    /// write is published whole when its input ends, or not at all.
+    /// `state` carrying this write to the table it runs against.
     pub(crate) fn state(
         &self,
         state: &datafusion::execution::SessionState,
     ) -> datafusion::execution::SessionState {
-        let state = util::session_state::with_publish_at_end(state);
+        let state = if self.publish_at_end {
+            util::session_state::with_publish_at_end(state)
+        } else {
+            state.clone()
+        };
         let state = match &self.superseded {
             Some(rows) => util::session_state::with_superseded_rows(&state, Arc::clone(rows)),
             None => state,

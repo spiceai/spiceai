@@ -108,13 +108,13 @@ impl MultiSink {
         ctx_state: SessionState,
         rx: broadcast::Receiver<RecordBatch>,
         schema: SchemaRef,
-        parent_complete_tx: watch::Sender<bool>,
+        parent_complete_tx: watch::Sender<Option<bool>>,
         overwrite: InsertOp,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
         let stream = RecordBatchBroadcastStream::new(rx, schema, StreamType::parent());
 
         let result = Self::spawn_base_task(provider, ctx_state, stream, overwrite).await;
-        let _ = parent_complete_tx.send(true);
+        let _ = parent_complete_tx.send(Some(result.is_ok()));
         result
     }
 
@@ -124,7 +124,7 @@ impl MultiSink {
         rx: broadcast::Receiver<RecordBatch>,
         schema: SchemaRef,
         barrier: Arc<Barrier>,
-        parent_complete_rx: watch::Receiver<bool>,
+        parent_complete_rx: watch::Receiver<Option<bool>>,
         overwrite: InsertOp,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
         let stream = RecordBatchBroadcastStream::new(
@@ -161,7 +161,8 @@ impl MultiSink {
 
         let ctx = util::session_state::session_context();
 
-        let (parent_complete_tx, parent_complete_rx) = watch::channel(false);
+        // `None` while the dataset's own table writes, then whether it succeeded.
+        let (parent_complete_tx, parent_complete_rx) = watch::channel(None);
         let child_barrier = Arc::new(Barrier::new(self.synchronized_tables.len()));
 
         // Run on_write_start for all sink_indexes before any write begins. A fatal start
@@ -189,8 +190,13 @@ impl MultiSink {
             overwrite,
         ));
 
-        // Spawn child tasks. Each child publishes the refresh whole, as the
+        // Spawn child tasks. Each child publishes a refresh whole, as the
         // dataset's own table does; the row counts and versions stay the parent's.
+        let child_state = if write.publish_at_end {
+            util::session_state::with_publish_at_end(&ctx.state())
+        } else {
+            ctx.state()
+        };
         for provider in self
             .synchronized_tables
             .iter()
@@ -198,7 +204,7 @@ impl MultiSink {
         {
             join_set.spawn(Self::spawn_child_task(
                 provider,
-                util::session_state::with_publish_at_end(&ctx.state()),
+                child_state.clone(),
                 tx.subscribe(),
                 Arc::clone(&schema),
                 Arc::clone(&child_barrier),
@@ -218,6 +224,7 @@ impl MultiSink {
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
                     drop(tx);
+                    rollback_indexes("MultiSink", self.sink_indexes.iter()).await;
                     return Err(retry_from_df_error(e));
                 }
             };
@@ -293,7 +300,7 @@ enum StreamType {
     Parent,
     Child {
         barrier: Arc<Barrier>,
-        parent_complete_rx: watch::Receiver<bool>,
+        parent_complete_rx: watch::Receiver<Option<bool>>,
         barrier_wait: Option<Pin<Box<dyn Future<Output = BarrierWaitResult> + Send>>>,
         parent_complete_rx_changed: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     },
@@ -304,7 +311,7 @@ impl StreamType {
         Self::Parent
     }
 
-    fn child(barrier: Arc<Barrier>, parent_complete_rx: watch::Receiver<bool>) -> Self {
+    fn child(barrier: Arc<Barrier>, parent_complete_rx: watch::Receiver<Option<bool>>) -> Self {
         Self::Child {
             barrier,
             parent_complete_rx,
@@ -348,7 +355,7 @@ impl Stream for RecordBatchBroadcastStream {
                             parent_complete_rx_changed,
                         } => {
                             // Check if parent is complete
-                            if !*parent_complete_rx.borrow() {
+                            if parent_complete_rx.borrow().is_none() {
                                 if parent_complete_rx_changed.is_none() {
                                     let mut rx = parent_complete_rx.clone();
                                     *parent_complete_rx_changed = Some(Box::pin(async move {
@@ -361,7 +368,7 @@ impl Stream for RecordBatchBroadcastStream {
                                     match changed.as_mut().poll(cx) {
                                         Poll::Ready(()) => {
                                             *parent_complete_rx_changed = None;
-                                            if !*parent_complete_rx.borrow() {
+                                            if parent_complete_rx.borrow().is_none() {
                                                 return Poll::Pending;
                                             }
                                         }
@@ -371,6 +378,14 @@ impl Stream for RecordBatchBroadcastStream {
                                     // This shouldn't happen due to the check above, but handle it safely
                                     return Poll::Pending;
                                 }
+                            }
+
+                            // The dataset's own table failed this write, so no
+                            // synchronized table may commit it.
+                            if *parent_complete_rx.borrow() == Some(false) {
+                                return Poll::Ready(Some(Err(DataFusionError::Execution(
+                                    "the dataset's own acceleration failed this write, so this synchronized acceleration was not written".to_string(),
+                                ))));
                             }
 
                             // Parent is complete, wait on barrier
@@ -472,7 +487,7 @@ mod tests {
         let barrier = Arc::new(Barrier::new(2));
         let (tx, rx1) = broadcast::channel(32);
         let rx2 = tx.subscribe();
-        let (parent_complete_tx, parent_complete_rx1) = watch::channel(false);
+        let (parent_complete_tx, parent_complete_rx1) = watch::channel(None);
         let parent_complete_rx2 = parent_complete_rx1.clone();
         let schema = create_test_schema();
 
@@ -521,7 +536,7 @@ mod tests {
         // Wait a bit before signaling parent completion
         sleep(Duration::from_millis(50)).await;
         parent_complete_tx
-            .send(true)
+            .send(Some(true))
             .expect("send completion signal");
 
         let (result1, result2) = tokio::join!(task1, task2);
@@ -545,7 +560,7 @@ mod tests {
     async fn test_error_handling() {
         let barrier = Arc::new(Barrier::new(1));
         let (tx, rx) = broadcast::channel::<RecordBatch>(1); // Small buffer to force lagging error
-        let (_parent_complete_tx, parent_complete_rx) = watch::channel(false);
+        let (_parent_complete_tx, parent_complete_rx) = watch::channel(None);
         let schema = create_test_schema();
 
         let mut stream = RecordBatchBroadcastStream::new(
@@ -573,7 +588,7 @@ mod tests {
     async fn test_child_waits_for_parent() {
         let barrier = Arc::new(Barrier::new(1));
         let (tx, rx) = broadcast::channel(32);
-        let (parent_complete_tx, parent_complete_rx) = watch::channel(false);
+        let (parent_complete_tx, parent_complete_rx) = watch::channel(None);
         let schema = create_test_schema();
 
         // Create child stream
@@ -601,7 +616,7 @@ mod tests {
 
         // Delay parent completion signal
         sleep(Duration::from_millis(100)).await;
-        let _ = parent_complete_tx.send(true);
+        let _ = parent_complete_tx.send(Some(true));
 
         let (results, time) = child_task.await.expect("child task completed");
 
@@ -611,13 +626,44 @@ mod tests {
         assert!(time.as_millis() >= 100);
     }
 
+    /// A synchronized table must not commit a write its dataset's own table
+    /// failed: its input then ends in an error, never a clean end.
+    #[tokio::test]
+    async fn child_input_fails_when_parent_fails() {
+        let barrier = Arc::new(Barrier::new(1));
+        let (tx, rx) = broadcast::channel(32);
+        let (parent_complete_tx, parent_complete_rx) = watch::channel(None);
+        let mut child_stream = RecordBatchBroadcastStream::new(
+            rx,
+            create_test_schema(),
+            StreamType::child(barrier, parent_complete_rx),
+        );
+        tx.send(create_test_record_batch(&[1, 2, 3]))
+            .expect("to send record batch");
+        drop(tx);
+        let first = child_stream.next().await.expect("a batch");
+        assert_eq!(first.expect("the batch").num_rows(), 3);
+        parent_complete_tx
+            .send(Some(false))
+            .expect("signal sent");
+        let end = tokio::time::timeout(Duration::from_secs(5), child_stream.next())
+            .await
+            .expect("the child's input ends once the parent fails")
+            .expect("an item, not a clean end");
+        let err = end.expect_err("the parent failed");
+        assert_eq!(
+            err.to_string(),
+            "Execution error: the dataset's own acceleration failed this write, so this synchronized acceleration was not written"
+        );
+    }
+
     #[tokio::test]
     async fn test_parent_doesnt_wait() {
         let (tx, rx_parent) = broadcast::channel(32);
         let rx_child = tx.subscribe();
         let schema = create_test_schema();
         let barrier = Arc::new(Barrier::new(1));
-        let (parent_complete_tx, parent_complete_rx) = watch::channel(false);
+        let (parent_complete_tx, parent_complete_rx) = watch::channel(None);
 
         // Create parent and child streams
         let mut parent_stream =
@@ -655,7 +701,7 @@ mod tests {
 
         // Add delay before signaling parent completion
         sleep(Duration::from_millis(100)).await;
-        let _ = parent_complete_tx.send(true);
+        let _ = parent_complete_tx.send(Some(true));
 
         // Wait for both tasks and handle their results properly
         let (parent_result, child_result) = tokio::join!(parent_task, child_task);
@@ -688,7 +734,7 @@ mod tests {
         let (tx, rx1) = broadcast::channel(32);
         let rx2 = tx.subscribe();
         let rx3 = tx.subscribe();
-        let (parent_complete_tx, parent_complete_rx1) = watch::channel(false);
+        let (parent_complete_tx, parent_complete_rx1) = watch::channel(None);
         let parent_complete_rx2 = parent_complete_rx1.clone();
         let parent_complete_rx3 = parent_complete_rx1.clone();
         let schema = create_test_schema();
@@ -723,7 +769,7 @@ mod tests {
         drop(tx);
 
         sleep(Duration::from_millis(50)).await;
-        parent_complete_tx.send(true).expect("signal sent");
+        parent_complete_tx.send(Some(true)).expect("signal sent");
 
         // Wait for all tasks
         let results = futures::future::join_all(tasks).await;
