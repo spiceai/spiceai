@@ -1,0 +1,148 @@
+# One spiced reads its own PostgreSQL datasets back through `spice.ai:` and
+# `spiceai:` datasets that point at its own Flight port, so the role under test
+# (none given, `--role server`, `--role sidecar`) decides how those reads go:
+# a server sends each one as SQL, and a sidecar sends a Substrait plan
+# (`CommandStatementSubstraitPlan`). The runner reads the Flight request
+# metrics of that same process. Its own requests go over HTTP (`/v1/sql`), so
+# every Flight request counted is one the connector sent. The role `.` passes
+# only the spicepod directory, which is what spiced uses when given nothing,
+# so that run starts without `--role`.
+name: sidecar-default-compat
+duration: 21s
+description: >
+  With no `--role`, with `--role server` and with `--role sidecar`, remote
+  Spice datasets read through `spice.ai:` and through `spiceai:` answer as
+  PostgreSQL does, with the schema of the datasets they read; only the sidecar
+  sends Substrait plans, and the server roles send SQL; a query with a part
+  the sidecar must run itself (a NULL-aware anti join) still sends Substrait
+  scans and no SQL.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  role-arg: ['.', '--role=server', '--role=sidecar']
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-default-compat
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.customers', name: customers, params: '${sources.src.params}' }
+    - from: spice.ai:orders
+      name: a_orders
+      params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+    - from: spice.ai:customers
+      name: a_customers
+      params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+    - from: spiceai:orders
+      name: b_orders
+      params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+    - from: spiceai:customers
+      name: b_customers
+      params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  spiced-args: ['${matrix.role-arg}']
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: customers
+        rows: 300
+        seed: 21
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: name, text: [4, 16] }
+          - { name: region, choice: [north, south, east, west], nulls: 0.1 }
+          - { name: tier, int: [1, 3], nulls: 0.2 }
+  - generate:
+      src:
+        table: orders
+        rows: 5000
+        seed: 22
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          # Some orders have no customer, and some name one that does not exist.
+          - { name: customer_id, int: [1, 320], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+          - { name: placed, date: ['2024-01-01', '2024-12-31'] }
+  # The oracle answers the remote names as written.
+  - source-exec:
+      src: |
+        CREATE VIEW a_orders AS SELECT * FROM orders;
+        CREATE VIEW b_orders AS SELECT * FROM orders;
+        CREATE VIEW a_customers AS SELECT * FROM customers;
+        CREATE VIEW b_customers AS SELECT * FROM customers;
+  - start: {}
+
+  - assert-log: { contains: 'Starting as a sidecar' }
+    when: { role-arg: '--role=sidecar' }
+  - assert-log: { lacks: 'Starting as a sidecar' }
+    when: { role-arg: ['.', '--role=server'] }
+
+  # Every role answers as PostgreSQL does, in both spellings.
+  - corpus: corpus/sidecar-default-compat.sql
+
+  # Every role gives the remote datasets the schema of the datasets they read:
+  # names, types and nullability.
+  - query: DESCRIBE orders
+    id: local-orders
+    expect: {}
+  - query: DESCRIBE a_orders
+    expect: { same-as: local-orders }
+  - query: DESCRIBE b_orders
+    expect: { same-as: local-orders }
+  - query: DESCRIBE customers
+    id: local-customers
+    expect: {}
+  - query: DESCRIBE a_customers
+    expect: { same-as: local-customers }
+  - query: DESCRIBE b_customers
+    expect: { same-as: local-customers }
+  # The Flight answers carry the same types as the local datasets' answers.
+  - query: SELECT * FROM orders WHERE id <= 20
+    id: local-orders-rows
+  - query: SELECT * FROM a_orders WHERE id <= 20
+    expect: { same-as: local-orders-rows }
+  - query: SELECT * FROM b_orders WHERE id <= 20
+    expect: { same-as: local-orders-rows }
+
+  # Transport: one aggregate through each spelling. A sidecar sends both as
+  # Substrait plans and sends no SQL; a server sends both as SQL and no plan.
+  - mark-metrics: transport
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM a_orders GROUP BY status' }
+    expect: { status: 200, body-contains: shipped }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM b_orders GROUP BY status' }
+    expect: { status: 200, body-contains: shipped }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 2, since: transport, timeout: 30s }
+    when: { role-arg: '--role=sidecar' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: sql_query }, increased-at-most: 0, since: transport }
+    when: { role-arg: '--role=sidecar' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: sql_query }, increased-by: 2, since: transport, timeout: 30s }
+    when: { role-arg: ['.', '--role=server'] }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-at-most: 0, since: transport }
+    when: { role-arg: ['.', '--role=server'] }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan_parameterized }, increased-at-most: 0, since: transport }
+    when: { role-arg: ['.', '--role=server'] }
+
+  # A NULL-aware anti join cannot go upstream as Substrait, so the sidecar
+  # runs it over the two scans it reads as Substrait plans, and sends no SQL.
+  # (EXPLAIN of this query fails on a sidecar; see
+  # known-failing/sidecar/sidecar-flight-explain.yaml.)
+  - mark-metrics: anti-join
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM a_customers WHERE id NOT IN (SELECT customer_id FROM a_orders)' }
+    expect: { status: 200, body-contains: '"n":0' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 2, since: anti-join, timeout: 30s }
+    when: { role-arg: '--role=sidecar' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: sql_query }, increased-at-most: 0, since: anti-join }
+    when: { role-arg: '--role=sidecar' }
+  # Only the start-up race of reading its own datasets is allowed: the remote
+  # datasets load before the Flight port listens, or before the datasets they
+  # read are registered, and retry.
+  - assert-log: { clean: true, allow: ['Failed to connect to SpiceAI endpoint', "Failed to load the dataset [ab]_(orders|customers) \\(spice\\.ai\\)\\. Failed to query Arrow Flight\\. Query execution failed\\. table 'spice\\.public\\.(orders|customers)' not found"] }

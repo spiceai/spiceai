@@ -1,0 +1,314 @@
+# A sidecar plans each read of the upstream as Substrait and decodes the
+# upstream's Arrow answer against the schema it planned. Each type crosses
+# that boundary twice: as a Substrait type in the plan, and as Arrow in the
+# answer. These checks send the edge values of every type through the
+# sidecar and require the same answer, with the same Arrow types, as the
+# upstream gives directly, and as PostgreSQL gives. MAP, struct, list and
+# dictionary columns come from a Parquet file, since PostgreSQL has none of
+# MAP or dictionary. A column added upstream after the sidecar started is
+# refused when asked for by name, never answered with other values, and served
+# once the sidecar restarts.
+name: sidecar-types
+duration: 13s
+description: >
+  Through a sidecar, NULLs, empty answers, decimals up to numeric(38, x) and a
+  negative scale, the int64 range and a sum past it, timestamps across zones,
+  dates, intervals, Unicode text, quoted mixed-case names, booleans, bytea,
+  and MAP, struct, list and dictionary columns answer as the upstream answers
+  them directly, with the same Arrow types, and as PostgreSQL answers them. A
+  column added upstream after the sidecar started is refused by name until the
+  sidecar restarts, and served after it.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: {}
+  # The PostgreSQL tables accelerated on the upstream. The Parquet file stays
+  # federated: Cayenne is not what this script tests for MAP columns.
+  cayenne:
+    datasets:
+      types_t: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      overflow_t: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      mixed_case: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-types-upstream
+  datasets:
+    - { from: 'postgres:public.types_t', name: types_t, params: '${sources.src.params}' }
+    - { from: 'postgres:public.overflow_t', name: overflow_t, params: '${sources.src.params}' }
+    - { from: 'postgres:public."Mixed Case Table"', name: mixed_case, params: '${sources.src.params}' }
+    - { from: 'postgres:public.iv_t', name: iv_t, params: '${sources.src.params}' }
+    - { from: 'postgres:public.drift', name: drift, params: '${sources.src.params}' }
+    - from: 'file:${script.dir}/seed/sidecar-types-nested.parquet'
+      name: nested
+      params: { file_format: parquet }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-types-app
+    datasets:
+      - { from: 'spice.ai:types_t', name: types_t, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:overflow_t', name: overflow_t, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:mixed_case', name: mixed_case, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:iv_t', name: iv_t, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:drift', name: drift, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:nested', name: nested, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+
+defaults:
+  expect: { oracle: src }
+  # Each answer is checked against the upstream and the source; the variants
+  # differ only upstream.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: { file: seed/sidecar-types-postgres.sql }
+  - start: {}
+  - explain: SELECT * FROM types_t
+    contains: SubstraitExec
+
+  # Every column, every edge row, NULLs included. `n_neg` is compared below.
+  - query: &all SELECT id, i16, i32, i64, n38, n38_0, n5_2, f8, b, t, vc, ts, tstz, d, by FROM types_t ORDER BY id
+    on: upstream
+    id: all
+  - query: *all
+    expect: { same-as: all }
+    protocols: [flight, flightsql]
+  - query: *all
+
+  # The Arrow type of each column through the sidecar is the upstream's.
+  - query: &types >-
+      SELECT arrow_typeof(i16) AS i16, arrow_typeof(i32) AS i32, arrow_typeof(i64) AS i64,
+      arrow_typeof(n38) AS n38, arrow_typeof(n38_0) AS n38_0, arrow_typeof(n5_2) AS n5_2,
+      arrow_typeof(n_neg) AS n_neg, arrow_typeof(f8) AS f8, arrow_typeof(b) AS b,
+      arrow_typeof(t) AS t, arrow_typeof(vc) AS vc, arrow_typeof(ts) AS ts,
+      arrow_typeof(tstz) AS tstz, arrow_typeof(d) AS d, arrow_typeof(by) AS by
+      FROM types_t WHERE id = 1
+    on: upstream
+    id: types
+    expect: {}
+  - query: *types
+    expect: { same-as: types }
+
+  # One column at a time, so a mismatch names its type.
+  - query: &ints SELECT id, i16, i32, i64 FROM types_t ORDER BY id
+    on: upstream
+    id: ints
+  - query: *ints
+    expect: { same-as: ints }
+  - query: *ints
+  - query: &decimals SELECT id, n38, n38_0, n5_2 FROM types_t ORDER BY id
+    on: upstream
+    id: decimals
+  - query: *decimals
+    expect: { same-as: decimals }
+  - query: *decimals
+  # A negative scale. spicescript cannot compare or type a decimal with a
+  # negative scale, so its value is compared as an integer; its type is
+  # compared above. A filter on it is in
+  # known-failing/datafusion/negative-scale-decimal-filter.yaml.
+  - query: &negative_scale SELECT id, CAST(n_neg AS BIGINT) AS n_neg FROM types_t ORDER BY id
+    on: upstream
+    id: negative_scale
+  - query: *negative_scale
+    expect: { same-as: negative_scale }
+  - query: *negative_scale
+  - query: &decimal_filter SELECT id FROM types_t WHERE n38 > 0 AND n5_2 >= 0 ORDER BY id
+    on: upstream
+    id: decimal_filter
+  - query: *decimal_filter
+    expect: { same-as: decimal_filter }
+  - query: *decimal_filter
+  - query: &floats SELECT id, f8, b FROM types_t ORDER BY id
+    on: upstream
+    id: floats
+  - query: *floats
+    expect: { same-as: floats }
+  - query: *floats
+  - query: &text SELECT id, t, vc, length(t) AS n FROM types_t ORDER BY id
+    on: upstream
+    id: text
+  - query: *text
+    expect: { same-as: text }
+  - query: *text
+  - query: &text_filter SELECT id FROM types_t WHERE t = 'naïve café 日本語 🦀👨‍👩‍👧' OR vc LIKE 'ünï%'
+    on: upstream
+    id: text_filter
+  - query: *text_filter
+    expect: { same-as: text_filter }
+  - query: *text_filter
+  - query: &times SELECT id, ts, tstz, d FROM types_t ORDER BY id
+    on: upstream
+    id: times
+  - query: *times
+    expect: { same-as: times }
+  - query: *times
+  - query: &time_filter SELECT id FROM types_t WHERE tstz < TIMESTAMP '1970-01-01T00:00:01Z' AND d >= DATE '1970-01-01'
+    on: upstream
+    id: time_filter
+  - query: *time_filter
+    expect: { same-as: time_filter }
+  - query: *time_filter
+    oracle-sql: SELECT id FROM types_t WHERE tstz < TIMESTAMPTZ '1970-01-01T00:00:01Z' AND d >= DATE '1970-01-01'
+  # PostgreSQL prints an interval in a form Arrow does not parse, so the
+  # oracle writes it as months, days and microseconds.
+  - query: &intervals SELECT id, iv FROM iv_t ORDER BY id
+    on: upstream
+    id: intervals
+    oracle-sql: &iv_oracle >-
+      SELECT id, CASE WHEN iv IS NULL THEN NULL ELSE
+      (extract(year FROM iv) * 12 + extract(month FROM iv))::bigint || ' months '
+      || extract(day FROM iv)::bigint || ' days '
+      || (extract(hour FROM iv) * 3600000000 + extract(minute FROM iv) * 60000000
+          + extract(microseconds FROM iv))::bigint || ' microseconds' END AS iv
+      FROM iv_t ORDER BY id
+  - query: *intervals
+    expect: { same-as: intervals }
+  - query: *intervals
+    oracle-sql: *iv_oracle
+  - query: &bytes SELECT id, by FROM types_t ORDER BY id
+    on: upstream
+    id: bytes
+  - query: *bytes
+    expect: { same-as: bytes }
+  - query: *bytes
+  - query: &bools SELECT b, count(*) AS n FROM types_t GROUP BY b
+    on: upstream
+    id: bools
+  - query: *bools
+    expect: { same-as: bools }
+  - query: *bools
+
+  # An empty answer, with and without an aggregate over it.
+  - query: &empty SELECT * FROM types_t WHERE id < 0
+    on: upstream
+    expect-empty: true
+  - query: *empty
+    expect-empty: true
+    protocols: [flight, flightsql]
+  - query: &empty_agg SELECT count(*) AS n, sum(i64) AS s, max(n38) AS m FROM types_t WHERE id < 0
+    on: upstream
+    id: empty_agg
+  - query: *empty_agg
+    expect: { same-as: empty_agg }
+  - query: *empty_agg
+
+  # A bigint sum past the range: the sidecar gives what the upstream gives.
+  - query: &sum_in_range SELECT sum(v) AS s FROM overflow_t
+    on: upstream
+    id: sum_in_range
+  - query: *sum_in_range
+    expect: { same-as: sum_in_range }
+  - query: *sum_in_range
+  # Federated, PostgreSQL sums the bigints as a numeric, which the upstream
+  # refuses to narrow to the Int64 it planned; accelerated, the upstream's own
+  # sum refuses to overflow. Either way the sidecar passes on the error, not
+  # an answer.
+  - query: &sum_over SELECT sum(v) AS s FROM overflow_t WHERE id IN (1, 2)
+    on: upstream
+    only: federated
+    expect-error: &pg_overflow the value 9223372036854775808 cannot be represented as Int64
+  - query: *sum_over
+    only: federated
+    expect-error: *pg_overflow
+  - query: *sum_over
+    on: upstream
+    only: cayenne
+    expect-error: &sum_overflow 'Overflow in SUM of BIGINT: the total is not representable as an Int64'
+  - query: *sum_over
+    only: cayenne
+    expect-error: *sum_overflow
+
+  # Quoted mixed-case names, one with spaces and one with an emoji.
+  - query: &mixed SELECT "Id", "Col With Space", "camelCol", "émoji 🦀" FROM mixed_case ORDER BY "Id"
+    on: upstream
+    id: mixed
+    oracle-sql: SELECT "Id", "Col With Space", "camelCol", "émoji 🦀" FROM "Mixed Case Table" ORDER BY "Id"
+  - query: *mixed
+    expect: { same-as: mixed }
+  - query: *mixed
+    oracle-sql: SELECT "Id", "Col With Space", "camelCol", "émoji 🦀" FROM "Mixed Case Table" ORDER BY "Id"
+  - query: &mixed_filter SELECT "Id" FROM mixed_case WHERE "Col With Space" IS NULL OR "émoji 🦀" = '🦀'
+    on: upstream
+    id: mixed_filter
+    oracle-sql: SELECT "Id" FROM "Mixed Case Table" WHERE "Col With Space" IS NULL OR "émoji 🦀" = '🦀'
+  - query: *mixed_filter
+    expect: { same-as: mixed_filter }
+  - query: *mixed_filter
+    oracle-sql: SELECT "Id" FROM "Mixed Case Table" WHERE "Col With Space" IS NULL OR "émoji 🦀" = '🦀'
+
+  # MAP, struct, list and dictionary columns from Parquet. The literal rows
+  # are those seed/sidecar-types-nested.py writes.
+  - query: &nested_types >-
+      SELECT arrow_typeof(m) AS m, arrow_typeof(st) AS st, arrow_typeof(l) AS l,
+      arrow_typeof(ll) AS ll, arrow_typeof(dct) AS dct FROM nested WHERE id = 1
+    on: upstream
+    id: nested_types
+    expect: {}
+  - query: *nested_types
+    expect: { same-as: nested_types }
+  - query: &nested_all SELECT * FROM nested ORDER BY id
+    on: upstream
+    id: nested_all
+    expect: {}
+  - query: *nested_all
+    expect: { same-as: nested_all }
+    protocols: [flight, flightsql]
+  - query: &nested_access >-
+      SELECT id, m['a'] AS ma, st['a'] AS sa, st['b'] AS sb, l[1] AS l1, cardinality(l) AS ln,
+      ll[1][1] AS ll11, dct FROM nested ORDER BY id
+    on: upstream
+    id: nested_access
+    expect:
+      rows:
+        - ['1', '1', '1', 'x', '1', '3', '1', 'red']
+        - ['2', null, null, null, null, '0', null, green]
+        - ['3', null, null, null, null, null, null, null]
+        - ['4', null, '-2147483648', 'émoji 🦀', '9223372036854775807', '1', null, red]
+        - ['5', '2', '2147483647', '', null, '1', '3', blue]
+  - query: *nested_access
+    expect: { same-as: nested_access }
+  - query: &nested_filter SELECT id FROM nested WHERE dct = 'red' AND st['a'] < 0
+    on: upstream
+    id: nested_filter
+    expect: { rows: [['4']] }
+  - query: *nested_filter
+    expect: { same-as: nested_filter }
+  # A GROUP BY over the dictionary column fails on the upstream itself, so
+  # known-failing/sql-protocols/sidecar-types-dictionary-group-by.yaml holds it.
+  - query: &dict_filter SELECT id FROM nested WHERE dct = 'red' ORDER BY id
+    on: upstream
+    id: dict_filter
+    expect: { rows: [['1'], ['4']] }
+  - query: *dict_filter
+    expect: { same-as: dict_filter }
+
+  # Schema drift: a column added at the source reaches the upstream when it
+  # restarts, while the sidecar keeps running on the schema it planned with.
+  # Asked for the new column, the sidecar refuses; the old columns keep their
+  # values. (That `SELECT *` silently leaves the new column out is held in
+  # known-failing/schema-evolution/sidecar-schema-drift.yaml.) Once the
+  # sidecar restarts, it serves the new column.
+  - query: SELECT * FROM drift ORDER BY id
+  - source-exec:
+      src: |
+        ALTER TABLE drift ADD COLUMN c bigint;
+        UPDATE drift SET c = id * 10;
+        INSERT INTO drift VALUES (3, 'z', 30);
+  - restart: {}
+  - query: &drift_all SELECT * FROM drift ORDER BY id
+    on: upstream
+    id: drift_all
+  - query: SELECT id, a, c FROM drift ORDER BY id
+    expect-error: No field named c
+  - query: SELECT id, a FROM drift ORDER BY id
+  - restart: {}
+    on: sidecar
+  - query: *drift_all
+    expect: { same-as: drift_all }
+  - query: *drift_all
