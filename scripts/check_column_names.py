@@ -209,7 +209,8 @@ def findings(text: str, test_file: bool = False) -> list[tuple[int, str]]:
     out = []
     for pos, arg in col_calls(code, datafusion_col_in_scope(code[:split])):
         if pos < split and not LITERAL_OK.match(arg):
-            out.append((line_of(pos), f"col({re.sub(r'\\s+', ' ', arg)[:90]})"))
+            shown = re.sub(r"\s+", " ", arg)[:90]
+            out.append((line_of(pos), f"col({shown})"))
     for pos, arg in col_calls(code, datafusion_col_in_scope(code)):
         if pos >= split and col_rewrites_literal(arg):
             out.append((line_of(pos), f"col({arg}) in a test"))
