@@ -927,8 +927,8 @@ mod tests {
                     // counts is shifted by three shapes so that the batches with
                     // at most one non-NULL row (0, 1, 7, 8) never take the same
                     // shape for a pair: each (type, `k`, shape) meets a batch of at
-                    // least 255 rows. A pair meets a shape on a sliced or an
-                    // unsliced array, not both; slicing reaches only
+                    // least 255 rows. A pair is not guaranteed to meet a shape on
+                    // both a sliced and an unsliced array; slicing reaches only
                     // `column_order_keys`, which the reference shares. Every shape
                     // on every call would take 7x the time.
                     let mode = (first + k + batch + 3 * (batch / 7)) % 7;
