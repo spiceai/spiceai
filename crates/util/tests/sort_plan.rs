@@ -28,6 +28,7 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -326,6 +327,54 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
+/// Planning a sort per partition reserves each its share of half of what the
+/// pool has free, not only the least a sort needs, and dropping the plan returns
+/// it.
+#[test]
+fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
+    let reservation = 1024 * 1024;
+    let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
+    let parts = partitions();
+    let pool = 4 * parts.len() * per_sort;
+    let ctx = bounded_context(pool, reservation);
+    let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
+    assert!(
+        plan_text(&plan).contains("ReservedSortExec"),
+        "a sort per partition:\n{}",
+        plan_text(&plan)
+    );
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        parts.len() * (2 * per_sort),
+        "each sort holds its share, twice the least a sort needs"
+    );
+    drop(plan);
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        0,
+        "dropping the plan returns it"
+    );
+}
+
+/// A pool that cannot grant every partition its reservation grants none, so
+/// `sort_plan` can sort the partitions as one instead.
+#[test]
+fn reserved_sorts_reserve_for_every_partition_or_none() {
+    let mib = 1024 * 1024;
+    let ctx = bounded_context(10 * mib, mib);
+    let parts = partitions();
+    let refused = ReservedSortExec::try_new(source(&parts, 250), &["k".to_string()], 3 * mib, &ctx);
+    assert!(
+        matches!(refused, Err(DataFusionError::ResourcesExhausted(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        0,
+        "the reservations made before the refusal are returned"
+    );
+}
+
 /// A pool without room for a sort per partition sorts them as one, over the
 /// coalesced input — never a subset of sorts, and never a repartition, which
 /// can deadlock a spilling sort.
@@ -371,8 +420,13 @@ async fn reserved_partition_sorts_finish_in_a_pool_smaller_than_their_input() {
     let ctx = bounded_context(pool, 1024 * 1024);
     let columns = ["k".to_string()];
     let ordering = build_lex_ordering(&schema(), &columns).expect("k resolves");
-    let sorts = ReservedSortExec::try_new(source(&parts, 1_024), &columns, pool / 2 / parts.len())
-        .expect("sorts build");
+    let sorts = ReservedSortExec::try_new(
+        source(&parts, 1_024),
+        &columns,
+        pool / 2 / parts.len(),
+        &ctx,
+    )
+    .expect("sorts build");
     let plan = Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sorts)));
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
