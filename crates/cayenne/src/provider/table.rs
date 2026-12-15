@@ -109316,6 +109316,7 @@ mod tests {
     }
 
     mod final_key_append_compaction;
+    mod grouped_inline_checkpoint;
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
