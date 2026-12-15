@@ -390,6 +390,122 @@ pub(crate) mod search {
         .await
     }
 
+    /// A row whose `row_id` has a NULL component is found and read back like any other row:
+    /// `vector_search` returns it with its own columns, and a scan of the dataset reads its
+    /// embedding back from the index. The key is (question, id); rows 2, 4 and 5 have no
+    /// `question`. Every expected value comes from the rows written below.
+    #[tokio::test]
+    async fn null_primary_key_component() -> Result<(), anyhow::Error> {
+        let _tracing = crate::init_tracing(DEFAULT_TRACING_MODELS);
+
+        let dir = tempfile::tempdir()?;
+        let jsonl = dir.path().join("docs.jsonl");
+        std::fs::write(
+            &jsonl,
+            [
+                r#"{"id": 0, "question": "q0", "tag": "t0", "answer": "shared answer zero"}"#,
+                r#"{"id": 1, "question": "q1", "tag": "t1", "answer": "shared answer one"}"#,
+                r#"{"id": 2, "question": null, "tag": "t2", "answer": "shared answer two"}"#,
+                r#"{"id": 3, "question": "q3", "tag": "t3", "answer": "other text three"}"#,
+                r#"{"id": 4, "question": null, "tag": "t4", "answer": "other text four"}"#,
+                r#"{"id": 5, "question": null, "tag": "t5", "answer": "shared answer five"}"#,
+            ]
+            .join("\n"),
+        )?;
+        let mut ds = Dataset::new(format!("file://{}", jsonl.display()), "docs");
+        ds.columns = vec![
+            Column::new("answer").with_embedding(
+                ColumnLevelEmbeddingConfig::model("potion-base-2M")
+                    .with_row_id("question")
+                    .with_row_id("id"),
+            ),
+        ];
+        ds.acceleration = Some(spicepod::acceleration::Acceleration {
+            enabled: true,
+            ..Default::default()
+        });
+        // A bounded set of index names, as `init_vector_store` keeps, under a prefix of its own.
+        ds.vectors = Some(
+            init_vector_store_w_index_name(
+                "spice-ci-tests-s3-vectors-compose-pk",
+                format!("test-null-key-{}", rand::random::<u8>()).as_str(),
+                true,
+            )
+            .await?,
+        );
+
+        let app = AppBuilder::new("search_app")
+            .with_embedding(get_model_to_vec_embeddings(
+                "minishlab/potion-base-2M",
+                "potion-base-2M",
+            ))
+            .with_dataset(ds)
+            .build();
+        let rt = start_app(app).await?;
+
+        // Every row, each with its own `tag`.
+        let found = query_strings(
+            &rt,
+            "SELECT concat_ws('|', CAST(id AS VARCHAR), coalesce(question, '<null>'), tag) \
+             FROM vector_search(docs, 'shared', 10) ORDER BY id",
+        )
+        .await?;
+        assert_eq!(
+            found,
+            [
+                "0|q0|t0",
+                "1|q1|t1",
+                "2|<null>|t2",
+                "3|q3|t3",
+                "4|<null>|t4",
+                "5|<null>|t5"
+            ]
+        );
+
+        // Every row's embedding, read back from the index.
+        let embedded = query_strings(
+            &rt,
+            "SELECT concat_ws('|', CAST(id AS VARCHAR), coalesce(question, '<null>'), \
+             CAST(array_length(answer_embedding) > 0 AS VARCHAR)) FROM docs ORDER BY id",
+        )
+        .await?;
+        assert_eq!(
+            embedded,
+            [
+                "0|q0|true",
+                "1|q1|true",
+                "2|<null>|true",
+                "3|q3|true",
+                "4|<null>|true",
+                "5|<null>|true"
+            ]
+        );
+        Ok(())
+    }
+
+    /// The first column of every row a query returns, as text.
+    async fn query_strings(rt: &Runtime, query: &str) -> Result<Vec<String>, anyhow::Error> {
+        let mut query_result = rt
+            .datafusion()
+            .query_builder(query)
+            .build()
+            .run()
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut values = vec![];
+        while let Some(batch) = query_result.data.next().await {
+            let batch = batch?;
+            for row in 0..batch.num_rows() {
+                values.push(arrow::util::display::array_value_to_string(
+                    batch.column(0),
+                    row,
+                )?);
+            }
+        }
+        Ok(values)
+    }
+
     #[tokio::test]
     async fn with_chunking_metadata() -> Result<(), anyhow::Error> {
         let mut app = AppBuilder::new("search_app").with_embedding(get_model_to_vec_embeddings(
