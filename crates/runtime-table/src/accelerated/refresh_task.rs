@@ -932,6 +932,18 @@ impl RefreshTask {
 
         let dataset_metrics_label_sets = self.get_dataset_label_sets(&refresh.mode).await;
 
+        // A refresh replaced by this one is dropped, but a commit it started runs on.
+        // Reading where to resume before that commit lands would load its rows again.
+        if matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append) {
+            super::sink::wait_for_table_writes(self.accelerator.as_ref())
+                .await
+                .map_err(|source| {
+                    RetryError::transient(super::Error::FailedToRefreshDataset {
+                        source: DataFusionError::External(source),
+                    })
+                })?;
+        }
+
         // max_timestamp_before_refresh is needed if at least one of the following metrics is enabled:
         //  * METRIC_MAX_TIMESTAMP_BEFORE_REFRESH_MS
         //  * METRIC_REFRESH_LAG_MS

@@ -240,6 +240,38 @@ pub(crate) async fn prepare_tables_for_reads(
     }
 }
 
+/// Waits for every write to the engine tables behind `provider`, partitions
+/// included, that began before the call, so a read that starts afterwards sees
+/// them: a write can commit after its caller was dropped (see
+/// [`data_accelerator_api::AcceleratedStore::wait_for_writes`]).
+///
+/// # Errors
+/// Returns the engine's error when it cannot tell whether its writes settled.
+pub(crate) async fn wait_for_table_writes(
+    provider: &dyn datafusion::datasource::TableProvider,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(partitioned) = spice_table::find_concrete::<PartitionTableProvider>(
+        provider,
+        spice_table::LayerWalk::Write,
+    ) {
+        for partition in partitioned.partition_table_providers().await {
+            wait_for_engine_writes(partition.as_ref()).await?;
+        }
+        Ok(())
+    } else {
+        wait_for_engine_writes(provider).await
+    }
+}
+
+async fn wait_for_engine_writes(
+    provider: &dyn datafusion::datasource::TableProvider,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match data_accelerator_api::find_engine_store(provider, spice_table::LayerWalk::Write) {
+        Some(store) => store.wait_for_writes().await,
+        None => Ok(()),
+    }
+}
+
 async fn prepare_table_for_reads(provider: &dyn datafusion::datasource::TableProvider) {
     if let Some(store) =
         data_accelerator_api::find_engine_store(provider, spice_table::LayerWalk::Write)

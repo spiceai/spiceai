@@ -65,6 +65,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.quiesce().await;
     }
 
+    async fn wait_for_writes(&self) -> Result<(), BoxError> {
+        Ok(self.0.wait_for_writes().await?)
+    }
+
     fn refuses_work_until_reload(&self) -> bool {
         self.0.refuses_work_until_reload()
     }

@@ -30634,6 +30634,25 @@ impl CayenneTableProvider {
         !self.maintenance_closed.load(Ordering::SeqCst)
     }
 
+    /// Waits until every write that began before this call has committed or
+    /// failed, including a publication still running in a task of its own after
+    /// its caller was dropped. A read that starts after this returns sees those
+    /// writes. Each such publication holds `write_lock` until it ends, so taking
+    /// and releasing it is the wait; the catalog then settles any change whose
+    /// caller went away while it was bound to land. Callers must not hold
+    /// `write_lock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog's error when it cannot tell whether its changes settled.
+    pub async fn wait_for_writes(&self) -> Result<()> {
+        drop(self.write_lock.lock().await);
+        self.catalog
+            .settle_changes()
+            .await
+            .map_err(|source| Error::Catalog { source })
+    }
+
     /// Take this instance out of maintenance for good, then wait for the
     /// maintenance it already started to finish.
     ///

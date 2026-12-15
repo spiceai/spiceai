@@ -65,6 +65,17 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Waits for the table's background maintenance to settle.
     async fn quiesce(&self);
 
+    /// Waits until every write that began before the call has committed or
+    /// failed, including one that runs on after its caller was dropped, so a
+    /// read that starts afterwards sees it. A refresh calls it before it reads
+    /// where to resume: a replaced refresh's commit may still be landing.
+    /// No default: an engine whose write can outlive its caller must wait for
+    /// it here, or a replaced refresh's rows are loaded twice.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot tell whether its writes settled.
+    async fn wait_for_writes(&self) -> Result<(), BoxError>;
+
     /// Whether the table refuses every write and query until it is reloaded
     /// from what its catalog committed: a write could not learn whether its
     /// change committed, so nothing it had not saved can be saved any more.
