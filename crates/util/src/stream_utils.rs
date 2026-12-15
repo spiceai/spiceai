@@ -1242,10 +1242,7 @@ mod tests {
             Field::new(" id ", DataType::Int32, false),
         ]));
         let ordering = build_lex_ordering(&schema, &[" id ".to_string()]).expect("ordering");
-        let column = ordering[0]
-            .expr
-            .downcast_ref::<Column>()
-            .expect("a column");
+        let column = ordering[0].expr.downcast_ref::<Column>().expect("a column");
         assert_eq!((column.name(), column.index()), (" id ", 1));
         assert_eq!(
             ordering[0].options,
