@@ -130,14 +130,18 @@ pub mod lookup_index {
 /// expensive conjunct from the cache. Not a stable API.
 #[doc(hidden)]
 pub mod predicate_cache {
-    pub use crate::provider::predicate_cache::PredicateCacheCounters;
+    pub use crate::provider::predicate_cache::{
+        PredicateCacheCounters, PredicateCacheStats, process_stats,
+    };
 }
 
 /// Per-file aggregate cache accounting, so a check can prove a query answered
 /// data files from the cache. Not a stable API.
 #[doc(hidden)]
 pub mod file_aggregate_cache {
-    pub use crate::provider::file_aggregate_cache::FileAggregateCacheCounters;
+    pub use crate::provider::file_aggregate_cache::{
+        FileAggregateCacheCounters, FileAggregateCacheStats, process_stats,
+    };
 }
 
 /// Per-file scan statistics accounting, so a check can prove concurrent cold

@@ -272,6 +272,7 @@ struct Store {
     entries: HashMap<EntryKey, StoreEntry>,
     /// `last_used` → key, oldest first.
     recency: BTreeMap<u64, EntryKey>,
+    evictions: u64,
 }
 
 impl Store {
@@ -283,6 +284,7 @@ impl Store {
             front: CLOCK_START,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
+            evictions: 0,
         }
     }
 
@@ -314,6 +316,7 @@ impl Store {
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
                 self.bytes -= evicted.bytes;
+                self.evictions += 1;
             }
         }
         let now = self.tick();
@@ -457,9 +460,11 @@ impl SeenShapes {
                 .map(|(key, _)| Arc::clone(key));
             if let Some(oldest) = oldest
                 && let Some(removed) = self.seen.remove(&oldest)
-                && let Some(unprovable) = removed.unprovable
             {
-                self.unprovable_files -= unprovable.len();
+                TOTALS.shapes_forgotten.fetch_add(1, Ordering::Relaxed);
+                if let Some(unprovable) = removed.unprovable {
+                    self.unprovable_files -= unprovable.len();
+                }
             }
         }
         let entry = self.seen.entry(Arc::clone(key)).or_insert(Seen {
@@ -528,7 +533,7 @@ impl SeenShapes {
 }
 
 /// Counts that let a check prove a run answered files from the cache rather
-/// than reading them. Process-local, never exported as metrics.
+/// than reading them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileAggregateCacheCounters {
     /// Runs of a cacheable partial aggregate that consulted the cache.
@@ -567,6 +572,76 @@ struct Counters {
     unproven_files: AtomicU64,
     fresh_files: AtomicU64,
     proofs: AtomicU64,
+    /// Plan shapes forgotten to track a new one; only the process total counts.
+    shapes_forgotten: AtomicU64,
+}
+
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            runs: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            fills: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            oversized: AtomicU64::new(0),
+            unproven_files: AtomicU64::new(0),
+            fresh_files: AtomicU64::new(0),
+            proofs: AtomicU64::new(0),
+            shapes_forgotten: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Every table's counters together, for the process's metrics.
+static TOTALS: Counters = Counters::new();
+
+/// The per-file aggregate cache of the whole process: every table's counters
+/// summed, and the store they share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileAggregateCacheStats {
+    /// See [`FileAggregateCacheCounters::runs`].
+    pub runs: u64,
+    /// See [`FileAggregateCacheCounters::hits`].
+    pub hits: u64,
+    /// See [`FileAggregateCacheCounters::fills`].
+    pub fills: u64,
+    /// See [`FileAggregateCacheCounters::inserts`].
+    pub inserts: u64,
+    /// See [`FileAggregateCacheCounters::oversized`].
+    pub oversized: u64,
+    /// See [`FileAggregateCacheCounters::fresh_files`].
+    pub fresh_files: u64,
+    /// Plan shapes a table stopped tracking to track another, so a shape run
+    /// again starts its admission over.
+    pub shapes_forgotten: u64,
+    /// Entries removed to make room for another.
+    pub evictions: u64,
+    /// Entries the store holds.
+    pub entries: u64,
+    /// Bytes the store's entries count against its budget.
+    pub bytes: u64,
+    /// Bytes the store may hold.
+    pub budget_bytes: u64,
+}
+
+/// The process's per-file aggregate cache statistics.
+#[must_use]
+pub fn process_stats() -> FileAggregateCacheStats {
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    let store = STORE.lock();
+    FileAggregateCacheStats {
+        runs: load(&TOTALS.runs),
+        hits: load(&TOTALS.hits),
+        fills: load(&TOTALS.fills),
+        inserts: load(&TOTALS.inserts),
+        oversized: load(&TOTALS.oversized),
+        fresh_files: load(&TOTALS.fresh_files),
+        shapes_forgotten: load(&TOTALS.shapes_forgotten),
+        evictions: store.evictions,
+        entries: store.entries.len() as u64,
+        bytes: store.bytes as u64,
+        budget_bytes: store.budget as u64,
+    }
 }
 
 /// One table's per-file aggregate cache: its admission state and in-flight
@@ -619,6 +694,12 @@ pub(crate) enum Lookup {
 }
 
 impl FileAggregateCache {
+    /// Adds `n` to the counter `pick` selects, for this table and the process.
+    fn count(&self, pick: fn(&Counters) -> &AtomicU64, n: u64) {
+        pick(&self.counters).fetch_add(n, Ordering::Relaxed);
+        pick(&TOTALS).fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Makes the entries of files Cayenne retired the first to be evicted.
     ///
     /// They are not dropped, because a retired path need not be the file's
@@ -714,7 +795,7 @@ impl FileAggregateCache {
         if unprovable.is_some_and(|unprovable| all_unprovable(&unprovable)) {
             return false;
         }
-        self.counters.runs.fetch_add(1, Ordering::Relaxed);
+        self.count(|c| &c.runs, 1);
         true
     }
 
@@ -736,19 +817,15 @@ impl FileAggregateCache {
 
     /// Records files a run opened to prove its filter's range conjuncts on.
     pub(crate) fn record_proofs(&self, proofs: u64) {
-        self.counters.proofs.fetch_add(proofs, Ordering::Relaxed);
+        self.count(|c| &c.proofs, proofs);
     }
 
     /// Records files a run read with its ordinary scan: `fresh` in all, of
     /// which `unproven` because their statistics did not prove the filter's
     /// range conjuncts.
     pub(crate) fn record_fresh(&self, fresh: u64, unproven: u64) {
-        self.counters
-            .fresh_files
-            .fetch_add(fresh, Ordering::Relaxed);
-        self.counters
-            .unproven_files
-            .fetch_add(unproven, Ordering::Relaxed);
+        self.count(|c| &c.fresh_files, fresh);
+        self.count(|c| &c.unproven_files, unproven);
     }
 
     /// The entry of the file named `name` of `size` bytes with position
@@ -770,7 +847,7 @@ impl FileAggregateCache {
             shape: Arc::clone(shape),
         };
         if let Some(batches) = self.store.lock().get(&key) {
-            self.counters.hits.fetch_add(1, Ordering::Relaxed);
+            self.count(|c| &c.hits, 1);
             return Lookup::Hit(batches);
         }
         let mut fills = self.fills.lock();
@@ -779,11 +856,11 @@ impl FileAggregateCache {
         }
         // Published between the lookup above and taking the lock.
         if let Some(batches) = self.store.lock().get(&key) {
-            self.counters.hits.fetch_add(1, Ordering::Relaxed);
+            self.count(|c| &c.hits, 1);
             return Lookup::Hit(batches);
         }
         fills.insert(key.clone());
-        self.counters.fills.fetch_add(1, Ordering::Relaxed);
+        self.count(|c| &c.fills, 1);
         Lookup::Fill(Arc::new(Fill {
             cache: Arc::clone(self),
             key,
@@ -820,14 +897,14 @@ impl FileAggregateCache {
             .lock()
             .insert(key.clone(), Arc::from(compacted), bytes)
         {
-            self.counters.inserts.fetch_add(1, Ordering::Relaxed);
+            self.count(|c| &c.inserts, 1);
         }
         fills.remove(key);
     }
 
     /// Stops caching `key`'s shape: one of its files' states is too large.
     fn give_up(&self, key: &EntryKey) {
-        self.counters.oversized.fetch_add(1, Ordering::Relaxed);
+        self.count(|c| &c.oversized, 1);
         self.seen.lock().mark_oversized(&key.shape);
     }
 }

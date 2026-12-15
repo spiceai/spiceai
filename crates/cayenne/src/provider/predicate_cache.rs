@@ -372,7 +372,7 @@ impl SeenConjuncts {
 }
 
 /// Counts that let a check prove a scan used the cache rather than silently
-/// evaluating the conjunct. Process-local, never exported as metrics.
+/// evaluating the conjunct.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PredicateCacheCounters {
     /// Scans whose predicate held at least one cacheable conjunct.
@@ -409,6 +409,69 @@ struct Counters {
     files_decided: AtomicU64,
     inserts: AtomicU64,
     write_fills: AtomicU64,
+}
+
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            scans_observed: AtomicU64::new(0),
+            conjuncts_admitted: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            fills: AtomicU64::new(0),
+            fills_declined: AtomicU64::new(0),
+            files_decided: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            write_fills: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Every table's counters together, for the process's metrics.
+static TOTALS: Counters = Counters::new();
+
+/// The predicate cache of the whole process: every table's counters summed,
+/// and the store they share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PredicateCacheStats {
+    /// See [`PredicateCacheCounters::hits`].
+    pub hits: u64,
+    /// See [`PredicateCacheCounters::fills`].
+    pub fills: u64,
+    /// See [`PredicateCacheCounters::fills_declined`].
+    pub fills_declined: u64,
+    /// See [`PredicateCacheCounters::files_decided`].
+    pub files_decided: u64,
+    /// See [`PredicateCacheCounters::inserts`].
+    pub inserts: u64,
+    /// See [`PredicateCacheCounters::write_fills`].
+    pub write_fills: u64,
+    /// Entries removed to make room for another.
+    pub evictions: u64,
+    /// Entries the store holds.
+    pub entries: u64,
+    /// Bytes the store's entries count against its budget.
+    pub bytes: u64,
+    /// Bytes the store may hold.
+    pub budget_bytes: u64,
+}
+
+/// The process's predicate cache statistics.
+#[must_use]
+pub fn process_stats() -> PredicateCacheStats {
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    let store = STORE.lock();
+    PredicateCacheStats {
+        hits: load(&TOTALS.hits),
+        fills: load(&TOTALS.fills),
+        fills_declined: load(&TOTALS.fills_declined),
+        files_decided: load(&TOTALS.files_decided),
+        inserts: load(&TOTALS.inserts),
+        write_fills: load(&TOTALS.write_fills),
+        evictions: store.evictions,
+        entries: store.entries.len() as u64,
+        bytes: store.bytes as u64,
+        budget_bytes: store.budget as u64,
+    }
 }
 
 type Fill = Shared<BoxFuture<'static, Option<Arc<RoaringTreemap>>>>;
@@ -451,6 +514,12 @@ impl Drop for PredicateCache {
 }
 
 impl PredicateCache {
+    /// Adds `n` to the counter `pick` selects, for this table and the process.
+    fn count(&self, pick: fn(&Counters) -> &AtomicU64, n: u64) {
+        pick(&self.counters).fetch_add(n, Ordering::Relaxed);
+        pick(&TOTALS).fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Makes the entries of files Cayenne retired the first to be evicted.
     ///
     /// They are not dropped, because a retired path need not be the file's
@@ -560,7 +629,7 @@ impl PredicateCache {
         if candidates.is_empty() {
             return candidates;
         }
-        self.counters.scans_observed.fetch_add(1, Ordering::Relaxed);
+        self.count(|c| &c.scans_observed, 1);
         let admitted: Vec<AdmittedConjunct> = {
             let mut seen = self.seen.lock();
             candidates
@@ -568,9 +637,7 @@ impl PredicateCache {
                 .filter(|candidate| seen.record(&candidate.key, file_schema) >= ADMIT_AFTER_SCANS)
                 .collect()
         };
-        self.counters
-            .conjuncts_admitted
-            .fetch_add(admitted.len() as u64, Ordering::Relaxed);
+        self.count(|c| &c.conjuncts_admitted, admitted.len() as u64);
         admitted
     }
 
@@ -591,7 +658,7 @@ impl PredicateCache {
             conjunct: Arc::clone(&admitted.key),
         };
         if let Some(positions) = self.store.lock().get(&key) {
-            self.counters.hits.fetch_add(1, Ordering::Relaxed);
+            self.count(|c| &c.hits, 1);
             return Some(positions);
         }
         let shared_fill = {
@@ -600,7 +667,7 @@ impl PredicateCache {
                 running.clone()
             } else if let Some(positions) = self.store.lock().get(&key) {
                 // Published between the lookup above and taking the lock.
-                self.counters.hits.fetch_add(1, Ordering::Relaxed);
+                self.count(|c| &c.hits, 1);
                 return Some(positions);
             } else {
                 let evaluator = Arc::clone(evaluator);
@@ -623,7 +690,7 @@ impl PredicateCache {
                 .boxed()
                 .shared();
                 in_flight.insert(key.clone(), evaluation.clone());
-                self.counters.fills.fetch_add(1, Ordering::Relaxed);
+                self.count(|c| &c.fills, 1);
                 evaluation
             }
         };
@@ -641,11 +708,11 @@ impl PredicateCache {
                 match positions.as_ref() {
                     Some(positions) => {
                         if self.store.lock().insert(key.clone(), Arc::clone(positions)) {
-                            self.counters.inserts.fetch_add(1, Ordering::Relaxed);
+                            self.count(|c| &c.inserts, 1);
                         }
                     }
                     None => {
-                        self.counters.fills_declined.fetch_add(1, Ordering::Relaxed);
+                        self.count(|c| &c.fills_declined, 1);
                     }
                 }
                 in_flight.remove(&key);
@@ -794,11 +861,8 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
                 conjunct: Arc::clone(&conjunct.key),
             };
             if store.insert(key, Arc::new(positions)) {
-                self.cache.counters.inserts.fetch_add(1, Ordering::Relaxed);
-                self.cache
-                    .counters
-                    .write_fills
-                    .fetch_add(1, Ordering::Relaxed);
+                self.cache.count(|c| &c.inserts, 1);
+                self.cache.count(|c| &c.write_fills, 1);
             }
         }
     }
@@ -886,11 +950,7 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
             decided.push(Arc::clone(&conjunct.conjunct));
         }
         let selection = selection?;
-        self.scan
-            .cache
-            .counters
-            .files_decided
-            .fetch_add(1, Ordering::Relaxed);
+        self.scan.cache.count(|c| &c.files_decided, 1);
         Some(Arc::new(
             VortexAccessPlan::default()
                 .with_selection(Selection::IncludeRoaring(selection))

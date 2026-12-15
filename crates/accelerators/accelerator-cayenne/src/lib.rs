@@ -1007,6 +1007,91 @@ mod disk_cache_metrics_tests {
     }
 }
 
+/// The predicate cache and the per-file aggregate cache of every Cayenne
+/// table: what scans and writes did with them, and the memory they hold.
+fn register_scan_cache_metrics(meter: &opentelemetry::metrics::Meter) {
+    use cayenne::file_aggregate_cache::{FileAggregateCacheStats, process_stats as aggregate_stats};
+    use cayenne::predicate_cache::{PredicateCacheStats, process_stats as predicate_stats};
+    use opentelemetry::KeyValue;
+
+    type Series<S> = (&'static str, fn(&S) -> u64);
+    const PREDICATE_OPERATIONS: &[Series<PredicateCacheStats>] = &[
+        ("hit", |s| s.hits),
+        ("fill", |s| s.fills),
+        ("fill_declined", |s| s.fills_declined),
+        ("file_decided", |s| s.files_decided),
+        ("insert", |s| s.inserts),
+        ("write_fill", |s| s.write_fills),
+        ("eviction", |s| s.evictions),
+    ];
+    const AGGREGATE_OPERATIONS: &[Series<FileAggregateCacheStats>] = &[
+        ("run", |s| s.runs),
+        ("hit", |s| s.hits),
+        ("fill", |s| s.fills),
+        ("insert", |s| s.inserts),
+        ("oversized", |s| s.oversized),
+        ("fresh_file", |s| s.fresh_files),
+        ("shape_forgotten", |s| s.shapes_forgotten),
+        ("eviction", |s| s.evictions),
+    ];
+
+    let _ = meter
+        .u64_observable_counter("cayenne_predicate_cache_operations")
+        .with_description(
+            "Predicate cache operations across every Cayenne table: file opens answered from an entry (hit), whole-file evaluations run to fill one (fill) and those that gave no answer (fill_declined), file opens that left a conjunct out of their filter (file_decided), entries kept (insert), entries a write filled (write_fill), and entries evicted to make room (eviction).",
+        )
+        .with_callback(|obs| {
+            let stats = predicate_stats();
+            for (operation, value) in PREDICATE_OPERATIONS {
+                obs.observe(value(&stats), &[KeyValue::new("operation", *operation)]);
+            }
+        })
+        .build();
+    let _ = meter
+        .u64_observable_gauge("cayenne_predicate_cache_bytes")
+        .with_description("Bytes the predicate cache holds (used) and may hold (budget).")
+        .with_unit("By")
+        .with_callback(|obs| {
+            let stats = predicate_stats();
+            obs.observe(stats.bytes, &[KeyValue::new("kind", "used")]);
+            obs.observe(stats.budget_bytes, &[KeyValue::new("kind", "budget")]);
+        })
+        .build();
+    let _ = meter
+        .u64_observable_gauge("cayenne_predicate_cache_entries")
+        .with_description("Entries the predicate cache holds.")
+        .with_callback(|obs| obs.observe(predicate_stats().entries, &[]))
+        .build();
+
+    let _ = meter
+        .u64_observable_counter("cayenne_file_aggregate_cache_operations")
+        .with_description(
+            "Per-file aggregate cache operations across every Cayenne table: runs that consulted the cache (run), files answered from an entry (hit), files computed to fill one (fill), entries kept (insert), states too large to keep (oversized), files read by the ordinary scan (fresh_file), plan shapes forgotten to track another (shape_forgotten), and entries evicted to make room (eviction).",
+        )
+        .with_callback(|obs| {
+            let stats = aggregate_stats();
+            for (operation, value) in AGGREGATE_OPERATIONS {
+                obs.observe(value(&stats), &[KeyValue::new("operation", *operation)]);
+            }
+        })
+        .build();
+    let _ = meter
+        .u64_observable_gauge("cayenne_file_aggregate_cache_bytes")
+        .with_description("Bytes the per-file aggregate cache holds (used) and may hold (budget).")
+        .with_unit("By")
+        .with_callback(|obs| {
+            let stats = aggregate_stats();
+            obs.observe(stats.bytes, &[KeyValue::new("kind", "used")]);
+            obs.observe(stats.budget_bytes, &[KeyValue::new("kind", "budget")]);
+        })
+        .build();
+    let _ = meter
+        .u64_observable_gauge("cayenne_file_aggregate_cache_entries")
+        .with_description("Entries the per-file aggregate cache holds.")
+        .with_callback(|obs| obs.observe(aggregate_stats().entries, &[]))
+        .build();
+}
+
 /// Reads Cayenne's test-only settings at startup, so one that is set but
 /// ignored is logged once, before any write.
 pub fn check_test_settings() {
@@ -1036,6 +1121,8 @@ pub fn register_cayenne_telemetry() {
     // The warm tier, and the bytes each tier served while it holds data; no
     // series where the warm tier does not apply.
     register_disk_cache_metrics(&meter);
+
+    register_scan_cache_metrics(&meter);
 
     // --- Replicas: how far each dataset served from another instance's
     // writes is behind them. Only a replica reports a dataset, so the series
