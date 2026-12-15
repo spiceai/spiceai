@@ -241,7 +241,7 @@ impl<'a> ScanInput<'a> {
 
     fn scan(&self) -> &'a TableScan {
         match self {
-            Self::Scan(scan) | Self::Aliased(_, scan) => *scan,
+            Self::Scan(scan) | Self::Aliased(_, scan) => scan,
         }
     }
 
@@ -313,7 +313,7 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
         let Some(call) = TextMatchCall::from_function(call) else {
             return Ok(None);
         };
-        let Some(provider) = self.text_match_provider(table, call)? else {
+        let Some(provider) = self.text_match_provider(&table, call)? else {
             return Ok(None);
         };
 
@@ -334,13 +334,13 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
     /// `None` when the column has no full-text index.
     fn text_match_provider(
         &self,
-        table: Arc<dyn TableProvider>,
+        table: &Arc<dyn TableProvider>,
         call: TextMatchCall,
     ) -> DataFusionResult<Option<TextMatchProvider>> {
         let column = call.column.name.as_str();
         let index = self
             .explorer
-            .find_index::<FullTextDatabaseIndex>(&table)
+            .find_index::<FullTextDatabaseIndex>(table)
             .and_then(|(indexes, _)| {
                 indexes
                     .into_iter()
@@ -352,7 +352,7 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
         let field_index = index
             .full_text_search_field_index(column)
             .map_err(|e| DataFusionError::Plan(format!("{TEXT_MATCH_UDF_NAME}: {e}")))?;
-        let backend = TantivyTextMatchBackend::new(field_index, Arc::clone(&table));
+        let backend = TantivyTextMatchBackend::new(field_index, Arc::clone(table));
         TextMatchProvider::try_new(Arc::new(backend), call.query).map(Some)
     }
 }
