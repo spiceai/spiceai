@@ -344,9 +344,9 @@ pub struct ScenarioArgs {
     pub summary_path: PathBuf,
 
     /// Output path for the per-minute JSON Lines time series. Defaults to `timeseries.jsonl` in
-    /// the directory of `--summary-path`; disabled when both are empty.
-    #[arg(long, env = "TIMESERIES_PATH", default_value = "")]
-    pub timeseries_path: PathBuf,
+    /// the directory of `--summary-path`.
+    #[arg(long, env = "TIMESERIES_PATH")]
+    pub timeseries_path: Option<PathBuf>,
 
     /// Local directory containing `manifest/chunks.jsonl` and `.otlp.zst` chunks.
     #[arg(long, env = "CORPUS_DIR", default_value = "")]
@@ -3327,10 +3327,10 @@ fn evaluate_step_sla(
     }
 }
 
-/// `--timeseries-path`, or `timeseries.jsonl` beside `--summary-path`; empty when both are.
+/// `--timeseries-path`, or `timeseries.jsonl` beside `--summary-path`; empty when neither is set.
 fn timeseries_path(args: &ScenarioArgs) -> PathBuf {
-    if !args.timeseries_path.as_os_str().is_empty() {
-        return args.timeseries_path.clone();
+    if let Some(path) = &args.timeseries_path {
+        return path.clone();
     }
     if args.summary_path.as_os_str().is_empty() {
         return PathBuf::new();
@@ -4845,7 +4845,7 @@ mod tests {
             max_freshness_p99_ms: 5000.0,
             headline_path: PathBuf::new(),
             summary_path: PathBuf::new(),
-            timeseries_path: PathBuf::new(),
+            timeseries_path: None,
             corpus_dir: String::new(),
             corpus_s3_endpoint: http_ep,
             corpus_s3_bucket: "log-corpus".to_string(),
@@ -5757,6 +5757,17 @@ mod tests {
                 .all(|r| r["duration_seconds"].as_f64() >= Some(1.0))
         );
         assert!(rows[1]["start_offset_seconds"].as_f64() >= rows[0]["duration_seconds"].as_f64());
+        Ok(())
+    }
+
+    #[test]
+    fn timeseries_defaults_beside_the_summary() -> Result<()> {
+        let args =
+            ScenarioArgs::try_parse_from(["scenario", "--summary-path", "/results/summary.json"])?;
+        assert_eq!(
+            timeseries_path(&args),
+            PathBuf::from("/results/timeseries.jsonl")
+        );
         Ok(())
     }
 
