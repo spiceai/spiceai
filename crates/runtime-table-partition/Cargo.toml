@@ -24,7 +24,6 @@ runtime-datafusion-udfs = { path = "../runtime-datafusion-udfs" }
 snafu.workspace = true
 spicepod = { path = "../spicepod" }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
-tokio-stream.workspace = true
 tracing.workspace = true
 util = { path = "../util" }
 

@@ -19088,7 +19088,6 @@ dependencies = [
  "spicepod",
  "tempfile",
  "tokio",
- "tokio-stream",
  "tracing",
  "util",
 ]
