@@ -523,7 +523,7 @@ pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(
 /// The longest pause [`CompactionBackoff`] holds the small-file pass for.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
-/// Pauses a table's small-file pass after it fails, for
+/// Pauses a table's small-file pass after it runs out of memory, for
 /// [`COMPACTION_FAILURE_BACKOFF_MIN`], doubling with each failure in a row up to
 /// [`COMPACTION_FAILURE_BACKOFF_MAX`]. A pass that fails again each time it runs
 /// (a rewrite the memory pool cannot hold) would otherwise run after every write. A
@@ -545,6 +545,15 @@ impl CompactionBackoff {
         self.pause
             .lock()
             .and_then(|(until, length)| (now < until).then(|| (length, until - now)))
+    }
+
+    /// [`Self::current_pause`], if a failure recorded at or after `since`
+    /// started it.
+    pub(crate) fn pause_started_since(&self, since: Instant) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        self.pause.lock().and_then(|(until, length)| {
+            (now < until && until - length >= since).then(|| (length, until - now))
+        })
     }
 
     /// Record the outcome of a pass that ran: `Ok(true)` when it committed.
@@ -1963,6 +1972,30 @@ mod tests {
             backoff.last_pause(),
             Some(COMPACTION_FAILURE_BACKOFF_MIN),
             "a failure past the window starts over"
+        );
+    }
+
+    /// A pause is attributed to a pass only when a failure since that pass began
+    /// started it.
+    #[test]
+    fn a_pause_belongs_to_the_failure_that_started_it() {
+        let backoff = CompactionBackoff::default();
+        let started = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), started);
+        let before = started
+            .checked_sub(Duration::from_secs(1))
+            .expect("an earlier instant");
+        assert_eq!(
+            backoff
+                .pause_started_since(before)
+                .map(|(length, _)| length),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a pass that began before the failure started the pause"
+        );
+        assert_eq!(
+            backoff.pause_started_since(started + Duration::from_millis(1)),
+            None,
+            "a pass that began after the failure did not"
         );
     }
 

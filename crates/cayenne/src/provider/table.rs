@@ -3544,7 +3544,8 @@ pub struct CayenneTableProvider {
     /// Test-only counters and fault injection for the statistics listing.
     #[cfg(test)]
     test_listing: Arc<TestListingSeams>,
-    /// Test-only: while set, every subset rewrite fails before it reads a file.
+    /// Test-only: while set, every subset rewrite runs out of memory before it
+    /// reads a file.
     #[cfg(test)]
     test_fail_subset_rewrite: Arc<AtomicBool>,
     /// Test-only seam fired by `load_existing_pk_index` after its fenced capture
@@ -4273,8 +4274,8 @@ pub struct CayenneTableProvider {
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
     last_small_file_compact_path: Arc<AtomicU8>,
-    /// Pauses this table's small-file pass after a pass fails. Shared across
-    /// writer clones.
+    /// Pauses this table's small-file pass after it runs out of memory. Shared
+    /// across writer clones.
     compaction_backoff: Arc<super::compaction::CompactionBackoff>,
     /// Monotonic *version stamp* for the current snapshot directory's file set
     /// (NOT a file count). Bumped by one on every current-dir publish in
@@ -7096,9 +7097,9 @@ fn protected_snapshot_size_tier(bytes: u64, base_bytes: u64, growth: u64) -> u32
 /// with `error`. `refuses_queries` is set when a commit's outcome is unknown,
 /// and says whether the table refuses queries as well as writes until it
 /// reloads ([`refused_until_reload`]); the warning names that refusal unless
-/// `error`, the failed commit's own error, already does. `paused` is the
-/// small-file pass's pause after a failure, its length and what is left of it
-/// ([`super::compaction::CompactionBackoff::current_pause`]).
+/// `error`, the failed commit's own error, already does. `paused` is the pause
+/// of the small-file pass that this failure started, its length and what is
+/// left of it ([`super::compaction::CompactionBackoff::pause_started_since`]).
 fn post_write_compaction_failed_message(
     table: &str,
     error: &dyn std::fmt::Display,
@@ -7129,7 +7130,7 @@ fn post_write_compaction_failed_message(
         format!(
             "Failed to compact table '{table}' after a write, so queries read its unmerged files \
              until a later compaction succeeds. Merging its small files is paused for {} s after \
-             a failure; it runs again after {} s. See \
+             running out of memory; it runs again with the first compaction after {} s. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}",
             length.as_secs(),
             left.as_secs().max(1)
@@ -28934,10 +28935,11 @@ impl CayenneTableProvider {
     /// Returns `Ok(true)` if a compaction committed, `Ok(false)` on any no-op
     /// (neither trigger fired, no qualifying small-file tier, compaction lock
     /// busy, inflight staged append, a concurrent-append abort, or a small-file
-    /// pass paused after a failure).
+    /// pass paused after it ran out of memory). A paused pass records no
+    /// compaction outcome; it logs the pause at debug level.
     ///
-    /// A subset rewrite that fails ends the pass with its error, and a failed
-    /// small-file pass pauses the ones after it
+    /// A subset rewrite that fails ends the pass with its error, and a small-file
+    /// pass that runs out of memory pauses the ones after it
     /// ([`super::compaction::CompactionBackoff`]). A deletion index over its
     /// trigger is reclaimed whatever the pause.
     ///
@@ -29188,7 +29190,12 @@ impl CayenneTableProvider {
         let outcome = self
             .compact_current_small_files(compaction_guard, position_guards)
             .await;
-        self.compaction_backoff.record(&outcome);
+        // Only running out of memory pauses the pass: that failure recurs each time
+        // the pass runs, where a lost commit response or an I/O error does not.
+        match &outcome {
+            Err(error) if !error.is_resources_exhausted() => {}
+            _ => self.compaction_backoff.record(&outcome),
+        }
         outcome
     }
 
@@ -29871,9 +29878,10 @@ impl CayenneTableProvider {
         let pass_start = Instant::now();
         #[cfg(test)]
         if self.test_fail_subset_rewrite.load(Ordering::Acquire) {
-            return Err(Error::Internal {
-                table: self.table_metadata.table_name.clone(),
-                message: "injected subset rewrite failure".to_string(),
+            return Err(Error::DataFusion {
+                source: DataFusionError::ResourcesExhausted(
+                    "injected subset rewrite failure".to_string(),
+                ),
             });
         }
 
@@ -30996,12 +31004,13 @@ impl CayenneTableProvider {
                 let mut due = true;
                 loop {
                     if due {
+                        let started = Instant::now();
                         let (result, declined_for_a_writer) =
                             super::compaction::run_noting_declines_for_a_writer(
                                 super::compaction::CompactionRunner::run_compaction_trigger(&table),
                             )
                             .await;
-                        table.log_post_write_compaction(&result);
+                        table.log_post_write_compaction(&result, started);
                         #[cfg(test)]
                         if declined_for_a_writer {
                             table
@@ -31021,10 +31030,11 @@ impl CayenneTableProvider {
                             table.test_mem_tier_step("CompactionWaitsForWriter").await;
                             if let Some(write) = table.write_lock_unless_maintenance_closes().await
                             {
+                                let started = Instant::now();
                                 let result = table
                                     .compact_protected_snapshots_holding_write_lock(write)
                                     .await;
-                                table.log_post_write_compaction(&result);
+                                table.log_post_write_compaction(&result, started);
                             }
                         }
                     }
@@ -38620,9 +38630,11 @@ impl CayenneTableProvider {
     }
 
     /// Logs the outcome of a write-driven compaction pass.
+    /// Log the outcome of a write-driven compaction that started at `started`.
     fn log_post_write_compaction<E: std::fmt::Display>(
         &self,
         result: &std::result::Result<bool, E>,
+        started: Instant,
     ) {
         let table = self.table_metadata.table_name.as_str();
         match result {
@@ -38642,7 +38654,7 @@ impl CayenneTableProvider {
                         table,
                         error,
                         refuses_queries,
-                        self.compaction_backoff.current_pause(),
+                        self.compaction_backoff.pause_started_since(started),
                     )
                 );
             }
@@ -68632,7 +68644,7 @@ mod tests {
             ),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
              until a later compaction succeeds. Merging its small files is paused for 60 s after \
-             a failure; it runs again after 59 s. See \
+             running out of memory; it runs again with the first compaction after 59 s. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Not enough \
              memory to continue external sort"
         );
