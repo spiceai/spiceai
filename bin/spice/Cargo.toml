@@ -23,6 +23,9 @@ tokio = { workspace = true, features = ["net", "sync"] }
 # Async utilities
 futures.workspace = true
 
+# A JSON object that keeps the server's key order (`spice search --output json`)
+indexmap = { workspace = true, features = ["serde"] }
+
 # Error handling
 snafu.workspace = true
 

@@ -131,7 +131,7 @@ impl Provider {
     fn model(self, system_prompt: String) -> Model {
         let mut model = match self {
             Self::OpenAi => get_openai_model("gpt-4o-mini", MODEL_NAME),
-            Self::OpenAiReasoning => get_openai_model("gpt-5-mini", MODEL_NAME),
+            Self::OpenAiReasoning => get_openai_model("gpt-6.1-terra", MODEL_NAME),
             Self::Anthropic => get_anthropic_model("claude-haiku-4-5-20251001", MODEL_NAME),
             Self::Xai => get_xai_model("grok-4.20-non-reasoning", MODEL_NAME),
         };

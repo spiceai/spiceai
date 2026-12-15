@@ -57,6 +57,19 @@ pub trait AuthPrincipal {
         false
     }
 }
+/// The [`AuthPrincipal::username`] of every [`ApiKey`] principal.
+pub const API_KEY_USERNAME: &str = "api_key_auth";
+
+/// Whether `principal` is an API key from `runtime.auth.api-key.keys`.
+#[must_use]
+pub fn is_api_key(principal: &dyn AuthPrincipal) -> bool {
+    principal.username() == API_KEY_USERNAME
+}
+
+/// How a caller whose credentials do not allow writes gets write access: the end of every
+/// refusal it gets.
+pub const HOW_TO_WRITE_WITH_A_KEY: &str = "Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth";
+
 /// Whether `principal` may write: it is in the `write` or `read_write` group, as a read-write
 /// API key and a verified mTLS client are. The one definition of write access a tool call is
 /// authorized against.
@@ -117,7 +130,7 @@ pub enum AuthVerdict {
 
 impl AuthPrincipal for ApiKey {
     fn username(&self) -> &'static str {
-        "api_key_auth"
+        API_KEY_USERNAME
     }
 
     fn groups(&self) -> &[&str] {

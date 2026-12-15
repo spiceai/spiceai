@@ -36,7 +36,7 @@ use super::batching::{AppendIngress, CdcIngress};
 use datafusion::{
     common::{Column, ScalarValue},
     error::{DataFusionError, Result},
-    logical_expr::{Expr, Operator, col, lit},
+    logical_expr::{Expr, Operator, ident, lit},
 };
 
 /// One write that a producer submits. Source acknowledgement stays with the
@@ -857,7 +857,7 @@ impl SetKey {
         self.values
             .iter()
             .map(|(index, value)| {
-                let column = col(Column::from_name(self.schema.field(*index).name()));
+                let column = ident(self.schema.field(*index).name());
                 if value.is_null() {
                     column.is_null()
                 } else {

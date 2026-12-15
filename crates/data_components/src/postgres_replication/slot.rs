@@ -1490,7 +1490,7 @@ const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
 /// retries would leave the connect itself free to hang for the OS timeout —
 /// exactly the case where the source is gone and this cleanup matters least.
 ///
-/// Call only *after* the replication connection has been dropped; `PostgreSQL`
+/// Call only *after* the replication connection has been closed; `PostgreSQL`
 /// refuses to drop a slot an active walsender still holds.
 pub async fn drop_slot_after_shutdown(params: &ReplicationParams) {
     // Bound the connect explicitly. Everything below is governed by

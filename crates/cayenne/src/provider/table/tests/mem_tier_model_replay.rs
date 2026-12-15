@@ -523,12 +523,11 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         .expect("genesis sequence");
     assert_eq!(sequence, 1);
     table
-        .fold_inline_into_new_snapshot(
+        .seed_protected_snapshot_at_sequence(
             single_batch_stream(batch(&[(0, 1), (1, 2)])),
             sequence,
             1,
             None,
-            &[],
         )
         .await
         .expect("genesis snapshot");

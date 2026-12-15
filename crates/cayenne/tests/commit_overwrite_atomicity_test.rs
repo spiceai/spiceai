@@ -159,6 +159,7 @@ async fn plant_full_pre_overwrite_state(
             table_id: table_id.to_string(),
             partition_key: None,
             data_ipc: ipc,
+            encoding: cayenne::inline_payload::Encoding::ArrowIpc,
             record_count: 3,
             sequence_number: 21,
             created_at: String::new(),
@@ -361,6 +362,7 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
         table_id: table_id.clone(),
         partition_key: None,
         data_ipc: ipc,
+        encoding: cayenne::inline_payload::Encoding::ArrowIpc,
         record_count: 5,
         sequence_number: 99,
         created_at: String::new(),
@@ -795,6 +797,7 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             max_sequence: n,
             digest: Some(format!("xxh3-128:{n:032x}")),
             recorded_statistics: None,
+            partition_values: None,
         })
         .collect()
 }

@@ -1,0 +1,51 @@
+name: reload-edit-while-file-missing
+duration: 5s
+description: >
+  An edit to a watched spicepod that points an accelerated dataset at a file
+  that does not exist yet leaves the dataset in Error, and once the file
+  appears the dataset loads it and becomes Ready, without a restart, and
+  answers with the new file's rows after a refresh. The acceleration is in
+  memory: a file acceleration keeps serving its previous data while the
+  source is missing, so it never reaches the failed reload this covers.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: reload-edit-while-file-missing
+  datasets:
+    - from: 'file://${sources.lake.path}/a.csv'
+      name: d
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        a.csv: "id,v\n1,a1\n2,a2\n"
+  - start: {}
+  - query: SELECT id, v FROM d ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+
+  # The edit names a file that is not there: the full reload cannot load it.
+  - edit-spicepod:
+      datasets:
+        d: { from: 'file://${sources.lake.path}/b.csv' }
+  - assert-status: { dataset: d, status: Error }
+    eventually: 60s
+
+  # The file appears: the dataset must load the new definition without a restart.
+  - source-exec:
+      lake: |
+        b.csv: "id,v\n10,b10\n20,b20\n30,b30\n"
+  - assert-status: { dataset: d, status: Ready }
+    eventually: 120s
+  - refresh: d
+  - query: SELECT id, v FROM d ORDER BY id
+    expect: { rows: [['10', b10], ['20', b20], ['30', b30]] }
+    eventually: 60s
