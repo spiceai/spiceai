@@ -45391,17 +45391,6 @@ impl CayenneTableProvider {
         self.pending_inline_tombstones.load(Ordering::Acquire) > 0 || self.has_held_publishes()
     }
 
-    /// [`Self::inline_changes_unpublished`], unless every change it counts is
-    /// held by a same-record scope that writes no more, which publishes once
-    /// its commit lands ([`Self::wait_for_sealed_publishes`]).
-    fn inline_changes_unpublished_past_sealed(&self) -> bool {
-        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
-            return true;
-        }
-        let scopes = self.held_publishes.borrow();
-        scopes.publishes > 0 && (scopes.by_scope.is_empty() || !scopes.all_sealed())
-    }
-
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the
     /// current task's own same-record scope, which its later writes read from
     /// the writer view.
@@ -53646,11 +53635,12 @@ impl CayenneTableProvider {
     /// re-arm after a pass would otherwise schedule the same no forever.
     async fn inline_checkpoint_may_be_due(&self) -> Result<bool> {
         // The locked pass defers on these as well, and their release re-arms it.
-        // Changes held only by scopes that write no more are not among them:
-        // the locked pass waits for those to publish
-        // ([`Self::wait_for_sealed_publishes`]), as under constant grouped
-        // writes some nearly always are.
-        if self.inline_changes_unpublished_past_sealed() {
+        // Changes other scopes hold unpublished are left to the locked pass:
+        // under constant grouped writes some nearly always are, and only with
+        // `write_lock` held, which stops scopes from writing more, does it see
+        // them seal and wait for them to publish
+        // ([`Self::wait_for_sealed_publishes`]).
+        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
             return Ok(false);
         }
         if self.inline_tombstone_reclaim_due() {

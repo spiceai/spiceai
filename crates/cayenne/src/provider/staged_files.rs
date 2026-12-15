@@ -1002,6 +1002,9 @@ impl StagedBatch {
                         rows: statistics.rows,
                         blob: statistics.blob,
                         schema: statistics.schema,
+                        // A staged batch does not carry them: a planner learns
+                        // them from the file's footer once a scan reads it.
+                        dictionary_columns: None,
                     }),
                     partition_values: file.partition_values.map(|record| record.values),
                 })
