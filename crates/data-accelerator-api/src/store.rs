@@ -123,7 +123,6 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
-        target_partitions: usize,
         slice: &str,
         number: u64,
     ) -> Result<Vec<u8>, BoxError>;
@@ -145,6 +144,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// The refusal, naming the instance that writes the dataset when known.
     fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
+
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late: the write changed nothing, and
+    /// succeeds if sent again once the renewal lands.
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
 
     async fn takes_versioned_append(&self) -> bool;
 
@@ -179,6 +183,15 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     fn table_schema(&self) -> SchemaRef;
 
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
+
+    /// Signalled each time a committed transaction leaves new undelivered
+    /// write-back markers, so the backlog gauge can be re-counted at commit time
+    /// rather than after the next delivery attempt returns.
+    ///
+    /// The signal carries no count; read it with [`Self::dirty_key_count`]. It is
+    /// signalled with `notify_one`, so a commit that lands while the watcher is
+    /// busy is never missed.
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify>;
 
     /// # Errors
     /// Returns an error if the undelivered-marker backlog cannot be read.

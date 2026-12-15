@@ -123,6 +123,33 @@ pub struct ScoreBreakdown {
     pub s3_efficiency_pts: f64,
 }
 
+/// Names a row-count mismatch. The run stays invalid either way, but when every node's surplus
+/// fits in the rows of exports that got no reply, the likely cause is lost replies, not lost data.
+fn row_count_mismatch_reason(ingest: &IngestMetrics, correctness: &CorrectnessMetrics) -> String {
+    let expected = correctness.expected_rows;
+    let surplus_within_timed_out_rows = ingest.timed_out_rows > 0
+        && correctness.nodes.iter().all(|node| {
+            node.observed_rows.is_some_and(|observed| {
+                observed >= expected && observed - expected <= ingest.timed_out_rows
+            })
+        });
+    if surplus_within_timed_out_rows {
+        format!(
+            "row count mismatch: nodes hold up to {} more rows than the {expected} acknowledged, \
+             within the {} rows of exports that got no reply",
+            correctness
+                .nodes
+                .iter()
+                .filter_map(|node| node.observed_rows)
+                .max()
+                .map_or(0, |max| max - expected),
+            ingest.timed_out_rows
+        )
+    } else {
+        "row count mismatch".to_string()
+    }
+}
+
 impl ScoreBreakdown {
     #[must_use]
     pub fn compute(
@@ -135,13 +162,20 @@ impl ScoreBreakdown {
     ) -> Self {
         let mut invalid_reasons = Vec::new();
         if !correctness.all_nodes_match {
-            invalid_reasons.push("row count mismatch".to_string());
+            invalid_reasons.push(row_count_mismatch_reason(ingest, correctness));
         }
         if ingest.acked_rows == 0 {
             invalid_reasons.push("zero rows ingested".to_string());
         }
         if ingest.error_rate_pct >= MAX_ALLOWED_ERROR_RATE_PCT {
-            invalid_reasons.push(format!("error rate {:.2}% >= 1%", ingest.error_rate_pct));
+            invalid_reasons.push(if ingest.timed_out_exports > 0 {
+                format!(
+                    "error rate {:.2}% >= 1% ({} exports got no reply in time)",
+                    ingest.error_rate_pct, ingest.timed_out_exports
+                )
+            } else {
+                format!("error rate {:.2}% >= 1%", ingest.error_rate_pct)
+            });
         }
         if queries.iter().any(|q| q.post_ingest.count == 0) {
             invalid_reasons.push("query suite incomplete".to_string());
@@ -256,7 +290,20 @@ pub struct RunMetadata {
 pub struct IngestMetrics {
     pub elapsed_secs: f64,
     pub acked_exports: u64,
+    /// Writer and freshness-probe exports that returned an error or got no reply within the
+    /// export timeout. `error_rate_pct` divides it by all writer and probe export attempts.
     pub failed_exports: u64,
+    /// The part of `failed_exports` that got no reply within the export timeout, from writers
+    /// and from the freshness probe.
+    #[serde(default)]
+    pub timed_out_exports: u64,
+    /// Rows carried by the timed-out exports. The server may have stored them, so the observed
+    /// row count may exceed the acknowledged count by up to this many.
+    #[serde(default)]
+    pub timed_out_rows: u64,
+    /// Failed connection attempts by writers and the freshness probe, each retried.
+    #[serde(default)]
+    pub connect_failures: u64,
     pub acked_rows: u64,
     pub probe_rows: u64,
     pub raw_bytes: u64,
@@ -364,12 +411,84 @@ pub struct BenchResult {
 mod tests {
     use super::*;
 
+    fn correctness(expected_rows: u64, observed: &[Option<u64>]) -> CorrectnessMetrics {
+        CorrectnessMetrics {
+            expected_rows,
+            all_nodes_match: observed.iter().all(|o| *o == Some(expected_rows)),
+            failover_gap_secs: None,
+            nodes: observed
+                .iter()
+                .enumerate()
+                .map(|(i, o)| NodeCorrectness {
+                    node_id: format!("node-{i}"),
+                    observed_rows: *o,
+                    matches_expected: *o == Some(expected_rows),
+                    peak_rss_mib: 0.0,
+                    avg_cpu_cores: 0.0,
+                    is_writer: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn ingest_with_timed_out_rows(timed_out_rows: u64) -> IngestMetrics {
+        IngestMetrics {
+            elapsed_secs: 1.0,
+            acked_exports: 1,
+            failed_exports: 0,
+            timed_out_exports: u64::from(timed_out_rows > 0),
+            timed_out_rows,
+            connect_failures: 0,
+            acked_rows: 1,
+            probe_rows: 0,
+            raw_bytes: 1,
+            sustained_rows_per_sec: 1.0,
+            sustained_raw_mib_per_sec: 1.0,
+            error_rate_pct: 0.0,
+            export_latency: LatencySummary::from_durations(&[]),
+            export_samples: Vec::new(),
+            failed_export_samples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn row_count_mismatch_names_lost_replies_only_when_every_surplus_fits_in_them() {
+        // Surplus of 400 and 1000 rows, both within 1000 timed-out rows.
+        assert_eq!(
+            row_count_mismatch_reason(
+                &ingest_with_timed_out_rows(1000),
+                &correctness(5000, &[Some(5400), Some(6000)])
+            ),
+            "row count mismatch: nodes hold up to 1000 more rows than the 5000 acknowledged, \
+             within the 1000 rows of exports that got no reply"
+        );
+        // One node beyond the timed-out rows, one node short, one unreadable, no timeouts.
+        for (timed_out_rows, observed) in [
+            (1000, [Some(5400), Some(6001)]),
+            (1000, [Some(5400), Some(4999)]),
+            (1000, [Some(5400), None]),
+            (0, [Some(5400), Some(5400)]),
+        ] {
+            assert_eq!(
+                row_count_mismatch_reason(
+                    &ingest_with_timed_out_rows(timed_out_rows),
+                    &correctness(5000, &observed)
+                ),
+                "row count mismatch",
+                "timed_out_rows={timed_out_rows} observed={observed:?}"
+            );
+        }
+    }
+
     #[test]
     fn geomean_at_reference_equals_100() {
         let ingest = IngestMetrics {
             elapsed_secs: 30.0,
             acked_exports: 3000,
             failed_exports: 0,
+            timed_out_exports: 0,
+            timed_out_rows: 0,
+            connect_failures: 0,
             acked_rows: 3_000_000,
             probe_rows: 0,
             raw_bytes: 600_000_000,

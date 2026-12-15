@@ -110,7 +110,7 @@ impl Inner {
     /// The tables `actions` change: each action's table, and for a source
     /// position the table of the dataset its key names (`<store>/<dataset>`).
     /// `""` stands for a change no table owns.
-    fn tables_of(&self, actions: &[Action]) -> std::collections::BTreeSet<String> {
+    pub(super) fn tables_of(&self, actions: &[Action]) -> std::collections::BTreeSet<String> {
         actions
             .iter()
             .map(|action| match action.kind.as_ref() {
@@ -326,12 +326,9 @@ impl Inner {
     pub(super) async fn commit_now(&mut self, action: Action) -> CatalogResult<()> {
         self.ensure_accepting()?;
         self.flush().await?;
-        let record = Record {
-            committed_unix_ms: 0,
-            actions: vec![action],
-        };
-        self.revision += 1;
-        self.apply_record(&record, true).map_err(invalid)?;
+        // A `Resolve` that commits applies every prepared action.
+        let (record, applied) = self.apply_next(vec![action], false).await?;
+        applied.map_err(invalid)?;
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,

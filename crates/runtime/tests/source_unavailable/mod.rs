@@ -1133,6 +1133,100 @@ mod served_from_acceleration {
         Ok(())
     }
 
+    /// `v` of the `orders` row `id`, or why the query failed.
+    async fn value_of(rt: &Arc<Runtime>, id: i32) -> Result<Vec<i32>, String> {
+        let batches = run_query(rt, &format!("SELECT v FROM orders WHERE id = {id}"))
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut values = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .ok_or("v is not Int32")?;
+            values.extend(column.iter().flatten());
+        }
+        Ok(values)
+    }
+
+    /// `on_zero_results: use_source` with the source down at startup: a query the
+    /// acceleration has no rows for fails within a bounded time, saying the fallback
+    /// could not reach the source, instead of waiting until the source comes back;
+    /// once it is back, the fallback answers from it.
+    #[tokio::test]
+    async fn a_zero_results_fallback_fails_fast_while_the_source_is_down()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("fallback-while-down").await?;
+        let source = &fixture.source;
+        // The acceleration keeps rows 1 and 2; row 3 is only in the source.
+        let spec = || {
+            let mut dataset = fixture.dataset(ReadyState::OnLoad);
+            if let Some(acceleration) = dataset.acceleration.as_mut() {
+                acceleration.refresh_sql = Some("SELECT * FROM orders WHERE id < 3".to_string());
+                acceleration.on_zero_results = spicepod::acceleration::ZeroResultsAction::UseSource;
+            }
+            dataset
+        };
+
+        source.bring_up();
+        let (rt, loader) = start(spec()).await;
+        let seeded = wait_until_true(Duration::from_secs(30), || async {
+            sum_and_count(&rt).await == Some((2, 2))
+                && dataset_status(&rt, "orders") == Some(ComponentStatus::Ready)
+        })
+        .await;
+        let observed = sum_and_count(&rt).await;
+        stop(rt, loader).await;
+        anyhow::ensure!(seeded, "seeding the acceleration, got {observed:?}");
+
+        let (rt, loader) = restart_with_source_down(source, spec()).await;
+        assert!(
+            wait_until_true(Duration::from_secs(10), || async {
+                sum_and_count(&rt).await == Some((2, 2))
+            })
+            .await,
+            "queries must be answered from the existing acceleration, got {:?}",
+            sum_and_count(&rt).await
+        );
+        assert_eq!(
+            value_of(&rt, 1).await,
+            Ok(vec![1]),
+            "a row in the acceleration is served while the source is down"
+        );
+
+        let started = std::time::Instant::now();
+        let fallback = tokio::time::timeout(Duration::from_secs(60), value_of(&rt, 3)).await;
+        let elapsed = started.elapsed();
+        let Ok(fallback) = fallback else {
+            stop(rt, loader).await;
+            anyhow::bail!("the fallback to a source that is down must not wait for it");
+        };
+        let error = fallback.expect_err("the fallback cannot answer while the source is down");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the fallback must fail within the connection timeout, took {elapsed:?}"
+        );
+        assert!(
+            error.contains("on_zero_results: use_source") && error.contains("127.0.0.1:5432"),
+            "the error must say the fallback could not reach the source and why: {error}"
+        );
+
+        source.bring_up();
+        let answered = wait_until_true(Duration::from_secs(30), || async {
+            value_of(&rt, 3).await == Ok(vec![2])
+        })
+        .await;
+        let observed = value_of(&rt, 3).await;
+        stop(rt, loader).await;
+        assert!(
+            answered,
+            "once the source is back the fallback must answer from it, got {observed:?}"
+        );
+        Ok(())
+    }
+
     /// `orders_view` reading `orders` with `sql`, accelerated in `Cayenne` under
     /// `data_dir` and refreshed every second.
     fn accelerated_orders_view(data_dir: &Path, sql: &str) -> View {

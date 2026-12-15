@@ -89,7 +89,6 @@ impl AcceleratedStore for CayenneStore {
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
-        target_partitions: usize,
         slice: &str,
         number: u64,
     ) -> Result<Vec<u8>, BoxError> {
@@ -97,7 +96,6 @@ impl AcceleratedStore for CayenneStore {
             .0
             .stage_append_files(
                 data,
-                target_partitions,
                 cayenne::provider::StagedBatchId {
                     slice: slice.to_string(),
                     number,
@@ -120,6 +118,10 @@ impl AcceleratedStore for CayenneStore {
 
     fn ensure_writes_allowed(&self) -> datafusion::error::Result<()> {
         self.0.ensure_writes_allowed()
+    }
+
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool {
+        self.0.refused_until_renewal(error)
     }
 
     async fn takes_versioned_append(&self) -> bool {
@@ -173,6 +175,10 @@ impl AcceleratedStore for CayenneStore {
         after: Option<&(i64, Vec<u8>)>,
     ) -> Result<Vec<(Vec<u8>, i64)>, BoxError> {
         Ok(self.0.list_dirty_keys(limit, after).await?)
+    }
+
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.0.write_back_commit_signal()
     }
 
     fn decode_pk_keys(&self, pk_bytes: &[Vec<u8>]) -> Result<Vec<ArrayRef>, BoxError> {

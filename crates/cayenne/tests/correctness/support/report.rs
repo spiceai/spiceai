@@ -104,8 +104,8 @@ pub fn write_coverage_report(path: &Path, results: &[RunResult]) -> std::io::Res
     writeln!(
         md,
         "Engine roles: **standalone-*** = out-of-Spice oracle crates \
-         (`duckdb-oracle`, `rusqlite`, `chdb-rust`); **spice-*** = Spice accelerators \
-         (Cayenne, SQLite accel)."
+         (`duckdb-oracle`, `rusqlite`, `chdb-rust`); **spice-*** = the Spice accelerator \
+         (Cayenne)."
     )
     .ok();
     writeln!(md).ok();

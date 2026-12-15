@@ -933,6 +933,12 @@ impl ObjectNativeCatalog {
             .retire_orphans(table_id, keys)
             .await
     }
+    /// The lease generation this process writes the log that holds
+    /// `table_id` at, while it writes it and the log accepts changes; `None`
+    /// otherwise. A takeover, by this process or another, moves it.
+    pub async fn writer_generation_of(&self, table_id: &str) -> Option<u64> {
+        self.for_table(table_id).writer_generation().await
+    }
     /// The time the store stamped on the head of the log that holds `table_id`
     /// when it was last written: the store's clock as of the table's latest
     /// commit or takeover, which the orphan sweep measures object ages against.

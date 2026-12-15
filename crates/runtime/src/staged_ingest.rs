@@ -670,7 +670,7 @@ pub async fn stage(
         }
     };
     store
-        .stage_batch(data, 1, slice, number)
+        .stage_batch(data, slice, number)
         .await
         .map_err(|error| error.to_string())
 }

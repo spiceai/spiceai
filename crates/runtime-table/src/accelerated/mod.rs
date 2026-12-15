@@ -2784,9 +2784,11 @@ impl AcceleratedTable {
             None
         };
         let federated = Arc::clone(&self.federated);
+        // Bounded while the source has not been reached, so a fallback fails with why
+        // instead of waiting for the source to come back.
         let fallback_fn: FallbackAsyncTableProvider = Arc::new(move || {
             let federated = Arc::clone(&federated);
-            Box::pin(async move { federated.table_provider().await })
+            Box::pin(async move { federated.fallback_table_provider().await })
         });
 
         let plan: Arc<dyn ExecutionPlan> = match (is_caching_mode, &self.zero_results_action) {

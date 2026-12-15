@@ -45,8 +45,8 @@ use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, ThreadGate, all_paths, assert_same, config, dat_bytes, data,
-    find_in_slabs, flip_byte, put, slab_names, slice,
+    FaultStore, MIB, TestStore, ThreadGate, all_paths, assert_same, blocks_dir, config, dat_bytes,
+    data, find_in_slabs, flip_byte, put, slab_dir, slab_names, slice,
 };
 
 struct Rng(u64);
@@ -109,6 +109,39 @@ impl Outcome {
             _ => 0,
         }
     }
+
+    /// Bytes the read returned: none when it failed.
+    fn returned_bytes(&self) -> u64 {
+        match self {
+            Outcome::Bytes(parts, _) => parts.iter().map(|p| p.len() as u64).sum(),
+            Outcome::Error(_) => 0,
+        }
+    }
+}
+
+/// The read bytes counted between `before` and `after`, for a read that
+/// returned `want`: warm and cold together are every byte it returned, and
+/// none is cold when `warm_only`, unless the read was passed to the store.
+/// True when the read was passed to the store and returned bytes.
+fn check_read_bytes(
+    before: &NodeCacheStats,
+    after: &NodeCacheStats,
+    want: &Outcome,
+    warm_only: bool,
+    what: &str,
+) -> bool {
+    let warm = after.warm_read_bytes - before.warm_read_bytes;
+    let cold = after.cold_read_bytes - before.cold_read_bytes;
+    assert_eq!(
+        warm + cold,
+        want.returned_bytes(),
+        "{what}: every returned byte is counted once"
+    );
+    let passed = after.bypass_reads > before.bypass_reads;
+    if warm_only && !passed {
+        assert_eq!(cold, 0, "{what}: a resident read is warm");
+    }
+    passed && want.returned_bytes() > 0
 }
 
 async fn run_op(store: &dyn ObjectStore, path: &Path, op: &Op) -> Outcome {
@@ -246,12 +279,14 @@ async fn ranges_match_inner_store() {
         .collect();
 
     let mut store_reads_per_pass = 0u64;
+    let mut passed_reads = 0;
     let mut before = NodeCacheStats::default();
     for pass in 0..2 {
         let gets_before: u64 = stores.iter().map(|s| s.gets()).sum();
         for (n, (s, o, op)) in ops.iter().enumerate() {
             let path = &objects[*o].0;
             let want = run_op(&stores[*s].inner, path, op).await;
+            let read_before = cache.stats();
             let got = run_op(cached[*s].as_ref(), path, op).await;
             assert!(
                 got == want,
@@ -260,6 +295,14 @@ async fn ranges_match_inner_store() {
                 summarize(&got),
                 summarize(&want)
             );
+            // The second pass finds every block resident.
+            passed_reads += usize::from(check_read_bytes(
+                &read_before,
+                &cache.stats(),
+                &want,
+                pass == 1,
+                &format!("seed {seed} pass {pass} op {n}: {op:?}"),
+            ));
             if pass == 0 {
                 store_reads_per_pass += store_reads(op, objects[*o].1, &want);
             }
@@ -311,6 +354,8 @@ async fn ranges_match_inner_store() {
         before = stats;
     }
     assert!(before.hits > 0);
+    eprintln!("seed {seed}: {passed_reads} reads passed to the store returned bytes");
+    assert!(passed_reads > 0, "seed {seed}: no read passed to the store");
 }
 
 /// Every read of a cold object (no size known, so the read learns it from
@@ -336,6 +381,7 @@ async fn cold_reads_match_inner_store() {
     );
     let sizes = [0, 1, MIB - 1, MIB, MIB + 1, 2 * MIB, 3 * MIB - 1];
     let mut served = 0;
+    let mut passed_reads = 0;
     for n in 0..400u64 {
         let size = match rng.below(2) {
             0 => sizes[usize::try_from(rng.below(sizes.len() as u64)).expect("index")],
@@ -346,6 +392,7 @@ async fn cold_reads_match_inner_store() {
         let op = random_op(&mut rng, size);
         let want = run_op(&store.inner, &path, &op).await;
         for read in ["cold", "resident"] {
+            let before = cache.stats();
             let got = run_op(cached.as_ref(), &path, &op).await;
             assert!(
                 got == want,
@@ -353,6 +400,13 @@ async fn cold_reads_match_inner_store() {
                 summarize(&got),
                 summarize(&want)
             );
+            passed_reads += usize::from(check_read_bytes(
+                &before,
+                &cache.stats(),
+                &want,
+                read == "resident",
+                &format!("seed {seed} op {n} ({read}): {op:?}"),
+            ));
             cache.wait_idle().await;
         }
         served += want.served_bytes();
@@ -363,6 +417,8 @@ async fn cold_reads_match_inner_store() {
         served > 0 && stats.hits > 0,
         "seed {seed}: nothing served: {stats:?}"
     );
+    eprintln!("seed {seed}: {passed_reads} reads passed to the store returned bytes");
+    assert!(passed_reads > 0, "seed {seed}: no read passed to the store");
     assert_eq!(
         (stats.read_errors, stats.fill_errors, stats.evict_errors),
         (0, 0, 0),
@@ -598,7 +654,7 @@ async fn unwritable_dir_serves_from_store() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     std::fs::set_permissions(&slabs, std::fs::Permissions::from_mode(0o555)).expect("chmod");
 
     let p = Path::from("d/a.vortex");
@@ -621,7 +677,7 @@ async fn unwritable_dir_serves_from_store() {
 
     // Opening a cache whose directory cannot be created is an error, not a
     // panic.
-    let blocked = tmp.path().join("slabs").join("nested");
+    let blocked = slabs.join("nested");
     let err = NodeCache::open(config(&blocked))
         .await
         .expect_err("open in unwritable dir");
@@ -863,7 +919,7 @@ async fn corrupt_block_same_length_is_refetched() {
 
     // Flip one byte inside block 1's data, in place: same length.
     let block1 = &obj[1 << 20..(1 << 20) + 64];
-    let (slab, at) = find_in_slabs(tmp.path(), block1);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), block1);
     flip_byte(&slab, at + 777, 0x5A);
 
     let got = cached
@@ -913,7 +969,7 @@ async fn corrupt_requested_chunk_is_dropped_and_refetched() {
     cache.wait_idle().await;
     assert_eq!(store.gets(), 1);
 
-    let (slab, data_at) = find_in_slabs(tmp.path(), &obj[..64]);
+    let (slab, data_at) = find_in_slabs(&blocks_dir(tmp.path()), &obj[..64]);
     let corrupt_at = 5 * CHUNK + 123;
     flip_byte(&slab, data_at + corrupt_at, 0x80);
 
@@ -939,7 +995,7 @@ async fn old_format_directory_is_quarantined_and_refilled() {
         put(&store, p, obj).await;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    copy_previous_format(tmp.path());
+    copy_previous_format(&blocks_dir(tmp.path()));
 
     let tuning = Tuning {
         block_bytes: 4096,
@@ -953,7 +1009,7 @@ async fn old_format_directory_is_quarantined_and_refilled() {
     assert_eq!(stats.quarantined_slabs, 2, "{stats:?}");
     assert_eq!(stats.entries, 0, "old entries were listed: {stats:?}");
     assert_eq!(
-        slab_names(tmp.path()),
+        slab_names(&blocks_dir(tmp.path())),
         Vec::<String>::new(),
         "the old slabs' files"
     );
@@ -2200,7 +2256,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     let read = |i: usize, r: Range<u64>| {
         let cached = Arc::clone(&cached);
         let (p, bytes) = objects[i].clone();
@@ -2237,7 +2293,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
     read(1, 0..16 * BLOCK).await;
     read(2, 0..16 * BLOCK).await;
     cache.wait_idle().await;
-    let on_disk = dat_bytes(tmp.path());
+    let on_disk = dat_bytes(&blocks_dir(tmp.path()));
     let stats = cache.stats();
     eprintln!("slab files {on_disk} bytes, budget {budget}: {stats:?}");
     assert!(

@@ -17,6 +17,8 @@ Every run outputs two unbounded numbers (higher is better, gated on zero lost ro
 | Freshness Lag | 15% | `1,000 ms` |
 | S3 Efficiency | 10% | `500 ops / 1M rows` |
 
+An export that gets no reply within `--export-timeout-secs` (default 30, at least 1), from a writer or from the freshness probe, counts as failed and as `timed_out_exports`, and its sender reconnects, so a lost reply can't hang the run. The error rate is failed exports over all writer and probe exports. The server may still have stored a timed-out export's rows (`timed_out_rows`), so the exact row-count check can then fail; the invalid reason says when every node's surplus fits in those rows.
+
 ## Usage
 
 ```bash
@@ -105,3 +107,5 @@ otlp-logs-bench scenario \
   --headline-path /results/headline.json \
   --summary-path /results/summary.json
 ```
+
+`--flight-endpoint` takes a comma-separated list, such as the per-pod DNS names of a headless Service (`sink-0.sink-headless:50051,sink-1.sink-headless:50051`). Each endpoint gets `--grpc-conns` channels and an equal share of the offered rate and of the ingest workers (`--ingest-workers` is rounded up to a multiple of the endpoint count). Freshness probes write to the first endpoint. The ingest metrics (`*_rows_total`, `*_raw_bytes_total`, `*_ingest_errors_total`, `*_ingest_duration_ms`) carry an `endpoint` attribute with the address as given, and `headline.json` `endpoints` lists the workers and the acknowledged rows, raw bytes, requests and errors for each endpoint. `*_tb_per_day_total` is `*_tb_per_day_per_unit` × `--units`.

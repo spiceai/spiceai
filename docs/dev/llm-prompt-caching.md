@@ -4,7 +4,7 @@ This note documents how prompt-cache intent flows through Spice's LLM runtime an
 
 ## Core Model
 
-`prompt_cache_key` and `prompt_cache_retention` describe cache intent. They do not describe a portable serialized KV-cache format, and Spice should not attempt to store live LLM KV tensors in the Arrow accelerator or hash indexes. KV cache state is model-engine, provider, device, and scheduler specific, so it belongs in the provider or local model engine.
+`prompt_cache_key` and `prompt_cache_retention` describe cache intent. They do not describe a portable serialized KV-cache format, and Spice should not attempt to store live LLM KV tensors in Cayenne or hash indexes. KV cache state is model-engine, provider, device, and scheduler specific, so it belongs in the provider or local model engine.
 
 Provider adapters should map cache intent to the provider-native mechanism when one exists. If a provider does not support explicit prompt caching, preserve provider correctness and request semantics rather than fabricating cache behavior.
 
