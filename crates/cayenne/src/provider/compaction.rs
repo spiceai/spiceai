@@ -552,7 +552,8 @@ impl CompactionBackoff {
     pub(crate) fn pause_started_since(&self, since: Instant) -> Option<(Duration, Duration)> {
         let now = Instant::now();
         self.pause.lock().and_then(|(until, length)| {
-            (now < until && until - length >= since).then(|| (length, until - now))
+            let started = until.checked_sub(length)?;
+            (now < until && started >= since).then(|| (length, until - now))
         })
     }
 
