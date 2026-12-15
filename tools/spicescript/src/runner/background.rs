@@ -56,11 +56,23 @@ pub(super) fn start_background(
     let (sql, target, lag) = match &spec.work {
         BackgroundWork::Query(sql) => (sql.clone(), None, None),
         BackgroundWork::OtlpLogs { exports, records } => {
-            otlp = Some(Arc::new(OtlpLogs {
+            otlp = Some(Arc::new(OtlpExports {
+                signal: OtlpSignal::Logs,
                 endpoint: format!("{}/v1/logs", instance.spiced.http_endpoint()),
                 tag: format!("{}/{}", instance.variant, spec.id),
                 exports: *exports,
-                records: *records,
+                each: *records,
+                acked: parking_lot::Mutex::new(Vec::new()),
+            }));
+            (String::new(), None, None)
+        }
+        BackgroundWork::OtlpMetrics { exports, points } => {
+            otlp = Some(Arc::new(OtlpExports {
+                signal: OtlpSignal::Metrics,
+                endpoint: format!("{}/v1/metrics", instance.spiced.http_endpoint()),
+                tag: format!("{}/{}", instance.variant, spec.id),
+                exports: *exports,
+                each: *points,
                 acked: parking_lot::Mutex::new(Vec::new()),
             }));
             (String::new(), None, None)
@@ -165,32 +177,64 @@ pub(super) fn start_background(
     Ok(())
 }
 
-/// A background's OTLP log exports ([`BackgroundWork::OtlpLogs`]).
-pub(super) struct OtlpLogs {
+/// What a background's OTLP exports carry.
+#[derive(Clone, Copy)]
+enum OtlpSignal {
+    Logs,
+    Metrics,
+}
+
+/// A background's OTLP exports ([`BackgroundWork::OtlpLogs`],
+/// [`BackgroundWork::OtlpMetrics`]).
+pub(super) struct OtlpExports {
+    signal: OtlpSignal,
     endpoint: String,
-    /// `<variant>/<id>`, which starts the body of every record.
+    /// `<variant>/<id>`, which starts the body of every log record and the
+    /// name of every metric.
     tag: String,
     exports: u64,
-    records: u64,
+    /// Log records or data points per export.
+    each: u64,
     /// The numbers of the exports accepted so far.
     acked: parking_lot::Mutex<Vec<u64>>,
 }
 
-impl OtlpLogs {
+impl OtlpExports {
     /// Sends export `n` (from 1) and fails unless it is accepted.
     async fn export(&self, client: &reqwest::Client, n: u64) -> Result<()> {
         let time = now_us().saturating_mul(1000).to_string();
-        let records: Vec<Value> = (0..self.records)
-            .map(|i| {
+        let body = match self.signal {
+            OtlpSignal::Logs => {
+                let records: Vec<Value> = (0..self.each)
+                    .map(|i| {
+                        serde_json::json!({
+                            "timeUnixNano": time,
+                            "body": { "stringValue": format!("{}/{n}/{i}", self.tag) },
+                        })
+                    })
+                    .collect();
                 serde_json::json!({
-                    "timeUnixNano": time,
-                    "body": { "stringValue": format!("{}/{n}/{i}", self.tag) },
+                    "resourceLogs": [{ "scopeLogs": [{ "logRecords": records }] }]
                 })
-            })
-            .collect();
-        let body = serde_json::json!({
-            "resourceLogs": [{ "scopeLogs": [{ "logRecords": records }] }]
-        });
+            }
+            OtlpSignal::Metrics => {
+                let points: Vec<Value> = (0..self.each)
+                    .map(|i| {
+                        serde_json::json!({
+                            "timeUnixNano": time,
+                            "asInt": i.to_string(),
+                            "attributes": [{ "key": "point", "value": { "intValue": i.to_string() } }],
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+                        "name": format!("{}/{n}", self.tag),
+                        "gauge": { "dataPoints": points },
+                    }] }] }]
+                })
+            }
+        };
         let response = client
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
@@ -214,15 +258,20 @@ impl OtlpLogs {
 
     /// Once its loops are done: what it sent, and the placeholders later
     /// steps check the stored records with, `${captured.<id>_acked_records}`
-    /// (how many records were acknowledged) and
-    /// `${captured.<id>_acked_exports}` (the acknowledged exports' numbers,
-    /// comma-separated, `-1` for none, for an SQL `IN` list).
+    /// (how many log records were acknowledged; `_acked_points` for data
+    /// points) and `${captured.<id>_acked_exports}` (the acknowledged
+    /// exports' numbers, comma-separated, `-1` for none, for an SQL `IN`
+    /// list).
     fn finish(&self, instance: &mut Instance, id: &str, stats: &BackgroundStats) -> Result<String> {
+        let unit = match self.signal {
+            OtlpSignal::Logs => "records",
+            OtlpSignal::Metrics => "points",
+        };
         let mut acked = std::mem::take(&mut *self.acked.lock());
         acked.sort_unstable();
         let records = u64::try_from(acked.len())
             .unwrap_or(u64::MAX)
-            .saturating_mul(self.records);
+            .saturating_mul(self.each);
         let list = if acked.is_empty() {
             "-1".to_string()
         } else {
@@ -241,10 +290,10 @@ impl OtlpLogs {
         else {
             bail!("`captured` is not a mapping");
         };
-        captured.insert(format!("{id}_acked_records"), Value::from(records));
+        captured.insert(format!("{id}_acked_{unit}"), Value::from(records));
         captured.insert(format!("{id}_acked_exports"), Value::String(list));
         Ok(format!(
-            "{} of {} exports acknowledged ({records} records), {} failed with allowed errors; {}",
+            "{} of {} exports acknowledged ({records} {unit}), {} failed with allowed errors; {}",
             acked.len(),
             self.exports,
             stats.errors.len(),
