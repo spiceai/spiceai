@@ -209,20 +209,36 @@ impl super::RefreshTask {
     pub(super) fn take_change_publication(&self) -> Option<RefreshPublication> {
         self.change_publication.lock().take()
     }
-
-    /// The change stream has stopped with nothing in flight: record a change for
-    /// anything it handed over and let the dataset back into the search cache.
-    pub(super) fn change_stream_ended(&self) {
-        let ended = self.change_publication.lock().take();
-        drop(ended);
-    }
 }
 
-/// Ends the change stream's publication however the stream stops.
-pub(super) struct ChangeStreamEnd<'a>(pub(super) &'a super::RefreshTask);
+/// Ends the change stream's publication when the stream is dropped part-way.
+///
+/// A stream that stops on its own hands its open publication to the writes still
+/// in flight, and leaves nothing here. A stream dropped part-way (its dataset
+/// dropped or reloaded, or another instance now writing it) leaves the writes its
+/// sink accepted running, and drops their observers with it. The dataset stays out
+/// of the search cache until the sink has stopped, which the dataset's drain does
+/// only after those writes have published.
+pub(super) struct ChangeStreamEnd<'a> {
+    pub(super) task: &'a super::RefreshTask,
+    pub(super) sink: &'a runtime_acceleration::change_sink::ChangeSink,
+}
 
 impl Drop for ChangeStreamEnd<'_> {
     fn drop(&mut self) {
-        self.0.change_stream_ended();
+        let Some(publication) = self.task.take_change_publication() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let stopped = self.sink.stopped();
+                runtime.spawn(async move {
+                    stopped.await;
+                    drop(publication);
+                });
+            }
+            // No runtime is left to run the writes either.
+            Err(_) => drop(publication),
+        }
     }
 }

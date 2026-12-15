@@ -188,15 +188,15 @@ impl RefreshTask {
         refresh_completion: Option<RefreshCompletion>,
         initial_load_completed: Arc<AtomicBool>,
     ) -> crate::accelerated::Result<()> {
-        // However the stream stops, record a change for the batches it handed over and
-        // let the dataset back into the search cache.
-        let _publication_end = super::super::publication::ChangeStreamEnd(self);
         let dataset_name = self.dataset_name.clone();
         let labels = self.dataset_metric_labels.clone();
         let sql = refresh.read().await.display_sql();
         self.set_refresh_status(sql.as_deref(), status::ComponentStatus::Refreshing)
             .await;
         let sink = self.change_sink().await;
+        // A stream dropped part-way keeps its dataset out of the search cache until
+        // the writes its sink accepted can no longer publish.
+        let _publication_end = super::super::publication::ChangeStreamEnd { task: self, sink };
         let ingress = Arc::new(CdcIngress::new(
             &dataset_name,
             Arc::new(self.cdc_policy()),

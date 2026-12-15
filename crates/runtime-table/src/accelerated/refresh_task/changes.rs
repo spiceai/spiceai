@@ -7669,6 +7669,235 @@ mod tests {
         }
     }
 
+    /// `TableProvider` whose writes start, then wait to run until released, so a
+    /// write the change sink has accepted stays unpublished for as long as a test needs.
+    #[derive(Debug)]
+    struct GatedWriteProvider {
+        inner: Arc<dyn TableProvider>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl TableProvider for GatedWriteProvider {
+        fn schema(&self) -> arrow::datatypes::SchemaRef {
+            self.inner.schema()
+        }
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            self.inner.table_type()
+        }
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            self.inner.scan(state, projection, filters, limit).await
+        }
+        async fn insert_into(
+            &self,
+            state: &dyn Session,
+            input: Arc<dyn ExecutionPlan>,
+            insert_op: InsertOp,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.inner.insert_into(state, input, insert_op).await
+        }
+    }
+
+    /// A change stream whose sink holds its first write unpublished until released,
+    /// with a search cache the stream's dataset is fenced in.
+    struct InFlightWrite {
+        task: Arc<RefreshTask>,
+        accelerator: Arc<dyn TableProvider>,
+        search: Arc<
+            dyn cache::TabledCacheProvider<cache::result::search::CachedSearchResult> + Send + Sync,
+        >,
+        tables: std::collections::HashSet<datafusion::common::TableReference>,
+        release: Arc<Notify>,
+        // Held so the task's weak handle stays live.
+        _caching: Arc<Caching>,
+    }
+
+    /// Start a change stream of one change, then whatever `rest` yields, and return
+    /// once its sink is writing that change, with the stream's consumer.
+    async fn in_flight_write(
+        dataset: &str,
+        rest: ChangesStream,
+    ) -> (
+        InFlightWrite,
+        tokio::task::JoinHandle<crate::accelerated::Result<()>>,
+    ) {
+        let search =
+            cache::lru_cache::build_from_config::<cache::result::search::CachedSearchResult>(
+                &spicepod::component::caching::CacheConfig::default(),
+            )
+            .expect("valid search cache")
+            .as_tabled_provider();
+        let caching = Arc::new(Caching::new().with_search_cache(Arc::clone(&search)));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let accelerator = make_mem_table() as Arc<dyn TableProvider>;
+        let task = Arc::new(make_refresh_task_named(
+            dataset,
+            Arc::new(GatedWriteProvider {
+                inner: Arc::clone(&accelerator),
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+        ));
+        let stream: ChangesStream =
+            fstream::iter(vec![Ok(make_tracked_envelope(1, CommitLog::new(), false))])
+                .chain(rest)
+                .boxed();
+        let consumer = {
+            let task = Arc::clone(&task);
+            let caching = Some(Arc::downgrade(&caching));
+            tokio::spawn(async move {
+                task.start_changes_stream_with_config(
+                    test_cdc_config(0),
+                    Arc::new(RwLock::new(crate::accelerated::refresh::Refresh::default())),
+                    stream,
+                    caching,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("the sink should start writing the change");
+        let write = InFlightWrite {
+            task,
+            accelerator,
+            search,
+            tables: std::collections::HashSet::from([datafusion::common::TableReference::bare(
+                dataset,
+            )]),
+            release,
+            _caching: caching,
+        };
+        (write, consumer)
+    }
+
+    impl InFlightWrite {
+        fn refused_since(&self, read_at: std::time::Instant) -> bool {
+            self.search.tables_changed_since(&self.tables, read_at)
+        }
+
+        /// Release the held write and wait until its row is readable.
+        async fn publish(&self) {
+            self.release.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while id_name_rows(Arc::clone(&self.accelerator)).await.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the accepted write never published"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                id_name_rows(Arc::clone(&self.accelerator)).await,
+                vec![(1, "row".to_string())],
+                "the accepted change is the one published"
+            );
+        }
+
+        async fn wait_until_cacheable(&self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while self.refused_since(std::time::Instant::now()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the dataset never came back into the search cache"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// A change stream stopped part-way (its dataset dropped or reloaded, or
+    /// another instance now writing it) leaves the write its sink accepted running.
+    /// A search read before that write publishes must not be served after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_stream_aborted_with_a_write_in_flight_keeps_the_dataset_out_of_the_search_cache()
+     {
+        let (f, consumer) =
+            in_flight_write("aborted_change_stream", fstream::pending().boxed()).await;
+
+        consumer.abort();
+        let aborted = consumer.await.expect_err("the consumer was aborted");
+        assert!(
+            aborted.is_cancelled(),
+            "the consumer was cancelled: {aborted}"
+        );
+        let read_before_publishing = std::time::Instant::now();
+        assert!(
+            f.refused_since(read_before_publishing),
+            "the accepted write may still publish"
+        );
+
+        f.publish().await;
+        assert!(
+            f.refused_since(read_before_publishing),
+            "a search read before the write published is refused once it has"
+        );
+        // The aborted stream dropped the write's observers, so only the sink's
+        // stop says no write it accepted can still publish.
+        assert!(
+            f.refused_since(std::time::Instant::now()),
+            "the dataset stays out of the search cache until its sink stops"
+        );
+
+        f.task
+            .change_sink()
+            .await
+            .begin_close()
+            .wait()
+            .await
+            .expect("the change sink should close");
+        f.wait_until_cacheable().await;
+        assert!(
+            f.refused_since(read_before_publishing),
+            "a search read before the write published stays refused"
+        );
+    }
+
+    /// A change stream that stops on its own while a write is in flight (here, its
+    /// source failed) keeps the dataset out of the search cache until that write
+    /// has published, and no longer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_stream_that_stops_with_a_write_in_flight_keeps_the_dataset_out_of_the_search_cache()
+     {
+        let failing = fstream::poll_fn(
+            |_| -> Poll<Option<Result<ChangeEnvelope, CdcStreamError>>> {
+                panic!("the change source failed")
+            },
+        )
+        .boxed();
+        let (f, consumer) = in_flight_write("stopped_change_stream", failing).await;
+
+        tokio::time::timeout(Duration::from_secs(10), consumer)
+            .await
+            .expect("the change stream should stop when its source fails")
+            .expect("the consumer should not panic")
+            .expect("a failed source is reported in the dataset status");
+        let read_before_publishing = std::time::Instant::now();
+        assert!(
+            f.refused_since(read_before_publishing),
+            "the accepted write may still publish"
+        );
+
+        f.publish().await;
+        f.wait_until_cacheable().await;
+        assert!(
+            f.refused_since(read_before_publishing),
+            "a search read before the write published stays refused"
+        );
+    }
+
     /// A stream wrapper that increments a counter every time `poll_next`
     /// produces a new item. This makes "items pulled from source" directly
     /// observable.

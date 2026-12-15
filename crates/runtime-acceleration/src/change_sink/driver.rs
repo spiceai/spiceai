@@ -205,6 +205,8 @@ struct Inner {
     /// Serializes synchronous admission with close. Never held across await.
     closing: parking_lot::Mutex<Option<Publication>>,
     stop_linger: watch::Sender<bool>,
+    /// Closes when the owner stops. See [`ChangeSink::stopped`].
+    stopped: watch::Receiver<()>,
     backend: Arc<dyn ChangeSinkBackend>,
     runtime: Handle,
 }
@@ -310,8 +312,10 @@ impl ChangeSink {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let (stop_linger, closing) = watch::channel(false);
+        let (owner_running, stopped) = watch::channel(());
         runtime.spawn(
             Owner {
+                _running: owner_running,
                 receiver,
                 backend: Arc::clone(&backend),
                 context,
@@ -330,6 +334,7 @@ impl ChangeSink {
                 sender,
                 closing: parking_lot::Mutex::new(None),
                 stop_linger,
+                stopped,
                 backend,
                 runtime: runtime.clone(),
             }),
@@ -436,6 +441,14 @@ impl ChangeSink {
         result.await.map_err(|_| stopped())?
     }
 
+    /// Resolves once the owner has stopped, which it does after a close has drained
+    /// every write it accepted or once no handle to it is left. The future holds no
+    /// handle, so waiting on it neither keeps the owner running nor closes it.
+    pub fn stopped(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut stopped = self.inner.stopped.clone();
+        async move { while stopped.changed().await.is_ok() {} }
+    }
+
     /// Fence admission and start an owner-controlled drain. It continues even
     /// if every caller stops waiting. Repeated calls observe the same drain.
     #[must_use]
@@ -525,6 +538,9 @@ impl Drop for BurstTimer {
 }
 
 struct Owner {
+    /// Dropped with the owner, after its last write has settled, which wakes every
+    /// [`ChangeSink::stopped`] waiter.
+    _running: watch::Sender<()>,
     receiver: mpsc::Receiver<Command>,
     backend: Arc<dyn ChangeSinkBackend>,
     context: SessionContext,
