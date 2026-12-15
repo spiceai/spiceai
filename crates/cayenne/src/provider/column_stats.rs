@@ -107,9 +107,23 @@ pub(crate) struct ColumnStatsAccumulator {
     row_count: std::sync::atomic::AtomicI64,
     /// Arrow schema for serialization
     schema: arrow_schema::Schema,
+    /// Keys of the data files whose rows the NDV sketches hold, which the
+    /// statistics record that publishes them names
+    /// ([`crate::metadata::TableStatistics::sketched_files`]).
+    sketched_files: parking_lot::Mutex<Vec<String>>,
 }
 
 impl ColumnStatsAccumulator {
+    /// Record that the NDV sketches hold the rows of the data files `keys`.
+    pub(crate) fn record_sketched_files(&self, keys: impl IntoIterator<Item = String>) {
+        self.sketched_files.lock().extend(keys);
+    }
+
+    /// Keys of the data files whose rows the NDV sketches hold.
+    pub(crate) fn sketched_files(&self) -> Vec<String> {
+        self.sketched_files.lock().clone()
+    }
+
     /// Logical schema used to accumulate and serialize these bounds.
     pub(crate) fn schema(&self) -> &arrow_schema::Schema {
         &self.schema
@@ -174,6 +188,7 @@ impl ColumnStatsAccumulator {
             dtypes,
             row_count: std::sync::atomic::AtomicI64::new(0),
             schema: schema.clone(),
+            sketched_files: parking_lot::Mutex::default(),
         })
     }
 
@@ -198,6 +213,7 @@ impl ColumnStatsAccumulator {
             dtypes: self.dtypes.clone(),
             row_count: std::sync::atomic::AtomicI64::new(0),
             schema: self.schema.clone(),
+            sketched_files: parking_lot::Mutex::default(),
         }
     }
 
@@ -653,6 +669,8 @@ impl ColumnStatsAccumulator {
     }
 
     pub(crate) fn merge_from(&self, other: &Self) {
+        let other_files = other.sketched_files();
+        self.record_sketched_files(other_files);
         let other_row_count = other.row_count();
         if other_row_count == 0 {
             return;

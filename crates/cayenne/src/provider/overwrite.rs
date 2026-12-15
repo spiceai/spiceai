@@ -1186,6 +1186,7 @@ impl CayenneTableProvider {
             // no sorted run; a delta fold sorts its survivors as every delta
             // write does.
             sorted_input: false,
+            marks_unsketched: write.write_policy.marks_unsketched,
         };
         let in_flight = if self.context().is_coupled_writer() {
             1

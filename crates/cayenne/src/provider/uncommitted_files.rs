@@ -167,6 +167,9 @@ pub(crate) struct WrittenFileRecord {
     /// its rows by the table's partition spec; `None` when the file may hold
     /// rows of any key.
     pub(crate) partition_values: Option<Vec<String>>,
+    /// Committed as unsketched: its rows are in no published NDV sketch yet
+    /// ([`crate::provider::delta_encoding::WritePolicy::marks_unsketched`]).
+    pub(crate) sketch_pending: bool,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -534,6 +537,10 @@ pub(crate) struct UncommittedFilesObserver {
     /// Files of this write recorded without their key; the first logs a
     /// warning, the rest only count toward it.
     pub(crate) unkeyed_files: std::sync::atomic::AtomicUsize,
+    /// The write's statistics, when its files are committed as unsketched:
+    /// each file's key is recorded in them, for the record that publishes
+    /// their NDV sketches to name.
+    pub(crate) sketch: Option<Arc<crate::provider::column_stats::ColumnStatsAccumulator>>,
 }
 
 impl std::fmt::Debug for UncommittedFilesObserver {
@@ -646,7 +653,12 @@ impl VortexWriteObserver for UncommittedFilesObserver {
             let record = WrittenFileRecord {
                 statistics: self.recorded_statistics(file_path, footer),
                 partition_values: self.encode_partition_values(file_path, partition),
+                sketch_pending: self.sketch.is_some(),
             };
+            // A data file's key is its name (`TableState::file_key`).
+            if let Some(sketch) = &self.sketch {
+                sketch.record_sketched_files([name.to_string()]);
+            }
             self.files.note(&self.snapshot_id, name, size, record);
         }
     }

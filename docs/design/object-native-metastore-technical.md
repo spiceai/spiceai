@@ -112,8 +112,10 @@ The design needs two conditional primitives, which `object_store` and
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
   them.
 
-Blobs (schemas, statistics, PK-index objects) are named by the BLAKE3 hash of
-their bytes, so a plain put is idempotent and needs no condition.
+Blobs (schemas, statistics, NDV sketches, PK-index objects, cold files'
+statistics and bloom filters) are stored under their table's directory with a
+name unique to the upload, `blobs/<uuidv7>`, and created once
+(`put_immutable`), like a data file.
 
 **A version never repeats.** Once the head moves from version V, no later write
 may produce V's ETag again, or a delayed CAS conditioned on V could apply. The
@@ -147,7 +149,7 @@ bounded by the byte budget H:
 
 Each record holds the attempt id, the writer's lease generation, and its
 payload: the Cayenne actions, with their guards, and the BLAKE3 digest and
-length of every blob they reference. A record above a size bound stores its
+length of every blob they reference, and its key under the table's directory. A record above a size bound stores its
 payload as an object, `records/<commit>-<attempt>`, verified by its digest.
 Per-table `seq` high-water marks, unresolved `Prepare` reservations and source
 positions live in the dataset state, so the head does not grow with tables,
@@ -186,8 +188,7 @@ A buffered write is queryable on the writing node once applied; other nodes see
 it once the commit succeeds and they confirm the head. A writer holds the state
 at commit n, the head version V that carries it, and V's ETag. A commit:
 
-1. Uploads new objects in parallel. Data files go to fresh keys; blobs go to
-   their content hash.
+1. Uploads new objects in parallel. Data files and blobs go to fresh keys.
 2. Evaluates the record's guards locally against the state at V, including the
    `seq` rule. The CAS succeeds only on V, so this is exactly the state before
    the record.
@@ -256,7 +257,7 @@ sequenceDiagram
         Note over M: queryable on this node, not yet committed
     end
     Note over W: commit trigger: a CDC position to acknowledge, a SQL COMMIT, a refresh or maintenance step finishing. Nothing is acknowledged yet
-    W->>S: PUT data/<table_id>/<write_id>_<n>.vortex and objects/blobs/<blake3> (parallel)
+    W->>S: PUT data/<table_id>/<write_id>_<n>.vortex and data/<table_id>/blobs/<uuidv7> (parallel)
     W->>W: guards against the state at head version V
     opt window full
         W->>S: ensure wal/<first commit> exists (usually already sealed)
@@ -597,7 +598,7 @@ flowchart LR
     HEAD["head<br/>floor = 40 · batches [42] · window [43–44]"]
     CKPT["checkpoints/40<br/>root: the state at 40 as one record<br/>attempt evidence"]
     B41["wal/41<br/>records 41–42"]
-    BLOB["objects/blobs/&lt;blake3&gt;<br/>schemas · statistics · PK index"]
+    BLOB["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;<br/>schemas · statistics · PK index"]
     VX["data/&lt;table_id&gt;/&lt;write_id&gt;_&lt;n&gt;.vortex<br/>data/&lt;table_id&gt;/deletions/delete_&lt;uuidv7&gt;.arrow"]
 
     HEAD -->|"1 · GET head"| APPLY
@@ -687,8 +688,10 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
   digest, and the footer statistics its writer recorded (`FileEntry`).
   `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
-  files. The SQLite catalog's per-file statistics rows are carried beside them
-  (`SetFileStats`, `RemoveFileStats`).
+  files. A file's statistics live only in its entry: no scan saves any apart
+  from it, so they leave with the entry. A file recorded without them (its
+  statistics failed to serialize, or a rebuild listed a file this process did
+  not write) reads its footer.
 - **File groups** (protected snapshots): each group's delete fence, set by
   `SetGroup` and removed by `RemoveGroups`.
 - **Deletion vectors:** path, kind (key or position), the target file of a
@@ -723,6 +726,14 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **Table statistics:** blob references to the statistics and NDV sketches, the
   row count and an exact flag (`SetTableStats`, `ClearTableStats`). See
   [Statistics](#statistics).
+- **Unsketched files:** the keys of the data files whose rows are in no
+  published NDV sketch. A new file's entry marks its key
+  (`FileEntry.sketch_pending`); a `SetTableStats` whose sketches hold its rows
+  names it (`sketched`) and clears it; it leaves with its file. A record that
+  retires an unsketched file marks the data files it makes live, which may hold
+  that file's rows: the files it adds, and the files of a snapshot an earlier
+  record added and this one makes current, as a compaction commits. A
+  checkpoint states the set (`MarkUnsketched`).
 - **The PK index:** a blob reference recorded with the snapshot it describes
   (`SetPkIndex`, `ClearPkIndex`).
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
@@ -1267,6 +1278,20 @@ hint (`statistics_to_inexact`).
   writes, stored as blobs (`SetTableStats`). They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
   A schema change that invalidates them clears them in the same record.
+- **Publishing NDV sketches.** A record republishes the published sketches
+  until some column's estimate moves by 10%, or the oldest unpublished write is
+  ten minutes old; the writer carries the merged sketches in memory meanwhile,
+  and publishes them when it quiesces. HyperLogLog merges are idempotent
+  unions, so a skipped or repeated merge changes nothing. The files a write
+  adds stay unsketched until the record that publishes their sketches names
+  them, so a writer that stops without publishing loses nothing for good: the
+  writer that opens the table next reads its unsketched files, sketches them
+  again and publishes the result. A compaction marks none of its own files; a
+  subset compaction records no statistics. A full compaction replaces the
+  statistics: it sketches every row it rewrites, plus the rows of any write
+  that lands during it (inline rows and file groups, read again), and
+  publishes the result, which names every file it read or wrote. If it cannot
+  read those late writes, it merges onto the existing record instead.
 - **Deletes.** A scan lowers each file's row count by its position deletes and
   makes its bounds inexact. A key delete hides rows by key, not by position, so
   no per-file count can know which rows it hides: the delete filter above the
@@ -1334,10 +1359,35 @@ list:
 
 Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)).
 
-**Blobs are not reclaimed yet.** A schema, statistics or PK-index blob that no
-state references any more stays in `objects/blobs/`. They follow decision G1
-once reclaimed: removed a retention after the removal is observed, never by a
-listing of what is live.
+**Blobs retire as data files do.** A table's blobs (its schema, statistics, NDV
+sketches, PK index, and each cold file's statistics and bloom filter) are
+objects under its directory, `blobs/<uuidv7>`, each written once under a name
+unique to the upload, and the state's reference to each carries that key. The
+table's live keys (`TableState::live_keys`) include every blob key the state
+references, so the record that replaces or drops a reference (`SetSchema`,
+`SetTableStats`, `ClearTableStats`, `SetPkIndex`, `ClearPkIndex`,
+`AddColdFiles`, `ClearColdFiles`, `ClearColdStats`) retires the key in that
+record, and the retirement sweep deletes it once T has passed, as it does a
+data file (decision G1): never by a listing of what is live. A record that
+names the same bytes again (statistics republishing unchanged NDV sketches)
+reuses the stored reference instead of uploading, and keeps it live. A reuse
+decided before the writer takes the log's state is decided again on that
+state, since a commit in between may have retired the blob; naming a retired
+key again is refused. The orphan sweep treats a blob as it does a data file:
+an object under `blobs/` that no committed reference names, live or retired,
+and that the store dates older than the age floor is retired by a commit. An
+upload made before the writer takes the state (table statistics, so a commit
+never waits for one) is held in the process from before its upload until its
+commit returns, and counts as named whatever its age. A dropped dataset's
+blobs go with its folder. A table whose data path is not in the store has no
+directory there; its blobs are named by their BLAKE3 digest under the log's
+`objects/blobs/`, as an earlier build named every blob, and are not reclaimed.
+
+A reader reads a blob lazily, on first use, from the state it holds: a replica
+or a query whose state is older than T can find a replaced blob deleted, as it
+can a replaced data file, and reads its state again.
+
+Model: blob retirement is the data-file retirement the `data-files-retire*` runs check, a blob reference being a file key. A reuse decided from an older state and checked on the state the commit is sent on: `data-files-retire-lean-staged-carry`, and its control `data-files-retire-lean-staged-carry-unchecked`, which carries the reused file unchecked and names a file the sweep deletes.
 
 ### What a query is guaranteed
 
@@ -1474,13 +1524,8 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   snapshot that resolves through a forgotten one, so no delta names a missing
   snapshot; with one timer per pass that cascade never fires, because a
   snapshot that resolves through S was replaced before S. Forgetting a retired
-  file removes it from every delta's `own`. Per-snapshot file statistics are
-  a cache kept only for snapshots that are live or hold rows: a replaced
-  snapshot keeps none, `SetFileStats` for one is dropped (the catalog skips
-  its upload), removing a snapshot's rows drops its statistics, and a record
-  that stores statistics for a snapshot it leaves neither live nor holding
-  rows (one it made live and took out again) drops them. A replaced
-  snapshot also keeps its own entries (the files only it names) without their
+  file removes it from every delta's `own`. A replaced
+  snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a
   live snapshot, so one of a replaced snapshot is rare; it reads those files'
@@ -1623,8 +1668,8 @@ day) minus a margin past the upload's, and GC deletes an unreferenced object
 once the head's `LastModified` is T_O past it, making an empty commit on an
 idle head so ages advance. It needs no head move or recheck, and no machine's
 clock. Nothing needs it today: data files use the orphan sweep under the lease,
-log objects are created by name from the commit they hold, and blobs are named
-by content. It applies to GC on a node other than the writer.
+log objects are created by name from the commit they hold, and blobs, like
+data files, are retired by the commit that drops them. It applies to GC on a node other than the writer.
 
 Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-gc-blind-commit` (an unconditional empty commit resurrects a removed object); pending removals rebuilt from a checkpoint: `retention-readers-checkpoint`, `retention-readers-remote-gc-checkpoint`, `retention-readers-checkpoint-root-omits`, `retention-readers-checkpoint-tail-only`, `retention-readers-remote-gc-keep-timestamps`; and `retention-writer-clock`, `retention-list-date`, `retention-reref-published`, `retention-readers-volatile-removals`, `retention-readers-sweep-removed`, `retention-readers-keep-timestamps`, `retention-no-age-check`, `retention-no-margin`, `retention-reuse-found`, `commits-storage-no-published-2-exhaust`.
 
@@ -1693,13 +1738,14 @@ Model: `window-storage*`.
     records/<commit>-<attempt>             # a record's payload above the spill bound
     checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
     pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
-    objects/blobs/<blake3>                 # schemas, statistics, PK index, by content hash
+    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the store, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
     dropped                                # written when the dataset is dropped; its time starts the drop's retention
     data/                                  # the data path, recorded relative to the location
       <table_id>/<write_id>_<n>.vortex     # flat per table; manifest rows store table-relative paths
       <table_id>/deletions/delete_<uuidv7>.arrow
+      <table_id>/blobs/<uuidv7>            # schema, statistics, NDV sketches, PK index, cold statistics and blooms
       <table_id>/_lookup_index/…           # lookup-index runs
 ```
 
@@ -1707,10 +1753,11 @@ Model: `window-storage*`.
   so lexical order is numeric order. A batch or checkpoint name is a commit
   number, and the commit's bytes are fixed by the time it is written, so every
   write of a name carries identical bytes. A spilled payload adds the attempt
-  id, a blob is named by its content, and a data file by a write id. Names
+  id, a blob by an id unique to its upload, and a data file by a write id. Names
   never contain instance, host, disk or source identifiers.
 - **References check their bytes.** A blob reference and a spilled payload
-  carry the object's BLAKE3 digest and length.
+  carry the object's BLAKE3 digest and length; a reader refuses bytes that do
+  not match.
 - **Data files keep their names.** They are not content-addressed: hashing a
   large file means reading it back, and the names are already unique. The
   dataset folder starts with a slug of the dataset's name, so datasets are
@@ -1739,7 +1786,7 @@ flowchart LR
     W2["spiced instance<br/>(leased writer)"]
     subgraph DEST["location: s3:// · file:// · mem://"]
         D2["data/&lt;table_id&gt;/&lt;write_id&gt;_&lt;n&gt;.vortex<br/>data/&lt;table_id&gt;/deletions/delete_&lt;uuidv7&gt;.arrow"]
-        OBJ["objects/blobs/&lt;blake3&gt;"]
+        OBJ["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;"]
         HEAD["head<br/>window, batch index, floor"]
         WAL["wal/&lt;first commit&gt;<br/>batches"]
         CK["checkpoints/&lt;commit&gt;"]

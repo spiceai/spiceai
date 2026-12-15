@@ -1393,6 +1393,8 @@ pub(crate) struct FileRecordToCommit {
     /// The encoded partition key every row of the file has; `None` when the file
     /// may hold rows of any key.
     pub(crate) partition_values: Option<Vec<String>>,
+    /// Committed as unsketched ([`WrittenFileRecord::sketch_pending`]).
+    pub(crate) sketch_pending: bool,
 }
 
 /// The listing options a snapshot scan plans with, plus the two session settings
@@ -1883,6 +1885,49 @@ struct CachedTableStatistics {
     /// COUNT(*) fold declines rather than answering from a possibly-drifted count.
     /// Defaults `false` (conservative: an uninitialized cache is not trusted exact).
     count_exact: bool,
+    /// The NDV sketches of every write since the published ones, merged with
+    /// them: what the next record publishes once a column's estimate has moved
+    /// far enough ([`crate::hll::NdvSketches::moved_from`]). `None` when the
+    /// published ones are current. They apply to any record that still holds
+    /// the sketches they extend, so a reset of `raw` keeps them; a reset whose
+    /// rows or column numbering no longer match them (an overwrite, a schema
+    /// change, another instance's record) drops them. A write they leave out
+    /// only undercounts until the next publish.
+    carried_ndv: Option<CarriedNdv>,
+    /// What the record being prepared does with the NDV sketches, kept from
+    /// [`CayenneTableProvider::prepare_table_stats_locked`] until the record is
+    /// committed ([`CayenneTableProvider::store_cached_table_statistics`]).
+    prepared_ndv: Option<PreparedNdv>,
+}
+
+/// The NDV sketches a prepared statistics record publishes, and the merged
+/// ones it leaves unpublished.
+#[derive(Debug, Clone)]
+struct PreparedNdv {
+    /// The record's `ndv_sketches`: the published bytes again when no estimate
+    /// moved far enough, else the merged sketches.
+    record: Option<Vec<u8>>,
+    /// The merged sketches when the record keeps the published bytes.
+    carried: Option<CarriedNdv>,
+    /// Keys of the data files whose rows the record's sketches hold and no
+    /// earlier record published: the record's `sketched_files`.
+    sketched: Vec<String>,
+}
+
+/// NDV sketches merged since a record published `base`, not yet published.
+#[derive(Debug, Clone, PartialEq)]
+struct CarriedNdv {
+    /// The published sketch bytes these extend. A record that holds other
+    /// bytes has replaced them, so these no longer describe it.
+    base: Vec<u8>,
+    /// `base`'s sketches merged with every write's since.
+    sketches: crate::hll::NdvSketches,
+    /// When the first of those writes was carried. A record prepared
+    /// [`crate::hll::NDV_PUBLISH_MAX_AGE`] later publishes them.
+    since: std::time::Instant,
+    /// Keys of the data files those writes wrote: the table's unsketched
+    /// files these sketches hold the rows of.
+    files: Vec<String>,
 }
 
 /// The outcome of reading a table's persisted statistics record.
@@ -9094,6 +9139,10 @@ impl CayenneTableProvider {
                 // unscaled integers would decode at the new scale (123.45 at
                 // scale 2 becomes 1.2345 at scale 4) and prune matching rows.
                 let mut stats_cache = self.table_statistics.write();
+                // Sketches are keyed by column index, and an evolved schema
+                // may number its columns otherwise: publish from `raw` again.
+                stats_cache.carried_ndv = None;
+                stats_cache.prepared_ndv = None;
                 if drop_table_stats {
                     stats_cache.raw = None;
                     stats_cache.optimizer = None;
@@ -10263,6 +10312,7 @@ impl CayenneTableProvider {
                 self.post_write_maintenance
                     .start_statistics_epoch_after_overwrite();
                 self.clear_cached_table_statistics_unlocked();
+                self.drop_carried_ndv();
             }
             self.publish_overwrite_snapshot_fenced(
                 new_snapshot_id,
@@ -12746,6 +12796,7 @@ impl CayenneTableProvider {
                 digest,
                 recorded_statistics: record.statistics,
                 partition_values: record.partition_values,
+                sketch_pending: record.sketch_pending,
             });
         }
         Ok(rows)
@@ -16304,6 +16355,8 @@ impl CayenneTableProvider {
                 optimizer: table_statistics,
                 raw: None, // will be populated on first load/persist
                 count_exact: table_statistics_count_exact,
+                carried_ndv: None,
+                prepared_ndv: None,
             })),
             table_statistics_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
             opened_at: chrono::Utc::now(),
@@ -16614,6 +16667,9 @@ impl CayenneTableProvider {
         // one. A table created now has none.
         if existed {
             provider.schedule_orphan_sweep_at_open();
+            // The distinct counts the previous instance merged in memory and
+            // never published went with it; sketch their files again.
+            provider.schedule_unsketched_files_sketch();
         }
 
         // Dropping this table's dataset deletes its folder once this process no
@@ -17308,6 +17364,7 @@ impl CayenneTableProvider {
             routing,
             max_shards,
             sorted_input,
+            marks_unsketched,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -17538,6 +17595,15 @@ impl CayenneTableProvider {
         } else {
             (stream, write_format)
         };
+        // Column stats accumulator — updated per batch during writes,
+        // and told each file the write commits as unsketched
+        let stats_accumulator = Arc::new(
+            ColumnStatsAccumulator::new(&self.table_schema()).map_err(|e| Error::Vortex {
+                operation: "derive the column statistics types from the table schema",
+                table: self.table_name().to_string(),
+                source: Box::new(e),
+            })?,
+        );
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
             // swapped in, even when its indexing falls behind.
@@ -17561,6 +17627,7 @@ impl CayenneTableProvider {
                     partition_key: self.partition_key.clone(),
                     table_name: self.table_name().to_string(),
                     unkeyed_files: std::sync::atomic::AtomicUsize::new(0),
+                    sketch: marks_unsketched.then(|| Arc::clone(&stats_accumulator)),
                 },
             ));
         }
@@ -17624,14 +17691,6 @@ impl CayenneTableProvider {
         let total_bytes_written = Arc::new(AtomicUsize::new(0));
         let total_rows_written = Arc::new(AtomicU64::new(0));
 
-        // Column stats accumulator — updated per batch during writes
-        let stats_accumulator = Arc::new(
-            ColumnStatsAccumulator::new(&self.table_schema()).map_err(|e| Error::Vortex {
-                operation: "derive the column statistics types from the table schema",
-                table: self.table_name().to_string(),
-                source: Box::new(e),
-            })?,
-        );
 
         // Log when starting S3 upload process
         if is_s3_storage {
@@ -19423,9 +19482,14 @@ impl CayenneTableProvider {
         // `distinct_count`. The cluster reporter uses this to encode an
         // effective max (`min(true_max, min + ndv)`) that survives `UnionExec`,
         // letting distributed JoinSelection size joins on sparse integer keys.
-        if let Some(blob) = stats.ndv_sketches.as_deref()
-            && let Some(sketches) = crate::hll::NdvSketches::deserialize(blob)
-        {
+        // Unreadable sketches (another build's format) leave the estimates
+        // unknown, as for a table with none.
+        let sketches = stats.ndv_sketches.as_deref().and_then(|blob| {
+            crate::hll::NdvSketches::deserialize(blob)
+                .inspect_err(|e| tracing::debug!("No distinct counts for {}: {e}", stats.table_id))
+                .ok()
+        });
+        if let Some(sketches) = sketches {
             for (idx, col) in df_stats.column_statistics.iter_mut().enumerate() {
                 if let Ok(col_idx) = u32::try_from(idx)
                     && let Some(ndv) = sketches.estimate(col_idx)
@@ -19632,6 +19696,18 @@ impl CayenneTableProvider {
         }))
     }
 
+    /// Drop the NDV sketches carried since the last publish, for a change
+    /// that replaces the rows they describe: the published sketches it leaves
+    /// can still match the bytes they extend.
+    fn drop_carried_ndv(&self) {
+        let mut cache = self.table_statistics.write();
+        cache.carried_ndv = None;
+        cache.prepared_ndv = None;
+    }
+
+    /// Clear the cached statistics record and the views derived from it. The
+    /// NDV sketches carried since the last publish stay: they apply to any
+    /// record that still holds the sketches they extend.
     fn clear_cached_table_statistics_unlocked(&self) {
         let mut cache = self.table_statistics.write();
         cache.optimizer = None;
@@ -30252,7 +30328,9 @@ impl CayenneTableProvider {
                 continue;
             };
             match placement(relative) {
-                Placement::Flat { file } | Placement::Deletion { file } => {
+                Placement::Flat { file }
+                | Placement::Deletion { file }
+                | Placement::Blob { file } => {
                     candidates.push((file, relative, meta));
                 }
                 Placement::Staging { snapshot, file }
@@ -30551,6 +30629,102 @@ impl CayenneTableProvider {
         self.spawn_orphan_sweep();
     }
 
+    /// Sketch again, in the background, the data files whose rows are in no
+    /// published NDV sketch ([`MetadataCatalog::unsketched_files`]): the
+    /// sketches the instance that wrote them merged in memory and never
+    /// published, because it stopped before a record did. Their statistics
+    /// go through the usual persist, which publishes the sketches and names
+    /// the files. Only the instance that writes the dataset does this, and
+    /// [`Self::quiesce`] waits for it.
+    fn schedule_unsketched_files_sketch(&self) {
+        if !self.data_in_object_native_location() || self.is_maintenance_closed() {
+            return;
+        }
+        let table = self.clone_for_write();
+        tokio::spawn(async move {
+            let _running = MaintenanceTickRunning::enter(&table.maintenance_ticks_running);
+            if !table.maintenance_still_admitted() || !table.table_writes.allows() {
+                return;
+            }
+            if let Err(error) = table.sketch_unsketched_files().await {
+                tracing::debug!(
+                    table = table.table_name(),
+                    %error,
+                    "Could not sketch the files whose distinct counts were not saved; the next open retries"
+                );
+            }
+        });
+    }
+
+    /// Read the table's unsketched files and persist their statistics with
+    /// the count unchanged, then publish their sketches, naming the files.
+    /// Returns how many files it read.
+    pub(crate) async fn sketch_unsketched_files(&self) -> Result<usize> {
+        let keys = self
+            .catalog
+            .unsketched_files(&self.table_metadata.table_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let invalid = |message: String| Error::Internal {
+            table: self.table_metadata.table_name.clone(),
+            message,
+        };
+        let snapshot_dir_url = Self::snapshot_dir_url(
+            self.data_root(),
+            &self.table_metadata.table_id,
+            &self.current_snapshot_id(),
+        );
+        let urls = keys
+            .iter()
+            .map(|key| {
+                ListingTableUrl::parse(format!("{snapshot_dir_url}{key}"))
+                    .map_err(|err| invalid(format!("invalid file URL for {key}: {err}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ctx = SessionContext::new_with_config_rt(
+            util::session_state::session_config().with_collect_statistics(false),
+            Arc::clone(self.context.runtime_env()),
+        );
+        // Every row the files hold, as their writers sketched them.
+        let options = Self::create_listing_options_with_positions(
+            self.context.file_format(),
+            Arc::new(ArcSwap::from_pointee(PositionBitmap::with_capacity(0))),
+        );
+        let config = ListingTableConfig::new_with_multi_paths(urls)
+            .with_listing_options(options)
+            .with_schema(self.table_schema());
+        let listing = ListingTable::try_new(config)
+            .map_err(|err| invalid(format!("failed to read unsketched files: {err}")))?;
+        let mut stream = ctx
+            .read_table(Arc::new(listing))
+            .map_err(|err| invalid(format!("failed to read unsketched files: {err}")))?
+            .execute_stream()
+            .await
+            .map_err(|err| invalid(format!("failed to read unsketched files: {err}")))?;
+        let accumulator =
+            ColumnStatsAccumulator::new(&self.table_schema()).map_err(|e| Error::Vortex {
+                operation: "derive the column statistics types from the table schema",
+                table: self.table_name().to_string(),
+                source: Box::new(e),
+            })?;
+        while let Some(batch) = stream.next().await {
+            let batch =
+                batch.map_err(|err| invalid(format!("failed to read unsketched files: {err}")))?;
+            accumulator.update(&batch);
+        }
+        let files = keys.len();
+        accumulator.record_sketched_files(keys);
+        self.persist_table_stats(&accumulator, RowCountUpdate::Unchanged)
+            .await;
+        // Below the publish threshold the persist carries them in memory
+        // again, where the next stop would lose them as the last one did.
+        self.publish_carried_ndv().await;
+        Ok(files)
+    }
+
     /// Spawn one orphan sweep with the current age floor, unless one is running.
     fn spawn_orphan_sweep(&self) {
         // Taken before the spawn so a caller that waits for the sweep after this
@@ -30689,6 +30863,9 @@ impl CayenneTableProvider {
         while self.maintenance_ticks_running.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // The drain persisted every queued write's statistics; the NDV
+        // sketches those left below the publish threshold are only in memory.
+        self.publish_carried_ndv().await;
         if !already_closed {
             tracing::debug!(
                 target: "cayenne::compaction",
@@ -33294,6 +33471,7 @@ impl CayenneTableProvider {
                 rows,
                 statistics: None,
                 partition_values: None,
+                sketch_pending: false,
             }
         };
 
@@ -33320,6 +33498,7 @@ impl CayenneTableProvider {
             digest,
             recorded_statistics: record.statistics,
             partition_values: record.partition_values,
+            sketch_pending: record.sketch_pending,
         }
     }
 
@@ -33338,10 +33517,16 @@ impl CayenneTableProvider {
         file_name: &str,
         existing: Option<&SnapshotFile>,
     ) -> FileRecordToCommit {
-        let (written_statistics, written_partition) = self
+        let (written_statistics, written_partition, sketch_pending) = self
             .uncommitted_files
             .written_record(file_name)
-            .map(|record| (record.statistics, record.partition_values))
+            .map(|record| {
+                (
+                    record.statistics,
+                    record.partition_values,
+                    record.sketch_pending,
+                )
+            })
             .unwrap_or_default();
         let written_statistics = written_statistics.filter(|_| self.records_file_statistics());
         let statistics =
@@ -33357,6 +33542,7 @@ impl CayenneTableProvider {
             rows,
             statistics,
             partition_values,
+            sketch_pending,
         }
     }
 
@@ -35192,7 +35378,11 @@ impl CayenneTableProvider {
 
             // Persist accumulated stats from the rewrite — keeps DataFusion's
             // synchronous statistics path consistent with the new snapshot.
-            self.persist_table_stats_after_snapshot_rewrite(&stats_acc, input_epoch)
+            let covered_files = manifest_listed
+                .as_ref()
+                .map(|files| files.iter().map(|(key, _)| key.clone()).collect())
+                .unwrap_or_default();
+            self.persist_table_stats_after_snapshot_rewrite(&stats_acc, input_epoch, covered_files)
                 .await;
         };
 
@@ -42840,6 +43030,10 @@ impl CayenneTableProvider {
                 .map(|s| Self::statistics_to_inexact(s.clone()));
             cache.optimizer = statistics;
             cache.raw = None;
+            // Another instance's record: its sketches may hold rows these
+            // never saw replaced.
+            cache.carried_ndv = None;
+            cache.prepared_ndv = None;
             cache.count_exact = count_exact;
         }
         let table_id = &self.table_metadata.table_id;
@@ -43513,6 +43707,7 @@ impl CayenneTableProvider {
         self.post_write_maintenance
             .start_statistics_epoch_after_overwrite();
         self.clear_cached_table_statistics_unlocked();
+        self.drop_carried_ndv();
     }
 
     /// Serve the statistics record an overwrite committed with its flip, once
@@ -43579,13 +43774,19 @@ impl CayenneTableProvider {
     /// the accumulator, and their deltas may already be folded into the count a
     /// `Set` would overwrite — recording a short count as `Exact`, which a
     /// distributed `COUNT(*)` folds, and narrowing min/max to exclude those rows.
-    /// So when either is present the min/max merge onto the existing aggregate,
-    /// which already covers them, and the count is recorded as a
-    /// [`RowCountUpdate::Estimate`].
+    /// So when either is present the rewrite reads the survivors' rows too
+    /// ([`Self::sketch_rewrite_survivors`]) and still replaces min/max and NDV,
+    /// from its input and the survivors together; the count is recorded as a
+    /// [`RowCountUpdate::Estimate`]. If the survivors cannot be read, min/max and
+    /// NDV merge onto the existing aggregate, which already covers them.
     ///
     /// A survivor's delta is persisted under the same persistence lock this takes,
     /// after its publish: one published before the check below is seen by it, and
-    /// one published after lands its delta on top of the count written here.
+    /// one published after lands its delta on top of the aggregate written here.
+    ///
+    /// `covered_files` are the keys of the files the rewrite wrote. The record
+    /// names them, and every survivor file it read, as sketched: its sketches
+    /// hold their rows, so a later open need not read them again.
     ///
     /// `input_epoch` is the statistics epoch the rewrite started when it captured
     /// its input. Every write stamped below it has its rows in `accumulator`, but
@@ -43599,6 +43800,7 @@ impl CayenneTableProvider {
         &self,
         accumulator: &ColumnStatsAccumulator,
         input_epoch: u64,
+        covered_files: Vec<String>,
     ) {
         let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
         if input_epoch < self.post_write_maintenance.counted_below_epoch() {
@@ -43612,12 +43814,114 @@ impl CayenneTableProvider {
         } else {
             RowCountUpdate::Estimate(new_rows)
         };
+        let with_survivors = if measured_every_live_row {
+            None
+        } else {
+            match self.sketch_rewrite_survivors().await {
+                Ok(survivors) => Some(survivors),
+                Err(error) => {
+                    tracing::debug!(
+                        "Merging the rewrite statistics of {} onto the existing ones, because its surviving rows could not be read: {error}",
+                        self.table_metadata.table_name
+                    );
+                    None
+                }
+            }
+        };
+        let replace_aggregate = measured_every_live_row || with_survivors.is_some();
+        let accumulator = match &with_survivors {
+            Some(survivors) => {
+                survivors.merge_from(accumulator);
+                survivors
+            }
+            None => accumulator,
+        };
+        accumulator.record_sketched_files(covered_files);
         if self
-            .persist_table_stats_locked(accumulator, num_rows_update, measured_every_live_row)
+            .persist_table_stats_locked(accumulator, num_rows_update, replace_aggregate)
             .await
         {
             self.post_write_maintenance.count_below_epoch(input_epoch);
         }
+    }
+
+    /// The rows of a full rewrite's survivors — the protected snapshots and
+    /// inline rows that landed after it captured its input — in an accumulator
+    /// that also names the survivors' files as sketched.
+    ///
+    /// The caller holds `listing_fence.write()` and the statistics persistence
+    /// lock. It reads every row the files hold, rows a delete hides included, so
+    /// min/max and NDV may only widen.
+    async fn sketch_rewrite_survivors(&self) -> Result<ColumnStatsAccumulator> {
+        let invalid = |message: String| Error::Internal {
+            table: self.table_metadata.table_name.clone(),
+            message,
+        };
+        let schema = self.table_schema();
+        let survivors = ColumnStatsAccumulator::new(&schema).map_err(|e| Error::Vortex {
+            operation: "derive the column statistics types from the table schema",
+            table: self.table_metadata.table_name.clone(),
+            source: Box::new(e),
+        })?;
+        for batch in self.read_inlined_batches_if_present().await? {
+            survivors.update(&batch);
+        }
+        let protected = self.protected_snapshots.load_full();
+        if protected.is_empty() {
+            return Ok(survivors);
+        }
+        let ctx = SessionContext::new_with_config_rt(
+            util::session_state::session_config().with_collect_statistics(false),
+            Arc::clone(self.context.runtime_env()),
+        );
+        let state = ctx.state();
+        let mut urls = Vec::new();
+        let mut keys = Vec::new();
+        for snapshot_id in protected.keys() {
+            let files = self
+                .list_snapshot_dir_files(&state, snapshot_id)
+                .await
+                .map_err(|err| invalid(format!("failed to list surviving files: {err}")))?;
+            let snapshot_dir_url = Self::snapshot_dir_url(
+                self.data_root(),
+                &self.table_metadata.table_id,
+                snapshot_id,
+            );
+            for file in files.iter() {
+                let Some(name) = file.object_meta.location.filename() else {
+                    continue;
+                };
+                urls.push(
+                    ListingTableUrl::parse(format!("{snapshot_dir_url}{name}"))
+                        .map_err(|err| invalid(format!("invalid file URL for {name}: {err}")))?,
+                );
+                keys.push(name.to_string());
+            }
+        }
+        if !urls.is_empty() {
+            let options = Self::create_listing_options_with_positions(
+                self.context.file_format(),
+                Arc::new(ArcSwap::from_pointee(PositionBitmap::with_capacity(0))),
+            );
+            let config = ListingTableConfig::new_with_multi_paths(urls)
+                .with_listing_options(options)
+                .with_schema(schema);
+            let listing = ListingTable::try_new(config)
+                .map_err(|err| invalid(format!("failed to read surviving files: {err}")))?;
+            let mut stream = ctx
+                .read_table(Arc::new(listing))
+                .map_err(|err| invalid(format!("failed to read surviving files: {err}")))?
+                .execute_stream()
+                .await
+                .map_err(|err| invalid(format!("failed to read surviving files: {err}")))?;
+            while let Some(batch) = stream.next().await {
+                let batch =
+                    batch.map_err(|err| invalid(format!("failed to read surviving files: {err}")))?;
+                survivors.update(&batch);
+            }
+        }
+        survivors.record_sketched_files(keys);
+        Ok(survivors)
     }
 
     /// Abandon a statistics update, arming the row-count taint on the way out.
@@ -43728,6 +44032,7 @@ impl CayenneTableProvider {
         let stats = TableStatistics {
             num_rows,
             num_rows_exact,
+            sketched_files: Vec::new(),
             ..baseline
         };
         if let Err(e) = self.catalog.upsert_table_statistics(&stats).await {
@@ -43849,6 +44154,20 @@ impl CayenneTableProvider {
         cache.optimizer = df_stats;
         cache.optimizer_inexact = df_stats_inexact;
         cache.count_exact = stats.num_rows_exact;
+        // The sketches this record left unpublished, if it is the record
+        // prepared last. Any other record keeps the carried ones only if it
+        // still holds the sketches they extend.
+        let prepared = cache
+            .prepared_ndv
+            .take()
+            .filter(|prepared| prepared.record == stats.ndv_sketches);
+        cache.carried_ndv = match prepared {
+            Some(prepared) => prepared.carried,
+            None => cache
+                .carried_ndv
+                .take()
+                .filter(|carried| stats.ndv_sketches.as_deref() == Some(carried.base.as_slice())),
+        };
         cache.raw = Some(stats);
     }
 
@@ -43924,17 +44243,23 @@ impl CayenneTableProvider {
             return abandon("this write's statistics blob could not be built");
         };
         let new_ndv = accumulator.to_ndv_sketches();
+        let new_files = accumulator.sketched_files();
 
         // Prefer an in-memory cached raw blob (populated by previous persist or load)
         // to avoid a catalog round-trip on every write. Only hit the catalog when
         // the cache is cold. Skipped entirely when replacing the aggregate.
+        // The sketches merged since the published ones apply to whichever
+        // record still holds those ([`Self::prepare_ndv`]); an aggregate this
+        // replaces takes none.
+        let carried_ndv = if replace_aggregate {
+            None
+        } else {
+            self.table_statistics.read().carried_ndv.clone()
+        };
         let existing_stats = if replace_aggregate {
             None
         } else {
-            let cached_raw = {
-                let guard = self.table_statistics.read();
-                guard.raw.clone()
-            };
+            let cached_raw = self.table_statistics.read().raw.clone();
             if let Some(raw) = cached_raw {
                 Some(raw)
             } else {
@@ -43977,14 +44302,25 @@ impl CayenneTableProvider {
                 }),
             None => new_blob,
         };
-        let mut merged_ndv = new_ndv;
-        if let Some(existing_ndv) = existing_stats
+        let published_ndv = existing_stats
             .as_ref()
-            .and_then(|e| e.ndv_sketches.as_deref())
-        {
-            merged_ndv.merge_serialized(existing_ndv);
-        }
-        let ndv_sketches = merged_ndv.serialize();
+            .and_then(|e| e.ndv_sketches.as_deref());
+        let prepared_ndv = Self::prepare_ndv(
+            new_ndv,
+            new_files,
+            carried_ndv,
+            published_ndv,
+            std::time::Instant::now(),
+            |e| {
+                tracing::debug!(
+                    "Republishing NDV sketches for {} without the stored ones: {e}",
+                    self.table_metadata.table_name
+                );
+            },
+        );
+        let ndv_sketches = prepared_ndv.record.clone();
+        let sketched_files = prepared_ndv.sketched.clone();
+        self.table_statistics.write().prepared_ndv = Some(prepared_ndv);
 
         // Apply the live-row-count update relative to the previous aggregate, and
         // track whether the result is still provably exact: a `Set` is
@@ -44003,7 +44339,125 @@ impl CayenneTableProvider {
             num_rows,
             ndv_sketches,
             num_rows_exact,
+            sketched_files,
         })
+    }
+
+    /// The NDV sketches a statistics record carries, given this write's
+    /// sketches, those carried since the last publish and the published ones.
+    ///
+    /// A record republishes the published bytes unchanged until some column's
+    /// merged estimate has moved by [`crate::hll::NDV_PUBLISH_CHANGE_PERCENT`]
+    /// or more from its published one (or a column has none published yet), or
+    /// the oldest carried write is [`crate::hll::NDV_PUBLISH_MAX_AGE`] old as of
+    /// `now`, so a steady write stream uploads new sketches only as its
+    /// estimates grow, not with every record; the merged sketches are carried
+    /// in memory meanwhile. Carried sketches that extend other bytes than
+    /// `published` are dropped: the record they extended has been replaced.
+    /// That relies on `HyperLogLog` merges being idempotent unions: merging a
+    /// write twice, or the published sketches into ones that already hold them,
+    /// changes nothing. A sketch whose merge is a sum or an XOR could not skip
+    /// or repeat a publish this way.
+    ///
+    /// Unreadable published sketches (another build's format) are left out
+    /// and `on_unreadable` is told; the merged sketches are then published.
+    fn prepare_ndv(
+        new_ndv: crate::hll::NdvSketches,
+        new_files: Vec<String>,
+        carried: Option<CarriedNdv>,
+        published: Option<&[u8]>,
+        now: std::time::Instant,
+        on_unreadable: impl FnOnce(&crate::hll::NdvSketchError),
+    ) -> PreparedNdv {
+        let carried = carried.filter(|carried| published == Some(carried.base.as_slice()));
+        let mut merged = new_ndv;
+        let mut files = new_files;
+        let mut since = now;
+        if let Some(carried) = carried {
+            merged.merge(&carried.sketches);
+            files.extend(carried.files);
+            since = carried.since;
+        }
+        let published_sketches = published.and_then(|bytes| {
+            crate::hll::NdvSketches::deserialize(bytes)
+                .inspect_err(|e| on_unreadable(e))
+                .ok()
+        });
+        let (Some(bytes), Some(published_sketches)) = (published, published_sketches) else {
+            return PreparedNdv {
+                record: merged.serialize(),
+                carried: None,
+                sketched: files,
+            };
+        };
+        merged.merge(&published_sketches);
+        let aged = now.saturating_duration_since(since) >= crate::hll::NDV_PUBLISH_MAX_AGE;
+        if merged == published_sketches {
+            // The published sketches already hold these files' rows.
+            PreparedNdv {
+                record: Some(bytes.to_vec()),
+                carried: None,
+                sketched: files,
+            }
+        } else if aged || merged.moved_from(&published_sketches) {
+            PreparedNdv {
+                record: merged.serialize(),
+                carried: None,
+                sketched: files,
+            }
+        } else {
+            PreparedNdv {
+                record: Some(bytes.to_vec()),
+                carried: Some(CarriedNdv {
+                    base: bytes.to_vec(),
+                    sketches: merged,
+                    since,
+                    files,
+                }),
+                sketched: Vec::new(),
+            }
+        }
+    }
+
+    /// Publish the NDV sketches this table carries, with the rest of the
+    /// statistics record as it stands, so a restart does not lose them. Does
+    /// nothing when none are carried, or while the record's count is known to
+    /// over-claim exactness (its retry writes the record, and the next write's
+    /// record takes the sketches). Best-effort: the sketches stay carried if
+    /// the record cannot be written.
+    pub(crate) async fn publish_carried_ndv(&self) {
+        let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+        let Some(carried) = self.table_statistics.read().carried_ndv.clone() else {
+            return;
+        };
+        if self.row_count_taint_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let cached = self.table_statistics.read().raw.clone();
+        let record = match cached {
+            Some(raw) => Some(raw),
+            None => match Self::read_persisted_table_statistics(&self.catalog, &self.table_metadata)
+                .await
+            {
+                PersistedTableStatistics::Present(stats) => Some(stats),
+                PersistedTableStatistics::Absent | PersistedTableStatistics::Unreadable => None,
+            },
+        };
+        let Some(mut stats) =
+            record.filter(|stats| stats.ndv_sketches.as_deref() == Some(carried.base.as_slice()))
+        else {
+            return;
+        };
+        stats.ndv_sketches = carried.sketches.serialize();
+        stats.sketched_files = carried.files;
+        if let Err(e) = self.catalog.upsert_table_statistics(&stats).await {
+            tracing::debug!(
+                "Could not publish the NDV sketches carried for {}: {e}",
+                self.table_metadata.table_name
+            );
+            return;
+        }
+        self.table_stats_recorded(stats);
     }
 
     /// Publish a statistics record that has been committed to the metastore.
@@ -53343,6 +53797,7 @@ impl CayenneTableProvider {
                             digest: None,
                             recorded_statistics: None,
                             partition_values,
+                            sketch_pending: false,
                         });
                     }
                 }
@@ -63630,6 +64085,120 @@ mod tests {
         );
     }
 
+    /// The `value` column's served min and max.
+    fn served_value_bounds(provider: &CayenneTableProvider) -> (DFPrecision<ScalarValue>, DFPrecision<ScalarValue>) {
+        let stats = provider
+            .optimizer_table_statistics()
+            .expect("the table serves statistics");
+        let column = &stats.column_statistics[1];
+        (column.min_value.clone(), column.max_value.clone())
+    }
+
+    /// A full rewrite whose re-encode a late write survives replaces the
+    /// statistics from its input and the survivor's rows, rather than merging
+    /// onto the existing record: a value only a replaced row held leaves the
+    /// bounds, and the survivor's stays in them. `late_inline` picks the
+    /// survivor: an inline row, or a protected snapshot.
+    async fn rewrite_with_a_late_write_replaces_the_bounds(table_name: &str, late_inline: bool) {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            table_name,
+            ctx.runtime_env(),
+            VortexConfig {
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                inline_max_rows: if late_inline { 1_000 } else { 0 },
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = provider.table_schema();
+        // Seed (id, value) = (0, 0), (1, 10), (2, 20), then replace id 0's row
+        // with value 500: live values are 500, 10 and 20.
+        for (id, value) in [(0_i64, 0_i64), (1, 10), (2, 20), (0, 500)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        if late_inline {
+            provider
+                .checkpoint_inlined_data()
+                .await
+                .expect("move the seed rows out of the memtable");
+        }
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("persist the seed statistics");
+        assert_eq!(
+            served_value_bounds(&provider).0.get_value(),
+            Some(&ScalarValue::Int64(Some(0))),
+            "precondition: the record still holds the replaced value 0"
+        );
+
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let provider_in_hook = provider.clone_for_write();
+            let fired = Arc::clone(&hook_fired);
+            *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    let schema = provider_in_hook.table_schema();
+                    insert_batch(&provider_in_hook, id_value_batch(schema, &[99], &[990])).await;
+                    provider_in_hook
+                        .flush_pending_maintenance()
+                        .await
+                        .expect("fold the late write's delta");
+                    fired.store(true, Ordering::SeqCst);
+                })
+            }));
+        }
+        let rewrote = provider
+            .rewrite_current_snapshot_for_compaction()
+            .await
+            .expect("full rewrite");
+        assert!(rewrote, "the rewrite must commit");
+        assert!(hook_fired.load(Ordering::SeqCst), "hook consumed");
+        if late_inline {
+            assert!(
+                provider.cached_inlined_row_count() > 0,
+                "precondition: the late row survives inline"
+            );
+        } else {
+            assert!(
+                !provider.protected_snapshots.load().is_empty(),
+                "precondition: the late snapshot survives the rewrite"
+            );
+        }
+
+        let mut live = collect_id_value_pairs(&ctx, &provider, table_name).await;
+        live.sort_unstable();
+        assert_eq!(live, vec![(0, 500), (1, 10), (2, 20), (99, 990)]);
+        let (min, max) = served_value_bounds(&provider);
+        assert_eq!(
+            min.get_value(),
+            Some(&ScalarValue::Int64(Some(10))),
+            "the replaced value 0 leaves the bounds"
+        );
+        assert_eq!(
+            max.get_value(),
+            Some(&ScalarValue::Int64(Some(990))),
+            "the late write's value stays in the bounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn rewrite_with_a_late_snapshot_replaces_the_bounds() {
+        rewrite_with_a_late_write_replaces_the_bounds("rewrite_late_snapshot_bounds", false)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn rewrite_with_a_late_inline_row_replaces_the_bounds() {
+        rewrite_with_a_late_write_replaces_the_bounds("rewrite_late_inline_bounds", true).await;
+    }
+
     /// A full rewrite that retains a protected snapshot published during its
     /// re-encode must not re-declare the count `Exact`.
     ///
@@ -65154,6 +65723,7 @@ mod tests {
             num_rows: 3,
             ndv_sketches: None,
             num_rows_exact: true,
+            sketched_files: Vec::new(),
         };
 
         let stats = CayenneTableProvider::table_statistics_to_df(&schema, &table_stats)
@@ -77665,7 +78235,7 @@ mod tests {
         // A full rewrite materializes exactly the live rows, so it — and only it —
         // may re-baseline.
         reopened
-            .persist_table_stats_after_snapshot_rewrite(&accumulator, reopened.statistics_epoch())
+            .persist_table_stats_after_snapshot_rewrite(&accumulator, reopened.statistics_epoch(), Vec::new())
             .await;
         assert!(
             reopened.table_statistics.read().count_exact,
@@ -77760,7 +78330,7 @@ mod tests {
         let accumulator = ColumnStatsAccumulator::new(&schema).expect("supported schema");
         accumulator.update(&make_listing_parity_batch(Arc::clone(&schema), 0, 16));
         provider
-            .persist_table_stats_after_snapshot_rewrite(&accumulator, provider.statistics_epoch())
+            .persist_table_stats_after_snapshot_rewrite(&accumulator, provider.statistics_epoch(), Vec::new())
             .await;
         assert!(
             provider
@@ -78007,6 +78577,7 @@ mod tests {
                 digest: None,
                 recorded_statistics: None,
                 partition_values: None,
+                sketch_pending: false,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -78187,6 +78758,7 @@ mod tests {
                     digest: None,
                     recorded_statistics: None,
                     partition_values: None,
+                    sketch_pending: false,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -78255,6 +78827,7 @@ mod tests {
                     digest: None,
                     recorded_statistics: None,
                     partition_values: None,
+                    sketch_pending: false,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -78459,6 +79032,7 @@ mod tests {
                         digest: None,
                         recorded_statistics: None,
                         partition_values: None,
+                        sketch_pending: false,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -79795,6 +80369,7 @@ mod tests {
                         digest: None,
                         recorded_statistics: None,
                         partition_values: None,
+                        sketch_pending: false,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -85422,6 +85997,7 @@ mod tests {
                         digest: None,
                         recorded_statistics: None,
                         partition_values: None,
+                        sketch_pending: false,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -85530,6 +86106,7 @@ mod tests {
                     digest: None,
                     recorded_statistics: None,
                     partition_values: None,
+                    sketch_pending: false,
                 })
                 .await
                 .expect("pin low write-range");
@@ -86394,6 +86971,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -86445,6 +87023,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         for row in [
             mk("snapA", "a0.vortex"),
@@ -105804,6 +106383,7 @@ mod tests {
 
     mod final_key_append_compaction;
     mod layered_upsert_state;
+    mod ndv_publish;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;

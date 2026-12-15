@@ -901,6 +901,10 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.get_table_statistics(table_id).await
     }
 
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        self.inner.unsketched_files(table_id).await
+    }
+
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner.clear_table_statistics(table_id).await

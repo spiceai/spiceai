@@ -109,6 +109,22 @@
 //! `orphan-deletes-directly` lets the orphan sweep delete what its writer's
 //! view does not name, with no commit, so a fenced writer unaware of the
 //! takeover deletes a file the new holder committed.
+//!
+//! In the `staged-carry` runs (on top of `retire`) the file a compaction
+//! carries is chosen before the commit is prepared, from the head as it was
+//! then (`StageCarry`), as Cayenne stages table statistics: it reuses the
+//! stored reference to bytes the state already holds (a blob such as
+//! unchanged NDV sketches) before it takes the log's state, so a commit never
+//! waits for an upload. Records can commit in between and retire the file,
+//! and the retirement sweep can delete and forget it. The writer checks the
+//! choice again against the head it commits on, and carries the file only if
+//! that head still names it; otherwise its uploads replace every live file.
+//! Only the lease holder stages: a fenced writer's commit is refused by the
+//! lease condition, so its choice would change only a refused request. A
+//! choice whose file has left the head is one state, `Gone`, whichever file it
+//! was: no file rejoins the head, so the check fails either way.
+//! Control: `carry-unchecked` carries the staged file without that check, so a
+//! commit can name a file already deleted and forgotten.
 use stateright::{Model, Property};
 
 /// Writer processes.
@@ -163,6 +179,8 @@ enum ModeFlag {
     RetiresCarried,
     SweepIgnoresIntent,
     SweepUncommitted,
+    StagedCarry,
+    CarryUnchecked,
     WholeSnapshot,
 }
 
@@ -252,6 +270,20 @@ struct Writer {
     /// once another writer's takeover has fenced it, unknown to it: the last
     /// head it could have read. The lease holder's view is the current head.
     view: u8,
+    /// In the `staged-carry` runs: the live file this process chose, from the
+    /// head as it was then, for its next compaction to carry.
+    staged: Option<Staged>,
+}
+
+/// A carry chosen before its commit ([`Writer::staged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Staged {
+    /// The chosen file.
+    File(File),
+    /// The chosen file has left the head. No file rejoins the head, so the
+    /// check at the commit fails whichever file it was: the states that
+    /// differ only in that file are merged. Only where the check is made.
+    Gone,
 }
 /// A reclamation pass in one process: the files it will forget, the
 /// generation it runs under, and whether one of its deletes failed.
@@ -405,6 +437,9 @@ pub(crate) enum Action {
     /// unnamed from its own view and retires it by a commit.
     RetireOrphan(usize, usize),
     Compact(usize),
+    /// In the `staged-carry` runs: writer `w` chooses the oldest live file of
+    /// the current head for its next compaction to carry.
+    StageCarry(usize),
     CompactCarry(usize),
     Remove(usize),
     Prepare(usize),
@@ -516,6 +551,8 @@ impl Protocol {
                 (ModeFlag::RetiresCarried, "retires-carried"),
                 (ModeFlag::SweepIgnoresIntent, "sweep-ignores-intent"),
                 (ModeFlag::SweepUncommitted, "sweep-uncommitted"),
+                (ModeFlag::StagedCarry, "staged-carry"),
+                (ModeFlag::CarryUnchecked, "carry-unchecked"),
                 (ModeFlag::WholeSnapshot, "whole-snapshot"),
             ]
             .into_iter()
@@ -760,6 +797,11 @@ impl Protocol {
                 CommitKind::Compact => {
                     self.retiring() && !writer.finished.is_empty() && !s.head.is_empty()
                 }
+                // With nothing live, a compaction whose staged file is gone
+                // replaces nothing.
+                CommitKind::CompactCarry if self.has(ModeFlag::StagedCarry) => {
+                    writer.staged.is_some() && !writer.finished.is_empty()
+                }
                 CommitKind::CompactCarry => {
                     self.retiring() && !writer.finished.is_empty() && s.head.len() >= 2
                 }
@@ -782,6 +824,16 @@ impl Protocol {
             Action::Commit(w) => self.commit_enabled(s, w, CommitKind::Append),
             Action::Compact(w) => self.commit_enabled(s, w, CommitKind::Compact),
             Action::CompactCarry(w) => self.commit_enabled(s, w, CommitKind::CompactCarry),
+            // Only the lease holder stages: a fenced writer's commit is refused
+            // by the lease condition, and with one takeover it never holds the
+            // lease again, so its choice changes only a refused request.
+            Action::StageCarry(w) => {
+                self.has(ModeFlag::StagedCarry)
+                    && writer(w).generation == Some(s.lease)
+                    && writer(w).pending.is_none()
+                    && writer(w).staged.is_none()
+                    && !s.head.is_empty()
+            }
             Action::Remove(w) => self.commit_enabled(s, w, CommitKind::Remove),
             Action::Prepare(w) => self.commit_enabled(s, w, CommitKind::Prepare),
             Action::Deliver(i) | Action::Drop(i) => i < s.net.len(),
@@ -909,6 +961,7 @@ impl Protocol {
                     | Action::Commit(_)
                     | Action::Compact(_)
                     | Action::CompactCarry(_)
+                    | Action::StageCarry(_)
                     | Action::Remove(_)
                     | Action::Prepare(_)
                     | Action::Read
@@ -950,6 +1003,17 @@ impl Protocol {
         let (carry, remove): (Vec<File>, Vec<File>) = match kind {
             CommitKind::Append => (vec![], vec![]),
             CommitKind::Compact | CommitKind::Prepare => (vec![], s.head.clone()),
+            // A staged choice is checked against the head the commit is sent
+            // on, unless a control skips the check.
+            CommitKind::CompactCarry if self.has(ModeFlag::StagedCarry) => match writer.staged? {
+                Staged::File(staged)
+                    if self.has(ModeFlag::CarryUnchecked) || s.head.contains(&staged) =>
+                {
+                    let rest = s.head.iter().filter(|f| **f != staged).copied();
+                    (vec![staged], rest.collect())
+                }
+                Staged::File(_) | Staged::Gone => (vec![], s.head.clone()),
+            },
             CommitKind::CompactCarry => (s.head[..1].to_vec(), s.head[1..].to_vec()),
             CommitKind::Remove => (vec![], s.head[..1].to_vec()),
         };
@@ -965,6 +1029,11 @@ impl Protocol {
         };
         next.attempts += 1;
         let writer = &mut next.writers[w];
+        // A staged choice is spent by the compaction that carries it; the
+        // process's other commits can land in between.
+        if kind == CommitKind::CompactCarry {
+            writer.staged = None;
+        }
         if uploads {
             writer.finished.clear();
         }
@@ -981,6 +1050,9 @@ impl Protocol {
         let base = next.head.clone();
         next.head.retain(|f| !remove.contains(f));
         insert_sorted(&mut next.head, add.iter().copied());
+        // A carried file is live already, but under the `carry-unchecked`
+        // control, which names it again whatever became of it.
+        insert_sorted(&mut next.head, carry.iter().copied());
         if !remove.is_empty() {
             insert_sorted(
                 &mut next.shared,
@@ -1108,6 +1180,7 @@ impl Model for Protocol {
             if self.retiring() {
                 a.extend([
                     Action::Compact(w),
+                    Action::StageCarry(w),
                     Action::CompactCarry(w),
                     Action::Remove(w),
                     Action::Prepare(w),
@@ -1185,6 +1258,9 @@ impl Model for Protocol {
             Action::Commit(w) => self.send(s, &mut next, w, CommitKind::Append)?,
             Action::Compact(w) => self.send(s, &mut next, w, CommitKind::Compact)?,
             Action::CompactCarry(w) => self.send(s, &mut next, w, CommitKind::CompactCarry)?,
+            Action::StageCarry(w) => {
+                next.writers[w].staged = Some(Staged::File(*s.head.first()?));
+            }
             Action::Remove(w) => self.send(s, &mut next, w, CommitKind::Remove)?,
             Action::Prepare(w) => self.send(s, &mut next, w, CommitKind::Prepare)?,
             Action::Deliver(i) => {
@@ -1516,6 +1592,15 @@ impl Model for Protocol {
                 }
             }
         }
+        if self.has(ModeFlag::StagedCarry) && !self.has(ModeFlag::CarryUnchecked) {
+            for writer in &mut next.writers {
+                if let Some(Staged::File(f)) = writer.staged
+                    && !next.head.contains(&f)
+                {
+                    writer.staged = Some(Staged::Gone);
+                }
+            }
+        }
         (next != *s).then_some(next)
     }
     fn format_action(&self, action: &Action) -> String {
@@ -1526,6 +1611,9 @@ impl Model for Protocol {
             Action::Compact(w) => format!("writer {w} sends a compaction (ReplaceFiles)"),
             Action::CompactCarry(w) => {
                 format!("writer {w} sends a compaction carrying the oldest file")
+            }
+            Action::StageCarry(w) => {
+                format!("writer {w} chooses the oldest live file for its next compaction to carry")
             }
             Action::Remove(w) => format!("writer {w} sends RemoveFiles for the oldest live file"),
             Action::Prepare(w) => format!("writer {w} sends a prepared compaction"),
@@ -1837,6 +1925,7 @@ impl Model for Protocol {
             let label = self.format_action(&action);
             let event = match action {
                 Action::StartUpload(w) => Event::on(w, label).to(lane_store).tone(Tone::Staged),
+                Action::StageCarry(w) => Event::on(w, label).to(lane_head),
                 Action::FinishUpload(i) => {
                     let w = before.puts.get(i).map_or(0, |(w, _)| *w);
                     Event::on(lane_store, label).to(w)
@@ -2294,6 +2383,7 @@ fn parse(text: &str) -> Option<Action> {
         ("Commit", &[w]) => Action::Commit(w),
         ("Compact", &[w]) => Action::Compact(w),
         ("CompactCarry", &[w]) => Action::CompactCarry(w),
+        ("StageCarry", &[w]) => Action::StageCarry(w),
         ("Remove", &[w]) => Action::Remove(w),
         ("Prepare", &[w]) => Action::Prepare(w),
         ("CommitTx", &[w]) => Action::CommitTx(w),
@@ -2342,6 +2432,9 @@ pub fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<Step>> 
         let next = protocol.next_state(&state, action.clone())?;
         let pending = |w: usize| state.writers[w].pending.as_ref().map(|(p, _)| p.attempt);
         let op = match action {
+            // Only the `staged-carry` runs choose a carry ahead of the commit,
+            // and none of their traces is replayed against the code.
+            Action::StageCarry(_) => return None,
             Action::StartUpload(w) => Op::PutSent {
                 writer: w,
                 key: next.writers[w].started.last()?.0,

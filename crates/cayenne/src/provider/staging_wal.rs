@@ -838,6 +838,7 @@ impl PreparedStagedAppend {
                         digest: None,
                         recorded_statistics: record.statistics,
                         partition_values: record.partition_values,
+                        sketch_pending: false,
                     }
                 }),
         );
@@ -858,6 +859,7 @@ impl PreparedStagedAppend {
                         digest: None,
                         recorded_statistics: record.statistics,
                         partition_values: record.partition_values,
+                        sketch_pending: false,
                     }
                 }),
         );
@@ -941,6 +943,7 @@ impl PreparedStagedAppend {
                 digest,
                 recorded_statistics: record.statistics,
                 partition_values: record.partition_values,
+                sketch_pending: false,
             });
         }
         manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
@@ -1523,7 +1526,12 @@ impl CayenneTableProvider {
                 // The prepared insert is a lazily-consumed stream of unknown
                 // size; shard across the full write concurrency (prior behavior).
                 None,
-                super::delta_encoding::WritePolicy::DELTA,
+                // This append records no statistics, so no record would clear
+                // its files from the unsketched set.
+                super::delta_encoding::WritePolicy {
+                    marks_unsketched: false,
+                    ..super::delta_encoding::WritePolicy::DELTA
+                },
             )
             .await
         {

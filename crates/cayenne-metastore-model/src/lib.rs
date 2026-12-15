@@ -3364,6 +3364,22 @@ fn additional_runs() -> Vec<Run> {
             2,
             "committed files exist",
         ),
+        // A carried file chosen before the commit is prepared, from an older
+        // head, as Cayenne stages the blobs of table statistics before it
+        // takes the log's state: the choice is checked against the head the
+        // commit is sent on. The control carries it unchecked.
+        (
+            "data-files-retire-lean-staged-carry",
+            "data-files-intent-retire-lean-staged-carry",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-lean-staged-carry-unchecked",
+            "data-files-intent-retire-lean-staged-carry-carry-unchecked",
+            2,
+            "committed files exist",
+        ),
         // Not a control: the retirement sweep's reservation check is not
         // needed for these properties (see the README).
         (

@@ -34,7 +34,11 @@ limitations under the License.
 //! which leaves the NDV a *superset* under deletes — the safe direction for join
 //! sizing (it only loosens the effective-max range). Reset on table overwrite.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Read as _;
+
+use snafu::{OptionExt as _, ResultExt as _, Snafu, ensure};
 
 /// Number of register-index bits. `m = 2^PRECISION` registers. At 12 bits that
 /// is 4096 one-byte registers (4 KiB) per column with ~1.6% standard error
@@ -42,9 +46,54 @@ use std::collections::BTreeMap;
 /// to keep the per-column metastore blob small enough to merge on every commit.
 const PRECISION: u8 = 12;
 
-/// Serialization format version for [`NdvSketches`]. Bump on any layout change so
-/// older blobs are skipped rather than misread.
-const SKETCH_FORMAT_VERSION: u8 = 1;
+/// The serialization version [`NdvSketches::serialize`] writes: the v1 header
+/// with the column records zstd-compressed. A reader dispatches on the leading
+/// version byte and refuses one it does not know, so a later sketch with
+/// another layout is a new version, never misread as this one.
+const SKETCH_FORMAT_VERSION: u8 = 2;
+/// `[version][precision][num_columns u32][(col_idx u32, registers[m])*]`, the
+/// records uncompressed. Still read: `SQLite` metastores hold sketches in it.
+const SKETCH_FORMAT_V1: u8 = 1;
+/// The zstd level of v2 records. Registers are low-entropy (most ranks fall in
+/// a few values), so a low level already gets most of the saving.
+const SKETCH_ZSTD_LEVEL: i32 = 3;
+/// Bytes before a sketch's column records: version, precision, column count.
+const SKETCH_HEADER_LEN: usize = 6;
+
+/// How far, in percent of its published estimate, a column's estimate moves
+/// before a statistics record publishes new sketches
+/// ([`NdvSketches::moved_from`]). The estimates size joins and filters to
+/// within orders of magnitude, and the estimator's own error is a few percent.
+pub const NDV_PUBLISH_CHANGE_PERCENT: u64 = 10;
+
+/// How long a statistics record keeps republishing the published sketches
+/// while newer writes' sketches wait unpublished below
+/// [`NDV_PUBLISH_CHANGE_PERCENT`]. Bounds how much of that drift a crash can
+/// lose on a table that keeps writing.
+pub const NDV_PUBLISH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Why serialized NDV sketches could not be read.
+#[derive(Debug, Snafu)]
+pub enum NdvSketchError {
+    /// Written by a build with a format this one does not know.
+    #[snafu(display("the NDV sketches use format version {version}, which this build cannot read"))]
+    UnknownVersion {
+        /// The leading version byte.
+        version: u8,
+    },
+    /// A header or payload that does not parse.
+    #[snafu(display("the NDV sketches are malformed: {reason}"))]
+    Malformed {
+        /// What does not parse.
+        reason: &'static str,
+    },
+    /// A v2 payload zstd could not decompress.
+    #[snafu(display("the NDV sketches could not be decompressed: {source}"))]
+    Decompress {
+        /// The decompression error.
+        source: std::io::Error,
+    },
+}
 
 /// A `HyperLogLog` sketch over 64-bit hashed values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +278,26 @@ impl NdvSketches {
         Some(hll.estimate())
     }
 
+    /// Whether publishing `self` in place of `published` would change what a
+    /// reader estimates: some column's estimate differs from its published one
+    /// by [`NDV_PUBLISH_CHANGE_PERCENT`] or more, or has none published.
+    #[must_use]
+    pub fn moved_from(&self, published: &Self) -> bool {
+        self.columns.iter().any(|(idx, hll)| {
+            if hll.is_empty() {
+                return false;
+            }
+            let now = hll.estimate();
+            match published.estimate(*idx) {
+                None => true,
+                Some(before) => {
+                    now.abs_diff(before).saturating_mul(100)
+                        >= before.max(1).saturating_mul(NDV_PUBLISH_CHANGE_PERCENT)
+                }
+            }
+        })
+    }
+
     /// Merge `other` into `self` (per-column register-wise max; union of columns).
     pub fn merge(&mut self, other: &Self) {
         for (idx, hll) in &other.columns {
@@ -240,7 +309,7 @@ impl NdvSketches {
     }
 
     /// Serialize to a compact blob:
-    /// `[version u8][precision u8][num_columns u32][ (col_idx u32, registers[m]) * ]`.
+    /// `[version u8 = 2][precision u8][num_columns u32][zstd((col_idx u32, registers[m]) *)]`.
     /// Empty (all-zero) columns are dropped; an all-empty set returns `None` so
     /// callers can store SQL `NULL`.
     #[must_use]
@@ -260,80 +329,124 @@ impl NdvSketches {
             return None;
         }
 
-        let mut out = Vec::with_capacity(6 + cols.len() * (4 + m));
+        let num_columns = u32::try_from(cols.len()).ok()?;
+        let mut records = Vec::with_capacity(cols.len() * (4 + m));
+        for (idx, hll) in cols {
+            records.extend_from_slice(&idx.to_le_bytes());
+            records.extend_from_slice(&hll.registers);
+        }
+        let compressed = match zstd::bulk::compress(&records, SKETCH_ZSTD_LEVEL) {
+            Ok(compressed) => compressed,
+            Err(error) => {
+                // Compressing an in-memory buffer fails only on allocation;
+                // the caller then records no sketches, so NDV is unknown
+                // rather than wrong.
+                tracing::debug!("Failed to compress NDV sketches: {error}");
+                return None;
+            }
+        };
+        let mut out = Vec::with_capacity(SKETCH_HEADER_LEN + compressed.len());
         out.push(SKETCH_FORMAT_VERSION);
         out.push(precision);
-        out.extend_from_slice(&u32::try_from(cols.len()).unwrap_or(u32::MAX).to_le_bytes());
-        for (idx, hll) in cols {
-            out.extend_from_slice(&idx.to_le_bytes());
-            out.extend_from_slice(&hll.registers);
-        }
+        out.extend_from_slice(&num_columns.to_le_bytes());
+        out.extend_from_slice(&compressed);
         Some(out)
     }
 
-    /// Parse a serialized blob's header and yield each column as
-    /// `(col_idx, register_slice)` **borrowing** `bytes` — the single zero-copy
-    /// reader shared by [`deserialize`](Self::deserialize) (which copies each
-    /// slice into an owned sketch) and [`merge_serialized`](Self::merge_serialized)
-    /// (which folds each slice in place, no allocation). Returns `None` on a
-    /// malformed header or a payload too short for `num_columns` records, so both
-    /// consumers treat a bad blob as "no columns" — one all-or-nothing validation
-    /// instead of two hand-rolled parsers.
-    fn parse_columns(bytes: &[u8]) -> Option<(u8, impl Iterator<Item = (u32, &[u8])>)> {
-        if bytes.len() < 6 || bytes[0] != SKETCH_FORMAT_VERSION {
-            return None;
-        }
-        let precision = bytes[1];
-        if precision == 0 || precision > 18 {
-            return None;
-        }
+    /// Parse a serialized blob: its precision and its column records, each
+    /// `4 + m` bytes (column index, then registers). A v1 blob's records are
+    /// borrowed from `bytes`; a v2 blob's are decompressed, reading no more
+    /// than its header's column count allows.
+    ///
+    /// # Errors
+    ///
+    /// An unknown version, a malformed header or a payload of the wrong length.
+    fn parse_records(bytes: &[u8]) -> Result<(u8, usize, Cow<'_, [u8]>), NdvSketchError> {
+        let header = bytes.get(..SKETCH_HEADER_LEN).context(MalformedSnafu {
+            reason: "shorter than its header",
+        })?;
+        let version = header[0];
+        ensure!(
+            version == SKETCH_FORMAT_V1 || version == SKETCH_FORMAT_VERSION,
+            UnknownVersionSnafu { version }
+        );
+        let precision = header[1];
+        ensure!(
+            (1..=18).contains(&precision),
+            MalformedSnafu {
+                reason: "precision out of range",
+            }
+        );
         let record = 4 + (1usize << precision);
-        let num_columns = u32::from_le_bytes(bytes[2..6].try_into().ok()?) as usize;
-        let body = bytes.get(6..)?;
-        // A body too short for all declared columns is malformed.
-        if body.len() < num_columns.checked_mul(record)? {
-            return None;
-        }
-        let columns = body.chunks_exact(record).take(num_columns).map(|rec| {
-            // rec.len() == record == 4 + m by construction, so the leading 4
-            // bytes are the column index and the rest is the register slice.
-            let idx = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-            (idx, &rec[4..])
-        });
-        Some((precision, columns))
+        let num_columns =
+            usize::try_from(u32::from_le_bytes([header[2], header[3], header[4], header[5]]))
+                .ok()
+                .context(MalformedSnafu {
+                    reason: "column count out of range",
+                })?;
+        let expected = num_columns.checked_mul(record).context(MalformedSnafu {
+            reason: "column count out of range",
+        })?;
+        let body = &bytes[SKETCH_HEADER_LEN..];
+        let records = if version == SKETCH_FORMAT_V1 {
+            Cow::Borrowed(body)
+        } else {
+            // Read at most one byte past the declared size, so a corrupt or
+            // hostile header cannot make this allocate more than the payload
+            // decompresses to, and extra output shows as a wrong length.
+            let limit = u64::try_from(expected).unwrap_or(u64::MAX).saturating_add(1);
+            let mut records = Vec::new();
+            zstd::stream::read::Decoder::new(body)
+                .context(DecompressSnafu)?
+                .take(limit)
+                .read_to_end(&mut records)
+                .context(DecompressSnafu)?;
+            Cow::Owned(records)
+        };
+        ensure!(
+            records.len() == expected,
+            MalformedSnafu {
+                reason: "payload length does not match its column count",
+            }
+        );
+        Ok((precision, record, records))
     }
 
-    /// Deserialize a blob produced by [`Self::serialize`]. Returns `None` on a
-    /// version mismatch or malformed input (callers fall back to no NDV).
-    #[must_use]
-    pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-        let (precision, columns) = Self::parse_columns(bytes)?;
-        let columns = columns
-            .map(|(idx, registers)| {
+    /// Deserialize a blob produced by [`Self::serialize`], in either version.
+    ///
+    /// # Errors
+    ///
+    /// An unknown version or malformed input; callers fall back to no NDV.
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, NdvSketchError> {
+        let (precision, record, records) = Self::parse_records(bytes)?;
+        let columns = records
+            .chunks_exact(record)
+            .map(|rec| {
                 (
-                    idx,
+                    u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
                     HyperLogLog {
                         precision,
-                        registers: registers.to_vec(),
+                        registers: rec[4..].to_vec(),
                     },
                 )
             })
             .collect();
-        Some(Self { columns })
+        Ok(Self { columns })
     }
 
     /// Merge a serialized blob into `self` in place (register-wise union),
     /// mirroring `merge_serialized_stats` for min/max.
     ///
-    /// Allocation-free: folds each column's register bytes straight from the blob
-    /// slice into the per-column accumulator, rather than materializing a
-    /// transient [`NdvSketches`] via [`deserialize`](Self::deserialize) (a fresh
-    /// 4 KiB `Vec` + `BTreeMap` node per column plus a second pass). The
+    /// Folds each column's register bytes straight from the blob's records into
+    /// the per-column accumulator: one buffer for a v2 blob's decompressed
+    /// records (none for v1), rather than materializing a transient
+    /// [`NdvSketches`] via [`deserialize`](Self::deserialize) (a fresh 4 KiB
+    /// `Vec` + `BTreeMap` node per column plus a second pass). The
     /// `ndv_cumulative_rebuild` bench measures this ~16-20x faster than
     /// deserialize-then-[`merge`](Self::merge) over many files — and this is the
     /// write-time aggregate-merge path, so the win applies on every commit.
     ///
-    /// A malformed blob is a no-op (matching `deserialize` → `None`). Per column,
+    /// An unreadable blob changes nothing and is returned as the error. Per column,
     /// this matches deserialize-then-[`merge`](Self::merge) exactly: a column
     /// already present at a matching register width is folded in place; one at a
     /// *different* width (an incompatible precision) is skipped, leaving the
@@ -341,11 +454,15 @@ impl NdvSketches {
     /// guard); a column not yet in the accumulator is adopted as-is (a union with
     /// the empty sketch is the sketch itself). Nothing is inserted for a
     /// would-be-skipped column.
-    pub fn merge_serialized(&mut self, existing_blob: &[u8]) {
-        let Some((precision, columns)) = Self::parse_columns(existing_blob) else {
-            return;
-        };
-        for (idx, src) in columns {
+    ///
+    /// # Errors
+    ///
+    /// An unknown version or malformed input, before anything is merged.
+    pub fn merge_serialized(&mut self, existing_blob: &[u8]) -> Result<(), NdvSketchError> {
+        let (precision, record, records) = Self::parse_records(existing_blob)?;
+        for rec in records.chunks_exact(record) {
+            let idx = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let src = &rec[4..];
             match self.columns.get_mut(&idx) {
                 Some(hll) if hll.registers.len() == src.len() => {
                     // Register-wise max in a single pass; `(*dst).max(*s)`
@@ -369,6 +486,7 @@ impl NdvSketches {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -499,7 +617,7 @@ mod tests {
         for v in 100_000..200_000i128 {
             s2.entry(2).add_i128(v);
         }
-        s2.merge_serialized(&blob);
+        s2.merge_serialized(&blob).expect("merge the first half");
         assert!(
             within_error(
                 s2.estimate(2).expect("col 2 estimate present"),
@@ -533,7 +651,7 @@ mod tests {
 
         // Path A: allocation-free merge_serialized (the code under test).
         let mut via_slice = base.clone();
-        via_slice.merge_serialized(&blob);
+        via_slice.merge_serialized(&blob).expect("merge");
 
         // Path B: deserialize then register-wise merge (the prior behavior).
         let mut via_deserialize = base.clone();
@@ -545,23 +663,99 @@ mod tests {
         );
     }
 
+    /// The v1 records of `sketches`, as builds before v2 wrote them and
+    /// `SQLite` metastores still hold them.
+    fn v1_blob(sketches: &NdvSketches) -> Vec<u8> {
+        let mut out = vec![SKETCH_FORMAT_V1, PRECISION];
+        let columns: Vec<_> = sketches
+            .columns
+            .iter()
+            .filter(|(_, h)| !h.is_empty())
+            .collect();
+        out.extend_from_slice(
+            &u32::try_from(columns.len())
+                .expect("few columns")
+                .to_le_bytes(),
+        );
+        for (idx, hll) in columns {
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(&hll.registers);
+        }
+        out
+    }
+
+    /// A v1 blob reads as the same sketches as the v2 blob of the same
+    /// registers, whether deserialized or merged.
     #[test]
-    fn merge_serialized_ignores_malformed_blob() {
+    fn v1_blobs_still_read() {
+        let mut s = NdvSketches::new();
+        for v in 0..50_000i128 {
+            s.entry(0).add_i128(v);
+            s.entry(4).add_bytes(format!("k{}", v % 3_000).as_bytes());
+        }
+        let v1 = v1_blob(&s);
+        assert_eq!(v1[0], 1);
+        let v2 = s.serialize().expect("non-empty");
+        assert_eq!(v2[0], 2);
+        assert_eq!(NdvSketches::deserialize(&v1).expect("v1 reads"), s);
+        assert_eq!(NdvSketches::deserialize(&v2).expect("v2 reads"), s);
+        let mut merged = NdvSketches::new();
+        merged.merge_serialized(&v1).expect("merge v1");
+        assert_eq!(merged, s);
+    }
+
+    /// v2 compresses the registers: two columns of 4,096 registers, one at
+    /// 50,000 distinct values and one at 3,000, come to well under half of
+    /// their 8,198 raw bytes.
+    #[test]
+    fn v2_is_compressed() {
+        let mut s = NdvSketches::new();
+        for v in 0..50_000i128 {
+            s.entry(0).add_i128(v);
+            s.entry(4).add_bytes(format!("k{}", v % 3_000).as_bytes());
+        }
+        let raw = v1_blob(&s).len();
+        let compressed = s.serialize().expect("non-empty").len();
+        assert_eq!(raw, 6 + 2 * (4 + 4096));
+        assert!(
+            compressed * 2 < raw,
+            "v2 is {compressed} bytes against {raw} raw"
+        );
+    }
+
+    #[test]
+    fn merge_serialized_refuses_unreadable_blobs_and_changes_nothing() {
         let mut base = NdvSketches::new();
         base.entry(1).add_i128(42);
         let before = base.clone();
-        // Too short, bad version, and truncated payload are all no-ops.
-        base.merge_serialized(&[]);
-        base.merge_serialized(&[99, 12, 0, 0, 0, 0]);
         let mut good = NdvSketches::new();
         good.entry(1).add_i128(7);
-        let mut truncated = good.serialize().expect("serialize");
+        let good = good.serialize().expect("serialize");
+        let mut truncated = good.clone();
         truncated.truncate(truncated.len() - 10);
-        base.merge_serialized(&truncated);
-        assert_eq!(
-            base, before,
-            "a malformed blob must leave the accumulator unchanged"
-        );
+        // A v2 header declaring one column over a payload that decompresses
+        // to two: refused without reading the second.
+        let mut oversized = good.clone();
+        oversized.truncate(SKETCH_HEADER_LEN);
+        let mut records = Vec::new();
+        for idx in 0..2u32 {
+            records.extend_from_slice(&idx.to_le_bytes());
+            records.extend_from_slice(&[1u8; 4096]);
+        }
+        oversized.extend(zstd::bulk::compress(&records, 3).expect("compress"));
+        for (blob, expected) in [
+            (&[][..], "malformed"),
+            (&[99, 12, 0, 0, 0, 0][..], "version 99"),
+            (&truncated[..], "decompressed"),
+            (&oversized[..], "malformed"),
+        ] {
+            let error = base
+                .merge_serialized(blob)
+                .expect_err("an unreadable blob is refused")
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(base, before, "a refused blob changes nothing");
+        }
     }
 
     #[test]
@@ -577,11 +771,11 @@ mod tests {
         // registers). merge_serialized must skip the incompatible width and leave
         // the existing sketch untouched — never insert-then-skip or wipe to NULL.
         let m = 1usize << 10;
-        let mut blob = vec![SKETCH_FORMAT_VERSION, 10u8];
+        let mut blob = vec![SKETCH_FORMAT_V1, 10u8];
         blob.extend_from_slice(&1u32.to_le_bytes()); // num_columns
         blob.extend_from_slice(&0u32.to_le_bytes()); // column index 0
         blob.resize(blob.len() + m, 7u8); // 1024 registers, rank 7
-        base.merge_serialized(&blob);
+        base.merge_serialized(&blob).expect("a well-formed blob");
         assert_eq!(
             base, before,
             "an incompatible-width column must leave the existing sketch untouched"
@@ -592,7 +786,8 @@ mod tests {
         for v in 0..300i128 {
             incoming.entry(3).add_i128(v);
         }
-        base.merge_serialized(&incoming.serialize().expect("non-empty"));
+        base.merge_serialized(&incoming.serialize().expect("non-empty"))
+            .expect("merge");
         assert!(
             base.estimate(3).is_some(),
             "an absent column should be adopted from the blob"
@@ -602,13 +797,16 @@ mod tests {
 
     #[test]
     fn deserialize_rejects_bad_input() {
-        assert!(NdvSketches::deserialize(&[]).is_none());
-        assert!(NdvSketches::deserialize(&[99, 12, 0, 0, 0, 0]).is_none()); // bad version
+        assert!(NdvSketches::deserialize(&[]).is_err());
+        assert!(matches!(
+            NdvSketches::deserialize(&[99, 12, 0, 0, 0, 0]),
+            Err(NdvSketchError::UnknownVersion { version: 99 })
+        ));
         let mut s = NdvSketches::new();
         s.entry(0).add_i128(1);
         let mut blob = s.serialize().expect("serialize non-empty sketch");
         blob.truncate(blob.len() - 10); // corrupt length
-        assert!(NdvSketches::deserialize(&blob).is_none());
+        assert!(NdvSketches::deserialize(&blob).is_err());
     }
 
     #[test]

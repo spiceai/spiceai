@@ -4511,6 +4511,7 @@ async fn a_placed_table_writes_flat_keys() {
     let table_prefix = format!("{}/{table_id}/", setup.data_prefix);
     let mut data = std::collections::BTreeSet::new();
     let mut deletions = std::collections::BTreeSet::new();
+    let mut blobs = std::collections::BTreeSet::new();
     let mut other = Vec::new();
     for key in data_objects(&setup).await {
         match key.strip_prefix(&table_prefix) {
@@ -4527,6 +4528,9 @@ async fn a_placed_table_writes_flat_keys() {
                     && name.matches('/').count() == 1 =>
             {
                 deletions.insert(name.to_string());
+            }
+            Some(name) if name.starts_with("blobs/") && name.matches('/').count() == 1 => {
+                blobs.insert(name.to_string());
             }
             _ => other.push(key),
         }
@@ -4551,6 +4555,16 @@ async fn a_placed_table_writes_flat_keys() {
                 .to_string()
         })
         .collect();
+    // The metastore's blobs (schema, statistics, NDV sketches) are stored
+    // under the table too, each named by the state, live or retired.
+    let named_blobs: std::collections::BTreeSet<String> = catalog
+        .committed_file_keys(&table_id)
+        .await
+        .expect("committed keys")
+        .expect("settled state")
+        .into_iter()
+        .filter(|key| key.starts_with("blobs/"))
+        .collect();
     assert_eq!(
         (
             other,
@@ -4558,6 +4572,7 @@ async fn a_placed_table_writes_flat_keys() {
             deletions.len(),
             named == data,
             named_deletions == deletions,
+            !blobs.is_empty() && named_blobs == blobs,
             count_and_sum(&ctx, "flat").await,
         ),
         (
@@ -4566,9 +4581,10 @@ async fn a_placed_table_writes_flat_keys() {
             1,
             true,
             true,
+            true,
             (1900, expected_sum(1, 2000) - expected_sum(100, 199)),
         ),
-        "no object outside the table's flat keys; data {data:?} vs manifest {named:?}, deletion vectors {deletions:?} vs committed {named_deletions:?}"
+        "no object outside the table's flat keys; data {data:?} vs manifest {named:?}, deletion vectors {deletions:?} vs committed {named_deletions:?}, blobs {blobs:?} vs committed {named_blobs:?}"
     );
 }
 
@@ -5108,7 +5124,6 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         .expect("data prefix")
         .to_string();
     let head = format!("{log}/head");
-    let blobs = format!("{log}/objects/blobs/");
     let hold_next_commit = || {
         let head = head.clone();
         setup
@@ -5123,6 +5138,8 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
     .await;
     table.flush_pending_maintenance().await.expect("flush");
     let table_id = catalog.get_table("orders").await.expect("table").table_id;
+    // The table's blobs, each created once under its directory.
+    let blobs = format!("{}/{table_id}/blobs/", setup.data_prefix);
     let recorded = catalog
         .get_table_statistics(&table_id)
         .await
@@ -5162,7 +5179,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
     let (overwrite, update, first) = if update_first {
         let prefix = blobs.clone();
         setup.faults.arm(
-            Op::Put,
+            Op::Create,
             move |path| path.as_ref().starts_with(prefix.as_str()),
             Fault::Hold,
         );
@@ -5320,7 +5337,9 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         .expect("data prefix")
         .to_string();
     let head = format!("{log}/head");
-    let blobs = format!("{log}/objects/blobs/");
+    let table_id = table.metadata().table_id.clone();
+    // The table's blobs, each created once under its directory.
+    let blobs = format!("{}/{table_id}/blobs/", setup.data_prefix);
     run(
         &ctx,
         "INSERT INTO refreshed SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
@@ -5344,7 +5363,7 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
     let blob_puts: Vec<usize> = requests
         .iter()
         .enumerate()
-        .filter(|(_, request)| request.op == Op::Put && request.path.as_ref().starts_with(&blobs))
+        .filter(|(_, request)| request.op == Op::Create && request.path.as_ref().starts_with(&blobs))
         .map(|(position, _)| position)
         .collect();
     assert_eq!(
@@ -5356,11 +5375,6 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         !blob_puts.is_empty() && blob_puts.iter().all(|put| *put < commits[0]),
         "the statistics blobs are stored before the commit: blob PUTs at {blob_puts:?}, commit at {commits:?}"
     );
-    let table_id = catalog
-        .get_table("refreshed")
-        .await
-        .expect("table")
-        .table_id;
     let stored = catalog
         .get_table_statistics(&table_id)
         .await
@@ -5372,3 +5386,157 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         (10, expected_sum(1, 10))
     );
 }
+
+/// The NDV sketches the table's statistics record publishes.
+async fn published_ndv(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> Vec<u8> {
+    catalog
+        .get_table_statistics(table_id)
+        .await
+        .expect("read the statistics")
+        .and_then(|stats| stats.ndv_sketches)
+        .expect("the record has NDV sketches")
+}
+
+/// A full compaction re-sketches every row it rewrites, so its statistics
+/// record publishes them and names every file it wrote as sketched: the files
+/// a carried write left unsketched, and that the compaction replaced, are not
+/// read again at the next open.
+#[tokio::test]
+async fn a_full_compaction_publishes_and_sketches_every_file_it_writes() {
+    let (_setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    let first = published_ndv(&catalog, &table_id).await;
+    // 6% more distinct values: below the publish threshold, so carried.
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        published_ndv(&catalog, &table_id).await,
+        first,
+        "precondition: the second write's sketches are carried, not published"
+    );
+    assert!(
+        !catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read")
+            .is_empty(),
+        "precondition: the second write's files are unsketched"
+    );
+
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "the full compaction commits"
+    );
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        catalog.unsketched_files(&table_id).await.expect("read"),
+        Vec::<String>::new(),
+        "the compaction's record names every file it wrote"
+    );
+    let estimate = |bytes: &[u8]| {
+        cayenne::hll::NdvSketches::deserialize(bytes)
+            .expect("the sketches read")
+            .estimate(0)
+            .expect("the id column has a sketch")
+    };
+    let (before, after) = (
+        estimate(&first),
+        estimate(&published_ndv(&catalog, &table_id).await),
+    );
+    assert!(
+        after > before,
+        "the published estimate holds the second write's ids: {before} before, {after} after"
+    );
+    table.quiesce().await;
+}
+
+/// A write whose distinct counts moved too little to publish is carried in
+/// memory, and its files stay unsketched in the metastore; an instance that
+/// stops without publishing them (a crash: no quiesce) loses the carried
+/// counts, and the writer that opens the table next sketches those files
+/// again and publishes them.
+#[tokio::test]
+async fn distinct_counts_a_stopped_writer_did_not_publish_are_sketched_again_at_open() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        catalog.unsketched_files(&table_id).await.expect("read"),
+        Vec::<String>::new(),
+        "the published record named the first write's files"
+    );
+    let first = published_ndv(&catalog, &table_id).await;
+
+    // 6% more distinct values: below the publish threshold, so carried.
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        published_ndv(&catalog, &table_id).await,
+        first,
+        "precondition: the second write's sketches are carried, not published"
+    );
+    let unsketched = catalog.unsketched_files(&table_id).await.expect("read");
+    assert!(
+        !unsketched.is_empty(),
+        "the second write's files are unsketched until a record names them"
+    );
+
+    // Stop without quiescing, then open from the store alone.
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let reopened: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&setup.store).await);
+    let ctx = SessionContext::new();
+    let table = builder(&setup, Arc::clone(&reopened), &ctx)
+        .open("events")
+        .await
+        .expect("reopen the table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reopened
+        .unsketched_files(&table_id)
+        .await
+        .expect("read")
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the open sketches the unsketched files {unsketched:?} again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let after = published_ndv(&reopened, &table_id).await;
+    let estimate = |bytes: &[u8]| {
+        cayenne::hll::NdvSketches::deserialize(bytes)
+            .expect("the sketches read")
+            .estimate(0)
+            .expect("the id column has a sketch")
+    };
+    let (before, after) = (estimate(&first), estimate(&after));
+    assert!(
+        after > before,
+        "the published estimate holds the second write's ids: {before} before, {after} after"
+    );
+    table.quiesce().await;
+}
+
+

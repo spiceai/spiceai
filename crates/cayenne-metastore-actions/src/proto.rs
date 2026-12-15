@@ -18,29 +18,61 @@ limitations under the License.
 //!
 //! A record is the list of typed actions one metastore transaction committed.
 //! Large values (schemas, statistics, PK-index blobs, bloom filters) are
-//! immutable objects that an action names by BLAKE3 digest and length; small
-//! inline payloads (the inline tier's Arrow IPC rows) travel in the record.
+//! immutable objects under their table's directory that an action names by key,
+//! BLAKE3 digest and length; small inline payloads (the inline tier's Arrow IPC
+//! rows) travel in the record.
 //!
 //! Protocol rules from the design: no map fields (sorted repeated entries), no
 //! floating point, and a field whose zero differs from "absent" is `optional`.
 
-/// A reference to an immutable object: its BLAKE3 digest and its length.
+/// A reference to an immutable object: its BLAKE3 digest, its length, and its
+/// key under its table's directory.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Message)]
 pub struct ObjRef {
     #[prost(bytes = "vec", tag = "1")]
     pub digest: Vec<u8>,
     #[prost(uint64, tag = "2")]
     pub len: u64,
+    /// The object's key relative to its table's directory, fresh for each
+    /// upload, so no two references share an object and the table's live keys
+    /// ([`crate::TableState::live_keys`]) hold it until a record drops the
+    /// reference and retires it. Empty for an object named by its digest
+    /// under the log's `objects/blobs/`, which nothing reclaims, and for the
+    /// empty object [`Self::of`] `&[]` stands for.
+    #[prost(string, tag = "3")]
+    pub name: String,
 }
 
 impl ObjRef {
-    /// The reference for `bytes`.
+    /// The reference for `bytes`, named by their digest.
     #[must_use]
     pub fn of(bytes: &[u8]) -> Self {
         Self {
             digest: blake3::hash(bytes).as_bytes().to_vec(),
             len: bytes.len() as u64,
+            name: String::new(),
         }
+    }
+
+    /// The reference for `bytes` stored under the table-relative key `name`.
+    #[must_use]
+    pub fn named(bytes: &[u8], name: String) -> Self {
+        Self {
+            name,
+            ..Self::of(bytes)
+        }
+    }
+
+    /// Whether the object holds exactly `bytes`, wherever it is stored.
+    #[must_use]
+    pub fn holds(&self, bytes: &[u8]) -> bool {
+        self.len == bytes.len() as u64 && self.digest == blake3::hash(bytes).as_bytes()
+    }
+
+    /// The object's table-relative key, when it is stored under its table.
+    #[must_use]
+    pub fn key(&self) -> Option<&str> {
+        (!self.name.is_empty()).then_some(self.name.as_str())
     }
 }
 
@@ -70,6 +102,12 @@ pub struct FileEntry {
     /// as holding any partition and never skips it on these values.
     #[prost(message, optional, tag = "8")]
     pub partition: Option<PartitionValues>,
+    /// Set by the writer of a new file whose rows are in no published NDV
+    /// sketch yet: applying the entry adds its key to the table's unsketched
+    /// files ([`crate::state::TableState::unsketched`]). Never stored with the
+    /// entry; a checkpoint sets it on the entries whose keys are unsketched.
+    #[prost(bool, tag = "9")]
+    pub sketch_pending: bool,
 }
 
 /// The values of a data file's partition fields.
@@ -118,8 +156,8 @@ pub struct SetPartitionSpec {
 /// A data file's footer statistics as its writer recorded them.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct RecordedStats {
-    /// The statistics in the encoding a `FileStat` blob holds, with no deletion
-    /// applied, laid out as the table schema `schema` identifies.
+    /// The statistics in Cayenne's persisted file-statistics encoding, with no
+    /// deletion applied, laid out as the table schema `schema` identifies.
     #[prost(bytes = "bytes", tag = "1")]
     pub blob: prost::bytes::Bytes,
     /// The identity of that schema; a scan of another schema does not use them.
@@ -167,21 +205,6 @@ pub struct ColdEntry {
     pub stats: Option<ObjRef>,
     #[prost(message, optional, tag = "7")]
     pub bloom: Option<ObjRef>,
-}
-
-/// Per-file footer statistics (`cayenne_snapshot_file_statistics`).
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct FileStat {
-    #[prost(string, tag = "1")]
-    pub snapshot_id: String,
-    #[prost(string, tag = "2")]
-    pub path: String,
-    #[prost(int64, tag = "3")]
-    pub size: i64,
-    #[prost(int64, tag = "4")]
-    pub rows: i64,
-    #[prost(message, optional, tag = "5")]
-    pub blob: Option<ObjRef>,
 }
 
 /// A primary key and a sequence number.
@@ -366,14 +389,6 @@ pub struct SeqRangeException {
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct SetFileStats {
-    #[prost(string, tag = "1")]
-    pub table_id: String,
-    #[prost(message, optional, tag = "2")]
-    pub stat: Option<FileStat>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct SetGroup {
     #[prost(string, tag = "1")]
     pub table_id: String,
@@ -429,6 +444,10 @@ pub struct SetTableStats {
     pub ndv: Option<ObjRef>,
     #[prost(bool, tag = "5")]
     pub exact: bool,
+    /// Keys of the data files whose rows `ndv` now holds: applying the
+    /// record removes them from the table's unsketched files.
+    #[prost(string, repeated, tag = "6")]
+    pub sketched: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -674,7 +693,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -698,10 +717,10 @@ pub mod action {
         AddFiles(super::AddFiles),
         #[prost(message, tag = "8")]
         RemoveFiles(super::RemoveBySnapshot),
-        #[prost(message, tag = "9")]
-        SetFileStats(super::SetFileStats),
-        #[prost(message, tag = "10")]
-        RemoveFileStats(super::RemoveBySnapshot),
+        // Tags 9 and 10 held per-file statistics saved by scans in earlier
+        // builds; a data file's statistics are recorded with its entry
+        // (`FileEntry::stats`). A record with them decodes with no kind and is
+        // refused.
         #[prost(message, tag = "11")]
         SetGroup(super::SetGroup),
         #[prost(message, tag = "12")]
@@ -788,6 +807,11 @@ pub mod action {
         /// does not know this action refuses the record rather than miss files.
         #[prost(message, tag = "46")]
         AddFilesFrom(super::SnapshotDelta),
+        /// Data files whose rows are in no published NDV sketch. A new file's
+        /// entry marks it (`FileEntry::sketch_pending`) without this action;
+        /// only a checkpoint states the unsketched set with it.
+        #[prost(message, tag = "47")]
+        MarkUnsketched(super::FileKeys),
     }
 }
 
@@ -824,10 +848,7 @@ impl Action {
             Kind::SetCurrentSnapshot(a) => &a.table_id,
             Kind::AdvanceSeq(a) => &a.table_id,
             Kind::AddFiles(a) => &a.table_id,
-            Kind::RemoveFiles(a) | Kind::RemoveFileStats(a) | Kind::ForgetSnapshots(a) => {
-                &a.table_id
-            }
-            Kind::SetFileStats(a) => &a.table_id,
+            Kind::RemoveFiles(a) | Kind::ForgetSnapshots(a) => &a.table_id,
             Kind::SetGroup(a) => &a.table_id,
             Kind::RemoveGroups(a) => &a.table_id,
             Kind::AddDeleteFiles(a) => &a.table_id,
@@ -845,7 +866,7 @@ impl Action {
             Kind::ClearInsertRecords(a) => &a.table_id,
             Kind::AddPartition(a) => &a.table_id,
             Kind::Unconverted(a) => &a.table_id,
-            Kind::RetireFiles(a) | Kind::ForgetRetired(a) => &a.table_id,
+            Kind::RetireFiles(a) | Kind::ForgetRetired(a) | Kind::MarkUnsketched(a) => &a.table_id,
             Kind::SetPartitionSpec(a) => &a.table_id,
             Kind::SetSnapshotDelta(a) | Kind::AddFilesFrom(a) => &a.table_id,
             Kind::AdvanceSourcePosition(_) | Kind::Prepare(_) | Kind::Resolve(_) => return None,
@@ -867,8 +888,6 @@ impl Action {
                 Kind::AdvanceSeq(_) => "AdvanceSeq",
                 Kind::AddFiles(_) => "AddFiles",
                 Kind::RemoveFiles(_) => "RemoveFiles",
-                Kind::SetFileStats(_) => "SetFileStats",
-                Kind::RemoveFileStats(_) => "RemoveFileStats",
                 Kind::SetGroup(_) => "SetGroup",
                 Kind::RemoveGroups(_) => "RemoveGroups",
                 Kind::AddDeleteFiles(_) => "AddDeleteFiles",
@@ -903,6 +922,7 @@ impl Action {
                 Kind::SetSnapshotDelta(_) => "SetSnapshotDelta",
                 Kind::ForgetSnapshots(_) => "ForgetSnapshots",
                 Kind::AddFilesFrom(_) => "AddFilesFrom",
+                Kind::MarkUnsketched(_) => "MarkUnsketched",
             },
         }
     }

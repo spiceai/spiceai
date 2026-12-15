@@ -51,6 +51,10 @@ pub(super) struct StateSlot {
     /// for the state by it, since the recovery holds the state across storage
     /// requests that may hang.
     pub(super) reading_back: Mutex<Option<(Stop, String, std::time::Duration)>>,
+    /// Blobs uploaded without the state, which a commit is still to name: the
+    /// orphan sweep counts them as named ([`super::domain::BlobHolds`]). Kept
+    /// here, not in the state, so a reload of the state keeps them.
+    pub(super) held_blobs: Arc<super::domain::BlobHolds>,
     /// Runs in [`Self::published`] between its reservation check and its load,
     /// so a test can take a reservation there.
     #[cfg(test)]
@@ -329,6 +333,7 @@ mod tests {
         let before = reader();
         let resolved = reader();
         let slot = StateSlot {
+            held_blobs: Arc::default(),
             inner: Mutex::new(None),
             available: Notify::new(),
             reserved: AtomicBool::new(false),

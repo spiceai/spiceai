@@ -200,6 +200,13 @@ pub(crate) struct WritePolicy {
     /// (see `CayenneTableProvider::sorted_file_order`). A delta write sorts its
     /// own input and needs no declaration.
     pub(crate) sorted_input: bool,
+    /// The write's files hold rows no published NDV sketch holds, and its
+    /// caller records its statistics: each file is committed as unsketched and
+    /// named in the statistics accumulator, so the record that publishes the
+    /// sketches clears it ([`crate::metadata::TableStatistics::sketched_files`]).
+    /// A rewrite of rows already sketched marks nothing; the metastore marks
+    /// its files when it replaces unsketched ones.
+    pub(crate) marks_unsketched: bool,
 }
 
 /// How a sharded write assigns its input to the shard encoders.
@@ -223,6 +230,7 @@ impl WritePolicy {
         routing: ShardRouting::Key,
         max_shards: None,
         sorted_input: false,
+        marks_unsketched: true,
     };
 
     /// A load into an empty table, routed in whole batches. It writes the
@@ -232,6 +240,8 @@ impl WritePolicy {
     /// it is visible.
     pub(crate) const BULK_LOAD: Self = Self {
         routing: ShardRouting::WholeBatch,
+        // New rows, whose statistics the load records.
+        marks_unsketched: true,
         ..Self::MAINTENANCE
     };
 
@@ -244,6 +254,7 @@ impl WritePolicy {
         routing: ShardRouting::Key,
         max_shards: None,
         sorted_input: false,
+        marks_unsketched: false,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -255,6 +266,7 @@ impl WritePolicy {
         routing: ShardRouting::Key,
         max_shards: None,
         sorted_input: false,
+        marks_unsketched: false,
     };
 
     /// This policy, for a stream already in the table's configured sort order.
