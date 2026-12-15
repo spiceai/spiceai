@@ -1093,15 +1093,19 @@ fn checkpoint_inlined_pressure_has_cached_fast_path() {
          SQLite and 10-50 ms on network catalogs — even though the in-process \
          atomic counter is accurate within a single Cayenne writer."
     );
+    let limits = extract_fn_body(TABLE_SRC, "inline_flush_limits")
+        .expect("inline_flush_limits function not found in table.rs");
     assert!(
         fast_path.contains("inline_checkpoint_safe_skip_rows(")
-            && fast_path.contains("inline_flush_max_rows()")
-            && fast_path.contains("inline_flush_max_segments()")
-            && fast_path.contains("inline_flush_max_bytes()"),
+            && fast_path.contains("self.inline_flush_limits()")
+            && limits.contains("inline_flush_max_rows()")
+            && limits.contains("inline_flush_max_segments()")
+            && limits.contains("inline_flush_max_bytes()"),
         "inline_corpus_provably_under_caps must derive its bound from the \
-         configured inline flush row, segment and byte limits via \
-         `inline_checkpoint_safe_skip_rows`. A bare numeric literal decouples \
-         the fast path from the limits and risks silent drift."
+         configured inline flush row, segment and byte limits (read by \
+         `inline_flush_limits`) via `inline_checkpoint_safe_skip_rows`. A bare \
+         numeric literal decouples the fast path from the limits and risks \
+         silent drift."
     );
 
     // Both places that read the corpus stats — the pass's check before it
