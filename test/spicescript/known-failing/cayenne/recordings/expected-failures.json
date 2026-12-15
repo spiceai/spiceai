@@ -1400,7 +1400,8 @@
       "key": "assert-log: {\"lacks\":\"Dataset 't2' \\\\(cayenne\\\\) is not in the shared state location yet\"}",
       "kind": "other",
       "signature": "1 log problem in <path>",
-      "group": "cayenne"
+      "group": "cayenne",
+      "may-pass": true
     }
   ],
   "object-native-data-file-damage": [
@@ -1439,9 +1440,30 @@
     {
       "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"20000\\\"\", actual: \"\\\"19890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"20000\\\\\"\", actual: \"\\\\\"19[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"50000\\\"\", actual: \"\\\"49890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"50000\\\\\"\", actual: \"\\\\\"49[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
       "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"extra_rows\", row_number: 1, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9]\\\\\"\"",
       "group": "cayenne",
       "may-pass": true
     },
@@ -1451,6 +1473,7 @@
       "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"extra_rows\", row_number: 1, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9]\\\\\"\"",
       "group": "cayenne",
       "may-pass": true
     },
@@ -1469,6 +1492,24 @@
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(*) - count(DISTINCT id) <= 1 AS at_most_one_extra FROM orders",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"at_most_one_extra\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(*) - count(DISTINCT id) <= 1 AS at_most_one_extra FROM lines",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"at_most_one_extra\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
+      "group": "cayenne",
+      "may-pass": true
     }
   ]
 }

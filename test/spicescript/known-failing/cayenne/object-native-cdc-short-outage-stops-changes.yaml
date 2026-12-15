@@ -3,14 +3,17 @@
 # leaves the replication slot, and it doesn't rejoin: the instance renews its
 # writer lease and keeps serving the dataset, but applies no later change from
 # the source until spiced restarts. The outage often also leaves a key with
-# two rows (#17341). After a 60 s outage the dataset does rejoin
+# two rows (#17341), and rarely loses loaded keys the source still holds
+# until a restart (#17520). After a 60 s outage the dataset does rejoin
 # (object-native-cdc-location-outage-duplicate-key.yaml).
 #
 # Every key is updated at most once (37 and 41 are coprime with the table
 # sizes, and the run is far shorter than either), so each row has at most two
 # legal versions, which the source's final row determines. The checks of those
-# versions, of lost rows, and of gaps have no ledger entry: while the changes
-# are stuck, only rows the source has not yet delivered may differ.
+# versions and of gaps have no ledger entry: while the changes are stuck, only
+# rows the source has not yet delivered may differ. The ledger lets the
+# timing-dependent checks pass, and bounds what they may show: under 1,000
+# lost loaded keys (#17520) and under 10 extra rows (#17341).
 name: object-native-cdc-short-outage-stops-changes
 duration: 189s
 description: >
@@ -121,9 +124,9 @@ steps:
 
   # Every row is the source's row for its key, or, for a loaded key the
   # source shows updated, the one version before that update (a NULL is
-  # neither). No loaded key
-  # is lost, and the inserts applied so far have no gap: changes arrive in
-  # order, so what is missing is only what came after the first failed write.
+  # neither). No loaded key is lost (rarely fails, #17520), and the inserts
+  # applied so far have no gap: changes arrive in order, so what is missing
+  # is only what came after the first failed write.
   - query: >-
       SELECT count(*) AS illegal_rows FROM orders o LEFT JOIN orders_source s ON o.id = s.id
       WHERE s.id IS NULL OR ((o.amount = s.amount AND o.status = s.status)
@@ -168,8 +171,9 @@ steps:
     eventually: 60s
 
   # A restart applies every change the source holds: no source row is
-  # missing, every row is still legal, and each dataset holds at most one row
-  # beyond one per key, the duplicate #17341 can leave.
+  # missing (including keys #17520 lost), and every row is still legal. Each
+  # dataset holds at most one row beyond one per key; #17341 sometimes leaves
+  # more.
   - stop: {}
   - start: {}
   - query: >-
