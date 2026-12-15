@@ -176,7 +176,9 @@ jobs:
           CARGO_INCREMENTAL: 0
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: |
-          set -uo pipefail
+          # Actions runs this with `bash -e`; turn errexit off so a failed
+          # attempt reaches the checks below instead of ending the step.
+          set +e -uo pipefail
           for attempt in 1 2 3; do
             log="${RUNNER_TEMP}/chdb-lane-attempt-${attempt}.log"
             cargo test --locked -p cayenne --features result-correctness-chdb \
