@@ -120,19 +120,20 @@ steps:
   - stop-background: changes
 
   # Every row is the source's row for its key, or, for a loaded key the
-  # source shows updated, the one version before that update. No loaded key
+  # source shows updated, the one version before that update (a NULL is
+  # neither). No loaded key
   # is lost, and the inserts applied so far have no gap: changes arrive in
   # order, so what is missing is only what came after the first failed write.
   - query: >-
       SELECT count(*) AS illegal_rows FROM orders o LEFT JOIN orders_source s ON o.id = s.id
-      WHERE s.id IS NULL OR NOT ((o.amount = s.amount AND o.status = s.status)
-        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1))
+      WHERE s.id IS NULL OR ((o.amount = s.amount AND o.status = s.status)
+        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1)) IS NOT TRUE
     expect: { rows: [[0]] }
     eventually: 30s
   - query: >-
       SELECT count(*) AS illegal_rows FROM lines o LEFT JOIN lines_source s ON o.id = s.id
-      WHERE s.id IS NULL OR NOT ((o.order_id = s.order_id AND o.qty = s.qty)
-        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1))
+      WHERE s.id IS NULL OR ((o.order_id = s.order_id AND o.qty = s.qty)
+        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE
     expect: { rows: [[0]] }
     eventually: 30s
   - query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000
@@ -167,8 +168,8 @@ steps:
     eventually: 60s
 
   # A restart applies every change the source holds: no source row is
-  # missing, and every row is still legal. A duplicated key, if any, survives
-  # the restart (#17341).
+  # missing, every row is still legal, and a key duplicated before the restart
+  # (#17341) is still the only one.
   - stop: {}
   - start: {}
   - query: >-
@@ -181,13 +182,19 @@ steps:
     eventually: 60s
   - query: >-
       SELECT count(*) AS illegal_rows FROM orders o LEFT JOIN orders_source s ON o.id = s.id
-      WHERE s.id IS NULL OR NOT ((o.amount = s.amount AND o.status = s.status)
-        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1))
+      WHERE s.id IS NULL OR ((o.amount = s.amount AND o.status = s.status)
+        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1)) IS NOT TRUE
     expect: { rows: [[0]] }
     eventually: 30s
   - query: >-
       SELECT count(*) AS illegal_rows FROM lines o LEFT JOIN lines_source s ON o.id = s.id
-      WHERE s.id IS NULL OR NOT ((o.order_id = s.order_id AND o.qty = s.qty)
-        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1))
+      WHERE s.id IS NULL OR ((o.order_id = s.order_id AND o.qty = s.qty)
+        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE
     expect: { rows: [[0]] }
+    eventually: 30s
+  - query: SELECT count(*) - count(DISTINCT id) <= 1 AS at_most_one_extra FROM orders
+    expect: { rows: [[true]] }
+    eventually: 30s
+  - query: SELECT count(*) - count(DISTINCT id) <= 1 AS at_most_one_extra FROM lines
+    expect: { rows: [[true]] }
     eventually: 30s
