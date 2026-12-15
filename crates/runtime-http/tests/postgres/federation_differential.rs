@@ -474,7 +474,7 @@ async fn federated_and_accelerated_postgres_answers_match_postgres() -> Result<(
 
     test_request_context()
         .scope(async {
-            let (port, container) = test_database().await?;
+            let (port, container) = common::test_database().await?;
             let dir = tempfile::tempdir()?;
             let client = common::connect(u16::try_from(port)?).await?;
             for statement in SEED {
@@ -582,16 +582,4 @@ async fn federated_and_accelerated_postgres_answers_match_postgres() -> Result<(
             Ok(())
         })
         .await
-}
-
-/// Use an explicitly supplied disposable database on `POSTGRES_TEST_PORT`, or
-/// start a container. The external database must accept the test credentials.
-async fn test_database() -> Result<(usize, Option<crate::docker::RunningContainer>), anyhow::Error>
-{
-    if let Ok(port) = std::env::var("POSTGRES_TEST_PORT") {
-        return Ok((usize::from(port.parse::<u16>()?), None));
-    }
-    let container = common::start_postgres_docker_container().await?;
-    let port = usize::from(container.host_port(5432)?);
-    Ok((port, Some(container)))
 }

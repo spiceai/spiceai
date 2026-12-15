@@ -34,7 +34,9 @@ pub struct CachedAggregationResult {
     pub records: Arc<Vec<RecordBatch>>,
     pub primary_keys: Vec<String>,
     pub data_columns: Vec<String>,
-    pub matches: HashMap<String, Vec<String>>,
+    /// Each searched column and the result columns derived from it, in the order a result
+    /// lists them.
+    pub matches: Vec<(String, Vec<String>)>,
     /// [`Interned`] for the same reason as [`crate::CachedQueryResult::schema`]:
     /// it can only have come from the pool, so it is shared and the weigher's
     /// decision not to charge for it holds however this struct is built.
@@ -52,7 +54,7 @@ impl CachedAggregationResult {
         records: Vec<RecordBatch>,
         primary_keys: Vec<String>,
         data_columns: Vec<String>,
-        matches: HashMap<String, Vec<String>>,
+        matches: Vec<(String, Vec<String>)>,
         schema: SchemaRef,
     ) -> Self {
         Self {
@@ -203,7 +205,7 @@ mod tests {
             vec![sliced],
             vec!["id".to_string()],
             vec!["payload".to_string()],
-            HashMap::new(),
+            Vec::new(),
             schema,
         );
 
@@ -243,7 +245,7 @@ mod tests {
                     Vec::new(),
                     primary_keys,
                     Vec::new(),
-                    HashMap::new(),
+                    Vec::new(),
                     schema,
                 ),
             )])),

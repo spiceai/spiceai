@@ -1,5 +1,5 @@
 name: object-native-caching-disabled
-duration: 9s
+duration: 11s
 description: >
   Two instances run one Spicepod against one state location with
   `runtime.params.cayenne_vnext` enabled. A `refresh_mode: caching` dataset is
@@ -83,9 +83,16 @@ steps:
     only: a
   - source-query: { api: count /v1/items }
     expect: { rows: [['1']] }
-  # Asked again, each answers from its own entry.
-  - query: SELECT content FROM cached WHERE request_path = '/items'
-    expect: { rows: [['{"k":"items","v":1}']] }
+  # Asked again by several clients at once while the entries may still be
+  # landing, each instance answers from its own entry and asks its origin
+  # nothing more, including for a repeat whose read was planned before its
+  # entry landed.
+  - load:
+      queries:
+        - sql: SELECT content FROM cached WHERE request_path = '/items'
+          expect: { rows: [['{"k":"items","v":1}']] }
+      clients: 8
+      duration: 2s
   - source-query: { api: count /v1/items }
     expect: { rows: [['1']] }
   # The population is the instance's own: none of it is in the shared location.

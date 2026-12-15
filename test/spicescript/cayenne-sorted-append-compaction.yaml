@@ -1,0 +1,149 @@
+name: cayenne-sorted-append-compaction
+duration: 93s
+description: >
+  An append-only Cayenne table with `cayenne_sort_columns` and no primary key,
+  holding far more rows than the dedicated compaction memory pool: background
+  compaction commits, rather than failing every pass with the scan out of
+  memory while sorts hold the whole pool. Every answer matches PostgreSQL, and
+  an ORDER BY on the sort columns merges the sorted files instead of sorting
+  them, for that table and for one a full refresh replaces; a keyed full
+  refresh that repeats keys still loads.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-sorted-append-compaction
+  runtime:
+    # 20% of this (the default `cayenne_compaction_memory_fraction`) is the
+    # compaction pool: about 102 MiB, against about 2 GiB of rows.
+    query: { memory_limit: 512MiB }
+    # Enough partitions that a rewrite sorting its input plans several
+    # spilling sorts, which then hold the whole pool between them.
+    cpu: { cores: 8 }
+  datasets:
+    - from: postgres:public.audit_log
+      name: audit_log
+      params: ${sources.src.params}
+      time_column: emitted_at
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_check_interval: 1s
+        params:
+          cayenne_sort_columns: tenant_id,emitted_at,id
+          cayenne_cdc_durability: file
+          cayenne_inline_max_rows: '0'
+          cayenne_compaction_background_interval_ms: '2000'
+          cayenne_compaction_trigger_files: '4'
+
+    # A full refresh replaces the table in one sorted write, whose files must
+    # carry the order too.
+    - from: postgres:public.audit_log
+      name: audit_log_full
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        params:
+          cayenne_sort_columns: tenant_id,emitted_at,id
+          cayenne_inline_max_rows: '0'
+
+    # A keyed table whose full refresh repeats keys: the replace folds the
+    # superseded copies out of the files it wrote, and the rows a fold keeps
+    # are not in order, so it must not write them as a sorted run.
+    - from: postgres:public.keyed_events
+      name: keyed_events
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: id
+        on_conflict: { id: upsert }
+        params:
+          cayenne_sort_columns: tenant_id,id
+          cayenne_deletion_mode: key
+          cayenne_inline_max_rows: '0'
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  # About 2M rows of ~270 bytes: several times the compaction pool, so a sort
+  # of the table cannot hold it in memory.
+  - source-exec:
+      src: |
+        CREATE TABLE audit_log (tenant_id text NOT NULL, emitted_at timestamptz NOT NULL, id bigint NOT NULL, action text, payload text);
+        INSERT INTO audit_log
+        SELECT 'tenant-' || lpad((i * 7919 % 64)::text, 3, '0'),
+               TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 millisecond',
+               i,
+               (ARRAY['read', 'write', 'delete', 'login'])[1 + i % 4],
+               repeat(md5(i::text), 7)
+        FROM generate_series(1::bigint, 2000000) i;
+        CREATE TABLE keyed_events (id bigint NOT NULL, tenant_id text NOT NULL, payload text);
+        INSERT INTO keyed_events
+        SELECT i % 1500000, 'tenant-' || lpad((i * 7919 % 64)::text, 3, '0'), repeat(md5(i::text), 7)
+        FROM generate_series(1::bigint, 2000000) i;
+  - start: {}
+  # One row per key, the last copy the source returned: the source reads the
+  # freshly written table in insert order, so the copy stored last.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM keyed_events
+    expect: { rows: [['1500000', '1500000']] }
+  - query: SELECT id, tenant_id, payload FROM keyed_events WHERE id < 20000
+    oracle-sql: SELECT DISTINCT ON (id) id, tenant_id, payload FROM keyed_events WHERE id < 20000 ORDER BY id, ctid DESC
+  - query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT tenant_id) AS tenants FROM audit_log
+    eventually: 300s
+  - query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT tenant_id) AS tenants FROM audit_log_full
+    oracle-sql: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT tenant_id) AS tenants FROM audit_log
+    eventually: 300s
+  # Every row, in order (a LIMIT past the row count compares the order).
+  - query: SELECT tenant_id, emitted_at, id FROM audit_log_full ORDER BY tenant_id, emitted_at, id LIMIT 3000000
+    oracle-sql: SELECT tenant_id, emitted_at, id FROM audit_log ORDER BY tenant_id, emitted_at, id LIMIT 3000000
+  # Its files do not overlap, so the scan may read them in one ordered
+  # partition: the order is advertised, and nothing sorts.
+  - explain: SELECT tenant_id, emitted_at, id FROM audit_log_full ORDER BY tenant_id, emitted_at, id
+    contains: ['output_ordering=[tenant_id@0 ASC NULLS LAST, emitted_at@1 ASC NULLS LAST, id@2 ASC NULLS LAST]']
+    omits: ['SortExec: expr=']
+
+  # Appends across every tenant, until a full compaction commits.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: audit_log, outcome: committed }
+      above: 0
+      timeout: 180s
+      drive:
+        src: |
+          INSERT INTO audit_log
+          SELECT 'tenant-' || lpad((i * 7919 % 64)::text, 3, '0'),
+                 TIMESTAMPTZ '2100-01-02 00:00Z' + i * INTERVAL '1 millisecond',
+                 i,
+                 'append',
+                 repeat(md5(i::text), 7)
+          FROM generate_series(9000000::bigint + ${round} * 1000, 9000999::bigint + ${round} * 1000) i
+        every: 3s
+        rounds: 60
+  - assert-log: { lacks: ['Out of query memory', 'Failed to allocate additional'] }
+
+  # Every row exactly once, after compaction.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(id) AS s, min(emitted_at) AS lo, max(emitted_at) AS hi FROM audit_log
+    eventually: 60s
+  - query: SELECT tenant_id, count(*) AS n, sum(id) AS s FROM audit_log GROUP BY tenant_id
+  # Every row in order, the appended runs merged into the compacted ones
+  # (a LIMIT past the row count compares the order).
+  - query: SELECT tenant_id, emitted_at, id FROM audit_log ORDER BY tenant_id, emitted_at, id LIMIT 3000000
+  - query: SELECT tenant_id, emitted_at, id FROM audit_log WHERE tenant_id = 'tenant-017' ORDER BY tenant_id, emitted_at, id LIMIT 3000000
+
+  # The sorted files are merged, not sorted again.
+  - explain: SELECT tenant_id, emitted_at, id FROM audit_log ORDER BY tenant_id, emitted_at, id
+    contains: [SortPreservingMergeExec]
+    omits: ['SortExec: expr=']

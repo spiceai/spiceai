@@ -16,8 +16,8 @@
 //! fixtures, standalone engines, SQLLancer corpus, reports).
 //!
 //! Standalone engines (`standalone_engines`) are out-of-Spice oracles
-//! (`duckdb` / `rusqlite` / chDB). Spice accelerators under test are Cayenne
-//! here and DuckDB/SQLite accelerators in `runtime`’s `result_correctness` test.
+//! (`duckdb` / `rusqlite` / chDB). The Spice accelerator under test is Cayenne,
+//! here and in `runtime-http`’s `result_correctness` test.
 //!
 //! Not used by Criterion `vs_duckdb_*` / `vs_chdb_*` performance benches.
 //! See `tests/correctness/README.md`.

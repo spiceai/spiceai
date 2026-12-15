@@ -71,7 +71,7 @@ impl HeadLogConfig {
     }
 
     /// M: the largest encoded head content outside the window's record bytes.
-    /// Fixed fields at their widest, one window envelope for each of the K + 1
+    /// Fixed fields at their widest, every feature this version writes, one window envelope for each of the K + 1
     /// records a full batch and its successor can hold, and the batch index at
     /// `max_listed_batches` entries.
     #[must_use]
@@ -79,7 +79,9 @@ impl HeadLogConfig {
         let field = |payload: usize| 1 + payload;
         let fixed = field(5) // format: uint32
             + field(varint_len(INCARNATION_BYTES) + INCARNATION_BYTES)
-            + 3 * field(MAX_VARINT_BYTES); // commit, floor, lease
+            + 3 * field(MAX_VARINT_BYTES) // commit, floor, lease
+            + field(1 + 32) // floor_checkpoint: a BLAKE3 digest
+            + field(varint_len(super::PAGED_CHECKPOINTS.len()) + super::PAGED_CHECKPOINTS.len());
         // WindowRecord { encoded } inside the head's repeated field 5.
         let inner = 1 + varint_len(self.max_record_bytes) + self.max_record_bytes;
         let envelope = 1 + varint_len(inner) + (inner - self.max_record_bytes);
@@ -113,6 +115,14 @@ pub struct Head {
     pub floor: u64,
     #[prost(uint64, tag = "8")]
     pub lease: u64,
+    /// The BLAKE3 digest of the floor's checkpoint object, or empty for a
+    /// floor published before heads carried it. A checkpoint is created only
+    /// if absent, which holds only while it exists: once a collection deletes
+    /// it, a fenced writer's delayed upload can create it again with other
+    /// bytes. A collector and a reader trust a checkpoint only if it matches
+    /// the digest the head published with its floor.
+    #[prost(bytes = "vec", tag = "9")]
+    pub floor_checkpoint: Vec<u8>,
 }
 
 /// Original record bytes. Sealers copy these without re-encoding the record.
@@ -168,6 +178,26 @@ pub(super) struct Checkpoint {
     /// reads the same time for a given checkpoint, so its bytes are fixed.
     #[prost(uint64, repeated, tag = "5")]
     pub seen_ms: Vec<u64>,
+    /// The root as pages, in order: the root is their concatenation, and
+    /// `root` is then empty. Only a head listing `paged-checkpoints` in its
+    /// features names a checkpoint with pages.
+    #[prost(message, repeated, tag = "6")]
+    pub pages: Vec<Page>,
+}
+
+/// A page of a checkpoint's root, stored at `pages/<at>-<blake3 hex>` by the
+/// checkpoint at `at` that first listed it, and verified by its length and
+/// digest. A later checkpoint lists it again, without writing it, only while
+/// its floor checkpoint lists it: an object merely found present may be one a
+/// collector is deleting.
+#[derive(Clone, PartialEq, Message)]
+pub struct Page {
+    #[prost(bytes = "vec", tag = "1")]
+    pub digest: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub len: u64,
+    #[prost(uint64, tag = "3")]
+    pub at: u64,
 }
 
 /// A group commit payload containing the original caller payloads in queue order.
@@ -184,7 +214,12 @@ impl Head {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        if self.format != 1 || !self.features.is_empty() {
+        if self.format != 1
+            || self
+                .features
+                .iter()
+                .any(|feature| feature != super::PAGED_CHECKPOINTS)
+        {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),
             });

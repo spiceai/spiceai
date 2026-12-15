@@ -378,11 +378,42 @@ impl MaintenanceOutcome {
 
 /// Record how one compaction pass ended.
 pub(crate) fn track_compaction(table: &str, kind: CompactionKind, outcome: CompactionOutcome) {
+    #[cfg(test)]
+    recorded_compactions::record(table, kind, outcome);
     telemetry::cayenne::track_compaction_outcome(&[
         KeyValue::new("table", table.to_string()),
         KeyValue::new("kind", kind.as_str()),
         KeyValue::new("outcome", outcome.as_str()),
     ]);
+}
+
+/// Every compaction outcome this test process recorded, by table, so a test
+/// reads the outcomes of its own table's passes.
+#[cfg(test)]
+pub(crate) mod recorded_compactions {
+    use super::{CompactionKind, CompactionOutcome};
+
+    static RECORDED: parking_lot::Mutex<Vec<(String, CompactionKind, CompactionOutcome)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn record(table: &str, kind: CompactionKind, outcome: CompactionOutcome) {
+        RECORDED.lock().push((table.to_string(), kind, outcome));
+    }
+
+    /// Removes and returns the outcomes recorded for `table`, oldest first.
+    pub(crate) fn take(table: &str) -> Vec<(CompactionKind, CompactionOutcome)> {
+        let mut recorded = RECORDED.lock();
+        let mut taken = Vec::new();
+        recorded.retain(|(name, kind, outcome)| {
+            if name == table {
+                taken.push((*kind, *outcome));
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
 }
 
 /// Record which threshold asked for a compaction pass.

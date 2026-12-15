@@ -271,7 +271,9 @@ pub fn validate_sql_query_read_only(
         LogicalPlan::Ddl(ddl) => Err(caller.refusal(&format!("DDL operation '{}' is", ddl.name()))),
         LogicalPlan::Dml(dml) => Err(caller.refusal(&match caller {
             // Today's wording names the plan node, which a read-only key's callers match on.
-            ReadOnlyCaller::Principal => format!("{} operations are", dml.name()),
+            ReadOnlyCaller::Principal | ReadOnlyCaller::ReadOnlyKey => {
+                format!("{} operations are", dml.name())
+            }
             ReadOnlyCaller::Anonymous => format!("{} operations are", sql_statement_of(&dml.op)),
         })),
         LogicalPlan::Copy(_) => Err(caller.refusal("COPY operations are")),
@@ -302,8 +304,13 @@ const ANONYMOUS_READ_ONLY_MARKER: &str = "not allowed for a request without cred
 /// Whom a read-only query is read-only for, which decides how a refused operation is explained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadOnlyCaller {
-    /// A principal without write access, or a query that is read-only for another reason.
+    /// Any other principal, or the runtime's own work: one that may write, running a query
+    /// that is read-only for another reason (generated SQL, a peer's read), or one without
+    /// write access that is not an API key.
     Principal,
+    /// A request authenticated with an API key that does not allow writes (a
+    /// `runtime.auth.api-key.keys` entry without `:rw`).
+    ReadOnlyKey,
     /// A request without credentials that reached Spice over the network or through a proxy,
     /// which is served read-only.
     Anonymous,
@@ -311,18 +318,25 @@ pub enum ReadOnlyCaller {
 
 impl ReadOnlyCaller {
     /// The caller of `context`: a request from a client that carries no principal is
-    /// anonymous; the runtime's own work is not.
+    /// anonymous; the runtime's own work is not. A request whose API key does not allow writes
+    /// is a read-only key's.
     #[must_use]
     pub fn of(context: &runtime_request_context::RequestContext) -> Self {
-        if runtime_auth::AuthRequestContext::auth_principal(context).is_none()
-            && !matches!(
+        match runtime_auth::AuthRequestContext::auth_principal(context) {
+            None if !matches!(
                 context.protocol(),
                 runtime_request_context::Protocol::Internal
-            )
-        {
-            Self::Anonymous
-        } else {
-            Self::Principal
+            ) =>
+            {
+                Self::Anonymous
+            }
+            Some(principal)
+                if runtime_auth::is_api_key(principal.as_ref())
+                    && !runtime_auth::principal_has_write_access(principal) =>
+            {
+                Self::ReadOnlyKey
+            }
+            _ => Self::Principal,
         }
     }
 
@@ -333,6 +347,10 @@ impl ReadOnlyCaller {
             Self::Principal => {
                 DataFusionError::Plan(format!("{subject} not allowed in read-only SQL context."))
             }
+            Self::ReadOnlyKey => DataFusionError::Plan(format!(
+                "{subject} not allowed in read-only SQL context: the request uses a read-only API key. {}",
+                runtime_auth::HOW_TO_WRITE_WITH_A_KEY,
+            )),
             Self::Anonymous => DataFusionError::Plan(format!(
                 "{subject} {ANONYMOUS_READ_ONLY_MARKER}, which this runtime serves read-only {}. {}",
                 runtime_auth::anonymous::READ_ONLY_BECAUSE,
@@ -374,7 +392,9 @@ fn validate_no_code_executing_functions(
                                 "Function '{function_name}' requires a read-write API key and is"
                             )
                         }
-                        ReadOnlyCaller::Anonymous => format!("Function '{function_name}' is"),
+                        ReadOnlyCaller::ReadOnlyKey | ReadOnlyCaller::Anonymous => {
+                            format!("Function '{function_name}' is")
+                        }
                     }));
                 }
             }
@@ -1155,7 +1175,8 @@ mod tests {
     }
 
     /// A request without credentials is told which statement was refused, why, and how to get
-    /// write access; a read-only key keeps today's wording, which names the plan node.
+    /// write access. A read-only key's refusal keeps the plan node's name, which its callers
+    /// match on, and adds why and how to get write access.
     #[tokio::test]
     async fn read_only_refusals_name_the_statement_for_a_request_without_credentials() {
         let df = create_test_datafusion();
@@ -1187,8 +1208,18 @@ mod tests {
                 ),
                 "{sql}"
             );
-            let err = validate_sql_query_read_only(&plan, ReadOnlyCaller::Principal)
+            let err = validate_sql_query_read_only(&plan, ReadOnlyCaller::ReadOnlyKey)
                 .expect_err("a write is refused to a read-only key");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Error during planning: {} operations are not allowed in read-only SQL context: the request uses a read-only API key. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth",
+                    dml.name()
+                ),
+                "{sql}"
+            );
+            let err = validate_sql_query_read_only(&plan, ReadOnlyCaller::Principal)
+                .expect_err("a write is refused in a query that is read-only for another reason");
             assert_eq!(
                 err.to_string(),
                 format!(
@@ -1237,6 +1268,12 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Error during planning: Function 'code_exec_test_fn' requires a read-write API key and is not allowed in read-only SQL context."
+        );
+        let err = validate_sql_query_read_only(&plan, ReadOnlyCaller::ReadOnlyKey)
+            .expect_err("code-executing functions must be rejected for a read-only key");
+        assert_eq!(
+            err.to_string(),
+            "Error during planning: Function 'code_exec_test_fn' is not allowed in read-only SQL context: the request uses a read-only API key. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth"
         );
     }
 
