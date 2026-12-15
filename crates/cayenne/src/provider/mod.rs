@@ -126,6 +126,7 @@ pub(crate) mod query_admission;
 pub(crate) mod retention;
 pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
+pub(crate) mod scan_cache_store;
 pub(crate) mod scan_file_statistics;
 #[cfg(test)]
 mod seq_shift_bench;
@@ -201,6 +202,7 @@ pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
     QueryObservations, deregister_query_observations, global_qph, record_global_query,
     record_query_latency, register_query_observations, set_cpu_burstable, set_global_memory_budget,
+    set_scan_cache_budget,
 };
 pub use write_budget::{
     EncodeBudgetSnapshot, cap_global_encode_concurrency, encode_budget_snapshot,

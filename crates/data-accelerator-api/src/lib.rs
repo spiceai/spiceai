@@ -590,6 +590,9 @@ pub struct EngineBudgets {
     pub query_admission: Option<(Arc<tokio::sync::Semaphore>, usize)>,
     pub memory_budget: u64,
     pub pk_keyset_budget_bytes: u64,
+    /// Bytes the engine's scan caches may hold together, carved from the memory
+    /// the runtime keeps outside its pools.
+    pub scan_cache_budget_bytes: u64,
     pub mem_tier_budget_bytes: Option<u64>,
     pub query_memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     pub query_memory_pool_bytes: u64,

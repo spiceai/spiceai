@@ -1010,7 +1010,9 @@ mod disk_cache_metrics_tests {
 /// The predicate cache and the per-file aggregate cache of every Cayenne
 /// table: what scans and writes did with them, and the memory they hold.
 fn register_scan_cache_metrics(meter: &opentelemetry::metrics::Meter) {
-    use cayenne::file_aggregate_cache::{FileAggregateCacheStats, process_stats as aggregate_stats};
+    use cayenne::file_aggregate_cache::{
+        FileAggregateCacheStats, process_stats as aggregate_stats,
+    };
     use cayenne::predicate_cache::{PredicateCacheStats, process_stats as predicate_stats};
     use opentelemetry::KeyValue;
 
@@ -1019,6 +1021,7 @@ fn register_scan_cache_metrics(meter: &opentelemetry::metrics::Meter) {
         ("hit", |s| s.hits),
         ("fill", |s| s.fills),
         ("fill_declined", |s| s.fills_declined),
+        ("fill_skipped_empty", |s| s.fills_skipped_empty),
         ("file_decided", |s| s.files_decided),
         ("insert", |s| s.inserts),
         ("write_fill", |s| s.write_fills),
@@ -1038,7 +1041,7 @@ fn register_scan_cache_metrics(meter: &opentelemetry::metrics::Meter) {
     let _ = meter
         .u64_observable_counter("cayenne_predicate_cache_operations")
         .with_description(
-            "Predicate cache operations across every Cayenne table: file opens answered from an entry (hit), whole-file evaluations run to fill one (fill) and those that gave no answer (fill_declined), file opens that left a conjunct out of their filter (file_decided), entries kept (insert), entries a write filled (write_fill), and entries evicted to make room (eviction).",
+            "Predicate cache operations across every Cayenne table: conjuncts a file open took from an entry (hit), whole-file evaluations run to fill one (fill), those that gave no answer (fill_declined) and those not run because the file open's other conjuncts left no row (fill_skipped_empty), file opens that left a conjunct out of their filter (file_decided), entries kept (insert), entries a write filled (write_fill), and entries evicted to make room (eviction).",
         )
         .with_callback(|obs| {
             let stats = predicate_stats();
@@ -5074,6 +5077,17 @@ impl DataAccelerator for CayenneAccelerator {
             tracing::info!(target: "runtime::datafusion",
                 memory_budget,
                 "Cayenne dynamic-tuning memory budget active (cgroup-aware)"
+            );
+        }
+
+        // Bound the predicate and per-file aggregate caches by the share of the
+        // runtime's headroom it carved for them.
+        let scan_cache_budget_bytes = budgets.scan_cache_budget_bytes;
+        cayenne::set_scan_cache_budget(scan_cache_budget_bytes);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                scan_cache_budget_bytes,
+                "Cayenne scan cache budget active (predicate positions and per-file aggregate states)"
             );
         }
 

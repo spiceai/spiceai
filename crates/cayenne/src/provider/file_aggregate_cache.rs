@@ -83,8 +83,9 @@ limitations under the License.
 //!
 //! # Memory
 //!
-//! Entries live in one process-wide store bounded by [`BUDGET_BYTES`] and
-//! evicted least recently used first, across all tables. A file whose state
+//! Entries live in one process-wide [`Store`] and are evicted least recently
+//! used first, across all tables. The runtime sizes the store from the memory
+//! it keeps outside its pools (see [`set_budget`]). A file whose state
 //! exceeds [`MAX_ENTRY_BYTES`] is not kept, and its plan shape stops being
 //! cached: a high-cardinality grouping gains little from a cache. Entries of
 //! retired files are the first evicted (see [`FileAggregateCache::retire`] for
@@ -92,7 +93,7 @@ limitations under the License.
 //! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
 //! its shapes, forgetting those of the least recently run shapes first.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,8 +106,11 @@ use datafusion_physical_expr::{PhysicalExprRef, PhysicalSortExpr};
 use object_store::path::Path;
 use parking_lot::Mutex;
 
-/// Bytes of cached aggregate states every table together may hold.
-pub(crate) const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+use super::scan_cache_store::{Store, StoreKey};
+
+/// Bytes of cached aggregate states every table together may hold until the
+/// runtime sets the budget (see [`set_budget`]).
+const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bytes one file's state may take and still be kept.
 pub(crate) const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -116,11 +120,14 @@ pub(crate) const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 /// batches a partial aggregate emits may hold more than their rows need.
 const MAX_FILL_BUFFER_BYTES: usize = 4 * MAX_ENTRY_BYTES;
 
-/// Bytes an entry costs beyond its batches: its key and bookkeeping.
-const ENTRY_OVERHEAD_BYTES: usize = 256;
+/// Bytes an entry costs beyond its batches' buffers: its key, the store's index
+/// and recency entries, and the batch and array structures. Measured as
+/// resident bytes per entry over 200,000 entries (glibc malloc): 1,086 for a
+/// one-row, one-column state.
+const ENTRY_OVERHEAD_BYTES: usize = 1_086;
 
 /// Distinct plan shapes a table remembers having run, for admission.
-const MAX_TRACKED_SHAPES: usize = 256;
+const MAX_TRACKED_SHAPES: usize = 4096;
 
 /// Runs of a plan shape before its files are cached.
 const ADMIT_AFTER_RUNS: u32 = 2;
@@ -130,7 +137,13 @@ const ADMIT_AFTER_RUNS: u32 = 2;
 const MAX_UNPROVABLE_FILES: usize = 16 * 1024;
 
 /// Process-wide store of cached states.
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BUDGET_BYTES)));
+static STORE: LazyLock<Mutex<Store<EntryKey, Arc<[RecordBatch]>>>> =
+    LazyLock::new(|| Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)));
+
+/// Bounds the store by `bytes`, evicting what no longer fits.
+pub(crate) fn set_budget(bytes: usize) {
+    STORE.lock().resize(bytes);
+}
 
 /// Distinguishes the entries of one [`FileAggregateCache`] (one table) from
 /// another's in the shared store.
@@ -252,116 +265,13 @@ pub(crate) struct EntryKey {
     shape: Arc<ShapeKey>,
 }
 
-struct StoreEntry {
-    batches: Arc<[RecordBatch]>,
-    bytes: usize,
-    last_used: u64,
-}
-
-/// Where a store's clock starts. Uses count up from here; a retired entry takes
-/// a tick below every other (see [`Store::demote`]), counting down from here.
-const CLOCK_START: u64 = 1 << 62;
-
-/// Cached states under a byte budget, evicted least recently used first.
-struct Store {
-    budget: usize,
-    bytes: usize,
-    clock: u64,
-    /// The tick the last demoted entry took; every use's tick is above it.
-    front: u64,
-    entries: HashMap<EntryKey, StoreEntry>,
-    /// `last_used` → key, oldest first.
-    recency: BTreeMap<u64, EntryKey>,
-    evictions: u64,
-}
-
-impl Store {
-    fn new(budget: usize) -> Self {
-        Self {
-            budget,
-            bytes: 0,
-            clock: CLOCK_START,
-            front: CLOCK_START,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            evictions: 0,
-        }
+impl StoreKey for EntryKey {
+    fn table(&self) -> u64 {
+        self.cache
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-
-    fn get(&mut self, key: &EntryKey) -> Option<Arc<[RecordBatch]>> {
-        let now = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        self.recency.remove(&entry.last_used);
-        entry.last_used = now;
-        self.recency.insert(now, key.clone());
-        Some(Arc::clone(&entry.batches))
-    }
-
-    /// Keeps `batches` under `key`, evicting the least recently used entries to
-    /// make room. Returns whether it was kept: an entry larger than the whole
-    /// budget is not.
-    fn insert(&mut self, key: EntryKey, batches: Arc<[RecordBatch]>, bytes: usize) -> bool {
-        if bytes > self.budget {
-            return false;
-        }
-        self.remove(&key);
-        while self.bytes + bytes > self.budget {
-            let Some((_, oldest)) = self.recency.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.bytes -= evicted.bytes;
-                self.evictions += 1;
-            }
-        }
-        let now = self.tick();
-        self.recency.insert(now, key.clone());
-        self.entries.insert(
-            key,
-            StoreEntry {
-                batches,
-                bytes,
-                last_used: now,
-            },
-        );
-        self.bytes += bytes;
-        true
-    }
-
-    fn remove(&mut self, key: &EntryKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.recency.remove(&entry.last_used);
-            self.bytes -= entry.bytes;
-        }
-    }
-
-    /// Makes `key` the next entry evicted, ahead of every entry not demoted;
-    /// a later use moves it back like any other.
-    fn demote(&mut self, key: &EntryKey) {
-        let Some(entry) = self.entries.get_mut(key) else {
-            return;
-        };
-        self.recency.remove(&entry.last_used);
-        self.front -= 1;
-        entry.last_used = self.front;
-        self.recency.insert(self.front, key.clone());
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&EntryKey) -> bool) {
-        let dropped: Vec<EntryKey> = self
-            .entries
-            .keys()
-            .filter(|key| !keep(key))
-            .cloned()
-            .collect();
-        for key in &dropped {
-            self.remove(key);
-        }
+    fn file(&self) -> &Arc<str> {
+        &self.name
     }
 }
 
@@ -637,10 +547,10 @@ pub fn process_stats() -> FileAggregateCacheStats {
         oversized: load(&TOTALS.oversized),
         fresh_files: load(&TOTALS.fresh_files),
         shapes_forgotten: load(&TOTALS.shapes_forgotten),
-        evictions: store.evictions,
-        entries: store.entries.len() as u64,
-        bytes: store.bytes as u64,
-        budget_bytes: store.budget as u64,
+        evictions: store.evictions(),
+        entries: store.len() as u64,
+        bytes: store.bytes() as u64,
+        budget_bytes: store.budget() as u64,
     }
 }
 
@@ -648,7 +558,7 @@ pub fn process_stats() -> FileAggregateCacheStats {
 /// fills, and its entries in the process-wide store.
 pub(crate) struct FileAggregateCache {
     id: u64,
-    store: &'static Mutex<Store>,
+    store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>>,
     seen: Mutex<SeenShapes>,
     /// Entries a run is computing now. Another run that needs one of them
     /// reads the file itself rather than waiting.
@@ -678,8 +588,7 @@ impl Default for FileAggregateCache {
 
 impl Drop for FileAggregateCache {
     fn drop(&mut self) {
-        let id = self.id;
-        self.store.lock().retain(|key| key.cache != id);
+        self.store.lock().drop_table(self.id);
     }
 }
 
@@ -715,28 +624,15 @@ impl FileAggregateCache {
         if names.is_empty() {
             return;
         }
-        let id = self.id;
-        let mut store = self.store.lock();
-        let retired: Vec<EntryKey> = store
-            .entries
-            .keys()
-            .filter(|key| key.cache == id && names.contains(key.name.as_ref()))
-            .cloned()
-            .collect();
-        for key in &retired {
-            store.demote(key);
-        }
+        self.store.lock().demote_files(self.id, &names);
     }
 
     /// Every entry of this table as `(file name, file size)`, sorted.
     pub(crate) fn entries(&self) -> Vec<(String, u64)> {
-        let id = self.id;
         let mut entries: Vec<(String, u64)> = self
             .store
             .lock()
-            .entries
-            .keys()
-            .filter(|key| key.cache == id)
+            .table_keys(self.id)
             .map(|key| (key.name.to_string(), key.size))
             .collect();
         entries.sort();
@@ -745,20 +641,12 @@ impl FileAggregateCache {
 
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        let id = self.id;
-        self.store.lock().retain(|key| key.cache != id);
+        self.store.lock().drop_table(self.id);
     }
 
     pub(crate) fn counters(&self) -> FileAggregateCacheCounters {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let id = self.id;
-        let resident_entries = self
-            .store
-            .lock()
-            .entries
-            .keys()
-            .filter(|key| key.cache == id)
-            .count() as u64;
+        let resident_entries = self.store.lock().table_keys(self.id).count() as u64;
         FileAggregateCacheCounters {
             runs: load(&self.counters.runs),
             hits: load(&self.counters.hits),
@@ -1028,31 +916,13 @@ mod tests {
         Arc::from(vec![batch])
     }
 
-    /// The store evicts the least recently used entry, not the oldest
-    /// inserted, and never holds more than its budget.
-    #[test]
-    fn store_evicts_least_recently_used_within_budget() {
-        let shape = shape("s");
-        let mut store = Store::new(300);
-        assert!(store.insert(key(1, "a", &shape), batch(1), 100));
-        assert!(store.insert(key(1, "b", &shape), batch(1), 100));
-        assert!(store.insert(key(1, "c", &shape), batch(1), 100));
-        assert!(store.get(&key(1, "a", &shape)).is_some());
-        assert!(store.insert(key(1, "d", &shape), batch(1), 100));
-        let mut names: Vec<String> = store.entries.keys().map(|k| k.name.to_string()).collect();
-        names.sort();
-        assert_eq!(names, vec!["a", "c", "d"]);
-        assert_eq!(store.bytes, 300);
-        assert!(!store.insert(key(1, "e", &shape), batch(1), 301));
-        assert_eq!(store.bytes, 300);
-    }
-
     /// Retiring a path keeps the file's entries, since the same file may be
     /// live under another directory, but makes them the first evicted, ahead
     /// of an entry used before them.
     #[test]
     fn retiring_a_path_keeps_its_entries_first_in_line_for_eviction() {
-        let store: &'static Mutex<Store> = Box::leak(Box::new(Mutex::new(Store::new(300))));
+        let store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>> =
+            Box::leak(Box::new(Mutex::new(Store::new(300))));
         let cache = FileAggregateCache {
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             store,

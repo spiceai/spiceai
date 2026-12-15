@@ -312,7 +312,9 @@ impl ObjectStore for PausedReadStore {
     ) -> object_store::Result<GetResult> {
         let pause = {
             let mut armed = self.armed.lock().expect("armed lock");
-            let hit = armed.as_deref().is_some_and(|name| location.filename() == Some(name));
+            let hit = armed
+                .as_deref()
+                .is_some_and(|name| location.filename() == Some(name));
             if hit {
                 *armed = None;
             }
@@ -366,6 +368,20 @@ async fn settled_pending_fills(table: &CayenneTableProvider) -> usize {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     table.predicate_cache_pending_fills()
+}
+
+/// Sweeps the table's retired files until the file `name` is deleted, for up
+/// to thirty seconds, and returns whether it was: a retired directory is
+/// deleted only once its grace has passed.
+async fn swept(fixture: &Fixture, name: &str) -> TestResult<bool> {
+    for _ in 0..150 {
+        fixture.table.sweep_retired_files_now().await;
+        if !vortex_file_names(&fixture.data_path).await?.contains(name) {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(false)
 }
 
 const LIKE: &str = "SELECT id, body FROM t WHERE body LIKE '%timeout%' ORDER BY id";
@@ -498,6 +514,53 @@ async fn cached_and_uncached_predicates_return_the_oracle_rows() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+/// A file open takes the conjuncts the cache already answers first, whatever
+/// their order in the query, and fills no other conjunct of a file they leave
+/// no row of: that file is not read at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conjunct_is_not_filled_where_the_cached_ones_leave_no_row() -> TestResult {
+    let mut fixture = Fixture::new("pc_empty").await?;
+    for part in 0..3 {
+        fixture
+            .insert(rows(part * 10_000..(part + 1) * 10_000)?)
+            .await?;
+    }
+    assert_eq!(
+        fixture.vortex_files().await?,
+        3,
+        "precondition: one data file per insert"
+    );
+    // Five-digit ids from 20000 are all in the third file.
+    let third = "SELECT id FROM t WHERE body LIKE '%on retry 2____' ORDER BY id";
+    for _ in 0..2 {
+        fixture.check(third).await?;
+    }
+    let cached = fixture.counters();
+    assert_eq!(
+        cached.resident_entries, 3,
+        "precondition: the conjunct is cached for every file"
+    );
+
+    // The conjunct that is not cached comes first.
+    let both =
+        "SELECT id FROM t WHERE body LIKE '%TimeOut%' AND body LIKE '%on retry 2____' ORDER BY id";
+    for _ in 0..3 {
+        fixture.check(both).await?;
+    }
+    let after = fixture.counters();
+    assert_eq!(
+        (after.fills, after.fills_skipped_empty),
+        (cached.fills + 1, cached.fills_skipped_empty + 4),
+        "once admitted, the conjunct is filled for the third file only, on both runs"
+    );
+    assert_eq!(
+        after.files_decided,
+        cached.files_decided + 9,
+        "every run answers the cached conjunct of every file"
+    );
     Ok(())
 }
 
@@ -714,15 +777,17 @@ async fn every_split_of_a_file_reads_its_own_cached_rows() -> TestResult {
     Ok(())
 }
 
-/// A query dropped while it waits for a file's fill takes the fill with it
-/// once no other query waits for it: the table keeps no evaluation that nobody
-/// will finish or use, even after the file is retired.
+/// A fill every query left is kept for the next query of its file, and
+/// dropped once the file is retired: no query can resume it then, and the
+/// table keeps no evaluation that nobody will finish or use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fill_whose_last_reader_left_is_dropped() -> TestResult {
+async fn an_abandoned_fill_is_dropped_when_its_file_is_retired() -> TestResult {
     let store = Arc::new(PausedReadStore::new());
-    let mut fixture =
-        Fixture::with_store("pc_abandoned", Some(Arc::clone(&store) as Arc<dyn ObjectStore>))
-            .await?;
+    let mut fixture = Fixture::with_store(
+        "pc_abandoned",
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+    )
+    .await?;
     fixture.insert(rows(0..2_000)?).await?;
     fixture.check(LIKE).await?;
     let old = vortex_file_names(&fixture.data_path).await?;
@@ -734,7 +799,9 @@ async fn a_fill_whose_last_reader_left_is_dropped() -> TestResult {
         .collect();
     assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
     // Plans over the new file without reading its `body`.
-    fixture.check("SELECT count(*) FROM t WHERE id >= 0").await?;
+    fixture
+        .check("SELECT count(*) FROM t WHERE id >= 0")
+        .await?;
 
     // The second use admits the conjunct and fills each file; the new file's
     // fill stops at its first read.
@@ -749,10 +816,18 @@ async fn a_fill_whose_last_reader_left_is_dropped() -> TestResult {
     query.abort();
     assert!(query.await.is_err_and(|error| error.is_cancelled()));
     store.release.notify_one();
+    assert!(
+        fixture.table.predicate_cache_pending_fills() >= 1,
+        "the abandoned fill waits for the next query of its file"
+    );
 
     assert!(
         fixture.table.force_full_compaction().await?,
-        "precondition: compaction rewrites, and so retires, the files"
+        "precondition: compaction rewrites the files"
+    );
+    assert!(
+        swept(&fixture, &new[0]).await?,
+        "precondition: a sweep deletes, and so retires, the new file"
     );
     assert_eq!(
         settled_pending_fills(&fixture.table).await,
@@ -763,14 +838,17 @@ async fn a_fill_whose_last_reader_left_is_dropped() -> TestResult {
     Ok(())
 }
 
-/// A query that leaves a fill another query still awaits does not cancel it:
-/// the other query gets its rows, and the positions are kept.
+/// A query dropped while it waits for a file's fill leaves the fill to the
+/// next query of the file, which resumes it rather than evaluating the file
+/// again: a `LIMIT` that stops before a file's fill finishes loses no work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fill_survives_while_another_reader_waits() -> TestResult {
+async fn an_abandoned_fill_is_resumed_by_the_next_query() -> TestResult {
     let store = Arc::new(PausedReadStore::new());
-    let mut fixture =
-        Fixture::with_store("pc_shared", Some(Arc::clone(&store) as Arc<dyn ObjectStore>))
-            .await?;
+    let mut fixture = Fixture::with_store(
+        "pc_resumed",
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+    )
+    .await?;
     fixture.insert(rows(0..2_000)?).await?;
     fixture.check(LIKE).await?;
     let old = vortex_file_names(&fixture.data_path).await?;
@@ -782,16 +860,67 @@ async fn a_fill_survives_while_another_reader_waits() -> TestResult {
         .collect();
     assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
     // Plans over the new file without reading its `body`.
-    fixture.check("SELECT count(*) FROM t WHERE id >= 0").await?;
+    fixture
+        .check("SELECT count(*) FROM t WHERE id >= 0")
+        .await?;
+
+    // The second use admits the conjunct and fills each file; the new file's
+    // fill stops at its first read, and its only query leaves.
+    let before = fixture.counters();
+    store.arm(&new[0]);
+    let ctx = fixture.ctx.clone();
+    let query = tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await });
+    tokio::time::timeout(Duration::from_secs(30), store.paused.notified()).await?;
+    query.abort();
+    assert!(query.await.is_err_and(|error| error.is_cancelled()));
+    store.release.notify_one();
+
+    fixture.check(LIKE).await?;
+    let after = fixture.counters();
+    assert_eq!(
+        (after.fills - before.fills, after.resident_entries),
+        (2, 2),
+        "each file is evaluated once over both queries"
+    );
+    assert_eq!(settled_pending_fills(&fixture.table).await, 0);
+    Ok(())
+}
+
+/// A query that leaves a fill another query still awaits does not cancel it:
+/// the other query gets its rows, and the positions are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fill_survives_while_another_reader_waits() -> TestResult {
+    let store = Arc::new(PausedReadStore::new());
+    let mut fixture = Fixture::with_store(
+        "pc_shared",
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+    )
+    .await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    fixture.check(LIKE).await?;
+    let old = vortex_file_names(&fixture.data_path).await?;
+    fixture.insert(rows(2_000..4_000)?).await?;
+    let new: Vec<String> = vortex_file_names(&fixture.data_path)
+        .await?
+        .difference(&old)
+        .cloned()
+        .collect();
+    assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
+    // Plans over the new file without reading its `body`.
+    fixture
+        .check("SELECT count(*) FROM t WHERE id >= 0")
+        .await?;
 
     store.arm(&new[0]);
-    let spawn_like = |ctx: SessionContext| {
-        tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await })
-    };
+    let spawn_like =
+        |ctx: SessionContext| tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await });
     let leaving = spawn_like(fixture.ctx.clone());
     tokio::time::timeout(Duration::from_secs(30), store.paused.notified()).await?;
     let leaving_waits = fixture.table.predicate_cache_fill_waiters(&new[0]);
-    assert!(leaving_waits >= 1, "precondition: the new file's fill is reading it");
+    assert!(
+        leaving_waits >= 1,
+        "precondition: the new file's fill is reading it"
+    );
     let staying = spawn_like(fixture.ctx.clone());
     tokio::time::timeout(Duration::from_secs(30), async {
         while fixture.table.predicate_cache_fill_waiters(&new[0]) <= leaving_waits {
