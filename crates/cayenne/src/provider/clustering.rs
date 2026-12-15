@@ -75,7 +75,8 @@ limitations under the License.
 //! over its scan ([`with_cluster_key`]), so the key is computed in every scan
 //! partition concurrently, sorts on it, then projects it away again
 //! ([`without_cluster_key`], or [`strip_cluster_key_column`] per batch) — so the
-//! key is never materialized into a written file.
+//! key is never materialized into a written file. A single clustering column
+//! skips the curve: its own values are the key ([`with_cluster_key`]).
 
 use std::sync::Arc;
 
@@ -636,10 +637,15 @@ impl PhysicalExpr for ClusterKeyExpr {
     }
 }
 
-/// Project `input`'s columns plus its Hilbert clustering key over the columns
-/// at `clustering_indices`, as a trailing `Binary` column. Returns the plan and
-/// the key column's name ([`cluster_key_column_name`]); sorting the plan by that
-/// column ascending clusters its rows along the curve.
+/// Project `input`'s columns plus its clustering key over the columns at
+/// `clustering_indices`, as a trailing column. Returns the plan and the key
+/// column's name ([`cluster_key_column_name`]); sorting the plan by that column
+/// ascending clusters its rows.
+///
+/// Several columns key on the Hilbert curve ([`ClusterKeyExpr`]). A single
+/// clusterable column is its own key: a one-dimensional curve is that column's
+/// order, and the curve key would merge strings that share their first 16 bytes
+/// and clamp values outside `bounds`.
 ///
 /// A projection runs in each of `input`'s partitions, so the key is computed in
 /// all of them concurrently. `bounds` positionally matches
@@ -665,17 +671,26 @@ pub(crate) fn with_cluster_key(
         })?;
         Ok(Arc::new(Column::new(field.name(), i)))
     };
-    let key = ClusterKeyExpr {
-        columns: clustering_indices
-            .iter()
-            .map(|&i| column(i))
-            .collect::<DFResult<_>>()?,
-        bounds: bounds.into(),
+    let key: Arc<dyn PhysicalExpr> = match clustering_indices {
+        &[i] if schema
+            .fields()
+            .get(i)
+            .is_some_and(|field| is_clusterable(field.data_type())) =>
+        {
+            column(i)?
+        }
+        _ => Arc::new(ClusterKeyExpr {
+            columns: clustering_indices
+                .iter()
+                .map(|&i| column(i))
+                .collect::<DFResult<_>>()?,
+            bounds: bounds.into(),
+        }),
     };
     let mut exprs = (0..schema.fields().len())
         .map(|i| Ok(ProjectionExpr::new(column(i)?, schema.field(i).name())))
         .collect::<DFResult<Vec<_>>>()?;
-    exprs.push(ProjectionExpr::new(Arc::new(key), key_name.clone()));
+    exprs.push(ProjectionExpr::new(key, key_name.clone()));
     Ok((Arc::new(ProjectionExec::try_new(exprs, input)?), key_name))
 }
 
