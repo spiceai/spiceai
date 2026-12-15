@@ -190,6 +190,8 @@ enum Command {
         reply: oneshot::Sender<Result<()>>,
     },
     Close(watch::Sender<Option<SharedResult>>),
+    /// Answered once every write admitted before it has published or failed.
+    Settle(oneshot::Sender<()>),
 }
 
 impl Command {
@@ -315,7 +317,7 @@ impl ChangeSink {
         let (owner_running, stopped) = watch::channel(());
         runtime.spawn(
             Owner {
-                _running: owner_running,
+                running: Some(owner_running),
                 receiver,
                 backend: Arc::clone(&backend),
                 context,
@@ -441,10 +443,31 @@ impl ChangeSink {
         result.await.map_err(|_| stopped())?
     }
 
-    /// Resolves once the owner has stopped, which it does after a close has drained
-    /// every write it accepted or once no handle to it is left. The future holds no
-    /// handle, so waiting on it neither keeps the owner running nor closes it.
-    pub fn stopped(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    /// Resolves once every write this sink admitted before the call has published
+    /// or failed, or can no longer publish. It neither flushes nor closes the sink,
+    /// and holds a handle to it only until the owner has taken the request.
+    pub fn settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let sink = self.clone();
+        async move {
+            let (reply, settled) = oneshot::channel();
+            let admitted = sink.admit(Command::Settle(reply)).await;
+            let stopped = sink.stopped();
+            drop(sink);
+            if admitted.is_ok() && settled.await.is_ok() {
+                return;
+            }
+            // A closing sink drains what it admitted before it stops, and an owner
+            // that ended any other way first waits for the write it was publishing.
+            stopped.await;
+        }
+    }
+
+    /// Resolves once the owner has stopped and no write it admitted can still
+    /// publish: after a close has drained them, after the last handle is gone, or,
+    /// when its task ended early, once the write it was publishing has ended. The
+    /// future holds no handle, so waiting on it neither keeps the owner running nor
+    /// closes it.
+    fn stopped(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let mut stopped = self.inner.stopped.clone();
         async move { while stopped.changed().await.is_ok() {} }
     }
@@ -538,9 +561,9 @@ impl Drop for BurstTimer {
 }
 
 struct Owner {
-    /// Dropped with the owner, after its last write has settled, which wakes every
-    /// [`ChangeSink::stopped`] waiter.
-    _running: watch::Sender<()>,
+    /// Dropped once the owner has stopped and its last write has settled, which
+    /// wakes every [`ChangeSink::stopped`] waiter. See the `Drop` impl.
+    running: Option<watch::Sender<()>>,
     receiver: mpsc::Receiver<Command>,
     backend: Arc<dyn ChangeSinkBackend>,
     context: SessionContext,
@@ -552,6 +575,23 @@ struct Owner {
     started_at: Instant,
     previous_cycle: Option<Instant>,
     previous_append_cycle: Option<Instant>,
+}
+
+impl Drop for Owner {
+    /// An owner that stops before settling (its task panicked or was dropped) can
+    /// leave its last write's finalizer running, and that write can still publish.
+    /// The stop is reported once it has ended.
+    fn drop(&mut self) {
+        let (Some(publication), Some(running)) = (self.pending.take(), self.running.take()) else {
+            return;
+        };
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = publication.wait().await;
+                drop(running);
+            });
+        }
+    }
 }
 
 impl Owner {
@@ -618,6 +658,12 @@ impl Owner {
                 Command::Close(reply) => {
                     reply.send_replace(Some(self.flush().await));
                     break;
+                }
+                Command::Settle(reply) => {
+                    // A failed write is recorded as the owner's failure; either way
+                    // nothing admitted before this request can still publish.
+                    let _ = self.settle().await;
+                    let _ = reply.send(());
                 }
                 Command::Evolve { plan, reply } => {
                     let result = match self.settle().await {

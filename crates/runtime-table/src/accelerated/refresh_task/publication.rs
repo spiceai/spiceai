@@ -215,10 +215,10 @@ impl super::RefreshTask {
 ///
 /// A stream that stops on its own hands its open publication to the writes still
 /// in flight, and leaves nothing here. A stream dropped part-way (its dataset
-/// dropped or reloaded, or another instance now writing it) leaves the writes its
-/// sink accepted running, and drops their observers with it. The dataset stays out
-/// of the search cache until the sink has stopped, which the dataset's drain does
-/// only after those writes have published.
+/// dropped or reloaded, another instance now writing it, or a panic) drops the
+/// observers of the writes its sink admitted, and those writes keep running. The
+/// dataset stays out of the search cache until the sink has settled every write
+/// admitted before the drop.
 pub(super) struct ChangeStreamEnd<'a> {
     pub(super) task: &'a super::RefreshTask,
     pub(super) sink: &'a runtime_acceleration::change_sink::ChangeSink,
@@ -231,9 +231,9 @@ impl Drop for ChangeStreamEnd<'_> {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                let stopped = self.sink.stopped();
+                let settled = self.sink.settled();
                 runtime.spawn(async move {
-                    stopped.await;
+                    settled.await;
                     drop(publication);
                 });
             }

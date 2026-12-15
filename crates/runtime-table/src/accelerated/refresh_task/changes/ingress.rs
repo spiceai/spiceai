@@ -195,7 +195,7 @@ impl RefreshTask {
             .await;
         let sink = self.change_sink().await;
         // A stream dropped part-way keeps its dataset out of the search cache until
-        // the writes its sink accepted can no longer publish.
+        // the writes its sink admitted have settled.
         let _publication_end = super::super::publication::ChangeStreamEnd { task: self, sink };
         let ingress = Arc::new(CdcIngress::new(
             &dataset_name,

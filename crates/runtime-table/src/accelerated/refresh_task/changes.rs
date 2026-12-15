@@ -7710,7 +7710,9 @@ mod tests {
     /// A change stream whose sink holds its first write unpublished until released,
     /// with a search cache the stream's dataset is fenced in.
     struct InFlightWrite {
-        task: Arc<RefreshTask>,
+        // Held so the sink keeps a handle open: the dataset must come back into the
+        // cache without the sink closing.
+        _task: Arc<RefreshTask>,
         accelerator: Arc<dyn TableProvider>,
         search: Arc<
             dyn cache::TabledCacheProvider<cache::result::search::CachedSearchResult> + Send + Sync,
@@ -7771,7 +7773,7 @@ mod tests {
             .await
             .expect("the sink should start writing the change");
         let write = InFlightWrite {
-            task,
+            _task: task,
             accelerator,
             search,
             tables: std::collections::HashSet::from([datafusion::common::TableReference::bare(
@@ -7818,9 +7820,11 @@ mod tests {
         }
     }
 
-    /// A change stream stopped part-way (its dataset dropped or reloaded, or
-    /// another instance now writing it) leaves the write its sink accepted running.
-    /// A search read before that write publishes must not be served after it.
+    /// A change stream stopped part-way (its dataset dropped or reloaded, another
+    /// instance now writing it, or a panic) leaves the write its sink admitted
+    /// running. A search read before that write publishes must not be served after
+    /// it, and the dataset comes back into the cache once it has, without the sink
+    /// being closed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_change_stream_aborted_with_a_write_in_flight_keeps_the_dataset_out_of_the_search_cache()
      {
@@ -7834,30 +7838,17 @@ mod tests {
             "the consumer was cancelled: {aborted}"
         );
         let read_before_publishing = std::time::Instant::now();
-        assert!(
-            f.refused_since(read_before_publishing),
-            "the accepted write may still publish"
-        );
+        // The write is held, so nothing may let the dataset back in meanwhile.
+        let watch_until = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < watch_until {
+            assert!(
+                f.refused_since(std::time::Instant::now()),
+                "the dataset came back into the search cache while the write was unpublished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         f.publish().await;
-        assert!(
-            f.refused_since(read_before_publishing),
-            "a search read before the write published is refused once it has"
-        );
-        // The aborted stream dropped the write's observers, so only the sink's
-        // stop says no write it accepted can still publish.
-        assert!(
-            f.refused_since(std::time::Instant::now()),
-            "the dataset stays out of the search cache until its sink stops"
-        );
-
-        f.task
-            .change_sink()
-            .await
-            .begin_close()
-            .wait()
-            .await
-            .expect("the change sink should close");
         f.wait_until_cacheable().await;
         assert!(
             f.refused_since(read_before_publishing),
