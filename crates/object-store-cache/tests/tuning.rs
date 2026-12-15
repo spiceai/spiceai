@@ -137,6 +137,47 @@ async fn write_through_off_copies_no_upload() {
     );
 }
 
+/// With write-through off nothing is queued for the upload's blocks, so a read
+/// that arrives right after the commit fetches and stores them: the second
+/// read needs no GET.
+#[tokio::test(flavor = "current_thread")]
+async fn write_through_off_first_read_after_commit_stores_what_it_fetched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let cache = open(
+        dir.path(),
+        64 * MIB,
+        Tuning {
+            write_through: false,
+            ..Tuning::default()
+        },
+    )
+    .await;
+    let cached = wrap(&cache, &store);
+    let want = data(2, 3 * MIB);
+    cached
+        .put(
+            &Path::from("t/new.vortex"),
+            PutPayload::from_bytes(want.clone()),
+        )
+        .await
+        .expect("put");
+    read_blocks(&cached, "t/new.vortex", &want).await;
+    cache.wait_idle().await;
+    let first_gets = store.gets();
+    assert_eq!(
+        cache.stats().fill_bytes,
+        3 * MIB,
+        "bytes the first read stored"
+    );
+    read_blocks(&cached, "t/new.vortex", &want).await;
+    assert_eq!(
+        (first_gets, store.gets() - first_gets),
+        (3, 0),
+        "(GETs of the first read, GETs of the second read)"
+    );
+}
+
 /// Eight concurrent cold reads of one block: one GET with single flight, one
 /// per read without.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

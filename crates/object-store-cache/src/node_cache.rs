@@ -292,8 +292,8 @@ pub struct Tuning {
     /// Uploads through the wrapper are copied into the cache.
     #[cfg(feature = "test-util")]
     pub write_through: bool,
-    /// A read waits on another read's fetch of the same block instead of
-    /// fetching it again.
+    /// A read waits on another read's fetch of the same block, or on its
+    /// block in the queue of local copies of a new file, instead of fetching it.
     #[cfg(feature = "test-util")]
     pub single_flight: bool,
     #[cfg(feature = "test-util")]
@@ -4045,9 +4045,15 @@ impl Upload {
         let prepared = PreparedClaims {
             first,
             end,
-            digests: (first..end.min(first.saturating_add(max_window)))
-                .map(|index| self.object.block(index).digest())
-                .collect(),
+            // With write-through off nothing cuts these blocks, so a claim
+            // would only fail the reads that wait on it.
+            digests: if self.core.tuning.writes_through() {
+                (first..end.min(first.saturating_add(max_window)))
+                    .map(|index| self.object.block(index).digest())
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
         let committed = self
             .hold
