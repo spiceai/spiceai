@@ -1,4 +1,4 @@
-# Known failing: when the state location is unreachable for a few seconds
+# Known failing (#17514): when the state location is unreachable for a few seconds
 # while a PostgreSQL CDC change is being stored, the write fails, the dataset
 # leaves the replication slot, and it doesn't rejoin: the instance renews its
 # writer lease and keeps serving the dataset, but applies no later change from
