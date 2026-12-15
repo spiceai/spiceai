@@ -539,12 +539,6 @@ pub(crate) struct CompactionBackoff {
 }
 
 impl CompactionBackoff {
-    pub(crate) fn paused(&self) -> bool {
-        self.pause
-            .lock()
-            .is_some_and(|(until, _)| Instant::now() < until)
-    }
-
     /// While paused: how long the pause lasts, and how much of it is left.
     pub(crate) fn current_pause(&self) -> Option<(Duration, Duration)> {
         let now = Instant::now();
@@ -1946,7 +1940,7 @@ mod tests {
         );
         backoff.record(&Ok::<bool, ()>(true));
         assert_eq!(backoff.last_pause(), None, "a pass that commits ends it");
-        assert!(!backoff.paused());
+        assert_eq!(backoff.current_pause(), None);
 
         // The window runs for the longest pause from when the last pause ended.
         let second = Duration::from_secs(1);

@@ -247,7 +247,7 @@ async fn a_paused_small_file_pass_leaves_the_bake_running() {
     install_int64_deletes(&provider, &[(0, 15)]);
     provider.compaction_backoff.record(&Err::<bool, ()>(()));
     assert!(
-        provider.compaction_backoff.paused(),
+        provider.compaction_backoff.current_pause().is_some(),
         "fixture: the small-file pass is paused"
     );
 

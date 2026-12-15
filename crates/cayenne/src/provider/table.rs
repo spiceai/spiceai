@@ -7129,7 +7129,7 @@ fn post_write_compaction_failed_message(
         format!(
             "Failed to compact table '{table}' after a write, so queries read its unmerged files \
              until a later compaction succeeds. Merging its small files is paused for {} s after \
-             a failure; it runs again with the first write after {} s. See \
+             a failure; it runs again after {} s. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}",
             length.as_secs(),
             left.as_secs().max(1)
@@ -28990,7 +28990,7 @@ impl CayenneTableProvider {
         }
         // A small-file pass sits out the pause after a failed one; a deletion index
         // over its trigger is reclaimed all the same.
-        if deletion_index_trigger.is_none() && self.compaction_backoff.paused() {
+        if deletion_index_trigger.is_none() && self.small_file_pass_paused() {
             return Ok(false);
         }
         // Recorded HERE, at the gate that fired — not after candidate selection.
@@ -29138,7 +29138,7 @@ impl CayenneTableProvider {
 
         // Checked again now the trigger is final: a reclaim due before the lock
         // may not be due now, and what runs instead is the small-file pass.
-        if deletion_index_trigger.is_none() && self.compaction_backoff.paused() {
+        if deletion_index_trigger.is_none() && self.small_file_pass_paused() {
             return Ok(false);
         }
 
@@ -29190,6 +29190,20 @@ impl CayenneTableProvider {
             .await;
         self.compaction_backoff.record(&outcome);
         outcome
+    }
+
+    /// Whether the small-file pass sits out a pause after a failure now.
+    fn small_file_pass_paused(&self) -> bool {
+        let Some((_, left)) = self.compaction_backoff.current_pause() else {
+            return false;
+        };
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            left_secs = left.as_secs(),
+            "Skipping current-snapshot small-file compaction: paused after a failure",
+        );
+        true
     }
 
     /// The small-file pass of [`Self::compact_current_snapshot_small_files`], run
@@ -68618,7 +68632,7 @@ mod tests {
             ),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
              until a later compaction succeeds. Merging its small files is paused for 60 s after \
-             a failure; it runs again with the first write after 59 s. See \
+             a failure; it runs again after 59 s. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Not enough \
              memory to continue external sort"
         );
