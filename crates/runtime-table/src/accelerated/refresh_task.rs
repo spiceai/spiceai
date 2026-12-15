@@ -581,6 +581,7 @@ impl RefreshTaskBuilder {
             data_update_publisher: self.data_update_publisher,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
+            owes_write_wait: AtomicBool::new(false),
         }
     }
 }
@@ -684,6 +685,10 @@ pub struct RefreshTask {
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
+    /// Set when a run is dropped before it ends: a commit it started may still be
+    /// landing, so the next full or append refresh waits for the acceleration's
+    /// writes before it reads it. Cleared once that wait succeeds.
+    owes_write_wait: AtomicBool,
 }
 
 impl std::fmt::Debug for RefreshTask {
@@ -856,6 +861,10 @@ impl RefreshTask {
             .iter()
             .last()
             .unwrap_or_else(|| unreachable!("There is always at least one span"));
+        let mut run_guard = DroppedRunGuard {
+            owes_write_wait: &self.owes_write_wait,
+            ended: false,
+        };
         let result = retry(retry_strategy, || async {
             // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
             // refresh waiting out a retry backoff does not hold back other datasets.
@@ -874,6 +883,7 @@ impl RefreshTask {
         })
         .instrument(span.clone())
         .await;
+        run_guard.ended = true;
 
         // Log any failure that ended the loop. Generation-change is counted
         // here so a recovered 412 is silent; other errors were counted above
@@ -932,9 +942,14 @@ impl RefreshTask {
 
         let dataset_metrics_label_sets = self.get_dataset_label_sets(&refresh.mode).await;
 
-        // A refresh replaced by this one is dropped, but a commit it started runs on.
-        // Reading where to resume before that commit lands would load its rows again.
-        if matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append) {
+        // A run dropped before it ended (replaced by a newer request, say) may have
+        // left a commit running. Reading where to resume before it lands would load
+        // its rows again.
+        if matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append)
+            && self
+                .owes_write_wait
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             super::sink::wait_for_table_writes(self.accelerator.as_ref())
                 .await
                 .map_err(|source| {
@@ -942,6 +957,8 @@ impl RefreshTask {
                         source: DataFusionError::External(source),
                     })
                 })?;
+            self.owes_write_wait
+                .store(false, std::sync::atomic::Ordering::Release);
         }
 
         // max_timestamp_before_refresh is needed if at least one of the following metrics is enabled:
@@ -3832,6 +3849,21 @@ fn snapshot_schema_mismatch_detail(
     }
 }
 
+/// Marks [`RefreshTask::owes_write_wait`] when a run is dropped before it ends.
+struct DroppedRunGuard<'a> {
+    owes_write_wait: &'a AtomicBool,
+    ended: bool,
+}
+
+impl Drop for DroppedRunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.owes_write_wait
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 #[derive(Debug)]
 /// Tracks and logs data load progress for a dataset, periodically reporting the number of records received
 struct DataLoadTracing {
@@ -6230,6 +6262,70 @@ mod tests {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Only a run dropped before it ended can leave a commit running, so only the
+    /// refresh after one waits for the acceleration's writes; a refresh after one
+    /// that ended does not, and the wait is owed once.
+    #[tokio::test]
+    async fn only_a_refresh_after_a_dropped_run_waits_for_writes() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let rows = |ids: std::ops::RangeInclusive<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.clone().collect::<Vec<_>>())),
+                    Arc::new(Int64Array::from(ids.collect::<Vec<_>>())),
+                ],
+            )
+            .expect("batch builds")
+        };
+        let accelerator = Arc::new(
+            MemTable::try_new(Arc::clone(&schema), vec![vec![rows(1..=6)]])
+                .expect("accelerator mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        let source = Arc::new(
+            MemTable::try_new(Arc::clone(&schema), vec![vec![rows(1..=12)]])
+                .expect("federated mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        // No refresh slot until the test opens one, so the first run waits for it.
+        let slots = Arc::new(Semaphore::new(0));
+        let task = RefreshTaskBuilder::new(
+            runtime_status::RuntimeStatus::new(),
+            TableReference::bare("dropped_run"),
+            Arc::new(FederatedTable::new_unchecked(source)),
+            None,
+            Arc::clone(&accelerator),
+            Handle::current(),
+            Arc::new(Mutex::new(())),
+        )
+        .with_semaphore(Arc::clone(&slots))
+        .build();
+        let refresh = Refresh::new(RefreshMode::Append)
+            .time_column("ts".to_string())
+            .time_format(TimeFormat::UnixSeconds);
+        let owes = |task: &RefreshTask| {
+            task.owes_write_wait
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), task.run(refresh.clone()))
+                .await
+                .is_err(),
+            "precondition: the run is dropped before it ends"
+        );
+        assert!(owes(&task), "a dropped run leaves the next refresh a wait");
+
+        slots.add_permits(1);
+        task.run(refresh.clone()).await.expect("the refresh runs");
+        assert!(!owes(&task), "the refresh after it waited, once");
+
+        task.run(refresh).await.expect("the refresh runs");
+        assert!(!owes(&task), "a refresh that ended leaves no wait");
     }
 
     #[tokio::test]
