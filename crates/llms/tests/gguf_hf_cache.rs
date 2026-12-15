@@ -353,47 +353,49 @@ async fn a_model_with_no_files_does_not_load_a_drafter_as_the_model() {
     );
     // nor is a drafter offered to load instead
     assert!(!error.contains("DSpark"), "{error}");
-
-    // The line of a load offers the others: no drafter, but weights whose name mentions one.
-    write_padded(&snapshot, "Model-for-DSpark.Q2_K.gguf", "deepseek41", 5120);
-    let (downloaded, log) = logged(load(Budget::Unmeasured)).await;
-    assert_eq!(
-        downloaded.expect("the default loads").gguf,
-        ["Model-Q4_K_M.gguf"]
-    );
-    assert!(log.contains("Model-for-DSpark.Q2_K.gguf"), "{log}");
-    assert!(!log.contains("Model-DSpark.gguf"), "{log}");
 }
 
-/// The header of a quantization the load does not choose is not read, so a default that fits
-/// loads from the cache whatever becomes of a larger one that fits too.
+/// Whether a file is a drafter has to be known only of the one that loads. So a model loads from
+/// the cache whatever becomes of the read of another's header, be it a larger quantization that
+/// fits too or a default that does not fit, and does not load a file that cannot be read.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_default_that_fits_loads_without_reading_a_larger_quantization() {
+async fn a_model_loads_though_the_header_of_another_quantization_cannot_be_read() {
     use std::os::unix::fs::PermissionsExt as _;
     crate::require_process_per_test(WHY);
     let cache = tempfile::tempdir().expect("creates a cache directory");
     let snapshot = offline_snapshot(cache.path());
+    let readable = |name: &str, mode| {
+        let path = snapshot.join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("sets who can read the quantization");
+        assert_eq!(
+            std::fs::read(&path).is_ok(),
+            mode != 0,
+            "this test needs a user that file permissions hold back, so not root"
+        );
+    };
+    let load = |bytes| {
+        let budget = Budget::Free(memory_for(bytes));
+        download_model(REPO_ID, &[], budget, HubParams::default(), "test")
+    };
+    write_padded(&snapshot, "Model-IQ1_S.gguf", "qwen3", 2048);
     write_padded(&snapshot, "Model-Q4_K_M.gguf", "qwen3", 4096);
     write_padded(&snapshot, "Model-BF16.gguf", "qwen3", 8192);
-    let larger = snapshot.join("Model-BF16.gguf");
-    std::fs::set_permissions(&larger, std::fs::Permissions::from_mode(0o000))
-        .expect("makes the larger quantization unreadable");
-    assert!(
-        std::fs::read(&larger).is_err(),
-        "this test needs a user that file permissions hold back, so not root"
-    );
 
-    let downloaded = download_model(
-        REPO_ID,
-        &[],
-        Budget::Free(memory_for(8192)),
-        HubParams::default(),
-        "test",
-    )
-    .await
-    .expect("the default loads");
+    readable("Model-BF16.gguf", 0);
+    let downloaded = load(8192).await.expect("the default loads");
     assert_eq!(downloaded.gguf, ["Model-Q4_K_M.gguf"]);
+
+    readable("Model-Q4_K_M.gguf", 0);
+    let downloaded = load(2048).await.expect("the one that fits loads");
+    assert_eq!(downloaded.gguf, ["Model-IQ1_S.gguf"]);
+
+    let error = load(8192)
+        .await
+        .expect_err("a default that cannot be read does not load")
+        .to_string();
+    assert!(error.contains("Model-Q4_K_M.gguf"), "{error}");
 }
 
 /// A `DFlash` drafter, which the engine tells by its header, can be named beside the model's
