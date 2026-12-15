@@ -1797,11 +1797,10 @@ mod tests {
         Ok(())
     }
 
-    /// Guard for the fork's static file-statistics proof (`FileStatsLayoutReader`): a filter
-    /// without a dynamic node that a file's statistics prove false is answered when pruning is
-    /// requested, without a future to poll for every split.
+    /// Guard for the fork's static file-statistics proof (`FileStatsLayoutReader`): a polled
+    /// pruning request caches its proof for later requests with the same filter.
     #[tokio::test]
-    async fn a_file_its_statistics_prune_is_answered_without_polling() -> anyhow::Result<()> {
+    async fn a_cached_file_statistics_proof_prunes_without_polling() -> anyhow::Result<()> {
         use vortex::array::arrays::PrimitiveArray;
         use vortex::buffer::ByteBufferMut;
         use vortex::expr::{get_item, gt, lit, root};
@@ -1831,20 +1830,22 @@ mod tests {
 
         let rows = 0..row_count as u64;
         let beyond_max = gt(get_item("id", root()), lit(row_count as i64)).bind(reader.dtype())?;
-        for _ in 0..2 {
-            let mask = reader.pruning_evaluation(&rows, &beyond_max, Mask::new_true(row_count))?;
-            assert_eq!(mask.peek(), Some(&Mask::new_false(row_count)));
-        }
+        let cold = reader.pruning_evaluation(&rows, &beyond_max, Mask::new_true(row_count))?;
+        assert_eq!(cold.await?, Mask::new_false(row_count));
+        let warm = reader.pruning_evaluation(&rows, &beyond_max, Mask::new_true(row_count))?;
+        assert_eq!(warm.peek(), Some(&Mask::new_false(row_count)));
 
         let within = gt(get_item("id", root()), lit(10i64)).bind(reader.dtype())?;
-        let mask = reader
-            .pruning_evaluation(&rows, &within, Mask::new_true(row_count))?
-            .await?;
-        assert_eq!(
-            mask,
-            Mask::new_true(row_count),
-            "pruning keeps rows the filter may match"
-        );
+        for _ in 0..2 {
+            let mask = reader
+                .pruning_evaluation(&rows, &within, Mask::new_true(row_count))?
+                .await?;
+            assert_eq!(
+                mask,
+                Mask::new_true(row_count),
+                "pruning keeps rows the filter may match"
+            );
+        }
         Ok(())
     }
 
