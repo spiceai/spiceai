@@ -339,6 +339,11 @@ async fn merge_upserts(fixture: &TestFixture, storage: &Storage) -> TestResult<M
     for value in 0..UPSERTS {
         upsert(&table, 1, i64::try_from(value)?).await?;
         common::poll_inlined_data_count_zero(&fixture.catalog, table.table_id()).await?;
+        // The first upsert's statistics are recorded on their own, so on the
+        // object-native metastore the record for the rest replaces its blob.
+        if value == 0 {
+            table.flush_pending_maintenance().await?;
+        }
     }
     table.flush_pending_maintenance().await?;
     table.drain_in_flight_maintenance().await?;
@@ -499,14 +504,33 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
     } = merge_upserts(&fixture, &storage).await?;
     let table_id = table.table_id().to_string();
 
-    let after_merge = reclaimable(&storage.files().await?);
-    let retired: BTreeSet<String> = catalog
+    let stored = storage.files().await?;
+    let after_merge = reclaimable(&stored);
+    let retired_keys = catalog
         .retired_files(&table_id)
         .await?
-        .ok_or("the object-native catalog keeps a retirement record")?
+        .ok_or("the object-native catalog keeps a retirement record")?;
+    // The statistics blobs the upserts' records replaced are retired with the
+    // merge's inputs, and the same sweep deletes them.
+    let (retired_blobs, retired_files): (Vec<String>, Vec<String>) = retired_keys
+        .into_iter()
+        .partition(|key| key.starts_with("blobs/"));
+    let retired_blobs: BTreeSet<String> = retired_blobs
+        .iter()
+        .map(|key| format!("{table_id}/{key}"))
+        .collect();
+    let retired: BTreeSet<String> = retired_files
         .iter()
         .map(|key| retired_path(&table_id, key))
         .collect();
+    assert!(
+        !retired_blobs.is_empty(),
+        "the upserts' statistics records retired the blobs they replaced"
+    );
+    assert!(
+        retired_blobs.iter().all(|path| stored.contains_key(path)),
+        "the retired blobs are kept inside their retention: {retired_blobs:?}"
+    );
     let has_extension = |path: &str, wanted: &str| {
         std::path::Path::new(path)
             .extension()
@@ -538,7 +562,12 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
         Some(vec![]),
         "the sweep deleted and forgot every retired file"
     );
-    let after_sweep = reclaimable(&storage.files().await?);
+    let stored = storage.files().await?;
+    assert!(
+        retired_blobs.iter().all(|path| !stored.contains_key(path)),
+        "the sweep deleted the retired blobs"
+    );
+    let after_sweep = reclaimable(&stored);
     assert_eq!(
         after_sweep.keys().cloned().collect::<BTreeSet<_>>(),
         named_by_catalog(&catalog, &table, &storage).await?,
@@ -573,16 +602,17 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
             ),
         ),
         (
-            u64::try_from(removed.len())?,
+            u64::try_from(removed.len() + retired_blobs.len())?,
             // The sweep takes sizes from the manifest entries retired data files
-            // keep; a deletion vector has none by then, so its bytes are not counted.
+            // keep; a deletion vector or a blob has none, so its bytes are not
+            // counted.
             removed
                 .iter()
                 .filter(|(path, _)| has_extension(path, "vortex"))
                 .map(|(_, size)| size)
                 .sum::<u64>()
         ),
-        "the retirement sweep counts the files it deleted, and the bytes of its data files"
+        "the retirement sweep counts the files and blobs it deleted, and the bytes of its data files"
     );
     Ok(())
 }
