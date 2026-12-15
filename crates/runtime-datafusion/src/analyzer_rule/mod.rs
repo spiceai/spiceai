@@ -78,9 +78,9 @@ impl AnalyzerRulesBuilder {
             rules.push(Arc::new(federation_analyzer_rule()));
         }
         // The rest of these rules are run after the federation analyzer since they only affect internal DataFusion execution.
+        rules.push(Arc::new(ResolveGroupingFunction::new()));
+        rules.extend(coercion_rules());
         rules.extend([
-            Arc::new(ResolveGroupingFunction::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
-            Arc::new(TypeCoercion::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
             // After coercion has placed the float-literal-to-decimal casts, and
             // before the optimizer folds them inexactly (#14970).
             Arc::new(ExactFloatLiteralDecimalCast::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
@@ -90,6 +90,17 @@ impl AnalyzerRulesBuilder {
         ]);
         rules.into_iter().chain(self.extra_rules).collect()
     }
+}
+
+/// The analyzer rules that settle a plan's types, in the order Spice runs them.
+///
+/// A plan federated to another Spice runtime as Substrait is cut out before
+/// these run (see [`AnalyzerRulesBuilder::build`]), so the sidecar runs them on
+/// it before encoding: the types it then expects back, and the plan it sends,
+/// are the ones the upstream would derive from the same query.
+#[must_use]
+pub fn coercion_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
+    vec![Arc::new(TypeCoercion::new())]
 }
 
 impl Default for AnalyzerRulesBuilder {

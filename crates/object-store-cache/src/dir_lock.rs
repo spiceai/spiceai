@@ -18,7 +18,9 @@ limitations under the License.
 //! two opens in one process) never share one directory's files and
 //! accounting.
 //!
-//! [`File::try_lock`] on `<dir>/lock`, taken without waiting. The lock is
+//! [`File::try_lock`] on `<dir>/lock`, taken without waiting. `<dir>` is the
+//! warm tier's root, so the lock is held for the whole tier, the blocks'
+//! folder and any other component's folder beside it. The lock is
 //! released when the [`DirLock`] is dropped or the process exits; a lock file
 //! left behind by a crash does not block the next open. The directory is
 //! made mode `0700` and the lock file `0600`.
