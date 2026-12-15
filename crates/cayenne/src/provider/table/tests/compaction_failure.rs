@@ -274,3 +274,57 @@ async fn a_paused_small_file_pass_leaves_the_bake_running() {
         "the trigger skipped the paused pass"
     );
 }
+
+/// While the small-file pass is paused, a trigger still reclaims a deletion index
+/// over its trigger: that rewrite is what keeps the index within memory.
+#[tokio::test]
+async fn a_paused_small_file_pass_leaves_the_reclaim_running() {
+    const NAME: &str = "paused_small_file_pass_reclaim";
+    let ctx = SessionContext::new();
+    let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+        NAME,
+        ctx.runtime_env(),
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Auto,
+            bake_deletion_index_trigger: 2,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let schema = Arc::clone(&provider.table_metadata.schema);
+    insert_batch(
+        &provider,
+        id_value_batch(Arc::clone(&schema), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    provider
+        .run_position_capture()
+        .await
+        .expect("position capture");
+    insert_batch(&provider, id_value_batch(schema, &[1, 2, 3], &[11, 21, 31])).await;
+    drain_post_write_maintenance(&provider).await;
+    assert!(
+        provider.deletion_index_reclaim_trigger().is_some(),
+        "fixture: the upserts' tombstones are over the trigger of two"
+    );
+    provider.forget_auto_reclaim_pace();
+    provider.compaction_backoff.record(&Err::<bool, ()>(()));
+
+    assert!(
+        provider
+            .run_compaction_trigger()
+            .await
+            .expect("the trigger runs"),
+        "the reclaim runs in the pause"
+    );
+    assert!(
+        provider.deletion_index_reclaim_trigger().is_none(),
+        "the reclaim cleared the index"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &provider, NAME).await,
+        vec![(1, 11), (2, 21), (3, 31)],
+    );
+}

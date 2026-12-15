@@ -4273,7 +4273,7 @@ pub struct CayenneTableProvider {
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
     last_small_file_compact_path: Arc<AtomicU8>,
-    /// Pauses this table's compaction triggers after one fails. Shared across
+    /// Pauses this table's small-file pass after a pass fails. Shared across
     /// writer clones.
     compaction_backoff: Arc<super::compaction::CompactionBackoff>,
     /// Monotonic *version stamp* for the current snapshot directory's file set
@@ -28968,6 +28968,11 @@ impl CayenneTableProvider {
                 CompactionKind::SubsetCurrent,
                 reclaim.declined_outcome(),
             );
+            return Ok(false);
+        }
+        // A small-file pass sits out the pause after a failed pass; a deletion index
+        // over its trigger is reclaimed all the same.
+        if deletion_index_trigger.is_none() && self.compaction_backoff.paused() {
             return Ok(false);
         }
         // Recorded HERE, at the gate that fired — not after candidate selection.
@@ -61415,14 +61420,10 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         }
         // Attempt a pass of compacting current (i.e. append-based) data files.
         // When compaction runs, protected snapshots are folded in. A failed pass
-        // sits out the pause that follows it; the other passes still run.
-        let compaction_ran = if self.compaction_backoff.paused() {
-            false
-        } else {
-            let outcome = self.compact_current_snapshot_small_files().await;
-            self.compaction_backoff.record(&outcome);
-            outcome.map_err(|e| e.to_string())?
-        };
+        // pauses the small-file pass that follows it; the other passes still run.
+        let outcome = self.compact_current_snapshot_small_files().await;
+        self.compaction_backoff.record(&outcome);
+        let compaction_ran = outcome.map_err(|e| e.to_string())?;
         if compaction_ran {
             // Because that re-encode also folds in any protected snapshots and
             // clears them (`clear_all_deletion_caches`), a committed pass leaves
