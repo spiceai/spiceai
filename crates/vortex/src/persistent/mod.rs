@@ -1849,6 +1849,67 @@ mod tests {
         Ok(())
     }
 
+    /// Guard for spiceai/vortex#110 (exact default footer min/max for a string column whose bounds
+    /// fit the default byte bound): a short string column reads back `Exact`, a longer max `Inexact`.
+    #[tokio::test]
+    async fn a_short_string_columns_footer_min_max_are_exact() -> anyhow::Result<()> {
+        use crate::footer_statistics;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
+        use datafusion::common::stats::Precision;
+        use object_store::path::Path;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::file::OpenOptionsSessionExt;
+
+        // Far past Vortex's default byte bound for string statistics (64 bytes, crate-private).
+        let long_max = "z".repeat(4096);
+
+        let session = VortexSession::default();
+        let table = StructArray::try_new(
+            ["short", "long"].into(),
+            vec![
+                VarBinArray::from_iter(
+                    [Some("apple"), Some("bb")],
+                    DType::Utf8(Nullability::NonNullable),
+                )
+                .into_array(),
+                VarBinArray::from_iter(
+                    [Some("a"), Some(long_max.as_str())],
+                    DType::Utf8(Nullability::NonNullable),
+                )
+                .into_array(),
+            ],
+            2,
+            Validity::NonNullable,
+        )?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes.freeze())?;
+
+        let schema = Schema::new(vec![
+            Field::new("short", DataType::Utf8, false),
+            Field::new("long", DataType::Utf8, false),
+        ]);
+        let stats = footer_statistics(&session, &Path::from("a.vortex"), file.footer(), &schema)?;
+
+        let utf8 = |s: &str| ScalarValue::Utf8(Some(s.to_string()));
+        let short = &stats.column_statistics[0];
+        assert_eq!(short.min_value, Precision::Exact(utf8("apple")));
+        assert_eq!(short.max_value, Precision::Exact(utf8("bb")));
+        let long = &stats.column_statistics[1];
+        assert_eq!(long.min_value, Precision::Exact(utf8("a")));
+        assert!(
+            matches!(long.max_value, Precision::Inexact(_)),
+            "a max past the default byte bound is truncated, so it is Inexact: {:?}",
+            long.max_value
+        );
+        Ok(())
+    }
+
     /// Guard for spiceai/vortex#111 (`SharedDictTakeKernel` registered in `VortexSession::default`):
     /// sparse `Utf8` `Dict` execution over `Shared`-wrapped compressed dictionary values must
     /// delegate to the source encoding's take kernel without populating `Shared`'s cache.
