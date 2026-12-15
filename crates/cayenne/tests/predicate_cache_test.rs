@@ -762,3 +762,58 @@ async fn a_fill_whose_last_reader_left_is_dropped() -> TestResult {
     fixture.check(LIKE).await?;
     Ok(())
 }
+
+/// A query that leaves a fill another query still awaits does not cancel it:
+/// the other query gets its rows, and the positions are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fill_survives_while_another_reader_waits() -> TestResult {
+    let store = Arc::new(PausedReadStore::new());
+    let mut fixture =
+        Fixture::with_store("pc_shared", Some(Arc::clone(&store) as Arc<dyn ObjectStore>))
+            .await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    fixture.check(LIKE).await?;
+    let old = vortex_file_names(&fixture.data_path).await?;
+    fixture.insert(rows(2_000..4_000)?).await?;
+    let new: Vec<String> = vortex_file_names(&fixture.data_path)
+        .await?
+        .difference(&old)
+        .cloned()
+        .collect();
+    assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
+    // Plans over the new file without reading its `body`.
+    fixture.check("SELECT count(*) FROM t WHERE id >= 0").await?;
+
+    store.arm(&new[0]);
+    let spawn_like = |ctx: SessionContext| {
+        tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await })
+    };
+    let leaving = spawn_like(fixture.ctx.clone());
+    tokio::time::timeout(Duration::from_secs(30), store.paused.notified()).await?;
+    let leaving_waits = fixture.table.predicate_cache_fill_waiters(&new[0]);
+    assert!(leaving_waits >= 1, "precondition: the new file's fill is reading it");
+    let staying = spawn_like(fixture.ctx.clone());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fixture.table.predicate_cache_fill_waiters(&new[0]) <= leaving_waits {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    leaving.abort();
+    assert!(leaving.await.is_err_and(|error| error.is_cancelled()));
+    store.release.notify_one();
+
+    let batches = tokio::time::timeout(Duration::from_secs(30), staying).await???;
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        fixture.expected(LIKE).await?
+    );
+    let settled = fixture.counters();
+    fixture.check(LIKE).await?;
+    assert_eq!(
+        fixture.counters().fills,
+        settled.fills,
+        "every file's positions were kept"
+    );
+    Ok(())
+}

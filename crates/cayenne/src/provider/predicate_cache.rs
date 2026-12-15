@@ -476,13 +476,50 @@ pub fn process_stats() -> PredicateCacheStats {
 
 type Fill = Shared<BoxFuture<'static, Option<Arc<RoaringTreemap>>>>;
 
+/// A fill in flight and the number of callers awaiting it. The last caller to
+/// stop waiting before it finishes takes it out, which cancels the evaluation.
+struct InFlight {
+    fill: Fill,
+    waiters: usize,
+}
+
+/// One caller's wait on a fill: dropping it, finished or not, gives up the
+/// caller's claim on the fill.
+struct FillWaiter<'a> {
+    fills: &'a Mutex<HashMap<EntryKey, InFlight>>,
+    key: &'a EntryKey,
+    fill: Fill,
+}
+
+impl Drop for FillWaiter<'_> {
+    fn drop(&mut self) {
+        let abandoned = {
+            let mut in_flight = self.fills.lock();
+            match in_flight.get_mut(self.key) {
+                Some(entry) if entry.fill.ptr_eq(&self.fill) => {
+                    entry.waiters -= 1;
+                    if entry.waiters == 0 {
+                        in_flight.remove(self.key)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        // Dropping the last handle on an evaluation cancels it, which can take
+        // longer than the lock should be held.
+        drop(abandoned);
+    }
+}
+
 /// One table's predicate cache: its admission state and in-flight fills, and
 /// its entries in the process-wide store.
 pub(crate) struct PredicateCache {
     id: u64,
     store: &'static Mutex<Store>,
     seen: Mutex<SeenConjuncts>,
-    fills: Mutex<HashMap<EntryKey, Fill>>,
+    fills: Mutex<HashMap<EntryKey, InFlight>>,
     counters: Counters,
 }
 
@@ -576,6 +613,16 @@ impl PredicateCache {
         self.fills.lock().len()
     }
 
+    /// Callers awaiting this table's unfinished fills of the file `name`.
+    pub(crate) fn fill_waiters(&self, name: &str) -> usize {
+        self.fills
+            .lock()
+            .iter()
+            .filter(|(key, _)| &*key.name == name)
+            .map(|(_, fill)| fill.waiters)
+            .sum()
+    }
+
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
         let id = self.id;
@@ -666,10 +713,11 @@ impl PredicateCache {
             self.count(|c| &c.hits, 1);
             return Some(positions);
         }
-        let shared_fill = {
+        let waiter = {
             let mut in_flight = self.fills.lock();
-            if let Some(running) = in_flight.get(&key) {
-                running.clone()
+            let fill = if let Some(running) = in_flight.get_mut(&key) {
+                running.waiters += 1;
+                running.fill.clone()
             } else if let Some(positions) = self.store.lock().get(&key) {
                 // Published between the lookup above and taking the lock.
                 self.count(|c| &c.hits, 1);
@@ -694,12 +742,23 @@ impl PredicateCache {
                 }
                 .boxed()
                 .shared();
-                in_flight.insert(key.clone(), evaluation.clone());
+                in_flight.insert(
+                    key.clone(),
+                    InFlight {
+                        fill: evaluation.clone(),
+                        waiters: 1,
+                    },
+                );
                 self.count(|c| &c.fills, 1);
                 evaluation
+            };
+            FillWaiter {
+                fills: &self.fills,
+                key: &key,
+                fill,
             }
         };
-        let positions = shared_fill.clone().await;
+        let positions = waiter.fill.clone().await;
         // The first waiter to finish publishes the answer and retires the fill,
         // in that order and under the fills lock, so no caller can find neither
         // the entry nor the fill and evaluate the file again. A fill started
@@ -708,7 +767,7 @@ impl PredicateCache {
             let mut in_flight = self.fills.lock();
             if in_flight
                 .get(&key)
-                .is_some_and(|current| current.ptr_eq(&shared_fill))
+                .is_some_and(|current| current.fill.ptr_eq(&waiter.fill))
             {
                 match positions.as_ref() {
                     Some(positions) => {

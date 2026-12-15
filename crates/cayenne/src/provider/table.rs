@@ -56995,6 +56995,14 @@ impl CayenneTableProvider {
         self.context.predicate_cache().pending_fills()
     }
 
+    /// Callers awaiting this table's unfinished predicate cache fills of the
+    /// file named `name`. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_fill_waiters(&self, name: &str) -> usize {
+        self.context.predicate_cache().fill_waiters(name)
+    }
+
     /// Per-file aggregate cache accounting for this table: aggregate runs that
     /// used the cache, files answered from it, files computed to fill it, and
     /// entries resident. Exposed so tests can require that a query answered
