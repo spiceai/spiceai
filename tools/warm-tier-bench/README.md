@@ -103,7 +103,7 @@ model on top.
 ## Workloads
 
 Every object's bytes follow from its path, so every byte read is checked
-against the source; a run with a wrong byte fails. Objects are named as
+against the source; a run with a wrong byte fails. Reads above 64 KiB are checked on the blocking pool, so the check does not hold a worker of the runtime under test. Objects are named as
 Cayenne names them (`<root>/cayenne/v1/datasets/<table>/data/g<gen>/<n>.vortex`,
 deletion vectors under `deletions/…arrow`), so the shipped binding decides
 what is cached. A request's latency counts from when it was due, not when it

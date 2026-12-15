@@ -293,6 +293,27 @@ pub fn object_bytes(seed: u64, range: Range<u64>) -> Bytes {
     Bytes::from(out).slice(skip..skip + len)
 }
 
+/// Reads above this size are checked on the blocking pool: generating the
+/// expected bytes takes about 0.6 ms per MiB, so 64 KiB is about 40 µs.
+const INLINE_CHECK_MAX: usize = 64 * 1024;
+
+/// Whether `got` is the bytes of `range` of the object with `seed`. Large
+/// reads are checked on the blocking pool, so the check holds no worker of
+/// the runtime under test; `None` when that check panicked (counted).
+async fn bytes_match(got: Bytes, seed: u64, range: Range<u64>) -> Option<bool> {
+    if got.len() <= INLINE_CHECK_MAX {
+        return Some(got == object_bytes(seed, range));
+    }
+    let r = tokio::task::spawn_blocking(move || got == object_bytes(seed, range)).await;
+    match r {
+        Ok(same) => Some(same),
+        Err(e) => {
+            note_join::<()>(Err(e));
+            None
+        }
+    }
+}
+
 /// An object's seed: its path's hash.
 pub fn seed_of(path: &Path) -> u64 {
     fnv(path.as_ref())
@@ -625,7 +646,7 @@ struct Counters {
 static PANICKED_TASKS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a request task's panic.
-pub fn note_join(r: std::result::Result<(), tokio::task::JoinError>) {
+pub fn note_join<T>(r: std::result::Result<T, tokio::task::JoinError>) {
     if let Err(e) = r {
         PANICKED_TASKS.fetch_add(1, Ordering::Relaxed);
         eprintln!("a request task failed: {e}");
@@ -1052,8 +1073,9 @@ impl Env {
     }
 
     /// Reads `range` of `path` as class `c`, recording into `ph` from
-    /// `scheduled`, and checks the bytes. With the `refetch` canary every
-    /// 1,000th lookup reads the store past the cache.
+    /// `scheduled`, and checks the bytes (reads above 64 KiB on the blocking
+    /// pool, after the latency is recorded and before the request ends). With
+    /// the `refetch` canary every 1,000th lookup reads the store past the cache.
     pub async fn read(
         &self,
         ph: &Arc<Phase>,
@@ -1078,13 +1100,16 @@ impl Env {
             Ok(Ok(got)) => {
                 class.done(scheduled);
                 class.bytes.fetch_add(got.len() as u64, Ordering::Relaxed);
-                if got == object_bytes(seed_of(path), range) {
-                    self.check
-                        .verified_bytes
-                        .fetch_add(got.len() as u64, Ordering::Relaxed);
-                } else {
-                    self.check.wrong_reads.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("wrong bytes read from {path}");
+                let len = got.len() as u64;
+                match bytes_match(got, seed_of(path), range).await {
+                    Some(true) => {
+                        self.check.verified_bytes.fetch_add(len, Ordering::Relaxed);
+                    }
+                    Some(false) => {
+                        self.check.wrong_reads.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("wrong bytes read from {path}");
+                    }
+                    None => {}
                 }
             }
             Ok(Err(e)) => {
@@ -1388,6 +1413,54 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         c: Common,
+    }
+
+    /// A read whose bytes differ counts one wrong read, and a correct one its
+    /// bytes as verified, below and above the size checked on the blocking pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reads_are_checked_below_and_above_the_blocking_size() {
+        let c = Cli::try_parse_from(["t", "--store", "mem", "--profile", "none", "--arm", "none"])
+            .expect("arguments")
+            .c;
+        let env = Env::open(c, "test", 64, None).await.expect("env");
+        let ph = Arc::new(Phase::default());
+        let small = INLINE_CHECK_MAX as u64;
+        let large = INLINE_CHECK_MAX as u64 * 4;
+        let mut verified = 0;
+        for (name, size) in [("small", small), ("large", large)] {
+            let good = Path::from(format!("t/{name}-good"));
+            let bad = Path::from(format!("t/{name}-bad"));
+            let content = object_bytes(seed_of(&good), 0..size);
+            env.raw
+                .put(&good, PutPayload::from_bytes(content))
+                .await
+                .expect("put good");
+            // The right bytes with one flipped.
+            let mut wrong = object_bytes(seed_of(&bad), 0..size).to_vec();
+            wrong[1] ^= 1;
+            env.raw
+                .put(&bad, PutPayload::from_bytes(Bytes::from(wrong)))
+                .await
+                .expect("put bad");
+            env.read(&ph, C::Lookup, &good, 0..size, Instant::now())
+                .await;
+            verified += size;
+            assert_eq!(env.check.verified_bytes.load(Ordering::Relaxed), verified);
+            let before = env.check.wrong_reads.load(Ordering::Relaxed);
+            env.read(&ph, C::Lookup, &bad, 0..size, Instant::now())
+                .await;
+            assert_eq!(
+                env.check.wrong_reads.load(Ordering::Relaxed),
+                before + 1,
+                "{name}"
+            );
+            assert_eq!(
+                env.check.verified_bytes.load(Ordering::Relaxed),
+                verified,
+                "{name}"
+            );
+        }
+        assert_eq!(env.check.wrong_reads.load(Ordering::Relaxed), 2);
     }
 
     /// A phase held busy is not drained, whatever requests it counts, and is
