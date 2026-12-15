@@ -7,8 +7,9 @@
 # (object-native-cdc-location-outage-duplicate-key.yaml).
 #
 # Every key is updated at most once (37 and 41 are coprime with the table
-# sizes), so each row has exactly two legal versions. Those checks, and the
-# check that no loaded row is lost, have no ledger entry: while the changes
+# sizes, and the run is far shorter than either), so each row has at most two
+# legal versions, which the source's final row determines. The checks of those
+# versions, of lost rows, and of gaps have no ledger entry: while the changes
 # are stuck, only rows the source has not yet delivered may differ.
 name: object-native-cdc-short-outage-stops-changes
 duration: 189s
@@ -118,18 +119,20 @@ steps:
   - sleep: 20s
   - stop-background: changes
 
-  # Every row is a legal version of its key (loaded, or loaded and updated
-  # once, or inserted by the workload), and every loaded row is still there.
+  # Every row is the source's row for its key, or, for a loaded key the
+  # source shows updated, the one version before that update. No loaded key
+  # is lost, and the inserts applied so far have no gap: changes arrive in
+  # order, so what is missing is only what came after the first failed write.
   - query: >-
-      SELECT count(*) AS illegal_rows FROM orders WHERE NOT (
-        (id BETWEEN 1 AND 20000 AND ((amount = id * 0.25 AND status = 'new') OR (amount = id * 0.25 + 1 AND status = 'upd')))
-        OR (id >= 100000 AND amount = (id - 100000) % 97 AND status = 'new'))
+      SELECT count(*) AS illegal_rows FROM orders o LEFT JOIN orders_source s ON o.id = s.id
+      WHERE s.id IS NULL OR NOT ((o.amount = s.amount AND o.status = s.status)
+        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1))
     expect: { rows: [[0]] }
     eventually: 30s
   - query: >-
-      SELECT count(*) AS illegal_rows FROM lines WHERE NOT (
-        (id BETWEEN 1 AND 50000 AND order_id = id / 5 AND qty IN (1, 2))
-        OR (id >= 100000 AND order_id = id AND qty = (id - 100000) % 9))
+      SELECT count(*) AS illegal_rows FROM lines o LEFT JOIN lines_source s ON o.id = s.id
+      WHERE s.id IS NULL OR NOT ((o.order_id = s.order_id AND o.qty = s.qty)
+        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1))
     expect: { rows: [[0]] }
     eventually: 30s
   - query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000
@@ -137,6 +140,12 @@ steps:
     eventually: 30s
   - query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000
     expect: { rows: [[50000]] }
+    eventually: 30s
+  - query: SELECT count(DISTINCT id) = max(id) - 100000 AS no_gap FROM orders WHERE id > 100000
+    expect: { rows: [[true]] }
+    eventually: 30s
+  - query: SELECT count(DISTINCT id) = max(id) - 100000 AS no_gap FROM lines WHERE id > 100000
+    expect: { rows: [[true]] }
     eventually: 30s
   # One row per key. These usually fail too, as in #17341: the outage leaves
   # a key with two rows. Not every run, so their ledger entries may pass.
@@ -146,21 +155,20 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines
     expect: { rows: [[0]] }
     eventually: 30s
-  # Each dataset holds exactly the source's rows. These fail: no change after
-  # the first failed write is applied.
-  - query: >-
-      SELECT (SELECT count(*) FROM (SELECT id, amount, status FROM orders EXCEPT ALL SELECT id, amount, status FROM orders_source))
-        + (SELECT count(*) FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)) = 0 AS caught_up
+  # Every source row is there. These fail: no change after the first failed
+  # write is applied. A duplicated key doesn't affect them, so they pass once
+  # the changes resume. With the checks above, they amount to holding exactly
+  # the source's rows.
+  - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)
     expect: { rows: [[true]] }
     eventually: 120s
-  - query: >-
-      SELECT (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines EXCEPT ALL SELECT id, order_id, qty FROM lines_source))
-        + (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)) = 0 AS caught_up
+  - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)
     expect: { rows: [[true]] }
     eventually: 60s
 
   # A restart applies every change the source holds: no source row is
-  # missing. A duplicated key, if any, survives the restart (#17341).
+  # missing, and every row is still legal. A duplicated key, if any, survives
+  # the restart (#17341).
   - stop: {}
   - start: {}
   - query: >-
@@ -171,3 +179,15 @@ steps:
       SELECT count(*) AS missing_rows FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)
     expect: { rows: [[0]] }
     eventually: 60s
+  - query: >-
+      SELECT count(*) AS illegal_rows FROM orders o LEFT JOIN orders_source s ON o.id = s.id
+      WHERE s.id IS NULL OR NOT ((o.amount = s.amount AND o.status = s.status)
+        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1))
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - query: >-
+      SELECT count(*) AS illegal_rows FROM lines o LEFT JOIN lines_source s ON o.id = s.id
+      WHERE s.id IS NULL OR NOT ((o.order_id = s.order_id AND o.qty = s.qty)
+        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1))
+    expect: { rows: [[0]] }
+    eventually: 30s

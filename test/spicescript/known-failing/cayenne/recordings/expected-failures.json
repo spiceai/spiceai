@@ -1457,7 +1457,7 @@
     {
       "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
-      "key": "query: SELECT (SELECT count(*) FROM (SELECT id, amount, status FROM orders EXCEPT ALL SELECT id, amount, status FROM orders_source)) + (SELECT count(*) FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)) = 0 AS caught_up",
+      "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"
@@ -1465,7 +1465,7 @@
     {
       "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
-      "key": "query: SELECT (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines EXCEPT ALL SELECT id, order_id, qty FROM lines_source)) + (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)) = 0 AS caught_up",
+      "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"
