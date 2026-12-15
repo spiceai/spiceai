@@ -261,8 +261,8 @@ async fn live_field_bytes(
                 .get_range(&run.path, file.row_lengths)
                 .await
                 .map_err(external)?;
-            for word in lengths.chunks_exact(8) {
-                let length = u64::from_le_bytes(word.try_into().map_err(external)?);
+            for word in lengths.as_chunks::<8>().0 {
+                let length = u64::from_le_bytes(*word);
                 sum = sum
                     .checked_add(length)
                     .ok_or_else(|| invalid("Native text length overflow"))?;
