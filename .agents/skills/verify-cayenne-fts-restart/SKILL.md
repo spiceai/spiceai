@@ -11,14 +11,14 @@ After changing full-text index rebuild, Cayenne file-mode acceleration, or `Refr
 
 ## Steps
 
-1. Use a `spiced` binary that contains the candidate fix. Do **not** let a script prepend `/home/box/.spice/bin` over it (Cartman's `restart_empty_fts.sh` does that and silently runs the installed release).
+1. Use a `spiced` binary that contains the candidate fix, and start it by its path. A wrapper script that puts an installed release's `bin` directory (such as `~/.spice/bin`) first on `PATH` silently runs that release instead.
 2. From a spicepod with `engine: cayenne`, `mode: file`, default (memory) FTS on a text column, and a small CSV:
    - `rm -rf .spice/data && mkdir -p .spice`
    - start spiced; wait for `/v1/ready`
    - `text_search` must return hits
    - SIGTERM; keep `.spice/data`; start again; wait for ready
    - `COUNT(*)` matches the corpus; `text_search` and `POST /v1/search` return the same hits (no empty HTTP 200)
-3. Automated unit coverage: `cargo test -p runtime-http --test integration_models --features models cayenne_full_text_search_finds_persisted_rows_after_a_restart`
+3. Automated integration coverage: `cargo test -p runtime-http --test integration_models --features models cayenne_full_text_search_finds_persisted_rows_after_a_restart`
 
 ## Pass / fail
 

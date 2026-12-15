@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use cayenne::metadata::{CdcDurability, CreateTableOptions, DeletionMode, VortexConfig};
+use cayenne::provider::partition_key::PartitionKeyField;
 use cayenne::{CayenneTableProvider, MetadataCatalog, SlotAdvancer};
 use common::{BackendType, TestFixture};
 use datafusion::datasource::TableProvider;
@@ -209,6 +210,9 @@ struct Workload {
     pk_keyset_cache_mb: Option<usize>,
     /// `true` = cold (datalake) tier enabled on a local `file://` store
     cold: bool,
+    /// `true` = the table is keyed by `id % 8` ([`partition_key`]): each data file
+    /// holds one key and records it. Object-native metastore only.
+    partitioned: bool,
 }
 
 // ============================================================================
@@ -303,10 +307,47 @@ async fn create_table(
         pk_keyset_cache_mb,
         cold,
         Vec::new(),
+        Vec::new(),
     )
     .await
 }
 
+/// The key of a [`Workload::partitioned`] table: `id % 8`.
+fn partition_key() -> Vec<PartitionKeyField> {
+    vec![PartitionKeyField {
+        name: "slot".to_string(),
+        expression: "id % 8".to_string(),
+        expr: col("id") % lit(8_i64),
+    }]
+}
+
+/// The table a workload walks: keyed by [`partition_key`] when it is partitioned.
+async fn create_workload_table(
+    fixture: &TestFixture,
+    name: &str,
+    w: &Workload,
+) -> TestResult<(Arc<CayenneTableProvider>, SessionContext)> {
+    create_table_with_retention(
+        fixture,
+        name,
+        w.mode,
+        w.durability,
+        w.pk_keyset_cache_mb,
+        w.cold,
+        Vec::new(),
+        if w.partitioned {
+            partition_key()
+        } else {
+            Vec::new()
+        },
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each walk sets every option a table is created with"
+)]
 async fn create_table_with_retention(
     fixture: &TestFixture,
     name: &str,
@@ -315,6 +356,7 @@ async fn create_table_with_retention(
     pk_keyset_cache_mb: Option<usize>,
     cold: bool,
     retention: Vec<Expr>,
+    partition_key: Vec<PartitionKeyField>,
 ) -> TestResult<(Arc<CayenneTableProvider>, SessionContext)> {
     // Local `file://` cold store per table (no object-store config needed —
     // the default local store resolves it).
@@ -329,6 +371,7 @@ async fn create_table_with_retention(
     } else {
         None
     };
+    let keyed = !partition_key.is_empty();
     let opts = CreateTableOptions {
         table_name: name.to_string(),
         schema: schema(),
@@ -347,9 +390,16 @@ async fn create_table_with_retention(
         fixture
             .data_store
             .create_with(catalog, ctx.runtime_env(), opts, |builder| {
-                builder.with_retention_filters(retention)
+                builder
+                    .with_retention_filters(retention)
+                    .with_partition_key(partition_key)
             })
             .await?,
+    );
+    assert_eq!(
+        table.metadata().vortex_config.partition_spec.is_some(),
+        keyed,
+        "the table is keyed exactly when the walk asks for a key"
     );
     if durability == Durability::Memory {
         // Arm mem-mode deferral (the runtime does this on the first replayable
@@ -372,10 +422,25 @@ async fn reopen_table(
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
+    // A keyed table opens only under the key its files record, as the runtime
+    // opens it under the dataset's `partition_by`.
+    let stored_key = fixture
+        .catalog
+        .get_table(name)
+        .await?
+        .vortex_config
+        .partition_spec
+        .is_some_and(|spec| !spec.is_empty());
     let provider = Arc::new(
         fixture
             .data_store
-            .open(catalog, ctx.runtime_env(), name)
+            .open_with(catalog, ctx.runtime_env(), name, |builder| {
+                builder.with_partition_key(if stored_key {
+                    partition_key()
+                } else {
+                    Vec::new()
+                })
+            })
             .await?,
     );
     ctx.register_table(name, Arc::clone(&provider) as Arc<dyn TableProvider>)?;
@@ -901,15 +966,7 @@ async fn run_sequential(
     history: &mut Vec<Op>,
 ) -> TestResult<bool> {
     let name = format!("seq_{:?}_{:?}_{seed}", w.mode, w.durability);
-    let (mut table, mut ctx) = create_table(
-        fixture,
-        &name,
-        w.mode,
-        w.durability,
-        w.pk_keyset_cache_mb,
-        w.cold,
-    )
-    .await?;
+    let (mut table, mut ctx) = create_workload_table(fixture, &name, w).await?;
     if matches!(w.mode, Mode::AutoCrossing) {
         assert!(
             table.should_capture_positions(),
@@ -1038,15 +1095,7 @@ async fn run_concurrent(
     history: &mut Vec<Op>,
 ) -> TestResult<bool> {
     let name = format!("conc_{:?}_{:?}_{seed}", w.mode, w.durability);
-    let (table0, ctx0) = create_table(
-        fixture,
-        &name,
-        w.mode,
-        w.durability,
-        w.pk_keyset_cache_mb,
-        w.cold,
-    )
-    .await?;
+    let (table0, ctx0) = create_workload_table(fixture, &name, w).await?;
     if matches!(w.mode, Mode::AutoCrossing) {
         assert!(
             table0.should_capture_positions(),
@@ -1361,6 +1410,7 @@ fn sequential(mode: Mode) -> Workload {
         seeds: scaled_seeds(24),
         pk_keyset_cache_mb: None,
         cold: false,
+        partitioned: false,
     }
 }
 // Sequential memory-CDC: drives the mem-tier append + checkpoint + seq-prefix bake
@@ -1379,6 +1429,7 @@ fn sequential_memory() -> Workload {
         seeds: scaled_seeds(16),
         pk_keyset_cache_mb: None,
         cold: false,
+        partitioned: false,
     }
 }
 fn concurrent_mixed(mode: Mode) -> Workload {
@@ -1393,6 +1444,7 @@ fn concurrent_mixed(mode: Mode) -> Workload {
         seeds: scaled_seeds(16),
         pk_keyset_cache_mb: None,
         cold: false,
+        partitioned: false,
     }
 }
 // Concurrent memory-CDC: foreground mem-tier upserts/deletes racing a background
@@ -1409,6 +1461,7 @@ fn concurrent_memory() -> Workload {
         seeds: scaled_seeds(8),
         pk_keyset_cache_mb: None,
         cold: false,
+        partitioned: false,
     }
 }
 // High-collision variant: a small key space with many ops drives repeated
@@ -1434,6 +1487,7 @@ fn concurrent_mixed_dense(mode: Mode, pk_keyset_cache_mb: Option<usize>) -> Work
         seeds: scaled_seeds(6),
         pk_keyset_cache_mb,
         cold: false,
+        partitioned: false,
     }
 }
 fn concurrent_upsert_only(mode: Mode) -> Workload {
@@ -1448,6 +1502,7 @@ fn concurrent_upsert_only(mode: Mode) -> Workload {
         seeds: scaled_seeds(10),
         pk_keyset_cache_mb: None,
         cold: false,
+        partitioned: false,
     }
 }
 // Sequential cold walk: mixed ops + promotion/GC, model-checked after every op.
@@ -1476,6 +1531,7 @@ fn sequential_cold() -> Workload {
         seeds: scaled_seeds(16),
         pk_keyset_cache_mb: None,
         cold: true,
+        partitioned: false,
     }
 }
 // Sequential cold upsert replay: upserts that keep re-inserting keys already in
@@ -1504,6 +1560,7 @@ fn sequential_cold_upsert_replay() -> Workload {
         seeds: scaled_seeds(12),
         pk_keyset_cache_mb: None,
         cold: true,
+        partitioned: false,
     }
 }
 // Concurrent cold: foreground mixed delete/upsert + promotions + restarts with
@@ -1529,6 +1586,7 @@ fn concurrent_cold() -> Workload {
         seeds: scaled_seeds(6),
         pk_keyset_cache_mb: None,
         cold: true,
+        partitioned: false,
     }
 }
 
@@ -1672,6 +1730,37 @@ test_on_data_store!(prop_sequential_key_impl);
 test_on_data_store!(prop_sequential_position_impl);
 test_on_data_store!(prop_sequential_auto_impl);
 test_with_backends!(prop_sequential_auto_crossing_impl);
+
+// --- Keyed tables (object-native metastore only) ---
+//
+// The same walks over a table keyed by `id % 8`: every write, merge and bake splits
+// its rows into files of each key, and the walk still converges to the model.
+fn keyed(w: Workload) -> Workload {
+    Workload {
+        partitioned: true,
+        ..w
+    }
+}
+#[test]
+fn prop_sequential_key_keyed_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, |f| {
+        run_workload(f, keyed(sequential(Mode::Key)))
+    })
+}
+#[test]
+fn prop_sequential_position_keyed_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, |f| {
+        run_workload(f, keyed(sequential(Mode::Position)))
+    })
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prop_concurrent_key_keyed_object_native() -> TestResult<()> {
+    common::run_with_backend(BackendType::ObjectNative, |f| {
+        run_workload(f, keyed(concurrent_mixed(Mode::Key)))
+    })
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
 
 // --- Memory-CDC convergence + count-exactness (mem-tier checkpoint + bake) ---
 //
@@ -2090,6 +2179,7 @@ async fn reupsert_survives_bake_merge_and_reload(
         None,
         false,
         retention,
+        Vec::new(),
     )
     .await?;
     let table_id = table.metadata().table_id.clone();

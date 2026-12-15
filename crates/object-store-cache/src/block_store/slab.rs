@@ -15,7 +15,8 @@ limitations under the License.
 */
 
 //! Packed slab files: `<dir>/slabs/slab-<id>.dat`, append-only, each entry in
-//! the shared format (4 KiB header page, then the data padded to 4 KiB).
+//! the shared format (4 KiB header page, then the data padded to 4 KiB). A
+//! node cache's `<dir>` is the blocks' folder in its directory, `blocks/`.
 //!
 //! - **Writes** reserve an offset in the one active slab under a lock and write
 //!   outside it, so writes run concurrently. A full slab is sealed: once its
@@ -112,7 +113,7 @@ use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_di
 
 /// Default slab size.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
-/// The block store's subdirectory of the cache directory.
+/// The slab store's subdirectory of the directory it opens in.
 pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;
@@ -434,6 +435,9 @@ pub struct SlabStore {
     read_hook: Mutex<Option<ReadHook>>,
     #[cfg(feature = "test-util")]
     reclaim_hook: Mutex<Option<ReadHook>>,
+    /// Reclaim the slab read longest ago first, by the heat as a read clock.
+    #[cfg(feature = "test-util")]
+    least_recently_read: std::sync::atomic::AtomicBool,
 }
 
 /// Runs on the blocking thread before each blocking read of a `get_parts`
@@ -1223,7 +1227,16 @@ impl SlabStore {
             read_hook: Mutex::new(None),
             #[cfg(feature = "test-util")]
             reclaim_hook: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            least_recently_read: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Takes slabs by the latest read clock (the heat) of their live
+    /// entries, oldest first, instead of by worth per byte.
+    #[cfg(feature = "test-util")]
+    pub fn set_least_recently_read(&self, on: bool) {
+        self.least_recently_read.store(on, Ordering::Relaxed);
     }
 
     /// Installs a fault-injection hook for put crash-window tests.
@@ -1510,6 +1523,10 @@ impl SlabStore {
             return Ok(VecDeque::new());
         }
         let index = Arc::clone(&self.index);
+        #[cfg(feature = "test-util")]
+        let by_recency = self.least_recently_read.load(Ordering::Relaxed);
+        #[cfg(not(feature = "test-util"))]
+        let by_recency = false;
         tokio::task::spawn_blocking(move || {
             // (value, bytes on disk, id).
             let mut weighed: Vec<(u128, u64, u32)> = candidates
@@ -1518,13 +1535,16 @@ impl SlabStore {
                     // The index lock is taken per slab, never across the whole
                     // walk, so reads and fills are not held up behind it.
                     let index = index.read();
-                    let value: u128 = entries
-                        .iter()
-                        .filter(|e| {
-                            index
-                                .get(&e.digest)
-                                .is_some_and(|l| l.is_copy(*id, e.offset))
-                        })
+                    let live = entries.iter().filter(|e| {
+                        index
+                            .get(&e.digest)
+                            .is_some_and(|l| l.is_copy(*id, e.offset))
+                    });
+                    if by_recency {
+                        let last = live.map(|e| u128::from(heat(&e.digest))).max();
+                        return (last.unwrap_or(0), 1, *id);
+                    }
+                    let value: u128 = live
                         .map(|e| u128::from(e.data_len) * (1 + u128::from(heat(&e.digest))))
                         .sum();
                     (value, (*disk).max(1), *id)
@@ -2144,7 +2164,7 @@ fn read_separately(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRea
 
 #[async_trait]
 impl BlockStore for SlabStore {
-    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()> {
+    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<bool> {
         let enc = Arc::clone(key.encoded());
         let entry_len = entry_len(bytes.len() as u64);
         ensure!(
@@ -2155,14 +2175,35 @@ impl BlockStore for SlabStore {
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
-        // Checked again when the entry is listed: a put of another version
-        // may be listed while this one is written.
-        ensure!(
-            self.objects.lock().admits(key.object(), meta),
-            OtherVersionSnafu {
-                path: &*key.object().path,
+        {
+            // Index before objects, the order `complete` takes them in.
+            let index = self.index.read();
+            let mut objects = self.objects.lock();
+            // Checked again when the entry is listed: a put of another version
+            // may be listed while this one is written.
+            ensure!(
+                objects.admits(key.object(), meta),
+                OtherVersionSnafu {
+                    path: &*key.object().path,
+                }
+            );
+            // The object's recorded version is proven to be this write's (an
+            // e-tag or a version named on both sides, equal) and the listed
+            // copy has this write's length: a read filled the block while an
+            // upload's copy was queued. The copy is kept: another would only
+            // supersede it at the cost of a synced tombstone. The bytes
+            // themselves are not compared; any other case is replaced.
+            if index
+                .get(&key.digest())
+                .is_some_and(|loc| loc.data_len as usize == bytes.len())
+                && objects
+                    .meta_of(key.object())
+                    .is_some_and(|m| m.proves_same_version(meta))
+            {
+                objects.note_meta(key.object(), meta);
+                return Ok(false);
             }
-        );
+        }
         let data_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let meta_enc = meta.encode();
         // No await between reserving and handing the reservation to the
@@ -2263,7 +2304,7 @@ impl BlockStore for SlabStore {
             }
             .fail()
         } else {
-            Ok(())
+            Ok(true)
         };
         // The first error: the entry's own write, then the index writes, then
         // the tombstone, then the refusal. An index that failed is rebuilt by

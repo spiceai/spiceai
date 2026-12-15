@@ -1,0 +1,119 @@
+name: text-search-cdc-deletes
+duration: 16s
+description: >
+  A full-text index on a change-captured Cayenne dataset drops the documents the
+  source deletes: text_search returns exactly the documents whose body holds the
+  term, after deletes that arrive through change capture and after a restart
+  that rebuilds the acceleration because its replication slot was dropped. A
+  dataset whose full-text `row_id` is not its primary key stops at the first
+  delete with an error that says to set `row_id` to the primary key, and its
+  index keeps agreeing with its table.
+
+sources:
+  src: { kind: postgres }
+
+# The spicepod as written, and the same with the prototype object-native
+# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
+variants:
+  as-written: federated
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: text-search-cdc-deletes
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params:
+        $merge: '${sources.src.params}'
+        pg_replication_slot: tsd_docs_${sources.src.namespace}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+    # The full-text index is keyed on `slug`, which a change-stream delete does
+    # not carry (it carries the primary key `id`).
+    - from: postgres:public.bad_docs
+      name: bad
+      params:
+        $merge: '${sources.src.params}'
+        pg_replication_slot: tsd_bad_${sources.src.namespace}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [slug] }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  # Odd ids hold `fox`, even ids `dog`.
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id int PRIMARY KEY, body text);
+        INSERT INTO docs SELECT i, CASE WHEN i % 2 = 1 THEN 'the quick fox ' || i ELSE 'the lazy dog ' || i END
+        FROM generate_series(1, 40) i;
+        CREATE TABLE bad_docs (id int PRIMARY KEY, slug text NOT NULL, body text);
+        INSERT INTO bad_docs SELECT i, 'doc-' || i, CASE WHEN i % 2 = 1 THEN 'the quick fox ' || i ELSE 'the lazy dog ' || i END
+        FROM generate_series(1, 40) i;
+  - start: { ready-timeout: 300s }
+
+  - query: SELECT id FROM text_search(docs, 'fox')
+    oracle-sql: SELECT id FROM docs WHERE body LIKE '%fox%'
+  - query: SELECT id FROM text_search(bad, 'fox')
+    oracle-sql: SELECT id FROM bad_docs WHERE body LIKE '%fox%'
+
+  # New documents arrive, then two are deleted from each table.
+  - source-exec:
+      src: |
+        INSERT INTO docs VALUES (101, 'a new fox 101'), (102, 'a new dog 102');
+        INSERT INTO bad_docs VALUES (101, 'doc-101', 'a new fox 101'), (102, 'doc-102', 'a new dog 102');
+  - query: SELECT id FROM docs WHERE id > 100
+    oracle-sql: SELECT id FROM docs WHERE id > 100
+    eventually: 60s
+  - source-exec:
+      src: |
+        DELETE FROM docs WHERE id IN (3, 101);
+        DELETE FROM bad_docs WHERE id IN (3, 101);
+  - query: SELECT id FROM docs
+    oracle-sql: SELECT id FROM docs
+    eventually: 60s
+  - query: SELECT id FROM text_search(docs, 'fox')
+    oracle-sql: SELECT id FROM docs WHERE body LIKE '%fox%'
+    eventually: 30s
+
+  # The delete cannot reach the index of `bad`: the change stream stops before
+  # the delete, says to key the index on the primary key, and the index keeps
+  # agreeing with the table (it never holds a row the table dropped).
+  - assert-status: { dataset: bad, status: Error, message-contains: "Set `row_id` to the dataset's primary key" }
+    eventually: 60s
+  - query: SELECT id FROM bad WHERE id IN (3, 101) AND body LIKE '%fox%'
+    id: bad_table
+    expect: {}
+  - query: SELECT id FROM text_search(bad, 'fox') WHERE id IN (3, 101)
+    expect: { same-as: bad_table }
+  - query: SELECT id FROM text_search(bad, 'fox') WHERE id NOT IN (3, 101)
+    oracle-sql: SELECT id FROM bad_docs WHERE body LIKE '%fox%' AND id NOT IN (3, 101)
+
+  # The slot of `docs` disappears while Spice is down, after more deletes: the
+  # next start rebuilds the acceleration from the source, and the full-text
+  # index drops the documents the source no longer has.
+  - stop: {}
+  - source-exec:
+      src: |
+        DELETE FROM docs WHERE id IN (1, 5, 7, 102);
+        UPDATE docs SET body = 'the quick fox again' WHERE id = 2;
+        SELECT pg_drop_replication_slot('tsd_docs_' || current_database());
+  # `bad` stops again at the delete its slot still holds, so readiness is not
+  # waited for.
+  - start: { ready: false }
+  - query: SELECT id FROM docs
+    oracle-sql: SELECT id FROM docs
+    eventually: 120s
+  - query: SELECT id FROM text_search(docs, 'fox')
+    oracle-sql: SELECT id FROM docs WHERE body LIKE '%fox%'
+    eventually: 30s
+  - query: SELECT id FROM text_search(docs, 'dog')
+    oracle-sql: SELECT id FROM docs WHERE body LIKE '%dog%'
+  - assert-log: { contains: ['Dataset docs: rebuilt the acceleration from the source; resuming change streaming'] }
