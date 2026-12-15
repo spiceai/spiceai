@@ -39,7 +39,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     InputDistributionRequirements, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    StatisticsArgs,
+    StatisticsArgs, StatisticsContext,
 };
 use parking_lot::Mutex;
 
@@ -107,17 +107,16 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 /// When `context`'s memory pool can give every partition of `input` a sort of
 /// its own (see [`max_sort_partitions`]), each partition is sorted in memory
 /// reserved for it ([`ReservedSortExec`]) and a `SortPreservingMergeExec`
-/// combines them. The merge
-/// polls each input partition from its own task, so everything below it — each
-/// sort, and whatever `input` computes per partition — runs concurrently, not
-/// on the one task that drains the result. Otherwise the partitions are
-/// coalesced into one spilling `SortExec`, the plan a single sort always used.
+/// combines them. The merge polls each input partition from its own task, so
+/// everything below it — each sort, and whatever `input` computes per partition
+/// — runs concurrently, not on the one task that drains the result. Otherwise
+/// the partitions are coalesced into one sort, in memory reserved for it too.
+/// Each sort reserves what it is estimated to hold, within bounds (see
+/// [`sort_share`]), and spills past it.
 ///
-/// It is all partitions or one, never a subset: sorts sharing a pool too small
-/// for them fail ("Not enough memory to continue external sort") where one
-/// sort spills and finishes, and re-partitioning the input down to fewer sorts
-/// with a round-robin `RepartitionExec` can deadlock a spilling sort under
-/// memory pressure.
+/// It is all partitions or one, never a subset: re-partitioning the input down
+/// to fewer sorts with a round-robin `RepartitionExec` can deadlock a spilling
+/// sort under memory pressure.
 ///
 /// Partitions `input` already delivers in this order (its advertised ordering
 /// satisfies the sort) are merged without being sorted again. The order equals
@@ -151,23 +150,36 @@ pub fn sort_plan(
     }
     let sorted: Arc<dyn ExecutionPlan> = if already_ordered {
         input
-    } else if let Some(sorts) = (partitions > 1 && partitions <= max_sort_partitions(context))
+    } else if partitions == 1 {
+        tracing::debug!(
+            "Sorting data by columns {:?} using one DataFusion SortExec",
+            sort_columns
+        );
+        Arc::new(SortExec::new(ordering.clone(), input))
+    } else if let Some(sorts) = (partitions <= max_sort_partitions(context))
         .then(|| reserved_partition_sorts(&input, sort_columns, partitions, context))
         .flatten()
     {
         Arc::new(sorts)
     } else {
+        // One sort of every partition, in memory reserved for it: as much of a
+        // partition sort's reservation as half the free pool allows, so a small
+        // pool still sorts.
+        let input: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
+        let least = sort_partition_bytes(context).min(half_free(context));
+        let bytes = sort_share(&input, 1, least, context);
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using one DataFusion SortExec",
+            bytes,
+            "Sorting data by columns {:?} as one, in reserved memory",
             sort_columns
         );
-        let input: Arc<dyn ExecutionPlan> = if partitions > 1 {
-            Arc::new(CoalescePartitionsExec::new(input))
-        } else {
-            input
-        };
-        Arc::new(SortExec::new(ordering.clone(), input))
+        Arc::new(ReservedSortExec::try_new(
+            input,
+            sort_columns,
+            bytes,
+            context,
+        )?)
     };
     if sorted.properties().output_partitioning().partition_count() <= 1 {
         return Ok(sorted);
@@ -175,24 +187,17 @@ pub fn sort_plan(
     Ok(Arc::new(SortPreservingMergeExec::new(ordering, sorted)))
 }
 
-/// A sort for each of `input`'s `partitions`, each with its share of half of what
-/// `context`'s pool has free (at least [`sort_partition_bytes`]) reserved now, or
-/// `None` when the pool cannot grant every share: a pass planned at the same time
-/// may have taken the memory this one counted as free.
+/// A sort for each of `input`'s `partitions`, each with [`sort_share`] reserved
+/// now (at least [`sort_partition_bytes`]), or `None` when the pool cannot grant
+/// every share: a pass planned at the same time may have taken the memory this
+/// one counted as free.
 fn reserved_partition_sorts(
     input: &Arc<dyn ExecutionPlan>,
     sort_columns: &[String],
     partitions: usize,
     context: &TaskContext,
 ) -> Option<ReservedSortExec> {
-    let pool = context.memory_pool();
-    let floor = sort_partition_bytes(context);
-    let share = match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => {
-            (limit.saturating_sub(pool.reserved()) / 2 / partitions).max(floor)
-        }
-        MemoryLimit::Infinite | MemoryLimit::Unknown => floor,
-    };
+    let share = sort_share(input, partitions, sort_partition_bytes(context), context);
     match ReservedSortExec::try_new(Arc::clone(input), sort_columns, share, context) {
         Ok(sorts) => {
             tracing::debug!(
@@ -213,6 +218,36 @@ fn reserved_partition_sorts(
             );
             None
         }
+    }
+}
+
+/// The memory each of `partitions` sorts of `input`'s rows reserves under
+/// `context`: what each is estimated to hold (`input`'s statistics, split
+/// evenly), at least `least` and at most its share of half of what a bounded
+/// pool has free. A sort past its reservation spills, so an estimate that falls
+/// short costs spilling, not a failure; one that is absent reserves `least`.
+fn sort_share(
+    input: &Arc<dyn ExecutionPlan>,
+    partitions: usize,
+    least: usize,
+    context: &TaskContext,
+) -> usize {
+    let most = (half_free(context) / partitions).max(least);
+    StatisticsContext::new()
+        .compute(input.as_ref(), &StatisticsArgs::new())
+        .ok()
+        .and_then(|statistics| statistics.total_byte_size.get_value().copied())
+        .map_or(least, |bytes| bytes.div_ceil(partitions))
+        .clamp(least, most)
+}
+
+/// Half of what `context`'s bounded memory pool has free; unbounded for an
+/// unbounded pool.
+fn half_free(context: &TaskContext) -> usize {
+    let pool = context.memory_pool();
+    match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / 2,
+        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     }
 }
 
@@ -244,9 +279,8 @@ fn sort_partition_bytes(context: &TaskContext) -> usize {
 /// Free, not total: another consumer already holding the pool — a concurrent
 /// rewrite of another table sharing a carved compaction pool, say — leaves
 /// less for these sorts, and planning a full set of them anyway is how they
-/// would run each other out of memory. Consumers that start after planning are
-/// not seen: a partition whose reservation they leave the pool short of fails
-/// before it reads a row.
+/// would run each other out of memory. The sorts reserve their memory when the
+/// plan is made, so consumers that start later cannot take it from them.
 #[must_use]
 pub fn max_sort_partitions(context: &TaskContext) -> usize {
     let per_sort = sort_partition_bytes(context);
@@ -587,8 +621,9 @@ pub struct ReservedSortExec {
     /// The memory each partition's sort reserves.
     bytes: usize,
     /// Each partition's reservation, made with the plan and handed to the
-    /// partition's sort when it starts. A partition run again, or a plan made
-    /// over an unbounded pool, has none and reserves when it starts.
+    /// partition's sort when it starts. A partition run again, a plan made over
+    /// an unbounded pool, or one rebuilt with new children has none and
+    /// reserves when it starts.
     reserved: Mutex<Vec<Option<Arc<ReservedMemoryPool>>>>,
     properties: Arc<PlanProperties>,
 }
@@ -609,6 +644,17 @@ impl ReservedSortExec {
         bytes: usize,
         context: &TaskContext,
     ) -> Result<Self> {
+        Self::reserving_from(input, sort_columns, bytes, Some(context.memory_pool()))
+    }
+
+    /// [`Self::try_new`], reserving from `pool` now, or with no pool, when each
+    /// partition starts.
+    fn reserving_from(
+        input: Arc<dyn ExecutionPlan>,
+        sort_columns: &[String],
+        bytes: usize,
+        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<Self> {
         let ordering = build_lex_ordering(&input.schema(), sort_columns).ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "Cannot sort by {sort_columns:?}: the columns do not resolve"
@@ -616,8 +662,9 @@ impl ReservedSortExec {
         })?;
         let input_properties = input.properties();
         let partitions = input_properties.output_partitioning().partition_count();
-        let parent = context.memory_pool();
-        let reserved = if matches!(parent.memory_limit(), MemoryLimit::Finite(_)) {
+        let reserved = if let Some(parent) =
+            pool.filter(|pool| matches!(pool.memory_limit(), MemoryLimit::Finite(_)))
+        {
             (0..partitions)
                 .map(|partition| {
                     ReservedMemoryPool::try_new(
@@ -677,6 +724,17 @@ impl ExecutionPlan for ReservedSortExec {
         vec![false]
     }
 
+    fn partition_statistics(
+        &self,
+        partition: Option<usize>,
+    ) -> Result<Arc<datafusion::common::Statistics>> {
+        // Sorting keeps every row.
+        StatisticsContext::new().compute(
+            self.input.as_ref(),
+            &StatisticsArgs::new().with_partition(partition),
+        )
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
     }
@@ -702,12 +760,12 @@ impl ExecutionPlan for ReservedSortExec {
                 children.len()
             ))
         })?;
-        // Made over no pool, the new plan reserves when each partition starts.
-        Ok(Arc::new(Self::try_new(
+        // The new plan reserves when each partition starts.
+        Ok(Arc::new(Self::reserving_from(
             input,
             &self.sort_columns,
             self.bytes,
-            &TaskContext::default(),
+            None,
         )?))
     }
 

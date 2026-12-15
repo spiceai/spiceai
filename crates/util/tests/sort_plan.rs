@@ -299,6 +299,7 @@ async fn memory_already_held_counts_against_the_sort_width() {
         "with most of the pool held elsewhere, the partitions sort as one:\n{}",
         plan_text(&plan)
     );
+    drop(plan);
     drop(held);
     assert_eq!(
         max_sort_partitions(&ctx),
@@ -327,33 +328,52 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
-/// Planning a sort per partition reserves each its share of half of what the
-/// pool has free, not only the least a sort needs, and dropping the plan returns
+/// Planning a sort per partition reserves for each what it is estimated to
+/// hold: the least a sort needs for a small input, and for a large one no more
+/// than its share of half of what the pool has free. Dropping the plan returns
 /// it.
 #[test]
-fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
+fn each_partition_sort_reserves_what_it_is_estimated_to_hold_within_its_share() {
     let reservation = 1024 * 1024;
     let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
     let parts = partitions();
     let pool = 4 * parts.len() * per_sort;
     let ctx = bounded_context(pool, reservation);
-    let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
+
+    let small = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     assert!(
-        plan_text(&plan).contains("ReservedSortExec"),
+        plan_text(&small).contains("ReservedSortExec"),
         "a sort per partition:\n{}",
-        plan_text(&plan)
+        plan_text(&small)
     );
     assert_eq!(
         ctx.memory_pool().reserved(),
-        parts.len() * (2 * per_sort),
-        "each sort holds its share, twice the least a sort needs"
+        parts.len() * per_sort,
+        "a small input reserves the least a sort needs"
     );
-    drop(plan);
+    drop(small);
     assert_eq!(
         ctx.memory_pool().reserved(),
         0,
         "dropping the plan returns it"
     );
+
+    // Each partition repeats one batch, so the source reports the size of every
+    // copy while the test holds one.
+    let batch = batches(&rows(&scrambled(20_000, 3), "big"), 20_000)
+        .pop()
+        .expect("one batch");
+    let copies = 3 * per_sort / batch.get_array_memory_size() + 1;
+    let input =
+        MemorySourceConfig::try_new_exec(&vec![vec![batch; copies]; parts.len()], schema(), None)
+            .expect("memory source");
+    let large = sort_plan(input, &["k".to_string()], &ctx).expect("plan builds");
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        parts.len() * (pool / 2 / parts.len()),
+        "a large input reserves its share of half the free pool, not more"
+    );
+    drop(large);
 }
 
 /// A pool that cannot grant every partition its reservation grants none, so
@@ -390,10 +410,11 @@ async fn a_tight_pool_sorts_all_partitions_as_one() {
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     let text = plan_text(&plan);
     assert!(
-        text.contains("CoalescePartitionsExec")
+        text.contains("ReservedSortExec")
+            && text.contains("CoalescePartitionsExec")
             && !text.contains("SortPreservingMergeExec")
             && !text.contains("RepartitionExec"),
-        "five partitions do not fit two sorts, so they are sorted as one:\n{text}"
+        "five partitions do not fit two sorts, so they are sorted as one, in reserved memory:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
