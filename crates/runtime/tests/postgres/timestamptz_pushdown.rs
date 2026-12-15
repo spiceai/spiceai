@@ -28,7 +28,13 @@ limitations under the License.
 //!   the window answers with zero rows, with `now()` already folded into the
 //!   literal it pushes down;
 //! - the rows `ev_fb` loads are selected by the refresh window, whose filter casts
-//!   the column (`ts AT TIME ZONE 'UTC'`) instead of the literal.
+//!   the column (`ts AT TIME ZONE 'UTC'`) instead of the literal. `PostgreSQL`
+//!   compares that `timestamp` with the `timestamptz` bound in the session
+//!   `TimeZone`, so the window is right only while the connection pool pins every
+//!   session to UTC;
+//! - a `date_trunc` on the column is unparsed into `ev_fed`'s scan SQL, where
+//!   `PostgreSQL` truncates in the session `TimeZone` and `DataFusion` in UTC, so it
+//!   relies on that pin too.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -144,6 +150,16 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                 )
                 .await?
                 .get(0);
+            // A UTC midnight three days back. All 24 hourly rows of that UTC day are
+            // in the table.
+            let day: String = client
+                .query_one(
+                    "SELECT to_char(date_trunc('day', now() AT TIME ZONE 'UTC') - interval '3 days', \
+                     'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                    &[],
+                )
+                .await?
+                .get(0);
 
             let mut ev_fb = dataset(port, "ev_fb");
             ev_fb.time_column = Some("ts".to_string());
@@ -195,6 +211,14 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     format!("nts < TIMESTAMP '{}'", bound.trim_end_matches('Z')),
                     format!("nts < TIMESTAMP '{}'", bound.trim_end_matches('Z')),
                 ),
+                // `PostgreSQL` counts the half-open UTC day, which no session zone moves.
+                (
+                    "ev_fed",
+                    format!("date_trunc('day', ts) = TIMESTAMPTZ '{day}'"),
+                    format!(
+                        "ts >= TIMESTAMPTZ '{day}' AND ts < TIMESTAMPTZ '{day}' + INTERVAL '24 hours'"
+                    ),
+                ),
             ];
             for (table, spice_filter, pg_filter) in &cases {
                 let spice = single_count(
@@ -203,6 +227,11 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                 let expected =
                     postgres_count(&client, &format!("SELECT count(*) FROM events WHERE {pg_filter}"))
                         .await?;
+                if expected == 0 {
+                    failures.push(format!(
+                        "{table} WHERE {spice_filter}: PostgreSQL counted no rows, so the case proves nothing"
+                    ));
+                }
                 if spice != expected {
                     failures.push(format!(
                         "{table} WHERE {spice_filter}: Spice counted {spice}, PostgreSQL {expected}"
@@ -232,6 +261,19 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             let sql = pushed_down_sql(&plan)?;
             if !sql.contains("AS TIMESTAMP WITH TIME ZONE)") {
                 failures.push(format!("the pushed-down bound is not a timestamptz: {sql}"));
+            }
+
+            // `date_trunc` reaches `PostgreSQL`, so the session `TimeZone` decides it.
+            let plan = run_query(
+                &rt,
+                &format!(
+                    "EXPLAIN SELECT count(*) FROM ev_fed WHERE date_trunc('day', ts) = TIMESTAMPTZ '{day}'"
+                ),
+            )
+            .await?;
+            let sql = pushed_down_sql(&plan)?;
+            if !sql.to_ascii_lowercase().contains("date_trunc") {
+                failures.push(format!("date_trunc was not pushed down: {sql}"));
             }
 
             anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
