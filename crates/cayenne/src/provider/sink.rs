@@ -1216,8 +1216,10 @@ mod tests {
                 (Arc::clone(&consumed), Arc::clone(&release));
             let stream_schema = Arc::clone(&schema);
             let batches = futures::stream::unfold(0_i64, move |i| {
-                let (consumed, release) =
-                    (Arc::clone(&consumed_for_stream), Arc::clone(&release_for_stream));
+                let (consumed, release) = (
+                    Arc::clone(&consumed_for_stream),
+                    Arc::clone(&release_for_stream),
+                );
                 let schema = Arc::clone(&stream_schema);
                 async move {
                     match i {
@@ -1261,7 +1263,11 @@ mod tests {
                     is_retriable_error(&error),
                     "a refresh that published nothing stays retriable: {error}"
                 );
-                assert_eq!(visible_rows(&ctx, &provider).await, 1, "nothing was appended");
+                assert_eq!(
+                    visible_rows(&ctx, &provider).await,
+                    1,
+                    "nothing was appended"
+                );
             } else {
                 assert_eq!(result.expect("write_all"), 3);
                 assert_eq!(
