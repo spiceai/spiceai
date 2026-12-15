@@ -2,8 +2,8 @@
 additionalLabels: {}
 
 image:
-  repository: ghcr.io/spiceai/spiceai-nightly
-  tag: latest-models # 2.5.0-unstable
+  repository: spiceai/spiceai
+  tag: 2.5.0-rc.1
 replicaCount: 1
 
 # The role spiced runs as (`spiced --role`):
