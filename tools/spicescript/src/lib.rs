@@ -331,6 +331,17 @@ pub async fn run(cli: Args) -> Result<bool> {
         println!("not run: {script}");
     }
 
+    // Before any base release is downloaded: a refused `--duckdb-version` is
+    // reported at once, not after a download or behind its failure.
+    if let Some(version) = cli.duckdb_version.clone() {
+        let default = source::duckdb_cli::version(None)?;
+        anyhow::ensure!(
+            !cli.record_failures || version.trim_start_matches('v') == default,
+            "--record-failures records the ledger at DuckDB {default}, the newest release test/duckdb_versions.json lists; drop --duckdb-version {version} to record"
+        );
+        source::duckdb_cli::set_default_version(version)?;
+    }
+
     // Each base release the selected runs start on, resolved and downloaded
     // once; `--from` replaces them all.
     let mut releases = std::collections::BTreeMap::new();
@@ -390,14 +401,6 @@ pub async fn run(cli: Args) -> Result<bool> {
     cleanup::install_signal_handler();
     if let Some(limit) = cli.max_wait {
         runner::set_max_wait(limit);
-    }
-    if let Some(version) = cli.duckdb_version.clone() {
-        let default = source::duckdb_cli::version(None)?;
-        anyhow::ensure!(
-            !cli.record_failures || version.trim_start_matches('v') == default,
-            "--record-failures records the ledger at DuckDB {default}, the newest release test/duckdb_versions.json lists; drop --duckdb-version {version} to record"
-        );
-        source::duckdb_cli::set_default_version(version)?;
     }
     if let Some(from) = &cli.from {
         anyhow::ensure!(
