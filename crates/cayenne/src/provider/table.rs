@@ -2941,6 +2941,10 @@ impl ScanViewCache {
                     // instance's own acknowledged commit is stale at any age.
                     && (!(current.view.captured_nothing || current_input_only)
                         || (version_before == version_after && current.order == version_after))
+                    // A view never known current has no read deadline to meet, so a
+                    // replica's scan of it would stop at once (see `ReadDeadline`).
+                    && (!current_input_only
+                        || current.view.raw.scan_guard.current_at_boot_ns() != 0)
             }
         };
         if !servable {
@@ -13892,8 +13896,10 @@ impl CayenneTableProvider {
     /// committed state. Evicts the cached files of the table's dataset folder
     /// that the current snapshot does not name, retired files included: the
     /// retention keeps those in the object store for scans on an older
-    /// snapshot, which read them from there. Does nothing while the committed
-    /// state is not settled.
+    /// snapshot, which read them from there. Files a commit is about to make
+    /// readable are kept: those a write of this process still holds
+    /// ([`super::uncommitted_files`]) and those recorded for a snapshot that is
+    /// not current yet. Does nothing while the committed state is not settled.
     async fn reconcile_disk_cache(&self) {
         let Some(disk_cache) = self.disk_cache.as_deref() else {
             return;
@@ -13909,6 +13915,9 @@ impl CayenneTableProvider {
             return;
         };
         let table_name = self.table_metadata.table_name.as_str();
+        // Read before the recorded files: a write stops holding its files only
+        // after the catalog records them, so none held here is missing from both.
+        let mut held = self.uncommitted_files.held_keys();
         let files = match native.cacheable_files(&self.table_metadata.table_id).await {
             Ok(Some(files)) => files,
             Ok(None) => return,
@@ -13938,15 +13947,23 @@ impl CayenneTableProvider {
             .data
             .iter()
             .chain(&files.deletions)
-            .map(|file| Self::retired_file_location(&root, file.key.as_str()))
+            .map(|file| file.key.as_str())
+            .chain(files.unpublished.iter().map(String::as_str))
+            .map(|key| Self::retired_file_location(&root, key))
             .collect();
+        // A deletion vector can still be held after an overwrite retired it.
+        for key in &files.retired {
+            held.remove(key.rsplit('/').next().unwrap_or(key));
+        }
         // A data path belongs to one table, the only table in its dataset's
         // log (a partitioned dataset is one table whose files record their
         // partition key, and a new or rebuilt dataset gets a fresh folder), so
         // what this table's committed state does not name under it is
         // unreferenced.
         let evicted = cache
-            .evict_unreferenced(namespace, storage.prefix(), |path| keep.contains(path))
+            .evict_unreferenced(namespace, storage.prefix(), |path| {
+                keep.contains(path) || path.filename().is_some_and(|name| held.contains(name))
+            })
             .await;
         tracing::debug!(
             table = table_name,
@@ -47869,6 +47886,10 @@ impl CayenneTableProvider {
                         captured_at,
                     }
                 } else {
+                    // Recorded before the build starts: its driver publishes the
+                    // view for other scans whether or not this one is still here,
+                    // and a replica's scan of a view never known current stops.
+                    raw.scan_guard.files_current_at(files_current_at);
                     let build = self.spawn_scan_view_build(
                         raw,
                         structural_version,
@@ -108873,4 +108894,5 @@ mod tests {
     mod scan_deletes_across_compaction;
     mod staged_publish_drain;
     mod update_visibility;
+    mod warm_tier_uncommitted_files;
 }
