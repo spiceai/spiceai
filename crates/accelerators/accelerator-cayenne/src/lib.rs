@@ -3479,6 +3479,17 @@ impl CayenneAccelerator {
                     &["cayenne_target_file_size_mb"],
                 ),
             };
+            // A stream-append table flushes its inline rows by their decoded size,
+            // unless an operator-set flush cap or the closed loop sizes the flush.
+            config.inline_flush_max_decoded_bytes = if refresh_write_profile(source, acceleration)
+                == RefreshWriteProfile::StreamAppend
+                && !config.pinned_tuning_actuators.inline_flush
+                && !config.dynamic_tuning
+            {
+                hw.inline_flush_decoded_budget()
+            } else {
+                0
+            };
 
             // Report the resolution once per *resolved configuration*, not once per
             // provider construction: this function runs on every
@@ -3568,7 +3579,7 @@ impl CayenneAccelerator {
                     inferred_schema_present = workload.inferred_metadata.is_present(),
                     has_primary_key = workload.has_primary_key,
                     is_upsert = workload.is_upsert,
-                    "Cayenne auto-tuned config: pk_keyset_cache={:?}MB, target_file_size={}MB, upload_concurrency={}, write_concurrency_override={:?}, sort_columns={:?}, compression_strategy={:?}, delta_encoding={}, pk_conflict_detection={}, deletion_mode={}, compaction_trigger_files={}, compaction_trigger_protected_snapshots={}, compaction_trigger_snapshot_age_ms={}, compaction_max_levels={}, compaction_max_files_per_pick={}, compaction_background_interval_ms={}, inline_max_rows={}, inline_max_bytes={}, inline_max_buffer_bytes={}, inline_flush_max_rows={}, inline_flush_max_segments={}, inline_flush_max_bytes={}, cdc_durability={}, cdc_mem_tier_max_bytes={}, cdc_mem_tier_min_flush_bytes={}",
+                    "Cayenne auto-tuned config: pk_keyset_cache={:?}MB, target_file_size={}MB, upload_concurrency={}, write_concurrency_override={:?}, sort_columns={:?}, compression_strategy={:?}, delta_encoding={}, pk_conflict_detection={}, deletion_mode={}, compaction_trigger_files={}, compaction_trigger_protected_snapshots={}, compaction_trigger_snapshot_age_ms={}, compaction_max_levels={}, compaction_max_files_per_pick={}, compaction_background_interval_ms={}, inline_max_rows={}, inline_max_bytes={}, inline_max_buffer_bytes={}, inline_flush_max_rows={}, inline_flush_max_segments={}, inline_flush_max_bytes={}, inline_flush_max_decoded_bytes={}, cdc_durability={}, cdc_mem_tier_max_bytes={}, cdc_mem_tier_min_flush_bytes={}",
                     config.pk_keyset_cache_mb,
                     config.target_vortex_file_size_mb,
                     config.upload_concurrency,
@@ -3590,6 +3601,7 @@ impl CayenneAccelerator {
                     config.inline_flush_max_rows,
                     config.inline_flush_max_segments,
                     config.inline_flush_max_bytes,
+                    config.inline_flush_max_decoded_bytes,
                     config.cdc_durability.as_str(),
                     config.cdc_mem_tier_max_bytes,
                     config.cdc_mem_tier_min_flush_bytes,
@@ -11937,7 +11949,39 @@ mod tests {
                 ),
                 "{table_name}"
             );
+            // Only the sink flushes its inline rows by their decoded size.
+            assert!(
+                (64 * 1_048_576..=1_073_741_824).contains(&config.inline_flush_max_decoded_bytes),
+                "{table_name}: {}",
+                config.inline_flush_max_decoded_bytes
+            );
+            assert_eq!(reference.inline_flush_max_decoded_bytes, 0, "{table_name}");
         }
+
+        // An operator-set flush cap sizes the sink's flush instead.
+        let mut pinned = TestAccelerationSource::new("sink_pinned").with_connector_name("sink");
+        pinned.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            refresh_mode: Some(RefreshMode::Append),
+            params: [(
+                "cayenne_inline_flush_max_rows".to_string(),
+                "1200000".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let config = CayenneAccelerator::get_vortex_config("sink_pinned", &pinned)
+            .await
+            .expect("config should be valid");
+        assert_eq!(
+            (
+                config.inline_flush_max_rows,
+                config.inline_flush_max_decoded_bytes
+            ),
+            (1_200_000, 0)
+        );
 
         // The same append from a source with a refresh keeps the bulk-append profile.
         let mut dataset = TestAccelerationSource::new("s3_append").with_connector_name("s3");

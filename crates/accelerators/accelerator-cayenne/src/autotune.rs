@@ -395,6 +395,18 @@ impl HardwareProfile {
         }
     }
 
+    /// Decoded bytes of inline rows at which a stream-append table flushes its
+    /// inline tier (`inline_flush_max_decoded_bytes`): 1/48 of host memory,
+    /// clamped to `[64 MiB, 1 GiB]`. Every scan reads every inline row, so the
+    /// ceiling holds on any host.
+    #[must_use]
+    pub fn inline_flush_decoded_budget(&self) -> i64 {
+        const FLOOR_BYTES: u64 = 64 * MIB;
+        const CEIL_BYTES: u64 = 1024 * MIB;
+        let bytes = (self.total_mem_bytes / 48).clamp(FLOOR_BYTES, CEIL_BYTES);
+        i64::try_from(bytes).unwrap_or(i64::MAX)
+    }
+
     /// In-RAM CDC tier caps (`cdc_durability: memory`) from host memory.
     ///
     /// * `max_bytes` (the per-table writer-side spill cap) scales at ~1/64 of
@@ -916,6 +928,16 @@ mod tests {
     }
 
     // ---- inline_flush_caps (relocated from mod.rs) ------------------------
+
+    #[test]
+    fn inline_flush_decoded_budget_scales_with_memory_up_to_one_gib() {
+        let budget = |mem| profile(16, mem, ResolvedAccelerationStorage::LocalSsd)
+            .inline_flush_decoded_budget();
+        assert_eq!(budget(0), 64 * 1024 * 1024);
+        assert_eq!(budget(16 * GIB), 357_913_941);
+        assert_eq!(budget(48 * GIB), 1024 * 1024 * 1024);
+        assert_eq!(budget(1024 * GIB), 1024 * 1024 * 1024);
+    }
 
     #[test]
     fn inline_flush_caps_scale_with_memory_and_storage() {

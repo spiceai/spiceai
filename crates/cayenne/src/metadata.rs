@@ -1140,6 +1140,17 @@ pub struct VortexConfig {
         alias = "inline_memtable_max_bytes"
     )]
     pub inline_flush_max_bytes: i64,
+    /// Decoded Arrow bytes of inline rows at which a keyless, partitioned table
+    /// without authoritative `sort_columns` checkpoints its inline data to Vortex,
+    /// in place of `inline_flush_max_rows`; 0 leaves the row cap in charge.
+    ///
+    /// The bytes are estimated as inline rows times the decoded bytes per row of
+    /// the table's previous flush, so a table's first flush after open still
+    /// fires at `inline_flush_max_rows`. Such a table with `cluster_by` also
+    /// writes each flush in cluster order. Scans read every inline row, so this
+    /// bounds the inline rows a scan reads.
+    #[serde(default)]
+    pub inline_flush_max_decoded_bytes: i64,
     /// Maximum age (ms) of buffered data in a streaming append before the sink
     /// cuts the segment and publishes it, bounding ingest-to-queryable latency
     /// for long-lived insert streams (e.g. ADBC bulk ingest). Each segment is a
@@ -1830,6 +1841,7 @@ impl Default for VortexConfig {
             inline_flush_max_rows: default_inline_flush_max_rows(),
             inline_flush_max_segments: default_inline_flush_max_segments(),
             inline_flush_max_bytes: default_inline_flush_max_bytes(),
+            inline_flush_max_decoded_bytes: 0,
             stream_publish_interval_ms: default_stream_publish_interval_ms(),
             pk_conflict_detection: PkConflictDetection::default(),
             pk_keyset_cache_mb: None,

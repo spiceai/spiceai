@@ -642,6 +642,13 @@ impl CayenneContext {
         self.live_actuators.inline_flush_max_bytes().max(0)
     }
 
+    /// Decoded inline bytes before checkpointing to Vortex; see
+    /// [`crate::metadata::VortexConfig::inline_flush_max_decoded_bytes`].
+    #[must_use]
+    pub(crate) fn inline_flush_max_decoded_bytes(&self) -> i64 {
+        self.config.inline_flush_max_decoded_bytes.max(0)
+    }
+
     /// How primary-key deletions are recorded and applied for PK tables, as
     /// configured. The default `auto` lets each PK table choose as it grows (see
     /// `PkDeletionMode`); a PK-less table always uses position deletes; `key` or
