@@ -67376,9 +67376,10 @@ mod tests {
     async fn small_tier_merge_runs_while_large_tier_merge_is_in_flight() {
         use arrow::datatypes::{DataType, Field, Schema};
 
-        // ~3 KiB per row on disk, so each large run exceeds the 8 MiB tier-0
-        // ceiling (asserted below).
-        const LARGE_RUN_ROWS: i64 = 3_600;
+        // ~3 KiB per row on disk (a base64-alphabet payload), so each large run
+        // is ~600 KiB: over `PROTECTED_TIER_BASE_BYTES`, so tier 1 or above
+        // (asserted below), while the runs the hook writes stay tier 0.
+        const LARGE_RUN_ROWS: i64 = 200;
         const PAYLOAD_BYTES: usize = 4096;
         const NEW_KEY: i64 = 1_000_000;
 
