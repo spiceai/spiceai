@@ -675,6 +675,7 @@ mod tests {
     async fn text_match_exec_reports_its_metrics() {
         use crate::generation::text_search::exec::TextMatchExec;
         use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::metrics::MetricValue;
 
         let (_, index) = indexed_table().await;
         let field_index = Arc::new(
@@ -701,8 +702,11 @@ mod tests {
             Some(3)
         );
         assert_eq!(metrics.output_rows(), Some(3));
+        // `sum_by_name` skips the dedicated `OutputBatches` variant.
         assert_eq!(
-            metrics.sum_by_name("output_batches").map(|m| m.as_usize()),
+            metrics
+                .sum(|m| matches!(m.value(), MetricValue::OutputBatches(_)))
+                .map(|m| m.as_usize()),
             Some(1)
         );
         assert!(metrics.sum_by_name("match_time").is_some());
