@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q74"
+---
++------------------+---------------------+--------------------+
+| customer_id      | customer_first_name | customer_last_name |
++------------------+---------------------+--------------------+
+| AAAAAAAAOJLDPAAA | Barbara             | Aaron              |
+| AAAAAAAALCMHCAAA | Billy               | Aaron              |
+| AAAAAAAALJHFBAAA | Charles             | Aaron              |
+| AAAAAAAALBDCMAAA | Gary                | Aaron              |
+| AAAAAAAAGLAJBAAA | Georgia             | Aaron              |
+| AAAAAAAAEHFHCBAA | Gerald              | Aaron              |
+| AAAAAAAACGHHEAAA | Jasmine             | Aaron              |
+| AAAAAAAAODCIIAAA | Jason               | Aaron              |
+| AAAAAAAANMECDAAA | John                | Aaron              |
+| AAAAAAAAICGMIAAA | Joshua              | Aaron              |
++------------------+---------------------+--------------------+
