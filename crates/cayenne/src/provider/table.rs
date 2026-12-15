@@ -3544,6 +3544,9 @@ pub struct CayenneTableProvider {
     /// Test-only counters and fault injection for the statistics listing.
     #[cfg(test)]
     test_listing: Arc<TestListingSeams>,
+    /// Test-only: while set, every subset rewrite fails before it reads a file.
+    #[cfg(test)]
+    test_fail_subset_rewrite: Arc<AtomicBool>,
     /// Test-only seam fired by `load_existing_pk_index` after its fenced capture
     /// and before its scans, so a test can run a checkpoint in the window a keyset
     /// rebuild reads the table after that capture. Consumed on first fire.
@@ -4234,6 +4237,9 @@ pub struct CayenneTableProvider {
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
     last_small_file_compact_path: Arc<AtomicU8>,
+    /// Pauses this table's compaction triggers after one fails. Shared across
+    /// writer clones.
+    compaction_backoff: Arc<super::compaction::CompactionBackoff>,
     /// Monotonic *version stamp* for the current snapshot directory's file set
     /// (NOT a file count). Bumped by one on every current-dir publish in
     /// [`Self::publish_current_snapshot_files_changed_under_held_fence`]
@@ -7083,7 +7089,7 @@ fn post_write_compaction_failed_message(
     } else {
         format!(
             "Failed to compact table '{table}' after a write, so queries read its unmerged files \
-             until a later compaction succeeds; compaction runs again after later writes. See \
+             until a later compaction succeeds; compaction pauses, then runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
         )
     }
@@ -16545,6 +16551,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_listing: Arc::default(),
             #[cfg(test)]
+            test_fail_subset_rewrite: Arc::default(),
+            #[cfg(test)]
             test_post_keyset_capture_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_inline_publish_hook: Arc::new(ParkingMutex::new(None)),
@@ -16801,6 +16809,7 @@ impl CayenneTableProvider {
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
+            compaction_backoff: Arc::default(),
             current_dir_generation: Arc::new(AtomicU64::new(0)),
             snapshot_lineage: Arc::new(AtomicU64::new(0)),
             last_moved_snapshot_files: Arc::new(ParkingMutex::new(None)),
@@ -19591,6 +19600,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_listing: Arc::clone(&self.test_listing),
             #[cfg(test)]
+            test_fail_subset_rewrite: Arc::clone(&self.test_fail_subset_rewrite),
+            #[cfg(test)]
             test_post_keyset_capture_hook: Arc::clone(&self.test_post_keyset_capture_hook),
             #[cfg(test)]
             test_post_inline_publish_hook: Arc::clone(&self.test_post_inline_publish_hook),
@@ -19759,6 +19770,7 @@ impl CayenneTableProvider {
             new_files_since_last_compaction: Arc::clone(&self.new_files_since_last_compaction),
             subset_rewrite_lost_to_delete: Arc::clone(&self.subset_rewrite_lost_to_delete),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
+            compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
             snapshot_lineage: Arc::clone(&self.snapshot_lineage),
             // Shared so a writer clone's move records the published files where the
@@ -29123,13 +29135,10 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Failed,
                     );
-                    tracing::warn!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        error = %e,
-                        "Subset small-file rewrite failed; falling back to full snapshot rewrite"
-                    );
-                    // Fall through to full rewrite.
+                    // The pass ends here. A full rewrite would sort the whole table
+                    // where the pick failed and, on a table with no primary key, hold
+                    // writers off throughout.
+                    return Err(e);
                 }
             }
         }
@@ -29560,6 +29569,13 @@ impl CayenneTableProvider {
         generation_before: u64,
     ) -> Result<bool> {
         let pass_start = Instant::now();
+        #[cfg(test)]
+        if self.test_fail_subset_rewrite.load(Ordering::Acquire) {
+            return Err(Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: "injected subset rewrite failure".to_string(),
+            });
+        }
 
         let picked: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
         // The picked files by bare file name, which is how a delete-file row's
@@ -33168,12 +33184,8 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Failed,
                     );
-                    tracing::warn!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        error = %e,
-                        "Subset tiered rewrite failed; falling back to full snapshot rewrite"
-                    );
+                    // The pass ends here, as the small-file pass's does.
+                    return Err(e);
                 }
             }
         }
@@ -60888,9 +60900,10 @@ impl Drop for MaintenanceTickRunning<'_> {
     }
 }
 
-#[async_trait::async_trait]
-impl super::compaction::CompactionRunner for CayenneTableProvider {
-    async fn run_compaction_trigger(&self) -> std::result::Result<bool, String> {
+impl CayenneTableProvider {
+    /// One compaction trigger's passes, outside the pause that follows a failed
+    /// trigger.
+    async fn run_compaction_passes(&self) -> std::result::Result<bool, String> {
         // A quiesced instance has been replaced or removed; its periodic tick may
         // still fire until the last copy drops, and must do nothing.
         if self.is_maintenance_closed() {
@@ -61173,6 +61186,18 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             .await
             .map_err(|e| e.to_string())?;
         Ok(baked || leveled)
+    }
+}
+
+#[async_trait::async_trait]
+impl super::compaction::CompactionRunner for CayenneTableProvider {
+    async fn run_compaction_trigger(&self) -> std::result::Result<bool, String> {
+        if self.compaction_backoff.paused() {
+            return Ok(false);
+        }
+        let outcome = self.run_compaction_passes().await;
+        self.compaction_backoff.record(&outcome);
+        outcome
     }
 
     fn compaction_target_name(&self) -> &str {
@@ -68225,7 +68250,7 @@ mod tests {
         assert_eq!(
             post_write_compaction_failed_message("orders", &"Object store error: timed out", None),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
-             until a later compaction succeeds; compaction runs again after later writes. See \
+             until a later compaction succeeds; compaction pauses, then runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
              error: timed out"
         );
@@ -108696,6 +108721,8 @@ mod tests {
     mod mem_tier_model_replay;
 
     mod append_only_compaction;
+
+    mod compaction_failure;
 
     mod auto_deletion_mode;
 

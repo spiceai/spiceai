@@ -343,6 +343,37 @@ async fn a_tight_pool_sorts_all_partitions_as_one() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
+/// A pool with room for a sort per partition sorts them as one when the input
+/// is estimated at more than half of what the pool has free: separate sorts
+/// that spill into one greedy pool can leave one holding nothing, which fails
+/// where one spilling sort finishes.
+#[test]
+fn an_input_larger_than_half_the_free_pool_sorts_as_one() {
+    let reservation = 1024 * 1024;
+    let parts = 4;
+    let pool = 2 * parts * (reservation + SORT_PARTITION_WORKING_BYTES);
+    let ctx = bounded_context(pool, reservation);
+    assert_eq!(
+        max_sort_partitions(&ctx),
+        parts,
+        "premise: the pool has room for a sort per partition"
+    );
+    // Each partition repeats one batch, so the source reports the size of every
+    // copy while the test holds one.
+    let batch = batches(&rows(&scrambled(20_000, 3), "big"), 20_000)
+        .pop()
+        .expect("one batch");
+    let copies = pool / 2 / parts / batch.get_array_memory_size() + 1;
+    let input = MemorySourceConfig::try_new_exec(&vec![vec![batch; copies]; parts], schema(), None)
+        .expect("memory source");
+    let plan = sort_plan(input, &["k".to_string()], &ctx).expect("plan builds");
+    let text = plan_text(&plan);
+    assert!(
+        text.contains("CoalescePartitionsExec") && !text.contains("SortPreservingMergeExec"),
+        "an input over half the free pool is sorted as one:\n{text}"
+    );
+}
+
 /// Under a pool several times smaller than its input, `sort_plan` must still
 /// finish — spilling — and order every row. Regression guard: a plan that
 /// round-robined the partitions down in front of a spilling sort deadlocked

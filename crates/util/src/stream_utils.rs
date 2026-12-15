@@ -39,7 +39,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     InputDistributionRequirements, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    StatisticsArgs,
+    StatisticsArgs, StatisticsContext,
 };
 use parking_lot::Mutex;
 
@@ -105,8 +105,10 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 /// Order `input` by `sort_columns` as a plan with one output partition.
 ///
 /// When `context`'s memory pool can give every partition of `input` a sort of
-/// its own (see [`max_sort_partitions`]), each partition is sorted by its own
-/// spilling `SortExec` and a `SortPreservingMergeExec` combines them. The merge
+/// its own (see [`max_sort_partitions`]) and `input`'s estimated size fits in
+/// half of what the pool has free ([`input_fits_sort_memory`]), each partition
+/// is sorted by its own spilling `SortExec` and a `SortPreservingMergeExec`
+/// combines them. The merge
 /// polls each input partition from its own task, so everything below it — each
 /// sort, and whatever `input` computes per partition — runs concurrently, not
 /// on the one task that drains the result. Otherwise the partitions are
@@ -150,7 +152,10 @@ pub fn sort_plan(
     }
     let sorted: Arc<dyn ExecutionPlan> = if already_ordered {
         input
-    } else if partitions > 1 && partitions <= max_sort_partitions(context) {
+    } else if partitions > 1
+        && partitions <= max_sort_partitions(context)
+        && input_fits_sort_memory(&input, context)
+    {
         tracing::debug!(
             partitions,
             "Sorting data by columns {:?} using a DataFusion SortExec per partition and SortPreservingMergeExec",
@@ -212,6 +217,25 @@ pub fn max_sort_partitions(context: &TaskContext) -> usize {
     match pool.memory_limit() {
         MemoryLimit::Finite(limit) => (limit.saturating_sub(pool.reserved()) / 2 / per_sort).max(1),
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+    }
+}
+
+/// Whether `input`'s estimated size fits in half of what `context`'s bounded
+/// memory pool has free, so the sorts [`sort_plan`] runs per partition need not
+/// spill. Sorts that spill into one greedy pool can leave one of them holding
+/// nothing, and it fails ("Not enough memory to continue external sort") where
+/// one sort of the same rows spills and finishes. An input whose statistics
+/// give no size does not fit; an unbounded pool fits any input.
+#[must_use]
+pub fn input_fits_sort_memory(input: &Arc<dyn ExecutionPlan>, context: &TaskContext) -> bool {
+    let pool = context.memory_pool();
+    match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => StatisticsContext::new()
+            .compute(input.as_ref(), &StatisticsArgs::new())
+            .ok()
+            .and_then(|statistics| statistics.total_byte_size.get_value().copied())
+            .is_some_and(|bytes| bytes <= limit.saturating_sub(pool.reserved()) / 2),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => true,
     }
 }
 
