@@ -32,7 +32,8 @@ use object_store_cache::testing::{
 use tokio::sync::Notify;
 
 use crate::support::{
-    dat_bytes, data, find_once, flip_byte, reclaim_one, slab_dir, slab_files, slab_names,
+    dat_bytes, data, find_in_slabs, find_once, flip_byte, reclaim_one, slab_dir, slab_files,
+    slab_names,
 };
 
 const MIB: usize = 1 << 20;
@@ -1276,10 +1277,13 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
     // directory is in its place) and slab 1 has no index and a `.dat` that
     // cannot be opened.
     let tmp = tempfile::tempdir().expect("tempdir");
+    // The slab store sits where the cache keeps its blocks.
+    let dir = tmp.path().join(object_store_cache::testing::BLOCKS_DIR);
+    let dir = dir.as_path();
     let len = 4096;
     let slab = 3 * entry_len(len as u64);
     {
-        let store = SlabStore::open(tmp.path(), slab).await.expect("open");
+        let store = SlabStore::open(dir, slab).await.expect("open");
         for i in 0..9 {
             store
                 .put(&key(i), block(i, len), &StoredMeta::NONE)
@@ -1288,33 +1292,33 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
         }
         store.close().await.expect("close");
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(dir);
     std::fs::remove_file(slabs.join("slab-00000000.idx")).expect("rm idx 0");
     std::fs::create_dir(slabs.join("slab-00000000.idx")).expect("idx 0 dir");
     std::fs::remove_file(slabs.join("slab-00000001.idx")).expect("rm idx 1");
     set_mode(&slabs.join("slab-00000001.dat"), 0o000);
-    let names = slab_names(tmp.path());
-    let dats = slab_files(tmp.path(), "dat");
+    let names = slab_names(dir);
+    let dats = slab_files(dir, "dat");
 
-    let opened = SlabStore::open(tmp.path(), slab).await;
+    let opened = SlabStore::open(dir, slab).await;
     assert!(
         opened.is_err(),
         "the open must fail with two unreadable slabs"
     );
-    assert_eq!(slab_names(tmp.path()), names, "no file changed");
+    assert_eq!(slab_names(dir), names, "no file changed");
     let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
         budget_bytes: 64 * MIB as u64,
         ..crate::support::config(tmp.path())
     })
     .await;
     assert!(cache.is_err(), "the cache stays off: {:?}", cache.err());
-    assert_eq!(slab_names(tmp.path()), names, "no file changed");
-    assert_eq!(slab_files(tmp.path(), "dat"), dats, "no slab changed");
+    assert_eq!(slab_names(dir), names, "no file changed");
+    assert_eq!(slab_files(dir, "dat"), dats, "no slab changed");
 
     // Once the files can be read, every block is served again.
     std::fs::remove_dir(slabs.join("slab-00000000.idx")).expect("rm idx 0 dir");
     set_mode(&slabs.join("slab-00000001.dat"), 0o600);
-    let store = SlabStore::open(tmp.path(), slab).await.expect("reopen");
+    let store = SlabStore::open(dir, slab).await.expect("reopen");
     assert_eq!(store.counters().quarantined_slabs, 0);
     for i in 0..9 {
         assert!(
@@ -1416,7 +1420,7 @@ async fn failed_superseded_copy_tombstone_never_brings_the_copy_back() {
     // Slab 0 was dropped whole, the other block with it.
     assert_eq!(reopened.len(), 0);
     assert!(
-        matches!(superseded, Ok(())),
+        matches!(superseded, Ok(true)),
         "the older copy's slab was dropped, so the put is durable: {superseded:?}"
     );
 }
@@ -1484,6 +1488,142 @@ async fn put_of_another_version_is_refused() {
         .await
         .expect("once removed, another version may be written");
     assert_eq!(store.len(), 2, "block 3 of B and the other object");
+}
+
+/// Bytes in the tombstone files of the slabs under `dir`.
+fn tombstone_bytes(dir: &Path) -> u64 {
+    slab_files(dir, "del").iter().map(|(_, len)| len).sum()
+}
+
+/// A block a read filled, then written again by an upload of the same
+/// version, stays one copy: no tombstone, no second copy on disk, and a
+/// reopened store serves the bytes.
+#[tokio::test]
+async fn same_version_put_of_a_listed_block_writes_no_second_copy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let bytes = block(0, 100_000);
+    store
+        .put(&key(0), bytes.clone(), &e_tag("A"))
+        .await
+        .expect("fill");
+    let before = dat_bytes(tmp.path());
+    store
+        .put(&key(0), bytes.clone(), &e_tag("A"))
+        .await
+        .expect("upload of the same version");
+    assert_eq!(store.len(), 1);
+    assert_eq!(tombstone_bytes(tmp.path()), 0, "a copy was superseded");
+    assert_eq!(dat_bytes(tmp.path()), before, "a second copy was written");
+    find_in_slabs(tmp.path(), &bytes[..64]);
+    assert!(same(
+        store.get(&key(0)).await.expect("get").as_ref(),
+        &bytes
+    ));
+    drop(store);
+
+    let store = open(tmp.path()).await;
+    assert_eq!(store.len(), 1);
+    assert!(same(
+        store.get(&key(0)).await.expect("get").as_ref(),
+        &bytes
+    ));
+}
+
+fn versioned(version: &str) -> StoredMeta {
+    StoredMeta {
+        version: Some(version.to_string()),
+        ..StoredMeta::NONE
+    }
+}
+
+/// A put of a listed block replaces the copy, with a tombstone, unless it
+/// shares an e-tag or a version with the copy's object: a copy not proven
+/// identical is never trusted. Each case gets a fresh store; `first` fills
+/// the block, `second` writes different bytes (of `second_len` bytes) of it.
+async fn assert_replaced(first: &StoredMeta, second: &StoredMeta, second_len: usize, why: &str) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    store
+        .put(&key(0), block(0, 100_000), first)
+        .await
+        .expect("fill");
+    let newer = block(1, second_len);
+    let written = store
+        .put(&key(0), newer.clone(), second)
+        .await
+        .expect("second put");
+    assert!(written, "{why}: the put was skipped");
+    assert!(tombstone_bytes(tmp.path()) > 0, "{why}: old copy kept");
+    assert!(
+        same(store.get(&key(0)).await.expect("get").as_ref(), &newer),
+        "{why}: the old bytes are served"
+    );
+    assert_eq!(store.len(), 1, "{why}");
+}
+
+#[tokio::test]
+async fn put_of_a_listed_block_without_proof_of_the_same_version_replaces_it() {
+    // The cached object names an e-tag, the put a version: nothing compared.
+    assert_replaced(&e_tag("A"), &versioned("v1"), 100_000, "one-sided field").await;
+    // The put names no version.
+    assert_replaced(&e_tag("A"), &StoredMeta::NONE, 100_000, "no version").await;
+    // The cached object names a size only; the put adds an e-tag and size.
+    let sized = StoredMeta {
+        size: Some(1 << 30),
+        ..StoredMeta::NONE
+    };
+    let sized_tag = StoredMeta {
+        e_tag: Some("A".into()),
+        ..sized.clone()
+    };
+    assert_replaced(&sized, &sized_tag, 100_000, "cached side names a size only").await;
+    // Same version, other length: the cached copy is not this write's.
+    assert_replaced(&e_tag("A"), &e_tag("A"), 90_000, "other length").await;
+
+    // Another version of the object is refused, and the copy kept.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let kept = block(0, 100_000);
+    store
+        .put(&key(0), kept.clone(), &e_tag("A"))
+        .await
+        .expect("fill");
+    let refused = store.put(&key(0), block(3, 100_000), &e_tag("B")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "another version: {refused:?}"
+    );
+    assert_eq!(tombstone_bytes(tmp.path()), 0);
+    assert!(same(store.get(&key(0)).await.expect("get").as_ref(), &kept));
+}
+
+/// A skipped put still gives the object's record the fields it names: a
+/// later put of another version id is refused.
+#[tokio::test]
+async fn skipped_put_merges_its_metadata_into_the_object() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let bytes = block(0, 100_000);
+    store
+        .put(&key(0), bytes.clone(), &e_tag("A"))
+        .await
+        .expect("fill");
+    let more = StoredMeta {
+        version: Some("v1".into()),
+        ..e_tag("A")
+    };
+    let written = store
+        .put(&key(0), bytes.clone(), &more)
+        .await
+        .expect("same version, more fields");
+    assert!(!written, "the put was written");
+    assert_eq!(tombstone_bytes(tmp.path()), 0);
+    let refused = store.put(&key(1), block(1, 1000), &versioned("v2")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "the merged version id v1 was not recorded: {refused:?}"
+    );
 }
 
 /// A put that names only some of the version fields keeps the object's
@@ -1642,7 +1782,7 @@ async fn racing_puts_of_two_versions_list_one() {
     let mut listed = Vec::new();
     for (i, joined) in results.into_iter().enumerate() {
         match joined.expect("put task") {
-            Ok(()) => listed.push(i as u64),
+            Ok(_) => listed.push(i as u64),
             Err(object_store_cache::Error::OtherVersion { .. }) => {}
             Err(e) => panic!("put {i}: {e}"),
         }

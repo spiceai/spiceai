@@ -317,7 +317,7 @@ fn make_s3_tpch_dataset(
     cayenne_metadata_dir: &std::path::Path,
 ) -> Dataset {
     let mut dataset = Dataset::new(
-        format!("s3://spiceai-demo-datasets/tpch/{name}/"),
+        format!("s3://spice-datasets-gjezag77s0hu/tpch/{name}/"),
         name.to_string(),
     );
     dataset.params = Some(Params::from_string_map(
@@ -713,7 +713,7 @@ fn make_datalake_nation_dataset(
     refresh_mode: RefreshMode,
 ) -> Dataset {
     let mut dataset = Dataset::new(
-        "s3://spiceai-demo-datasets/tpch/nation/".to_string(),
+        "s3://spice-datasets-gjezag77s0hu/tpch/nation/".to_string(),
         "nation".to_string(),
     );
     dataset.params = Some(Params::from_string_map(

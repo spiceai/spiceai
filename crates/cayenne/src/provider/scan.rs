@@ -249,7 +249,8 @@ impl SnapshotScanRef {
         }
     }
 
-    fn current_at_boot_ns(&self) -> u64 {
+    /// When the captured files were last known current; `0` when never.
+    pub(crate) fn current_at_boot_ns(&self) -> u64 {
         self.current_at_boot_ns.load(Ordering::Acquire)
     }
 }

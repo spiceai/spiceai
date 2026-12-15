@@ -61,7 +61,7 @@ use std::sync::LazyLock;
 use vortex::VortexSessionDefault;
 use vortex::file::WriteStrategyBuilder;
 use vortex::utils::aliases::hash_set::HashSet;
-use vortex_btrblocks::schemes::{binary, float, integer, string};
+use vortex_btrblocks::schemes::{float, integer, string};
 use vortex_btrblocks::{BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt, SchemeId};
 use vortex_session::VortexSession;
 
@@ -133,9 +133,9 @@ use crate::metadata::{
 /// maintenance writes and by delta writes that resolve to a full level.
 ///
 /// `Btrblocks` is the `BtrBlocks` cascade the Vortex writer defaults to, with
-/// [`DATA_BLOCK_MAX_BYTES`] applied. `Zstd` extends the default search with the
-/// Zstd string schemes (which the default deliberately excludes); the cascade then
-/// picks them per column when they win.
+/// [`DATA_BLOCK_MAX_BYTES`] applied. `Zstd` replaces the default's FSST and `OnPair`
+/// string schemes with Zstd: dictionaries still encode low-cardinality strings, and
+/// the cascade picks Zstd for the rest without training a symbol table per chunk.
 pub(crate) fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
     write_strategy(full_compressor_for(strategy))
 }
@@ -144,13 +144,16 @@ pub(crate) fn full_strategy_builder_for(strategy: &CompressionStrategy) -> Write
 fn full_compressor_for(strategy: &CompressionStrategy) -> BtrBlocksCompressorBuilder {
     match strategy {
         CompressionStrategy::Btrblocks => default_compressor(),
-        // The default preset leaves out the Zstd string scheme. The compact preset
-        // keeps it, along with the binary Zstd and Pco schemes, which stay out so
-        // that only the string search widens.
+        // The default preset leaves out the Zstd string and binary schemes; the
+        // compact preset keeps them, along with Pco, which stays out. FSST and
+        // OnPair stay out too: the cascade trains both on a sample of every chunk,
+        // and on text that Zstd compresses they cost that CPU without being chosen.
+        // FSST also encodes binary columns, which binary Zstd takes over.
         CompressionStrategy::Zstd => default_compressor().with_compact().exclude_schemes([
-            binary::ZstdScheme.id(),
             integer::PcoScheme.id(),
             float::PcoScheme.id(),
+            string::FSSTScheme.id(),
+            string::OnPairScheme::default().id(),
         ]),
     }
 }
@@ -501,6 +504,115 @@ mod tests {
         );
     }
 
+    /// Under `zstd`, binary columns use binary Zstd (FSST is out of the search),
+    /// and low-cardinality strings stay dictionaries.
+    #[test]
+    fn zstd_full_strategy_keeps_dictionaries_and_zstd_encodes_binary() {
+        use vortex::array::IntoArray;
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::arrays::VarBinViewArray;
+
+        let encodings = |array: &vortex::array::ArrayRef| {
+            let mut ctx = WRITE_SESSION.create_execution_ctx();
+            full_compressor_for(&CompressionStrategy::Zstd)
+                .build()
+                .compress(array, &mut ctx)
+                .expect("compress")
+                .display_tree_encodings_only()
+                .to_string()
+        };
+        let payloads: Vec<Vec<u8>> = (0..8192_u32)
+            .map(|row| {
+                format!("payload-{}-{row}", row.wrapping_mul(2_654_435_761) % 5000).into_bytes()
+            })
+            .collect();
+        let binary = encodings(
+            &VarBinViewArray::from_iter_bin(payloads.iter().map(Vec::as_slice)).into_array(),
+        );
+        assert!(
+            binary.starts_with("root: vortex.zstd(binary"),
+            "binary payloads must be Zstd-encoded: {binary}"
+        );
+        // In a periodic order Zstd beats a dictionary, so shuffle the values.
+        let mut state = 0x9e37_79b9_u64;
+        let services = encodings(
+            &VarBinViewArray::from_iter_str((0..8192).map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                format!("service-{}", state % 16)
+            }))
+            .into_array(),
+        );
+        assert!(
+            services.starts_with("root: vortex.dict(utf8"),
+            "16 distinct strings must stay a dictionary: {services}"
+        );
+    }
+
+    /// A table written with the `zstd` strategy reads back as written: NULL, empty
+    /// and repeated strings, and NULL, empty and wide binary values of every byte.
+    #[tokio::test]
+    async fn zstd_full_tier_round_trips_strings_and_binary() {
+        use std::sync::Arc;
+
+        use arrow::array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
+
+        let rows = 10_000_usize;
+        let body: Vec<Option<String>> = (0..rows)
+            .map(|row| match row % 7 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("repeated log line".to_string()),
+                _ => Some(format!(
+                    "{{\"ts\":{row},\"msg\":\"request {row} finished\",\"attrs\":{{\"k{}\":\"{}\"}},\"pad\":\"{}\"}}",
+                    row % 13,
+                    row * 31,
+                    "x".repeat(row % 300)
+                )),
+            })
+            .collect();
+        let service: Vec<Option<String>> = (0..rows)
+            .map(|row| (row % 11 != 0).then(|| format!("service-{}", row % 5)))
+            .collect();
+        // Up to 4 KiB per value: an 8,192-row block of `payload` holds ~10 MiB,
+        // so the 4 MiB cap splits it.
+        let payload: Vec<Option<Vec<u8>>> = (0..rows)
+            .map(|row| match row % 5 {
+                0 => None,
+                1 => Some(Vec::new()),
+                _ => Some(
+                    (0..row * 7919 % 4096)
+                        .map(|i| (i * 131 + row).to_le_bytes()[0])
+                        .collect(),
+                ),
+            })
+            .collect();
+        let batch = RecordBatch::try_from_iter([
+            ("body", Arc::new(StringArray::from(body)) as ArrayRef),
+            ("service", Arc::new(StringArray::from(service)) as ArrayRef),
+            (
+                "payload",
+                Arc::new(BinaryArray::from_iter(payload.iter().map(Option::as_deref))) as ArrayRef,
+            ),
+        ])
+        .expect("build the probe batch");
+
+        let uncapped = WriteStrategyBuilder::from_session(&WRITE_SESSION)
+            .with_btrblocks_builder(full_compressor_for(&CompressionStrategy::Zstd));
+        let (_, uncapped_segments) = write_file(Some(uncapped), &batch).await;
+        let (file, segments) = write_file(
+            Some(full_strategy_builder_for(&CompressionStrategy::Zstd)),
+            &batch,
+        )
+        .await;
+        assert!(
+            segments > uncapped_segments,
+            "the 4 MiB cap must split `payload`: {segments} segments vs {uncapped_segments}"
+        );
+        assert_eq!(read_file(file, &batch).await, batch);
+    }
+
     #[test]
     fn full_levels_use_default_strategy() {
         for level in FULL_LEVEL..=DELTA_ENCODING_MAX_LEVEL {
@@ -634,15 +746,10 @@ mod tests {
     /// Over the cap a string column's blocks are split, and the file reads back as written.
     #[tokio::test]
     async fn btrblocks_full_tier_splits_wide_string_blocks() {
-        use vortex::array::stream::ArrayStreamExt;
-        use vortex::arrow::ArrowSessionExt;
-        use vortex::file::OpenOptionsSessionExt;
-
         // ~3 KB strings: an 8,192-row block references ~24 MiB, so a 4 MiB cap
         // splits it into 1,024-row blocks.
         let batch = keyed_strings(16_384, 3000);
         let (default_file, default_segments) = write_file(None, &batch).await;
-        let session = write_session();
         let (full_file, full_segments) = write_file(
             Some(full_strategy_builder_for(&CompressionStrategy::Btrblocks)),
             &batch,
@@ -653,10 +760,22 @@ mod tests {
             "a 4 MiB cap must split the two 8,192-row blocks of `s`: {full_segments} segments vs {default_segments}"
         );
         assert!(full_file.len() > default_file.len() / 2);
+        assert_eq!(read_file(full_file, &batch).await, batch);
+    }
 
+    /// Reads a file written by [`write_file`] back as one batch with `like`'s schema.
+    async fn read_file(
+        file: vortex::buffer::ByteBuffer,
+        like: &arrow::array::RecordBatch,
+    ) -> arrow::array::RecordBatch {
+        use vortex::array::stream::ArrayStreamExt;
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::file::OpenOptionsSessionExt;
+
+        let session = write_session();
         let read = session
             .open_options()
-            .open_buffer(full_file)
+            .open_buffer(file)
             .expect("open")
             .scan()
             .expect("scan")
@@ -666,16 +785,12 @@ mod tests {
             .await
             .expect("read back");
         let mut ctx = vortex::array::VortexSessionExecute::create_execution_ctx(&session);
-        let target =
-            arrow::datatypes::Field::new_struct("", batch.schema().fields().clone(), false);
+        let target = arrow::datatypes::Field::new_struct("", like.schema().fields().clone(), false);
         let read = session
             .arrow()
             .execute_arrow(read, Some(&target), &mut ctx)
             .expect("to arrow");
-        let read = arrow::array::RecordBatch::from(
-            arrow::array::AsArray::as_struct(read.as_ref()).clone(),
-        );
-        assert_eq!(read, batch);
+        arrow::array::RecordBatch::from(arrow::array::AsArray::as_struct(read.as_ref()).clone())
     }
 
     /// One `Utf8` column of 8,192 distinct values that share long runs of text: no
