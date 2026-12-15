@@ -102,6 +102,19 @@ struct PlannedField {
     narrows: bool,
 }
 
+/// Why [`PartitionKey::try_compute_for`] could not compute the key of a row.
+#[derive(Debug)]
+pub(crate) enum KeyFailure {
+    /// The key column `column` could not be read at the table's type.
+    Convert { column: String, cause: String },
+    /// The key expression `expression`, as the table's `partition_by` writes
+    /// it, failed on a row.
+    Compute {
+        expression: String,
+        source: datafusion::error::DataFusionError,
+    },
+}
+
 /// A table's partition key, planned over its schema.
 #[derive(Debug)]
 pub(crate) struct PartitionKey {
@@ -173,6 +186,59 @@ impl PartitionKey {
                 encode_key(&value).ok()
             })
             .collect()
+    }
+
+    /// Whether the key of every row of `batches` can be computed, as the write
+    /// that puts those rows in the table's files computes it.
+    ///
+    /// `false` when a key expression fails on a row (a division by zero, a time
+    /// its type cannot hold), and for a batch that lacks a field's column or
+    /// holds it at another type than the table's, which this does not judge. A
+    /// field that is its column computes nothing, so it is not evaluated.
+    pub(crate) fn computes_for(&self, batches: &[RecordBatch]) -> bool {
+        self.fields
+            .iter()
+            .filter(|field| !matches!(field.field.expr, Expr::Column(_)))
+            .all(|field| batches.iter().all(|batch| field.computes_for(batch)))
+    }
+
+    /// Computes the key of every row of `batches`, as the write that puts those
+    /// rows in the table's files computes it, and reports why the first row it
+    /// cannot compute fails.
+    ///
+    /// Unlike [`Self::computes_for`], it judges a batch that holds a field's
+    /// column at another type than the table's, such as the string views an
+    /// update reads: that column is converted as the write converts it, and no
+    /// other column is. A batch that lacks the column is computed over nulls,
+    /// which the write stores for a column its rows lack. A field that is its
+    /// column computes nothing, so it is not evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyFailure::Compute`] with a key expression's own error, and
+    /// [`KeyFailure::Convert`] for a key column the table's type cannot hold.
+    pub(crate) fn try_compute_for(
+        &self,
+        batches: &[RecordBatch],
+    ) -> std::result::Result<(), KeyFailure> {
+        for field in self
+            .fields
+            .iter()
+            .filter(|field| !matches!(field.field.expr, Expr::Column(_)))
+        {
+            for batch in batches {
+                field.try_compute_for(batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any field computes its key from its column, so
+    /// [`Self::computes_for`] evaluates something.
+    pub(crate) fn computes_any(&self) -> bool {
+        self.fields
+            .iter()
+            .any(|field| !matches!(field.field.expr, Expr::Column(_)))
     }
 
     /// The tags a scan with `filters` (combined with `AND`) can find rows in.
@@ -438,6 +504,45 @@ impl PlannedField {
 
     fn is_column(&self, expr: &Expr) -> bool {
         matches!(expr, Expr::Column(column) if column.name == self.column)
+    }
+
+    /// Whether this field's key can be computed for every row of `batch`. The
+    /// file writer plans the expression with the execution properties
+    /// [`plan_field`] planned it with, so over a column of the table's type
+    /// both compute the same thing.
+    fn computes_for(&self, batch: &RecordBatch) -> bool {
+        if batch.num_rows() == 0 {
+            return true;
+        }
+        let Some(column) = batch.column_by_name(&self.column) else {
+            return false;
+        };
+        if column.data_type() != self.column_schema.field(0).data_type() {
+            return false;
+        }
+        RecordBatch::try_new(Arc::clone(&self.column_schema), vec![Arc::clone(column)])
+            .is_ok_and(|rows| self.over_column.evaluate(&rows).is_ok())
+    }
+
+    /// Computes this field's key for every row of `batch`, with its column
+    /// converted to the table's type when the batch holds it at another.
+    fn try_compute_for(&self, batch: &RecordBatch) -> std::result::Result<(), KeyFailure> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let rows =
+            arrow_tools::record_batch::try_cast_to(batch.clone(), Arc::clone(&self.column_schema))
+                .map_err(|error| KeyFailure::Convert {
+                    column: self.column.clone(),
+                    cause: error.to_string(),
+                })?;
+        self.over_column
+            .evaluate(&rows)
+            .map(drop)
+            .map_err(|source| KeyFailure::Compute {
+                expression: self.field.expression.clone(),
+                source,
+            })
     }
 
     /// The keys rows whose column holds one of `literals` have.
@@ -1023,5 +1128,183 @@ mod tests {
             ),
             other => panic!("a partitioned table refuses no key: {other:?}"),
         }
+    }
+
+    /// The rows an inline write may keep: those every key expression computes
+    /// over. A field that is its column computes nothing.
+    #[test]
+    fn a_key_computes_for_the_rows_its_expressions_accept() {
+        use arrow::array::{Int32Array, Int64Array, StringArray};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, true),
+            Field::new("divisor", DataType::Int64, false),
+        ]));
+        let tenant = PartitionKeyField {
+            name: "tenant".to_string(),
+            expression: "tenant".to_string(),
+            expr: col("tenant"),
+        };
+        let share = PartitionKeyField {
+            name: "share".to_string(),
+            expression: "1000 / divisor".to_string(),
+            expr: lit(1000_i64) / col("divisor"),
+        };
+        let by_column =
+            PartitionKey::try_new(std::slice::from_ref(&tenant), &schema).expect("plans");
+        let computed = PartitionKey::try_new(&[tenant, share], &schema).expect("plans");
+        let rows = |divisors: Vec<i64>| {
+            let tenants: Vec<Option<&str>> = divisors.iter().map(|_| Some("a")).collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(tenants)),
+                    Arc::new(Int64Array::from(divisors)),
+                ],
+            )
+            .expect("batch")
+        };
+        let narrow_divisor = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("tenant", DataType::Utf8, true),
+                Field::new("divisor", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![Some("a")])),
+                Arc::new(Int32Array::from(vec![4])),
+            ],
+        )
+        .expect("batch");
+        let without_divisor = rows(vec![4])
+            .project(&[0])
+            .expect("the tenant column alone");
+
+        assert_eq!(
+            (by_column.computes_any(), computed.computes_any()),
+            (false, true)
+        );
+        for (batches, expected, why) in [
+            (vec![], true, "no rows"),
+            (vec![rows(vec![])], true, "an empty batch"),
+            (vec![rows(vec![1, 2, 5])], true, "every divisor divides"),
+            (vec![rows(vec![1, 0, 5])], false, "one row divides by zero"),
+            (
+                vec![rows(vec![1, 2]), rows(vec![0])],
+                false,
+                "a later batch divides by zero",
+            ),
+            (
+                vec![narrow_divisor.clone()],
+                false,
+                "the key column is not of the table's type",
+            ),
+            (
+                vec![without_divisor.clone()],
+                false,
+                "the key column is missing",
+            ),
+        ] {
+            assert_eq!(computed.computes_for(&batches), expected, "{why}");
+        }
+        // A key of columns alone evaluates nothing, whatever the rows hold.
+        for batches in [
+            vec![rows(vec![1, 0, 5])],
+            vec![narrow_divisor],
+            vec![without_divisor],
+        ] {
+            assert!(by_column.computes_for(&batches));
+        }
+    }
+
+    /// A statement's replacement rows are judged with the cause of a failure,
+    /// and at whatever type they hold the key column: a column the table's
+    /// type holds is converted and computed, where an inline write
+    /// ([`PartitionKey::computes_for`]) leaves such rows to the file write.
+    #[test]
+    fn a_key_reports_why_a_row_does_not_compute() {
+        use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, true),
+            Field::new("divisor", DataType::Int64, false),
+        ]));
+        let tenant = PartitionKeyField {
+            name: "tenant".to_string(),
+            expression: "tenant".to_string(),
+            expr: col("tenant"),
+        };
+        let share = PartitionKeyField {
+            name: "share".to_string(),
+            expression: "1000 / divisor".to_string(),
+            expr: lit(1000_i64) / col("divisor"),
+        };
+        let by_column =
+            PartitionKey::try_new(std::slice::from_ref(&tenant), &schema).expect("plans");
+        let computed = PartitionKey::try_new(&[tenant, share], &schema).expect("plans");
+        let rows = |divisor: ArrayRef| {
+            let tenants: Vec<Option<&str>> = (0..divisor.len()).map(|_| Some("a")).collect();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("tenant", DataType::Utf8, true),
+                    Field::new("divisor", divisor.data_type().clone(), false),
+                ])),
+                vec![Arc::new(StringArray::from(tenants)), divisor],
+            )
+            .expect("batch")
+        };
+        let outcome =
+            |key: &PartitionKey, batches: &[RecordBatch]| match key.try_compute_for(batches) {
+                Ok(()) => "computes".to_string(),
+                Err(KeyFailure::Compute { expression, source }) => {
+                    format!("compute {expression}: {source}")
+                }
+                Err(KeyFailure::Convert { column, cause }) => format!("convert {column}: {cause}"),
+            };
+
+        for (divisor, expected, why) in [
+            (
+                Arc::new(Int64Array::from(vec![1, 2, 5])) as ArrayRef,
+                "computes",
+                "every divisor divides",
+            ),
+            (
+                Arc::new(Int64Array::from(Vec::<i64>::new())),
+                "computes",
+                "no rows",
+            ),
+            (
+                Arc::new(Int64Array::from(vec![1, 0, 5])),
+                "compute 1000 / divisor: Arrow error: Divide by zero error",
+                "one row divides by zero",
+            ),
+            (
+                Arc::new(Int32Array::from(vec![4])),
+                "computes",
+                "a narrower column is converted to the table's type",
+            ),
+            (
+                Arc::new(Int32Array::from(vec![4, 0])),
+                "compute 1000 / divisor: Arrow error: Divide by zero error",
+                "a converted column is computed too",
+            ),
+        ] {
+            assert_eq!(outcome(&computed, &[rows(divisor)]), expected, "{why}");
+        }
+        let unreadable = outcome(
+            &computed,
+            &[rows(Arc::new(StringArray::from(vec![Some("four")])))],
+        );
+        assert!(
+            unreadable.starts_with("convert divisor: "),
+            "a column the table's type cannot hold is not converted: {unreadable}"
+        );
+        // A key of columns alone evaluates nothing, whatever the rows hold.
+        assert_eq!(
+            outcome(
+                &by_column,
+                &[rows(Arc::new(Int64Array::from(vec![1, 0, 5])))]
+            ),
+            "computes"
+        );
     }
 }

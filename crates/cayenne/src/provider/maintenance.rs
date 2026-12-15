@@ -178,6 +178,12 @@ pub(crate) fn protected_snapshot_maintenance_trigger(
 #[derive(Default)]
 pub(crate) struct QueuedStatistics {
     pub(crate) stats: Option<Arc<ColumnStatsAccumulator>>,
+    /// The statistics of rows an inline flush moved into a data file. The
+    /// writes that buffered those rows queue their own statistics, in
+    /// `stats`, which count the rows and their nulls; these add what the
+    /// flush alone has, the rows' distinct-value sketches, and widen the
+    /// bounds to the rows.
+    pub(crate) flushed: Option<Arc<ColumnStatsAccumulator>>,
     /// Net change to the live row count across the coalesced writes
     /// (`inserted - superseded - deleted`). Accumulated alongside `stats` and
     /// applied as a [`RowCountUpdate::Delta`] when the stats are persisted.
@@ -207,6 +213,18 @@ impl QueuedStatistics {
                 }
                 Some(_) => {}
                 None => self.stats = Some(stats),
+            }
+        }
+        // No count rides on a flush's statistics, so one at another schema
+        // invalidates nothing: the one at the live schema is kept, and what
+        // the other held is not recorded.
+        if let Some(flushed) = other.flushed {
+            match &self.flushed {
+                Some(existing) if existing.schema() == flushed.schema() => {
+                    existing.merge_from(&flushed);
+                }
+                Some(existing) if existing.schema() == live_schema => {}
+                Some(_) | None => self.flushed = Some(flushed),
             }
         }
         self.live_rows_delta = self.live_rows_delta.saturating_add(other.live_rows_delta);
@@ -655,6 +673,7 @@ mod post_write_maintenance_tests {
         stats.update(&batch);
         QueuedStatistics {
             stats: Some(stats),
+            flushed: None,
             live_rows_delta: delta,
             live_rows_delta_count: count,
         }
