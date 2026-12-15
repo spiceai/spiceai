@@ -56,7 +56,6 @@ pub(crate) struct Store<K, V> {
     recency: BTreeMap<u64, K>,
     /// Table → file name → the keys of that file's entries.
     files: HashMap<u64, HashMap<Arc<str>, HashSet<K>>>,
-    evictions: u64,
 }
 
 impl<K: StoreKey, V: Clone> Store<K, V> {
@@ -69,7 +68,6 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             files: HashMap::new(),
-            evictions: 0,
         }
     }
 
@@ -131,7 +129,6 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
             };
             if let Some(evicted) = self.unlink(&oldest) {
                 self.bytes -= evicted.bytes;
-                self.evictions += 1;
             }
         }
     }
@@ -215,23 +212,21 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     }
 
     /// Entries the store holds.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Bytes the store's entries count against its budget.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
     /// Bytes the store may hold.
+    #[cfg(test)]
     pub(crate) fn budget(&self) -> usize {
         self.budget
-    }
-
-    /// Entries removed to make room for another.
-    pub(crate) fn evictions(&self) -> u64 {
-        self.evictions
     }
 
     /// Every key, least recently used first.
@@ -288,7 +283,7 @@ mod tests {
             None,
             "b was used least recently"
         );
-        assert_eq!((store.len(), store.bytes(), store.evictions()), (3, 300, 1));
+        assert_eq!((store.len(), store.bytes()), (3, 300));
         assert!(
             !store.insert(key(1, "e", 0), 5, 301),
             "an entry larger than the budget is not kept"

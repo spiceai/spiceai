@@ -285,7 +285,7 @@ impl SeenConjuncts {
 }
 
 /// Counts that let a check prove a scan used the cache rather than silently
-/// evaluating the conjunct.
+/// evaluating the conjunct. Process-local, never exported as metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PredicateCacheCounters {
     /// Scans whose predicate held at least one cacheable conjunct.
@@ -326,73 +326,6 @@ struct Counters {
     files_decided: AtomicU64,
     inserts: AtomicU64,
     write_fills: AtomicU64,
-}
-
-impl Counters {
-    const fn new() -> Self {
-        Self {
-            scans_observed: AtomicU64::new(0),
-            conjuncts_admitted: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            fills: AtomicU64::new(0),
-            fills_declined: AtomicU64::new(0),
-            fills_skipped_empty: AtomicU64::new(0),
-            files_decided: AtomicU64::new(0),
-            inserts: AtomicU64::new(0),
-            write_fills: AtomicU64::new(0),
-        }
-    }
-}
-
-/// Every table's counters together, for the process's metrics.
-static TOTALS: Counters = Counters::new();
-
-/// The predicate cache of the whole process: every table's counters summed,
-/// and the store they share.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PredicateCacheStats {
-    /// See [`PredicateCacheCounters::hits`].
-    pub hits: u64,
-    /// See [`PredicateCacheCounters::fills`].
-    pub fills: u64,
-    /// See [`PredicateCacheCounters::fills_declined`].
-    pub fills_declined: u64,
-    /// See [`PredicateCacheCounters::fills_skipped_empty`].
-    pub fills_skipped_empty: u64,
-    /// See [`PredicateCacheCounters::files_decided`].
-    pub files_decided: u64,
-    /// See [`PredicateCacheCounters::inserts`].
-    pub inserts: u64,
-    /// See [`PredicateCacheCounters::write_fills`].
-    pub write_fills: u64,
-    /// Entries removed to make room for another.
-    pub evictions: u64,
-    /// Entries the store holds.
-    pub entries: u64,
-    /// Bytes the store's entries count against its budget.
-    pub bytes: u64,
-    /// Bytes the store may hold.
-    pub budget_bytes: u64,
-}
-
-/// The process's predicate cache statistics.
-#[must_use]
-pub fn process_stats() -> PredicateCacheStats {
-    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-    let store = STORE.lock();
-    PredicateCacheStats {
-        hits: load(&TOTALS.hits),
-        fills: load(&TOTALS.fills),
-        fills_declined: load(&TOTALS.fills_declined),
-        fills_skipped_empty: load(&TOTALS.fills_skipped_empty),
-        files_decided: load(&TOTALS.files_decided),
-        inserts: load(&TOTALS.inserts),
-        write_fills: load(&TOTALS.write_fills),
-        evictions: store.evictions(),
-        entries: store.len() as u64,
-        bytes: store.bytes() as u64,
-        budget_bytes: store.budget() as u64,
-    }
 }
 
 type Fill = Shared<BoxFuture<'static, Option<Arc<RoaringTreemap>>>>;
@@ -438,10 +371,9 @@ impl Drop for PredicateCache {
 }
 
 impl PredicateCache {
-    /// Adds `n` to the counter `pick` selects, for this table and the process.
+    /// Adds `n` to the counter `pick` selects.
     fn count(&self, pick: fn(&Counters) -> &AtomicU64, n: u64) {
         pick(&self.counters).fetch_add(n, Ordering::Relaxed);
-        pick(&TOTALS).fetch_add(n, Ordering::Relaxed);
     }
 
     /// Makes the entries of files Cayenne retired the first to be evicted.

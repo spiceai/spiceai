@@ -370,11 +370,9 @@ impl SeenShapes {
                 .map(|(key, _)| Arc::clone(key));
             if let Some(oldest) = oldest
                 && let Some(removed) = self.seen.remove(&oldest)
+                && let Some(unprovable) = removed.unprovable
             {
-                TOTALS.shapes_forgotten.fetch_add(1, Ordering::Relaxed);
-                if let Some(unprovable) = removed.unprovable {
-                    self.unprovable_files -= unprovable.len();
-                }
+                self.unprovable_files -= unprovable.len();
             }
         }
         let entry = self.seen.entry(Arc::clone(key)).or_insert(Seen {
@@ -443,7 +441,7 @@ impl SeenShapes {
 }
 
 /// Counts that let a check prove a run answered files from the cache rather
-/// than reading them.
+/// than reading them. Process-local, never exported as metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileAggregateCacheCounters {
     /// Runs of a cacheable partial aggregate that consulted the cache.
@@ -482,76 +480,6 @@ struct Counters {
     unproven_files: AtomicU64,
     fresh_files: AtomicU64,
     proofs: AtomicU64,
-    /// Plan shapes forgotten to track a new one; only the process total counts.
-    shapes_forgotten: AtomicU64,
-}
-
-impl Counters {
-    const fn new() -> Self {
-        Self {
-            runs: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            fills: AtomicU64::new(0),
-            inserts: AtomicU64::new(0),
-            oversized: AtomicU64::new(0),
-            unproven_files: AtomicU64::new(0),
-            fresh_files: AtomicU64::new(0),
-            proofs: AtomicU64::new(0),
-            shapes_forgotten: AtomicU64::new(0),
-        }
-    }
-}
-
-/// Every table's counters together, for the process's metrics.
-static TOTALS: Counters = Counters::new();
-
-/// The per-file aggregate cache of the whole process: every table's counters
-/// summed, and the store they share.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FileAggregateCacheStats {
-    /// See [`FileAggregateCacheCounters::runs`].
-    pub runs: u64,
-    /// See [`FileAggregateCacheCounters::hits`].
-    pub hits: u64,
-    /// See [`FileAggregateCacheCounters::fills`].
-    pub fills: u64,
-    /// See [`FileAggregateCacheCounters::inserts`].
-    pub inserts: u64,
-    /// See [`FileAggregateCacheCounters::oversized`].
-    pub oversized: u64,
-    /// See [`FileAggregateCacheCounters::fresh_files`].
-    pub fresh_files: u64,
-    /// Plan shapes a table stopped tracking to track another, so a shape run
-    /// again starts its admission over.
-    pub shapes_forgotten: u64,
-    /// Entries removed to make room for another.
-    pub evictions: u64,
-    /// Entries the store holds.
-    pub entries: u64,
-    /// Bytes the store's entries count against its budget.
-    pub bytes: u64,
-    /// Bytes the store may hold.
-    pub budget_bytes: u64,
-}
-
-/// The process's per-file aggregate cache statistics.
-#[must_use]
-pub fn process_stats() -> FileAggregateCacheStats {
-    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-    let store = STORE.lock();
-    FileAggregateCacheStats {
-        runs: load(&TOTALS.runs),
-        hits: load(&TOTALS.hits),
-        fills: load(&TOTALS.fills),
-        inserts: load(&TOTALS.inserts),
-        oversized: load(&TOTALS.oversized),
-        fresh_files: load(&TOTALS.fresh_files),
-        shapes_forgotten: load(&TOTALS.shapes_forgotten),
-        evictions: store.evictions(),
-        entries: store.len() as u64,
-        bytes: store.bytes() as u64,
-        budget_bytes: store.budget() as u64,
-    }
 }
 
 /// One table's per-file aggregate cache: its admission state and in-flight
@@ -603,10 +531,9 @@ pub(crate) enum Lookup {
 }
 
 impl FileAggregateCache {
-    /// Adds `n` to the counter `pick` selects, for this table and the process.
+    /// Adds `n` to the counter `pick` selects.
     fn count(&self, pick: fn(&Counters) -> &AtomicU64, n: u64) {
         pick(&self.counters).fetch_add(n, Ordering::Relaxed);
-        pick(&TOTALS).fetch_add(n, Ordering::Relaxed);
     }
 
     /// Makes the entries of files Cayenne retired the first to be evicted.
