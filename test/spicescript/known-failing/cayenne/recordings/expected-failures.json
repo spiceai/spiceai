@@ -1435,9 +1435,9 @@
       "may-pass": true
     }
   ],
-  "object-native-cdc-stall-stops-changes": [
+  "object-native-cdc-short-outage-stops-changes": [
     {
-      "run": "object-native-cdc-stall-stops-changes",
+      "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
       "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders",
       "kind": "wrong-answer",
@@ -1446,7 +1446,7 @@
       "may-pass": true
     },
     {
-      "run": "object-native-cdc-stall-stops-changes",
+      "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
       "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines",
       "kind": "wrong-answer",
@@ -1455,17 +1455,17 @@
       "may-pass": true
     },
     {
-      "run": "object-native-cdc-stall-stops-changes",
+      "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
-      "key": "query: SELECT (SELECT count(*) FROM orders) = (SELECT count(*) FROM orders_source) AND (SELECT sum(amount) FROM orders) = (SELECT sum(amount) FROM orders_source) AS caught_up",
+      "key": "query: SELECT (SELECT count(*) FROM (SELECT id, amount, status FROM orders EXCEPT ALL SELECT id, amount, status FROM orders_source)) + (SELECT count(*) FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)) = 0 AS caught_up",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"
     },
     {
-      "run": "object-native-cdc-stall-stops-changes",
+      "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
-      "key": "query: SELECT (SELECT count(*) FROM lines) = (SELECT count(*) FROM lines_source) AND (SELECT sum(qty) FROM lines) = (SELECT sum(qty) FROM lines_source) AS caught_up",
+      "key": "query: SELECT (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines EXCEPT ALL SELECT id, order_id, qty FROM lines_source)) + (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)) = 0 AS caught_up",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"

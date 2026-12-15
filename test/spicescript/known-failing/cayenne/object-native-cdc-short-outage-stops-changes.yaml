@@ -1,0 +1,173 @@
+# Known failing: when the state location is unreachable for a few seconds
+# while a PostgreSQL CDC change is being stored, the write fails, the dataset
+# leaves the replication slot, and it doesn't rejoin: the instance renews its
+# writer lease and keeps serving the dataset, but applies no later change from
+# the source until spiced restarts. The outage often also leaves a key with
+# two rows (#17341). After a 60 s outage the dataset does rejoin
+# (object-native-cdc-location-outage-duplicate-key.yaml).
+#
+# Every key is updated at most once (37 and 41 are coprime with the table
+# sizes), so each row has exactly two legal versions. Those checks, and the
+# check that no loaded row is lost, have no ledger entry: while the changes
+# are stuck, only rows the source has not yet delivered may differ.
+name: object-native-cdc-short-outage-stops-changes
+duration: 189s
+description: >
+  One object-native instance applies PostgreSQL CDC changes to two datasets
+  while the state location refuses connections for 9 s three times. Once the
+  location answers again and the source stops changing, each dataset holds
+  exactly the rows the source holds; after a restart, no source row is
+  missing.
+
+sources:
+  src: { kind: postgres }
+  # The instance reaches the state location through the proxy, so disabling
+  # it refuses every write and lease renewal.
+  lake: { kind: rustfs, latency: 1ms }
+
+variants:
+  # A 10 s writer lease, so a 9 s outage lapses it, as a longer outage does
+  # with the default lease.
+  a: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-cdc-short-outage
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    # Defaults only, as a user writes it.
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+    - from: postgres:public.lines
+      name: lines
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+    # The source tables, unaccelerated, to compare against.
+    - from: postgres:public.orders
+      name: orders_source
+      params: ${sources.src.params}
+    - from: postgres:public.lines
+      name: lines_source
+      params: ${sources.src.params}
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, amount numeric(12, 2) NOT NULL, status text NOT NULL);
+        CREATE TABLE lines (id bigint PRIMARY KEY, order_id bigint NOT NULL, qty int NOT NULL);
+        INSERT INTO orders SELECT i, i * 0.25, 'new' FROM generate_series(1, 20000) AS i;
+        INSERT INTO lines SELECT i, i / 5, 1 FROM generate_series(1, 50000) AS i;
+  - start: {}
+  - query: SELECT count(*) AS n, sum(amount) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 90s
+  - query: SELECT count(*) AS n, sum(qty) AS q FROM lines
+    expect: { oracle: src }
+    eventually: 90s
+
+  # Ten transactions a second: each inserts a row into both tables and
+  # updates one loaded row of each, never the same one twice.
+  - background:
+      id: changes
+      every: 100ms
+      source-exec:
+        src: >-
+          INSERT INTO orders VALUES (100000 + ${round}, ${round} % 97, 'new');
+          UPDATE orders SET status = 'upd', amount = amount + 1 WHERE id = (${round} * 37) % 20000 + 1;
+          INSERT INTO lines VALUES (100000 + ${round}, 100000 + ${round}, ${round} % 9);
+          UPDATE lines SET qty = qty + 1 WHERE id = (${round} * 41) % 50000 + 1;
+  - sleep: 5s
+
+  # The location refuses connections three times.
+  - source-exec: { lake: proxy-disable }
+  - sleep: 9s
+  - source-exec: { lake: proxy-enable }
+  - sleep: 6s
+  - source-exec: { lake: proxy-disable }
+  - sleep: 9s
+  - source-exec: { lake: proxy-enable }
+  - sleep: 6s
+  - source-exec: { lake: proxy-disable }
+  - sleep: 9s
+  - source-exec: { lake: proxy-enable }
+  # The path under test ran: a change could not be stored.
+  - assert-log: { contains: ['Error writing change for'] }
+  - sleep: 20s
+  - stop-background: changes
+
+  # Every row is a legal version of its key (loaded, or loaded and updated
+  # once, or inserted by the workload), and every loaded row is still there.
+  - query: >-
+      SELECT count(*) AS illegal_rows FROM orders WHERE NOT (
+        (id BETWEEN 1 AND 20000 AND ((amount = id * 0.25 AND status = 'new') OR (amount = id * 0.25 + 1 AND status = 'upd')))
+        OR (id >= 100000 AND amount = (id - 100000) % 97 AND status = 'new'))
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - query: >-
+      SELECT count(*) AS illegal_rows FROM lines WHERE NOT (
+        (id BETWEEN 1 AND 50000 AND order_id = id / 5 AND qty IN (1, 2))
+        OR (id >= 100000 AND order_id = id AND qty = (id - 100000) % 9))
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000
+    expect: { rows: [[20000]] }
+    eventually: 30s
+  - query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000
+    expect: { rows: [[50000]] }
+    eventually: 30s
+  # One row per key. These usually fail too, as in #17341: the outage leaves
+  # a key with two rows. Not every run, so their ledger entries may pass.
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines
+    expect: { rows: [[0]] }
+    eventually: 30s
+  # Each dataset holds exactly the source's rows. These fail: no change after
+  # the first failed write is applied.
+  - query: >-
+      SELECT (SELECT count(*) FROM (SELECT id, amount, status FROM orders EXCEPT ALL SELECT id, amount, status FROM orders_source))
+        + (SELECT count(*) FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)) = 0 AS caught_up
+    expect: { rows: [[true]] }
+    eventually: 120s
+  - query: >-
+      SELECT (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines EXCEPT ALL SELECT id, order_id, qty FROM lines_source))
+        + (SELECT count(*) FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)) = 0 AS caught_up
+    expect: { rows: [[true]] }
+    eventually: 60s
+
+  # A restart applies every change the source holds: no source row is
+  # missing. A duplicated key, if any, survives the restart (#17341).
+  - stop: {}
+  - start: {}
+  - query: >-
+      SELECT count(*) AS missing_rows FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)
+    expect: { rows: [[0]] }
+    eventually: 120s
+  - query: >-
+      SELECT count(*) AS missing_rows FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)
+    expect: { rows: [[0]] }
+    eventually: 60s
