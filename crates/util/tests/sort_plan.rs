@@ -379,7 +379,7 @@ async fn a_pool_refusing_the_sorts_floor_still_sorts() {
     #[derive(Debug)]
     struct NoSpillPool(GreedyMemoryPool);
     impl MemoryPool for NoSpillPool {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             "no_spill"
         }
         fn grow(&self, reservation: &MemoryReservation, additional: usize) {

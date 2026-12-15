@@ -94,12 +94,21 @@ async fn five_files_and_a_delete(
         provider.pk_deletion_strategy().is_position_based(),
         "fixture: a table with no primary key uses position deletes"
     );
-    // The writes' maintenance rebuilds manifests under the compaction lock, which
-    // would turn away a pass the test runs.
+    // The writes' maintenance rebuilds manifests under the compaction lock, and a
+    // rebuild that found the lock held retries later: either would turn away a
+    // pass the test runs.
     provider
         .flush_pending_maintenance()
         .await
         .expect("the writes' maintenance runs");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while provider
+        .manifest_rebuild_retry_scheduled
+        .load(Ordering::Acquire)
+    {
+        assert!(Instant::now() < deadline, "the manifest rebuild retry ends");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     (provider, temp_dir, ctx)
 }
 
