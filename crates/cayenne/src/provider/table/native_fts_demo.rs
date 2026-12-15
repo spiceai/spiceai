@@ -160,11 +160,7 @@ impl NativeTextQuery {
                 total_field_bytes,
             },
             &mut demo_analyzer(),
-            &SearchRequest {
-                query: &self.text,
-                column: &self.column,
-                limit: self.limit.unwrap_or(usize::MAX),
-            },
+            &SearchRequest::new(&self.text, &self.column, self.limit.unwrap_or(usize::MAX)),
         )
         .await
         .map_err(external)?;
