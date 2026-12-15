@@ -13,5 +13,12 @@ imbl = "7.0.2"
 prost.workspace = true
 snafu.workspace = true
 
+[dev-dependencies]
+criterion = "0.7"
+
+[[bench]]
+name = "apply"
+harness = false
+
 [lints]
 workspace = true
