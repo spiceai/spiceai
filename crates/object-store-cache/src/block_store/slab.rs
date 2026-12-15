@@ -160,11 +160,49 @@ impl Layout {
 pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;
-/// Open slab descriptors kept.
-const FD_CACHE: NonZeroUsize = match NonZeroUsize::new(512) {
-    Some(n) => n,
-    None => panic!("FD_CACHE is not zero"),
-};
+/// Most open slab descriptors kept: 8,192 slabs of 16 MiB cover 128 GiB. Reads
+/// of a larger warm tier reopen the files outside the most recently used ones.
+const OPEN_SLAB_FILES_MAX: u64 = 8192;
+/// Fewest open slab descriptors kept, however low the open-file limit is.
+const OPEN_SLAB_FILES_MIN: u64 = 16;
+/// Open slab descriptors kept when the open-file limit cannot be read.
+const OPEN_SLAB_FILES_UNKNOWN_LIMIT: usize = 512;
+
+/// How many slab descriptors the store keeps open: half the process's soft
+/// open-file limit, at most [`OPEN_SLAB_FILES_MAX`] and at least
+/// [`OPEN_SLAB_FILES_MIN`].
+///
+/// A read of a slab with no open descriptor reopens the file, so the more of
+/// the warm tier these cover the better; 8,192 slabs of 16 MiB are 128 GiB. Half the
+/// limit leaves the other half to connections and data files; a soft limit of
+/// 1,024 gives 512. `spiced` raises its soft limit to the hard limit at
+/// startup, so there the result is usually the maximum.
+fn open_slab_files(open_file_limit: Option<u64>) -> NonZeroUsize {
+    let count = open_file_limit.map_or(OPEN_SLAB_FILES_UNKNOWN_LIMIT, |limit| {
+        let clamped = (limit / 2).clamp(OPEN_SLAB_FILES_MIN, OPEN_SLAB_FILES_MAX);
+        usize::try_from(clamped).unwrap_or(OPEN_SLAB_FILES_UNKNOWN_LIMIT)
+    });
+    NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)
+}
+
+/// The soft open-file limit this process runs under; `None` where it cannot be
+/// read.
+fn soft_open_file_limit() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid, writable `rlimit` that outlives the call.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+        (rc == 0).then_some(limit.rlim_cur)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
 const IDX_MAGIC: [u8; 4] = *b"OSCI";
 const IDX_VERSION: u16 = 5;
 /// Most blocking tasks one `get_parts` call spreads its independent reads
@@ -646,7 +684,7 @@ fn open_slab(
     let file = Arc::new(file);
     let mut map = fds.lock();
     // A reclaim unlinks the slab before it drops the slab's descriptor from
-    // the cache (`drop_files`), so a file still linked here is either cached
+    // the cache (`drop_dat`), so a file still linked here is either cached
     // before that drop or not at all. A descriptor of an unlinked file kept in
     // the cache would hold its space on the volume. The check
     // therefore runs under the lock: before it, a reclaim could unlink and drop
@@ -1358,7 +1396,9 @@ impl SlabStore {
             index: Arc::new(RwLock::new(index)),
             objects: Arc::new(Mutex::new(objects)),
             slabs: Arc::new(Mutex::new(slabs)),
-            fds: Arc::new(Mutex::new(LruCache::new(FD_CACHE))),
+            fds: Arc::new(Mutex::new(LruCache::new(open_slab_files(
+                soft_open_file_limit(),
+            )))),
             tombstones: Arc::new(Mutex::new(())),
             resident: AtomicU64::new(resident),
             disk: Arc::new(DiskUse {
@@ -2699,6 +2739,54 @@ impl BlockStore for SlabStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_slab_files_is_half_the_limit_within_bounds() {
+        let cases: [(Option<u64>, usize); 11] = [
+            (None, 512),
+            (Some(0), 16),
+            (Some(31), 16),
+            (Some(32), 16),
+            (Some(34), 17),
+            (Some(256), 128),
+            (Some(1024), 512),
+            (Some(16_384), 8192),
+            (Some(16_386), 8192),
+            (Some(1_048_576), 8192),
+            (Some(u64::MAX), 8192),
+        ];
+        for (limit, want) in cases {
+            assert_eq!(open_slab_files(limit).get(), want, "limit {limit:?}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn soft_open_file_limit_matches_the_shell() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n"])
+            .output()
+            .expect("run sh");
+        assert!(out.status.success(), "sh failed: {out:?}");
+        let text = String::from_utf8(out.stdout).expect("utf8 output");
+        let text = text.trim();
+        let want = if text == "unlimited" {
+            libc::RLIM_INFINITY
+        } else {
+            text.parse::<u64>().expect("numeric ulimit")
+        };
+        assert_eq!(soft_open_file_limit(), Some(want), "ulimit -n said {text}");
+    }
+
+    #[tokio::test]
+    async fn the_store_keeps_as_many_slab_files_open_as_the_limit_allows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SlabStore::open(tmp.path(), 8 << 20).await.expect("open");
+        assert_eq!(
+            store.fds.lock().cap(),
+            open_slab_files(soft_open_file_limit())
+        );
+    }
 
     /// The lengths of `found`, which print far shorter than the bytes.
     fn lens(found: &[Option<Bytes>]) -> Vec<Option<usize>> {

@@ -764,7 +764,7 @@ texts are specified in [#15971](https://github.com/spiceai/spiceai/issues/15971)
 | Slab store `index` (read-write lock) | Digest → slab, offset, length | Taken before `objects`; a reclaim takes it per slab |
 | Slab store `objects` (mutex) | Resident block digests and metadata per object | Taken after `index` |
 | Slab store `slabs` (mutex) | Active slab per stream, reserved ends, pending writes | Neither of the above held while taking it; offsets reserved under it, written outside it |
-| Descriptor cache | Up to 512 open slab files, least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor |
+| Descriptor cache | Up to 8,192 open slab files (128 GiB of 16 MiB slabs), or half the process's open-file limit when that is less; least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor |
 | In-flight map | Blocks being fetched | A block leaves only after its entry write finishes |
 | Gates (per object) | Read tickets, running puts, eviction generation | Eviction advances the generation, then waits for running puts |
 | Admission counter | Bytes admitted, not yet written | Check and reserve in one step |

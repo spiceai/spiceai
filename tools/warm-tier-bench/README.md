@@ -82,6 +82,7 @@ GET of a block (at the cache's block size) an earlier GET already fetched.
 The cache's volume is fixed and roomy (1 PiB free), so `--disk-mb` alone sets
 its capacity whatever the machine's free space. Its directory is a fresh
 temporary directory per run unless `--cache-dir` is given.
+The warm tier keeps open at most half the shell's open-file limit of slab files (`ulimit -n`); `spiced` raises its own limit at startup, so run the tool with `ulimit -n` of at least 16384 to measure what `spiced` would do.
 
 ### Against RustFS
 
