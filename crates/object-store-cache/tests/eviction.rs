@@ -42,8 +42,9 @@ use object_store_cache::{
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, TestVolume, ThreadGate, all_paths, assert_same, dat_bytes, data,
-    find_in_slabs, names_in, open_retrying, poll_until, put, slab_names, slice,
+    FaultStore, MIB, TestStore, TestVolume, ThreadGate, all_paths, assert_same, blocks_dir,
+    dat_bytes, data, find_in_slabs, names_in, open_retrying, poll_until, put, slab_dir, slab_names,
+    slice,
 };
 
 // ---------------------------------------------------------------------------
@@ -246,13 +247,14 @@ async fn budget_is_respected() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let budget = 8 * MIB;
     let cache = open(tmp.path(), budget, MIB, roomy()).await;
+    let blocks = blocks_dir(tmp.path());
     let cached = wrap(&cache, "s3://bucket/", &store);
     let entry = entry_len(MIB);
     for (n, (p, b)) in objects.iter().enumerate() {
         read_check(&cached, p, 0..8 * MIB, b).await;
         cache.wait_idle().await;
         let stats = cache.stats();
-        let on_disk = dat_bytes(tmp.path());
+        let on_disk = dat_bytes(&blocks);
         assert!(stats.used_bytes <= budget, "object {n}: {stats:?}");
         assert!(stats.resident_bytes <= budget, "object {n}: {stats:?}");
         assert_eq!(on_disk, stats.used_bytes, "object {n}: files vs accounting");
@@ -264,15 +266,16 @@ async fn budget_is_respected() {
         assert_eq!(stats.dropped_bytes_total(), 0, "object {n}: {stats:?}");
         // One `.dat` per resident entry, an `.idx` for every slab but the
         // active one, and nothing else: no tombstones, no temporaries.
-        let names = slab_names(tmp.path());
-        let (dat, idx) = (count_ext(tmp.path(), "dat"), count_ext(tmp.path(), "idx"));
+        let names = slab_names(&blocks);
+        let (dat, idx) = (count_ext(&blocks, "dat"), count_ext(&blocks, "idx"));
         assert_eq!(dat, stats.entries, "object {n}: {names:?}");
         assert_eq!(idx, dat - 1, "object {n}: {names:?}");
         assert_eq!(names.len() as u64, dat + idx, "object {n}: {names:?}");
         assert_eq!(
             names_in(tmp.path()),
-            vec!["lock".to_string(), "slabs".to_string()]
+            vec!["blocks".to_string(), "lock".to_string()]
         );
+        assert_eq!(names_in(&blocks), vec!["slabs".to_string()]);
     }
     let stats = cache.stats();
     // 64 blocks were written; what is not resident was reclaimed, one entry
@@ -346,7 +349,7 @@ async fn restart_keeps_entries() {
         cache.wait_idle().await;
         assert_eq!(cache.stats().entries, 5);
     }
-    let idx = tmp.path().join("slabs").join("slab-00000000.idx");
+    let idx = slab_dir(&blocks_dir(tmp.path())).join("slab-00000000.idx");
     let idx_version = |p: &std::path::Path| {
         let b = std::fs::read(p).expect("read index");
         u16::from_le_bytes([b[4], b[5]])
@@ -422,7 +425,7 @@ async fn unwritable_index_at_open_keeps_the_cache_on() {
         cache.wait_idle().await;
         assert_eq!(cache.stats().entries, 5);
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     let idx = slabs.join("slab-00000000.idx");
     assert!(!idx.exists(), "no index before the restart");
     // A directory where the index's temporary file goes fails its write.
@@ -636,7 +639,7 @@ async fn tmp_files_removed_on_open() {
         read_check(&cached, &a, 0..2 * MIB, &a_bytes).await;
         cache.wait_idle().await;
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     // An interrupted write's temporary, an interrupted index write, and an
     // index and tombstones whose slab is gone.
     let leftovers = [
@@ -662,9 +665,96 @@ async fn tmp_files_removed_on_open() {
     );
     assert_eq!(
         names_in(tmp.path()),
-        vec!["lock".to_string(), "slabs".to_string()]
+        vec!["blocks".to_string(), "lock".to_string()]
     );
+    assert_eq!(names_in(&blocks_dir(tmp.path())), vec!["slabs".to_string()]);
     assert_eq!(cache.stats().entries, 2);
+}
+
+/// The cache keeps its files in `blocks/` of the warm tier's root and
+/// touches nothing else there: across a fill, a discard at reopen, reclaims
+/// and evictions, other folders in the root (one with the name of an upload
+/// staging folder) keep their bytes, and the root gains only the lock and
+/// `blocks/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_touches_nothing_in_the_root_but_its_lock_and_blocks() {
+    let store = Arc::new(TestStore::default());
+    let objects: Vec<(Path, Bytes)> = (0..6u64)
+        .map(|i| {
+            (
+                Path::from(format!("t/root-{i}.vortex")),
+                data(300 + i, 2 * MIB),
+            )
+        })
+        .collect();
+    for (p, b) in &objects {
+        put(&store, p.as_ref(), b).await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let siblings = [("files", data(400, 5000)), ("staging", data(401, 7000))];
+    for (name, bytes) in &siblings {
+        std::fs::create_dir(root.join(name)).expect("mkdir sibling");
+        std::fs::write(root.join(name).join("keep.bin"), bytes).expect("write sibling");
+    }
+    // 8 MiB budget, 1 MiB blocks: 2 MiB slabs of one entry each, so the six
+    // objects' twelve blocks do not fit and slabs are reclaimed.
+    let budget = 8 * MIB;
+    {
+        let cache = open(root, budget, MIB, roomy()).await;
+        let cached = wrap(&cache, "s3://bucket/", &store);
+        read_check(&cached, &objects[0].0, 0..2 * MIB, &objects[0].1).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+        drop(cached);
+        cache.close().await.expect("close");
+    }
+    let marker = blocks_dir(root).join("DISCARD");
+    std::fs::write(&marker, b"discard").expect("mark for discard");
+    let cache = open(root, budget, MIB, roomy()).await;
+    assert_eq!(cache.stats().entries, 0, "discarded at reopen");
+    assert!(!marker.exists(), "the marker is removed");
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    for (p, b) in &objects {
+        read_check(&cached, p, 0..2 * MIB, b).await;
+        cache.wait_idle().await;
+    }
+    let stats = cache.stats();
+    assert!(
+        stats.evicted_bytes_size > 0,
+        "slabs were reclaimed: {stats:?}"
+    );
+    let evicted = cache
+        .evict_unreferenced("s3://bucket/", &Path::from(""), |_| false)
+        .await;
+    assert_eq!(evicted, stats.entries * MIB, "{stats:?}");
+    assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
+    drop(cached);
+    cache.close().await.expect("close");
+
+    assert_eq!(
+        names_in(root),
+        ["blocks", "files", "lock", "staging"],
+        "the root gained only the lock and the blocks"
+    );
+    assert_eq!(names_in(&blocks_dir(root)), ["slabs"]);
+    for (name, bytes) in &siblings {
+        assert_eq!(names_in(&root.join(name)), ["keep.bin"], "{name}");
+        assert_eq!(
+            std::fs::read(root.join(name).join("keep.bin")).expect("read sibling"),
+            bytes.as_ref(),
+            "{name}/keep.bin"
+        );
+    }
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&blocks_dir(root)), 0o700, "blocks directory");
+    assert_eq!(mode(&root.join("lock")), 0o600, "lock file");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -681,7 +771,7 @@ async fn short_entry_is_refetched() {
     let cached = wrap(&cache, "s3://bucket/", &store);
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     cache.wait_idle().await;
-    let (slab, at) = find_in_slabs(tmp.path(), &block2);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), &block2);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&slab)
@@ -699,7 +789,7 @@ async fn short_entry_is_refetched() {
     assert_eq!(cache.stats().read_errors, 1, "{:?}", cache.stats());
     cache.wait_idle().await;
     // Rewritten at full length: exactly one complete copy, read without a GET.
-    find_in_slabs(tmp.path(), &block2);
+    find_in_slabs(&blocks_dir(tmp.path()), &block2);
     let gets = store.gets();
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     assert_eq!(store.gets() - gets, 0);
@@ -716,7 +806,7 @@ async fn short_entry_is_refetched() {
         read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
         cache.wait_idle().await;
     }
-    let (slab, at) = find_in_slabs(tmp.path(), &block2);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), &block2);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&slab)
@@ -731,7 +821,7 @@ async fn short_entry_is_refetched() {
     assert_eq!(store.gets() - gets, 1, "only the short block is fetched");
     assert_eq!(cache.stats().read_errors, 0);
     cache.wait_idle().await;
-    find_in_slabs(tmp.path(), &block2);
+    find_in_slabs(&blocks_dir(tmp.path()), &block2);
     let gets = store.gets();
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     assert_eq!(store.gets() - gets, 0);
@@ -947,7 +1037,11 @@ async fn foreign_files_fill_volume() {
     assert!(settled(&end, 0), "{end:?}");
     assert!(end.evicted_bytes_size > 0, "{end:?}");
     assert!(end.used_bytes <= end.capacity_bytes, "{end:?}");
-    assert_eq!(dat_bytes(&cache_dir), end.used_bytes, "files vs accounting");
+    assert_eq!(
+        dat_bytes(&blocks_dir(&cache_dir)),
+        end.used_bytes,
+        "files vs accounting"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1148,7 +1242,7 @@ struct ReservedVolume {
 impl VolumeSpace for ReservedVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
         // A reclaim may remove a file between the listing and its stat.
-        let used: u64 = std::fs::read_dir(self.root.join(testing::SLAB_DIR))
+        let used: u64 = std::fs::read_dir(slab_dir(&blocks_dir(&self.root)))
             .into_iter()
             .flatten()
             .flatten()
@@ -1549,10 +1643,10 @@ async fn entry_embedded_in_a_payload_is_never_served() {
         read_check(&cached, &a, 0..MIB, &a_bytes).await;
         cache.wait_idle().await;
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     assert!(!slabs.join("slab-00000000.idx").exists());
     // Damage a's header (its magic).
-    let (slab, at) = find_in_slabs(tmp.path(), &a_bytes);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), &a_bytes);
     {
         use std::os::unix::fs::FileExt as _;
         let f = std::fs::OpenOptions::new()
@@ -1596,7 +1690,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     cache.wait_idle().await;
     let entry = entry_len(MIB);
     assert_eq!(cache.stats().used_bytes, 4 * entry);
-    assert_eq!(count_ext(tmp.path(), "dat"), 1);
+    assert_eq!(count_ext(&blocks_dir(tmp.path()), "dat"), 1);
     volume.available.store(0, Ordering::SeqCst);
     let stats = wait_for(
         &cache,
@@ -1607,7 +1701,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     .await;
     assert_eq!(stats.entries, 0, "{stats:?}");
     assert_eq!(stats.evicted_bytes_size, 4 * MIB, "{stats:?}");
-    assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
+    assert_eq!(dat_bytes(&blocks_dir(tmp.path())), stats.used_bytes);
     // The cache still works: the next read fetches and serves the bytes.
     read_check(&cached, &p, 0..MIB, &bytes).await;
 }
@@ -1745,7 +1839,7 @@ async fn corrupt_tombstone_discards_only_its_slab() {
         cache.close().await.expect("close");
     }
 
-    let tombstones = tmp.path().join("slabs/slab-00000000.del");
+    let tombstones = slab_dir(&blocks_dir(tmp.path())).join("slab-00000000.del");
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1793,7 +1887,7 @@ async fn corrupt_index_quarantines_only_its_slab() {
         cache.close().await.expect("close");
     }
     std::fs::write(
-        tmp.path().join("slabs/slab-00000000.idx"),
+        slab_dir(&blocks_dir(tmp.path())).join("slab-00000000.idx"),
         b"not a slab index",
     )
     .expect("corrupt index");
@@ -1882,10 +1976,12 @@ async fn cache_directories_and_files_are_owner_only() {
             & 0o777
     };
     assert_eq!(mode(&dir), 0o700, "cache directory");
-    assert_eq!(mode(&dir.join("slabs")), 0o700, "slab directory");
+    let blocks = blocks_dir(&dir);
+    assert_eq!(mode(&blocks), 0o700, "blocks directory");
+    assert_eq!(mode(&slab_dir(&blocks)), 0o700, "slab directory");
     assert_eq!(mode(&dir.join("lock")), 0o600, "lock file");
     let mut kinds = Vec::new();
-    for entry in std::fs::read_dir(dir.join("slabs")).expect("list slabs") {
+    for entry in std::fs::read_dir(slab_dir(&blocks)).expect("list slabs") {
         let path = entry.expect("slab entry").path();
         kinds.extend(path.extension().map(|e| e.to_string_lossy().into_owned()));
         assert_eq!(mode(&path), 0o600, "{}", path.display());

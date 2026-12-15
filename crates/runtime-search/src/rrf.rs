@@ -852,7 +852,7 @@ impl ReciprocalRankFusion {
         if let Some(joined) = maybe_joined {
             tracing::trace!("{RRF_UDF_NAME} made reranked & fused DF for: {args:?}");
             let mut agg_cols =
-                vec![sum(col(RRF_FUSED_SCORE_COLUMN_NAME)).alias(RRF_FUSED_SCORE_COLUMN_NAME)];
+                vec![sum(ident(RRF_FUSED_SCORE_COLUMN_NAME)).alias(RRF_FUSED_SCORE_COLUMN_NAME)];
 
             // The first column is the score_expr, which gets special treatment above.
             // These are unaliased, because they get flattened by coalesce() in the first select.
@@ -866,7 +866,7 @@ impl ReciprocalRankFusion {
                     Some(
                         first_value(
                             ident(&cname),
-                            vec![col(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)],
+                            vec![ident(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)],
                         )
                         .alias(&cname),
                     )
@@ -877,7 +877,7 @@ impl ReciprocalRankFusion {
                 .select(columns)?
                 .aggregate(vec![join_key], agg_cols)?
                 .drop_columns(&[RRF_ROW_ID_COLUMN_NAME])?
-                .sort(vec![col(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)])?;
+                .sort(vec![ident(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)])?;
 
             // Apply the RRF-level limit so `FROM rrf(..., limit => N)` alone is
             // sufficient — users don't have to add an outer LIMIT clause.
@@ -1047,7 +1047,7 @@ impl ReciprocalRankFusion {
 
         Ok((
             prepared_dfs,
-            join_key.unwrap_or(col(RRF_ROW_ID_COLUMN_NAME)),
+            join_key.unwrap_or(ident(RRF_ROW_ID_COLUMN_NAME)),
         ))
     }
 

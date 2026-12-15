@@ -2085,6 +2085,29 @@ impl AcceleratedTable {
                         }
                         (result, _) => result,
                     };
+                    // A write's outcome could not be learned, so the table
+                    // refuses every write and query until it is reloaded, and
+                    // nothing it had not saved can be saved any more: its close
+                    // fails, whatever the error. None of those changes was
+                    // acknowledged to its source or its writer, and the table
+                    // that replaces this one reads what its catalog committed,
+                    // so the failure is expected, and failing the drain would
+                    // keep the dataset fenced until a restart. A close that
+                    // fails while every table still serves keeps the failure.
+                    let storage_result = match storage_result {
+                        Err(error)
+                            if write::dual_write::cayenne_refuses_work_until_reload(
+                                &accelerator,
+                            )
+                            .await =>
+                        {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is reopened from what its location committed, so the changes it had not saved are dropped: {error}"
+                            );
+                            Ok(())
+                        }
+                        result => result,
+                    };
                     // The accelerator's own background maintenance — compaction,
                     // sweeps, checkpoints — is not a change producer, so nothing
                     // above stops it, and the generation that replaces this one
@@ -2421,6 +2444,15 @@ impl AcceleratedTable {
         &self.accelerator
     }
 
+    /// The storage provider when this scan can only be served directly from it.
+    #[must_use]
+    pub fn direct_scan_provider(&self) -> Option<&Arc<dyn TableProvider>> {
+        (self.refresh_mode != RefreshMode::Caching
+            && matches!(self.zero_results_action, ZeroResultsAction::ReturnEmpty)
+            && self.scan_readiness() == ScanReadiness::Accelerated)
+            .then_some(self.get_accelerator_ref())
+    }
+
     /// Get the list of synchronized child accelerators for caching mode.
     #[must_use]
     pub fn synchronized_children(&self) -> caching::SynchronizedChildren {
@@ -2732,9 +2764,11 @@ impl AcceleratedTable {
             None
         };
         let federated = Arc::clone(&self.federated);
+        // Bounded while the source has not been reached, so a fallback fails with why
+        // instead of waiting for the source to come back.
         let fallback_fn: FallbackAsyncTableProvider = Arc::new(move || {
             let federated = Arc::clone(&federated);
-            Box::pin(async move { federated.table_provider().await })
+            Box::pin(async move { federated.fallback_table_provider().await })
         });
 
         let plan: Arc<dyn ExecutionPlan> = match (is_caching_mode, &self.zero_results_action) {

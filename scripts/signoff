@@ -67,8 +67,11 @@
 #                     SIGNOFF_STEP_BUDGET_GRACE_SECONDS (default: 120) of it is
 #                     classified as signalled and publishes no verdict (#13843).
 #
-# Targeted pre-lint always diffs against trunk (not configurable).
-# When the branch has no Rust-affecting changes vs trunk (.rs, Cargo.toml,
+# Targeted pre-lint diffs against the base branch: the base of the open pull
+# request whose head is the signed-off commit when Attestation runs for that
+# base (trunk, release-*, release/*, feature-*), and trunk otherwise (no pull
+# request, a failed lookup, or a stacked pull request's parent branch).
+# When the branch has no Rust-affecting changes vs trunk, nor vs that base (.rs, Cargo.toml,
 # Cargo.lock, rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config,
 # the lint guards, the root Makefile), Rust lint/build/tests are skipped
 # (both local and remote); the sign-off status is still posted.
@@ -339,33 +342,109 @@ ensure_clean_and_pushed() {
 
 # --- branch → package mapping (targeted pre-lint) ----------------------------
 
-# Targeted pre-lint always diffs against trunk (fixed, not configurable).
-readonly LINT_BASE_BRANCH="trunk"
+# The base branch of the pull request being signed off: the targeted pre-lint
+# diffs against it, and the Rust-changes skip needs a clean diff against it as
+# well as against trunk. resolve_lint_base_branch sets it before the checks run;
+# trunk is the default.
+LINT_BASE_BRANCH="trunk"
 
-# Resolve trunk to a local git/jj ref usable with merge-base / jj diff.
-# Fails if the ref isn't present locally (caller may fall back to API).
-resolve_local_trunk_ref() {
+# True for a base branch that `.github/workflows/pr.yml` runs Attestation for,
+# the only pull requests a sign-off is for: trunk, release-*, release/* and
+# feature-*. As in those branch filters, the part after the prefix has no `/`.
+is_gated_base_branch() {
+  [[ "$1" == "trunk" || "$1" =~ ^(release-|release/|feature-)[0-9A-Za-z._-]+$ ]]
+}
+
+# How a branch whose Makefile lacks a gate target picks it up, worded for the
+# status (`short`), the failure message (`clause`), the step summary
+# (`summary`) or the log (`sentence`). The gate's targets come from trunk's
+# sign-off script, so a pull request into another branch may find that branch
+# lacks the target too; merging it then does not help, and the target has to
+# reach it from trunk first. The status names only the merge: with the longest
+# login and a six-digit elapsed, the backport clause does not fit GitHub's 140
+# characters (assert_describe_fits), and the summary beside it carries it.
+missing_target_remedy() {
+  local base="$LINT_BASE_BRANCH"
+  if [[ "$base" == "trunk" ]]; then
+    case "$1" in
+      short|clause) printf 'merge trunk in' ;;
+      summary) printf 'Merge `trunk` into the branch and sign off again.' ;;
+      *) printf 'Merge trunk into the branch to pick the target up, then sign off again.' ;;
+    esac
+    return 0
+  fi
+  case "$1" in
+    short) printf 'merge %s in' "$base" ;;
+    clause) printf 'merge %s in, or backport the target to it from trunk' "$base" ;;
+    summary) printf 'Merge `%s` into the branch, or, if `%s` lacks the target too, backport it there from `trunk` first, and sign off again.' "$base" "$base" ;;
+    *) printf 'Merge %s into the branch to pick the target up, or, if %s lacks it too, backport it there from trunk first, then sign off again.' "$base" "$base" ;;
+  esac
+}
+
+# Set LINT_BASE_BRANCH to the base of the open pull request whose head is the
+# commit being signed off, when that base is a gated branch. A pull request into
+# a release branch is diffed against the release branch: against trunk, its diff
+# also holds every change the release branch took since it was cut, so the
+# targeted pre-lint selects most of the workspace. Keeps trunk when there is no
+# such pull request (as just after a push, before GitHub links the commit to
+# it), the lookup fails, open pull requests disagree on the base, or the base is
+# not a gated branch.
+resolve_lint_base_branch() {
+  local revision="$1" sha repo bases base_list
+  sha=$(revision_sha "$revision" 2>/dev/null) || return 0
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 0
+  command -v gh >/dev/null 2>&1 || return 0
+  # repo_slug exits on failure; the command substitution confines that exit.
+  repo=$(repo_slug 2>/dev/null) || return 0
+  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 0
+  bases=$(gh api "repos/${repo}/commits/${sha}/pulls" \
+    --jq "[.[] | select(.state == \"open\" and .head.sha == \"${sha}\" and .base.repo.full_name == \"${repo}\") | .base.ref] | unique | join(\" \")" \
+    2>/dev/null) || { info "Could not look up the pull request for ${sha:0:12} — diffing against trunk"; return 0; }
+  read -ra base_list <<<"$bases"
+  if (( ${#base_list[@]} == 0 )); then
+    info "No open pull request has ${sha:0:12} as its head yet — diffing against trunk"
+    return 0
+  fi
+  if (( ${#base_list[@]} > 1 )); then
+    info "Open pull requests with head ${sha:0:12} have different base branches (${bases}) — diffing against trunk"
+    return 0
+  fi
+  if ! is_gated_base_branch "${base_list[0]}"; then
+    info "The pull request's base branch '${base_list[0]}' is not one Attestation runs for — diffing against trunk"
+    return 0
+  fi
+  LINT_BASE_BRANCH="${base_list[0]}"
+  if [[ "$LINT_BASE_BRANCH" != "trunk" ]]; then
+    info "The pull request's base branch is '${LINT_BASE_BRANCH}': the targeted pre-lint diffs against it, and the Rust checks are skipped only with no Rust change against it or trunk"
+  fi
+}
+
+# Resolve a base branch (default LINT_BASE_BRANCH) to a local git/jj ref usable
+# with merge-base / jj diff. Fails if the ref isn't present locally (caller may
+# fall back to API).
+resolve_local_base_ref() {
+  local base="${1:-$LINT_BASE_BRANCH}"
   if [[ "$VCS" == "jj" ]]; then
     if jj --color=never --no-pager log \
-      -r "remote_bookmarks(exact:\"${LINT_BASE_BRANCH}\", remote=exact:\"${TARGET_REMOTE}\")" \
+      -r "remote_bookmarks(exact:\"${base}\", remote=exact:\"${TARGET_REMOTE}\")" \
       --no-graph -T 'commit_id' -n 1 >/dev/null 2>&1; then
-      echo "${LINT_BASE_BRANCH}@${TARGET_REMOTE}"
+      echo "${base}@${TARGET_REMOTE}"
       return 0
     fi
-    if jj --color=never --no-pager log -r "bookmarks(exact:\"${LINT_BASE_BRANCH}\")" \
+    if jj --color=never --no-pager log -r "bookmarks(exact:\"${base}\")" \
       --no-graph -T 'commit_id' -n 1 >/dev/null 2>&1; then
-      echo "$LINT_BASE_BRANCH"
+      echo "$base"
       return 0
     fi
     return 1
   fi
 
-  if git rev-parse --verify "refs/remotes/${TARGET_REMOTE}/${LINT_BASE_BRANCH}" >/dev/null 2>&1; then
-    echo "${TARGET_REMOTE}/${LINT_BASE_BRANCH}"
+  if git rev-parse --verify "refs/remotes/${TARGET_REMOTE}/${base}" >/dev/null 2>&1; then
+    echo "${TARGET_REMOTE}/${base}"
     return 0
   fi
-  if git rev-parse --verify "refs/heads/${LINT_BASE_BRANCH}" >/dev/null 2>&1; then
-    echo "$LINT_BASE_BRANCH"
+  if git rev-parse --verify "refs/heads/${base}" >/dev/null 2>&1; then
+    echo "$base"
     return 0
   fi
   return 1
@@ -375,18 +454,18 @@ resolve_local_trunk_ref() {
 # Prints one filename per line. Returns non-zero if the API call fails or the
 # compare is truncated beyond usefulness (caller skips targeted lint).
 github_compare_files() {
-  local head_sha="$1"
+  local head_sha="$1" base="${2:-$LINT_BASE_BRANCH}"
   local repo payload
 
   repo=$(repo_slug) || return 1
 
-  # three-dot compare: merge-base of trunk...head → head (same as a PR diff).
+  # three-dot compare: merge-base of base...head → head (same as a PR diff).
   # GitHub caps the files list at 300; when truncated, skip targeted pre-lint
   # rather than linting an incomplete package set.
   # Emit the file count, then both paths of each rename and other filenames.
   # Keep stderr so auth/rate-limit/network errors from `gh` are visible when
   # the compare fallback fails (caller still degrades to full workspace lint).
-  payload=$(gh api "repos/${repo}/compare/${LINT_BASE_BRANCH}...${head_sha}" \
+  payload=$(gh api "repos/${repo}/compare/${base}...${head_sha}" \
     --jq 'if (.files | type) != "array" then error("compare response has no file list") else (.files | length), (.files[] | .filename, .previous_filename // empty) end') \
     || return 1
 
@@ -405,16 +484,17 @@ github_compare_files() {
   printf '%s\n' "$rest"
 }
 
-# List paths changed on this branch relative to the merge-base with trunk.
+# List paths changed on this branch relative to the merge-base with a base branch
+# (default LINT_BASE_BRANCH).
 # With a dirty tree (signoff -f), includes uncommitted working-tree changes when
 # using local git. Falls back to the GitHub compare API on shallow clones
 # (remote sign-off).
-changed_files_vs_trunk() {
-  local revision="$1"
+changed_files_vs_base() {
+  local revision="$1" base="${2:-$LINT_BASE_BRANCH}"
   local base_ref base_sha head_sha files
 
   if [[ "$VCS" == "jj" ]]; then
-    if base_ref=$(resolve_local_trunk_ref); then
+    if base_ref=$(resolve_local_base_ref "$base"); then
       # `jj diff --from A --to B` is the branch delta; working-copy edits on an
       # empty @ parent are already in `revision` when current_revision selected @.
       # Name-only emits rename destinations. The reverse diff supplies their
@@ -425,15 +505,15 @@ changed_files_vs_trunk() {
       } | sort -u || return 1
       return 0
     fi
-    debug "JJ trunk not local — trying GitHub compare API"
+    debug "JJ ${base} not local — trying GitHub compare API"
     head_sha=$(revision_sha "$revision") || return 1
-    github_compare_files "$head_sha"
+    github_compare_files "$head_sha" "$base"
     return
   fi
 
-  if base_ref=$(resolve_local_trunk_ref) \
+  if base_ref=$(resolve_local_base_ref "$base") \
     && base_sha=$(git merge-base HEAD "$base_ref" 2>/dev/null); then
-    # No second revision → working tree vs trunk (covers committed + dirty -f).
+    # No second revision → working tree vs the base (covers committed + dirty -f).
     # Untracked files are invisible to `git diff` but still need package mapping
     # under `scripts/signoff -f` (dirty tree).
     {
@@ -443,9 +523,9 @@ changed_files_vs_trunk() {
     return 0
   fi
 
-  debug "merge-base with trunk unavailable (shallow clone?) — trying GitHub compare API"
+  debug "merge-base with ${base} unavailable (shallow clone?) — trying GitHub compare API"
   head_sha=$(git rev-parse HEAD) || return 1
-  files=$(github_compare_files "$head_sha") || return 1
+  files=$(github_compare_files "$head_sha" "$base") || return 1
   printf '%s\n' "$files"
 }
 
@@ -527,7 +607,7 @@ for spec in sorted(found):
 '
 }
 
-# Resolve workspace packages touched by the current branch vs trunk. Prints a
+# Resolve workspace packages touched by the current branch vs LINT_BASE_BRANCH. Prints a
 # space-separated list, or nothing if there are no package changes.
 changed_workspace_packages() {
   local revision="$1"
@@ -535,7 +615,7 @@ changed_workspace_packages() {
 
   info "Diff base for targeted pre-lint: ${LINT_BASE_BRANCH}"
 
-  if ! files=$(changed_files_vs_trunk "$revision"); then
+  if ! files=$(changed_files_vs_base "$revision"); then
     info "Could not list changed files vs ${LINT_BASE_BRANCH} — skipping targeted pre-lint"
     return 0
   fi
@@ -718,6 +798,10 @@ warn_status_not_recorded() {
 # suite asserts every verdict fits it, and a second copy of the number is a
 # guard that can pass while the real cut still truncates.
 readonly STATUS_DESC_MAX_CHARS=140
+# The longest login GitHub issues. failure_status_desc puts the signer's login
+# after the message, so a message sized for this login reads the same for
+# every signer.
+readonly GITHUB_LOGIN_MAX_CHARS=39
 
 # A failure verdict with its attribution, cut to fit the cap. The
 # `(triggered by <user>)` suffix is last in every verdict, so a plain slice at
@@ -727,9 +811,15 @@ readonly STATUS_DESC_MAX_CHARS=140
 # makes the attribution the part that can never be lost, whatever a future arm
 # says. `${#}` and the slice count in the same units the shell does, so this
 # agrees with the cut in post_commit_status by construction.
+# The attribution failure_status_desc puts after a failure message.
+failure_status_suffix() {
+  printf ' (triggered by %s)' "$1"
+}
+
 failure_status_desc() {
   local message="$1" user="$2"
-  local suffix=" (triggered by ${user})"
+  local suffix
+  suffix="$(failure_status_suffix "$user")"
   local budget=$((STATUS_DESC_MAX_CHARS - ${#suffix}))
   if ((budget < 0)); then
     budget=0
@@ -746,6 +836,95 @@ failure_status_desc() {
     esac
   fi
   printf '%s%s' "$message" "$suffix"
+}
+
+# A success verdict that fits the cap with its check summary whole.
+# Attestation reads the base branches a skipped sign-off compared against from
+# that summary (pr.yml, `Inspect developer sign-off`), and a summary cut short
+# fails it on every sign-off of the commit, so the summary is the one part never
+# cut. What gives way first is the note (cut at a word, or dropped), then the
+# elapsed time, then the `via` attribution, then the signer's name. run_checks
+# never writes a summary longer than the cap. Counted in the same units as the
+# slice in post_commit_status, as failure_status_desc is.
+success_status_desc() {
+  local user="$1" via="$2" summary="$3" elapsed="$4" note="$5"
+  local signed="Signed off by ${user}${via}"
+  local core="${signed} — ${summary} in ${elapsed}s"
+  if ((${#core} <= STATUS_DESC_MAX_CHARS)); then
+    if [[ -n "$note" ]]; then
+      local budget=$((STATUS_DESC_MAX_CHARS - ${#core} - 3))
+      if ((budget <= 0)); then
+        note=""
+      elif ((${#note} > budget)); then
+        note="${note:0:budget}"
+        # A word boundary, never a slice inside a multi-byte character (see
+        # failure_status_desc); a note with no space left in it is dropped.
+        case "$note" in
+          *" "*) note="${note% *}" ;;
+          *) note="" ;;
+        esac
+      fi
+      [[ -z "$note" ]] || core+=" — ${note}"
+    fi
+    printf '%s' "$core"
+    return 0
+  fi
+  local candidate
+  for candidate in "${signed} — ${summary}" "Signed off by ${user} — ${summary}"; do
+    if ((${#candidate} <= STATUS_DESC_MAX_CHARS)); then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s' "$summary"
+}
+
+# The signer's name as a status description gives it. A VCS user name is free
+# text, and Attestation reads a sign-off's kind and base from the description's
+# shape (pr.yml, `Inspect developer sign-off`): an em dash ends the attribution,
+# and a parenthesis could make the name read as a mark. So the name keeps none.
+status_attribution() {
+  local name="${1//—/-}"
+  name="${name//\(/[}"
+  printf '%s' "${name//\)/]}"
+}
+
+# A sign-off that attests without running the checks (--no-verify), cut to fit
+# the cap with the base it was signed for whole. The signer vouches for the
+# change against the pull request's base, and after a retarget the pull request
+# can hold changes they never saw, so Attestation reads the base from the
+# `(checks not run, base <branch>)` mark (pr.yml, `Inspect developer sign-off`)
+# and rejects the sign-off once the pull request's base is another. A mark cut
+# short fails it the same way, so the mark is the one part never cut. What gives
+# way first is the note (cut at a word, or dropped), then the `via` attribution,
+# then the signer's name. Counted in the same units as the slice in
+# post_commit_status, as success_status_desc is.
+unverified_status_desc() {
+  local user="$1" via="$2" base="$3" note="$4"
+  local mark="(checks not run, base ${base})"
+  local candidate core="$mark"
+  for candidate in "Signed off by ${user}${via} ${mark}" "Signed off by ${user} ${mark}"; do
+    if ((${#candidate} <= STATUS_DESC_MAX_CHARS)); then
+      core="$candidate"
+      break
+    fi
+  done
+  if [[ -n "$note" ]]; then
+    local budget=$((STATUS_DESC_MAX_CHARS - ${#core} - 3))
+    if ((budget <= 0)); then
+      note=""
+    elif ((${#note} > budget)); then
+      note="${note:0:budget}"
+      # A word boundary, never a slice inside a multi-byte character (see
+      # failure_status_desc); a note with no space left in it is dropped.
+      case "$note" in
+        *" "*) note="${note% *}" ;;
+        *) note="" ;;
+      esac
+    fi
+    [[ -z "$note" ]] || core+=" — ${note}"
+  fi
+  printf '%s' "$core"
 }
 
 # Post a commit status for STATUS_CONTEXT. Used for pending/failure on remote
@@ -843,22 +1022,49 @@ post_pending_status() {
 # sync with `rustAffecting` in .github/workflows/pr.yml and covered by the
 # check-code-changes filter; `scripts/check_rust_gate_paths.py` enforces both,
 # and docs/dev/ci_signoff.md explains why each path is here.
-RUST_AFFECTING_PATH_PATTERN='(^(crates|bin|tools|vendor)/|\.(rs|snap|proto)$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|(^|/)\.?(clippy|rustfmt)\.toml$|(^|/)nextest\.toml$|(^|/)layers\.toml$|^scripts/(test_)?check_(crate_layers|table_layers|runtime_http_features|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs)\.py$|^scripts/cayenne_data_path_fs_allowlist\.json$|^scripts/(test_)?rust_guard_common\.py$|^scripts/(test_)?nextest_build_targets\.py$|^docs/dev/fork_patches\.md$|^(Makefile|version\.txt)$|^test/tpc-bench/(Makefile|mysql-null-spec\.awk)$|^test/tls/|^test/spicepods/tpch/sf1/accelerated/postgres\[catalog\]\[changes\]\.yaml$|^test/source_versions\.json$|^\.schema/spicepod\.schema\.json$)'
+RUST_AFFECTING_PATH_PATTERN='(^(crates|bin|tools|vendor)/|\.(rs|snap|proto)$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|(^|/)\.?(clippy|rustfmt)\.toml$|(^|/)nextest\.toml$|(^|/)layers\.toml$|^scripts/(test_)?check_(crate_layers|table_layers|runtime_http_features|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs|column_names)\.py$|^scripts/cayenne_data_path_fs_allowlist\.json$|^scripts/(test_)?rust_guard_common\.py$|^scripts/(test_)?nextest_build_targets\.py$|^docs/dev/fork_patches\.md$|^(Makefile|version\.txt)$|^test/tpc-bench/(Makefile|mysql-null-spec\.awk)$|^test/tls/|^test/spicepods/tpch/sf1/accelerated/postgres\[catalog\]\[changes\]\.yaml$|^test/source_versions\.json$|^\.schema/spicepod\.schema\.json$)'
 
-# True when the branch delta vs trunk can affect Rust lint/build/tests.
-# Prints nothing. Exit 0 = has Rust-affecting changes (or unknown — run checks).
-# Exit 1 = no such paths in the changed set → safe to skip.
+# The bases the Rust-changes skip diffs against: trunk, and the pull request's
+# base branch when that is another branch.
+rust_skip_bases() {
+  if [[ "$LINT_BASE_BRANCH" == "trunk" ]]; then
+    echo "trunk"
+  else
+    echo "trunk ${LINT_BASE_BRANCH}"
+  fi
+}
+
+# True when the branch delta vs trunk, or vs the pull request's base branch, can
+# affect Rust lint/build/tests. Both: a pull request into a release branch can be
+# clean against it and still carry the release branch's own Rust changes, and
+# the `signoff` status belongs to the commit, not to the base, so Attestation
+# still accepts it after the pull request is retargeted to trunk. Prints nothing.
+# Exit 0 = has Rust-affecting changes (or unknown — run checks).
+# Exit 1 = no such paths in either changed set → safe to skip.
 # Unknown (diff unavailable) returns 0 so we never skip when we can't tell.
 branch_has_rust_changes() {
   local revision="$1"
+  local base bases
+  read -ra bases <<<"$(rust_skip_bases)"
+  for base in "${bases[@]}"; do
+    if branch_has_rust_changes_vs "$revision" "$base"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# branch_has_rust_changes against one base branch.
+branch_has_rust_changes_vs() {
+  local revision="$1" base="$2"
   local files
 
-  if ! files=$(changed_files_vs_trunk "$revision"); then
-    debug "could not list changed files — assuming Rust changes (will run checks)"
+  if ! files=$(changed_files_vs_base "$revision" "$base"); then
+    debug "could not list changed files vs ${base} — assuming Rust changes (will run checks)"
     return 0
   fi
   if ! has_content "$files"; then
-    debug "no changed files vs ${LINT_BASE_BRANCH} — no Rust changes"
+    debug "no changed files vs ${base} — no Rust changes"
     return 1
   fi
   # Feed grep a here-string rather than a pipe: `grep -q` exits at the first
@@ -870,10 +1076,10 @@ branch_has_rust_changes() {
   # it needs a large diff whose first matching path lands early, which is why it
   # survived on smaller branches. Same hazard as the `| head -n1` note below.
   if grep -qE "$RUST_AFFECTING_PATH_PATTERN" <<<"$files"; then
-    debug "Rust-affecting files present — will run Rust checks"
+    debug "Rust-affecting files changed vs ${base} — will run Rust checks"
     return 0
   fi
-  debug "no Rust-affecting files in changed set — can skip Rust lint/build/tests"
+  debug "no Rust-affecting files changed vs ${base}"
   return 1
 }
 
@@ -1567,9 +1773,20 @@ describe_check_failure() {
       # like a lint denial sends the author to read a 14k-line log to discover
       # that nothing was wrong with the diff (#12813). The remedy belongs in the
       # description itself, which is all most readers see.
-      SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "Gate make target missing after ${elapsed}s — checks did not run, merge ${LINT_BASE_BRANCH} in" "$user")"
-      SIGNOFF_FAILURE_SUMMARY="### Sign-off"$'\n'"**Could not run** after ${elapsed}s — this branch's \`Makefile\` has no rule for a target the gate invokes, so **the checks did not run and the branch was not evaluated**. Nothing here is a statement about the code. Merge \`${LINT_BASE_BRANCH}\` into the branch and sign off again."$'\n'
-      SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — merge ${LINT_BASE_BRANCH} in and sign off again"
+      # A branch name has no spaces, so failure_status_desc's cut at a word
+      # would leave a bare "merge" where a long base name ran past the cap.
+      # Such a name gives way to a phrase that always fits; the summary and
+      # the message below still name it.
+      local missing_lead="Gate make target missing after ${elapsed}s — checks did not run, "
+      local missing_remedy missing_suffix
+      missing_remedy="$(missing_target_remedy short)"
+      missing_suffix="$(failure_status_suffix "")"
+      if ((${#missing_lead} + ${#missing_remedy} + ${#missing_suffix} + GITHUB_LOGIN_MAX_CHARS > STATUS_DESC_MAX_CHARS)); then
+        missing_remedy="merge the base in"
+      fi
+      SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "${missing_lead}${missing_remedy}" "$user")"
+      SIGNOFF_FAILURE_SUMMARY="### Sign-off"$'\n'"**Could not run** after ${elapsed}s — this branch's \`Makefile\` has no rule for a target the gate invokes, so **the checks did not run and the branch was not evaluated**. Nothing here is a statement about the code. $(missing_target_remedy summary)"$'\n'
+      SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — $(missing_target_remedy clause) and sign off again"
       ;;
     stale-lockfile)
       # Same shape as missing-target: the runner is fine, the code was never
@@ -1706,7 +1923,8 @@ preflight_make_targets() {
   fi
 
   local list="${missing[*]}"
-  local remedy="Merge ${LINT_BASE_BRANCH} into the branch to pick the target up, then sign off again."
+  local remedy
+  remedy=$(missing_target_remedy sentence)
   info "${NO} This branch's Makefile has no rule for: ${list}"
   info "  The sign-off gate runs these targets out of the branch's own Makefile, so the run would"
   info "  build for hours and then die on the first missing one. The branch was not evaluated."
@@ -1996,7 +2214,7 @@ run_targeted_tests() {
 # queue, so it deliberately isn't part of the local sign-off.
 #
 # Fail-fast order:
-#   0. Skip all Rust work when the branch has no Rust-affecting files vs trunk
+#   0. Skip all Rust work when the branch has no Rust-affecting files vs the base branch
 #   0b. Refuse a branch whose Makefile has no rule for a target the gate invokes
 #   1. Targeted lint on packages touched by the branch (fast feedback)
 #   2. Targeted unit tests for those packages (fast feedback)
@@ -2017,15 +2235,32 @@ run_checks() {
   local packages=""
   local features=""
 
+  if [[ -n "$revision" ]]; then
+    resolve_lint_base_branch "$revision"
+  fi
+
   # Non-Rust-only changes (docs, YAML, scripts, …): still attest, but skip the
   # expensive lint/build/test gate. Unknown diffs fall through and run checks.
   if [[ -n "$revision" ]] && ! branch_has_rust_changes "$revision"; then
-    info "No Rust-affecting files changed vs ${LINT_BASE_BRANCH} — skipping Rust lint, build, and unit tests"
-    # Name the pattern rather than a subset of what it matches: the two drift apart
-    # every time a path is added to the gate.
-    append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs \`${LINT_BASE_BRANCH}\` matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
-    SIGNOFF_CHECK_SUMMARY="no Rust changes (lint/test skipped)"
-    return 0
+    local skip_base skip_text="" skip_markdown=""
+    for skip_base in $(rust_skip_bases); do
+      skip_text+="${skip_text:+ or }${skip_base}"
+      skip_markdown+="${skip_markdown:+ or }\`${skip_base}\`"
+    done
+    # The status names the bases, so Attestation can tell when the pull request's
+    # base has since moved to one this skip never compared against (a retarget).
+    # pr.yml's `Inspect developer sign-off` step parses this wording, and reads a
+    # summary it cannot see whole as no skip it can accept.
+    local skip_summary="no Rust changes vs ${skip_text} (lint/test skipped)"
+    if ((${#skip_summary} <= STATUS_DESC_MAX_CHARS)); then
+      info "No Rust-affecting files changed vs ${skip_text} — skipping Rust lint, build, and unit tests"
+      # Name the pattern rather than a subset of what it matches: the two drift apart
+      # every time a path is added to the gate.
+      append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs ${skip_markdown} matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
+      SIGNOFF_CHECK_SUMMARY="$skip_summary"
+      return 0
+    fi
+    info "No Rust-affecting files changed vs ${skip_text}, but a status naming those branches would not fit GitHub's ${STATUS_DESC_MAX_CHARS}-character description, so Attestation could not accept the skip — running the Rust checks instead"
   fi
 
   # The preflights all sit after the Rust-changes skip for the same reason: a
@@ -2287,6 +2522,7 @@ cmd_signoff() {
     fi
   fi
   [[ -n "$user" ]] || user="unknown"
+  user=$(status_attribution "$user")
   repo=$(repo_slug)
   via=""
   is_remote_run && via=" via remote"
@@ -2341,13 +2577,17 @@ cmd_signoff() {
       fail "$SIGNOFF_FAILURE_MESSAGE"
     fi
     elapsed=$(( $(date +%s) - start ))
-    description="Signed off by ${user}${via} — ${SIGNOFF_CHECK_SUMMARY} in ${elapsed}s"
-    [[ -n "$note" ]] && description+=" — ${note}"
-  elif [[ -n "$note" ]]; then
-    # The note says where the checks ran instead, e.g. scripts/signoff-batch.
-    description="Signed off by ${user}${via} — ${note}"
+    description=$(success_status_desc "$user" "$via" "$SIGNOFF_CHECK_SUMMARY" "$elapsed" "$note")
   else
-    description="Signed off by ${user}${via} (checks not verified locally)"
+    # The signer vouches for the change against the pull request's base, so the
+    # status names it. The note says where the checks ran instead, e.g.
+    # scripts/signoff-batch.
+    resolve_lint_base_branch "$revision"
+    # A mark that cannot fit is cut, and Attestation cannot read a cut one.
+    local mark="(checks not run, base ${LINT_BASE_BRANCH})"
+    ((${#mark} <= STATUS_DESC_MAX_CHARS)) \
+      || fail "the base branch '${LINT_BASE_BRANCH}' is too long to name in GitHub's ${STATUS_DESC_MAX_CHARS}-character status, so Attestation could not match a sign-off that skips the checks to it. Run make signoff, which runs them."
+    description=$(unverified_status_desc "$user" "$via" "$LINT_BASE_BRANCH" "$note")
   fi
 
   post_commit_status "$repo" "$sha" success "$description" \
@@ -2514,12 +2754,13 @@ cmd_attest() {
     [[ "$user" =~ ^[A-Za-z0-9-]{1,39}$ ]] || user="$(local_user_name 2>/dev/null || true)"
   fi
   [[ -n "$user" ]] || user="unknown"
+  user=$(status_attribution "$user")
 
   case "$verdict" in
     success)
       [[ -n "$description" ]] || description="lint+test passed"
-      local status_desc="Signed off by ${user} via ${via} — ${description} in ${elapsed}s"
-      [[ -z "$note" ]] || status_desc+=" — ${note}"
+      local status_desc
+      status_desc=$(success_status_desc "$user" " via ${via}" "$description" "$elapsed" "$note")
       post_commit_status "$repo" "$sha" success "$status_desc" \
         || fail "failed to post the sign-off status (do you have write access to ${repo}?)"
       echo "${OK} Signed off on ${sha:0:12} — ${status_desc}"
@@ -3208,8 +3449,8 @@ Developers:
   scripts/signoff -f           Sign off even with a dirty/unpushed tree
   scripts/signoff --no-verify  Sign off without running checks (honor system)
   scripts/signoff --note TEXT  Add TEXT to the sign-off description; with
-                               --no-verify it replaces "(checks not verified
-                               locally)", so say where the checks ran
+                               --no-verify it follows "(checks not run, base
+                               BRANCH)", so say where the checks ran
   scripts/signoff verify [--skip-targeted] [--verdict-file FILE]
                                Run the checks on HEAD, post no status. HEAD need
                                not be pushed (see scripts/signoff-batch). With
@@ -3251,14 +3492,14 @@ Maintainers:
   scripts/signoff install --yes  Apply it (needs admin on the repo)
 
 Checks (when verify is on):
-  0. If the branch has no Rust-affecting files vs trunk (.rs, Cargo.toml/lock,
+  0. If the branch has no Rust-affecting files vs trunk or its base (.rs, Cargo.toml/lock,
      rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config, the lint
      guards, the root Makefile) → skip Rust lint/build/tests (still posts
      status)
   0b. Refuse the run when this branch's Makefile has no rule for a target the
      gate invokes — a branch based before the target was added would otherwise
      build for hours and then die on it
-  1. Targeted lint of crates touched by this branch vs trunk
+  1. Targeted lint of crates touched by this branch vs its base
      (make lint-rust PACKAGES="…") — fail-fast feedback
   2. Targeted unit tests for those crates (make nextest-packages PACKAGES="…")
   3. Full workspace lint (make lint-rust)
