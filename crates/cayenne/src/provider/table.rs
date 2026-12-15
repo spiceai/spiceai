@@ -44098,6 +44098,15 @@ impl CayenneTableProvider {
             .get_sequence_number(table_id)
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // `sequence` is the top of the last block a writer reserved, not the
+        // last sequence it published. Seed this table's allocator past it, as
+        // opening the table does, so a write it makes once its writer lease is
+        // renewed publishes above the watermark set below.
+        {
+            let mut allocator = self.seq_allocator.lock().await;
+            allocator.persisted_hi = allocator.persisted_hi.max(sequence);
+            allocator.next = allocator.next.max(sequence.saturating_add(1));
+        }
         // Drop the materialized inline view first: invalidating also zeroes the
         // counters, which are then set to what the catalog holds, and the
         // structural bump publishes them to the next scan.

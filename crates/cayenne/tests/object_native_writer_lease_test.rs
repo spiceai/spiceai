@@ -135,6 +135,15 @@ impl Instance {
     }
 
     async fn create(&self) -> String {
+        self.create_with(VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            ..VortexConfig::default()
+        })
+        .await
+    }
+
+    async fn create_with(&self, vortex_config: VortexConfig) -> String {
         let table = self
             .builder(&self.data_url)
             .create(CreateTableOptions {
@@ -144,11 +153,7 @@ impl Instance {
                 on_conflict: None,
                 base_path: self.data_url.clone(),
                 partition_column: None,
-                vortex_config: VortexConfig {
-                    inline_max_rows: 0,
-                    inline_max_bytes: 0,
-                    ..VortexConfig::default()
-                },
+                vortex_config,
             })
             .await
             .expect("create the table");
@@ -827,6 +832,43 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
         !stopped.await.unwrap_or(false),
         "a late renewal at the same generation is not a change of writer"
     );
+}
+
+/// A query while a late renewal holds A's writes back reads the dataset head
+/// as a replica's would. Once the renewal lands, the rows A inlines are served
+/// as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_writes_after_a_late_renewal_are_served() {
+    let lease = Duration::from_secs(3);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    a.create_with(VortexConfig::default()).await;
+    a.insert(1, 100).await.expect("A writes");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+
+    a.requests
+        .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
+    tokio::time::timeout(lease * 2, a.requests.wait_gated(1))
+        .await
+        .expect("a renewal reads the lease");
+    tokio::time::sleep(lease).await;
+    a.insert(101, 200)
+        .await
+        .expect_err("past its lease's deadline, A sends no write");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+
+    a.requests.open_reads();
+    let deadline = Instant::now() + lease;
+    loop {
+        match a.insert(101, 200).await {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "A never wrote again: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
 }
 
 /// Batches sent to a streaming insert, one at a time, as a long-lived client
