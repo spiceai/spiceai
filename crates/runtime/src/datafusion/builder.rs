@@ -34,8 +34,8 @@ use crate::{
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 pub(crate) use data_accelerator_api::CayenneOptimizerRules;
-use data_accelerator_api::DataAccelerator;
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
+use data_accelerator_api::{AccelerationRead, DataAccelerator};
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;
@@ -1273,6 +1273,7 @@ fn with_spice_logical_optimizers(
             cayenne_optimizer_rules,
             cte_materialization,
             Arc::new(is_cayenne_accelerated_table_provider),
+            Arc::new(acceleration_read),
         );
     }
     if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
@@ -1322,6 +1323,13 @@ fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send
         .map_or(rules.len(), |position| position + 1);
         rules.insert(insert_at, Arc::new(ReorderJoinRule::default()));
     }
+}
+
+/// The accelerated table a scan of `provider` reads through, past layers that
+/// change no row, column or type.
+fn acceleration_read(provider: &dyn TableProvider) -> Option<&dyn AccelerationRead> {
+    spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Passthrough)
+        .map(|table| table as &dyn AccelerationRead)
 }
 
 fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
@@ -2061,6 +2069,16 @@ mod tests {
         DataFusionBuilder::new(status, registry, handle).accelerator_engine(Some(Arc::new(
             accelerator_cayenne::CayenneAccelerator::default(),
         )))
+    }
+
+    /// The logical rule the Cayenne engine installs whatever rules are selected:
+    /// rewriting JSON reads to key columns answers the same rows, so it is not one
+    /// of the rules `CayenneOptimizerRules` selects.
+    const CAYENNE_JSON_KEY_REWRITE: &str = "cayenne_json_key_rewrite";
+
+    /// Whether `name` is a Cayenne logical rule `CayenneOptimizerRules` selects.
+    fn is_selectable_cayenne_logical_rule(name: &str) -> bool {
+        name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
     }
 
     use arrow::datatypes::{DataType, Field, Schema};
@@ -4136,7 +4154,7 @@ mod tests {
             .optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("cayenne_"))
+            .filter(|name| is_selectable_cayenne_logical_rule(name))
             .collect();
         let physical_rule_names: Vec<&str> = state
             .physical_optimizers()
@@ -4159,6 +4177,7 @@ mod tests {
                 "CayenneDynamicFilterSharing",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
+                "CayenneFileAggregateCacheRewriter",
                 "CayenneAntiJoinSortMergeRewriter",
             ],
             "Default Cayenne physical optimizer selection should preserve prior safe defaults (now including the metadata-only stats aggregate fold) without re-enabling the exact join filter"
@@ -4260,8 +4279,15 @@ mod tests {
             !state
                 .optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("cayenne_")),
+                .any(|r| is_selectable_cayenne_logical_rule(r.name())),
             "No Cayenne logical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_JSON_KEY_REWRITE),
+            "The Cayenne engine installs the JSON key rewrite whatever rules are selected"
         );
         assert!(
             !state
@@ -4382,7 +4408,10 @@ mod tests {
             (
                 stats_aggregate,
                 vec![],
-                vec!["CayenneStatsAggregateRewriter"],
+                vec![
+                    "CayenneStatsAggregateRewriter",
+                    "CayenneFileAggregateCacheRewriter",
+                ],
             ),
             (
                 anti_join_sort_merge,
@@ -4963,7 +4992,9 @@ mod tests {
             .map(|rule| rule.name().to_string())
             // Cayenne-gated logical rules are `cayenne_*`, plus `reorder_join`
             // (the join-reorder rule, which keeps its DataFusion-style name).
-            .filter(|rule_name| rule_name.starts_with("cayenne_") || rule_name == "reorder_join")
+            .filter(|rule_name| {
+                is_selectable_cayenne_logical_rule(rule_name) || rule_name == "reorder_join"
+            })
             .collect();
         let physical_rule_names = state
             .physical_optimizers()
