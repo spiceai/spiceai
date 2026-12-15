@@ -511,7 +511,7 @@ dependencies:
 The `spiceai/quickstart` Spicepod will add a `taxi_trips` data table to the runtime which is now available to query by SQL.
 
 ```bash
-2026-10-07T04:34:55.981490Z  INFO runtime::init::dataset: Dataset taxi_trips registered (s3://spiceai-demo-datasets/taxi_trips/2024/), acceleration (cayenne), results cache enabled. duration_ms=120
+2026-10-07T04:34:55.981490Z  INFO runtime::init::dataset: Dataset taxi_trips registered (s3://spice-datasets-gjezag77s0hu/taxi_trips/), acceleration (cayenne), results cache enabled. duration_ms=120
 2026-10-07T04:34:55.982876Z  INFO runtime_table::accelerated::refresh_task: Loading data for dataset taxi_trips
 2026-10-07T04:35:23.020467Z  INFO runtime_table::accelerated::refresh_task: Loaded 2,964,624 rows (398.60 MiB) for dataset taxi_trips in 27s 37ms.
 ```

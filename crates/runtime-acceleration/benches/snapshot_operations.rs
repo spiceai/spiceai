@@ -53,7 +53,7 @@ const METADATA_FILE_NAME: &str = "metadata.json";
 const SNAPSHOT_CHECKSUM_ALGORITHM: &str = "SHA256";
 
 /// S3 bucket with public TPC-H demo data.
-const TPCH_BUCKET: &str = "spiceai-demo-datasets";
+const TPCH_BUCKET: &str = "spice-datasets-gjezag77s0hu";
 
 type SchemaRef = Arc<Schema>;
 
