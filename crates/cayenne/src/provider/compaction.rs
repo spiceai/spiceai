@@ -542,7 +542,10 @@ pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(
 /// [`COMPACTION_FAILURE_BACKOFF_MAX`]. A pass that fails again each time it runs
 /// (a sort the memory pool cannot hold) would otherwise run after every write. A
 /// paused pass spends no file credit, so the first trigger after the pause runs
-/// it; a pass that succeeds ends the doubling.
+/// it. A pass that commits ends the pause; one that declines (a write in flight,
+/// the compaction lock held) keeps it. A failure more than
+/// [`COMPACTION_FAILURE_BACKOFF_MAX`] after the last pause ended starts again at
+/// the shortest pause.
 #[derive(Debug, Default)]
 pub(crate) struct CompactionBackoff {
     /// When the pause ends, and how long it was.
@@ -556,16 +559,24 @@ impl CompactionBackoff {
             .is_some_and(|(until, _)| Instant::now() < until)
     }
 
-    /// Record the outcome of a pass that ran.
-    pub(crate) fn record<T, E>(&self, outcome: &Result<T, E>) {
+    /// Record the outcome of a pass that ran: `Ok(true)` when it committed.
+    pub(crate) fn record<E>(&self, outcome: &Result<bool, E>) {
+        self.record_at(outcome, Instant::now());
+    }
+
+    fn record_at<E>(&self, outcome: &Result<bool, E>, now: Instant) {
         let mut pause = self.pause.lock();
         match outcome {
-            Ok(_) => *pause = None,
+            Ok(true) => *pause = None,
+            Ok(false) => {}
             Err(_) => {
-                let next = pause.map_or(COMPACTION_FAILURE_BACKOFF_MIN, |(_, last)| {
-                    last.saturating_mul(2).min(COMPACTION_FAILURE_BACKOFF_MAX)
-                });
-                *pause = Some((Instant::now() + next, next));
+                let next = match *pause {
+                    Some((until, last)) if now < until + COMPACTION_FAILURE_BACKOFF_MAX => {
+                        last.saturating_mul(2).min(COMPACTION_FAILURE_BACKOFF_MAX)
+                    }
+                    _ => COMPACTION_FAILURE_BACKOFF_MIN,
+                };
+                *pause = Some((now + next, next));
             }
         }
     }
@@ -1879,26 +1890,43 @@ mod tests {
         assert_eq!(candidate.tier, Tier::Mid);
     }
 
-    /// Failures in a row double the pause; a pass that succeeds, with or without
-    /// work, ends it, so the next failure pauses for the shortest time again.
+    /// Failures in a row double the pause, and a pass that declines between them
+    /// keeps it. A pass that commits ends it, and so does a quiet spell: a failure
+    /// long after the last pause ended starts at the shortest pause again.
     #[test]
-    fn a_pass_that_succeeds_ends_the_failure_pause() {
+    fn the_failure_pause_doubles_until_a_pass_commits_or_failures_stop() {
         let backoff = CompactionBackoff::default();
         backoff.record(&Err::<bool, ()>(()));
-        backoff.record(&Err::<bool, ()>(()));
-        assert_eq!(
-            backoff.last_pause(),
-            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2)
-        );
+        backoff.end_pause();
         backoff.record(&Ok::<bool, ()>(false));
         assert_eq!(
             backoff.last_pause(),
-            None,
-            "a pass with no work ends the pause"
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a pass that declines keeps the pause"
         );
-        assert!(!backoff.paused());
         backoff.record(&Err::<bool, ()>(()));
-        assert_eq!(backoff.last_pause(), Some(COMPACTION_FAILURE_BACKOFF_MIN));
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "a failure in a row doubles it"
+        );
+        backoff.record(&Ok::<bool, ()>(true));
+        assert_eq!(backoff.last_pause(), None, "a pass that commits ends it");
+        assert!(!backoff.paused());
+
+        backoff.record(&Err::<bool, ()>(()));
+        backoff.end_pause();
+        backoff.record(&Err::<bool, ()>(()));
+        let long_after = Instant::now()
+            + COMPACTION_FAILURE_BACKOFF_MIN * 2
+            + COMPACTION_FAILURE_BACKOFF_MAX
+            + Duration::from_secs(1);
+        backoff.record_at(&Err::<bool, ()>(()), long_after);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a failure long after the last pause ended starts over"
+        );
     }
 
     /// A Mid pick stops at four target files of bytes: a store that aged for hours
