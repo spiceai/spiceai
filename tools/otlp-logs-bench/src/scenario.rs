@@ -335,6 +335,18 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = 10000.0)]
     pub max_freshness_p99_ms: f64,
 
+    /// Count `otel_logs` rows before the first Export and after the last, and fail the soak
+    /// unless the table gained every row the run's Exports acknowledged; rows beyond those are
+    /// reported as `extra_rows`. Exports in flight when the run stops finish first. Use it only
+    /// when nothing else writes to or deletes from `otel_logs` during the run.
+    #[arg(long, env = "SCENARIO_VERIFY_ROWS", default_value_t = false)]
+    pub verify_rows: bool,
+
+    /// With `--verify-rows`, how long to keep counting after the run for acknowledged rows to
+    /// become queryable.
+    #[arg(long, default_value_t = 60)]
+    pub verify_rows_wait_seconds: u64,
+
     /// Output path for `headline.json`.
     #[arg(long, env = "HEADLINE_PATH", default_value = "/results/headline.json")]
     pub headline_path: PathBuf,
@@ -409,6 +421,10 @@ struct ScenarioConfig {
 /// latency percentiles, failed ones at their elapsed time; version 1 recorded only successful
 /// Exports, so its ingest percentiles are not comparable with version 2's.
 const SUMMARY_SCHEMA_VERSION: u32 = 2;
+
+/// `--verify-rows`: the pause between counts after the run, and the timeout of one count.
+const ROW_CHECK_POLL: Duration = Duration::from_secs(5);
+const ROW_COUNT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Upper bound on ingest workers, whatever the offered rate.
 const MAX_INGEST_WORKERS: usize = 1024;
@@ -549,10 +565,13 @@ struct Headline {
     freshness_coverage: Option<f64>,
     freshness_p99_ms: Option<f64>,
     /// Soak load gates: achieved rate, ingest errors, query drops, freshness coverage and
-    /// cross-tenant leaks, with the thresholds the ramp steps use.
+    /// cross-tenant leaks, with the thresholds the ramp steps use, and with `--verify-rows`
+    /// the row check.
     soak_passed: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     soak_breach_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_check: Option<RowCheck>,
     ramp_ceiling_reached: bool,
     ramp_steps: Vec<RampStepResult>,
     ingest_error_kinds: BTreeMap<String, ErrorKindSummary>,
@@ -572,6 +591,62 @@ struct EndpointSummary {
     raw_bytes: u64,
     ingest_requests: u64,
     ingest_errors: u64,
+}
+
+/// `--verify-rows` result: `otel_logs` rows against the rows the run's Exports carried,
+/// freshness probes included.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+struct RowCheck {
+    table_rows_before: u64,
+    /// `None` when no count succeeded after the last Export.
+    table_rows_after: Option<u64>,
+    acked_rows: u64,
+    /// Rows in failed Exports, which the table may or may not hold.
+    unconfirmed_rows: u64,
+    /// The table gained exactly `acked_rows`.
+    exact: bool,
+    /// Rows the table gained beyond `acked_rows`: failed Exports that landed, or duplicates
+    /// when more than `unconfirmed_rows`. Reported, not a breach.
+    extra_rows: Option<i128>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    count_error: String,
+}
+
+impl RowCheck {
+    fn rows_added(&self) -> Option<i128> {
+        self.table_rows_after
+            .map(|after| i128::from(after) - i128::from(self.table_rows_before))
+    }
+
+    /// Why the table does not show every acknowledged row to queries.
+    fn breach(&self) -> Option<String> {
+        let Some(added) = self.rows_added() else {
+            return Some(format!(
+                "row check: counting otel_logs failed: {}",
+                self.count_error
+            ));
+        };
+        let acked = i128::from(self.acked_rows);
+        (added < acked).then(|| {
+            format!(
+                "row check: otel_logs gained {added} rows but the run's Exports acknowledged {acked}"
+            )
+        })
+    }
+}
+
+/// Rows the run's Exports carried, by whether the Export succeeded.
+#[derive(Debug, Default)]
+struct RowLedger {
+    acked: AtomicU64,
+    unconfirmed: AtomicU64,
+}
+
+impl RowLedger {
+    fn record(&self, rows: u64, ok: bool) {
+        let counter = if ok { &self.acked } else { &self.unconfirmed };
+        counter.fetch_add(rows, Ordering::Relaxed);
+    }
 }
 
 #[expect(
@@ -641,6 +716,19 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
     write_json_file(&cfg.args.headline_path, &headline)?;
     write_json_file(&cfg.args.summary_path, &headline)?;
 
+    if let Some(rc) = &headline.row_check {
+        eprintln!(
+            "ROW CHECK: acked_rows={} unconfirmed_rows={} table_rows_before={} table_rows_after={} extra_rows={} exact={}",
+            rc.acked_rows,
+            rc.unconfirmed_rows,
+            rc.table_rows_before,
+            rc.table_rows_after
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string()),
+            rc.extra_rows
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string()),
+            rc.exact
+        );
+    }
     let status_suffix = if headline.cancelled {
         format!(" [CANCELLED during {}]", headline.cancelled_phase)
     } else {
@@ -2352,6 +2440,15 @@ async fn run_benchmark(
     let otel_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
+    let row_verify = if cfg.args.verify_rows {
+        let before = count_table_rows(&sql_client, &cfg.args.http_endpoint, &cfg.read_key)
+            .await
+            .context("--verify-rows: counting otel_logs before the run")?;
+        Some((before, Arc::new(RowLedger::default())))
+    } else {
+        None
+    };
+    let row_ledger = row_verify.as_ref().map(|(_, ledger)| Arc::clone(ledger));
 
     let mut res_attrs = BTreeMap::new();
     res_attrs.insert("test_scenario".to_string(), "log-ingest-query".to_string());
@@ -2438,6 +2535,7 @@ async fn run_benchmark(
         ingest_time_shift_hours: cfg.args.ingest_time_shift_hours,
         auth_header: auth_header.clone(),
         tenant_pool: tenant_pool.clone(),
+        rows: row_ledger.clone(),
         workers: 0,
     };
     let workers_for_rate = |mib: f64| {
@@ -2583,6 +2681,7 @@ async fn run_benchmark(
         let metrics = Arc::clone(&metrics);
         let windows = Arc::clone(&windows);
         let auth_header = auth_header.clone();
+        let row_ledger = row_ledger.clone();
 
         worker_tasks.spawn(async move {
             let mut logs_client = LogsServiceClient::new(ch)
@@ -2608,6 +2707,7 @@ async fn run_benchmark(
                     auth_header.as_ref(),
                     &work_cancel,
                     probe_seq,
+                    row_ledger.as_deref(),
                 )
                 .await;
                 if work_cancel.is_cancelled() {
@@ -2810,6 +2910,20 @@ async fn run_benchmark(
     while worker_tasks.join_next().await.is_some() {}
     series_cancel.cancel();
     let _ = series_task.await;
+    let row_check = match &row_verify {
+        Some((before, ledger)) => Some(
+            final_row_check(
+                &sql_client,
+                &cfg.args.http_endpoint,
+                &cfg.read_key,
+                *before,
+                ledger,
+                Duration::from_secs(cfg.args.verify_rows_wait_seconds),
+            )
+            .await,
+        ),
+        None => None,
+    };
 
     let soak_win = final_win.unwrap_or_else(|| Arc::new(WindowCounters::new()));
     let soak_dur_sec = if final_dur_sec <= 0.0 {
@@ -2885,6 +2999,7 @@ async fn run_benchmark(
     soak_breaches.extend(load_gate_breaches(&cfg.args, &soak_gate));
     // A leak fails the ramp step it happens in, so the soak can run clean after one.
     soak_breaches.extend(cross_tenant_breach(metrics.total_cross_tenant_leaks()));
+    soak_breaches.extend(row_check.as_ref().and_then(RowCheck::breach));
     let soak_utilization = worker_utilization(s.ingest_busy_ms, pool.workers, soak_dur_sec);
     #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
     let soak_rows_per_sec = round2(s.rows as f64 / soak_dur_sec);
@@ -2955,6 +3070,7 @@ async fn run_benchmark(
         freshness_p99_ms: soak_win.freshness_hist.percentile(0.99),
         soak_passed: soak_breaches.is_empty(),
         soak_breach_reason: soak_breaches.join("; "),
+        row_check,
         ramp_ceiling_reached: any_passed,
         ramp_steps,
         ingest_error_kinds: ingest_error_kinds.snapshot(),
@@ -2997,6 +3113,8 @@ struct IngestPool {
     ingest_time_shift_hours: i64,
     auth_header: Option<MetadataValue<tonic::metadata::Ascii>>,
     tenant_pool: Option<Arc<TenantPool>>,
+    /// Set with `--verify-rows`: workers finish their Export when the run stops and record it.
+    rows: Option<Arc<RowLedger>>,
     workers: usize,
 }
 
@@ -3028,6 +3146,7 @@ impl IngestPool {
         let ingest_time_shift_hours = self.ingest_time_shift_hours;
         let auth_header = self.auth_header.clone();
         let tenant_pool = self.tenant_pool.clone();
+        let rows = self.rows.clone();
 
         tasks.spawn(async move {
             let mut client = LogsServiceClient::new(ch)
@@ -3056,9 +3175,15 @@ impl IngestPool {
                     req.metadata_mut().insert("authorization", auth.clone());
                 }
                 let start = Instant::now();
-                let res = tokio::select! {
-                    () = work_cancel.cancelled() => return,
-                    r = client.export(req) => r,
+                let res = if let Some(ledger) = &rows {
+                    let res = client.export(req).await;
+                    ledger.record(frame.rows, res.is_ok());
+                    res
+                } else {
+                    tokio::select! {
+                        () = work_cancel.cancelled() => return,
+                        r = client.export(req) => r,
+                    }
                 };
                 let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
                 if work_cancel.is_cancelled() {
@@ -3522,6 +3647,7 @@ async fn run_freshness_probe(
     auth_header: Option<&MetadataValue<tonic::metadata::Ascii>>,
     cancel: &CancelToken,
     seq: u64,
+    rows: Option<&RowLedger>,
 ) -> (f64, bool) {
     let marker = format!("freshness-probe-{}-{seq}", cfg.args.run_id);
     let probe_scope = cfg
@@ -3565,9 +3691,15 @@ async fn run_freshness_probe(
     if let Some(auth) = auth_header {
         req.metadata_mut().insert("authorization", auth.clone());
     }
-    let write_res = tokio::select! {
-        () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
-        r = logs_client.export(req) => r,
+    let write_res = if let Some(ledger) = rows {
+        let res = logs_client.export(req).await;
+        ledger.record(1, res.is_ok());
+        res
+    } else {
+        tokio::select! {
+            () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
+            r = logs_client.export(req) => r,
+        }
     };
     if write_res.is_err() {
         return (start.elapsed().as_secs_f64() * 1000.0, false);
@@ -3592,6 +3724,81 @@ async fn run_freshness_probe(
         }
     }
     (start.elapsed().as_secs_f64() * 1000.0, false)
+}
+
+/// Rows in `otel_logs`.
+async fn count_table_rows(client: &reqwest::Client, endpoint: &str, read_key: &str) -> Result<u64> {
+    let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
+    let mut req = client
+        .post(url)
+        .timeout(ROW_COUNT_TIMEOUT)
+        .header("Content-Type", "text/plain")
+        .header("Cache-Control", "no-cache")
+        .body("SELECT count(*) AS n FROM otel_logs");
+    if !read_key.is_empty() {
+        req = req.header("X-API-Key", read_key);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("HTTP {status}: {body}");
+    }
+    let rows = resp
+        .json::<Vec<serde_json::Map<String, serde_json::Value>>>()
+        .await?;
+    rows.first()
+        .and_then(|row| row.get("n"))
+        .and_then(serde_json::Value::as_u64)
+        .context("count(*) returned no row")
+}
+
+/// Counts `otel_logs` after the run until it holds `before` plus every acknowledged row or
+/// `wait` passes, since acknowledged rows can take a moment to become queryable.
+async fn final_row_check(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    before: u64,
+    ledger: &RowLedger,
+    wait: Duration,
+) -> RowCheck {
+    let acked_rows = ledger.acked.load(Ordering::Relaxed);
+    let expected = before.saturating_add(acked_rows);
+    let deadline = Instant::now() + wait;
+    let mut after = None;
+    let mut count_error = String::new();
+    loop {
+        match count_table_rows(client, endpoint, read_key).await {
+            Ok(n) => {
+                after = Some(n);
+                if n >= expected {
+                    break;
+                }
+            }
+            Err(err) => count_error = format!("{err:#}"),
+        }
+        if Instant::now() + ROW_CHECK_POLL >= deadline {
+            break;
+        }
+        tokio::time::sleep(ROW_CHECK_POLL).await;
+    }
+    if after.is_some() {
+        count_error.clear();
+    }
+    let mut check = RowCheck {
+        table_rows_before: before,
+        table_rows_after: after,
+        acked_rows,
+        unconfirmed_rows: ledger.unconfirmed.load(Ordering::Relaxed),
+        exact: after == Some(expected),
+        extra_rows: None,
+        count_error,
+    };
+    check.extra_rows = check
+        .rows_added()
+        .map(|added| added - i128::from(acked_rows));
+    check
 }
 
 async fn check_freshness_count(
@@ -4504,6 +4711,9 @@ mod tests {
         /// Fetch queries still to answer with another tenant's row.
         tenant_leaks: Arc<AtomicU64>,
         seen_queries: Arc<Mutex<Vec<String>>>,
+        records: Arc<AtomicU64>,
+        /// Written records that `count(*)` leaves out, as if the table lost them.
+        lost_rows: Arc<AtomicU64>,
     }
 
     fn build_test_chunk() -> Result<(Bytes, Bytes, String)> {
@@ -4584,6 +4794,13 @@ mod tests {
             return (StatusCode::BAD_REQUEST, "missing no-cache".to_string());
         }
         lock_unpoisoned(&st.seen_queries).push(body.clone());
+        if body == "SELECT count(*) AS n FROM otel_logs" {
+            let n = st
+                .records
+                .load(Ordering::SeqCst)
+                .saturating_sub(st.lost_rows.load(Ordering::SeqCst));
+            return (StatusCode::OK, format!("[{{\"n\":{n}}}]"));
+        }
         let tenant = extract_scope_name_literal(&body);
         if st.require_tenant_predicate && tenant.is_none() {
             return (
@@ -4706,6 +4923,8 @@ mod tests {
         seen_scopes: Arc<Mutex<HashSet<String>>>,
         empty_scopes: Arc<AtomicU64>,
         seen_queries: Arc<Mutex<Vec<String>>>,
+        records: Arc<AtomicU64>,
+        lost_rows: Arc<AtomicU64>,
         grpc_handle: tokio::task::JoinHandle<()>,
         http_handle: tokio::task::JoinHandle<()>,
     }
@@ -4720,6 +4939,7 @@ mod tests {
         let empty_scopes = Arc::new(AtomicU64::new(0));
         let seen_queries = Arc::new(Mutex::new(Vec::new()));
         let metrics_reqs = Arc::new(Mutex::new(Vec::new()));
+        let lost_rows = Arc::new(AtomicU64::new(0));
         let (manifest, chunk, rel) = build_test_chunk()?;
 
         let grpc_lis = TcpListener::bind("127.0.0.1:0").await?;
@@ -4755,6 +4975,8 @@ mod tests {
             require_tenant_predicate,
             tenant_leaks: Arc::new(AtomicU64::new(tenant_leaks)),
             seen_queries: Arc::clone(&seen_queries),
+            records: Arc::clone(&records),
+            lost_rows: Arc::clone(&lost_rows),
         };
         let manifest_route = "/log-corpus/manifest/chunks.jsonl";
         let expected_rel = rel;
@@ -4796,6 +5018,8 @@ mod tests {
             seen_scopes,
             empty_scopes,
             seen_queries,
+            records,
+            lost_rows,
             grpc_handle,
             http_handle,
         })
@@ -4843,6 +5067,8 @@ mod tests {
             max_ingest_p99_ms: 5000.0,
             max_query_p99_ms: 5000.0,
             max_freshness_p99_ms: 5000.0,
+            verify_rows: false,
+            verify_rows_wait_seconds: 60,
             headline_path: PathBuf::new(),
             summary_path: PathBuf::new(),
             timeseries_path: None,
@@ -4916,6 +5142,110 @@ mod tests {
             "single-tenant run must not publish cross_tenant_leaks series"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_verify_rows_counts_every_acknowledged_row() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
+        cfg.args.verify_rows = true;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        let rc = headline.row_check.context("row_check")?;
+        let written = srv.records.load(Ordering::SeqCst);
+        assert!(rc.acked_rows > 0);
+        assert_eq!(
+            rc.acked_rows, written,
+            "every row the server took was acknowledged"
+        );
+        assert_eq!(rc.unconfirmed_rows, 0);
+        assert_eq!(rc.table_rows_before, 0);
+        assert_eq!(rc.table_rows_after, Some(written));
+        assert!(rc.exact);
+        assert_eq!(rc.extra_rows, Some(0));
+        assert!(
+            !headline.soak_breach_reason.contains("row check"),
+            "{}",
+            headline.soak_breach_reason
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_verify_rows_fails_the_soak_when_acknowledged_rows_are_missing()
+    -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        srv.lost_rows.store(10, Ordering::SeqCst);
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
+        cfg.args.verify_rows = true;
+        cfg.args.verify_rows_wait_seconds = 1;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        assert_eq!(headline.ingest_errors, 0);
+        let rc = headline.row_check.context("row_check")?;
+        assert!(!rc.exact);
+        assert_eq!(
+            rc.table_rows_after,
+            Some(rc.acked_rows - 10),
+            "the count leaves out the lost rows"
+        );
+        assert!(!headline.soak_passed);
+        assert!(
+            headline.soak_breach_reason.contains(&format!(
+                "row check: otel_logs gained {} rows but the run's Exports acknowledged {}",
+                rc.acked_rows - 10,
+                rc.acked_rows
+            )),
+            "{}",
+            headline.soak_breach_reason
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn row_check_needs_every_acknowledged_row_visible() {
+        let check = |before, after, acked, unconfirmed| RowCheck {
+            table_rows_before: before,
+            table_rows_after: after,
+            acked_rows: acked,
+            unconfirmed_rows: unconfirmed,
+            ..RowCheck::default()
+        };
+        assert_eq!(check(100, Some(150), 50, 0).breach(), None);
+        assert_eq!(
+            check(100, Some(153), 50, 5).breach(),
+            None,
+            "failed Exports may land"
+        );
+        assert_eq!(
+            check(100, Some(149), 50, 0).breach().as_deref(),
+            Some("row check: otel_logs gained 49 rows but the run's Exports acknowledged 50")
+        );
+        assert_eq!(
+            check(100, Some(90), 50, 0).breach().as_deref(),
+            Some("row check: otel_logs gained -10 rows but the run's Exports acknowledged 50")
+        );
+        assert_eq!(
+            check(100, Some(156), 50, 5).breach(),
+            None,
+            "rows beyond those sent are duplicates: reported in extra_rows, not a breach"
+        );
+        let failed = RowCheck {
+            count_error: "HTTP 500: boom".to_string(),
+            ..check(100, None, 50, 0)
+        };
+        assert_eq!(
+            failed.breach().as_deref(),
+            Some("row check: counting otel_logs failed: HTTP 500: boom")
+        );
     }
 
     #[tokio::test]
