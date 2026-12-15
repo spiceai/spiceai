@@ -5519,10 +5519,13 @@ async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
         .get_snapshot_files(table_id, &after)
         .await
         .expect("replacement manifest");
-    let [file] = replacement_files.as_slice() else {
-        panic!("expected one replacement Vortex file, got {replacement_files:?}");
-    };
-    assert!(!source_paths.contains(file.file_path.as_str()));
+    // Compaction writes one file per output partition, so the count varies.
+    assert!(!replacement_files.is_empty(), "no replacement Vortex files");
+    assert!(
+        replacement_files
+            .iter()
+            .all(|file| !source_paths.contains(file.file_path.as_str()))
+    );
     let after_runs = fts_runs().await;
     assert_eq!(after_runs.len(), 3);
     assert!(before_runs.iter().all(|run| after_runs.contains(run)));
@@ -5540,14 +5543,24 @@ async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
         .await
         .expect("compacted run bytes");
     let header = Header::decode(&bytes, run.size_bytes).expect("decode compacted run");
-    assert_eq!(
-        header
-            .files
-            .iter()
-            .map(|file| (file.name, file.row_count))
-            .collect::<Vec<_>>(),
-        vec![(file.file_path.as_str(), 2)]
-    );
+    let mut run_files: Vec<_> = header
+        .files
+        .iter()
+        .map(|file| (file.name, file.row_count))
+        .collect();
+    run_files.sort_unstable();
+    let mut replacement_rows: Vec<_> = replacement_files
+        .iter()
+        .map(|file| {
+            (
+                file.file_path.as_str(),
+                u64::try_from(file.row_count).expect("non-negative row count"),
+            )
+        })
+        .collect();
+    replacement_rows.sort_unstable();
+    assert_eq!(run_files, replacement_rows);
+    assert_eq!(run_files.iter().map(|(_, rows)| rows).sum::<u64>(), 2);
     assert_eq!(
         header
             .terms
