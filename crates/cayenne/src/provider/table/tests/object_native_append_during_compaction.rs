@@ -1904,6 +1904,19 @@ async fn a_cancelled_upserts_commit_holds_off_a_replacement_until_it_lands() {
     .await;
 }
 
+/// The publication is a grouped inline append's commit and publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_inline_inserts_publish_holds_off_a_replacement_until_it_lands() {
+    cancelled_insert_publication_across_a_take_over(
+        "cancelled_inline_publish",
+        Shape {
+            inline: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+}
+
 /// Starts an `INSERT` of [`racing_rows`] into a `shape` table, cancels its
 /// caller once its publication has started in a task of its own, then opens a
 /// provider over the table's pins. Requires that the open waits until the
@@ -1913,7 +1926,12 @@ async fn cancelled_insert_publication_across_a_take_over(name: &'static str, sha
     let provider = &placed.provider;
     let (publishing, publishing_rx) = tokio::sync::oneshot::channel::<()>();
     let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
-    *provider.test_detached_publish_hook.lock() = Some(Box::new(move || {
+    let hook = if shape.inline {
+        &provider.test_pre_inline_publish_hook
+    } else {
+        &provider.test_detached_publish_hook
+    };
+    *hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             let _ = publishing.send(());
             let _ = resume_rx.await;

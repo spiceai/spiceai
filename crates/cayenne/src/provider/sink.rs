@@ -479,6 +479,13 @@ impl CayenneDataSink {
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
     ) -> DFResult<u64> {
+        // The commit and publish below run in a task of their own, which holds
+        // this permit until it ends (`super::hand_over`). Taken within the
+        // caller's write, before anything is buffered.
+        let permit = self
+            .table
+            .admit_write()
+            .map_err(datafusion_common::DataFusionError::from)?;
         let grouped = Arc::new(crate::catalog::GroupedInline::default());
         let rows = crate::catalog::with_grouped_inline(Arc::clone(&grouped), async {
             let write_guard =
@@ -501,13 +508,28 @@ impl CayenneDataSink {
         self.table.seal_unpublished(after_commit.scope());
         // A write that failed part way commits what it already handed to the
         // catalog too, as it would have outside the group, so nothing applied
-        // there is left unpublished.
-        let committed = after_commit
-            .commit_pending_for(self.table.catalog().as_ref(), self.table.table_id())
-            .await;
-        if committed.is_ok() {
-            after_commit.run().await;
-        }
+        // there is left unpublished. A caller dropped while the commit or the
+        // publish is in flight drops only this handle: the task still publishes
+        // what the commit makes durable, as the overwrite path's does.
+        let catalog = Arc::clone(self.table.catalog());
+        let table_id = self.table.table_id().to_string();
+        let committed = tokio::spawn(async move {
+            let _permit = permit;
+            let committed = after_commit
+                .commit_pending_for(catalog.as_ref(), &table_id)
+                .await;
+            if committed.is_ok() {
+                after_commit.run().await;
+            }
+            committed
+        })
+        .await
+        .map_err(|source| {
+            datafusion_common::DataFusionError::from(super::Error::TaskPanicked {
+                table: self.table.table_name().to_string(),
+                source,
+            })
+        })?;
         let rows = rows.map_err(datafusion_common::DataFusionError::from)?;
         committed
             .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
