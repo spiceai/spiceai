@@ -149,6 +149,78 @@
       "group": "append-and-retention"
     }
   ],
+  "append-refresh-interrupted": [
+    {
+      "run": "append-refresh-interrupted",
+      "who": "cayenne-file",
+      "key": "query: SELECT count(*) > 1000 AND count(*) < 21000 AS partial FROM events",
+      "kind": "wrong-answer",
+      "signature": "stopped matching after <duration> (<n> attempts): answer differs from the expected one: DataMismatch { column: \"partial\", row_number: 1, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "cayenne-file",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS m FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1000\\\"\", actual: \"\\\"9000\\\"\" }",
+      "group": "append-and-retention",
+      "pattern": "^answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: 1, "
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "cayenne-file",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"21000\\\"\", actual: \"\\\"9000\\\"\" }",
+      "group": "append-and-retention",
+      "pattern": "^answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: 1, "
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "cayenne-file",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"21000\\\"\", actual: \"\\\"9000\\\"\" }",
+      "group": "append-and-retention",
+      "pattern": "^answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: 1, "
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "object-native-s3",
+      "key": "query: SELECT count(*) > 1000 AND count(*) < 21000 AS partial FROM events",
+      "kind": "wrong-answer",
+      "signature": "stopped matching after <duration> (<n> attempts): answer differs from the expected one: DataMismatch { column: \"partial\", row_number: 1, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "object-native-s3",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS m FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1000\\\"\", actual: \"\\\"9000\\\"\" }",
+      "group": "append-and-retention",
+      "pattern": "^answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: 1, "
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "object-native-s3",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"21000\\\"\", actual: \"\\\"9000\\\"\" }",
+      "group": "append-and-retention",
+      "pattern": "^answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: 1, "
+    },
+    {
+      "run": "append-refresh-interrupted",
+      "who": "object-native-s3",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"21000\\\"\", actual: \"\\\"9000\\\"\" }",
+      "group": "append-and-retention",
+      "pattern": "^answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: 1, "
+    }
+  ],
   "append-same-time": [
     {
       "run": "append-same-time",
