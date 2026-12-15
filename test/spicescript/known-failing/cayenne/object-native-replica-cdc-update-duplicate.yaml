@@ -6,11 +6,11 @@
 # plain Cayenne under the same changes. Every answer after the changes stop
 # matches the source. #17121 (fixed by #17296) was the same symptom after a SQL
 # UPDATE on the writer; this is the CDC path.
-# About half the runs reproduce it, so the ledger lets each replica's recording
-# stream pass. The writer's reads, the replica's other reads (which allow only
-# this shape of duplicate), and the final comparisons have no ledger entry.
+# Not every run reproduces it, so the ledger lets each replica's read check
+# pass. That check fails for the ledger only when every error it saw was such a
+# pair; the writer's reads and the final comparisons have no ledger entry.
 name: object-native-replica-cdc-update-duplicate
-duration: 354s
+duration: 357s
 description: >
   Two instances share one S3 state location and two PostgreSQL CDC
   datasets; A writes one and B the other, and each serves the other's as a
@@ -125,46 +125,34 @@ steps:
 
   - background: { id: changes, source-exec: { src: SELECT tick() }, every: 100ms }
     only: a
-  # Each instance reads both datasets ten times a second, and each read names
-  # any key it sees twice with the column the update sets, so a failure shows
-  # both versions. Reads of the dataset an instance writes must never see a key
-  # twice. Reads of the dataset it serves as a replica run twice over: the
-  # `-served` stream allows only the known defect (one key's row before and
-  # after its update) and fails on anything else, and the `-twice` stream
-  # records that defect for the ledger.
+  # Each instance reads both datasets ten times a second. A read lists every
+  # key it sees more than once: `pair <key>` when the key has exactly two rows
+  # that differ only in the column the update sets, one before the update and
+  # one after it, and `other <key> ...` for anything else. Reads of the dataset
+  # an instance writes must list nothing. Reads of the dataset it serves as a
+  # replica may list pairs, the known defect, which fails the step once for the
+  # ledger; anything else, `other` included, fails as itself.
   - background:
       id: orders-written
-      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND line_counts = 1 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(DISTINCT o_ol_cnt) AS line_counts FROM orders GROUP BY o_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: a
   - background:
       id: lines-written
-      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND numbers = 1 AND amounts = 1 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(DISTINCT ol_number) AS numbers, count(DISTINCT ol_amount) AS amounts FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: b
   - background:
       id: lines-served
-      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND numbers = 1 AND amounts = 1 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(DISTINCT ol_number) AS numbers, count(DISTINCT ol_amount) AS amounts FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: a
   - background:
       id: orders-served
-      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id)"
-      every: 100ms
-      expect: { keys_seen_twice: none }
-    only: b
-  - background:
-      id: lines-twice
-      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'line ' || CAST(l.ol_id AS VARCHAR) || ' delivered ' || CAST(l.ol_delivery_d IS NOT NULL AS VARCHAR) AS k FROM order_line l JOIN (SELECT ol_id FROM order_line GROUP BY ol_id HAVING count(*) > 1) d ON l.ol_id = d.ol_id)"
-      every: 100ms
-      expect: { keys_seen_twice: none }
-    only: a
-  - background:
-      id: orders-twice
-      query: "SELECT coalesce(string_agg(k, ' ' ORDER BY k), 'none') AS keys_seen_twice FROM (SELECT 'order ' || CAST(o.o_id AS VARCHAR) || ' carrier ' || coalesce(CAST(o.o_carrier_id AS VARCHAR), 'null') AS k FROM orders o JOIN (SELECT o_id FROM orders GROUP BY o_id HAVING count(*) > 1) d ON o.o_id = d.o_id)"
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND line_counts = 1 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(DISTINCT o_ol_cnt) AS line_counts FROM orders GROUP BY o_id HAVING count(*) > 1)"
       every: 100ms
       expect: { keys_seen_twice: none }
     only: b
@@ -175,13 +163,9 @@ steps:
     only: a
   - stop-background: { id: lines-written }
     only: b
-  - stop-background: { id: lines-served, allow: ['invariant broken: keys_seen_twice = Some\(.line [0-9]+ delivered false line [0-9]+ delivered true'] }
+  - stop-background: { id: lines-served, known: '^invariant broken: keys_seen_twice = Some\(.pair [0-9]+( pair [0-9]+)*.\), expected Some\(.none.\)$' }
     only: a
-  - stop-background: { id: orders-served, allow: ['invariant broken: keys_seen_twice = Some\(.order [0-9]+ carrier [0-9]+ order [0-9]+ carrier null'] }
-    only: b
-  - stop-background: lines-twice
-    only: a
-  - stop-background: orders-twice
+  - stop-background: { id: orders-served, known: '^invariant broken: keys_seen_twice = Some\(.pair [0-9]+( pair [0-9]+)*.\), expected Some\(.none.\)$' }
     only: b
   # The datasets were written by the same instances throughout.
   - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }

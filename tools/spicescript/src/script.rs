@@ -704,6 +704,11 @@ pub enum Action {
         id: String,
         /// Failures matching one of these do not fail the step.
         allow: Vec<regex::Regex>,
+        /// A known defect's failures. Each is classified like an allowed one,
+        /// so any other failure still fails the step first; when there are
+        /// no others, the step fails once for these, with its own message,
+        /// for a known-failing script's ledger.
+        known: Vec<regex::Regex>,
         /// For a `lag` sampler: a source and a query answering the number of
         /// changed rows it must have sampled.
         expect_samples: Option<(String, String)>,
@@ -2771,14 +2776,15 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             })
         }
         "stop-background" => {
-            let (id, allow, expect_samples, writer) = match arg {
-                Value::String(id) => (id, Vec::new(), None, None),
+            let (id, allow, known, expect_samples, writer) = match arg {
+                Value::String(id) => (id, Vec::new(), Vec::new(), None, None),
                 Value::Object(m) => {
                     let mut inner = Opts(m);
                     let id = inner
                         .string("id")?
                         .context("`stop-background` needs an `id`")?;
                     let allow = one_or_many(inner.take("allow"), "allow", "a pattern or a list")?;
+                    let known = one_or_many(inner.take("known"), "known", "a pattern or a list")?;
                     let expect_samples = match inner.take("expect-samples") {
                         None => None,
                         Some(Value::Object(m)) => {
@@ -2800,6 +2806,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     (
                         id,
                         compile_patterns("allow", &allow)?,
+                        compile_patterns("known", &known)?,
                         expect_samples,
                         writer,
                     )
@@ -2809,6 +2816,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::StopBackground {
                 id,
                 allow,
+                known,
                 expect_samples,
                 writer,
             }

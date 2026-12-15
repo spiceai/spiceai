@@ -1134,6 +1134,7 @@ async fn run_step(
         Action::StopBackground {
             id,
             allow,
+            known,
             expect_samples,
             writer,
         } => {
@@ -1141,6 +1142,7 @@ async fn run_step(
                 instance,
                 id,
                 allow,
+                known,
                 expect_samples.as_ref(),
                 writer.as_deref(),
                 sources,

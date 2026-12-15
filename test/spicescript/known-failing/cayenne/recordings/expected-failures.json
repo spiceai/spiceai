@@ -1417,20 +1417,20 @@
     {
       "run": "object-native-replica-cdc-update-duplicate",
       "who": "a",
-      "key": "stop-background: lines-twice",
+      "key": "stop-background: {\"id\":\"lines-served\",\"known\":\"^invariant broken: keys_seen_twice = Some\\\\(.pair [0-9]+( pair [0-9]+)*.\\\\), expected Some\\\\(.none.\\\\)$\"}",
       "kind": "other",
-      "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"line 363633 delivered false line 363633 delivered true line 363634 delivered false line 363634 delivered true line 363635 delivered false",
-      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(.line [0-9]+ delivered false line [0-9]+ delivered true",
+      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some(\"pair 336401 pair 336402 pair 336403 pair 336404 pair 336405 pair 336406 pair 336407 pair 336408 pair 336409\"), expected Some(\"none\")",
+      "pattern": "iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some\\(.pair [0-9]+",
       "group": "cayenne",
       "may-pass": true
     },
     {
       "run": "object-native-replica-cdc-update-duplicate",
       "who": "b",
-      "key": "stop-background: orders-twice",
+      "key": "stop-background: {\"id\":\"orders-served\",\"known\":\"^invariant broken: keys_seen_twice = Some\\\\(.pair [0-9]+( pair [0-9]+)*.\\\\), expected Some\\\\(.none.\\\\)$\"}",
       "kind": "other",
-      "signature": "<n> of <m> iterations failed; first: invariant broken: keys_seen_twice = Some(\"order 21392 carrier 3 order 21392 carrier null\"), expected Some(\"none\")",
-      "pattern": "iterations failed; first: invariant broken: keys_seen_twice = Some\\(.order [0-9]+ carrier [0-9]+ order [0-9]+ carrier null",
+      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some(\"pair 21182\"), expected Some(\"none\")",
+      "pattern": "iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some\\(.pair [0-9]+",
       "group": "cayenne",
       "may-pass": true
     }
