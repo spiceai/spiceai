@@ -1797,6 +1797,57 @@ mod tests {
         Ok(())
     }
 
+    /// Guard for the fork's static file-statistics proof (`FileStatsLayoutReader`): a filter
+    /// without a dynamic node that a file's statistics prove false is answered when pruning is
+    /// requested, without a future to poll for every split.
+    #[tokio::test]
+    async fn a_file_its_statistics_prune_is_answered_without_polling() -> anyhow::Result<()> {
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::expr::{get_item, gt, lit, root};
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::file::v2::FileStatsLayoutReader;
+        use vortex::mask::Mask;
+
+        let session = VortexSession::default();
+        let row_count = 1_000usize;
+        let table = StructArray::try_new(
+            ["id"].into(),
+            vec![PrimitiveArray::from_iter(0..row_count as i64).into_array()],
+            row_count,
+            Validity::NonNullable,
+        )?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes.freeze())?;
+        let reader = file.layout_reader()?;
+        assert!(
+            reader.as_any().is::<FileStatsLayoutReader>(),
+            "the file is read through its statistics"
+        );
+
+        let rows = 0..row_count as u64;
+        let beyond_max = gt(get_item("id", root()), lit(row_count as i64)).bind(reader.dtype())?;
+        for _ in 0..2 {
+            let mask = reader.pruning_evaluation(&rows, &beyond_max, Mask::new_true(row_count))?;
+            assert_eq!(mask.peek(), Some(&Mask::new_false(row_count)));
+        }
+
+        let within = gt(get_item("id", root()), lit(10i64)).bind(reader.dtype())?;
+        let mask = reader
+            .pruning_evaluation(&rows, &within, Mask::new_true(row_count))?
+            .await?;
+        assert_eq!(
+            mask,
+            Mask::new_true(row_count),
+            "pruning keeps rows the filter may match"
+        );
+        Ok(())
+    }
+
     /// Guard for spiceai/vortex#111 (`SharedDictTakeKernel` registered in `VortexSession::default`):
     /// sparse `Utf8` `Dict` execution over `Shared`-wrapped compressed dictionary values must
     /// delegate to the source encoding's take kernel without populating `Shared`'s cache.

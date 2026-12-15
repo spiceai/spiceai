@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `7d3b249b316f136680e1e838a151686215680f4c` | `spiceai-55` |
+| [vortex](#vortex) | `32c3f79525d1df30c472bfe93ccab736cb98b9d6` | `spiceai-55` |
 
 `spiceai/spice-rs` and `spiceai/spicebench` are also pinned as git dependencies but
 are not forks — they are Spice repositories with no upstream, so nothing can drop a
@@ -214,6 +214,7 @@ row here. Its behaviour is covered where the code lives, by
 | Weak in-flight/live sharing (`WeakArraySlot`) in `FlatReader` and `DictReader` (`vortex-layout`, `vortex-array`; spiceai/vortex#111) | Strong `OnceLock`/`DashMap` caches in `FlatReader` and `DictReader` pin every scanned chunk's decoded segment and canonicalized dictionary for the entire file scan lifetime, causing multi-gigabyte untracked anonymous RSS spikes and OOMKills during concurrent multi-file scans | silent (memory) | `crates/vortex/src/persistent/mod.rs::layout_reader_releases_flat_and_dict_segments_after_reads_drop` |
 | `(Dict, Shared)` sparse take forwarding (`SharedDictTakeKernel` registered in `vortex_layout::initialize`; spiceai/vortex#111) | Sparse `Utf8`/`Binary` `Dict` selections over `Shared`-wrapped compressed dictionaries (such as `OnPair`) bypass the source encoding's `TakeExecute` kernel and canonicalize and cache the entire dictionary for a handful of matching rows | silent (memory) | `crates/vortex/src/persistent/mod.rs::sparse_dict_over_shared_values_avoids_full_dictionary_materialization` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
+| A static filter's file-statistics proof is answered without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`). A filter with no dynamic node is proven when pruning is requested, from the cache under a read lock once proven; a dynamic filter keeps the future that rechecks its proof when polled | Every pruning request to a file read through its statistics builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change, a cost every key lookup pays ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_file_its_statistics_prune_is_answered_without_polling`, which reads a file whose statistics prune the filter and checks the pruning mask is complete before it is polled |
 
 ## datafusion
 
