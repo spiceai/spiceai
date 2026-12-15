@@ -1613,6 +1613,9 @@ impl Script {
         let mut ids = std::collections::BTreeSet::new();
         // Each background's id, and whether it is a `lag` sampler.
         let mut backgrounds = std::collections::BTreeMap::new();
+        // Every id any `lag` background has used, whether or not a later
+        // declaration (which may never run) reuses it.
+        let mut lag_ids = std::collections::BTreeSet::new();
         // A load's faults are steps too, checked as the steps around them.
         let nested: Vec<&Step> = script
             .steps
@@ -1645,7 +1648,11 @@ impl Script {
                 }
             }
             if let Action::Background(b) = &step.action {
-                backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+                let lag = matches!(b.work, BackgroundWork::Lag(_));
+                if lag {
+                    lag_ids.insert(b.id.clone());
+                }
+                backgrounds.insert(b.id.clone(), lag);
             }
             // A `lag` sampler's own checks run after its errors are
             // classified, so a known failure would hide them.
@@ -1653,7 +1660,7 @@ impl Script {
                 && !known.is_empty()
             {
                 ensure!(
-                    backgrounds.get(id) != Some(&true),
+                    !lag_ids.contains(id),
                     "step {}: `known` does not apply to a `lag` background, whose own checks it would hide",
                     step.index
                 );
@@ -4223,6 +4230,13 @@ mod tests {
                 "{steps}"
             );
         }
+        // A later declaration of the id, which may never run, doesn't hide
+        // the sampler.
+        let shadowed = "name: s\nspicepod: {}\nmatrix:\n  mode: [lag]\nsteps:\n  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - background: { id: lag, query: SELECT 1 }\n    when: { mode: query }\n  - stop-background: { id: lag, known: pair }\n";
+        assert_eq!(
+            format!("{:#}", Script::parse(shadowed).expect_err(shadowed)),
+            "step 3: `known` does not apply to a `lag` background, whose own checks it would hide"
+        );
     }
 
     #[test]
