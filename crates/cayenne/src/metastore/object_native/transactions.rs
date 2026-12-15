@@ -836,6 +836,34 @@ impl ObjectNativeCatalog {
             }
         });
     }
+    /// Read the manifest and run roster from one committed dataset view.
+    pub(crate) async fn local_text_snapshot(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+    ) -> CatalogResult<super::LocalTextSnapshot> {
+        let reader = self.for_table(table_id).read().await?;
+        let table = reader.state.tables.get(table_id).ok_or_else(|| {
+            crate::catalog::CatalogError::TableNotFound {
+                table_name: table_id.to_owned(),
+            }
+        })?;
+        if table.current_snapshot_id != snapshot_id
+            || !table.groups.is_empty()
+            || !reader.get_table_delete_files(table_id).is_empty()
+            || reader.get_inlined_data_count(table_id)? != 0
+        {
+            return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                message: "Native text demo requires one live file snapshot without deletions"
+                    .to_owned(),
+            });
+        }
+        Ok(super::LocalTextSnapshot {
+            files: reader.get_snapshot_files(table_id, snapshot_id),
+            runs: reader.list_index_runs(table_id),
+        })
+    }
+
     /// Whether a transaction across datasets is prepared, and not yet resolved,
     /// with `table_id` in its footprint: its commit would add the files its
     /// `Prepare` names, so nothing may reclaim them meanwhile.

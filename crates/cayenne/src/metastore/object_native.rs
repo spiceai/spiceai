@@ -98,6 +98,11 @@ pub(crate) struct CompactionIndex {
     pub(crate) run: crate::metadata::IndexRunRecord,
 }
 
+pub(crate) struct LocalTextSnapshot {
+    pub(crate) files: Vec<crate::metadata::SnapshotFile>,
+    pub(crate) runs: Vec<crate::metadata::IndexRunRecord>,
+}
+
 /// How this instance holds a log's head.
 enum Head {
     /// It took the head over, and commits under its lease generation.
