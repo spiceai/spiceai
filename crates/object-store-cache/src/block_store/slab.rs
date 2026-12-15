@@ -1700,15 +1700,23 @@ impl SlabStore {
 
     /// Removes the slab's `.dat`, and only then its cached descriptor, so a
     /// read opening the slab meanwhile never caches a descriptor of the
-    /// removed file (see `open_slab`).
+    /// removed file (see `open_slab`). Both run on a blocking thread: closing
+    /// the last descriptor of the removed file frees its blocks, and the
+    /// descriptor is dropped after the cache's lock is released.
     async fn drop_dat(&self, id: u32) -> Result<()> {
         let path = dat_path(&self.root, id);
-        not_found_ok(tokio::fs::remove_file(&path).await).context(IoSnafu {
-            action: "remove",
-            path,
-        })?;
-        self.fds.lock().pop(&id);
-        Ok(())
+        let fds = Arc::clone(&self.fds);
+        tokio::task::spawn_blocking(move || {
+            not_found_ok(std::fs::remove_file(&path)).context(IoSnafu {
+                action: "remove",
+                path,
+            })?;
+            let descriptor = fds.lock().pop(&id);
+            drop(descriptor);
+            Ok(())
+        })
+        .await
+        .context(JoinSnafu)?
     }
 
     /// Removes the slab's files, the `.dat` first ([`SlabStore::drop_dat`]).
