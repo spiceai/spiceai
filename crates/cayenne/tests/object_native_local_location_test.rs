@@ -972,11 +972,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
             total_field_bytes: 25,
         },
         &mut TextAnalyzer::from(SimpleTokenizer::default()),
-        &SearchRequest {
-            query: r#""blue red""#,
-            column: "body",
-            limit: 10,
-        },
+        &SearchRequest::new(r#""blue red""#, "body", 10),
     )
     .await
     .expect("search the FTS runs written by Cayenne");
