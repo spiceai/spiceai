@@ -3749,6 +3749,7 @@ name = "cayenne-metastore-actions"
 version = "2.5.0-unstable"
 dependencies = [
  "blake3",
+ "criterion 0.7.0",
  "imbl",
  "prost 0.14.3",
  "snafu",
@@ -25002,6 +25003,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e"
 dependencies = [
  "try-lock",
+]
+
+[[package]]
+name = "warm-tier-bench"
+version = "2.5.0-unstable"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "cayenne",
+ "chrono",
+ "clap",
+ "datafusion",
+ "futures",
+ "libc",
+ "object-store-cache",
+ "object_store 0.13.2",
+ "object_store_sim",
+ "parking_lot",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 1.1.2+spec-1.1.0",
+ "vortex",
+ "vortex-datafusion",
 ]
 
 [[package]]
