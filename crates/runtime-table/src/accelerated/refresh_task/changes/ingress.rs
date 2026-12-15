@@ -124,6 +124,12 @@ struct PendingSource {
 }
 
 impl PendingSource {
+    /// The write's observers, without its source acknowledgement: dropping the
+    /// committer here leaves the source unacknowledged, as dropping the whole entry did.
+    fn into_write(self) -> (Submission, Option<WriteReceipt>) {
+        (self.submission, self.receipt)
+    }
+
     async fn published(&mut self) -> Result<()> {
         if self.receipt.is_none() {
             self.receipt = Some(self.submission.wait().await?);
@@ -607,8 +613,29 @@ impl RefreshTask {
             }
         }
         // Dropped metadata is never acknowledged. Accepted storage work still
-        // belongs to the sink and does not depend on these observers.
-        drop(pending);
+        // belongs to the sink and does not depend on these observers. It can
+        // still publish, so the dataset stays out of the search cache until each
+        // accepted write has published or the sink has stopped.
+        let in_flight: Vec<_> = pending.into_iter().map(PendingSource::into_write).collect();
+        let publication = self.take_change_publication();
+        if in_flight.is_empty() {
+            drop(publication);
+        } else if let Some(publication) = publication {
+            tokio::spawn(async move {
+                for (mut submission, receipt) in in_flight {
+                    let receipt = match receipt {
+                        Some(receipt) => Ok(receipt),
+                        None => submission.wait().await,
+                    };
+                    if let Ok(receipt) = receipt {
+                        // A failed publication published nothing more; either way
+                        // this write is done.
+                        let _ = receipt.published().await;
+                    }
+                }
+                drop(publication);
+            });
+        }
         drop(held);
         drop(built);
         drop(carried);

@@ -204,8 +204,14 @@ impl super::RefreshTask {
         drop(ended);
     }
 
-    /// The change stream has stopped: record a change for anything it handed over and
-    /// let the dataset back into the search cache.
+    /// Takes the change stream's open publication, to end it once the batches
+    /// still in flight when the stream stops have published.
+    pub(super) fn take_change_publication(&self) -> Option<RefreshPublication> {
+        self.change_publication.lock().take()
+    }
+
+    /// The change stream has stopped with nothing in flight: record a change for
+    /// anything it handed over and let the dataset back into the search cache.
     pub(super) fn change_stream_ended(&self) {
         let ended = self.change_publication.lock().take();
         drop(ended);

@@ -8611,10 +8611,10 @@ mod publication_tests {
         );
     }
 
-    /// The change stream's fence over the life of a stream: a heartbeat group records
-    /// nothing, a group that changed rows records the change and keeps the dataset out
-    /// of the cache while later batches are in flight, and the end of the stream lets
-    /// it back in.
+    /// The change stream's fence over a stream's life: a heartbeat group records
+    /// nothing; a group that changed rows records the change and keeps the dataset out
+    /// of the cache while later batches are in flight; and the dataset comes back once
+    /// the last batch has published.
     #[tokio::test]
     async fn the_change_stream_keeps_the_dataset_out_of_the_cache_while_batches_are_in_flight() {
         let f = fixture("docs");
@@ -8640,17 +8640,26 @@ mod publication_tests {
             f.search.tables_changed_since(&docs, cached_before),
             "the change of the published group is recorded"
         );
+        let while_in_flight = std::time::Instant::now();
         assert!(
             f.search.tables_changed_since(&docs, later()),
             "a batch still in flight keeps the dataset out of the cache"
         );
 
-        // The stream stops with that batch still handed over.
-        f.task.change_stream_ended();
+        // The second group, which also changed rows, publishes last.
+        f.task.change_published(Some(&caching), true, false);
         let after = later();
         assert!(
+            f.search.tables_changed_since(&docs, while_in_flight),
+            "a search read while the second batch was in flight stays refused"
+        );
+        assert!(
             !f.search.tables_changed_since(&docs, after),
-            "the end of the stream lets the dataset back in"
+            "with nothing in flight, the dataset is back in the cache"
+        );
+        assert!(
+            f.task.take_change_publication().is_none(),
+            "no publication is left open"
         );
     }
 }
