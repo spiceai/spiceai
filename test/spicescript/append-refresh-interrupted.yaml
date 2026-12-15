@@ -1,5 +1,5 @@
 name: append-refresh-interrupted
-duration: 55s
+duration: 339s
 tags: [long]
 description: >
   An append refresh into a Cayenne table without a primary key that already
