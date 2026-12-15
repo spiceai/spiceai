@@ -397,7 +397,7 @@ pub async fn run(cli: Args) -> Result<bool> {
             !cli.record_failures || version.trim_start_matches('v') == default,
             "--record-failures records the ledger at DuckDB {default}, the newest release test/duckdb_versions.json lists; drop --duckdb-version {version} to record"
         );
-        source::duckdb_cli::set_default_version(version);
+        source::duckdb_cli::set_default_version(version)?;
     }
     if let Some(from) = &cli.from {
         anyhow::ensure!(

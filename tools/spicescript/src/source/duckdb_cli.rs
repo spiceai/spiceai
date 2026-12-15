@@ -30,8 +30,41 @@ static DEFAULT_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new()
 
 /// Sets the release `duckdb` and `ducklake` sources use when their spec has
 /// no `version`, in place of the newest one `test/duckdb_versions.json` lists.
-pub fn set_default_version(version: String) {
+/// A release that file lists under `below_minimum` is refused.
+pub fn set_default_version(version: String) -> Result<()> {
+    run_wide(VERSIONS_JSON, &version)?;
     let _ = DEFAULT_VERSION.set(version);
+    Ok(())
+}
+
+/// Checks that `version` may be the release of every source that names none.
+/// One that `versions` (the JSON of `test/duckdb_versions.json`) lists under
+/// `below_minimum` may not: Spice refuses its library, so every script would
+/// fail. Only a source that names such a release starts it. A release the
+/// file does not list at all is left to [`archive`], which refuses its
+/// download.
+fn run_wide(versions: &str, version: &str) -> Result<()> {
+    let version = version.trim_start_matches('v');
+    let name = |release: &serde_json::Value| {
+        release
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string)
+    };
+    let accepted: Vec<String> = releases(versions)?.iter().filter_map(name).collect();
+    let minimum = accepted
+        .first()
+        .with_context(|| format!("{VERSIONS_FILE} lists no versions"))?;
+    let refused = below_minimum(versions)?
+        .iter()
+        .filter_map(name)
+        .any(|listed| listed == version);
+    anyhow::ensure!(
+        !refused,
+        "DuckDB {version} is older than {minimum}, the oldest release Spice accepts, so it cannot be the release every script uses (`--duckdb-version`). Use one of {}; only a script that shows Spice refusing {version} starts it, by naming it in its source's `version`",
+        accepted.join(", ")
+    );
+    Ok(())
 }
 
 /// The `DuckDB` release a `duckdb` or `ducklake` source writes, checks
@@ -155,8 +188,9 @@ fn releases(versions: &str) -> Result<Vec<serde_json::Value>> {
 
 /// The releases older than the minimum Spice accepts, which
 /// `test/duckdb_versions.json` lists under `below_minimum` with the same
-/// checksums. A script starts one only to show that Spice refuses it, so one
-/// is never a default ([`version`]) and CI never runs the scripts on one.
+/// checksums. A script starts one only to show that Spice refuses it, so a
+/// source gets one only by naming it: [`version`] defaults to the newest of
+/// `versions`, and [`set_default_version`] refuses one.
 fn below_minimum(versions: &str) -> Result<Vec<serde_json::Value>> {
     let listed: serde_json::Value = serde_json::from_str(versions)
         .with_context(|| format!("{VERSIONS_FILE} is not valid JSON"))?;
@@ -560,7 +594,7 @@ mod tests {
 
     use super::{
         Archive, DOWNLOAD_MAX, Part, VERSIONS_JSON, archive, below_minimum, copy_to, fetch_into,
-        parse, releases, remove_stale_scratch, sha256_file,
+        parse, releases, remove_stale_scratch, run_wide, sha256_file,
     };
 
     const PLATFORMS: [&str; 3] = ["linux-amd64", "linux-arm64", "osx-universal"];
@@ -673,6 +707,40 @@ mod tests {
             below_minimum(r#"{"versions": []}"#).expect("no such list"),
             Vec::<serde_json::Value>::new()
         );
+    }
+
+    #[test]
+    fn a_release_below_the_minimum_cannot_be_the_release_every_script_uses() {
+        let versions = r#"{"versions": [{"version": "1.5.2"}, {"version": "2.0.1"}], "below_minimum": [{"version": "1.5.1"}]}"#;
+        for spelled in ["1.5.1", "v1.5.1"] {
+            assert_eq!(
+                run_wide(versions, spelled)
+                    .expect_err("refused")
+                    .to_string(),
+                "DuckDB 1.5.1 is older than 1.5.2, the oldest release Spice accepts, so it cannot be the release every script uses (`--duckdb-version`). Use one of 1.5.2, 2.0.1; only a script that shows Spice refusing 1.5.1 starts it, by naming it in its source's `version`"
+            );
+        }
+        run_wide(versions, "1.5.2").expect("the minimum");
+        run_wide(versions, "v2.0.1").expect("the newest");
+        // An unlisted release is refused when its archive is looked up, not here.
+        run_wide(versions, "1.4.4").expect("unlisted");
+
+        // The file itself: every release it lists below the minimum is refused
+        // run-wide, and every one it lists as supported is accepted.
+        for release in below_minimum(VERSIONS_JSON).expect("below the minimum") {
+            let version = release["version"].as_str().expect("version");
+            let refusal = run_wide(VERSIONS_JSON, version)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                refusal.starts_with(&format!("DuckDB {version} is older than ")),
+                "{refusal}"
+            );
+        }
+        for release in releases(VERSIONS_JSON).expect("versions") {
+            let version = release["version"].as_str().expect("version");
+            run_wide(VERSIONS_JSON, version).expect("a supported release");
+        }
     }
 
     #[test]

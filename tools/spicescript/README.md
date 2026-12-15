@@ -113,7 +113,7 @@ this run's other combinations have reserved does not count toward that.
 | `--keep` | Leave source containers running after the run, for debugging. |
 | `--spice-cli PATH` | The `spice` CLI that `spice` steps run. |
 | `--record-failures` | Rewrite each run script's entries in its directory's `recordings/expected-failures.json` with the failures this run saw (see [Expected failures](#expected-failures)). |
-| `--duckdb-version VERSION` | The DuckDB release `duckdb` and `ducklake` sources use when their spec names no `version` (also `SPICESCRIPT_DUCKDB_VERSION`); defaults to the newest in `test/duckdb_versions.json`. `--record-failures` refuses any other, since the ledger is recorded at the default. |
+| `--duckdb-version VERSION` | The DuckDB release `duckdb` and `ducklake` sources use when their spec names no `version` (also `SPICESCRIPT_DUCKDB_VERSION`); defaults to the newest in `test/duckdb_versions.json`. A release that file lists under `below_minimum` is refused. `--record-failures` refuses any other, since the ledger is recorded at the default. |
 | `--require-all-env` | Fail the run when a selected script is not run because a variable its `requires-env` names is unset. Without it such a script is listed as not run (in the output and under `not_run` in `--results`), never counted as passed, and does not change the exit status. For CI jobs meant to hold every credential. |
 | `--check` | Parse every script, including its corpora, and stop. Also fails on an `avoid:` whose defect no longer fails anywhere. |
 
@@ -273,7 +273,8 @@ That does not cover a change made while a run is using the file: another job on 
 host, as the same user, can still replace it then. A release or platform with no recorded
 checksum is refused. A release older than the minimum Spice accepts, which a script starts
 only to show that Spice refuses it, is recorded under `below_minimum` in the same file: it
-is checked the same way, and is never a default. Download and unpack directories that a killed run left behind are
+is checked the same way, and only a source that names it starts it (`--duckdb-version`
+refuses it). Download and unpack directories that a killed run left behind are
 removed once they are older than four times the longest a download may take.
 `SPICESCRIPT_DUCKDB_CLI` (`duckdb` sources), `SPICESCRIPT_DUCKLAKE_DUCKDB`
 (`ducklake` sources) and `SPICESCRIPT_DUCKDB_LIBRARY` name local builds
