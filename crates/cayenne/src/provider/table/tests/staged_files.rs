@@ -4719,6 +4719,11 @@ struct ClockedStore {
     inner: Arc<dyn ObjectStore>,
     now_ms: std::sync::atomic::AtomicI64,
     written: parking_lot::Mutex<std::collections::HashMap<String, i64>>,
+    /// While set, a read of a data file's metadata waits for a permit of it
+    /// ([`Self::stall_data_file_heads`]).
+    head_gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Notified when a read of a data file's metadata starts waiting.
+    head_stalled: tokio::sync::Notify,
 }
 
 impl ClockedStore {
@@ -4727,7 +4732,17 @@ impl ClockedStore {
             inner,
             now_ms: std::sync::atomic::AtomicI64::new(now_ms),
             written: parking_lot::Mutex::default(),
+            head_gate: parking_lot::Mutex::default(),
+            head_stalled: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Holds every read of a data file's metadata until the returned gate is
+    /// given permits.
+    fn stall_data_file_heads(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.head_gate.lock() = Some(Arc::clone(&gate));
+        gate
     }
 
     fn set(&self, now_ms: i64) {
@@ -4773,6 +4788,14 @@ impl ObjectStore for ClockedStore {
         location: &ObjectStorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        let gate = self.head_gate.lock().clone();
+        if let Some(gate) = gate
+            && options.head
+            && location.extension() == Some("vortex")
+        {
+            self.head_stalled.notify_one();
+            drop(gate.acquire().await.expect("the gate stays open"));
+        }
         let mut result = self.inner.get_opts(location, options).await?;
         if let Some(written) = self.written.lock().get(location.as_ref()).copied() {
             result.meta.last_modified =
@@ -5101,7 +5124,8 @@ async fn a_copy_of_a_stamped_batch_refused_where_it_was_staged_commits_its_rows(
 
 /// A slice's file time is the latest of its batches', not its last batch's:
 /// a batch may be stamped earlier than its predecessor (an unstamped batch is
-/// dated by its file, the next by the log head's older time). Retiring the
+/// dated by its file, the next by a stamp taken before that file was
+/// written). Retiring the
 /// slice raises the mark past the latest, so a late copy of the earlier batch
 /// is refused rather than committed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5222,6 +5246,90 @@ async fn a_fresh_batch_on_an_idle_dataset_commits_after_a_sweep() {
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([1, 2, 20, 21])
+    );
+}
+
+/// A file time cached for stamping is dated from when its batch began
+/// writing, not from when its time was read: a batch whose read of its file
+/// times stalls past `STAMP_REFRESH` leaves a time the next batch does not
+/// take as fresh, so that batch, stamped from its own files, commits after a
+/// sweep that a stamp from the stalled batch's time would be too old for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_after_a_stalled_file_time_read_is_stamped_from_its_own_files() {
+    const MINUTE: i64 = 60_000;
+    // An instant of store time: 2001-09-09.
+    const T0: i64 = 1_000_000_000_000;
+    let ctx = SessionContext::new();
+    let store = Arc::new(ClockedStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+        T0,
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_stalled_file_time",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = Arc::new(fixture.open_replica_beside_the_writer(&replica_ctx).await);
+
+    // The first batch's read of its file times stalls for longer than a
+    // cached time is fresh, while the store's clock moves on two hours.
+    let gate = store.stall_data_file_heads();
+    let stalled = store.head_stalled.notified();
+    let first = tokio::spawn({
+        let replica = Arc::clone(&replica);
+        async move { stage_as(&replica, &[20], "a", 1).await.encode() }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), stalled)
+        .await
+        .expect("the first batch reads its file times");
+    // Longer than a cached file time stays fresh (15 s), by the stamp cache's clock.
+    replica
+        .staged_commits
+        .advance_stamp_clock(std::time::Duration::from_secs(16));
+    store.set(T0 + 120 * MINUTE);
+    *store.head_gate.lock() = None;
+    gate.add_permits(usize::MAX >> 4);
+    let first = first.await.expect("the first batch stages");
+    assert_eq!(
+        StagedBatch::decode(&first)
+            .expect("decode")
+            .written_not_before_ms,
+        Some(T0),
+        "precondition: the first batch is stamped with its files' time"
+    );
+
+    let second = stage_as(&replica, &[30, 31], "b", 1).await.encode();
+    let stamp = StagedBatch::decode(&second)
+        .expect("decode")
+        .written_not_before_ms
+        .expect("stamped");
+    assert!(
+        stamp >= T0 + 120 * MINUTE,
+        "the stamp {stamp} is its own files' time, not the stalled batch's {T0}"
+    );
+    store.set(T0 + 121 * MINUTE);
+    insert_batch(provider, id_value_batch(schema(), &[2], &[20])).await;
+    provider.wait_for_orphan_sweep().await;
+    let sweep = provider
+        .sweep_orphan_files_now()
+        .await
+        .expect("run the orphan sweep");
+    assert_eq!(sweep.skipped, None, "precondition: the sweep ran");
+    assert_eq!(
+        commit_encoded(provider, &second)
+            .await
+            .expect("the second batch commits"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 2, 30, 31])
     );
 }
 

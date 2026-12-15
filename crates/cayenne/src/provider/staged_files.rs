@@ -77,8 +77,9 @@ limitations under the License.
 //! a position per slice the dataset ever saw. With each batch with files it
 //! records, in the same commit as the batch's position, its slice's file
 //! time: the batch's stamp, a time on the store's clock no later than the
-//! store wrote its files, which its stager takes from the dataset's log head
-//! before the first upload and every copy of the batch carries
+//! store wrote its files, which its stager takes from the store's times on
+//! those files, or on files it staged moments before, and every copy of the
+//! batch carries
 //! ([`StagedBatch::written_not_before_ms`]); for a batch without one, when
 //! the store wrote its newest file, as the publisher reads it. Every few
 //! minutes after a round it retires
@@ -199,8 +200,9 @@ const RETIRED_BEFORE: &str = "before";
 /// sent once it is retired.
 const SLICE_RETIREMENT_DELAY: std::time::Duration = std::time::Duration::from_hours(1);
 
-/// How long a stager stamps batches with the store's time it last read on the
-/// dataset's log head before it reads the time again
+/// How long after a batch began writing a stager stamps later batches with the
+/// newest time the store wrote that batch's files, before it reads the times
+/// of a batch's own files again
 /// ([`CayenneTableProvider::stamp_staged_files`]).
 const STAMP_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -482,7 +484,10 @@ impl Default for StagedCommitQueue {
 #[derive(Default)]
 struct StoreTime {
     /// The newest time the store wrote a file a stager of this process
-    /// staged, and when it was read, by this process's clock.
+    /// staged, and when, by this process's clock, the batch it belongs to
+    /// began writing: the store wrote the file no earlier than its present
+    /// at that instant, so a stamp taken from it trails the store's present
+    /// by no more than the time since then.
     read: parking_lot::Mutex<Option<(i64, Instant)>>,
     /// The newest log-head time an orphan sweep of this process measured
     /// object ages against, or this writer read for its age check, with the
@@ -493,16 +498,43 @@ struct StoreTime {
     /// sweep of another writer is of a time no later than this writer's own
     /// first read after it took the dataset over.
     swept: parking_lot::Mutex<Option<(i64, u64)>>,
+    /// For tests: how far this process's clock is moved ahead for judging
+    /// whether a file time read is fresh.
+    ahead_ms: std::sync::atomic::AtomicU64,
+}
+
+impl StoreTime {
+    /// This process's clock, as the stamp cache times file reads.
+    fn now(&self) -> Instant {
+        Instant::now()
+            + std::time::Duration::from_millis(
+                self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
 }
 
 /// The store times a stager holds before it writes a batch's files
 /// ([`CayenneTableProvider::store_time_known`]).
 #[derive(Clone, Copy)]
 struct KnownStoreTime {
-    /// A file time read within [`STAMP_REFRESH`].
-    fresh: Option<i64>,
+    /// [`StoreTime::read`] as it was before the batch began writing.
+    read: Option<(i64, Instant)>,
     /// The writer's latest sweep time.
     swept: Option<i64>,
+    /// When the batch began writing, by this process's clock.
+    began: Instant,
+}
+
+impl KnownStoreTime {
+    /// The file time read, when the batch it came from began writing less
+    /// than [`STAMP_REFRESH`] ago. Judged when the stamp is taken, after the
+    /// batch's own files are written, so a slow write or a slow read of an
+    /// earlier batch's file times never stamps a batch with an older time
+    /// than that.
+    fn fresh(&self, now: Instant) -> Option<i64> {
+        self.read
+            .and_then(|(ms, at)| (now.duration_since(at) < STAMP_REFRESH).then_some(ms))
+    }
 }
 
 /// What a dataset's writer keeps in its memory to retire idle stager slices
@@ -602,6 +634,16 @@ impl StagedCommitQueue {
     #[cfg(test)]
     pub(crate) fn set_slice_retirement_delay(&self, delay: std::time::Duration) {
         *self.retirement.delay.lock() = delay;
+    }
+
+    /// For tests: move the clock that judges whether a file time a stager
+    /// read is still fresh ([`STAMP_REFRESH`]) `by` ahead.
+    #[cfg(test)]
+    pub(crate) fn advance_stamp_clock(&self, by: std::time::Duration) {
+        self.store_time.ahead_ms.fetch_add(
+            u64::try_from(by.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// For tests: move this writer's clock `by` ahead.
@@ -1063,7 +1105,9 @@ impl CayenneTableProvider {
                 rows: 0,
                 ndv_sketches: None,
                 partition_spec: Vec::new(),
-                written_not_before_ms: known.fresh.max(known.swept),
+                written_not_before_ms: known
+                    .fresh(self.staged_commits.store_time.now())
+                    .max(known.swept),
             });
         }
         // The write's observer recorded each file it closed, with its size and
@@ -1123,9 +1167,11 @@ impl CayenneTableProvider {
     /// retired), or whose files' recorded statistics are missing, not for the
     /// table's schema or not of the batch's rows; the table's rows are then
     /// unchanged. A refused batch's files are deleted only when this table
-    /// staged it, as this process wrote them; a declaration from elsewhere
-    /// names files this process did not write, which may be another batch's,
-    /// so they are left to the orphan sweep.
+    /// staged it, as this process wrote them, and it is unstamped; a
+    /// declaration from elsewhere names files this process did not write,
+    /// which may be another batch's, and a stamped batch's copy may still
+    /// arrive and commit them unread, so those are left to the orphan sweep
+    /// ([`discards_on_failure`]).
     /// The table's statistics take the batch's from its files' recorded
     /// statistics and its NDV sketches.
     ///
@@ -2448,16 +2494,14 @@ impl CayenneTableProvider {
     }
 
     /// The store times this process holds before a batch's files are
-    /// written ([`StoreTime`]): a file time a stager read within
-    /// [`STAMP_REFRESH`], and the writer's latest sweep time.
+    /// written ([`StoreTime`]): the newest file time a stager read, and the
+    /// writer's latest sweep time.
     fn store_time_known(&self) -> KnownStoreTime {
         let store_time = &self.staged_commits.store_time;
         KnownStoreTime {
-            fresh: store_time
-                .read
-                .lock()
-                .and_then(|(ms, at)| (at.elapsed() < STAMP_REFRESH).then_some(ms)),
+            read: *store_time.read.lock(),
             swept: store_time.swept.lock().map(|(ms, _)| ms),
+            began: store_time.now(),
         }
     }
 
@@ -2469,7 +2513,7 @@ impl CayenneTableProvider {
     /// or is one of theirs, so none is later than the oldest. `None` when
     /// the files' times cannot be read: the batch's publisher reads them.
     async fn stamp_staged_files(&self, known: KnownStoreTime, files: &[StagedFile]) -> Option<i64> {
-        if let Some(fresh) = known.fresh {
+        if let Some(fresh) = known.fresh(self.staged_commits.store_time.now()) {
             return Some(fresh.max(known.swept.unwrap_or(fresh)));
         }
         let names = files.iter().map(|file| file.name.clone()).collect();
@@ -2481,10 +2525,19 @@ impl CayenneTableProvider {
                     oldest = Some(oldest.map_or(file.written_ms, |ms| ms.min(file.written_ms)));
                     newest = Some(newest.map_or(file.written_ms, |ms| ms.max(file.written_ms)));
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     tracing::debug!(
                         table = self.table_name(),
                         file = name,
+                        "A staged file was not found when its write time was read; its batch's publisher reads its files instead"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        table = self.table_name(),
+                        file = name,
+                        %error,
                         "Failed to read when the store wrote a staged file; its batch's publisher reads its files instead"
                     );
                     return None;
@@ -2492,9 +2545,16 @@ impl CayenneTableProvider {
             }
         }
         if let Some(newest) = newest {
+            // Kept from the batch that began writing last: a cached time is
+            // dated from when its batch began, which bounds how far a stamp
+            // taken from it trails the store, so the entry with the latest
+            // beginning bounds it best, whatever the times read. It also
+            // replaces a later time read for a batch that began earlier, as a
+            // store clock that stepped back gives.
             let mut read = self.staged_commits.store_time.read.lock();
-            let newest = read.map_or(newest, |(known, _)| known.max(newest));
-            *read = Some((newest, Instant::now()));
+            if read.is_none_or(|(_, at)| at <= known.began) {
+                *read = Some((newest, known.began));
+            }
         }
         oldest.map(|oldest| oldest.max(known.swept.unwrap_or(oldest)))
     }
