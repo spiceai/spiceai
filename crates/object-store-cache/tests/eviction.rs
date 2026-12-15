@@ -1021,7 +1021,7 @@ async fn foreign_files_fill_volume() {
     // files both live. With `OSC_TEST_VOLUME` set to a directory on a small
     // real volume (a disk image), the cache reads that volume's space from the
     // operating system, and its writes can fail for lack of space. Budget half
-    // the volume, 1 MiB blocks, slabs of a quarter of the budget. The volume's
+    // the volume, 1 MiB blocks, slabs of the default size. The volume's
     // reserve is 4 MiB (the default floor of 4 GiB would leave a test volume
     // no room), refilled by 5 % of the volume.
     let real = std::env::var_os("OSC_TEST_VOLUME").map(PathBuf::from);
@@ -1794,7 +1794,7 @@ async fn entry_embedded_in_a_payload_is_never_served() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
-    // 64 MiB budget, 1 MiB blocks: 16 MiB slabs, so four entries sit in the
+    // 64 MiB budget, 1 MiB blocks: 8 MiB slabs, so four entries sit in the
     // one active slab. Another writer then takes the whole volume and the
     // cache writes nothing more: the periodic check must still bring the
     // cache down to its low watermark.

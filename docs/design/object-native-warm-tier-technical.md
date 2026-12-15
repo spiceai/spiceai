@@ -470,7 +470,7 @@ never a failed query or a wrong row.
 | Live file deleted from the store out of band | A resident copy is still served until reconciliation evicts it; a node without it fails with the existing missing-file error |
 | Crash or kill | The two active slabs are rescanned and their torn tails dropped: only refetches |
 | Eviction cannot be made durable | The warm tier turns off for that namespace and writes the discard marker; the change proceeds |
-| Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the last slab |
+| Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the slabs without an index |
 
 ## Performance
 

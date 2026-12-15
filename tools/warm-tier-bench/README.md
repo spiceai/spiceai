@@ -193,7 +193,7 @@ so queueing is understated.
 | `--arm disk\|none` | `disk` | `none`: the store alone, the no-cache baseline |
 | `--disk-mb` | per workload | the cache budget |
 | `--block-kib` | 1024 | block size |
-| `--slab-mib` | 16, or an eighth of a budget under 128 MiB | slab size |
+| `--slab-mib` | 16, or an eighth of a budget under 128 MiB | slab size, of both write streams |
 | `--eviction value-per-byte\|least-recently-read` | `value-per-byte` | which slab a reclaim takes first: least worth per byte by the read-frequency sketch (shipped), or the slab whose newest read is oldest |
 | `--write-through on\|off` | `on` | `off`: uploads through the cache are not copied into it |
 | `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |

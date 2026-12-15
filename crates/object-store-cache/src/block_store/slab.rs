@@ -1691,7 +1691,8 @@ impl SlabStore {
     /// of its live entries, each entry's data length times one plus its
     /// read-frequency estimate; a slab of dead entries is worth 0. Weighed on
     /// a blocking thread: it reads every entry of every candidate. Each slab
-    /// comes with its length when weighed.
+    /// comes with its length when weighed. With the test-only least recently
+    /// read order, the slab whose newest read is oldest goes first instead.
     async fn reclaim_order(&self, heat: BlockHeat) -> Result<VecDeque<(u32, u64)>> {
         let candidates: Vec<Candidate> = self
             .slabs

@@ -136,8 +136,8 @@ pub struct Common {
     pub disk_mb: Option<u64>,
     #[arg(long, default_value_t = 1024)]
     pub block_kib: u64,
-    /// Slab size in MiB; default: the shipped rule (16 MiB, or an eighth of a
-    /// budget under 128 MiB).
+    /// Slab size in MiB, of both write streams; default: the shipped rule
+    /// (16 MiB, or an eighth of a budget under 128 MiB).
     #[arg(long)]
     pub slab_mib: Option<u64>,
     #[arg(long, value_enum, default_value = "value-per-byte")]
