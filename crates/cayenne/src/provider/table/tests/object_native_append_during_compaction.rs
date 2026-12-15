@@ -2047,13 +2047,17 @@ async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, s
         let table = provider.clone_for_write();
         tokio::spawn(async move { table.wait_for_writes().await })
     };
-    let waited_for_the_publication = tokio::time::timeout(Duration::from_millis(200), &mut waiting)
-        .await
-        .is_err();
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+    let waited_for_the_publication = early.is_err();
     resume.send(()).expect("the publication waits in its hook");
-    tokio::time::timeout(Duration::from_secs(30), waiting)
-        .await
-        .expect("the wait ends once the publication has")
+    // A wait that already returned has its result in `early`; its handle must not be polled again.
+    let waited = match early {
+        Ok(waited) => waited,
+        Err(_) => tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await
+            .expect("the wait ends once the publication has"),
+    };
+    waited
         .expect("the wait task ran")
         .expect("wait for the table's writes");
     let rows_after_wait = sorted_rows(provider).await;
