@@ -46,6 +46,16 @@ use crate::accelerated::{
 use runtime_acceleration::dataupdate::StreamingDataUpdateExecutionPlan;
 use runtime_datafusion::error::find_datafusion_root;
 
+/// The error a synchronized dataset's write ends with when its parent's write fails.
+fn parent_failed_message(
+    parent: &datafusion::common::TableReference,
+    child: &datafusion::common::TableReference,
+) -> String {
+    format!(
+        "Failed to write the refresh of dataset '{parent}' to synchronized dataset '{child}': the write to '{parent}' failed, so '{child}' keeps its previous data and the next refresh writes both"
+    )
+}
+
 #[derive(Debug)]
 pub(crate) struct MultiSink {
     original_table_provider: Arc<dyn TableProvider>,
@@ -123,15 +133,10 @@ impl MultiSink {
         ctx_state: SessionState,
         rx: broadcast::Receiver<RecordBatch>,
         schema: SchemaRef,
-        barrier: Arc<Barrier>,
-        parent_complete_rx: watch::Receiver<Option<bool>>,
+        stream_type: StreamType,
         overwrite: InsertOp,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
-        let stream = RecordBatchBroadcastStream::new(
-            rx,
-            schema,
-            StreamType::child(barrier, parent_complete_rx),
-        );
+        let stream = RecordBatchBroadcastStream::new(rx, schema, stream_type);
 
         Self::spawn_base_task(provider, ctx_state, stream, overwrite).await
     }
@@ -181,7 +186,7 @@ impl MultiSink {
 
         // Spawn primary task
         let primary_provider = Arc::clone(&self.original_table_provider);
-        join_set.spawn(Self::spawn_parent_task(
+        let parent_task = join_set.spawn(Self::spawn_parent_task(
             primary_provider,
             write.state(&ctx.state()),
             tx.subscribe(),
@@ -197,18 +202,21 @@ impl MultiSink {
         } else {
             ctx.state()
         };
-        for provider in self
-            .synchronized_tables
-            .iter()
-            .map(SynchronizedTable::child_accelerator)
-        {
+        for synchronized in &self.synchronized_tables {
             join_set.spawn(Self::spawn_child_task(
-                provider,
+                synchronized.child_accelerator(),
                 child_state.clone(),
                 tx.subscribe(),
                 Arc::clone(&schema),
-                Arc::clone(&child_barrier),
-                parent_complete_rx.clone(),
+                StreamType::child(
+                    Arc::clone(&child_barrier),
+                    parent_complete_rx.clone(),
+                    parent_failed_message(
+                        &synchronized.parent_dataset_name(),
+                        &synchronized.child_dataset_name(),
+                    )
+                    .into(),
+                ),
                 overwrite,
             ));
         }
@@ -234,21 +242,30 @@ impl MultiSink {
         }
         drop(tx);
 
-        // Handle task results
-        let mut errors = Vec::new();
-        while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok(())) => (),
-                Ok(Err(e)) => errors.push(e),
-                Err(e) => errors.push(RetryError::Permanent(
-                    crate::accelerated::Error::FailedToWriteData {
+        // Handle task results. The dataset's own table's error comes first: a
+        // synchronized table's error may only report that the parent failed.
+        let parent_id = parent_task.id();
+        let mut parent_error = None;
+        let mut child_errors = Vec::new();
+        while let Some(joined) = join_set.join_next_with_id().await {
+            let (id, error) = match joined {
+                Ok((_, Ok(()))) => continue,
+                Ok((id, Err(e))) => (id, e),
+                Err(e) => (
+                    e.id(),
+                    RetryError::Permanent(crate::accelerated::Error::FailedToWriteData {
                         source: DataFusionError::External(Box::new(e)),
-                    },
-                )),
+                    }),
+                ),
+            };
+            if id == parent_id {
+                parent_error = Some(error);
+            } else {
+                child_errors.push(error);
             }
         }
 
-        if let Some(first_error) = errors.into_iter().next() {
+        if let Some(first_error) = parent_error.or_else(|| child_errors.into_iter().next()) {
             // Run on_write_failed for all sink_indexes.
             rollback_indexes("MultiSink", self.sink_indexes.iter()).await;
             return Err(first_error);
@@ -302,7 +319,10 @@ enum StreamType {
         barrier: Arc<Barrier>,
         parent_complete_rx: watch::Receiver<Option<bool>>,
         barrier_wait: Option<Pin<Box<dyn Future<Output = BarrierWaitResult> + Send>>>,
-        parent_complete_rx_changed: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        /// Resolves `true` on a change, `false` once the parent's sender is gone.
+        parent_complete_rx_changed: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
+        /// The error this child's input ends with when the parent's write fails.
+        parent_failed: Arc<str>,
     },
 }
 
@@ -311,12 +331,17 @@ impl StreamType {
         Self::Parent
     }
 
-    fn child(barrier: Arc<Barrier>, parent_complete_rx: watch::Receiver<Option<bool>>) -> Self {
+    fn child(
+        barrier: Arc<Barrier>,
+        parent_complete_rx: watch::Receiver<Option<bool>>,
+        parent_failed: Arc<str>,
+    ) -> Self {
         Self::Child {
             barrier,
             parent_complete_rx,
             barrier_wait: None,
             parent_complete_rx_changed: None,
+            parent_failed,
         }
     }
 }
@@ -353,39 +378,39 @@ impl Stream for RecordBatchBroadcastStream {
                             parent_complete_rx,
                             barrier_wait,
                             parent_complete_rx_changed,
+                            parent_failed,
                         } => {
-                            // Check if parent is complete
-                            if parent_complete_rx.borrow().is_none() {
-                                if parent_complete_rx_changed.is_none() {
-                                    let mut rx = parent_complete_rx.clone();
-                                    *parent_complete_rx_changed = Some(Box::pin(async move {
-                                        let _ = rx.changed().await;
-                                    }));
-                                }
-
-                                // Safe to use as_mut() here since we just checked it's Some
-                                if let Some(changed) = parent_complete_rx_changed.as_mut() {
-                                    match changed.as_mut().poll(cx) {
-                                        Poll::Ready(()) => {
-                                            *parent_complete_rx_changed = None;
-                                            if parent_complete_rx.borrow().is_none() {
-                                                return Poll::Pending;
-                                            }
-                                        }
-                                        Poll::Pending => return Poll::Pending,
+                            // Wait for the dataset's own table to finish. If it failed,
+                            // or its task ended without saying (a panic), no
+                            // synchronized table may commit this write.
+                            loop {
+                                match *parent_complete_rx.borrow_and_update() {
+                                    Some(true) => break,
+                                    Some(false) => {
+                                        return Poll::Ready(Some(Err(DataFusionError::Execution(
+                                            parent_failed.to_string(),
+                                        ))));
                                     }
-                                } else {
-                                    // This shouldn't happen due to the check above, but handle it safely
-                                    return Poll::Pending;
+                                    None => {}
                                 }
-                            }
-
-                            // The dataset's own table failed this write, so no
-                            // synchronized table may commit it.
-                            if *parent_complete_rx.borrow() == Some(false) {
-                                return Poll::Ready(Some(Err(DataFusionError::Execution(
-                                    "the dataset's own acceleration failed this write, so this synchronized acceleration was not written".to_string(),
-                                ))));
+                                let changed = parent_complete_rx_changed.get_or_insert_with(|| {
+                                    let mut rx = parent_complete_rx.clone();
+                                    Box::pin(async move { rx.changed().await.is_ok() })
+                                });
+                                match changed.as_mut().poll(cx) {
+                                    Poll::Ready(true) => *parent_complete_rx_changed = None,
+                                    Poll::Ready(false) => {
+                                        *parent_complete_rx_changed = None;
+                                        if parent_complete_rx.borrow().is_none() {
+                                            return Poll::Ready(Some(Err(
+                                                DataFusionError::Execution(
+                                                    parent_failed.to_string(),
+                                                ),
+                                            )));
+                                        }
+                                    }
+                                    Poll::Pending => return Poll::Pending,
+                                }
                             }
 
                             // Parent is complete, wait on barrier
@@ -494,12 +519,16 @@ mod tests {
         let stream1 = RecordBatchBroadcastStream::new(
             rx1,
             Arc::clone(&schema),
-            StreamType::child(Arc::clone(&barrier), parent_complete_rx1),
+            StreamType::child(
+                Arc::clone(&barrier),
+                parent_complete_rx1,
+                Arc::from("parent failed"),
+            ),
         );
         let stream2 = RecordBatchBroadcastStream::new(
             rx2,
             schema,
-            StreamType::child(barrier, parent_complete_rx2),
+            StreamType::child(barrier, parent_complete_rx2, Arc::from("parent failed")),
         );
 
         let now = std::time::Instant::now();
@@ -566,7 +595,7 @@ mod tests {
         let mut stream = RecordBatchBroadcastStream::new(
             rx,
             schema,
-            StreamType::child(barrier, parent_complete_rx),
+            StreamType::child(barrier, parent_complete_rx, Arc::from("parent failed")),
         );
 
         // Fill the channel and cause a lagging error
@@ -595,7 +624,7 @@ mod tests {
         let mut child_stream = RecordBatchBroadcastStream::new(
             rx,
             Arc::clone(&schema),
-            StreamType::child(barrier, parent_complete_rx),
+            StreamType::child(barrier, parent_complete_rx, Arc::from("parent failed")),
         );
 
         let now = std::time::Instant::now();
@@ -626,33 +655,50 @@ mod tests {
         assert!(time.as_millis() >= 100);
     }
 
-    /// A synchronized table must not commit a write its dataset's own table
-    /// failed: its input then ends in an error, never a clean end.
-    #[tokio::test]
-    async fn child_input_fails_when_parent_fails() {
+    /// Runs a child stream over one batch, then applies `finish` to the parent's
+    /// completion signal, and returns how the child's input ends.
+    async fn child_end_after(finish: impl FnOnce(watch::Sender<Option<bool>>)) -> DataFusionError {
         let barrier = Arc::new(Barrier::new(1));
         let (tx, rx) = broadcast::channel(32);
         let (parent_complete_tx, parent_complete_rx) = watch::channel(None);
+        let message = parent_failed_message(
+            &datafusion::common::TableReference::bare("events"),
+            &datafusion::common::TableReference::bare("events_copy"),
+        );
         let mut child_stream = RecordBatchBroadcastStream::new(
             rx,
             create_test_schema(),
-            StreamType::child(barrier, parent_complete_rx),
+            StreamType::child(barrier, parent_complete_rx, message.into()),
         );
         tx.send(create_test_record_batch(&[1, 2, 3]))
             .expect("to send record batch");
         drop(tx);
         let first = child_stream.next().await.expect("a batch");
         assert_eq!(first.expect("the batch").num_rows(), 3);
-        parent_complete_tx.send(Some(false)).expect("signal sent");
-        let end = tokio::time::timeout(Duration::from_secs(5), child_stream.next())
+        finish(parent_complete_tx);
+        tokio::time::timeout(Duration::from_secs(5), child_stream.next())
             .await
-            .expect("the child's input ends once the parent fails")
-            .expect("an item, not a clean end");
-        let err = end.expect_err("the parent failed");
-        assert_eq!(
-            err.to_string(),
-            "Execution error: the dataset's own acceleration failed this write, so this synchronized acceleration was not written"
-        );
+            .expect("the child's input ends once the parent is done")
+            .expect("an item, not a clean end")
+            .expect_err("the parent did not succeed")
+    }
+
+    const PARENT_FAILED: &str = "Execution error: Failed to write the refresh of dataset 'events' to synchronized dataset 'events_copy': the write to 'events' failed, so 'events_copy' keeps its previous data and the next refresh writes both";
+
+    /// A synchronized table must not commit a write its dataset's own table
+    /// failed: its input then ends in an error, never a clean end.
+    #[tokio::test]
+    async fn child_input_fails_when_parent_fails() {
+        let err = child_end_after(|tx| tx.send(Some(false)).expect("signal sent")).await;
+        assert_eq!(err.to_string(), PARENT_FAILED);
+    }
+
+    /// A parent task that ends without signalling (a panic) drops its sender;
+    /// the child must fail rather than wait forever holding the write lock.
+    #[tokio::test]
+    async fn child_input_fails_when_parent_sender_dropped() {
+        let err = child_end_after(drop).await;
+        assert_eq!(err.to_string(), PARENT_FAILED);
     }
 
     #[tokio::test]
@@ -669,7 +715,7 @@ mod tests {
         let mut child_stream = RecordBatchBroadcastStream::new(
             rx_child,
             Arc::clone(&schema),
-            StreamType::child(barrier, parent_complete_rx),
+            StreamType::child(barrier, parent_complete_rx, Arc::from("parent failed")),
         );
 
         let now = std::time::Instant::now();
@@ -741,17 +787,25 @@ mod tests {
         let stream1 = RecordBatchBroadcastStream::new(
             rx1,
             Arc::clone(&schema),
-            StreamType::child(Arc::clone(&barrier), parent_complete_rx1),
+            StreamType::child(
+                Arc::clone(&barrier),
+                parent_complete_rx1,
+                Arc::from("parent failed"),
+            ),
         );
         let stream2 = RecordBatchBroadcastStream::new(
             rx2,
             Arc::clone(&schema),
-            StreamType::child(Arc::clone(&barrier), parent_complete_rx2),
+            StreamType::child(
+                Arc::clone(&barrier),
+                parent_complete_rx2,
+                Arc::from("parent failed"),
+            ),
         );
         let stream3 = RecordBatchBroadcastStream::new(
             rx3,
             schema,
-            StreamType::child(barrier, parent_complete_rx3),
+            StreamType::child(barrier, parent_complete_rx3, Arc::from("parent failed")),
         );
 
         // Start all tasks with different processing delays
