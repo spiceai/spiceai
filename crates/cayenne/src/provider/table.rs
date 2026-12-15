@@ -2417,6 +2417,31 @@ struct ScanView {
     /// [`ScanViewCache::try_serve_latest`]). Errs towards `false`, which only
     /// keeps the ordinary lag reuse.
     captured_nothing: bool,
+    /// Reports the thread this view is freed on.
+    #[cfg(test)]
+    drop_probe: DropThreadProbe,
+}
+
+/// Sends the id of the thread that drops it to the sender a test installed,
+/// so the test can check where the value holding it was freed.
+#[cfg(test)]
+#[derive(Default)]
+struct DropThreadProbe(ParkingMutex<Option<std::sync::mpsc::Sender<std::thread::ThreadId>>>);
+
+#[cfg(test)]
+impl DropThreadProbe {
+    fn report_to(&self, sender: std::sync::mpsc::Sender<std::thread::ThreadId>) {
+        *self.0.lock() = Some(sender);
+    }
+}
+
+#[cfg(test)]
+impl Drop for DropThreadProbe {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.get_mut().take() {
+            let _ = sender.send(std::thread::current().id());
+        }
+    }
 }
 
 /// A completed, cached scan view plus its identity and ordering metadata. Held by
@@ -2449,6 +2474,30 @@ impl CompletedScanView {
 
     fn last_access(&self) -> Instant {
         scan_view_instant_from_ns(self.last_access_ns.load(Ordering::Relaxed))
+    }
+}
+
+/// Drop `value` on Tokio's blocking pool when called from inside a runtime, or
+/// on this thread otherwise. Freeing a scan view can free a large tombstone
+/// map, which takes seconds at scale; an async worker must not do that inline,
+/// because it stalls every task queued on that worker (on the main runtime,
+/// HTTP and Flight requests included).
+fn release_off_async_worker<T: Send + 'static>(value: T) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => drop(handle.spawn_blocking(move || drop(value))),
+        Err(_) => drop(value),
+    }
+}
+
+/// Release a reference to a completed scan view, published or not. Only the
+/// last owner of both the completed view and its [`ScanView`] frees the
+/// expensive state, so only then is the drop moved off the async worker; any
+/// other owner just decrements a count. An owner that releases concurrently can still become
+/// the last one after this check, so this bounds rather than eliminates
+/// inline frees.
+fn release_completed_scan_view(view: Arc<CompletedScanView>) {
+    if Arc::strong_count(&view) == 1 && Arc::strong_count(&view.view) == 1 {
+        release_off_async_worker(view);
     }
 }
 
@@ -2510,6 +2559,10 @@ fn scan_view_instant_as_ns(now: Instant) -> u64 {
 fn scan_view_instant_from_ns(ns: u64) -> Instant {
     scan_view_clock_epoch() + Duration::from_nanos(ns)
 }
+
+/// A test hook [`ScanViewCache::drain_completed`] runs after it publishes.
+#[cfg(test)]
+type DrainPublishHook = Box<dyn FnOnce(&ScanViewCache) + Send>;
 
 /// A `Shared` build future: N concurrent scans that key to the same identity await
 /// ONE build (dedup / no thundering herd). Errors are carried as `Arc` because
@@ -2655,6 +2708,10 @@ struct ScanViewCache {
     /// Builds that extended the previous build's merged deletions.
     #[cfg(test)]
     extended_merges: AtomicU64,
+    /// Runs once in [`Self::drain_completed`] after it publishes a finished
+    /// build and before it releases its references to it.
+    #[cfg(test)]
+    after_drain_publish: ParkingMutex<Option<DrainPublishHook>>,
 }
 
 impl Default for ScanViewCache {
@@ -2669,6 +2726,8 @@ impl Default for ScanViewCache {
             carried_segments: AtomicU64::new(0),
             #[cfg(test)]
             extended_merges: AtomicU64::new(0),
+            #[cfg(test)]
+            after_drain_publish: ParkingMutex::new(None),
         }
     }
 }
@@ -2864,13 +2923,15 @@ impl ScanViewCache {
     /// Publish `view` as `latest_complete` if it is at least as new as the
     /// currently published slot (`order` is the scan-input version at capture).
     /// At the same version, retain the most recent validated capture time.
+    /// Returns whether `view` was published; a view it replaces is released
+    /// with [`release_completed_scan_view`].
     fn publish_completed(
         &self,
         key: ScanViewKey,
         order: u64,
         captured_at: Instant,
         view: Arc<ScanView>,
-    ) {
+    ) -> bool {
         let completed = Arc::new(CompletedScanView {
             key,
             order,
@@ -2882,12 +2943,25 @@ impl ScanViewCache {
             last_access_ns: AtomicU64::new(scan_view_instant_as_ns(Instant::now())),
             view,
         });
-        self.latest_complete.rcu(|current| match current {
+        // The closure can run more than once; the flag holds the decision of
+        // the run whose swap landed.
+        let published = std::cell::Cell::new(false);
+        let previous = self.latest_complete.rcu(|current| match current {
             Some(existing) if (existing.order, existing.captured_at) >= (order, captured_at) => {
+                published.set(false);
                 Some(Arc::clone(existing))
             }
-            _ => Some(Arc::clone(&completed)),
+            _ => {
+                published.set(true);
+                Some(Arc::clone(&completed))
+            }
         });
+        if published.get()
+            && let Some(previous) = previous
+        {
+            release_completed_scan_view(previous);
+        }
+        published.get()
     }
 
     /// Wait-free serve of a `latest_complete` snapshot already loaded by the
@@ -2990,21 +3064,49 @@ impl ScanViewCache {
             let Some(Ok(view)) = done.build.peek() else {
                 continue; // errored build — drop it (not poisoned)
             };
-            self.publish_completed(done.key, done.order, done.captured_at, Arc::clone(view));
+            let view = Arc::clone(view);
+            self.publish_completed(done.key, done.order, done.captured_at, Arc::clone(&view));
+            #[cfg(test)]
+            {
+                let hook = self.after_drain_publish.lock().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+            }
+            drop(done.build);
+            // Whether or not it won, a newer publish may already have replaced
+            // it, leaving this the last reference.
+            if Arc::strong_count(&view) == 1 {
+                release_off_async_worker(view);
+            }
         }
     }
 
-    /// Drop `latest_complete` iff it has gone unserved past `idle_window`.
-    /// Compare-and-swap so a concurrent publish is not clobbered.
-    fn evict_if_idle(&self, now: Instant, idle_window: Duration) {
-        let current = self.latest_complete.load();
-        let Some(current_view) = current.as_ref() else {
-            return;
-        };
-        if now.saturating_duration_since(current_view.last_access()) <= idle_window {
-            return;
+    /// Unpublish `latest_complete` iff it has gone unserved past `idle_window`,
+    /// returning the view it loaded (see [`Self::evict_loaded_if_idle`]).
+    fn evict_if_idle(&self, now: Instant, idle_window: Duration) -> Option<Arc<CompletedScanView>> {
+        let current = self.latest_complete.load_full()?;
+        Some(self.evict_loaded_if_idle(current, now, idle_window))
+    }
+
+    /// Unpublish `current`, a view loaded from `latest_complete`, iff it has
+    /// gone unserved past `idle_window`. Compare-and-swap, so a concurrent
+    /// publish is not clobbered. Always hands `current` back: whether it is
+    /// still published can change until the reference is dropped, so the
+    /// caller releases it with [`release_completed_scan_view`], which frees
+    /// off the async worker only when it holds the last reference.
+    fn evict_loaded_if_idle(
+        &self,
+        current: Arc<CompletedScanView>,
+        now: Instant,
+        idle_window: Duration,
+    ) -> Arc<CompletedScanView> {
+        if now.saturating_duration_since(current.last_access()) > idle_window {
+            let _ = self
+                .latest_complete
+                .compare_and_swap(&Some(Arc::clone(&current)), None);
         }
-        let _ = self.latest_complete.compare_and_swap(&current, None);
+        current
     }
 
     #[cfg(test)]
@@ -25044,8 +25146,9 @@ impl CayenneTableProvider {
         rewrite: InlinedDataRewrite,
         data: Vec<InlinedData>,
         assigned_sequence: Option<i64>,
+        delete_files: Vec<crate::metadata::DeleteFile>,
     ) -> CatalogResult<Option<InlinedDurableCommit>> {
-        if rewrite.is_empty() && data.is_empty() {
+        if rewrite.is_empty() && data.is_empty() && delete_files.is_empty() {
             return Ok(None);
         }
 
@@ -25071,6 +25174,7 @@ impl CayenneTableProvider {
                 rewrite.deleted_inlined_ids,
                 data,
                 stamp_sequence,
+                delete_files,
             )
             .await?;
 
@@ -25415,9 +25519,8 @@ impl CayenneTableProvider {
 
     /// Write key-based deletion vectors to disk and commit them to the catalog.
     ///
-    /// This is the shared mechanical step used by both the snapshot upsert path
-    /// ([`Self::apply_on_conflict_deletions`]) and the inline upsert path
-    /// ([`Self::persist_file_deletions_after_inlined_insert`]). It handles:
+    /// This is the mechanical step of the snapshot upsert path
+    /// ([`Self::apply_on_conflict_deletions`]). It handles:
     ///
     /// 1. Building deletion vector specs from raw row keys
     /// 2. Writing deletion vector files via [`DeletionVectorWriter`]
@@ -27203,28 +27306,30 @@ impl CayenneTableProvider {
     /// writes the durable deletion vectors and commits them to the catalog so
     /// that the deletions survive a restart; it does not touch the in-memory
     /// cache, so its ordering relative to the cache publish is irrelevant.
-    pub(crate) async fn persist_file_deletions_after_inlined_insert(
+    /// Write the deletion vectors that hide the file-backed copies of keys an
+    /// inline write replaces, without committing them: the inline write commits
+    /// them with its rows ([`MetadataCatalog::commit_inlined_mutation`]).
+    async fn write_file_deletions_for_inlined_insert(
         &self,
         deleted_pk_i64: &[i64],
         deleted_row_keys: &[Box<[u8]>],
         delete_sequence: i64,
-    ) -> CatalogResult<()> {
-        let has_file_deletions = !deleted_pk_i64.is_empty() || !deleted_row_keys.is_empty();
-
-        if !has_file_deletions {
-            return Ok(());
+    ) -> CatalogResult<Vec<crate::metadata::DeleteFile>> {
+        if deleted_pk_i64.is_empty() && deleted_row_keys.is_empty() {
+            return Ok(Vec::new());
         }
 
         let row_keys = self
             .build_pk_deletion_row_keys(deleted_pk_i64, Cow::Borrowed(deleted_row_keys))
             .into_owned();
 
-        // Commit delete files only — no insert records (inline data bypasses
-        // the deletion filter, so no protected insert sequence is needed).
-        self.write_and_commit_deletion_vectors(delete_sequence, row_keys, vec![], 0)
-            .await?;
-
-        Ok(())
+        Ok(self
+            .write_key_deletion_vectors(delete_sequence, row_keys)
+            .await?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|result| result.delete_file)
+            .collect())
     }
 
     /// Orders a whole-table replace by the table's configured `sort_columns`,
@@ -45848,23 +45953,33 @@ impl CayenneTableProvider {
         // `delete_seq`) is passed in; `commit_inlined_mutation` no longer mutates
         // the DB counter. Until the publish, readers see the entries the rewrite
         // replaces as they were (`inlined_entries_awaiting_publish`).
+        //
+        // The deletion vectors that hide the file-backed rows it supersedes are
+        // written first and commit in the same change as the rows. Committed
+        // apart, another commit of the table made while the vectors upload (a
+        // background statistics record, or another write's record) can carry
+        // the rows without them, and a crash then leaves both copies of each
+        // replaced key, which replaying the change cannot repair.
         let durable = async {
+            let delete_files = match delete_seq {
+                Some(delete_seq) => self
+                    .write_file_deletions_for_inlined_insert(
+                        file_deleted_pk_i64,
+                        file_deleted_row_keys,
+                        delete_seq,
+                    )
+                    .await
+                    .map_err(|err| Error::Catalog { source: err })?,
+                None => Vec::new(),
+            };
             let inlined_commit = self
-                .commit_inlined_data_durable(rewrite, vec![appended], Some(inline_seq))
-                .await?;
-
-            // Persist file-backed deletion vectors durably BEFORE the in-memory
-            // publish, so all durable I/O is complete by the time the write guard
-            // is taken and the guard is held only for the synchronous cache flips.
-            if let Some(delete_seq) = delete_seq {
-                self.persist_file_deletions_after_inlined_insert(
-                    file_deleted_pk_i64,
-                    file_deleted_row_keys,
-                    delete_seq,
+                .commit_inlined_data_durable(
+                    rewrite,
+                    vec![appended],
+                    Some(inline_seq),
+                    delete_files,
                 )
-                .await
-                .map_err(|err| Error::Catalog { source: err })?;
-            }
+                .await?;
             Ok::<_, Error>(inlined_commit)
         }
         .await;
@@ -47620,6 +47735,8 @@ impl CayenneTableProvider {
             union_tombstones,
             structural_version,
             captured_nothing,
+            #[cfg(test)]
+            drop_probe: DropThreadProbe::default(),
         })
     }
 
@@ -47821,12 +47938,25 @@ impl CayenneTableProvider {
     async fn run_scan_view_evictor(weak: std::sync::Weak<Self>) {
         loop {
             tokio::time::sleep(Self::SCAN_VIEW_EVICTION_INTERVAL).await;
-            let Some(provider) = weak.upgrade() else {
+            if !Self::evict_and_release_stale_scan_view(&weak, Instant::now()) {
                 return; // provider torn down
-            };
-            provider.evict_stale_scan_view(Instant::now());
-            drop(provider);
+            }
         }
+    }
+
+    /// One tick of [`Self::run_scan_view_evictor`]: evict a stale scan view and
+    /// release the view the eviction loaded off the async worker. Returns
+    /// `false` once the provider is torn down.
+    fn evict_and_release_stale_scan_view(weak: &std::sync::Weak<Self>, now: Instant) -> bool {
+        let Some(provider) = weak.upgrade() else {
+            return false;
+        };
+        let evicted = provider.evict_stale_scan_view(now);
+        drop(provider);
+        if let Some(evicted) = evicted {
+            release_completed_scan_view(evicted);
+        }
+        true
     }
 
     /// How long a cached scan view under `reuse` is kept after it was last
@@ -47838,15 +47968,17 @@ impl CayenneTableProvider {
         }
     }
 
-    /// One eviction step: drain completed builds, then drop `latest_complete`
+    /// One eviction step: drain completed builds, then unpublish `latest_complete`
     /// iff it has not been served within the idle window (last-access, not age).
-    fn evict_stale_scan_view(&self, now: Instant) {
+    /// Returns the view it loaded, if any, so the caller chooses where to free
+    /// it.
+    fn evict_stale_scan_view(&self, now: Instant) -> Option<Arc<CompletedScanView>> {
         let idle_window = Self::scan_view_idle_window(self.scan_view_reuse);
         {
             let mut in_flight = self.scan_view_cache.in_flight.lock();
             self.scan_view_cache.drain_completed(&mut in_flight);
         }
-        self.scan_view_cache.evict_if_idle(now, idle_window);
+        self.scan_view_cache.evict_if_idle(now, idle_window)
     }
 
     /// Start a `ScanView` build for `raw` (validated at seqlock generation
@@ -67405,9 +67537,10 @@ mod tests {
     async fn small_tier_merge_runs_while_large_tier_merge_is_in_flight() {
         use arrow::datatypes::{DataType, Field, Schema};
 
-        // ~3 KiB per row on disk, so each large run exceeds the 8 MiB tier-0
-        // ceiling (asserted below).
-        const LARGE_RUN_ROWS: i64 = 3_600;
+        // ~3 KiB per row on disk (a base64-alphabet payload), so each large run
+        // is ~600 KiB: over `PROTECTED_TIER_BASE_BYTES`, so tier 1 or above
+        // (asserted below), while the runs the hook writes stay tier 0.
+        const LARGE_RUN_ROWS: i64 = 200;
         const PAYLOAD_BYTES: usize = 4096;
         const NEW_KEY: i64 = 1_000_000;
 
@@ -100492,7 +100625,19 @@ mod tests {
 
         // A sweep NOW must NOT evict: the view was just served (last_access ~ now), so
         // it is within the idle window — a still-reused view is retained, not dropped.
-        provider.evict_stale_scan_view(Instant::now());
+        let kept = provider
+            .evict_stale_scan_view(Instant::now())
+            .expect("the sweep hands back the view it loaded");
+        assert!(
+            provider
+                .scan_view_cache
+                .latest_complete
+                .load()
+                .as_ref()
+                .is_some_and(|published| Arc::ptr_eq(published, &kept)),
+            "a sweep within the idle window keeps the view it loaded published"
+        );
+        drop(kept);
         assert!(
             provider.scan_view_cache.has_latest_complete(),
             "a just-served view is within the idle window and must be retained"
@@ -100500,10 +100645,15 @@ mod tests {
 
         // A sweep far in the future (past the idle window with no intervening serve)
         // evicts it, releasing its pinned snapshot dirs.
-        provider.evict_stale_scan_view(Instant::now() + Duration::from_hours(1));
+        let evicted = provider.evict_stale_scan_view(Instant::now() + Duration::from_hours(1));
+        assert!(
+            evicted.is_some(),
+            "an evicting sweep hands the unpublished view to its caller to free"
+        );
+        drop(evicted);
         assert!(
             !provider.scan_view_cache.has_latest_complete(),
-            "an idle (long-unserved) cached view must be evicted, releasing its pinned snapshot dirs"
+            "an idle (long-unserved) cached view must be unpublished"
         );
 
         // Eviction must not break correctness: the next scan rebuilds the current state.
@@ -100515,6 +100665,315 @@ mod tests {
             collect_segment_pairs(&rebuilt.visible_segments),
             vec![(1, 10), (2, 20)],
             "a scan after eviction rebuilds and still returns the correct rows"
+        );
+    }
+
+    /// An eviction that loses its race to a concurrent publish hands the view it
+    /// loaded back to the caller, which may hold its last reference, and never
+    /// clears the newer view.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_view_eviction_that_loses_to_a_publish_keeps_the_newer_view() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "scan_view_evict_lost_race",
+            ctx.runtime_env(),
+            VortexConfig {
+                cdc_durability: crate::metadata::CdcDurability::Memory,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                inline_max_rows: 1024,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+        let publish_view_of = |pks: &'static [i64], values: &'static [i64]| {
+            let provider = &provider;
+            let schema = Arc::clone(&schema);
+            let ctx = &ctx;
+            async move {
+                let _ = provider
+                    .write_cdc_append_stream(
+                        single_batch_stream(id_value_batch(schema, pks, values)),
+                        &ctx.task_ctx(),
+                    )
+                    .await
+                    .expect("RAM append");
+                for _ in 0..2 {
+                    let _ = provider
+                        .scan_view_at_current_input(ScanViewReuse::UntilInvalidated)
+                        .await
+                        .expect("scan view");
+                }
+            }
+        };
+
+        publish_view_of(&[1, 2], &[10, 20]).await;
+        let loaded = provider
+            .scan_view_cache
+            .latest_complete
+            .load_full()
+            .expect("a completed view is published");
+        // A write and a rebuild publish a newer view after the evictor loaded.
+        publish_view_of(&[3], &[30]).await;
+        let newer = provider
+            .scan_view_cache
+            .latest_complete
+            .load_full()
+            .expect("the newer view is published");
+        assert!(
+            !Arc::ptr_eq(&loaded, &newer),
+            "the rebuild published a new view"
+        );
+
+        let idle_window = CayenneTableProvider::scan_view_idle_window(provider.scan_view_reuse);
+        for now in [Instant::now(), Instant::now() + Duration::from_hours(1)] {
+            let returned = provider.scan_view_cache.evict_loaded_if_idle(
+                Arc::clone(&loaded),
+                now,
+                idle_window,
+            );
+            assert!(
+                Arc::ptr_eq(&returned, &loaded),
+                "the loaded view is returned"
+            );
+            let published = provider
+                .scan_view_cache
+                .latest_complete
+                .load_full()
+                .expect("the losing eviction must not clear the slot");
+            assert!(
+                Arc::ptr_eq(&published, &newer),
+                "the newer view stays published"
+            );
+        }
+    }
+
+    /// Writes `pks`/`values` to a RAM table and scans twice, so a completed
+    /// view of the result is published, and returns that view.
+    async fn publish_scan_view_of(
+        provider: &CayenneTableProvider,
+        ctx: &SessionContext,
+        pks: &[i64],
+        values: &[i64],
+    ) -> Arc<CompletedScanView> {
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        let _ = provider
+            .write_cdc_append_stream(
+                single_batch_stream(id_value_batch(schema, pks, values)),
+                &ctx.task_ctx(),
+            )
+            .await
+            .expect("RAM append");
+        for _ in 0..2 {
+            let _ = provider
+                .scan_view_at_current_input(ScanViewReuse::UntilInvalidated)
+                .await
+                .expect("scan view");
+        }
+        provider
+            .scan_view_cache
+            .latest_complete
+            .load_full()
+            .expect("a completed view is published")
+    }
+
+    async fn create_ram_scan_view_table(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        let (provider, catalog, tmp) = create_cdc_upsert_table_with_vortex_config(
+            name,
+            ctx.runtime_env(),
+            VortexConfig {
+                cdc_durability: crate::metadata::CdcDurability::Memory,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                inline_max_rows: 1024,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+        (provider, catalog, tmp)
+    }
+
+    /// The evictor's tick frees an idle view it unpublishes off the async
+    /// worker, frees nothing while the view is within its idle window, and
+    /// ends the evictor once the table is gone.
+    #[tokio::test]
+    async fn scan_view_evictor_tick_frees_an_idle_view_off_the_async_worker() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_ram_scan_view_table("scan_view_evictor_tick", &ctx).await;
+        let provider = Arc::new(provider);
+        let (sender, freed_on) = std::sync::mpsc::channel();
+        // Ticks are timed from the view's last serve, not the wall clock, so
+        // a slow test thread cannot push the first one past the idle window.
+        let served_at = {
+            let published = publish_scan_view_of(&provider, &ctx, &[1, 2], &[10, 20]).await;
+            published.view.drop_probe.report_to(sender);
+            published.last_access()
+        };
+        let weak = Arc::downgrade(&provider);
+        let caller = std::thread::current().id();
+
+        assert!(
+            CayenneTableProvider::evict_and_release_stale_scan_view(&weak, served_at),
+            "the evictor continues while the table is open"
+        );
+        assert!(
+            provider.scan_view_cache.has_latest_complete(),
+            "a just-served view stays published"
+        );
+        assert!(
+            freed_on.try_recv().is_err(),
+            "a tick within the idle window frees nothing"
+        );
+
+        assert!(CayenneTableProvider::evict_and_release_stale_scan_view(
+            &weak,
+            served_at + Duration::from_hours(1)
+        ));
+        assert!(
+            !provider.scan_view_cache.has_latest_complete(),
+            "an idle view is unpublished"
+        );
+        let thread = freed_on
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the evicted view is freed");
+        assert_ne!(
+            thread, caller,
+            "the evictor frees the view off the async worker"
+        );
+
+        drop(provider);
+        assert!(
+            !CayenneTableProvider::evict_and_release_stale_scan_view(&weak, Instant::now()),
+            "the evictor ends once the table is gone"
+        );
+    }
+
+    /// A drain that publishes a finished build, which a newer publish replaces
+    /// before the drain lets go of the build, is left holding the view's last
+    /// reference and frees it off the async worker.
+    #[tokio::test]
+    async fn a_drained_view_replaced_before_its_release_is_freed_off_the_async_worker() {
+        use futures::FutureExt;
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_ram_scan_view_table("scan_view_drain_replaced", &ctx).await;
+        let older = publish_scan_view_of(&provider, &ctx, &[1, 2], &[10, 20]).await;
+        let newer = publish_scan_view_of(&provider, &ctx, &[3], &[30]).await;
+        assert!(
+            older.order < newer.order,
+            "the second write publishes a newer view"
+        );
+        let newer_view = Arc::clone(&newer.view);
+        let cache = &provider.scan_view_cache;
+
+        // The older view is a finished build the drain has yet to publish.
+        cache.latest_complete.store(None);
+        let build: ScanViewBuild = futures::future::ready(Ok(Arc::clone(&older.view)))
+            .boxed()
+            .shared();
+        assert!(
+            build.clone().now_or_never().is_some(),
+            "the build is finished"
+        );
+        {
+            let mut in_flight = cache.in_flight.lock();
+            in_flight.clear();
+            in_flight.push(InFlightScanView {
+                key: older.key.clone(),
+                order: older.order,
+                captured_at: older.captured_at,
+                build,
+            });
+        }
+        let (sender, freed_on) = std::sync::mpsc::channel();
+        older.view.drop_probe.report_to(sender);
+        let older_order = older.order;
+        drop(older);
+        *cache.after_drain_publish.lock() = Some(Box::new(move |cache: &ScanViewCache| {
+            assert!(
+                cache
+                    .latest_complete
+                    .load()
+                    .as_ref()
+                    .is_some_and(|published| published.order == older_order),
+                "the drain published the finished build"
+            );
+            assert!(
+                cache.publish_completed(
+                    newer.key.clone(),
+                    newer.order,
+                    newer.captured_at,
+                    Arc::clone(&newer.view),
+                ),
+                "the newer view replaces the drained one"
+            );
+        }));
+
+        let caller = std::thread::current().id();
+        {
+            let mut in_flight = cache.in_flight.lock();
+            cache.drain_completed(&mut in_flight);
+            assert!(in_flight.is_empty(), "the drain removes the finished build");
+        }
+        assert!(
+            cache.after_drain_publish.lock().is_none(),
+            "the replacement ran inside the drain"
+        );
+        let thread = freed_on
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the drained view is freed");
+        assert_ne!(
+            thread, caller,
+            "the drain frees the view it last held off the async worker"
+        );
+        let published = cache
+            .latest_complete
+            .load_full()
+            .expect("the newer view is published");
+        assert!(
+            Arc::ptr_eq(&published.view, &newer_view),
+            "the newer view stays published"
+        );
+    }
+
+    /// The release helper frees on another thread inside a runtime and on the
+    /// calling thread outside one.
+    #[test]
+    fn release_off_async_worker_frees_off_the_calling_thread_in_a_runtime() {
+        let probe = |sender| {
+            let probe = DropThreadProbe::default();
+            probe.report_to(sender);
+            probe
+        };
+
+        let caller = std::thread::current().id();
+        let (sender, freed_on) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
+        runtime.block_on(async { release_off_async_worker(probe(sender.clone())) });
+        let thread = freed_on
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the probe is freed");
+        assert_ne!(
+            thread, caller,
+            "inside a runtime the free runs off the async worker"
+        );
+        drop(runtime);
+
+        release_off_async_worker(probe(sender));
+        let thread = freed_on
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the probe is freed");
+        assert_eq!(
+            thread, caller,
+            "outside a runtime the free runs on the caller"
         );
     }
 
@@ -106045,6 +106504,7 @@ mod tests {
                     1,
                 )],
                 below,
+                Vec::new(),
             )
             .await
             .expect("pending entry committed");
