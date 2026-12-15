@@ -1,12 +1,15 @@
 name: retention-fallback
-duration: 4s
+duration: 24s
 description: >
   With `on_zero_results: use_source`, a row retention removed from the
   acceleration does not come back from the source, while a row the
   acceleration never loaded (excluded by refresh_sql) and retention would keep
   does, on Cayenne: under retention_sql with no scheduled check, time
   retention applied at scan time with and without a scheduled check, and both
-  policies at once, NULL times and flags included.
+  policies at once, NULL times and flags included. A `retention_sql` that
+  type-checks only through an implicit cast of a text column is refused at
+  load with `use_source`, naming the cast; without it the dataset serves, and
+  its failing background retention backs off.
 
 sources:
   src: { kind: postgres }
@@ -89,6 +92,8 @@ steps:
           (8, now()::timestamp - INTERVAL '2 hours', false);
         CREATE TABLE e (id int PRIMARY KEY, ts timestamp);
         INSERT INTO e VALUES (1, now()::timestamp), (2, now()::timestamp - INTERVAL '2 hours'), (3, now()::timestamp);
+        CREATE TABLE s (id int PRIMARY KEY, status text);
+        INSERT INTO s VALUES (1, 'active'), (2, 'closed'), (3, '7');
   - start: {}
 
   # Combined: only id 1 stays loaded; of the rows never loaded, those neither
@@ -127,3 +132,52 @@ steps:
     expect: { rows: [['3']] }
   - query: SELECT id FROM k2 WHERE id = 1
     expect: { rows: [['1']] }
+
+  # A `retention_sql` that compares a text column with a number plans only
+  # through an implicit cast that fails per row, so its inverse cannot filter
+  # the source: with `use_source` the dataset is refused at load, naming the
+  # cast. Without `use_source` the same predicate loads and serves, and its
+  # failing background retention backs off instead of retrying in a loop.
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - from: postgres:public.s
+              name: r_cast
+              params: ${sources.src.params}
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: memory
+                on_zero_results: use_source
+                retention_sql: DELETE FROM r_cast WHERE status > 5
+                retention_check_enabled: true
+            - from: postgres:public.s
+              name: r_fail
+              params: ${sources.src.params}
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: memory
+                retention_sql: DELETE FROM r_fail WHERE status > 5
+                retention_check_enabled: true
+                retention_check_interval: 1s
+  - assert-status:
+      dataset: r_cast
+      status: Error
+      message-contains: '`on_zero_results: use_source` cannot be combined with this retention configuration'
+    eventually: 30s
+  - assert-status:
+      dataset: r_cast
+      status: Error
+      message-contains: '`status` is Utf8 but is compared with a Int64 value, so it is implicitly cast to Int64'
+  - query: SELECT id, status FROM r_fail ORDER BY id
+    expect: { rows: [['1', active], ['2', closed], ['3', '7']] }
+    eventually: 30s
+  # Each failed pass doubles the wait (1 s, 2 s, 4 s, ...). Retried on every
+  # write's debounce instead, 20 s would log hundreds of failures.
+  - sleep: 20s
+  - assert-log:
+      contains: ['Background retention scan failed \(attempt 4\): .*Retrying in 8s']
+      lacks: ['Background retention scan failed \(attempt ([7-9]|\d{2,})\)']

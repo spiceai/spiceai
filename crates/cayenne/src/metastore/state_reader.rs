@@ -31,7 +31,7 @@ use crate::{
         SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats, VortexConfig,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState};
+use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
@@ -348,37 +348,45 @@ impl DatasetStateReader {
                 .await?,
         }))
     }
+    /// Whether the state would keep statistics for `snapshot_id`'s files.
+    pub(crate) fn keeps_file_statistics(&self, table_id: &str, snapshot_id: &str) -> bool {
+        self.rows(table_id).keeps_file_stats(snapshot_id)
+    }
+
+    /// Every snapshot's files: the rows of live and staged snapshots, and
+    /// each replaced snapshot the state keeps, resolved through its delta.
     pub(crate) fn get_all_snapshot_files(&self, table_id: &str) -> Vec<SnapshotFile> {
-        self.rows(table_id)
+        let t = self.rows(table_id);
+        let mut out: Vec<SnapshotFile> = t
             .files
             .iter()
-            .map(|((snapshot, path), f)| SnapshotFile {
-                table_id: table_id.to_string(),
-                snapshot_id: snapshot.to_string(),
-                file_path: path.to_string(),
-                row_count: f.rows,
-                file_size_bytes: f.size,
-                min_sequence: f.min_seq,
-                max_sequence: f.max_seq,
-                digest: f.digest.clone(),
-                recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
-                    rows: f.rows,
-                    blob: recorded.blob.clone(),
-                    schema: recorded.schema,
-                }),
-                partition_values: f.partition.as_ref().map(|p| p.values.clone()),
-            })
-            .collect()
+            .map(|((snapshot, _), f)| snapshot_file(table_id, snapshot, f))
+            .collect();
+        for (snapshot, manifest) in t.replaced_manifests() {
+            out.extend(
+                manifest
+                    .values()
+                    .map(|f| snapshot_file(table_id, &snapshot, f)),
+            );
+        }
+        out
     }
+    /// The files of `snapshot`, resolved through its delta when a record
+    /// replaced it; empty for a snapshot the state does not keep.
     pub(crate) fn get_snapshot_files(
         &self,
         table_id: &str,
         snapshot_id: &str,
     ) -> Vec<SnapshotFile> {
-        self.get_all_snapshot_files(table_id)
-            .into_iter()
-            .filter(|f| f.snapshot_id == snapshot_id)
-            .collect()
+        self.rows(table_id)
+            .snapshot_manifest(snapshot_id)
+            .map(|manifest| {
+                manifest
+                    .values()
+                    .map(|f| snapshot_file(table_id, snapshot_id, f))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
     pub(crate) async fn list_cold_tier_files(
         &self,
@@ -545,6 +553,12 @@ impl DatasetStateReader {
                 s.unreachable_manifest_rows = add(s.unreachable_manifest_rows, 1)?;
             }
         }
+        // What the state stores for replaced snapshots: each delta's own
+        // entries, range exceptions and added paths.
+        for delta in t.replaced.values() {
+            let stored = delta.own.len() + delta.exceptions.len() + delta.added.len();
+            s.unreachable_manifest_rows = add(s.unreachable_manifest_rows, count(stored)?)?;
+        }
         s.reachable_manifest_rows = add(s.current_files, s.protected_files)?;
         Ok(s)
     }
@@ -569,4 +583,24 @@ fn add(a: i64, b: i64) -> CatalogResult<i64> {
 }
 fn sum(values: impl IntoIterator<Item = i64>) -> CatalogResult<i64> {
     values.into_iter().try_fold(0, add)
+}
+
+/// One manifest row as the catalog trait returns it.
+fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> SnapshotFile {
+    SnapshotFile {
+        table_id: table_id.to_string(),
+        snapshot_id: snapshot_id.to_string(),
+        file_path: f.path.clone(),
+        row_count: f.rows,
+        file_size_bytes: f.size,
+        min_sequence: f.min_seq,
+        max_sequence: f.max_seq,
+        digest: f.digest.clone(),
+        recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
+            rows: f.rows,
+            blob: recorded.blob.clone(),
+            schema: recorded.schema,
+        }),
+        partition_values: f.partition.as_ref().map(|p| p.values.clone()),
+    }
 }

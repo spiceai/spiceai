@@ -1007,6 +1007,24 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.forget_retired_files(table_id, keys).await
     }
 
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        self.inner.replaced_snapshots(table_id).await
+    }
+
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner
+            .forget_replaced_snapshots(table_id, snapshots)
+            .await
+    }
+
     async fn clear_snapshot_cached_metadata(
         &self,
         table_id: &str,

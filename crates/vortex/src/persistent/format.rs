@@ -573,7 +573,10 @@ impl VortexFormat {
     /// [`FileMetadataCache`](datafusion_execution::cache::cache_manager::FileMetadataCache)
     /// — evicting the ones it can reach before returning.
     ///
-    /// Callers pass the paths of objects a retirement has confirmed absent.
+    /// Callers pass the paths of files no committed snapshot reads any more:
+    /// either retired files that are still kept for readers already running
+    /// (Cayenne releases them when it retires them), or objects a retirement
+    /// has confirmed absent.
     /// Neither cache has a TTL or any invalidation of its own, so a retired
     /// artifact leaves only when another `put` pushes it out under capacity
     /// pressure. Both outcomes cost something: pressure that does arrive
@@ -608,8 +611,9 @@ impl VortexFormat {
     /// side the same coordination is tracked in
     /// <https://github.com/spiceai/spiceai/issues/13447>.
     ///
-    /// No entry either half leaves behind can serve stale data, because every
-    /// caller has already deleted the underlying file.
+    /// This call only removes entries, so it never makes a cached entry
+    /// staler than it already was: what a raced read inserts after it is what
+    /// that read just took from the file.
     ///
     /// Both caches key on the object-store location, so one path set addresses
     /// both; taking them together is what stops a caller releasing one and

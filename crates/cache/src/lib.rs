@@ -26,6 +26,7 @@ use byte_unit::Byte;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
 use fundu::ParseError;
+use http::HeaderValue;
 use key::CacheKey;
 use key::RawCacheKey;
 use result::query::CachedQueryResult;
@@ -108,6 +109,13 @@ pub enum Error {
     InvalidationDidNotFinish {
         source: tokio::task::JoinError,
         table_name: Arc<str>,
+    },
+
+    #[snafu(display(
+        "Failed to build the results cache `Cache-Control` response header: {source}"
+    ))]
+    InvalidCacheControl {
+        source: http::header::InvalidHeaderValue,
     },
 
     #[snafu(display(
@@ -794,6 +802,20 @@ impl TableChangeClock {
     }
 }
 
+/// The value [`QueryResultsCacheProvider::cache_control`] returns, built once
+/// from `item_ttl` and `max_servable_age` (`item_ttl` plus the window).
+fn cache_control_value(
+    ttl: std::time::Duration,
+    max_servable_age: std::time::Duration,
+) -> Result<HeaderValue> {
+    let max_age = ttl.as_secs();
+    let stale_while_revalidate = max_servable_age.as_secs().saturating_sub(max_age);
+    HeaderValue::try_from(format!(
+        "max-age={max_age}, stale-while-revalidate={stale_while_revalidate}"
+    ))
+    .context(InvalidCacheControlSnafu)
+}
+
 // TODO: sunset ``QueryResultsCacheProvider`` in favor of ``CacheProvider``?
 pub struct QueryResultsCacheProvider {
     cache: Arc<dyn TabledCacheProvider<CachedQueryResult> + Send + Sync>,
@@ -801,6 +823,8 @@ pub struct QueryResultsCacheProvider {
     ttl: std::time::Duration,
     max_servable_age: std::time::Duration,
     stale_while_revalidate_ttl: Option<std::time::Duration>,
+    /// The `Cache-Control` value of every query response, built once.
+    cache_control: Option<HeaderValue>,
 
     ignore_schemas: Box<[Box<str>]>,
     encoder: Option<Arc<dyn encoding::Encoder>>,
@@ -865,6 +889,9 @@ impl QueryResultsCacheProvider {
         // Cache TTL should be the base TTL plus the stale-while-revalidate window
         // so entries aren't evicted before they can be served as stale
         let max_servable_age = ttl.saturating_add(stale_while_revalidate_ttl.unwrap_or_default());
+        let cache_control = stale_while_revalidate_ttl
+            .map(|_| cache_control_value(ttl, max_servable_age))
+            .transpose()?;
         let cache = Arc::new(LruCache::new(
             cache_max_size,
             max_servable_age,
@@ -881,6 +908,7 @@ impl QueryResultsCacheProvider {
             ttl,
             max_servable_age,
             stale_while_revalidate_ttl,
+            cache_control,
             ignore_schemas,
             encoder,
             encoding: config.encoding,
@@ -1276,6 +1304,25 @@ impl QueryResultsCacheProvider {
     #[must_use]
     pub fn stale_while_revalidate_ttl(&self) -> Option<std::time::Duration> {
         self.stale_while_revalidate_ttl
+    }
+
+    /// The `Cache-Control` value of a query response, when a
+    /// stale-while-revalidate window is configured: `max-age` is `item_ttl`,
+    /// and `stale-while-revalidate` runs from there to the end of the window,
+    /// in whole seconds.
+    ///
+    /// `max-age` is `item_ttl` for a `STALE` response too. With its `Age`, a
+    /// recipient then reads it as `Age - item_ttl` seconds stale, inside the
+    /// window, as the cache served it (RFC 9111 §4.2, RFC 5861 §3); `max-age=0`
+    /// would read as `Age` seconds stale, past the window.
+    ///
+    /// The window ends at `item_ttl` plus `stale_while_revalidate_ttl`, rounded
+    /// down as `Age` is, so the `Age` of a result the cache still serves never
+    /// passes it. Rounding the two durations down one by one could end it a
+    /// second early.
+    #[must_use]
+    pub fn cache_control(&self) -> Option<&HeaderValue> {
+        self.cache_control.as_ref()
     }
 
     #[must_use]
@@ -1754,6 +1801,43 @@ mod tests {
             "refresh evicts dependent plans"
         );
         assert_eq!(search_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// RFC 5861 §3: a recipient may serve a stale response while its `Age` is
+    /// at most `max-age + stale-while-revalidate`. The cache serves a result
+    /// until `item_ttl + stale_while_revalidate_ttl` after its query started, and
+    /// `Age` counts whole seconds rounded down, so the window must reach the
+    /// rounded-down sum.
+    #[test]
+    fn cache_control_window_covers_every_age_the_cache_serves() {
+        let cache_control = |item_ttl: &str, stale_while_revalidate_ttl: Option<&str>| {
+            QueryResultsCacheProvider::try_new(
+                &SQLResultsCacheConfig {
+                    item_ttl: Some(item_ttl.to_string()),
+                    stale_while_revalidate_ttl: stale_while_revalidate_ttl.map(str::to_string),
+                    ..Default::default()
+                },
+                Box::new([]),
+            )
+            .expect("valid provider")
+            .cache_control()
+            .map(|value| value.to_str().expect("ASCII").to_string())
+        };
+        assert_eq!(
+            cache_control("1s", Some("5m")).as_deref(),
+            Some("max-age=1, stale-while-revalidate=300")
+        );
+        // Served until 3.2s, so `Age` reaches 3: 1 + 2.
+        assert_eq!(
+            cache_control("1.6s", Some("1.6s")).as_deref(),
+            Some("max-age=1, stale-while-revalidate=2")
+        );
+        // Served until 0.9s, so `Age` stays 0.
+        assert_eq!(
+            cache_control("0.5s", Some("0.4s")).as_deref(),
+            Some("max-age=0, stale-while-revalidate=0")
+        );
+        assert_eq!(cache_control("1s", None), None);
     }
 
     /// Read-start age prevents storing results dead on arrival.

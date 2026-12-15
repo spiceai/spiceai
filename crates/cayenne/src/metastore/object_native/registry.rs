@@ -178,6 +178,9 @@ pub struct CacheableFiles {
     pub data: Vec<CommittedFile>,
     /// Every deletion vector.
     pub deletions: Vec<CommittedFile>,
+    /// The keys of data files recorded for a snapshot no scan reads yet, such
+    /// as a compaction's output before the table switches to it.
+    pub unpublished: Vec<String>,
     /// The keys of files that left the live set and are not deleted yet.
     pub retired: Vec<String>,
 }
@@ -1233,6 +1236,24 @@ impl ObjectNativeCatalog {
     /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
     pub async fn cacheable_files(&self, table_id: &str) -> CatalogResult<Option<CacheableFiles>> {
         self.for_table(table_id).cacheable_files(table_id).await
+    }
+    /// The keys of `table_id`'s retired files that are not deleted yet, on the
+    /// writer or a replica, for releasing what the caches hold of them; never
+    /// a license to delete one. `None` when [`Self::cacheable_files`] is, or
+    /// when the dataset's log is no longer at `revision`, the revision the
+    /// caller's table has loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_files_to_release(
+        &self,
+        table_id: &str,
+        revision: u64,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        self.for_table(table_id)
+            .retired_files_to_release(table_id, revision)
+            .await
     }
     /// Open the logs of datasets the registry names that this catalog has not
     /// opened yet: datasets another instance created since this one opened.

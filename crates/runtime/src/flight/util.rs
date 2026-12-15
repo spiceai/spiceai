@@ -14,16 +14,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use arrow_flight::sql::Any;
 use bytes::Bytes;
-use cache::result::CacheStatus;
-use tonic::{
-    Response,
-    metadata::{Ascii, MetadataValue},
-};
+use cache::result::CacheOutcome;
+use prost::Message;
+use tonic::Response;
 
 use runtime_request_context::{AsyncMarker, Protocol, RequestContext};
 
-use crate::datafusion::request_context_extension::DataFusionContextExtension;
+use crate::datafusion::request_context_extension::attach_results_cache_headers;
+
+/// The prefix of the type URL every Flight SQL client, and Spice, packs a
+/// command under.
+const COMMAND_TYPE_URL_PREFIX: &str = "type.googleapis.com/";
+
+/// Decodes a `FlightDescriptor` command or a `Ticket` as a packed command, or
+/// returns `None` for the SQL text a plain Arrow Flight client sends. Some SQL
+/// text also decodes as a protobuf `Any`, so the bytes are a command only when
+/// they carry a command type URL.
+pub(crate) fn decode_command(bytes: &[u8]) -> Option<Any> {
+    Any::decode(bytes)
+        .ok()
+        .filter(|any| any.type_url.starts_with(COMMAND_TYPE_URL_PREFIX))
+}
 
 /// The trace id as a `FlightInfo.app_metadata` payload:
 /// `{"trace_id":"<32 hex characters>"}`.
@@ -38,75 +51,14 @@ pub(crate) fn trace_id_app_metadata(trace_id: &str) -> Bytes {
     Bytes::from(serde_json::json!({ "trace_id": trace_id }).to_string())
 }
 
+/// Writes what the results cache did into a Flight response's metadata, as
+/// HTTP writes it into response headers.
 pub fn attach_cache_metadata<T>(
     response: &mut Response<T>,
-    results_cache_status: CacheStatus,
+    cache: CacheOutcome,
     context: &RequestContext,
 ) {
-    if let Some(val) = status_to_x_cache_value(results_cache_status) {
-        response.metadata_mut().insert("x-cache", val);
-    }
-
-    if let Some(val) = status_to_results_cache_value(results_cache_status) {
-        response.metadata_mut().insert("results-cache-status", val);
-    }
-
-    // Add Cache-Control response metadata with stale-while-revalidate if configured
-    // Access the DataFusion instance to get the pre-parsed cache configuration
-    if let Some(df_ext) = context.extension::<DataFusionContextExtension>() {
-        let df = df_ext.datafusion();
-        if let Some(cache_provider) = df.results_cache_provider()
-            && let Some(stale_duration) = cache_provider.stale_while_revalidate_ttl()
-        {
-            // When serving stale content, set max-age=0 to indicate the response is not fresh
-            // The results-cache-status metadata will indicate STALE
-            let max_age = if results_cache_status == CacheStatus::CacheStaleWhileRevalidate {
-                0
-            } else {
-                cache_provider.ttl().as_secs()
-            };
-
-            let cache_control_value = format!(
-                "max-age={}, stale-while-revalidate={}",
-                max_age,
-                stale_duration.as_secs()
-            );
-
-            if let Ok(metadata_value) = cache_control_value.parse() {
-                response
-                    .metadata_mut()
-                    .insert("cache-control", metadata_value);
-            } else {
-                tracing::warn!(
-                    "Failed to parse cache-control metadata value: {}",
-                    cache_control_value
-                );
-            }
-        }
-    }
-}
-
-/// This is the legacy cache header, preserved for backwards compatibility.
-fn status_to_x_cache_value(results_cache_status: CacheStatus) -> Option<MetadataValue<Ascii>> {
-    match results_cache_status {
-        CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
-            "Hit from spiceai".parse().ok()
-        }
-        CacheStatus::CacheMiss => "Miss from spiceai".parse().ok(),
-        CacheStatus::CacheDisabled | CacheStatus::CacheBypass => None,
-    }
-}
-
-fn status_to_results_cache_value(
-    results_cache_status: CacheStatus,
-) -> Option<MetadataValue<Ascii>> {
-    match results_cache_status {
-        CacheStatus::CacheHit => "HIT".parse().ok(),
-        CacheStatus::CacheMiss => "MISS".parse().ok(),
-        CacheStatus::CacheBypass => "BYPASS".parse().ok(),
-        CacheStatus::CacheStaleWhileRevalidate => "STALE".parse().ok(),
-        CacheStatus::CacheDisabled => None,
-    }
+    attach_results_cache_headers(response.metadata_mut().as_mut(), cache, context);
 }
 
 pub(crate) async fn set_flightsql_protocol() {
@@ -116,21 +68,24 @@ pub(crate) async fn set_flightsql_protocol() {
 
 #[cfg(test)]
 mod tests {
+    use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+
     use super::*;
 
-    /// A query the results cache refuses (e.g. one calling `random()` or
-    /// `now()`) reports `CacheDisabled`, which must emit no cache metadata
-    /// rather than a misleading HIT/MISS.
     #[test]
-    fn disabled_results_cache_emits_no_metadata() {
-        assert!(status_to_results_cache_value(CacheStatus::CacheDisabled).is_none());
-        assert!(status_to_x_cache_value(CacheStatus::CacheDisabled).is_none());
-        assert_eq!(
-            status_to_results_cache_value(CacheStatus::CacheHit)
-                .expect("HIT")
-                .to_str()
-                .expect("ascii"),
-            "HIT"
-        );
+    fn sql_text_that_decodes_as_any_is_not_a_command() {
+        let sql = r#"SELECT * FROM t WHERE (((char_length("s") > 4)) IS NULL) UNION ALL SELECT * FROM t WHERE NOT ((((char_length("s") > 4)) IS NULL)) UNION ALL SELECT * FROM t WHERE ((((char_length("s") > 4)) IS NULL)) IS NULL"#;
+        Any::decode(sql.as_bytes()).expect("the SQL text decodes as an Any");
+        assert_eq!(decode_command(sql.as_bytes()), None);
+    }
+
+    #[test]
+    fn a_packed_command_is_a_command() {
+        let command = CommandStatementQuery {
+            query: "SELECT 1".to_string(),
+            transaction_id: None,
+        }
+        .as_any();
+        assert_eq!(decode_command(&command.encode_to_vec()), Some(command));
     }
 }

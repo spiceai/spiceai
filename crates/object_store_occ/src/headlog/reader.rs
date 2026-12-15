@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::{
     Batch, Error, Head, HeadState, PreparedAttempt, Result, decode_head, decode_record, invalid,
-    load_checkpoint, numbered, read_head_at, spilled_path,
+    load_checkpoint_root, numbered, read_head_at, spilled_path,
 };
 
 /// Default bound on a reader's concurrent GETs (batches and spilled payloads).
@@ -185,10 +185,12 @@ impl Reader {
             if_none_match: self.state.version.e_tag.clone(),
             ..GetOptions::default()
         };
-        let result = match self
-            .store
-            .get_opts(&self.prefix.clone().join("head"), options)
-            .await
+        let result = match crate::immutable::get_durable_opts(
+            self.store.as_ref(),
+            &self.prefix.clone().join("head"),
+            options,
+        )
+        .await
         {
             Ok(result) => result,
             Err(object_store::Error::NotModified { .. }) => return Ok(Poll::Unchanged),
@@ -247,7 +249,7 @@ async fn load(
         if head.floor == 0 {
             Ok(None)
         } else {
-            load_checkpoint(store, prefix, head)
+            load_checkpoint_root(store, prefix, head, concurrency)
                 .await
                 .map(|c| Some((c.root, c.attempts)))
         }
