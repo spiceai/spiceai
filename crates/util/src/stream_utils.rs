@@ -163,8 +163,10 @@ pub fn sort_plan(
         Arc::new(sorts)
     } else {
         // One sort of every partition, in memory reserved for it: as much of a
-        // partition sort's reservation as half the free pool allows, so a small
-        // pool still sorts.
+        // partition sort's reservation as half the free pool allows. A pool that
+        // refuses even that (a cap on what may spill, say) still sorts with no
+        // reservation: a sort holding nothing is charged what it needs all the
+        // same.
         let input: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
         let least = sort_partition_bytes(context).min(half_free(context));
         let bytes = sort_share(&input, 1, least, context);
@@ -174,12 +176,10 @@ pub fn sort_plan(
             "Sorting data by columns {:?} as one, in reserved memory",
             sort_columns
         );
-        Arc::new(ReservedSortExec::try_new(
-            input,
-            sort_columns,
-            bytes,
-            context,
-        )?)
+        match ReservedSortExec::try_new(Arc::clone(&input), sort_columns, bytes, context) {
+            Ok(sort) => Arc::new(sort),
+            Err(_) => Arc::new(ReservedSortExec::try_new(input, sort_columns, 0, context)?),
+        }
     };
     if sorted.properties().output_partitioning().partition_count() <= 1 {
         return Ok(sorted);
@@ -223,9 +223,10 @@ fn reserved_partition_sorts(
 
 /// The memory each of `partitions` sorts of `input`'s rows reserves under
 /// `context`: what each is estimated to hold (`input`'s statistics, split
-/// evenly), at least `least` and at most its share of half of what a bounded
-/// pool has free. A sort past its reservation spills, so an estimate that falls
-/// short costs spilling, not a failure; one that is absent reserves `least`.
+/// evenly), and at most its share of half of what a bounded pool has free (or
+/// `least`, where that is more); `least` when there is no estimate. A sort past
+/// its reservation spills, so an estimate that falls short costs spilling, not
+/// a failure.
 fn sort_share(
     input: &Arc<dyn ExecutionPlan>,
     partitions: usize,
@@ -237,8 +238,7 @@ fn sort_share(
         .compute(input.as_ref(), &StatisticsArgs::new())
         .ok()
         .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-        .map_or(least, |bytes| bytes.div_ceil(partitions))
-        .clamp(least, most)
+        .map_or(least, |bytes| bytes.div_ceil(partitions).min(most))
 }
 
 /// Half of what `context`'s bounded memory pool has free; unbounded for an
@@ -614,7 +614,7 @@ impl ReservedSort {
 /// reservation spills and finishes. Each output partition is in `sort_columns`
 /// order; the partitioning is `input`'s.
 #[derive(Debug)]
-pub struct ReservedSortExec {
+pub(crate) struct ReservedSortExec {
     input: Arc<dyn ExecutionPlan>,
     sort_columns: Vec<String>,
     ordering: LexOrdering,
@@ -638,7 +638,7 @@ impl ReservedSortExec {
     /// Returns an error if `sort_columns` is empty or does not resolve against
     /// `input`'s schema, and `DataFusionError::ResourcesExhausted` when
     /// `context`'s pool cannot grant every partition `bytes`.
-    pub fn try_new(
+    pub(crate) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         sort_columns: &[String],
         bytes: usize,
@@ -1886,5 +1886,118 @@ mod tests {
             "got {error:?}"
         );
         assert_eq!(parent.reserved(), 1024 * 1024 - 10);
+    }
+
+    /// Rows of `partitions` partitions, each `rows` scrambled keys with a wide
+    /// payload, `batch_rows` to a batch.
+    fn wide_partitions(
+        partitions: u64,
+        rows: u64,
+        batch_rows: usize,
+    ) -> (SchemaRef, Vec<Vec<RecordBatch>>) {
+        use arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let payload = "x".repeat(200);
+        let data = (0..partitions)
+            .map(|p| {
+                let keys: Vec<i64> = (0..rows)
+                    .map(|i| {
+                        let mixed = (i ^ (p << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        i64::try_from(mixed >> 1).expect("fits")
+                    })
+                    .collect();
+                keys.chunks(batch_rows)
+                    .map(|chunk| {
+                        RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![
+                                Arc::new(Int64Array::from(chunk.to_vec())),
+                                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                                    payload.as_str(),
+                                    chunk.len(),
+                                ))),
+                            ],
+                        )
+                        .expect("batch")
+                    })
+                    .collect()
+            })
+            .collect();
+        (schema, data)
+    }
+
+    /// A sort per partition, sharing one greedy pool several times smaller than
+    /// their input, each keeps the memory reserved for it, so they spill and
+    /// finish. Separate `SortExec`s fail here: one is left holding nothing
+    /// ("Not enough memory to continue external sort").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn reserved_partition_sorts_finish_in_a_pool_smaller_than_their_input() {
+        use arrow::array::Int64Array;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        // ~45 MB of rows against a 16 MiB pool, a quarter of it each sort's floor.
+        let pool_bytes = 16 * 1024 * 1024;
+        let parent: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().execution.sort_spill_reservation_bytes = 1024 * 1024;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(task_context_with_pool(parent).runtime_env()),
+        );
+        let (schema, data) = wide_partitions(4, 48_000, 1_024);
+        let input = MemorySourceConfig::try_new_exec(&data, schema, None).expect("source");
+        let columns = ["k".to_string()];
+        let ordering = build_lex_ordering(&input.schema(), &columns).expect("k resolves");
+        let sorts = ReservedSortExec::try_new(input, &columns, pool_bytes / 2 / 4, &context)
+            .expect("sorts build");
+        let plan = Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sorts)));
+        let batches: Vec<RecordBatch> = datafusion::physical_plan::common::collect(
+            execute_stream(plan, context).expect("runs"),
+        )
+        .await
+        .expect("the sorts finish");
+        let keys: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(keys.len(), 4 * 48_000, "every row");
+        assert!(keys.is_sorted(), "in key order");
+    }
+
+    /// A pool that cannot grant every partition its floor grants none, so
+    /// `sort_plan` can sort the partitions as one instead.
+    #[test]
+    fn reserved_sorts_reserve_for_every_partition_or_none() {
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        const MIB: usize = 1024 * 1024;
+        let parent: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * MIB));
+        let context = task_context_with_pool(Arc::clone(&parent));
+        let (schema, data) = wide_partitions(4, 100, 100);
+        let input = MemorySourceConfig::try_new_exec(&data, schema, None).expect("source");
+        let refused = ReservedSortExec::try_new(input, &["k".to_string()], 3 * MIB, &context);
+        assert!(
+            matches!(refused, Err(DataFusionError::ResourcesExhausted(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            parent.reserved(),
+            0,
+            "the floors reserved before the refusal are returned"
+        );
     }
 }
