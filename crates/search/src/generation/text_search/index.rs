@@ -989,7 +989,7 @@ impl FullTextDatabaseIndex {
 
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 // [`tantivy::schema::STRING`] means we won't tokenize, important for primary key lookup via [`TermQuery`].
-                let opts = TextOptions::from(tantivy::schema::STORED | tantivy::schema::STRING);
+                let opts = tantivy::schema::STORED | tantivy::schema::STRING;
                 let opts = if fast {
                     opts | tantivy::schema::FAST
                 } else {
@@ -3452,10 +3452,10 @@ mod tests {
             "failed OR cart",
         ] {
             let indexed = text_match_ids(&index, query).await.expect("query runs");
-            let matched = matcher
+            let scanned = matcher
                 .evaluate("content", &values, query)
                 .expect("query runs");
-            let fallback: Vec<i32> = matched
+            let fallback: Vec<i32> = scanned
                 .iter()
                 .enumerate()
                 .filter(|(_, hit)| *hit == Some(true))
