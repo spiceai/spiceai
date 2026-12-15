@@ -5102,6 +5102,15 @@ impl MetadataCatalog for CayenneCatalog {
     fn keeps_retirement_record(&self) -> bool {
         false
     }
+    fn committed_files_below(
+        &self,
+        _table_id: &str,
+        _snapshot_id: &str,
+        _size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        // The SQLite metastore keeps no count of its files by size.
+        None
+    }
     async fn retired_files(&self, _table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         // The SQLite metastore keeps no retirement record; its tables sweep the
         // directories they retired in this process.

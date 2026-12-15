@@ -629,7 +629,7 @@ mod tests {
         ])
         .await;
         let connector = create_test_connector(params);
-        let dataset = create_test_dataset("s3://spiceai-demo-datasets/tpch/nation/").await;
+        let dataset = create_test_dataset("s3://spice-datasets-gjezag77s0hu/tpch/nation/").await;
 
         let body = format!(
             "Server returned non-2xx status code: 403 Forbidden: \
@@ -675,7 +675,7 @@ mod tests {
         ])
         .await;
         let connector = create_test_connector(params);
-        let dataset = create_test_dataset("s3://spiceai-demo-datasets/tpch/nation/").await;
+        let dataset = create_test_dataset("s3://spice-datasets-gjezag77s0hu/tpch/nation/").await;
 
         let body = format!(
             "Server returned non-2xx status code: 403 Forbidden: \
