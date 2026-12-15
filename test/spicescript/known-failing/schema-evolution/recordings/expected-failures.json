@@ -256,5 +256,15 @@
       "signature": "Spice rejected the query: Query execution failed. No field named w.",
       "group": "schema-evolution"
     }
+  ],
+  "object-native-in-flight-between": [
+    {
+      "run": "object-native-in-flight-between",
+      "who": "default",
+      "key": "query: SELECT count(*) > 0 AS planning_errors FROM runtime.task_history WHERE task = 'sql_query' AND error_message LIKE '%changed schema while planning the query%'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"planning_errors\", row_number: 1, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "schema-evolution"
+    }
   ]
 }
