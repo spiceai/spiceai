@@ -2051,11 +2051,12 @@ async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, s
         .await
         .is_err();
     resume.send(()).expect("the publication waits in its hook");
-    tokio::time::timeout(Duration::from_secs(30), waiting)
+    let waited = tokio::time::timeout(Duration::from_secs(30), waiting)
         .await
         .expect("the wait ends once the publication has")
         .expect("the wait task ran")
         .expect("wait for the table's writes");
+    assert_eq!(waited, None, "the writes finished within the wait's limit");
     let rows_after_wait = sorted_rows(provider).await;
 
     assert!(

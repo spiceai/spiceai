@@ -73,7 +73,9 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// it here, or a replaced refresh's rows are loaded twice.
     ///
     /// # Errors
-    /// Returns an error if the engine cannot tell whether its writes settled.
+    /// Returns [`WritesUnfinished`] when the writes did not finish in the
+    /// engine's time limit, or an error if the engine cannot tell whether its
+    /// writes settled.
     async fn wait_for_writes(&self) -> Result<(), BoxError>;
 
     /// Whether the table refuses every write and query until it is reloaded
@@ -175,6 +177,25 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
+
+/// [`AcceleratedStore::wait_for_writes`] gave up: the writes before the call
+/// were still running after `waited`.
+#[derive(Debug)]
+pub struct WritesUnfinished {
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for WritesUnfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "earlier writes did not finish within {} s",
+            self.waited.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for WritesUnfinished {}
 
 /// Why a transaction failed to commit.
 #[derive(Debug)]

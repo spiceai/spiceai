@@ -66,7 +66,10 @@ impl AcceleratedStore for CayenneStore {
     }
 
     async fn wait_for_writes(&self) -> Result<(), BoxError> {
-        Ok(self.0.wait_for_writes().await?)
+        match self.0.wait_for_writes().await? {
+            None => Ok(()),
+            Some(waited) => Err(Box::new(data_accelerator_api::WritesUnfinished { waited })),
+        }
     }
 
     fn refuses_work_until_reload(&self) -> bool {

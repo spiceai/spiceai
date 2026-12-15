@@ -30639,21 +30639,29 @@ impl CayenneTableProvider {
     /// its caller was dropped. A read that starts after this returns sees those
     /// writes. A detached publication holds `write_lock` until it ends, and a
     /// staged append that publishes later is in flight until then, so the wait
-    /// is [`Self::lock_write_after_staged_appends`]; the catalog then settles any
-    /// change whose caller went away while it was bound to land. Callers must
-    /// not hold `write_lock`.
+    /// is [`Self::lock_write_once_staged_writes_publish`]'s; the catalog then
+    /// settles any change whose caller went away while it was bound to land.
+    /// Callers must not hold `write_lock`.
+    ///
+    /// Returns `Some(waited)` when the staged appends had not published after
+    /// `waited`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the staged appends do not publish within the drain
-    /// timeout, or the catalog's error when it cannot tell whether its changes
-    /// settled.
-    pub async fn wait_for_writes(&self) -> Result<()> {
-        drop(self.lock_write_after_staged_appends("this refresh").await?);
+    /// Returns the catalog's error when it cannot tell whether its changes settled.
+    pub async fn wait_for_writes(&self) -> Result<Option<Duration>> {
+        let Some(write_guard) = self
+            .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
+            .await
+        else {
+            return Ok(Some(STAGED_WRITE_DRAIN_TIMEOUT));
+        };
+        drop(write_guard);
         self.catalog
             .settle_changes()
             .await
-            .map_err(|source| Error::Catalog { source })
+            .map_err(|source| Error::Catalog { source })?;
+        Ok(None)
     }
 
     /// Take this instance out of maintenance for good, then wait for the
