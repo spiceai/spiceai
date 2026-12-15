@@ -79,25 +79,26 @@ steps:
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
     expect: { oracle: src }
 
-  # A second refresh request while the first still reads: the first ends
-  # part way, or finishes first, and either way no rows are lost.
+  # A second refresh request while the first still reads, 22 s in, past the
+  # first 10 s publish: the first ends part way, or finishes first, and either
+  # way no rows are lost.
   - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(41000, 21001, -1) i" }
   - refresh: { dataset: events, wait: false }
   - query: SELECT count(*) > 21000 AND count(*) < 41000 AS partial FROM events
     expect: { rows: [['false']] }
-    consistently: 15s
+    consistently: 22s
   - refresh: events
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
     expect: { oracle: src }
     eventually: 60s
 
-  # Killed while the refresh reads: after the restart the table holds the
+  # Killed while the refresh reads, 22 s in: after the restart the table holds the
   # rows before the refresh or all of them, and the next refreshes load the rest.
   - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(61000, 41001, -1) i" }
   - refresh: { dataset: events, wait: false }
   - query: SELECT count(*) > 41000 AND count(*) < 61000 AS partial FROM events
     expect: { rows: [['false']] }
-    consistently: 15s
+    consistently: 22s
   - kill-spiced: {}
   - start: {}
   - query: SELECT count(*) IN (41000, 61000) AS whole FROM events
