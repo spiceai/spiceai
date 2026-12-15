@@ -615,6 +615,13 @@ async fn a_keyed_table_answers_every_filter_as_an_unkeyed_copy_does() -> TestRes
             hour_tags.len()
         );
     }
+    // A window relative to the query's time, after every row, opens no file:
+    // the planner folds `now()` to a literal the key range reads.
+    assert_eq!(
+        ids_and_files_where_in(&unrestricted, MIXED, "ts >= now() - INTERVAL '1 hour'").await?,
+        (Vec::new(), 0),
+        "the last hour opens no file of 2026-11-01"
+    );
     Ok(())
 }
 

@@ -347,62 +347,34 @@ pub(crate) struct FilePartitionTags(pub(crate) Arc<[String]>);
 /// A listing's files grouped by the tags their manifest entries record, so a
 /// scan tests each distinct key once and visits only the files of the keys its
 /// filters allow.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub(crate) struct TaggedListing {
-    /// The positions in the listing of the files of each tag set. Shared with
-    /// the index this one extends, except for the groups the extension touched.
-    groups: HashMap<Arc<[String]>, Arc<Vec<usize>>>,
+    /// The positions in the listing of the files of each tag set.
+    groups: HashMap<Arc<[String]>, Vec<usize>>,
     /// The positions of the files without tags, which every scan visits.
-    untagged: Arc<Vec<usize>>,
+    untagged: Vec<usize>,
 }
 
 impl TaggedListing {
-    pub(crate) fn new(files: &im::Vector<PartitionedFile>) -> Self {
+    pub(crate) fn new(files: &[PartitionedFile]) -> Self {
         let mut index = Self::default();
-        index.add(files, 0, false);
-        index
-    }
-
-    /// The index of `files`, a listing whose files before `from` are, in order,
-    /// the files this indexes: those groups are shared, and only the groups of
-    /// the files from `from` on are copied. `None` when a file from `from` on
-    /// is at a location another file of its group has, so the listing names it
-    /// twice.
-    pub(crate) fn extended(
-        &self,
-        files: &im::Vector<PartitionedFile>,
-        from: usize,
-    ) -> Option<Self> {
-        let mut index = self.clone();
-        index.add(files, from, true).then_some(index)
-    }
-
-    /// Adds `files` from `from` on to their groups; with `distinct`, false when
-    /// one is at a location a file already in its group has.
-    fn add(&mut self, files: &im::Vector<PartitionedFile>, from: usize, distinct: bool) -> bool {
-        for position in from..files.len() {
-            let file = &files[position];
-            let group = match file.extensions.get::<FilePartitionTags>() {
-                Some(tags) => self.groups.entry(Arc::clone(&tags.0)).or_default(),
-                None => &mut self.untagged,
-            };
-            let location = &file.object_meta.location;
-            if distinct
-                && group
-                    .iter()
-                    .any(|&earlier| files[earlier].object_meta.location == *location)
-            {
-                return false;
+        for (position, file) in files.iter().enumerate() {
+            match file.extensions.get::<FilePartitionTags>() {
+                Some(tags) => index
+                    .groups
+                    .entry(Arc::clone(&tags.0))
+                    .or_default()
+                    .push(position),
+                None => index.untagged.push(position),
             }
-            Arc::make_mut(group).push(position);
         }
-        true
+        index
     }
 
     /// The positions, in listing order, of the files whose tags `filter` does
     /// not exclude, and the number of files it excludes.
     pub(crate) fn candidates(&self, filter: &TagFilter) -> (Vec<usize>, usize) {
-        let mut positions = self.untagged.as_ref().clone();
+        let mut positions = self.untagged.clone();
         let mut excluded = 0;
         for (tags, files) in &self.groups {
             if filter.excludes(tags) {
@@ -1272,15 +1244,10 @@ mod tests {
         file
     }
 
-    /// The positions of the files `filter` lets a scan visit.
-    fn visited(index: &TaggedListing, filter: &TagFilter) -> Vec<usize> {
-        index.candidates(filter).0
-    }
-
-    /// An index extended by files it does not name copies only the groups they
-    /// join, and visits what an index built from scratch visits.
+    /// The index visits, in listing order, the untagged files and the files of
+    /// the keys a filter allows, and counts the files of the other keys.
     #[test]
-    fn an_extended_index_shares_the_groups_no_new_file_joins() {
+    fn an_index_visits_the_files_of_the_keys_a_filter_allows() {
         let key = tenant_hour_trunc(Some("UTC"));
         let [h3, h4, h5] = [3, 4, 5].map(|hour| hour_tags(Some(hour)));
         let file = |name: &str, tags: &[String]| {
@@ -1289,64 +1256,21 @@ mod tests {
                 Some(&tags.iter().map(String::as_str).collect::<Vec<_>>()),
             )
         };
-        let first = im::vector![file("a", &h3), file("b", &h4), file("c", &h3)];
-        let index = TaggedListing::new(&first);
-        let mut grown = first.clone();
-        grown.extend([file("d", &h4), file("e", &h5), tagged_file("f", None)]);
-        let extended = index
-            .extended(&grown, first.len())
-            .expect("no file is named twice");
-
-        let h3_key: Arc<[String]> = h3.into();
-        assert!(
-            Arc::ptr_eq(&index.groups[&h3_key], &extended.groups[&h3_key]),
-            "hour 3 gained no file"
-        );
+        let files = [
+            file("a", &h3),
+            file("b", &h4),
+            file("c", &h3),
+            file("d", &h4),
+            file("e", &h5),
+            tagged_file("f", None),
+        ];
         let filter = key
             .tag_filter(&[col("ts").gt_eq(at(4, 0))])
             .expect("a range");
-        assert_eq!(visited(&extended, &filter), [1, 3, 4, 5]);
         assert_eq!(
-            visited(&extended, &filter),
-            visited(&TaggedListing::new(&grown), &filter),
-            "an index built from scratch"
-        );
-        assert_eq!(
-            visited(&index, &filter),
-            [1],
-            "the extended index is unchanged"
-        );
-    }
-
-    /// A listing that would name a file twice is not indexed by extension.
-    #[test]
-    fn an_index_is_not_extended_by_a_file_it_names() {
-        let tags = hour_tags(Some(3));
-        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-        let first = im::vector![tagged_file("a", Some(&tags)), tagged_file("b", None)];
-        let index = TaggedListing::new(&first);
-        for (added, why) in [
-            (
-                vec![tagged_file("a", Some(&tags))],
-                "a tagged file the listing names",
-            ),
-            (
-                vec![tagged_file("b", None)],
-                "an untagged file the listing names",
-            ),
-            (
-                vec![tagged_file("c", Some(&tags)), tagged_file("c", Some(&tags))],
-                "a file added twice",
-            ),
-        ] {
-            let mut grown = first.clone();
-            grown.extend(added);
-            assert!(index.extended(&grown, first.len()).is_none(), "{why}");
-        }
-        let twice = im::vector![tagged_file("c", Some(&tags)), tagged_file("c", Some(&tags))];
-        assert!(
-            TaggedListing::default().extended(&twice, 0).is_none(),
-            "a file added twice to an empty listing"
+            TaggedListing::new(&files).candidates(&filter),
+            (vec![1, 3, 4, 5], 2),
+            "hours 4 and 5 and the untagged file; hour 3's two files excluded"
         );
     }
 

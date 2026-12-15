@@ -1432,17 +1432,13 @@ struct SnapshotScanListingRequest<'a> {
     captured_files: Option<&'a CapturedSnapshotFiles>,
 }
 
-/// A snapshot's data files. A clone shares the entries, so a listing a publish
-/// extends shares every file it keeps with the listing it extends.
-pub(crate) type ListingFiles = im::Vector<PartitionedFile>;
-
 /// The unpruned warm file set captured with a scan's inline and deletion views.
 /// Listing generations belong to this capture, never to a later live directory.
 #[derive(Clone)]
 pub(crate) struct CapturedSnapshotFiles {
     dir_generation: u64,
     listing_epoch: u64,
-    files: ListingFiles,
+    files: Arc<Vec<PartitionedFile>>,
     /// The position deletes as they stood when `files` was captured, which a
     /// scan of these files applies instead of the live cache: a compaction that
     /// commits after the capture clears that cache while the scan still reads
@@ -1467,7 +1463,7 @@ impl CapturedSnapshotFiles {
     fn new(
         dir_generation: u64,
         listing_epoch: u64,
-        files: ListingFiles,
+        files: Arc<Vec<PartitionedFile>>,
         positions: Arc<PositionBitmap>,
     ) -> Self {
         Self {
@@ -1486,7 +1482,7 @@ impl CapturedSnapshotFiles {
     fn subset(
         dir_generation: u64,
         listing_epoch: u64,
-        files: ListingFiles,
+        files: Arc<Vec<PartitionedFile>>,
         positions: Arc<PositionBitmap>,
     ) -> Self {
         Self {
@@ -1501,7 +1497,7 @@ impl CapturedSnapshotFiles {
         Self::subset(
             self.dir_generation,
             self.listing_epoch,
-            files.into(),
+            Arc::new(files),
             Arc::clone(&self.positions),
         )
     }
@@ -1533,7 +1529,7 @@ impl CapturedSnapshotFiles {
         Self::subset(
             self.dir_generation,
             self.listing_epoch,
-            staged.into(),
+            Arc::new(staged),
             positions,
         )
     }
@@ -1543,7 +1539,7 @@ impl CapturedSnapshotFiles {
 /// `statistics_schema`.
 struct SnapshotFilesWithStatistics {
     statistics_schema: SchemaRef,
-    files: ListingFiles,
+    files: Arc<Vec<PartitionedFile>>,
 }
 
 /// Why a shared statistics listing was not stored in its capture's cell.
@@ -1553,7 +1549,7 @@ enum SharedListingError {
     /// The table's file set or statistics were invalidated while the listing was
     /// built. The listing still answers the scan that built it, as a build that
     /// was never shared does, but it is not stored for scans that start later.
-    Invalidated(ListingFiles),
+    Invalidated(Arc<Vec<PartitionedFile>>),
 }
 
 /// The live state one sweep reads, owned so it can cross into `spawn_blocking`.
@@ -2287,21 +2283,6 @@ struct ColdTierBranch {
     max_sequence_column: Option<usize>,
 }
 
-/// Whether persisted statistics answer a scan as a footer read would.
-///
-/// A blob written before NaN was accounted for has its float bounds ignored;
-/// re-inferring from the footer restores them. A blob written before per-column
-/// byte sizes were persisted carries none, so serving it would report a
-/// different size for the file than the footer does and leave `JoinSelection`
-/// picking a build side by which source happened to answer; re-inferring
-/// rewrites the blob with the sizes in it. A file whose footer carries no
-/// statistics at all re-infers on first touch in each process and is then held
-/// by the scan statistics cache.
-fn restored_statistics_serve_scans(restored: &crate::stats::RestoredStatistics) -> bool {
-    restored.accounts_for_nan
-        && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
-}
-
 /// `statistics` of the file `object` adjusted for the rows `format` hides, as
 /// its `infer_stats` adjusts a footer's. A format other than Vortex hides none.
 fn adjust_file_statistics_for_deletions(
@@ -2873,25 +2854,13 @@ struct CachedSnapshotListing {
     snapshot_id: String,
     dir_generation: u64,
     listing_epoch: u64,
-    files: ListingFiles,
+    files: Arc<Vec<PartitionedFile>>,
     /// Captured file set these statistics enrich, when built for a scan view.
     /// A query may reuse the enrichment only for that same immutable file set.
-    source_files: Option<ListingFiles>,
-    /// The position deletes `files`' statistics were adjusted for. A rebuild
-    /// of the snapshot's listing under the same ones takes each file it still
-    /// lists from here instead of collecting its statistics again.
-    positions: Arc<PositionBitmap>,
+    source_files: Option<Arc<Vec<PartitionedFile>>>,
     /// The tag index of `files` for a table with a partition key, built by the
     /// first scan that prunes by the key.
     tagged: std::sync::OnceLock<super::partition_key::TaggedListing>,
-}
-
-/// Manifest rows committed into `snapshot_id` while the listing cache was at
-/// `listing_epoch`, not yet published.
-struct CommittedSnapshotRows {
-    snapshot_id: String,
-    listing_epoch: u64,
-    rows: Vec<SnapshotFile>,
 }
 
 impl ScanViewCache {
@@ -3277,10 +3246,6 @@ pub struct CayenneTableProvider {
     /// serve a short list. A hit skips object-store LIST and per-file
     /// footer/catalog fetches; the query still prunes with its own predicate.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
-    /// The manifest rows committed into the current snapshot since its last
-    /// publish ([`Self::record_files_in_current_snapshot`]), which the publish
-    /// adds to the cached listing ([`Self::carry_cached_snapshot_listing`]).
-    committed_current_snapshot_rows: Arc<ParkingMutex<Option<CommittedSnapshotRows>>>,
     /// Triggered seq-prefix bakes skipped in a row because another table's bake
     /// held the process-wide bake slot (see
     /// [`Self::bake_seq_prefix_protected_snapshots_on_trigger`]). Shared across
@@ -8602,7 +8567,7 @@ fn file_name_of(path: &str) -> &str {
 
 /// Whether every position deletion vector in `positions` names one of `files`, by the
 /// key a scan of them looks it up under.
-fn position_deletes_all_picked(positions: &PositionBitmap, files: &ListingFiles) -> bool {
+fn position_deletes_all_picked(positions: &PositionBitmap, files: &[PartitionedFile]) -> bool {
     if positions.is_empty() {
         return true;
     }
@@ -12944,40 +12909,10 @@ impl CayenneTableProvider {
             return Ok(());
         }
         let rows = self.manifest_rows_of(snapshot_id, files).await?;
-        let carries_listing = self.partition_key.is_some() && self.records_file_statistics();
-        if let Err(source) = self
-            .catalog
+        self.catalog
             .upsert_current_snapshot_files(&self.table_metadata.table_id, snapshot_id, &rows)
             .await
-        {
-            if carries_listing {
-                // The commit may have landed with no publish to carry its
-                // files, so the next scan lists the manifest instead.
-                self.drop_cached_snapshot_listing();
-            }
-            return Err(self.current_snapshot_commit_error(source));
-        }
-        if carries_listing {
-            // Every caller holds the listing fence, so no epoch change interleaves.
-            let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
-            let mut committed = self.committed_current_snapshot_rows.lock();
-            match committed.as_mut() {
-                Some(pending)
-                    if pending.snapshot_id == snapshot_id
-                        && pending.listing_epoch == listing_epoch =>
-                {
-                    pending.rows.extend(rows);
-                }
-                _ => {
-                    *committed = Some(CommittedSnapshotRows {
-                        snapshot_id: snapshot_id.to_string(),
-                        listing_epoch,
-                        rows,
-                    });
-                }
-            }
-        }
-        Ok(())
+            .map_err(|source| self.current_snapshot_commit_error(source))
     }
 
     /// The error of a commit into the current snapshot that the catalog
@@ -16601,7 +16536,6 @@ impl CayenneTableProvider {
             stored_dictionaries: Arc::default(),
             file_dictionary_columns: Arc::default(),
             cached_snapshot_listing: Arc::new(ArcSwapOption::empty()),
-            committed_current_snapshot_rows: Arc::new(ParkingMutex::new(None)),
             bake_slot_skips: Arc::new(AtomicUsize::new(0)),
             listing_cache_epoch: Arc::new(AtomicU64::new(0)),
             table_statistics: Arc::new(RwLock::new(CachedTableStatistics {
@@ -19443,7 +19377,6 @@ impl CayenneTableProvider {
             stored_dictionaries: Arc::clone(&self.stored_dictionaries),
             file_dictionary_columns: Arc::clone(&self.file_dictionary_columns),
             cached_snapshot_listing: Arc::clone(&self.cached_snapshot_listing),
-            committed_current_snapshot_rows: Arc::clone(&self.committed_current_snapshot_rows),
             bake_slot_skips: Arc::clone(&self.bake_slot_skips),
             listing_cache_epoch: Arc::clone(&self.listing_cache_epoch),
             table_statistics: Arc::clone(&self.table_statistics),
@@ -30548,7 +30481,7 @@ impl CayenneTableProvider {
             CapturedSnapshotFiles::subset(
                 self.current_dir_generation.load(Ordering::Acquire),
                 self.listing_cache_epoch.load(Ordering::Acquire),
-                files.into(),
+                Arc::new(files),
                 self.pk_deletion_strategy.position_cache().load_full(),
             ),
             unpicked_rows,
@@ -30594,7 +30527,7 @@ impl CayenneTableProvider {
         Ok(Some(CapturedSnapshotFiles::subset(
             dir_generation,
             listing_epoch,
-            files.into(),
+            Arc::new(files),
             positions,
         )))
     }
@@ -30624,7 +30557,7 @@ impl CayenneTableProvider {
                     "staging snapshot '{staging_snapshot_id}' lacks a data file the compaction linked into it"
                 ),
             })?;
-        Ok(staged.files.into_iter().collect())
+        Ok(Arc::unwrap_or_clone(staged.files))
     }
 
     /// Remove a failed subset rewrite's output snapshot and, when it staged its
@@ -40603,7 +40536,7 @@ impl CayenneTableProvider {
             };
             let mut rewrite: Vec<PartitionedFile> = Vec::new();
             let (mut rewrite_names, mut keep_names) = (Vec::new(), Vec::new());
-            for file in &captured.files {
+            for file in captured.files.iter() {
                 let name = file.object_meta.location.filename()?.to_string();
                 // A small file is rewritten whatever it holds (see
                 // `BAKE_LINK_MIN_FILE_BYTES`), so it needs no check.
@@ -44338,7 +44271,7 @@ impl CayenneTableProvider {
         // the caller holds `listing_fence.write()`, so a rewrite re-reading it
         // under its own commit fence observes every publish that landed during
         // its off-fence re-encode. See [`Self::current_dir_generation`].
-        let previous_generation = self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
+        self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
 
         // Fence-held chokepoint where appended files become scan-visible — advance the
         // scan-input version (the delta-apply publish path that does not go through
@@ -44379,13 +44312,6 @@ impl CayenneTableProvider {
         if !applied_delta {
             Self::invalidate_list_files_cache(self.context.runtime_env(), &snapshot_dir_url);
         }
-        let committed = self.committed_current_snapshot_rows.lock().take();
-        self.carry_cached_snapshot_listing(
-            previous_generation,
-            &current_snapshot,
-            &snapshot_dir_url,
-            committed,
-        );
 
         telemetry::cayenne::track_list_files_cache_publish(
             applied_delta,
@@ -44400,84 +44326,6 @@ impl CayenneTableProvider {
             mode = if applied_delta { "delta" } else { "evict" },
             "Published current snapshot file changes"
         );
-    }
-
-    /// Carries a keyed table's cached listing of `snapshot_id` at
-    /// `previous_generation` over to the generation a publish just advanced to,
-    /// with the files of `committed` added, and its tag index with it: the next
-    /// scan then neither reads the manifest again nor revisits the files it
-    /// already listed, and the index copies only the groups the files join.
-    ///
-    /// Called by that publish under the held listing fence, so no capture sees
-    /// the generation without the listing. Shares the listing's entries, and
-    /// reads and decodes only the added files'. Leaves the listing to be rebuilt by
-    /// the next scan unless the rows were committed under the listing's epoch,
-    /// the position deletes are the ones its statistics were adjusted for,
-    /// every added file's statistics are recorded with it, and no added file is
-    /// one the listing names: the rows are then exactly what the publish added.
-    fn carry_cached_snapshot_listing(
-        &self,
-        previous_generation: u64,
-        snapshot_id: &str,
-        snapshot_dir_url: &str,
-        committed: Option<CommittedSnapshotRows>,
-    ) {
-        let Some(committed) = committed else {
-            return;
-        };
-        if self.partition_key.is_none() || !self.records_file_statistics() {
-            return;
-        }
-        let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
-        let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let schema = self.table_schema();
-        let Some(previous) = self.cached_snapshot_listing.load_full().filter(|previous| {
-            previous.snapshot_id == snapshot_id
-                && previous.dir_generation == previous_generation
-                && previous.listing_epoch == listing_epoch
-                && Arc::ptr_eq(&previous.positions, &positions)
-                && previous.statistics_schema == schema
-        }) else {
-            return;
-        };
-        if committed.snapshot_id != snapshot_id || committed.listing_epoch != listing_epoch {
-            return;
-        }
-        let Ok(table_url) = ListingTableUrl::parse(snapshot_dir_url) else {
-            return;
-        };
-        let format: Arc<dyn FileFormat> =
-            Arc::new(self.context.file_format().with_access_plan_provider(
-                Self::position_deletion_plans(&self.pk_deletion_strategy),
-            ));
-        let added = Self::manifest_files_as_partitioned_files(table_url.prefix(), committed.rows);
-        let mut files = previous.files.clone();
-        for file in added {
-            let Some(statistics) =
-                self.recorded_scan_file_statistics(format.as_ref(), &file, &schema)
-            else {
-                return;
-            };
-            files.push_back(file.with_statistics(statistics));
-        }
-        let Some(index) = previous
-            .tagged
-            .get_or_init(|| super::partition_key::TaggedListing::new(&previous.files))
-            .extended(&files, previous.files.len())
-        else {
-            return;
-        };
-        self.cached_snapshot_listing
-            .store(Some(Arc::new(CachedSnapshotListing {
-                statistics_schema: Arc::clone(&previous.statistics_schema),
-                snapshot_id: previous.snapshot_id.clone(),
-                dir_generation: previous_generation + 1,
-                listing_epoch,
-                files,
-                source_files: None,
-                positions,
-                tagged: std::sync::OnceLock::from(index),
-            })));
     }
 
     /// Merge `additions` onto the cached list-files entry for
@@ -47491,7 +47339,7 @@ impl CayenneTableProvider {
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
         {
-            cached.files.clone()
+            Arc::clone(&cached.files)
         } else {
             let ctx = self.create_session_context();
             self.list_snapshot_dir_files(&ctx.state(), snapshot_id)
@@ -47555,7 +47403,7 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         snapshot_id: &str,
-    ) -> datafusion_common::Result<ListingFiles> {
+    ) -> datafusion_common::Result<Arc<Vec<PartitionedFile>>> {
         let table_url = ListingTableUrl::parse(Self::snapshot_dir_url(
             self.data_root(),
             &self.table_metadata.table_id,
@@ -47579,12 +47427,12 @@ impl CayenneTableProvider {
             captured_files: None,
         };
         let store = state.runtime_env().object_store(&table_url)?;
-        let files: Vec<PartitionedFile> = self
-            .snapshot_file_list(&request, &store)
-            .await?
-            .try_collect()
-            .await?;
-        Ok(files.into())
+        Ok(Arc::new(
+            self.snapshot_file_list(&request, &store)
+                .await?
+                .try_collect()
+                .await?,
+        ))
     }
 
     /// Resolve the cold-tier manifest that belongs to `snapshot_id`, for a caller
@@ -55976,11 +55824,11 @@ impl CayenneTableProvider {
     /// listing when `files` is that listing, building it on first use.
     fn files_with_allowed_keys(
         &self,
-        files: &ListingFiles,
+        files: &Arc<Vec<PartitionedFile>>,
         filter: &super::partition_key::TagFilter,
     ) -> (Vec<usize>, usize) {
         if let Some(cached) = self.cached_snapshot_listing.load_full()
-            && cached.files.ptr_eq(files)
+            && Arc::ptr_eq(&cached.files, files)
         {
             return cached
                 .tagged
@@ -56040,11 +55888,13 @@ impl CayenneTableProvider {
         // pruning of the files the key leaves.
         let candidates = tag_filter.as_ref().map(|tag_filter| {
             let (candidates, excluded) = self.files_with_allowed_keys(&unpruned, tag_filter);
-            tracing::debug!(
-                table = %table_name,
-                excluded,
-                "Pruned Vortex files at listing time via their partition key"
-            );
+            if excluded > 0 {
+                tracing::debug!(
+                    table = %table_name,
+                    excluded,
+                    "Pruned Vortex files at listing time via their partition key"
+                );
+            }
             candidates
         });
         let visited: Box<dyn Iterator<Item = &PartitionedFile>> = match &candidates {
@@ -56177,7 +56027,7 @@ impl CayenneTableProvider {
         request: &SnapshotScanListingRequest<'_>,
         collect_stats: bool,
         dir_generation: u64,
-    ) -> datafusion_common::Result<ListingFiles> {
+    ) -> datafusion_common::Result<Arc<Vec<PartitionedFile>>> {
         if collect_stats
             && let Some(captured) = request.captured_files
             && self.captured_files_are_current(captured)
@@ -56205,7 +56055,7 @@ impl CayenneTableProvider {
                 .await;
             match shared {
                 Ok(shared) if shared.statistics_schema == request.file_statistics_schema => {
-                    return Ok(shared.files.clone());
+                    return Ok(Arc::clone(&shared.files));
                 }
                 // Statistics for another schema; build this scan's own below.
                 Ok(_) => {}
@@ -56243,7 +56093,7 @@ impl CayenneTableProvider {
         request: &SnapshotScanListingRequest<'_>,
         collect_stats: bool,
         dir_generation: u64,
-    ) -> datafusion_common::Result<(ListingFiles, bool)> {
+    ) -> datafusion_common::Result<(Arc<Vec<PartitionedFile>>, bool)> {
         let listing_epoch = request.captured_files.map_or_else(
             || self.listing_cache_epoch.load(Ordering::Acquire),
             |files| files.listing_epoch,
@@ -56255,14 +56105,14 @@ impl CayenneTableProvider {
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
             && request.captured_files.is_none_or(|captured| {
-                captured.files.ptr_eq(&cached.files)
+                Arc::ptr_eq(&captured.files, &cached.files)
                     || cached
                         .source_files
                         .as_ref()
-                        .is_some_and(|source| captured.files.ptr_eq(source))
+                        .is_some_and(|source| Arc::ptr_eq(&captured.files, source))
             })
         {
-            return Ok((cached.files.clone(), true));
+            return Ok((Arc::clone(&cached.files), true));
         }
 
         #[cfg(test)]
@@ -56284,35 +56134,12 @@ impl CayenneTableProvider {
                 .meta_fetch_concurrency,
         );
 
-        let live_positions = self.pk_deletion_strategy.position_cache().load_full();
-        let publishes_statistics = request
-            .captured_files
-            .is_none_or(|captured| Arc::ptr_eq(&captured.positions, &live_positions));
-        // The snapshot's previous listing, when its statistics still describe
-        // the files it shares with this one: same snapshot, schema and position
-        // deletes, and no drop of the listing since (which every change to a
-        // file's statistics makes). A file is the same when its object metadata
-        // is: data files are immutable.
-        let previous = if collect_stats && publishes_statistics {
-            self.cached_snapshot_listing.load_full().filter(|previous| {
-                previous.snapshot_id == request.snapshot_id
-                    && previous.listing_epoch == listing_epoch
-                    && previous.statistics_schema == request.file_statistics_schema
-                    && Arc::ptr_eq(&previous.positions, &live_positions)
-            })
-        } else {
-            None
-        };
-        let previous_files: HashMap<&ObjectStorePath, &PartitionedFile> = previous
-            .as_ref()
-            .map(|previous| {
-                previous
-                    .files
-                    .iter()
-                    .map(|file| (&file.object_meta.location, file))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let publishes_statistics = request.captured_files.is_none_or(|captured| {
+            Arc::ptr_eq(
+                &captured.positions,
+                &self.pk_deletion_strategy.position_cache().load(),
+            )
+        });
         let file_list: futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>> =
             if let Some(captured) = request.captured_files {
                 stream::iter(captured.files.iter().cloned().map(Ok)).boxed()
@@ -56323,13 +56150,6 @@ impl CayenneTableProvider {
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
-                if let Some(statistics) = previous_files
-                    .get(&part_file.object_meta.location)
-                    .filter(|previous| previous.object_meta == part_file.object_meta)
-                    .and_then(|previous| previous.statistics.as_ref())
-                {
-                    return Ok(part_file.with_statistics(Arc::clone(statistics)));
-                }
                 let statistics = if collect_stats && publishes_statistics {
                     self.collect_scan_file_statistics(
                         request.state,
@@ -56363,7 +56183,7 @@ impl CayenneTableProvider {
 
         let (file_group, truncated) =
             Self::collect_scan_files_with_limit(files, None, collect_stats).await?;
-        let files = ListingFiles::from(file_group.into_inner());
+        let files = Arc::new(file_group.into_inner());
         #[cfg(test)]
         if collect_stats {
             self.test_listing.builds.fetch_add(1, Ordering::Relaxed);
@@ -56385,11 +56205,10 @@ impl CayenneTableProvider {
                             snapshot_id: request.snapshot_id.to_string(),
                             dir_generation,
                             listing_epoch,
-                            files: files.clone(),
+                            files: Arc::clone(&files),
                             source_files: request
                                 .captured_files
-                                .map(|captured| captured.files.clone()),
-                            positions: Arc::clone(&live_positions),
+                                .map(|captured| Arc::clone(&captured.files)),
                             tagged: std::sync::OnceLock::new(),
                         })));
                 }
@@ -56541,7 +56360,21 @@ impl CayenneTableProvider {
             if written_since_open || table_schema.as_ref() != self.table_schema().as_ref() {
                 None
             } else if recorded_with_files {
-                self.restore_recorded_file_statistics(part_file, table_schema)
+                part_file
+                    .extensions
+                    .get::<RecordedFileStatistics>()
+                    .filter(|recorded| {
+                        let live = self.table_schema.load();
+                        live.schema.as_ref() == table_schema.as_ref()
+                            && live.identity == Some(recorded.schema)
+                    })
+                    .and_then(|recorded| {
+                        crate::stats::restore_persisted_statistics(
+                            &recorded.blob,
+                            table_schema,
+                            recorded.rows,
+                        )
+                    })
             } else {
                 self.catalog
                     .get_snapshot_file_statistics(
@@ -56564,7 +56397,19 @@ impl CayenneTableProvider {
                         )
                     })
             };
-        if let Some(restored) = restored.filter(restored_statistics_serve_scans) {
+        if let Some(restored) = restored
+            // A blob written before NaN was accounted for has its float bounds
+            // ignored; re-inferring from the footer restores them.
+            && restored.accounts_for_nan
+            // A blob written before per-column byte sizes were persisted carries none,
+            // so serving it would report a different size for this file than the footer
+            // does and leave `JoinSelection` picking a build side by which source
+            // happened to answer. Treat it as stale and re-infer from the footer below,
+            // which rewrites the blob with the sizes in it. A file whose footer carries
+            // no statistics at all re-infers on first touch in each process and is then
+            // held by `scan_file_statistics`.
+            && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
+        {
             self.scan_file_statistics_flights.record_persisted_hit();
             // A writer records its file's statistics with no deletion applied, so
             // they are adjusted here as a footer read's are; a row a scan
@@ -56638,56 +56483,6 @@ impl CayenneTableProvider {
 
         self.publish_scan_file_statistics(request, &statistics);
         Ok(statistics)
-    }
-
-    /// The statistics recorded with `part_file`'s manifest entry, decoded against
-    /// `table_schema`, when they were recorded under the live schema and it is
-    /// `table_schema`.
-    fn restore_recorded_file_statistics(
-        &self,
-        part_file: &PartitionedFile,
-        table_schema: &SchemaRef,
-    ) -> Option<crate::stats::RestoredStatistics> {
-        part_file
-            .extensions
-            .get::<RecordedFileStatistics>()
-            .filter(|recorded| {
-                let live = self.table_schema.load();
-                live.schema.as_ref() == table_schema.as_ref()
-                    && live.identity == Some(recorded.schema)
-            })
-            .and_then(|recorded| {
-                crate::stats::restore_persisted_statistics(
-                    &recorded.blob,
-                    table_schema,
-                    recorded.rows,
-                )
-            })
-    }
-
-    /// The statistics [`Self::collect_scan_file_statistics`] gives `part_file`
-    /// from those its manifest entry records, without I/O; `None` when it would
-    /// read them elsewhere.
-    fn recorded_scan_file_statistics(
-        &self,
-        format: &dyn FileFormat,
-        part_file: &PartitionedFile,
-        table_schema: &SchemaRef,
-    ) -> Option<Arc<Statistics>> {
-        if !self.records_file_statistics()
-            || part_file.object_meta.last_modified >= self.opened_at
-            || table_schema.as_ref() != self.table_schema().as_ref()
-        {
-            return None;
-        }
-        let restored = self
-            .restore_recorded_file_statistics(part_file, table_schema)
-            .filter(restored_statistics_serve_scans)?;
-        Some(Arc::new(adjust_file_statistics_for_deletions(
-            format,
-            &part_file.object_meta,
-            Arc::unwrap_or_clone(restored.statistics),
-        )))
     }
 
     /// The columns the file whose statistics `request` collects stores as
@@ -79122,7 +78917,7 @@ mod tests {
     }
 
     /// The listing with statistics `view`'s scans share, if one was built.
-    fn shared_listing(view: &ScanView) -> Option<&ListingFiles> {
+    fn shared_listing(view: &ScanView) -> Option<&Arc<Vec<PartitionedFile>>> {
         view.raw
             .warm_files
             .with_statistics
@@ -79131,7 +78926,7 @@ mod tests {
     }
 
     /// Every file a listing returned lies in `snapshot_id`'s directory.
-    fn assert_listing_in_snapshot(files: &ListingFiles, snapshot_id: &str) {
+    fn assert_listing_in_snapshot(files: &[PartitionedFile], snapshot_id: &str) {
         assert!(!files.is_empty(), "the snapshot has files");
         for file in files {
             assert!(
@@ -79502,9 +79297,7 @@ mod tests {
         overwrite_ids(&ctx, &provider, 1_000, 1).await;
         assert_eq!(lookup_value(&provider, &ctx, 7).await, vec![71]);
         let before = latest_scan_view(&provider);
-        let listed = shared_listing(&before)
-            .expect("the snapshot was listed")
-            .clone();
+        let listed = Arc::clone(shared_listing(&before).expect("the snapshot was listed"));
         let builds = snapshot_listing_builds(&provider);
 
         insert_batch_with_context(
@@ -79534,7 +79327,7 @@ mod tests {
         );
         let reused = shared_listing(&after).expect("the new view's scans listed its files");
         assert!(
-            reused.ptr_eq(&listed),
+            Arc::ptr_eq(reused, &listed),
             "the new view must reuse the snapshot's listing"
         );
         assert_eq!(
@@ -109409,7 +109202,6 @@ mod tests {
     }
 
     mod final_key_append_compaction;
-    mod keyed_listing_carry;
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;

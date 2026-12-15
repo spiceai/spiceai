@@ -647,7 +647,7 @@ async fn a_bake_input_files_row_count_comes_exact_from_its_footer() {
             .capture_snapshot_files_under_fence(id)
             .await
             .expect("capture");
-        for file in &captured.files {
+        for file in captured.files.iter() {
             let footer = t
                 .provider
                 .bake_file_row_count(&state, id, file)
@@ -693,12 +693,14 @@ async fn a_bake_rewrites_small_files_it_could_keep() {
     write_checkpoints(&t, &mut model, 0..6).await;
     let mut largest: u64 = 0;
     for id in t.provider.protected_snapshots.load().keys() {
-        let captured = t
+        for file in t
             .provider
             .capture_snapshot_files_under_fence(id)
             .await
-            .expect("capture");
-        for file in &captured.files {
+            .expect("capture")
+            .files
+            .iter()
+        {
             largest = largest.max(file.object_meta.size);
         }
     }
