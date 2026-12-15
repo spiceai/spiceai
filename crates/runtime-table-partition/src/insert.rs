@@ -44,6 +44,7 @@ use futures::stream::StreamExt;
 use parking_lot::Mutex;
 use std::fmt;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::Partition;
 use crate::creator::PartitionCreator;
@@ -200,10 +201,8 @@ impl ExecutionPlan for PartitionerExec {
                 let mut incoming_stream = execute_stream(input, task_ctx)?;
 
                 let mut row_count = 0;
-                let mut partition_senders = HashMap::<String, Sender<PartitionInput>>::new();
-                // Dropping the set, when this write fails or is cancelled, aborts every
-                // partition's write; an input that closes without `End` fails it too.
-                let mut handles = tokio::task::JoinSet::new();
+                let mut partition_senders = HashMap::<String, Sender<RecordBatch>>::new();
+                let mut handles = Vec::new();
 
                 while let Some(batch) = incoming_stream.next().await {
                     let batch = batch?;
@@ -247,7 +246,7 @@ impl ExecutionPlan for PartitionerExec {
                             let state = ctx.state();
                             let context = Arc::clone(&context);
                             let exec = PartitionInputExec::new(rx, Arc::clone(&schema));
-                            handles.spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 let plan = new_provider
                                     .insert_into(&state, Arc::new(exec), insert_op)
                                     .await?;
@@ -260,12 +259,14 @@ impl ExecutionPlan for PartitionerExec {
                                 Result::<(), DataFusionError>::Ok(())
                             });
 
+                            handles.push(handle);
+
                             tx
                         };
 
                         row_count += batch.num_rows();
 
-                        tx.send(PartitionInput::Batch(batch)).await.map_err(|_| {
+                        tx.send(batch).await.map_err(|_| {
                             DataFusionError::Execution(
                                 "failed to send a RecordBatch to a partition".into(),
                             )
@@ -286,17 +287,12 @@ impl ExecutionPlan for PartitionerExec {
                         .map(|(_, partition)| Arc::clone(&partition.table_provider))
                         .collect();
                     for provider in unreached {
-                        // An input that ends at once.
-                        let (tx, rx) = channel(1);
-                        tx.send(PartitionInput::End).await.map_err(|_| {
-                            DataFusionError::Execution(
-                                "failed to end a partition's input".into(),
-                            )
-                        })?;
+                        // Closing the only sender ends the partition's input at once.
+                        let (_, rx) = channel(1);
                         let state = ctx.state();
                         let context = Arc::clone(&context);
                         let exec = PartitionInputExec::new(rx, Arc::clone(&schema));
-                        handles.spawn(async move {
+                        handles.push(tokio::spawn(async move {
                             let plan = provider
                                 .insert_into(&state, Arc::new(exec), InsertOp::Overwrite)
                                 .await?;
@@ -305,19 +301,16 @@ impl ExecutionPlan for PartitionerExec {
                                 batch?;
                             }
                             Result::<(), DataFusionError>::Ok(())
-                        });
+                        }));
                     }
                 }
 
-                // The input ended: tell each partition, so its write can commit.
-                for tx in partition_senders.into_values() {
-                    tx.send(PartitionInput::End).await.map_err(|_| {
-                        DataFusionError::Execution("failed to end a partition's input".into())
-                    })?;
-                }
+                // Must drop the sending channels so that the receiving streams
+                // can terminate
+                drop(partition_senders);
 
-                while let Some(joined) = handles.join_next().await {
-                    match joined {
+                for handle in handles {
+                    match handle.await {
                         Ok(result) => result.map_err(|e| {
                             DataFusionError::Execution(format!(
                                 "Failed to insert into partition: {e}"
@@ -385,22 +378,14 @@ fn filter_batch_by_indices(
     Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
-/// What a partition's write receives from the partitioned write.
-enum PartitionInput {
-    Batch(RecordBatch),
-    /// The input ended. A channel that closes without it fails the partition's
-    /// write, so a partitioned write that fails or is cancelled publishes nothing.
-    End,
-}
-
 struct PartitionInputExec {
-    rx: Mutex<Option<Receiver<PartitionInput>>>,
+    rx: Mutex<Option<Receiver<RecordBatch>>>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
 impl PartitionInputExec {
-    fn new(rx: Receiver<PartitionInput>, schema: SchemaRef) -> Self {
+    fn new(rx: Receiver<RecordBatch>, schema: SchemaRef) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(1),
@@ -480,20 +465,8 @@ impl ExecutionPlan for PartitionInputExec {
             }
         };
 
-        let batches = futures::stream::unfold(Some(rx), |rx| async move {
-            let mut rx = rx?;
-            match rx.recv().await {
-                Some(PartitionInput::Batch(batch)) => Some((Ok(batch), Some(rx))),
-                Some(PartitionInput::End) => None,
-                None => Some((
-                    Err(DataFusionError::Execution(
-                        "The partitioned write stopped before its input ended, so this partition was not written".to_string(),
-                    )),
-                    None,
-                )),
-            }
-        });
-        let stream = RecordBatchStreamAdapter::new(Arc::clone(&self.schema), batches);
+        let rx_stream = ReceiverStream::new(rx);
+        let stream = RecordBatchStreamAdapter::new(Arc::clone(&self.schema), rx_stream.map(Ok));
         Ok(Box::pin(stream))
     }
 }
