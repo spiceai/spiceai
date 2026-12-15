@@ -138,15 +138,74 @@ pub fn hash_key_128(key: &[u8]) -> u128 {
 /// Returns any I/O error `reader` reports, other than an interrupted read,
 /// which is retried.
 pub fn hash_reader_128(mut reader: impl std::io::Read) -> std::io::Result<u128> {
-    let mut hasher = XxHash3_128::with_seed(HASH_SEED);
+    let mut hasher = StreamingHash128::new();
     let mut buffer = vec![0_u8; 1 << 20];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(hasher.finish_128()),
+            Ok(0) => return Ok(hasher.finish()),
             Ok(read) => hasher.write(&buffer[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Streaming XXH3-128 with the same seed as [`hash_key_128`]: after
+/// [`Self::write`] has been given a sequence of byte slices, [`Self::finish`]
+/// equals `hash_key_128` of their concatenation, and [`Self::len`] is its
+/// length. A writer hashes its output with it as it goes, so the digest of
+/// what it wrote needs no read back.
+pub struct StreamingHash128 {
+    hasher: XxHash3_128,
+    len: u64,
+}
+
+impl StreamingHash128 {
+    /// A hash of no bytes yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hasher: XxHash3_128::with_seed(HASH_SEED),
+            len: 0,
+        }
+    }
+
+    /// Adds `bytes` after every byte written so far.
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.hasher.write(bytes);
+        self.len += bytes.len() as u64;
+    }
+
+    /// The number of bytes written so far.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether no byte has been written.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The digest of every byte written so far.
+    #[must_use]
+    pub fn finish(&self) -> u128 {
+        self.hasher.finish_128()
+    }
+}
+
+impl Default for StreamingHash128 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for StreamingHash128 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingHash128")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
     }
 }
 

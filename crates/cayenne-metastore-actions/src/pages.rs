@@ -487,6 +487,7 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
                 id: id.clone(),
                 partition_key: row.partition_key.clone(),
                 payload: row.raw_payload.to_vec(),
+                encoding: row.encoding,
                 count: row.count,
                 seq: row.seq,
             }))

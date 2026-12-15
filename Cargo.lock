@@ -3658,6 +3658,7 @@ dependencies = [
  "datafusion-functions",
  "datafusion-functions-aggregate",
  "datafusion-functions-aggregate-common",
+ "datafusion-functions-json",
  "datafusion-optimizer-rules",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
@@ -3671,6 +3672,7 @@ dependencies = [
  "hash-index",
  "im",
  "insta",
+ "jiter",
  "key-index",
  "libc",
  "loom",
@@ -3721,6 +3723,7 @@ dependencies = [
  "vortex-scan",
  "vortex-session",
  "write-retry",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -14955,6 +14958,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-logs-decode"
+version = "2.5.0-unstable"
+dependencies = [
+ "criterion 0.7.0",
+ "opentelemetry-proto 0.32.0",
+ "prost 0.14.3",
+ "rayon",
+ "snmalloc-rs",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17948,6 +17962,7 @@ dependencies = [
  "opentelemetry-proto 0.33.1",
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
+ "otlp-logs-decode",
  "package",
  "parking_lot",
  "paste",
@@ -24497,6 +24512,7 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-pruning",
  "futures",
+ "hash-index",
  "insta",
  "itertools 0.14.0",
  "libc",
@@ -24507,6 +24523,7 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "parking_lot",
  "prometheus",
+ "roaring",
  "rstest 0.26.1",
  "tempfile",
  "tokio",
