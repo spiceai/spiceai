@@ -289,6 +289,51 @@ async fn what_the_cache_lacks_is_retried_and_says_how_to_fill_it() {
     }
 }
 
+/// A model with no `files` never loads a drafter as the model, whatever the drafter is called:
+/// `Model-DSpark.gguf`, named as `AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF` names one, is the
+/// repository's first file by path, and the largest that fits when the weights do not.
+#[tokio::test]
+async fn a_model_with_no_files_does_not_load_a_drafter_as_the_model() {
+    crate::require_process_per_test(WHY);
+    let cache = tempfile::tempdir().expect("creates a cache directory");
+    let snapshot = offline_snapshot(cache.path());
+    write_gguf(&snapshot, "Model-DSpark.gguf", "dflash");
+    let small = write_padded(&snapshot, "Model-IQ1_S.gguf", "deepseek41", 4096);
+    let large = write_padded(&snapshot, "Model-IQ2_XS.gguf", "deepseek41", 8192);
+    let load = |budget| download_model(REPO_ID, &[], budget, HubParams::default(), "test");
+
+    for (budget, expected) in [
+        // the first by path that is the model's
+        (Budget::Unmeasured, "Model-IQ1_S.gguf"),
+        (Budget::Split, "Model-IQ1_S.gguf"),
+        (Budget::Free(memory_for(large)), "Model-IQ1_S.gguf"),
+    ] {
+        let downloaded = load(budget)
+            .await
+            .unwrap_or_else(|e| panic!("{budget:?} must load the weights: {e}"));
+        assert_eq!(downloaded.gguf, [expected], "{budget:?}");
+    }
+
+    // a `Q4_K_M` is the default, and does not fit
+    write_padded(&snapshot, "Model-Q4_K_M.gguf", "deepseek41", 16384);
+    let downloaded = load(Budget::Free(memory_for(small)))
+        .await
+        .expect("the smallest quantization fits");
+    assert_eq!(downloaded.gguf, ["Model-IQ1_S.gguf"]);
+
+    // only the drafter fits
+    let error = load(Budget::Free(memory_for(small - 1)))
+        .await
+        .expect_err("no quantization of the model fits")
+        .to_string();
+    assert!(
+        error.contains("none of its GGUF quantizations fits")
+            && error.contains("the smallest, Model-IQ1_S.gguf, is 0.0 GB"),
+        "{error}"
+    );
+    assert!(!error.contains("DSpark"), "{error}");
+}
+
 /// A `DFlash` drafter, which the engine tells by its header, can be named beside the model's
 /// weights under a name that does not say it is one: its header is read before two sets of
 /// weights are refused, and it goes after the weights, which a model opens from. Two sets of
@@ -670,4 +715,22 @@ fn offline_snapshot(cache: &Path) -> PathBuf {
         std::env::set_var("HF_HUB_OFFLINE", "1");
     }
     snapshot
+}
+
+/// Writes a GGUF of `architecture` that is `size` bytes long, and returns that size.
+fn write_padded(snapshot: &Path, name: &str, architecture: &str, size: u64) -> u64 {
+    write_gguf(snapshot, name, architecture);
+    std::fs::File::options()
+        .write(true)
+        .open(snapshot.join(name))
+        .and_then(|file| file.set_len(size))
+        .expect("pads the GGUF");
+    size
+}
+
+/// Memory whose weights budget is exactly `bytes`.
+fn memory_for(bytes: u64) -> u64 {
+    let memory = ((4 << 30) + bytes) * 10 / 9;
+    assert_eq!(gguf_files::weights_budget(memory), bytes);
+    memory
 }

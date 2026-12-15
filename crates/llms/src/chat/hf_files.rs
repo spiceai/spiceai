@@ -303,10 +303,11 @@ async fn resolve_gguf(
         return Ok((gguf, None));
     }
     let names: Vec<&str> = listing.iter().map(|file| file.path.as_str()).collect();
-    let quantizations = gguf_files::quantizations(&listing);
+    let mut quantizations = gguf_files::quantizations(&listing);
     if quantizations.is_empty() || weights(&names).is_some() {
         return Ok((Vec::new(), None));
     }
+    set_drafters_aside(snapshot, &listing, &mut quantizations, budget).await?;
     let chosen = choose_quantization(
         snapshot,
         &listing,
@@ -331,6 +332,43 @@ async fn resolve_gguf(
 /// tells one.
 async fn names_a_drafter(snapshot: &Snapshot, path: &str) -> Result<bool, DownloadError> {
     super::gguf_header::names_a_drafter(|len| snapshot.read_prefix(path, len)).await
+}
+
+/// Takes out of `quantizations` each drafter the choice by `budget` falls on, so that it falls on
+/// the model's weights. A drafter need not be called one ([`gguf_files::is_model_weights`]), and
+/// as the smallest file of its repository it can be what fits when no weights do. Only the
+/// headers of what would be chosen are read.
+async fn set_drafters_aside(
+    snapshot: &Snapshot,
+    listing: &[ListedFile],
+    quantizations: &mut Vec<Quantization>,
+    budget: Budget,
+) -> Result<(), DownloadError> {
+    let mut read = BTreeSet::new();
+    loop {
+        let default = gguf_files::default_quantization(listing, quantizations);
+        let fitting = match budget {
+            // what fits, or the smallest, which the error names when nothing does
+            Budget::Free(memory) => {
+                gguf_files::choose(quantizations, gguf_files::weights_budget(memory))
+                    .map_or_else(|smallest| smallest, Some)
+            }
+            Budget::Unmeasured | Budget::Split => None,
+        };
+        let Some(file) = default
+            .into_iter()
+            .chain(fitting)
+            .filter_map(|q| q.files.first())
+            .find(|file| !read.contains(*file))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if names_a_drafter(snapshot, &file).await? {
+            quantizations.retain(|q| q.files.first() != Some(&file));
+        }
+        read.insert(file);
+    }
 }
 
 /// The `files` entries that load `quantization` from a listing `from` holds
