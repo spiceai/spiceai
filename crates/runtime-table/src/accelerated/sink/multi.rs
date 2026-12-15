@@ -643,9 +643,7 @@ mod tests {
         drop(tx);
         let first = child_stream.next().await.expect("a batch");
         assert_eq!(first.expect("the batch").num_rows(), 3);
-        parent_complete_tx
-            .send(Some(false))
-            .expect("signal sent");
+        parent_complete_tx.send(Some(false)).expect("signal sent");
         let end = tokio::time::timeout(Duration::from_secs(5), child_stream.next())
             .await
             .expect("the child's input ends once the parent fails")
