@@ -1348,6 +1348,7 @@ tools:
     params:
       mcp_args: '["--config", "/path/to/config"]'
       tool_allowlist: list_issues, get_issue
+      mcp_call_timeout: 30m
 
 # =============================================================================
 # WORKERS
