@@ -69,6 +69,7 @@ members = [
     "crates/object_store_sim",
     "crates/object_store_spawn",
     "crates/otel-arrow",
+    "crates/otlp-logs-decode",
     "crates/podswatcher",
     "crates/cayenne",
     "crates/cayenne-metastore-actions",
@@ -142,6 +143,7 @@ members = [
     "tools/flightsubscriber/",
     "tools/flight-cookie-server/",
     "tools/cayenne-flightsql/",
+    "tools/warm-tier-bench",
     "tools/otelpublisher/",
     "tools/otlp-logs-bench",
     "tools/spicepodschema/",
@@ -313,6 +315,7 @@ datafusion-functions-aggregate = "55.3.0"
 datafusion-functions-aggregate-common = "55.3.0"
 datafusion-functions-nested = "55.3.0"
 datafusion-functions-json = "0.55.6"
+jiter = "0.17.0"
 datafusion-physical-expr = "55.3.0"
 datafusion-physical-expr-adapter = "55.3.0"
 datafusion-physical-expr-common = "55.3.0"

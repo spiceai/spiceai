@@ -229,12 +229,12 @@ pub enum CatalogError {
     NotImplemented { function: String },
 
     #[snafu(display(
-        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source."
+        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source. A `sink` dataset has no source, so clearing deletes its rows: run the version of Spice that wrote them instead, or restore a backup."
     ))]
     SchemaMismatch { table: String },
 
     #[snafu(display(
-        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. See: https://spiceai.org/docs/components/data-accelerators"
+        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. A `sink` dataset has no source, so clearing deletes its rows: upgrade Spice instead, or restore a backup. See: https://spiceai.org/docs/components/data-accelerators"
     ))]
     IncompatibleSchemaVersion { found: i64, supported: i64 },
 
@@ -756,7 +756,9 @@ impl DataWriteGate {
     }
 }
 
-/// The durable effects of one mem-tier seal or checkpoint.
+/// The durable effects of one mem-tier seal or checkpoint, or of one inline
+/// flush: everything one of them changes in the metastore, committed as one
+/// transaction (one record on the object-native metastore).
 #[derive(Debug, Default)]
 pub struct MemTierDurableCommit {
     /// Table receiving the mutation.
@@ -775,6 +777,12 @@ pub struct MemTierDurableCommit {
     pub inline_data: Vec<InlinedData>,
     /// Clear the superseded inline corpus AND its deletion markers.
     pub clear_inlined: bool,
+    /// Inline entries to remove, by id: an inline flush removes exactly the
+    /// entries whose rows its data file holds, never one written after it
+    /// read the corpus.
+    pub removed_inlined_ids: Vec<String>,
+    /// Inline deletion markers to remove, by id.
+    pub removed_inlined_delete_ids: Vec<String>,
     /// Keys re-inserted at `sequence_number` that a delete-only vector from an
     /// earlier commit may still hide, recorded as per-key insert records.
     pub insert_records: Vec<Vec<u8>>,
@@ -2077,6 +2085,22 @@ pub trait MetadataCatalog: Send + Sync {
     /// Whether this catalog keeps the durable retirement record that
     /// [`Self::retired_files`] reads.
     fn keeps_retirement_record(&self) -> bool;
+
+    /// How many committed files of snapshot `snapshot_id` of `table_id` are below
+    /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's
+    /// state keeps them while records apply
+    /// ([`cayenne_metastore_actions::DataFiles`]). `None` when the catalog keeps
+    /// no such count, cannot read its committed state without waiting, holds no
+    /// table `table_id`, or is a replica of a log another instance writes.
+    ///
+    /// Reads without waiting: a compaction trigger asks it on every write.
+    /// Wrappers must forward it to the state their commits apply to.
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow>;
 
     /// Forget retired files of `table_id` that are deleted, by key, with their
     /// manifest rows and file statistics, in one commit. Returns `false` and

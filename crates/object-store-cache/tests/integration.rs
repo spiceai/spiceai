@@ -32,6 +32,8 @@ mod read_bytes;
 mod read_path;
 mod streaming;
 
+mod tuning;
+
 mod support;
 
 mod write_through;
