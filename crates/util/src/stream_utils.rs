@@ -531,12 +531,15 @@ pub fn build_lex_ordering(schema: &SchemaRef, sort_columns: &[String]) -> Option
     // Build sort expressions from configured sort_columns
     let mut sort_exprs = Vec::with_capacity(sort_columns.len());
     for entry in sort_columns {
-        // An entry that matches a column name exactly sorts ascending, NULLs
-        // last — the historical behavior, preserved first so a column whose name
-        // happens to contain whitespace or a direction keyword keeps working.
-        let (col_name, options) = if schema.index_of(entry.trim()).is_ok() {
+        // An entry that names a column, as given or trimmed, sorts ascending,
+        // NULLs last — the historical behavior, preserved first so a column whose
+        // name contains whitespace or a direction keyword keeps working.
+        let named = [entry.as_str(), entry.trim()]
+            .into_iter()
+            .find(|name| schema.index_of(name).is_ok());
+        let (col_name, options) = if let Some(name) = named {
             (
-                entry.trim(),
+                name,
                 arrow::compute::SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -1230,6 +1233,27 @@ mod tests {
         assert_eq!(parse_sort_entry("ts DESC NULLS"), None);
         assert_eq!(parse_sort_entry("ts DESC NULLS SOMETIMES"), None);
         assert_eq!(parse_sort_entry(""), None);
+    }
+
+    #[test]
+    fn test_build_lex_ordering_prefers_the_exact_column_name() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(" id ", DataType::Int32, false),
+        ]));
+        let ordering = build_lex_ordering(&schema, &[" id ".to_string()]).expect("ordering");
+        let column = ordering[0]
+            .expr
+            .downcast_ref::<Column>()
+            .expect("a column");
+        assert_eq!((column.name(), column.index()), (" id ", 1));
+        assert_eq!(
+            ordering[0].options,
+            arrow::compute::SortOptions {
+                descending: false,
+                nulls_first: false,
+            }
+        );
     }
 
     #[tokio::test]
