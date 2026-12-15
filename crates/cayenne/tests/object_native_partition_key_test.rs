@@ -1144,7 +1144,9 @@ async fn a_key_too_large_to_record_leaves_its_files_unmerged_and_every_row_reada
     const WIDE: &str = "wide_keys";
     // Over the inline threshold, as every append of the tests above.
     const APPEND: i64 = 1_500;
-    const APPENDS: i64 = 2;
+    // As many as the trigger: untagged files never count toward it, so the
+    // recorded key's own files must qualify the pass that merges them.
+    const APPENDS: i64 = 4;
     // One recorded key and four too large to record.
     const KEYS: i64 = 5;
     let wide = |id: i64| -> String {

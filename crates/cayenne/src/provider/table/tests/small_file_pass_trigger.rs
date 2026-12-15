@@ -153,7 +153,7 @@ impl Keyless {
             "precondition: one unmerged file per append"
         );
         let tiers = provider.context.compaction_picker_config().tiers;
-        let extends_below = super::super::append_only_mergeable_file_bytes(&tiers);
+        let extends_below = tiers.tiny_max_bytes();
         assert!(
             files
                 .iter()
@@ -368,7 +368,7 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
 
     // One mid-tier file beside it: two files a pass could merge, but no tier holds
     // two, so the pass the write runs finds nothing to merge.
-    let mid_rows = 40_000;
+    let mid_rows = 25_000;
     insert_batch(provider, rows(SEEDED_WRITES * ROWS_PER_WRITE, mid_rows)).await;
     settle().await;
     let live = live_files(provider).await;
@@ -399,7 +399,7 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
     // and the decline no longer holds triggers off.
     let raised_target = crate::provider::compaction::CompactionPickerConfig {
         tiers: crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(
-            cfg.tiers.mid_max_bytes * 4,
+            cfg.tiers.target_bytes * 4,
         ),
         ..cfg.clone()
     };
@@ -416,9 +416,11 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
     );
 
     // A new small file changes the file set: the write's pass lists it again and
-    // merges the two small files.
+    // merges the two small files. It holds more than half the merged file's rows,
+    // so the merge is worth rewriting that file.
     let small_start = SEEDED_WRITES * ROWS_PER_WRITE + mid_rows;
-    insert_batch(provider, rows(small_start, ROWS_PER_WRITE)).await;
+    let small_rows = 3 * ROWS_PER_WRITE;
+    insert_batch(provider, rows(small_start, small_rows)).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         settle().await;
@@ -432,7 +434,7 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let expected: Vec<i64> = (0..small_start + ROWS_PER_WRITE).collect();
+    let expected: Vec<i64> = (0..small_start + small_rows).collect();
     assert_eq!(sorted_ids(provider).await, expected);
 }
 
