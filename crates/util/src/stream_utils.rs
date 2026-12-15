@@ -39,7 +39,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     InputDistributionRequirements, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    StatisticsArgs, StatisticsContext,
+    StatisticsArgs,
 };
 use parking_lot::Mutex;
 
@@ -105,9 +105,8 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 /// Order `input` by `sort_columns` as a plan with one output partition.
 ///
 /// When `context`'s memory pool can give every partition of `input` a sort of
-/// its own (see [`max_sort_partitions`]) and `input`'s estimated size fits in
-/// half of what the pool has free ([`input_fits_sort_memory`]), each partition
-/// is sorted by its own spilling `SortExec` and a `SortPreservingMergeExec`
+/// its own (see [`max_sort_partitions`]), each partition is sorted in memory
+/// reserved for it ([`ReservedSortExec`]) and a `SortPreservingMergeExec`
 /// combines them. The merge
 /// polls each input partition from its own task, so everything below it — each
 /// sort, and whatever `input` computes per partition — runs concurrently, not
@@ -152,16 +151,17 @@ pub fn sort_plan(
     }
     let sorted: Arc<dyn ExecutionPlan> = if already_ordered {
         input
-    } else if partitions > 1
-        && partitions <= max_sort_partitions(context)
-        && input_fits_sort_memory(&input, context)
-    {
+    } else if partitions > 1 && partitions <= max_sort_partitions(context) {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using a DataFusion SortExec per partition and SortPreservingMergeExec",
+            "Sorting data by columns {:?} using a reserved sort per partition and SortPreservingMergeExec",
             sort_columns
         );
-        Arc::new(SortExec::new(ordering.clone(), input).with_preserve_partitioning(true))
+        Arc::new(ReservedSortExec::try_new(
+            input,
+            sort_columns,
+            sort_partition_bytes(context),
+        )?)
     } else {
         tracing::debug!(
             partitions,
@@ -181,21 +181,28 @@ pub fn sort_plan(
     Ok(Arc::new(SortPreservingMergeExec::new(ordering, sorted)))
 }
 
-/// Working memory [`sort_plan`] budgets for each partition it sorts, on top
-/// of that partition's `sort_spill_reservation_bytes`.
-///
-/// A spilling `SortExec` must buffer at least one batch before it can spill,
-/// and it fails ("Not enough memory to continue external sort") rather than
-/// spilling when its pool refuses it while it holds nothing. Sorts sharing one
-/// greedy pool with the scan feeding them can each be left holding nothing, so
-/// each is budgeted room for several wide batches (a batch of wide rows runs
-/// past 10 MiB).
+/// Working memory [`sort_plan`] reserves for each partition it sorts, on top
+/// of that partition's `sort_spill_reservation_bytes`: room for several wide
+/// batches (a batch of wide rows runs past 10 MiB), since a spilling sort must
+/// buffer a batch before it can spill one.
 pub const SORT_PARTITION_WORKING_BYTES: usize = 128 * 1024 * 1024;
 
+/// The memory [`sort_plan`] reserves for each partition it sorts under
+/// `context`: the session's `sort_spill_reservation_bytes` plus
+/// [`SORT_PARTITION_WORKING_BYTES`].
+fn sort_partition_bytes(context: &TaskContext) -> usize {
+    context
+        .session_config()
+        .options()
+        .execution
+        .sort_spill_reservation_bytes
+        .saturating_add(SORT_PARTITION_WORKING_BYTES)
+}
+
 /// The most partitions [`sort_plan`] sorts separately under `context`: as many
-/// as half of what a bounded memory pool has free gives each its
-/// `sort_spill_reservation_bytes` plus [`SORT_PARTITION_WORKING_BYTES`], and at
-/// least one. The other half is left to the scan and the merge. An unbounded
+/// as half of what a bounded memory pool has free gives each the memory it
+/// reserves (its `sort_spill_reservation_bytes` plus
+/// [`SORT_PARTITION_WORKING_BYTES`]), and at least one. The other half is left to the scan and the merge. An unbounded
 /// pool imposes no cap. An input with more partitions than this is sorted as
 /// one.
 ///
@@ -203,39 +210,15 @@ pub const SORT_PARTITION_WORKING_BYTES: usize = 128 * 1024 * 1024;
 /// rewrite of another table sharing a carved compaction pool, say — leaves
 /// less for these sorts, and planning a full set of them anyway is how they
 /// would run each other out of memory. Consumers that start after planning are
-/// not seen; a sort they starve fails with `DataFusion`'s external-sort error,
-/// as a lone sort starved by them would.
+/// not seen: a partition whose reservation they leave the pool short of fails
+/// before it reads a row.
 #[must_use]
 pub fn max_sort_partitions(context: &TaskContext) -> usize {
-    let per_sort = context
-        .session_config()
-        .options()
-        .execution
-        .sort_spill_reservation_bytes
-        .saturating_add(SORT_PARTITION_WORKING_BYTES);
+    let per_sort = sort_partition_bytes(context);
     let pool = context.memory_pool();
     match pool.memory_limit() {
         MemoryLimit::Finite(limit) => (limit.saturating_sub(pool.reserved()) / 2 / per_sort).max(1),
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    }
-}
-
-/// Whether `input`'s estimated size fits in half of what `context`'s bounded
-/// memory pool has free, so the sorts [`sort_plan`] runs per partition need not
-/// spill. Sorts that spill into one greedy pool can leave one of them holding
-/// nothing, and it fails ("Not enough memory to continue external sort") where
-/// one sort of the same rows spills and finishes. An input whose statistics
-/// give no size does not fit; an unbounded pool fits any input.
-#[must_use]
-pub fn input_fits_sort_memory(input: &Arc<dyn ExecutionPlan>, context: &TaskContext) -> bool {
-    let pool = context.memory_pool();
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => StatisticsContext::new()
-            .compute(input.as_ref(), &StatisticsArgs::new())
-            .ok()
-            .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-            .is_some_and(|bytes| bytes <= limit.saturating_sub(pool.reserved()) / 2),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => true,
     }
 }
 
@@ -545,6 +528,129 @@ impl ReservedSort {
             sort_columns,
             &self.context,
         )
+    }
+}
+
+/// Sorts each partition of `input` on its own, in memory reserved for it from
+/// the task's pool when the partition starts ([`ReservedSort`]). Sorts sharing
+/// one greedy pool can otherwise leave one of them holding nothing, and it fails
+/// ("Not enough memory to continue external sort") where a sort that keeps its
+/// reservation spills and finishes. Each output partition is in `sort_columns`
+/// order; the partitioning is `input`'s.
+#[derive(Debug)]
+pub struct ReservedSortExec {
+    input: Arc<dyn ExecutionPlan>,
+    sort_columns: Vec<String>,
+    ordering: LexOrdering,
+    /// The memory each partition's sort reserves.
+    bytes: usize,
+    properties: Arc<PlanProperties>,
+}
+
+impl ReservedSortExec {
+    /// Sort each partition of `input` by `sort_columns` (as [`sort_stream`]
+    /// reads them) in `bytes` reserved for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sort_columns` is empty or does not resolve against
+    /// `input`'s schema.
+    pub fn try_new(
+        input: Arc<dyn ExecutionPlan>,
+        sort_columns: &[String],
+        bytes: usize,
+    ) -> Result<Self> {
+        let ordering = build_lex_ordering(&input.schema(), sort_columns).ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "Cannot sort by {sort_columns:?}: the columns do not resolve"
+            ))
+        })?;
+        let input_properties = input.properties();
+        let mut equivalence = input_properties.equivalence_properties().clone();
+        equivalence.reorder(ordering.clone())?;
+        let properties = PlanProperties::new(
+            equivalence,
+            input_properties.output_partitioning().clone(),
+            EmissionType::Final,
+            input_properties.boundedness,
+        );
+        Ok(Self {
+            input,
+            sort_columns: sort_columns.to_vec(),
+            ordering,
+            bytes,
+            properties: Arc::new(properties),
+        })
+    }
+}
+
+impl DisplayAs for ReservedSortExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ReservedSortExec: expr=[{}], reserved={}",
+            self.ordering,
+            datafusion::execution::memory_pool::human_readable_size(self.bytes)
+        )
+    }
+}
+
+impl ExecutionPlan for ReservedSortExec {
+    fn name(&self) -> &'static str {
+        "ReservedSortExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        let mut recursion = TreeNodeRecursion::Continue;
+        for sort in &self.ordering {
+            recursion = recursion.visit_sibling(|| f(&sort.expr))?;
+        }
+        Ok(recursion)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = <[Arc<dyn ExecutionPlan>; 1]>::try_from(children).map_err(|children| {
+            DataFusionError::Internal(format!(
+                "ReservedSortExec takes one child, got {}",
+                children.len()
+            ))
+        })?;
+        Ok(Arc::new(Self::try_new(
+            input,
+            &self.sort_columns,
+            self.bytes,
+        )?))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let sort = ReservedSort::try_new(
+            &context,
+            format!("ReservedSortExec[{partition}]"),
+            self.bytes,
+        )?;
+        sort.sort_stream(self.input.execute(partition, context)?, &self.sort_columns)
     }
 }
 

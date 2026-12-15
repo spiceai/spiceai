@@ -33,10 +33,14 @@ use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt;
-use util::stream_utils::{SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan};
+use util::stream_utils::{
+    ReservedSortExec, SORT_PARTITION_WORKING_BYTES, build_lex_ordering, max_sort_partitions,
+    sort_plan,
+};
 
 type Row = (Option<i64>, String);
 
@@ -314,8 +318,10 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     let text = plan_text(&plan);
     assert!(
-        text.contains("SortPreservingMergeExec") && !text.contains("CoalescePartitionsExec"),
-        "every partition fits, so each is sorted and they are merged:\n{text}"
+        text.contains("SortPreservingMergeExec")
+            && text.contains("ReservedSortExec")
+            && !text.contains("CoalescePartitionsExec"),
+        "every partition fits, so each is sorted in its own reserved memory and they are merged:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
@@ -343,35 +349,32 @@ async fn a_tight_pool_sorts_all_partitions_as_one() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
-/// A pool with room for a sort per partition sorts them as one when the input
-/// is estimated at more than half of what the pool has free: separate sorts
-/// that spill into one greedy pool can leave one holding nothing, which fails
-/// where one spilling sort finishes.
-#[test]
-fn an_input_larger_than_half_the_free_pool_sorts_as_one() {
-    let reservation = 1024 * 1024;
-    let parts = 4;
-    let pool = 2 * parts * (reservation + SORT_PARTITION_WORKING_BYTES);
-    let ctx = bounded_context(pool, reservation);
-    assert_eq!(
-        max_sort_partitions(&ctx),
-        parts,
-        "premise: the pool has room for a sort per partition"
-    );
-    // Each partition repeats one batch, so the source reports the size of every
-    // copy while the test holds one.
-    let batch = batches(&rows(&scrambled(20_000, 3), "big"), 20_000)
-        .pop()
-        .expect("one batch");
-    let copies = pool / 2 / parts / batch.get_array_memory_size() + 1;
-    let input = MemorySourceConfig::try_new_exec(&vec![vec![batch; copies]; parts], schema(), None)
-        .expect("memory source");
-    let plan = sort_plan(input, &["k".to_string()], &ctx).expect("plan builds");
-    let text = plan_text(&plan);
-    assert!(
-        text.contains("CoalescePartitionsExec") && !text.contains("SortPreservingMergeExec"),
-        "an input over half the free pool is sorted as one:\n{text}"
-    );
+/// Sorts of separate partitions sharing one greedy pool several times smaller
+/// than their input each keep the memory reserved for them, so they spill and
+/// finish. Separate `SortExec`s fail here: one is left holding nothing ("Not
+/// enough memory to continue external sort").
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn reserved_partition_sorts_finish_in_a_pool_smaller_than_their_input() {
+    let payload = "x".repeat(200);
+    let parts: Vec<Vec<Row>> = (0..4_u64)
+        .map(|p| {
+            scrambled(48_000, p + 3)
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| (k, format!("{payload}-{p}-{i}")))
+                .collect()
+        })
+        .collect();
+    // ~45 MB of rows against a 16 MiB pool, half of it reserved for the sorts as
+    // `sort_plan` reserves it.
+    let pool = 16 * 1024 * 1024;
+    let ctx = bounded_context(pool, 1024 * 1024);
+    let columns = ["k".to_string()];
+    let ordering = build_lex_ordering(&schema(), &columns).expect("k resolves");
+    let sorts = ReservedSortExec::try_new(source(&parts, 1_024), &columns, pool / 2 / parts.len())
+        .expect("sorts build");
+    let plan = Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sorts)));
+    assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
 /// Under a pool several times smaller than its input, `sort_plan` must still
