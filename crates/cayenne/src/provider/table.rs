@@ -30634,13 +30634,10 @@ impl CayenneTableProvider {
         !self.maintenance_closed.load(Ordering::SeqCst)
     }
 
-    /// Waits until every write that holds `write_lock` until it lands and began
-    /// before this call has committed or failed, so a read that starts after
-    /// this returns sees it. Every detached publication of an append or
-    /// overwrite does: its caller takes the lock before the spawn and moves it
-    /// into the task, so the task holds it even after its caller is dropped.
-    /// The catalog then settles any change whose caller went away while it was
-    /// bound to land. Callers must not hold `write_lock`.
+    /// Waits for every write that began before this call to commit or fail (see
+    /// `AcceleratedStore::wait_for_writes`). A detached append or overwrite holds
+    /// `write_lock` until it lands, and the catalog then settles any change
+    /// whose caller went away. Callers must not hold `write_lock`.
     ///
     /// # Errors
     ///

@@ -99,7 +99,7 @@ use spicepod::metric::Metrics;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use std::{sync::Arc, time::SystemTime};
 use telemetry::timing::MultiTimeMeasurement;
@@ -686,9 +686,8 @@ pub struct RefreshTask {
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
-    /// Counts runs dropped before they ended: a commit one started may still be
-    /// landing, so a full or append refresh waits for the acceleration's writes
-    /// before it reads it while this is ahead of [`Self::writes_waited_through`].
+    /// Counts runs dropped before they ended; a full or append refresh waits for
+    /// the acceleration's writes while this is ahead of [`Self::writes_waited_through`].
     dropped_runs: AtomicU64,
     /// The [`Self::dropped_runs`] count a successful wait covered.
     writes_waited_through: AtomicU64,
@@ -921,7 +920,6 @@ impl RefreshTask {
         &self,
         refresh: &Refresh,
     ) -> Result<(), RetryError<super::Error>> {
-        use std::sync::atomic::Ordering;
         let dropped = self.dropped_runs.load(Ordering::Acquire);
         if !matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append)
             || dropped == self.writes_waited_through.load(Ordering::Acquire)
@@ -930,7 +928,7 @@ impl RefreshTask {
         }
         // A dropped run's write task, on the refresh runtime, holds this until it ends.
         drop(self.accelerator_write_mutex.lock().await);
-        super::sink::wait_for_table_writes(self.accelerator.as_ref())
+        super::sink::wait_for_table_writes(&self.accelerator)
             .await
             .map_err(|source| {
                 RetryError::transient(super::Error::FailedToRefreshDataset {
@@ -3882,8 +3880,7 @@ struct DroppedRunGuard<'a> {
 impl Drop for DroppedRunGuard<'_> {
     fn drop(&mut self) {
         if !self.ended {
-            self.dropped_runs
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.dropped_runs.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
