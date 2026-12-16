@@ -124,6 +124,21 @@ fn single_count(batches: &[RecordBatch]) -> Result<i64, anyhow::Error> {
     Ok(counts.value(0))
 }
 
+/// Every `id` in `batches`, in order.
+fn ids(batches: &[RecordBatch]) -> Result<Vec<i64>, anyhow::Error> {
+    let mut ids = Vec::new();
+    for batch in batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| anyhow::anyhow!("id is not Int64"))?;
+        anyhow::ensure!(column.null_count() == 0, "id is never NULL");
+        ids.extend_from_slice(column.values());
+    }
+    Ok(ids)
+}
+
 #[tokio::test]
 async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
@@ -192,6 +207,14 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             runtime_ready_check(&rt).await;
 
             let mut failures = Vec::new();
+            let naive_bound = bound.trim_end_matches('Z');
+            let naive_day = day.trim_end_matches('Z');
+            let seoul_day = format!(
+                "date_trunc('day', ts AT TIME ZONE '{TIME_ZONE}') = TIMESTAMP '{naive_day}'"
+            );
+            let pg_seoul_day = format!(
+                "ts >= TIMESTAMPTZ '{naive_day}+09:00' AND ts < TIMESTAMPTZ '{naive_day}+09:00' + INTERVAL '24 hours'"
+            );
             let cases = [
                 (
                     "ev_fed",
@@ -225,35 +248,76 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                 // The column cast to UTC, read as a wall-clock time.
                 (
                     "ev_fed",
-                    format!("ts AT TIME ZONE 'UTC' < TIMESTAMP '{}'", bound.trim_end_matches('Z')),
+                    format!("ts AT TIME ZONE 'UTC' < TIMESTAMP '{naive_bound}'"),
                     format!("ts < TIMESTAMPTZ '{bound}'"),
                 ),
                 (
                     "ev_fed",
-                    format!(
-                        "date_trunc('day', ts AT TIME ZONE 'UTC') = TIMESTAMP '{}'",
-                        day.trim_end_matches('Z')
-                    ),
+                    format!("date_trunc('day', ts AT TIME ZONE 'UTC') = TIMESTAMP '{naive_day}'"),
                     format!(
                         "ts >= TIMESTAMPTZ '{day}' AND ts < TIMESTAMPTZ '{day}' + INTERVAL '24 hours'"
                     ),
                 ),
+                // A bound that names its zone instead of an offset.
+                (
+                    "ev_fed",
+                    format!("ts < TIMESTAMPTZ '{naive_bound} Asia/Kolkata'"),
+                    format!("ts < TIMESTAMPTZ '{naive_bound}+05:30'"),
+                ),
+                // `AT TIME ZONE` reads the zone-less time the plan holds for the text.
+                (
+                    "ev_fed",
+                    format!("ts < TIMESTAMPTZ '{bound}' AT TIME ZONE '{TIME_ZONE}'"),
+                    format!("ts < TIMESTAMPTZ '{naive_bound}+09:00'"),
+                ),
+                // A column cast to another zone, against a column that is an instant.
+                (
+                    "ev_fed",
+                    format!("ts AT TIME ZONE '{TIME_ZONE}' = nts AT TIME ZONE 'UTC'"),
+                    "ts = nts AT TIME ZONE 'UTC'".to_string(),
+                ),
+                // A zone-less column read in another zone is an instant in `PostgreSQL`, which
+                // `date_trunc` would truncate in the session's zone.
+                (
+                    "ev_fed",
+                    format!(
+                        "date_trunc('day', nts AT TIME ZONE '{TIME_ZONE}') = TIMESTAMP '{naive_day}'"
+                    ),
+                    format!("date_trunc('day', nts) = TIMESTAMP '{naive_day}'"),
+                ),
+                // A day in another zone, whose bound the plan folds into that zone on the way
+                // to `ev_fb`'s source.
+                ("ev_fed", seoul_day.clone(), pg_seoul_day.clone()),
+                ("ev_fb", seoul_day.clone(), pg_seoul_day),
             ];
+            // Rows, not counts: every UTC day here holds as many rows as every Seoul day.
             for (table, spice_filter, pg_filter) in &cases {
-                let spice = single_count(
-                    &run_query(&rt, &format!("SELECT count(*) FROM {table} WHERE {spice_filter}")).await?,
+                let spice = ids(
+                    &run_query(
+                        &rt,
+                        &format!("SELECT id FROM {table} WHERE {spice_filter} ORDER BY id"),
+                    )
+                    .await?,
                 )?;
-                let expected =
-                    postgres_count(&client, &format!("SELECT count(*) FROM events WHERE {pg_filter}"))
-                        .await?;
-                if expected == 0 {
+                let expected: Vec<i64> = client
+                    .query(
+                        &format!("SELECT id FROM events WHERE {pg_filter} ORDER BY id"),
+                        &[],
+                    )
+                    .await?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if expected.is_empty() {
                     failures.push(format!(
-                        "{table} WHERE {spice_filter}: PostgreSQL counted no rows, so the case proves nothing"
+                        "{table} WHERE {spice_filter}: PostgreSQL returned no rows, so the case proves nothing"
                     ));
                 }
                 if spice != expected {
                     failures.push(format!(
-                        "{table} WHERE {spice_filter}: Spice counted {spice}, PostgreSQL {expected}"
+                        "{table} WHERE {spice_filter}: Spice returned {} rows (id {:?} to {:?}), PostgreSQL {} (id {:?} to {:?})",
+                        spice.len(), spice.first(), spice.last(),
+                        expected.len(), expected.first(), expected.last(),
                     ));
                 }
             }
@@ -294,13 +358,23 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             if !sql.to_ascii_lowercase().contains("date_trunc") {
                 failures.push(format!("date_trunc was not pushed down: {sql}"));
             }
+            // A day in another zone does too: `PostgreSQL` truncates the wall-clock time
+            // `AT TIME ZONE` gives it, as `DataFusion` does.
+            let plan = run_query(
+                &rt,
+                &format!("EXPLAIN SELECT count(*) FROM ev_fed WHERE {seoul_day}"),
+            )
+            .await?;
+            let sql = pushed_down_sql(&plan)?;
+            if !sql.contains(&format!("AT TIME ZONE '{TIME_ZONE}'")) {
+                failures.push(format!("a day in {TIME_ZONE} was not pushed down: {sql}"));
+            }
 
             // The refresh window's comparison, `col AT TIME ZONE 'UTC' > <instant>`, as the
             // federated scan writes it, run on this test's own session. That session stays
             // in `Asia/Seoul`; the connection pool pins its own sessions to UTC, which would
             // hide SQL whose answer depends on the zone. `PostgreSQL`'s own count of the
             // window is the oracle.
-            let naive_bound = bound.trim_end_matches('Z');
             let window_cases = [
                 (
                     format!("ts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
