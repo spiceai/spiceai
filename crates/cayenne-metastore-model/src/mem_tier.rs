@@ -186,6 +186,12 @@ pub(crate) struct State {
     rewrite_preserved: bool,
     crashed: bool,
     crashes: u8,
+    /// Seals and checkpoints cancelled while the process kept running.
+    cancels: u8,
+    /// A seal or checkpoint was cancelled after it staged changes.
+    cancelled_staged: bool,
+    /// A seal or checkpoint was cancelled while a full rewrite was in flight.
+    cancelled_rewrite: bool,
     replay: Option<usize>,
     flushed_checkpoint: bool,
     crashed_stage: bool,
@@ -194,6 +200,7 @@ pub(crate) struct State {
     reinserted: [bool; 2],
     checkpointed_reinsert: bool,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Upsert(usize, usize),
@@ -215,6 +222,21 @@ pub(crate) enum Action {
     FullRewrite,
     Crash,
     Recover,
+    /// The seal or checkpoint in progress is cancelled while the process
+    /// keeps running, and the table reloads.
+    Cancel,
+}
+/// Whether cancelling `capture` reloads the table: from its stage step until
+/// it publishes, a checkpoint or seal leaves its outcome unknown when stopped
+/// (`table.rs::CommitOutcomeGuard`), which asks for the reload. Stopped
+/// elsewhere, the same table goes on serving, which this model does not draw
+/// as a step: it is the operation not having run, or having finished.
+fn cancel_reloads(capture: &Capture) -> bool {
+    if capture.checkpoint {
+        (2..=3).contains(&capture.phase)
+    } else {
+        capture.phase >= 1
+    }
 }
 fn merge(into: &mut Index, from: Index) {
     // provider/deletion_index.rs::merged_entry: independent per-side maxima.
@@ -596,6 +618,9 @@ impl Model for Protocol {
             rewrite_preserved: false,
             crashed: false,
             crashes: 0,
+            cancels: 0,
+            cancelled_staged: false,
+            cancelled_rewrite: false,
             replay: None,
             flushed_checkpoint: false,
             crashed_stage: false,
@@ -623,8 +648,13 @@ impl Model for Protocol {
         }
         // A table flush is idempotent, including after an early publication.
         actions.push(Action::Flush);
-        if state.crashes < self.repeats() {
+        if state.crashes + state.cancels < self.repeats() {
             actions.push(Action::Crash);
+        }
+        if state.capture.as_ref().is_some_and(cancel_reloads)
+            && state.crashes + state.cancels < self.repeats()
+        {
+            actions.push(Action::Cancel);
         }
         if state.rewrite.is_some() {
             actions.push(Action::FullRewrite);
@@ -675,6 +705,18 @@ impl Model for Protocol {
             return None;
         }
         let mut next = state.clone();
+        // Witnesses of a single transition hold only in the state it reaches,
+        // so states that differ only in an earlier event still merge.
+        next.floor_raised_tag = false;
+        // An apply during a full rewrite counts until that rewrite ends.
+        next.rewrite_interleaved &= state.rewrite.is_some();
+        next.rewrite_preserved = false;
+        next.flushed_checkpoint = false;
+        next.crashed_stage = false;
+        next.recovered_shadow = false;
+        next.checkpointed_reinsert = false;
+        next.cancelled_staged = false;
+        next.cancelled_rewrite = false;
         match action {
             Action::Upsert(key, value) => {
                 if state.replay.is_none() {
@@ -930,6 +972,44 @@ impl Model for Protocol {
                 Self::recover(&mut next);
                 next.recovered_shadow |= !next.inline.is_empty();
             }
+            Action::Cancel => {
+                if !next.capture.as_ref().is_some_and(cancel_reloads) {
+                    return None;
+                }
+                next.capture = None;
+                // A full rewrite in flight belongs to the table being replaced,
+                // which the cancel marked as not knowing its outcome: the
+                // rewrite checks that mark under the listing fence before it
+                // commits, so it ends without committing
+                // (table.rs::rewrite_current_snapshot_holding_bounded). A
+                // cancel that lands after that check lets the rewrite commit,
+                // which is `FullRewrite` then `Cancel` here.
+                next.cancelled_rewrite = next.rewrite.take().is_some();
+                // An apply interleaved with that rewrite counts only for a
+                // rewrite that commits.
+                next.rewrite_interleaved &= !next.cancelled_rewrite;
+                next.cancels += 1;
+                next.cancelled_staged |= !next.pending.is_empty();
+                // The cancelled operation leaves the table's outcome unknown
+                // (table.rs::CommitOutcomeGuard), so the table asks to be
+                // reopened, which first commits everything the table buffered
+                // (registry.rs::reopen_table_once_readable). The runtime then
+                // reloads the dataset: a new table reads what committed, and the
+                // source replays from its last acknowledged position
+                // (datafusion/mod.rs::watch_writer_role). The process keeps
+                // its catalog, so nothing buffered is lost with the table.
+                let carried = if self.has("cancel-no-flush") {
+                    std::mem::take(&mut next.pending)
+                } else {
+                    Self::flush(&mut next);
+                    Vec::new()
+                };
+                next.pruned_floor = 0;
+                Self::recover(&mut next);
+                // Left buffered, the cancelled operation's changes commit with
+                // the next commit of the table, after the new table loaded.
+                next.pending = carried;
+            }
         }
         Some(next)
     }
@@ -969,6 +1049,12 @@ impl Model for Protocol {
             Action::FullRewrite => "full rewrite: publish the new current file".into(),
             Action::Crash => "the process crashes (memory lost)".into(),
             Action::Recover => "the process recovers from the metastore".into(),
+            Action::Cancel if self.has("cancel-no-flush") => {
+                "cancel the seal or checkpoint; the table reloads, leaving what it buffered for a later commit".into()
+            }
+            Action::Cancel => {
+                "cancel the seal or checkpoint; the table commits what it buffered, then reloads".into()
+            }
         }
     }
     fn format_step(&self, last_state: &State, action: Action) -> Option<String> {
@@ -1175,6 +1261,7 @@ impl Model for Protocol {
                     .tone(if published { Tone::Live } else { Tone::Gone }),
                 Action::Crash => Event::on(process, "CRASH").tone(Tone::Bad),
                 Action::Recover => Event::on(store, label).to(process),
+                Action::Cancel => Event::on(capture, label).to(store).tone(Tone::Bad),
             };
             events.push(event.breaking(&crate::explorer::broken(self, &before, &after)));
         }
@@ -1218,6 +1305,10 @@ impl Model for Protocol {
                 "crash between checkpoint stage and publish",
                 |_, s: &State| s.crashed_stage,
             ),
+            Property::sometimes("cancel after staging", |_, s: &State| s.cancelled_staged),
+            Property::sometimes("cancel during a full rewrite", |_, s: &State| {
+                s.cancelled_rewrite
+            }),
             Property::sometimes("bake prunes then reinsert checkpoints", |_, s: &State| {
                 s.checkpointed_reinsert
             }),
@@ -1499,6 +1590,7 @@ pub(crate) fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<
             ("FullRewrite", &[]) => Action::FullRewrite,
             ("Crash", &[]) => Action::Crash,
             ("Recover", &[]) => Action::Recover,
+            ("Cancel", &[]) => Action::Cancel,
             _ => return None,
         };
         state = protocol.next_state(&state, action)?;
