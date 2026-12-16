@@ -2933,7 +2933,7 @@ struct CachedSnapshotListing {
     tagged: std::sync::OnceLock<super::partition_key::TaggedListing>,
     /// The generation of [`CayenneTableProvider::scan_file_statistics`] the
     /// statistics of `files` were collected in. While it is current, the next
-    /// listing of the snapshot reuses them for the files it still lists.
+    /// listing reuses them for the files it still lists.
     statistics_generation: u64,
 }
 
@@ -56808,19 +56808,21 @@ impl CayenneTableProvider {
                 &self.pk_deletion_strategy.position_cache().load(),
             )
         });
-        // The statistics the snapshot's previous listing carries. An append adds
-        // files without changing a listed one, so the listing it forces takes the
-        // statistics of every file it kept from there instead of from
-        // `scan_file_statistics`: an in-order pass over more files than that
-        // LRU holds evicts each entry before the next pass reads it. Only while
-        // no clear of the cache has happened since, so a statistic reused here
-        // is one the cache served, or would still serve had it kept it.
+        // The statistics the previous listing carries. An append adds files
+        // without changing a listed one, and a compaction of a flat table names
+        // the files it does not merge under their keys, so the listing either
+        // forces takes the statistics of every file it still lists from there
+        // instead of from `scan_file_statistics`: an in-order pass over more
+        // files than that LRU holds evicts each entry before the next pass reads
+        // it. A file matches as a cache entry does, by its object metadata and
+        // the statistics schema, and only while no clear of the cache has
+        // happened since that listing was built, so a statistic reused here is
+        // one the cache served, or would still serve had it kept it.
         let statistics_generation = self.scan_file_statistics_flights.generation();
         let previous = self.cached_snapshot_listing.load_full().filter(|cached| {
             collect_stats
                 && publishes_statistics
                 && cached.statistics_generation == statistics_generation
-                && cached.snapshot_id == request.snapshot_id
                 && cached.statistics_schema == request.file_statistics_schema
         });
         let previous_files: HashMap<&object_store::path::Path, &PartitionedFile> = previous
@@ -110333,6 +110335,7 @@ mod tests {
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
+    mod object_native_listing_statistics;
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
