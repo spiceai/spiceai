@@ -40,8 +40,8 @@ use snafu::{ResultExt, ensure};
 use spice_table::{Index, WriteWindow};
 use tantivy::merge_policy::LogMergePolicy;
 use tantivy::schema::{
-    BytesOptions, DocParsingError, FieldEntry, IndexRecordOption, NumericOptions, Schema,
-    SchemaBuilder, TextFieldIndexing, TextOptions, Type,
+    DocParsingError, FieldEntry, IndexRecordOption, NumericOptions, Schema, SchemaBuilder,
+    TextFieldIndexing, TextOptions, Type,
 };
 use tantivy::{TantivyDocument, TantivyError};
 use tantivy_datafusion_filter::{
@@ -955,8 +955,9 @@ impl FullTextDatabaseIndex {
         )
     }
 
-    // Adds the Arrow [`Field`] as a stored and indexed field. With `fast`, the field is also a
-    // columnar fast field, so matches can read it without decoding stored documents.
+    // Adds the Arrow [`Field`] as a stored and indexed field. With `fast`, a numeric or boolean
+    // field is also a columnar fast field, so matches can read it without decoding stored
+    // documents.
     //
     // Note: for Utf8, does not tokenize.
     fn add_to_tantivy_schema(
@@ -987,25 +988,20 @@ impl FullTextDatabaseIndex {
                 schema_builder.add_bool_field(field.name().as_str(), numeric(stored_indexed()));
             }
 
+            // Text and bytes fast fields store dictionary ordinals, which `text_match` does not
+            // read (it reads stored values instead), so these never get `fast`.
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 // [`tantivy::schema::STRING`] means we won't tokenize, important for primary key lookup via [`TermQuery`].
-                let opts = tantivy::schema::STORED | tantivy::schema::STRING;
-                let opts = if fast {
-                    opts | tantivy::schema::FAST
-                } else {
-                    opts
-                };
-                schema_builder.add_text_field(field.name().as_str(), opts);
+                schema_builder.add_text_field(
+                    field.name().as_str(),
+                    tantivy::schema::STORED | tantivy::schema::STRING,
+                );
             }
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-                let opts =
-                    BytesOptions::default() | tantivy::schema::STORED | tantivy::schema::INDEXED;
-                let opts = if fast {
-                    opts | tantivy::schema::FAST
-                } else {
-                    opts
-                };
-                schema_builder.add_bytes_field(field.name().as_str(), opts);
+                schema_builder.add_bytes_field(
+                    field.name().as_str(),
+                    tantivy::schema::STORED | tantivy::schema::INDEXED,
+                );
             }
             dt => {
                 return Err(super::Error::PrimaryKeyInvalidType {
@@ -3243,10 +3239,11 @@ mod tests {
         assert!(schema.get_field_entry(id).is_fast());
     }
 
-    /// An index persisted before primary keys were fast fields still answers `text_match`, from
-    /// the stored primary keys.
+    /// Backward compatibility: an index that an earlier version wrote, where the primary key is
+    /// not a fast field, opens without a rebuild. `text_match` reads its rows from the stored
+    /// primary keys, and later writes go into the same index.
     #[tokio::test]
-    async fn text_match_reads_stored_ids_when_the_primary_key_is_not_a_fast_field() {
+    async fn text_match_reads_an_index_written_before_primary_keys_were_fast_fields() {
         let contents = [
             "error in payment",
             "all good",
@@ -3254,19 +3251,31 @@ mod tests {
             "noise",
         ];
         let directory = tempfile::tempdir().expect("failed to create a temporary directory");
-        let mut schema_builder = tantivy::schema::Schema::builder();
-        schema_builder.add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
-        schema_builder.add_text_field("content", tokenized_text_options());
-        drop(
-            tantivy::Index::create_in_dir(directory.path(), schema_builder.build())
-                .expect("failed to create an index without fast fields"),
-        );
 
-        let ids: Vec<i32> = (1..=4).collect();
-        let rb = batch(&ids, &contents);
+        // Write the documents with the schema and the field values that earlier versions used:
+        // `id` is stored and indexed, not fast.
+        {
+            let mut schema_builder = tantivy::schema::Schema::builder();
+            let id = schema_builder
+                .add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
+            let content = schema_builder.add_text_field("content", tokenized_text_options());
+            let old = tantivy::Index::create_in_dir(directory.path(), schema_builder.build())
+                .expect("failed to create an index without fast fields");
+            let mut writer: tantivy::IndexWriter = old
+                .writer_with_num_threads(1, MEMORY_BUDGET_FOR_INDEX_WRITER)
+                .expect("failed to create a writer");
+            for (row, text) in (1_i64..).zip(contents) {
+                writer
+                    .add_document(tantivy::doc!(id => row, content => text))
+                    .expect("failed to add a document");
+            }
+            writer.commit().expect("failed to commit");
+        }
+
+        let table_rows = batch(&[1, 2, 3, 4], &contents);
         let index = FullTextDatabaseIndex::try_new(
             Arc::new(
-                MemTable::try_new(rb.schema(), vec![vec![rb.clone()]])
+                MemTable::try_new(table_rows.schema(), vec![vec![table_rows]])
                     .expect("Failed to create test table"),
             ),
             vec!["content".to_string()],
@@ -3276,24 +3285,48 @@ mod tests {
             false,
         )
         .expect("an index without fast fields still opens");
+        index.reader.reload().expect("failed to reload the reader");
+
+        let id_is_fast = |index: &FullTextDatabaseIndex| {
+            let schema = index.reader.searcher().schema().clone();
+            schema
+                .get_field_entry(schema.get_field("id").expect("id is in the index"))
+                .is_fast()
+        };
+        assert!(!id_is_fast(&index), "the persisted schema is kept");
+        assert!(
+            !index.requires_rebuild(),
+            "the old documents are used, not replayed"
+        );
+        assert_eq!(
+            text_match_ids(&index, "error").await.expect("query runs"),
+            vec![1, 3],
+            "documents written by an earlier version are read from stored ids"
+        );
+        assert_eq!(
+            text_match_ids(&text_match_index(&contents).await, "error")
+                .await
+                .expect("query runs"),
+            vec![1, 3],
+            "a new index with fast-field ids gives the same result"
+        );
+
+        // Writes after the upgrade: replace row 2 and add row 5.
         index
-            .compute_index(vec![rb])
+            .compute_index(vec![batch(&[2, 5], &["error resolved", "new error"])])
             .await
             .expect("failed to compute_index");
         index.reader.reload().expect("failed to reload the reader");
-        let schema = index.reader.searcher().schema().clone();
-        assert!(
-            !schema
-                .get_field_entry(schema.get_field("id").expect("id is in the index"))
-                .is_fast()
+        assert!(!id_is_fast(&index), "writes keep the persisted schema");
+        assert_eq!(
+            text_match_ids(&index, "error").await.expect("query runs"),
+            vec![1, 2, 3, 5]
         );
-
-        let stored = text_match_ids(&index, "error").await.expect("query runs");
-        assert_eq!(stored, vec![1, 3]);
-        let fast = text_match_ids(&text_match_index(&contents).await, "error")
-            .await
-            .expect("query runs");
-        assert_eq!(fast, stored, "the fast and stored reads agree");
+        assert_eq!(
+            text_match_ids(&index, "good").await.expect("query runs"),
+            Vec::<i32>::new(),
+            "the replaced document is deleted"
+        );
     }
 
     /// `text_match` is not capped like `text_search`: every matching row is returned.

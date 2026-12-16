@@ -700,7 +700,7 @@ impl FullTextSearchFieldIndex {
                     pk,
                     FastFieldReaders::bool,
                 )?)),
-                // Text and bytes fast fields hold dictionary ordinals; use stored values.
+                // Text and bytes keys are not fast fields; use stored values.
                 _ => return Ok(None),
             };
             let array = if array.data_type() == target.data_type() {
