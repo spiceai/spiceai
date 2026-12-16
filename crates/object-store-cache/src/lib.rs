@@ -14,28 +14,30 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! A node-local disk cache of immutable object-store byte blocks.
+//! The Cayenne warm tier's blocks: node-local disk copies of immutable
+//! object-store byte blocks. The object store keeps every byte; the warm tier
+//! holds the blocks read and written, so losing them loses no data.
 //!
 //! One [`NodeCache`] per process holds the blocks of every object store it
 //! [wraps](NodeCache::wrap), in packed slab files under one budget. The
 //! wrapper serves reads of immutable paths in fixed-size blocks keyed by the
 //! caller's namespace for the store, the path, the object size, the block
 //! size and the block index, and passes everything else to the wrapped
-//! store. A cache error never fails a read the store can serve.
+//! store. A warm tier error never fails a read the store can serve.
 //!
 //! The capacity is the budget, less when the volume would otherwise keep
 //! less than its reserve free (15 % of the volume, at least 4 GiB and, unless
 //! the reserve is uncapped, at most 64 GiB); space is
 //! reclaimed by whole slab weighed by a read-frequency sketch; removals and
-//! object sizes survive a restart; a caller evicts objects it no longer
-//! references with [`NodeCache::evict_unreferenced`], and the wrapper evicts
-//! durably what its own writes, renames and deletes change; and one cache at
-//! a time may open a directory. The directory is the warm tier's root: it
-//! holds the tier's lock and the blocks' folder, `blocks/`, and the cache
-//! touches nothing else in it. The cache's directory and files are readable by
-//! their owner only.
+//! object sizes survive a restart; a caller removes objects it no longer
+//! references with [`NodeCache::evict_unreferenced`], and the wrapper removes
+//! durably what its own writes, renames and deletes change; and one
+//! [`NodeCache`] at a time may open a directory. The directory is the warm
+//! tier's root: it holds the tier's lock and the blocks' folder, `blocks/`,
+//! and the blocks touch nothing else in it. The directory and files are
+//! readable by their owner only.
 //!
-//! The cache needs Unix file APIs; on other platforms [`NodeCache::open`]
+//! The warm tier needs Unix file APIs; on other platforms [`NodeCache::open`]
 //! returns [`Error::UnsupportedPlatform`].
 
 mod block_store;
