@@ -485,9 +485,7 @@ fn report_deferred_failure(
     err: RuntimeError,
 ) -> RuntimeError {
     if is_permanent_load_failure(&err) {
-        runtime
-            .status
-            .refuse_dataset(&dataset.name, err.to_string());
+        runtime.refuse_dataset(dataset, err.to_string());
     } else {
         runtime.status.update_dataset(
             &dataset.name,

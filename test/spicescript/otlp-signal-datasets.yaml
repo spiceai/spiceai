@@ -463,6 +463,17 @@ steps:
     eventually: 30s
   - query: SELECT count(*) FROM otel_traces
     expect: { rows: [['7']] }
+  # Storing traces in that table does not make the refused edit one the logs
+  # wait for: the next logs are stored too.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000007000000000","body":{"stringValue":"another log"}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT body, CAST(timestamp AS BIGINT) AS ts FROM logs_store ORDER BY ts
+    expect: { rows: [[a log, '1700000006000000000'], [another log, '1700000007000000000']] }
+    eventually: 30s
 
   # Moving the deprecated dataset to `from: otlp:metrics`, with the same name
   # and acceleration, keeps the rows it stored, and it stores the next export.
@@ -490,13 +501,28 @@ steps:
     eventually: 30s
 
   # A deprecated metrics store whose table is created by its first export
-  # keeps storing: a second export, without a restart, reaches it too.
+  # keeps storing, through an edit refused before that export: the export and
+  # the next one, without a restart, reach it as well as the healthy store.
   - restart:
       patch:
         spicepod:
           datasets:
             - *metrics
             - { <<: *legacy, from: 'sink:legacy_fresh', name: legacy_fresh }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *metrics
+          - { <<: *legacy, from: 'otlp:metrics', name: legacy_fresh, columns: [], params: { otlp_token: '${ secrets:no_such_secret_key }' } }
+          - { from: 'otlp:logs', name: third_edit, acceleration: { enabled: true, engine: cayenne } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"third_edit"' }
+    eventually: 30s
+  - assert-status:
+      dataset: legacy_fresh
+      status: Error
+      message-contains: 'Unable to resolve secret reference(s): parameter `otlp_token`'
+    eventually: 30s
   - http:
       path: /v1/metrics
       method: POST
@@ -512,3 +538,5 @@ steps:
   - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM legacy_fresh ORDER BY t
     expect: { rows: [['3', '1763500010000000000'], ['4', '1763500011000000000']] }
     eventually: 30s
+  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM otel_metrics WHERE CAST(time_unix_nano AS BIGINT) >= 1763500010000000000 ORDER BY t
+    expect: { rows: [['3', '1763500010000000000'], ['4', '1763500011000000000']] }

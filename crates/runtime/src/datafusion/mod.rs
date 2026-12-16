@@ -3390,6 +3390,26 @@ impl DataFusion {
         Ok(())
     }
 
+    /// What the `sink` registration parked for `table` until its first write stores:
+    /// `Some(store)` while one is parked, `None` once none is (never parked, or registered).
+    pub(crate) async fn parked_sink_store(
+        &self,
+        table: &TableReference,
+    ) -> Option<Option<crate::otlp_datasets::LoadedStore>> {
+        let resolved = resolve_table_reference(table.clone());
+        let entry = self
+            .pending_sink_tables
+            .read()
+            .await
+            .iter()
+            .find(|(pending_name, _)| resolve_table_reference((*pending_name).clone()) == resolved)
+            .map(|(_, entry)| Arc::clone(entry))?;
+        // A first write holds the slot while it registers the table, and empties it once the
+        // table is installed.
+        let slot = entry.lock().await;
+        slot.as_ref().map(|pending| pending.stores)
+    }
+
     async fn ensure_sink_dataset_with_generation(
         &self,
         table_reference: TableReference,
@@ -6463,7 +6483,7 @@ impl DataFusion {
                 // Retain direct-write exclusion through installation; sink callbacks
                 // do not acquire the schema lock or another generation permit.
                 // The rebound table stores the OpenTelemetry signal the one it replaces did.
-                let stores = crate::otlp_datasets::connector_store(&provider).store();
+                let stores = crate::otlp_datasets::connector_store(&provider);
                 let sink_connector =
                     Arc::new(SinkConnector::new(Arc::clone(&plan.evolved_schema)).storing(stores))
                         as Arc<dyn DataConnector>;

@@ -295,6 +295,44 @@ impl DatasetLoadSummary {
 }
 
 impl Runtime {
+    /// Reports that `ds`'s configuration was refused: no retry loads it, only a new
+    /// configuration ([`Self::record_refusal`]).
+    pub(crate) fn refuse_dataset(&self, ds: &Dataset, message: String) {
+        self.status.update_dataset(
+            &ds.name,
+            status::ComponentStatus::error_with_message(message),
+        );
+        self.record_refusal(ds);
+    }
+
+    /// Records that the spicepod's definition of `ds` does not load until it changes, so
+    /// OpenTelemetry routing does not wait for it ([`Self::refuses`]).
+    ///
+    /// The record is the definition itself rather than a flag on the dataset's status: other
+    /// components report a dataset `Ready` (a write, a health check), which says nothing about
+    /// whether the configuration its last load tried can load.
+    pub(crate) fn record_refusal(&self, ds: &Dataset) {
+        let Some(definition) = ds
+            .app
+            .datasets
+            .iter()
+            .find(|definition| TableReference::from(definition.name.as_str()) == ds.name)
+        else {
+            return;
+        };
+        self.refused_datasets
+            .write()
+            .insert(ds.name.clone(), Arc::new(definition.clone()));
+    }
+
+    /// Whether the spicepod defines a dataset as `definition`, exactly as a load refused it.
+    pub(crate) fn refuses(&self, definition: &spicepod::component::dataset::Dataset) -> bool {
+        self.refused_datasets
+            .read()
+            .get(&TableReference::from(definition.name.as_str()))
+            .is_some_and(|refused| **refused == *definition)
+    }
+
     pub(crate) async fn load_datasets(self: Arc<Self>) {
         let app = {
             let _startup_snapshot = self.apply_app_lock.lock().await;
@@ -747,7 +785,7 @@ impl Runtime {
         let message = load_failure_status(ds, &err.to_string());
         let permanent = is_permanent_dataset_failure(&err);
         if permanent {
-            self.status.refuse_dataset(ds_name, message);
+            self.refuse_dataset(ds, message);
         } else {
             self.status.update_dataset(
                 ds_name,
@@ -1642,7 +1680,7 @@ impl Runtime {
                         status::ComponentStatus::error_with_message(message),
                     );
                 } else {
-                    self.status.refuse_dataset(&ds.name, message);
+                    self.refuse_dataset(&ds, message);
                 }
                 metrics::datasets::LOAD_ERROR.add(1, &[]);
                 let spaced_tracer = Arc::clone(&self.spaced_tracer);
@@ -1976,7 +2014,7 @@ impl Runtime {
             Err(err) => {
                 let permanent = is_permanent_dataset_failure(&err);
                 if permanent {
-                    self.status.refuse_dataset(&ds.name, err.to_string());
+                    self.refuse_dataset(&ds, err.to_string());
                 } else {
                     self.status.update_dataset(
                         &ds.name,
@@ -2027,6 +2065,8 @@ impl Runtime {
         cause: CacheInvalidation,
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
+        // A dataset removed, or replaced by a new configuration, is no longer the one refused.
+        self.refused_datasets.write().remove(&ds_name);
         let was_registered = self.df.table_exists(&ds_name);
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
@@ -4111,7 +4151,11 @@ fn refuse_permanently(
     err: &Error,
 ) -> Error {
     let ds_name = &ds.name;
-    status.refuse_dataset(ds_name, err.to_string());
+    status.update_dataset(
+        ds_name,
+        status::ComponentStatus::error_with_message(err.to_string()),
+    );
+    ds.runtime.record_refusal(ds);
     metrics::datasets::LOAD_ERROR.add(1, &[]);
     error_spaced!(
         spaced_tracer,
