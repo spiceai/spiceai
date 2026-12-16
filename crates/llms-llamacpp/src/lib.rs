@@ -515,11 +515,7 @@ impl LlamaCpp {
             let special = loaded.special.clone();
             let (tokens, marks) = (loaded.special_tokens, loaded.marks);
             tokio::task::spawn_blocking(move || {
-                let written: Vec<_> = templates(&template).collect();
-                ChatMarkup::new(tokens, marks, &written, |mut messages, tools| {
-                    content_support.rewrite(&mut messages, false);
-                    render(&template, &special, messages, None, None, tools, false)
-                })
+                chat_markup(&template, &special, (tokens, marks), content_support)
             })
             .await
             .map_err(|e| ChatError::FailedToLoadModel {
@@ -1331,6 +1327,34 @@ fn templates(template: &Template) -> impl Iterator<Item = &str> {
                 .into_iter()
                 .filter_map(|key| entry.get(key).map(String::as_str))
         }))
+}
+
+/// The markup among `tokens` of a chat that `template` renders from content it supports, whose
+/// spellings any of `marks` breaks.
+fn chat_markup(
+    template: &Template,
+    special: &SpecialTokens,
+    (tokens, marks): (Vec<SpecialToken>, Vec<char>),
+    content_support: ContentSupport,
+) -> llama_cpp::Result<ChatMarkup> {
+    // A template that takes no tools refuses every request with one.
+    let takes_tools = chosen_template(template, true).is_ok();
+    let written: Vec<_> = templates(template).collect();
+    ChatMarkup::new(tokens, marks, &written, |mut sample| {
+        if !takes_tools {
+            sample.tools.clear();
+        }
+        content_support.rewrite(&mut sample.messages, !sample.tools.is_empty());
+        render(
+            template,
+            special,
+            sample.messages,
+            sample.thinking,
+            None,
+            sample.tools,
+            sample.begins_reply,
+        )
+    })
 }
 
 /// The template a request renders with, chosen as the mistral.rs engine chooses: of named
@@ -4611,7 +4635,7 @@ mod tests {
 
     /// The markup of a chat that `template` renders, for a vocabulary with the special tokens
     /// `markers`.
-    fn chat_markup(template: &str, markers: &[&str]) -> ChatMarkup {
+    fn markup_of(template: &Template, markers: &[&str]) -> ChatMarkup {
         let special = markers.iter().map(|marker| SpecialToken {
             token: Token(0),
             text: (*marker).to_string(),
@@ -4619,12 +4643,14 @@ mod tests {
             ends: false,
         });
         let marks = ('\u{40000}'..='\u{4003F}').collect();
-        ChatMarkup::new(special.collect(), marks, &[template], |messages, tools| {
-            let template = Either::Left(template.to_string());
-            let special = SpecialTokens::default();
-            render(&template, &special, messages, None, None, tools, false)
-        })
-        .expect("the markup reads")
+        let none = SpecialTokens::default();
+        let content_support = ContentSupport::from_renders(|messages, with_tools| {
+            let chosen = chosen_template(template, with_tools).ok()?;
+            let chosen = Either::Left(chosen.to_string());
+            render(&chosen, &none, messages, None, None, Vec::new(), true).ok()
+        });
+        chat_markup(template, &none, (special.collect(), marks), content_support)
+            .expect("the markup reads")
     }
 
     /// An engine serving `template` for a model whose vocabulary holds Harmony's markers, with
@@ -4632,8 +4658,8 @@ mod tests {
     fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Work>) {
         let (decoder, queued) = DecodeThread::queue_only("gpt-oss");
         let llama = LlamaCpp {
-            markup: chat_markup(
-                &template,
+            markup: markup_of(
+                &Either::Left(template.clone()),
                 &[
                     "<|start|>",
                     "<|channel|>",
@@ -5330,6 +5356,57 @@ mod tests {
         .expect("a Gemma 4 template");
     }
 
+    /// What starts and ends a message is read from each template a request may render with, from
+    /// content as that template takes it, and not from one that no request can have.
+    #[test]
+    fn named_templates_each_show_their_own_turns() {
+        let entry = |name: &str, template: &str| {
+            HashMap::from([
+                ("name".to_string(), name.to_string()),
+                ("template".to_string(), template.to_string()),
+            ])
+        };
+        let calls = "{% if m.tool_calls %}[CALL]now[/CALL]{% endif %}";
+        let default = entry(
+            "default",
+            &format!("{{% for m in messages %}}<|a|>{{{{ m.content }}}}{calls}<|b|>{{% endfor %}}"),
+        );
+        // It takes only lists of parts, and fails on text.
+        let tool_use = entry(
+            "tool_use",
+            &format!(
+                "{{% for m in messages %}}<|c|>{{% if m.content is string and m.content %}}{{{{ raise_exception('text') }}}}{{% endif %}}{{% for p in m.content %}}{{{{ p.text }}}}{{% endfor %}}{calls}<|d|>{{% endfor %}}"
+            ),
+        );
+        let markers = ["<|a|>", "<|b|>", "<|c|>", "<|d|>", "[CALL]", "[/CALL]"];
+        // Whether an earlier reply may not write each of them.
+        let broken = |template: &Template| {
+            let markup = markup_of(template, &markers);
+            markers.map(|marker| {
+                let message = |role: &str, text: &str| {
+                    let text = Either::Left(text.to_string());
+                    let role = Either::Left(role.to_string());
+                    IndexMap::from([("role".to_string(), role), ("content".to_string(), text)])
+                };
+                let written = format!("x{marker}");
+                let messages = vec![message("assistant", &written), message("user", "Hi")];
+                let prompt = prompt::render(messages, Vec::new(), &markup, |messages, tools| {
+                    let none = SpecialTokens::default();
+                    render(template, &none, messages, None, None, tools, false)
+                });
+                !prompt
+                    .expect("the conversation renders")
+                    .markup()
+                    .contains(&written)
+            })
+        };
+        let both = Either::Right(vec![default.clone(), tool_use]);
+        assert_eq!(broken(&both), [true, true, true, true, false, false]);
+        // With no template for them, a request with tools is refused, and shows nothing.
+        let one = Either::Right(vec![default]);
+        assert_eq!(broken(&one), [true, true, false, false, false, false]);
+    }
+
     /// Named templates are chosen as the mistral.rs engine chooses them, and a Harmony template
     /// among them is read as a lone one is.
     #[test]
@@ -5917,8 +5994,8 @@ mod tests {
     {
         let (decoder, queued) = DecodeThread::queue_only("inkling");
         let llama = LlamaCpp {
-            markup: chat_markup(
-                template,
+            markup: markup_of(
+                &Either::Left(template.to_string()),
                 &[
                     "<|message_model|>",
                     "<|content_thinking|>",

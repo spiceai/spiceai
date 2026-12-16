@@ -28,7 +28,7 @@ limitations under the License.
 //! to repeat any text, so there the tokens that start or end a message are broken. Everything
 //! else, the tools' descriptions too, may come from someone else, and all its spellings are.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use either::Either;
@@ -126,7 +126,7 @@ impl ChatMarkup {
         special: Vec<SpecialToken>,
         marks: Vec<char>,
         templates: &[&str],
-        template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
+        template: impl Fn(Sample) -> Result<String, String>,
     ) -> llama_cpp::Result<Self> {
         let chats = Chats::render(template);
         // A template can make up a token that its source does not hold whole.
@@ -172,24 +172,37 @@ impl ChatMarkup {
     }
 }
 
-/// Short chats with every kind of message as a template renders them, to see what it writes
-/// around one. `None` is one the template refuses, as some do a system message or a tool.
-struct Chats {
-    system: Option<String>,
-    replied: Option<String>,
-    /// Without a tool in the request and with one, which may choose another template.
-    calls: [CallChats; 2],
+/// A short chat to render, to see what a template writes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Sample {
+    pub(crate) messages: Messages,
+    pub(crate) tools: Vec<Tool>,
+    pub(crate) thinking: Option<bool>,
+    /// Whether the prompt goes on with the start of a reply.
+    pub(crate) begins_reply: bool,
 }
 
-/// The same chat up to its user's message, the call that answers it, and the call's result.
-struct CallChats {
+/// Short chats with every kind of message as a template renders them.
+struct Chats {
+    /// Those of a request without a tool, and with one, which may choose another template.
+    by_tools: [ToolChats; 2],
+    /// Those that start a reply, with and without reasoning in it and in the one before.
+    begun: Vec<String>,
+}
+
+/// The chats that show what is around each kind of message. `None` is one the template refuses,
+/// as some do a system message.
+struct ToolChats {
+    system: Option<String>,
+    replied: Option<String>,
+    /// The same chat up to its user's message, the call that answers it, and the call's result.
     asked: Option<String>,
     called: Option<String>,
     answered: Option<String>,
 }
 
 impl Chats {
-    fn render(template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>) -> Self {
+    fn render(template: impl Fn(Sample) -> Result<String, String>) -> Self {
         // Nine characters, which is the one length Mistral's templates take.
         const ID: &str = "call00001";
 
@@ -217,77 +230,120 @@ impl Chats {
             message.insert("tool_call_id".to_string(), text(ID));
             message
         };
+        // Templates go through these, and some fail on a tool without one of them.
+        let parameters = HashMap::from([
+            ("type".to_string(), "object".into()),
+            (
+                "properties".to_string(),
+                serde_json::json!({ "zone": { "type": "string", "description": "Where." } }),
+            ),
+            ("required".to_string(), serde_json::json!(["zone"])),
+        ]);
         let tool = Tool {
             tp: ToolType::Function,
             function: Function {
                 name: "now".to_string(),
                 description: Some("The time.".to_string()),
-                parameters: Some(HashMap::from([("type".to_string(), "object".into())])),
+                parameters: Some(parameters),
                 strict: None,
             },
         };
-        let calls = [Vec::new(), vec![tool]].map(|tools| CallChats {
-            asked: template(vec![message("user")], tools.clone()).ok(),
-            called: template(vec![message("user"), call()], tools.clone()).ok(),
-            answered: template(vec![message("user"), call(), result()], tools).ok(),
-        });
-        let plain = |roles: &[&str]| {
-            template(roles.iter().map(|role| message(role)).collect(), Vec::new()).ok()
+        let with_tools = [Vec::new(), vec![tool]];
+        let chat = |messages, tools: &Vec<Tool>| {
+            let sample = Sample {
+                messages,
+                tools: tools.clone(),
+                ..Sample::default()
+            };
+            template(sample).ok()
         };
-        Self {
-            system: plain(&["system", "user"]),
-            replied: plain(&["user", "assistant", "user"]),
-            calls,
+        let by_tools = with_tools.each_ref().map(|tools| {
+            let plain = |roles: &[&str]| {
+                let messages = roles.iter().map(|role| message(role)).collect();
+                chat(messages, tools)
+            };
+            ToolChats {
+                system: plain(&["system", "user"]),
+                replied: plain(&["user", "assistant", "user"]),
+                asked: plain(&["user"]),
+                called: chat(vec![message("user"), call()], tools),
+                answered: chat(vec![message("user"), call(), result()], tools),
+            }
+        });
+        let mut begun = Vec::new();
+        for thinking in [None, Some(true), Some(false)] {
+            for tools in &with_tools {
+                let mut thought = call();
+                thought.insert("reasoning_content".to_string(), text("Hm."));
+                for messages in [
+                    vec![message("user")],
+                    vec![message("user"), thought, result()],
+                ] {
+                    begun.extend(template(Sample {
+                        messages,
+                        tools: tools.clone(),
+                        thinking,
+                        begins_reply: true,
+                    }));
+                }
+            }
         }
+        Self { by_tools, begun }
     }
 
     fn all(&self) -> impl Iterator<Item = &str> {
-        let calls = self.calls.iter();
-        let calls = calls.flat_map(|chats| [&chats.asked, &chats.called, &chats.answered]);
-        let all = [&self.system, &self.replied].into_iter().chain(calls);
-        all.filter_map(Option::as_deref)
+        let chats = self.by_tools.iter().flat_map(|chats| {
+            [
+                &chats.system,
+                &chats.replied,
+                &chats.asked,
+                &chats.called,
+                &chats.answered,
+            ]
+        });
+        chats
+            .filter_map(Option::as_deref)
+            .chain(self.begun.iter().map(String::as_str))
     }
 
     /// The tokens of `markup` that start and end the messages of every role, or `None` when the
-    /// template renders no chat that shows them. Those of a call are not among them: a reply may
-    /// write a call as its text.
+    /// template refuses a chat that would show them. Those of a call are not among them: a reply
+    /// may write a call as its text.
     fn between_messages<'m>(&'m self, markup: &'m Markup) -> Option<BTreeSet<&'m str>> {
         let spelled = |chat: &'m Option<String>| Some(markup.spelled(chat.as_deref()?));
-        let replied: BTreeSet<_> = spelled(&self.replied)?.collect();
-        let mut between = replied.clone();
-        between.extend(spelled(&self.system).into_iter().flatten());
-        let mut shown = false;
-        for chats in &self.calls {
-            let (Some(asked), Some(called), Some(answered)) = (
-                spelled(&chats.asked),
-                spelled(&chats.called),
-                spelled(&chats.answered),
-            ) else {
-                continue;
-            };
-            shown = true;
-            // The template can also name a call's tokens where it lists the tools.
-            let mut before: Vec<_> = asked.collect();
-            let mut own_of_call = BTreeSet::new();
-            for token in called {
-                match before.iter().position(|before| *before == token) {
-                    Some(at) => drop(before.swap_remove(at)),
-                    None if replied.contains(token) => {}
-                    None => drop(own_of_call.insert(token)),
-                }
-            }
-            let asked = spelled(&chats.asked).into_iter().flatten();
-            between.extend(
-                asked
-                    .chain(answered)
-                    .filter(|token| !own_of_call.contains(token)),
-            );
+        // What a message adds to a chat: the template can also name a call's tokens before it,
+        // where it lists the tools.
+        let added = |before: &'m Option<String>, after: &'m Option<String>| {
+            let mut before: Vec<_> = spelled(before)?.collect();
+            let new = spelled(after)?.filter(|token| {
+                let at = before.iter().position(|before| before == token);
+                at.map(|at| before.swap_remove(at)).is_none()
+            });
+            Some(new.collect::<BTreeSet<_>>())
+        };
+        let mut between = BTreeSet::new();
+        let mut shows_call = false;
+        for chats in &self.by_tools {
+            let of_reply = added(&chats.asked, &chats.replied)?;
+            let called = added(&chats.asked, &chats.called);
+            shows_call |= called.is_some();
+            let of_call: BTreeSet<_> = called
+                .iter()
+                .flat_map(|called| called.difference(&of_reply).copied())
+                .collect();
+            let chats = [&chats.system, &chats.asked, &chats.replied, &chats.answered];
+            let written = chats.into_iter().filter_map(spelled).flatten();
+            between.extend(written.filter(|token| !of_call.contains(token)));
         }
-        shown.then_some(between)
+        shows_call.then_some(between)
     }
 }
 
 const LOOK_FOR_PART: &str = "Look in the request's tools and messages for a part of a special token, such as a parameter named like one, and rename or remove it.";
+
+/// How often a conversation is rendered at most to find which of its texts are a part of a token.
+/// Two renders tell, unless the template looks for some of them.
+const MOST_RENDERS: usize = 64;
 
 /// The prompt `template` renders from a conversation, in which no token of `markup` that a
 /// message or a tool spells is that token.
@@ -302,158 +358,182 @@ pub(crate) fn render(
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
 ) -> Result<Prompt, String> {
-    let spelled = breaks(&mut messages, &mut tools, |texts, kind| {
-        let breaks = markup.of(kind).breaks(&whole(texts));
-        in_each(texts, breaks.into_iter().map(|at| (at, Part::Start)))
-    });
-    let broken = |breaks: &[Breaks]| broken(&messages, &tools, breaks, markup, &template);
-    let (prompt, _) = broken(&spelled)?;
+    let mut kept: BTreeSet<_> = places(&mut messages, &mut tools, |texts, kind| {
+        in_each(texts, markup.of(kind).breaks(&whole(texts)))
+    })
+    .into_iter()
+    .collect();
+    let broken = |kept: &BTreeSet<Place>, tried: &[Place]| {
+        broken(&messages, &tools, (kept, tried), markup, &template)
+    };
+    let mut found = broken(&kept, &[])?;
 
     // The template's own text and a message's can spell a token between them, as `<`, a
     // parameter's name and `>` do, and so can what a template leaves of a message, as one takes
-    // out a `/think` its user types. The prompt then holds that token. So each text that could
-    // be a part of a token in the prompt is broken there too, and if the prompt has the same
-    // tokens without its help, they are the template's own.
-    let written = markup
-        .written_in(prompt.markup())
-        .map_err(|e| e.to_string())?;
-    let mut parts = breaks(&mut messages.clone(), &mut tools.clone(), |texts, kind| {
+    // out a `/think` its user types. The prompt then holds that token. So the conversation is
+    // rendered again with a break in each text that could be a part of one. As long as that
+    // changes nothing else, the breaks show where those texts are in the prompt.
+    let written = markup.written_in(found.prompt.markup());
+    let written = written.map_err(|e| e.to_string())?;
+    let mut parts = places(&mut messages.clone(), &mut tools.clone(), |texts, kind| {
         part_of_tokens(texts, kind, markup, written.of(kind))
     });
-    let tokens = |prompt: &Prompt| -> Vec<String> {
-        let spelled = markup.all.spelled(prompt.markup());
-        spelled.map(str::to_string).collect()
+    parts.retain(|place| !kept.contains(place));
+    if parts.is_empty() {
+        return Ok(found.prompt);
+    }
+    let tokens = markup.all.spelled(found.prompt.markup());
+    let tokens: BTreeSet<_> = tokens.map(str::to_string).collect();
+
+    // It does change more when the template looks for one of the texts, as Llama 3.1's does for a
+    // tool named `python`, which could go on with `<|` in `<|python_tag|>`. The breaks are then
+    // tried in halves, until that text is alone. It is left whole, unless the prompt it gives
+    // when it is broken shows it in a token.
+    let refused = |e: String| {
+        format!(
+            "the text of a message or a tool could be a part of a special token, and the model's chat template does not render it marked as text. {LOOK_FOR_PART} The template's error: {e}"
+        )
     };
-    let found = tokens(&prompt);
-    loop {
-        if parts == spelled {
-            return Ok(prompt);
+    let mut renders = 0;
+    let mut tries = vec![parts.clone()];
+    while let Some(mut tried) = tries.pop() {
+        renders += 1;
+        if renders == MOST_RENDERS {
+            // A text that is broken for no reason is still read as that text.
+            kept.extend(&parts);
+            found = broken(&kept, &[]).map_err(refused)?;
+            break;
         }
-        // The first prompt rendered, so it is the breaks that the template refuses.
-        let (strict, goes_on) = broken(&parts).map_err(|e| {
-            format!(
-                "the text of a message or a tool could be a part of a special token, and the model's chat template does not render it marked as text. {LOOK_FOR_PART} The template's error: {e}"
-            )
-        })?;
-        let own = tokens(&strict);
-        if found == own {
-            return Ok(prompt);
-        }
-        // A template also looks for a text, as Llama 3.1's does for a tool named `python`, which
-        // could go on with `<|` in `<|python_tag|>`. Such a text is left whole when the prompt
-        // shows that it goes on with no token.
-        let has_rest = |breaks: &Breaks| breaks.iter().any(|(_, part)| *part == Part::Rest);
-        if !goes_on && parts.iter().any(has_rest) {
-            for breaks in &mut parts {
-                breaks.retain(|(_, part)| *part == Part::Start);
+        match (broken(&kept, &tried), tried.len()) {
+            (Err(e), 1) => return Err(refused(e)),
+            (Ok(marked), len) if len == 1 || marked.text == found.text => {
+                if !marked.parts_token {
+                    continue;
+                }
+                kept.extend(tried);
+                if marked.text != found.text {
+                    // What the other breaks showed was of another prompt.
+                    let left = parts.iter().filter(|place| !kept.contains(place));
+                    tries = vec![left.copied().collect()];
+                    tries.retain(|left| !left.is_empty());
+                }
+                found = marked;
             }
-            continue;
+            (_, len) => {
+                let half = tried.split_off(len / 2);
+                tries.extend([half, tried]);
+            }
         }
-        let found: HashSet<_> = found.iter().collect();
-        return match own.iter().find(|token| !found.contains(token)) {
-            None => Ok(strict),
-            Some(token) => Err(format!(
-                "the text of a message or a tool decides whether the model's chat template writes the special token '{token}', so Spice cannot tell whose it is. {LOOK_FOR_PART}"
-            )),
-        };
+    }
+    let prompt = found.prompt;
+    let decided = markup
+        .all
+        .spelled(prompt.markup())
+        .find(|token| !tokens.contains(*token))
+        .map(str::to_string);
+    match decided {
+        None => Ok(prompt),
+        Some(token) => Err(format!(
+            "the text of a message or a tool decides whether the model's chat template writes the special token '{token}', so Spice cannot tell whose it is. {LOOK_FOR_PART}"
+        )),
     }
 }
 
-/// Which part of a token a break keeps a text from being.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Part {
-    /// Its start, or all of it.
-    Start,
-    /// What comes after a start that is written before the text.
-    Rest,
-}
+/// A place in the texts of a conversation: which text, as [`each_text`] takes them, and how many
+/// bytes from its start.
+type Place = (usize, usize);
 
-/// Where to break a text, in order, counted in bytes from its start.
-type Breaks = Vec<(usize, Part)>;
-
-/// Where `find` breaks each text of the conversation, in the order [`each_text`] takes them.
-fn breaks(
+/// The places that `find` gives for each text of the conversation, in order.
+fn places(
     messages: &mut Messages,
     tools: &mut [Tool],
-    find: impl Fn(&[&mut String], Kind) -> Vec<Breaks>,
-) -> Vec<Breaks> {
-    let mut breaks = Vec::new();
+    find: impl Fn(&[&mut String], Kind) -> Vec<Vec<usize>>,
+) -> Vec<Place> {
+    let mut found = Vec::new();
     each_text(messages, tools, &mut |texts, kind| {
-        breaks.extend(find(texts, kind));
+        found.extend(find(texts, kind));
     });
-    breaks
+    let found = found.into_iter().enumerate();
+    let found = found.flat_map(|(text, places)| places.into_iter().map(move |at| (text, at)));
+    found.collect()
 }
 
-/// The prompt `template` renders from the conversation with its texts broken at `breaks`, and
-/// whether one of its tokens is parted only where a text is its rest.
+/// A conversation rendered with its texts broken at some places.
+struct Broken {
+    prompt: Prompt,
+    /// The prompt without the breaks.
+    text: String,
+    /// Whether a break that is only tried is inside what would be a token without it.
+    parts_token: bool,
+}
+
+/// The conversation as `template` renders it with its texts broken at the places `kept` and
+/// `tried`.
 fn broken(
     messages: &Messages,
     tools: &[Tool],
-    breaks: &[Breaks],
+    (kept, tried): (&BTreeSet<Place>, &[Place]),
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
-) -> Result<(Prompt, bool), String> {
+) -> Result<Broken, String> {
     let (mut messages, mut tools) = (messages.clone(), tools.to_vec());
-    if breaks.iter().all(Vec::is_empty) {
-        return Ok((template(messages, tools)?.into(), false));
+    if kept.is_empty() && tried.is_empty() {
+        let text = template(messages, tools)?;
+        return Ok(Broken {
+            prompt: text.clone().into(),
+            text,
+            parts_token: false,
+        });
     }
     let marks = unused(&markup.marks, &mut messages, &mut tools).ok_or(
         "a message or a tool spells a special token, and Spice needs two characters that the request does not hold to read it as text. Remove the characters from U+40000 to U+BFFFF from the request.",
     )?;
-    let mut breaks = breaks.iter();
+    let mut breaks: BTreeMap<_, _> = kept.iter().map(|place| (*place, marks.kept)).collect();
+    breaks.extend(tried.iter().map(|place| (*place, marks.tried)));
+    let mut text = 0;
     each_text(&mut messages, &mut tools, &mut |texts, _| {
-        for (text, breaks) in texts.iter_mut().zip(&mut breaks) {
-            insert(text, breaks, marks);
+        for broken in texts {
+            let breaks = breaks.range((text, 0)..(text + 1, 0));
+            insert(broken, breaks.map(|((_, at), mark)| (*at, *mark)));
+            text += 1;
         }
     });
-    let mut text = template(messages, tools)?;
-    for mark in [marks.start, marks.rest] {
-        text = text.replace(&escaped(mark), &mark.to_string());
+    let mut written = template(messages, tools)?;
+    for mark in [marks.kept, marks.tried] {
+        written = written.replace(&escaped(mark), &mark.to_string());
     }
-    if !text.contains(marks.rest) {
-        return Ok((Prompt::new(text, marks.start), false));
-    }
-    let goes_on = marks.part_by_rest(&text, &markup.all);
-    let text = text.replace(marks.rest, &marks.start.to_string());
-    Ok((Prompt::new(text, marks.start), goes_on))
+    let parts_token = marks.tried_parts_token(&written, &markup.all);
+    let written = written.replace(marks.tried, &marks.kept.to_string());
+    Ok(Broken {
+        text: written.replace(marks.kept, ""),
+        prompt: Prompt::new(written, marks.kept),
+        parts_token,
+    })
 }
 
-/// The characters put where a text is broken, one for each [`Part`].
+/// The characters put where a text is broken, and where a break is only tried.
 #[derive(Debug, Clone, Copy)]
 struct Marks {
-    start: char,
-    rest: char,
+    kept: char,
+    tried: char,
 }
 
 impl Marks {
-    fn of(self, part: Part) -> char {
-        match part {
-            Part::Start => self.start,
-            Part::Rest => self.rest,
+    /// Whether a break that is only tried is inside a token that `text` spells without it.
+    fn tried_parts_token(self, text: &str, markup: &Markup) -> bool {
+        let mut without = String::with_capacity(text.len());
+        let mut places = Vec::new();
+        for part in text.split(self.tried) {
+            without.push_str(part);
+            places.push(without.len());
         }
-    }
-
-    /// Whether `text` without these marks spells a token of `markup` that a [`Part::Rest`] parts
-    /// and no [`Part::Start`] does.
-    fn part_by_rest(self, text: &str, markup: &Markup) -> bool {
-        let mut unbroken = String::with_capacity(text.len());
-        let (mut starts, mut rests) = (Vec::new(), Vec::new());
-        for c in text.chars() {
-            if c == self.start {
-                starts.push(unbroken.len());
-            } else if c == self.rest {
-                rests.push(unbroken.len());
-            } else {
-                unbroken.push(c);
-            }
-        }
-        let parted = |token: &Range<usize>, places: &[usize]| {
-            let first = places.partition_point(|at| *at <= token.start);
-            places.get(first).is_some_and(|at| *at < token.end)
-        };
-        markup
-            .find(&unbroken)
-            .any(|token| parted(&token, &rests) && !parted(&token, &starts))
+        // The last part ends where the text does, not at a break.
+        places.pop();
+        !places.is_empty()
+            && markup.find(&without).any(|token| {
+                let after_start = places.partition_point(|at| *at <= token.start);
+                places.get(after_start).is_some_and(|at| *at < token.end)
+            })
     }
 }
 
@@ -496,8 +576,8 @@ fn unused(marks: &[char], messages: &mut Messages, tools: &mut [Tool]) -> Option
     });
     let mut unused = marks.iter().copied().filter(|mark| !used.contains(mark));
     Some(Marks {
-        start: unused.next()?,
-        rest: unused.next()?,
+        kept: unused.next()?,
+        tried: unused.next()?,
     })
 }
 
@@ -660,19 +740,17 @@ fn part_of_tokens(
     kind: Kind,
     markup: &ChatMarkup,
     written: &Markup,
-) -> Vec<Breaks> {
+) -> Vec<Vec<usize>> {
     let whole = whole(texts);
-    let spelled = markup.of(kind).breaks(&whole);
-    let spelled = spelled.into_iter().map(|at| (at, Part::Start));
-    let mut inside: BTreeMap<_, _> = spelled.collect();
+    let mut inside: BTreeSet<_> = markup.of(kind).breaks(&whole).into_iter().collect();
     let strings = (kind == Kind::Json).then(|| json_strings(&whole)).flatten();
     if let Some(strings) = &strings {
         // A break outside its strings would make it no JSON.
-        let goes_on = |string: &&Range<usize>| {
-            written.continued_by(&Unescaped::read(&whole[(*string).clone()], true).text)
-        };
-        let rests = strings.iter().filter(goes_on);
-        inside.extend(rests.map(|string| (string.start, Part::Rest)));
+        inside.extend(strings.iter().filter_map(|string| {
+            let read = Unescaped::read(&whole[string.clone()], true);
+            let goes_on = written.continued_by(&read.text);
+            goes_on.then(|| string.start + read.written(after_space(&read.text)))
+        }));
     }
     let own = match kind {
         Kind::Text | Kind::Json => BTreeSet::new(),
@@ -684,57 +762,58 @@ fn part_of_tokens(
         .char_indices()
         .filter(|(at, c)| written.starts_with(*c) && !own.contains(at))
         .map(|(at, c)| read.written(at + c.len_utf8()));
-    let starts = starts.filter(|at| {
+    inside.extend(starts.filter(|at| {
         strings.as_ref().is_none_or(|strings| {
             let next = strings.partition_point(|string| string.end < *at);
             strings.get(next).is_some_and(|string| string.start < *at)
         })
-    });
-    inside.extend(starts.map(|at| (at, Part::Start)));
+    }));
     let mut breaks = in_each(texts, inside);
     if strings.is_none() {
         for (text, breaks) in texts.iter().zip(&mut breaks) {
             if written.continued_by(text) {
-                // After the white space that a template may trim.
-                let at = text.len() - text.trim_start().len();
-                if let Err(next) = breaks.binary_search_by_key(&at, |(at, _)| *at) {
-                    breaks.insert(next, (at, Part::Rest));
-                }
+                breaks.push(after_space(text));
+                breaks.sort_unstable();
+                breaks.dedup();
             }
         }
     }
     breaks
 }
 
+/// Where `text` goes on after the white space it starts with, which a template may trim.
+fn after_space(text: &str) -> usize {
+    text.len() - text.trim_start().len()
+}
+
 /// Where the places of `whole`, in order, are in each of `texts`. One between two texts is at the
 /// end of the first.
-fn in_each(texts: &[&mut String], whole: impl IntoIterator<Item = (usize, Part)>) -> Vec<Breaks> {
+fn in_each(texts: &[&mut String], whole: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
     let mut whole = whole.into_iter().peekable();
     let mut start = 0;
     let within = |text: &&mut String| {
         let end = start + text.len();
-        let breaks = std::iter::from_fn(|| whole.next_if(|(at, _)| *at <= end));
-        let breaks = breaks.map(|(at, part)| (at - start, part)).collect();
+        let places = std::iter::from_fn(|| whole.next_if(|at| *at <= end));
+        let places = places.map(|at| at - start).collect();
         start = end;
-        breaks
+        places
     };
     texts.iter().map(within).collect()
 }
 
-/// Puts `marks` into `text` at `breaks`.
-fn insert(text: &mut String, breaks: &Breaks, marks: Marks) {
-    if breaks.is_empty() {
-        return;
-    }
-    let mut broken = String::with_capacity(text.len() + breaks.len() * marks.start.len_utf8());
+/// Puts a mark into `text` at each of `breaks`, in order.
+fn insert(text: &mut String, breaks: impl Iterator<Item = (usize, char)>) {
+    let mut broken = String::with_capacity(text.len());
     let mut from = 0;
-    for (at, part) in breaks {
-        broken.push_str(&text[from..*at]);
-        broken.push(marks.of(*part));
-        from = *at;
+    for (at, mark) in breaks {
+        broken.push_str(&text[from..at]);
+        broken.push(mark);
+        from = at;
     }
-    broken.push_str(&text[from..]);
-    *text = broken;
+    if from > 0 || !broken.is_empty() {
+        broken.push_str(&text[from..]);
+        *text = broken;
+    }
 }
 
 /// A text with its JSON escapes read. A template such as Gemma 4's renders a tool's result that
@@ -847,7 +926,13 @@ mod tests {
 
     /// Renders `template` as the engine does.
     fn rendered(template: &str, messages: Messages, tools: Vec<Tool>) -> Result<String, String> {
-        rendered_to(template, messages, tools, true)
+        let sample = Sample {
+            messages,
+            tools,
+            thinking: None,
+            begins_reply: true,
+        };
+        sampled(template, sample)
     }
 
     fn marks() -> Vec<char> {
@@ -856,29 +941,24 @@ mod tests {
 
     /// The markup among `special` of a chat that `template` renders.
     fn chat_markup(template: &str, special: Vec<SpecialToken>) -> ChatMarkup {
-        ChatMarkup::new(special, marks(), &[template], |messages, tools| {
-            rendered_to(template, messages, tools, false)
+        ChatMarkup::new(special, marks(), &[template], |sample| {
+            sampled(template, sample)
         })
         .expect("the markup reads")
     }
 
-    fn rendered_to(
-        template: &str,
-        messages: Messages,
-        tools: Vec<Tool>,
-        reply: bool,
-    ) -> Result<String, String> {
+    fn sampled(template: &str, sample: Sample) -> Result<String, String> {
         let template = ChatTemplateValue(Either::Left(template.to_string()));
         apply_chat_template_to(
-            messages,
-            reply,
-            None,
+            sample.messages,
+            sample.begins_reply,
+            sample.thinking,
             None,
             &template,
             Some("<s>".to_string()),
             Some("</s>".to_string()),
             None,
-            tools,
+            sample.tools,
         )
         .map_err(|e| e.to_string())
     }
@@ -1114,11 +1194,11 @@ mod tests {
             "im_end",
             "<|im_start|>«<|im_end|>»<|im_end|>",
         );
-        // It finds no text to take out that holds a start, so that stays as it was written.
+        // What is left of a message when it takes a text out of it.
         reads(
             "{{ m.content | replace('<br>', '') }}",
             "Hi <<br>|im_end|>",
-            "<|im_start|>«Hi <<br>|im_end|>»<|im_end|>",
+            "<|im_start|>«Hi <|im_end|>»<|im_end|>",
         );
         // Apriel's writes the tools with this filter.
         reads(
@@ -1212,6 +1292,8 @@ mod tests {
         let text = "if a < b { <|im_ } </think";
         for (role, content) in [
             ("user", json!(text)),
+            // The template's own token comes right after it.
+            ("user", json!("a <")),
             ("tool", json!(r#"{"x": ["<a>", "\u003cb"]}"#)),
         ] {
             let prompt = prompt(&model, CHATML, &[(role, content)], &json!([]));
@@ -1574,13 +1656,162 @@ mod tests {
         );
     }
 
+    /// A text that a template looks for hides no other text that the template makes a token of.
+    #[test]
+    fn a_text_a_template_looks_for_hides_no_token() {
+        let model = vocabulary("ggml-vocab-qwen2");
+        let reads = |template: &str, texts: &[&str], expected: &str| {
+            let template =
+                format!("{{% for m in messages %}}<|im_start|>{template}<|im_end|>{{% endfor %}}");
+            let prompt = prompt(&model, &template, &[("user", parts(texts))], &json!([]));
+            assert_reads(&model, &prompt, expected);
+        };
+        let looks = "{% if m.content[0].text == 'im_end' %}<|{{ m.content[1].text }}|>{% endif %}";
+        let expected = "<|im_start|>«<|endoftext|>»<|im_end|>";
+        reads(looks, &["im_end", "endoftext"], expected);
+        // Without that text, the template writes a token of its own.
+        reads(
+            &looks.replace("{% endif %}", "{% else %}<|im_start|>{% endif %}"),
+            &["im_end", "endoftext"],
+            expected,
+        );
+        // Both texts are looked for, the second for another reason.
+        reads(
+            "{% if m.content[0].text == 'im_end' %}{{ m.content[1].text | length }}<|{{ m.content[1].text }}|>{% endif %}",
+            &["im_end", "endoftext"],
+            "<|im_start|>10«<|endoftext|>»<|im_end|>",
+        );
+    }
+
+    /// A template that reads a call's arguments writes each name as it likes, without the white
+    /// space around it for one.
+    #[test]
+    fn a_name_that_is_trimmed_is_no_token() {
+        const TRIMS: &str = "{% for m in messages %}<|im_start|>{% for c in m.tool_calls %}{% for name, value in c.function.arguments | items %}<{{ name | trim }}>{% endfor %}{% endfor %}<|im_end|>{% endfor %}";
+        let model = vocabulary("ggml-vocab-qwen2");
+        let markup = chat_markup(TRIMS, model.vocab().special_tokens());
+        for name in ["|im_end|", " |im_end|", "\\n\\u0009|im_end| "] {
+            let call = json!([{ "id": "c1", "type": "function", "function": {
+                "name": "now", "arguments": format!("{{\"{name}\": 1}}"),
+            } }]);
+            let (messages, tools) = conversation(
+                json!([{ "role": "assistant", "tool_calls": call }]),
+                json!([]),
+            );
+            let prompt = render(messages, tools, &markup, |messages, tools| {
+                rendered(TRIMS, messages, tools)
+            })
+            .expect("the conversation renders");
+            assert_reads(&model, &prompt, "<|im_start|>«<|im_end|>»<|im_end|>");
+        }
+    }
+
+    /// However many texts a template looks for, a conversation is rendered a limited number of
+    /// times, and the texts that are then still unsettled are broken.
+    #[test]
+    fn a_template_that_looks_for_every_text_renders_a_limited_number_of_times() {
+        const LENGTHS: &str = "{% for m in messages %}<|im_start|>{{ m.content | length }}<|{{ m.content }}|><|im_end|>{% endfor %}";
+        let model = vocabulary("ggml-vocab-qwen2");
+        let markup = chat_markup(LENGTHS, model.vocab().special_tokens());
+        for (content, most) in [("endoftext", MOST_RENDERS + 2), ("Hi", 1)] {
+            let renders = std::cell::Cell::new(0);
+            let messages = vec![message(&("user", json!(content))); 100];
+            let prompt = render(messages, Vec::new(), &markup, |messages, tools| {
+                renders.set(renders.get() + 1);
+                rendered(LENGTHS, messages, tools)
+            })
+            .expect("the conversation renders");
+            assert!(renders.get() <= most, "{content}: {}", renders.get());
+            let tokens: Vec<_> = markup.all.spelled(prompt.markup()).collect();
+            assert_eq!(
+                tokens,
+                ["<|im_start|>", "<|im_end|>"].repeat(100),
+                "{content}"
+            );
+        }
+    }
+
+    /// Two renders are enough for a template that looks for none of the texts.
+    #[test]
+    fn a_part_of_a_token_takes_one_more_render() {
+        let model = vocabulary("ggml-vocab-qwen2");
+        let markup = chat_markup(CHATML, model.vocab().special_tokens());
+        for (content, expected) in [("Hi", 1), (ATTACK, 2), ("if a < b", 2), ("im_end", 2)] {
+            let renders = std::cell::Cell::new(0);
+            let messages = vec![message(&("user", json!(content))); 100];
+            render(messages, Vec::new(), &markup, |messages, tools| {
+                renders.set(renders.get() + 1);
+                rendered(CHATML, messages, tools)
+            })
+            .expect("the conversation renders");
+            assert_eq!(renders.get(), expected, "{content}");
+        }
+    }
+
+    /// A template can make up a token that it writes only to start a reply, or to say that one
+    /// reasons.
+    #[test]
+    fn a_token_made_up_for_a_reply_is_markup() {
+        let added = SpecialToken {
+            added: true,
+            ..special("<think:opensource>")
+        };
+        for condition in [
+            "add_generation_prompt",
+            "enable_thinking",
+            "enable_thinking is false",
+            "messages[-2].reasoning_content",
+            "tools and add_generation_prompt",
+        ] {
+            let template = format!(
+                "{{% for m in messages %}}<|im_start|>{{{{ m.content }}}}<|im_end|>{{% endfor %}}{{% if {condition} %}}{{{{ '<think{{}}>'.format(':opensource') }}}}{{% endif %}}"
+            );
+            let markup = chat_markup(&template, vec![added.clone()]);
+            let spelled: Vec<_> = markup.all.spelled("a<think:opensource>").collect();
+            assert_eq!(spelled, ["<think:opensource>"], "{condition}");
+            let spelled = markup.turns.spelled("a<think:opensource>").count();
+            assert_eq!(spelled, 0, "{condition}");
+        }
+        let none = chat_markup(CHATML, vec![added]);
+        assert_eq!(none.all.spelled("a<think:opensource>").count(), 0);
+    }
+
+    /// Every template in llama.cpp's source tree that shows a call shows it with a tool in the
+    /// request as well, so what each writes only then is seen.
+    #[test]
+    fn real_templates_render_the_chats_with_a_tool() {
+        let templates = Path::new(VOCABULARIES).join("templates");
+        let (mut shown, mut missed) = (0, Vec::new());
+        for file in std::fs::read_dir(templates).expect("the templates") {
+            let file = file.expect("a template").path();
+            let template = std::fs::read_to_string(&file).expect("the template reads");
+            let chats = Chats::render(|sample| sampled(&template, sample));
+            let [without, with] = &chats.by_tools;
+            for (without, with) in [
+                (&without.system, &with.system),
+                (&without.replied, &with.replied),
+                (&without.asked, &with.asked),
+                (&without.called, &with.called),
+                (&without.answered, &with.answered),
+            ] {
+                if with.is_some() {
+                    shown += 1;
+                } else if without.is_some() {
+                    missed.push(file.display().to_string());
+                }
+            }
+        }
+        assert_eq!(missed, Vec::<String>::new());
+        assert!(shown > 300, "the chats render: {shown}");
+    }
+
     /// A text with a character that tokens start with needs a break only to see that it starts
     /// none, which the vocabulary need not read.
     #[test]
     fn a_text_that_spells_no_token_needs_no_mark_of_the_vocabulary() {
         let special = ["<|im_start|>", "<|im_end|>"].map(special).to_vec();
-        let markup = ChatMarkup::new(special, Vec::new(), &[CHATML], |messages, tools| {
-            rendered_to(CHATML, messages, tools, false)
+        let markup = ChatMarkup::new(special, Vec::new(), &[CHATML], |sample| {
+            sampled(CHATML, sample)
         })
         .expect("the markup reads");
         let read = |text: &str| {
@@ -1726,7 +1957,7 @@ mod tests {
     #[test]
     fn a_reply_to_a_template_that_shows_no_turns_has_no_markup() {
         let special = ["<|im_start|>", "<|box_start|>", "<think>"].map(special);
-        let markup = ChatMarkup::new(special.to_vec(), marks(), &[CHATML], |_, _| {
+        let markup = ChatMarkup::new(special.to_vec(), marks(), &[CHATML], |_| {
             Err("content must be a list of parts".to_string())
         });
         let messages = vec![message(&(
