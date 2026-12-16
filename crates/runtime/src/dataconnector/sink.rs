@@ -46,6 +46,9 @@ use super::{
     ParameterSpec,
 };
 use crate::opentelemetry_logs::{LOGS_STORE_SCHEMA, OTLP_LOGS_PARAM, is_otlp_logs_store_param};
+use crate::opentelemetry_store::{
+    METRICS_STORE_SCHEMA, OTLP_METRICS_PARAM, is_otlp_metrics_store_param,
+};
 
 /// The schema a `sink` source advertises when it has no acceleration to inherit from.
 ///
@@ -154,6 +157,13 @@ fn is_otlp_logs_dataset(spec: &DatasetSpec) -> bool {
     spec.params
         .get(OTLP_LOGS_PARAM)
         .is_some_and(|value| is_otlp_logs_store_param(value))
+}
+
+/// Whether a dataset's spec routes OTLP metrics to it (`otlp_metrics: all`).
+fn is_otlp_metrics_dataset(spec: &DatasetSpec) -> bool {
+    spec.params
+        .get(OTLP_METRICS_PARAM)
+        .is_some_and(|value| is_otlp_metrics_store_param(value))
 }
 
 /// The configuration error for an `otlp_logs: all` dataset that Cayenne does not accelerate,
@@ -274,6 +284,15 @@ impl DataConnectorFactory for SinkConnectorFactory {
                 }
                 return Ok(Arc::new(SinkConnector::with_known_schema(Arc::clone(
                     &LOGS_STORE_SCHEMA,
+                ))) as Arc<dyn DataConnector>);
+            }
+
+            // The metrics store schema is fixed too, so register it at load as well.
+            if let ConnectorComponent::Dataset(spec) = &params.component
+                && is_otlp_metrics_dataset(spec)
+            {
+                return Ok(Arc::new(SinkConnector::with_known_schema(Arc::clone(
+                    &METRICS_STORE_SCHEMA,
                 ))) as Arc<dyn DataConnector>);
             }
 

@@ -1,7 +1,6 @@
-# Known failing: an `otlp_metrics: all` dataset reports `Ready` at start, but
-# `SELECT` on it fails with "table 'spice.public.otel_metrics' not found" until
-# the first export arrives. Its schema is fixed, as the logs store's is, and
-# the logs store answers before its first export.
+# An `otlp_metrics: all` dataset has a fixed schema, so it answers queries with
+# no rows as soon as it is `Ready`, as the logs store does, instead of failing
+# with "table not found" until its first export arrives.
 name: otlp-metrics-queryable-before-first-export
 duration: 15s
 description: >

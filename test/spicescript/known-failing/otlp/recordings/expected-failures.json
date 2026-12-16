@@ -109,24 +109,6 @@
       "group": "otlp"
     }
   ],
-  "otlp-metrics-queryable-before-first-export": [
-    {
-      "run": "otlp-metrics-queryable-before-first-export",
-      "who": "default",
-      "key": "query: SELECT count(*) AS n FROM otel_metrics",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. table 'spice.public.otel_metrics' not found: table 'spice.public.otel_metrics' not found",
-      "group": "otlp"
-    },
-    {
-      "run": "otlp-metrics-queryable-before-first-export",
-      "who": "default",
-      "key": "query: SELECT count(*) AS n FROM (SELECT metric_name, series_hash, count, bucket_counts, quantiles FROM otel_metrics) t",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. table 'spice.public.otel_metrics' not found: table 'spice.public.otel_metrics' not found",
-      "group": "otlp"
-    }
-  ],
   "otlp-metrics-store-retention": [
     {
       "run": "otlp-metrics-store-retention",
