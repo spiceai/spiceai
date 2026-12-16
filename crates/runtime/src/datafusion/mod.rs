@@ -1683,6 +1683,11 @@ pub struct DataFusion {
     /// to them at write time, so the tables need not exist yet. Absent when
     /// unconfigured.
     pub(crate) drasi_forwarders: OnceLock<Arc<crate::drasi::internal::InternalForwarders>>,
+    /// One permit per commit of a staged batch this instance keeps for its
+    /// query runtime, waiting or running, whoever sent the batch: another
+    /// instance through `PublisherService` or this instance itself (see
+    /// [`crate::staged_ingest`]).
+    pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
 
     /// Signalled after each completed streaming write; the cluster executor
     /// statistics reporter listens so scheduler-side stats (and the COUNT(*)
@@ -1713,7 +1718,7 @@ pub struct DataFusion {
     pub(crate) task_history_captured_output: bool,
     // Dedicated runtime for CPU-bound DataFusion queries
     cpu_runtime: OnceLock<ManagedTokioRuntime>,
-    // Small runtime for queries that read a bounded set of rows by primary key
+    // Dedicated runtime for queries that read a bounded set of rows by primary key
     // (`point_lookup::is_bounded_key_lookup`), so a lookup does not queue behind
     // analytical work on `cpu_runtime`.
     interactive_runtime: OnceLock<ManagedTokioRuntime>,
@@ -3880,7 +3885,7 @@ impl DataFusion {
     pub async fn hold_accelerator_write_lock(
         &self,
         table_reference: &TableReference,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         let table_provider = self.get_table_provider(table_reference).await.ok()?;
         let lock = accelerated_table_of(&table_provider, AcceleratedTable::accelerator_write_lock)?;
         Some(lock.lock_owned().await)
@@ -4929,7 +4934,8 @@ impl DataFusion {
         };
 
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
-        let accelerator_write_mutex: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock> =
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
         let mut accelerated_table_builder = AcceleratedTable::builder(
             Arc::clone(&self.runtime_status),
@@ -4951,6 +4957,14 @@ impl DataFusion {
             &self.ctx,
         ) {
             accelerated_table_builder.groups_appends_by(grouping);
+        }
+        // A file-backed, unpartitioned Cayenne table orders concurrent writes
+        // under its own write lock and commits them together.
+        if acceleration_settings.engine == Engine::Cayenne
+            && !matches!(acceleration_settings.mode, Mode::Memory)
+            && acceleration_settings.partition_by.is_empty()
+        {
+            accelerated_table_builder.orders_concurrent_direct_writes();
         }
         accelerated_table_builder.data_update_publisher(Some(
             crate::dataupdate::DataUpdatePublisher::new(
