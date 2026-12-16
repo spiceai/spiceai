@@ -3280,23 +3280,27 @@ mod tests {
     /// Callers that each send their next append as soon as the last is answered
     /// come to be all written by every write, not by every second one. Eight
     /// callers' 320 appends: the first trial writes one append and seven in
-    /// turn, 16 writes for 64 appends; the queue then tries the wait, every
-    /// write holds one append of each caller, appends are answered in half the
-    /// time, and the wait is kept: 32 writes for the other 256. Without the
-    /// wait they would take 64.
+    /// turn, 16 writes for 64 appends; the queue then tries the wait, and every
+    /// write holds one append of each caller, 16 writes for 128; it writes one
+    /// more trial without the wait to compare the wait with, 16 writes for 64;
+    /// and it keeps the wait: 8 writes for the last 64. Without the wait they
+    /// would take 16.
     #[tokio::test(start_paused = true)]
     async fn callers_that_come_straight_back_share_every_write() {
         for turnaround in [MS, 6 * MS, 9 * MS] {
             let started = tokio::time::Instant::now();
             let writes = closed_loop(8, 40, 20 * MS, turnaround).await;
             let mut expected = [1, 7].repeat(8);
-            expected.extend([8; 32]);
+            expected.extend([8; 16]);
+            expected.extend([1, 7].repeat(8));
+            expected.extend([8; 8]);
             assert_eq!(writes, expected, "callers back after {turnaround:?}");
-            // 48 writes, and a turnaround before each of the 32 that waited
-            // for the callers and after the last.
+            // 56 writes, and a turnaround before each of the 24 that waited
+            // for the callers, before the first of the trial that followed the
+            // first wait, and after the last.
             assert_eq!(
                 started.elapsed(),
-                48 * 20 * MS + 33 * turnaround,
+                56 * 20 * MS + 26 * turnaround,
                 "callers back after {turnaround:?}"
             );
         }
