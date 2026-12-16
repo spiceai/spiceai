@@ -75,6 +75,9 @@ pub(crate) struct UncommittedFiles {
     final_key_writes: Mutex<HashMap<String, FinalKeyWrite>>,
     /// Names of deletion-vector files written and not known to be committed.
     deletion_files: Mutex<HashSet<String>>,
+    /// The open uploads and PUTs of each dataset store this table and the
+    /// tables it replaced write through ([`Self::holds_open_upload`]).
+    open_uploads: Mutex<Vec<std::sync::Weak<crate::dataset_storage::OpenUploads>>>,
 }
 
 /// The snapshots an append writing at its final keys may commit into.
@@ -358,6 +361,13 @@ impl UncommittedFiles {
             })
     }
 
+    /// How many writes that put their files at their final keys have begun
+    /// and not yet ended.
+    #[cfg(test)]
+    pub(crate) fn final_key_writes_open(&self) -> usize {
+        self.final_key_writes.lock().len()
+    }
+
     /// Whether any write that puts its files at their final keys in
     /// `directory`'s directory has begun and not yet ended, pinned or not.
     #[cfg(test)]
@@ -453,6 +463,28 @@ impl UncommittedFiles {
         for name in names {
             held.remove(name);
         }
+    }
+
+    /// Counts the uploads open in `uploads`, a dataset store's, in
+    /// [`Self::holds_open_upload`] while that store lives.
+    pub(crate) fn add_open_uploads(&self, uploads: &Arc<crate::dataset_storage::OpenUploads>) {
+        let mut open = self.open_uploads.lock();
+        open.retain(|registered| registered.strong_count() > 0);
+        open.push(Arc::downgrade(uploads));
+    }
+
+    /// Whether a write of this process has an upload of `location` open: a
+    /// multipart upload begun and its handle not yet dropped after it completed
+    /// or aborted, or a PUT its caller still awaits. A write
+    /// publishes its uploads only after the sink closes every file, so until
+    /// then an upload is open here and no file record names it. The orphan
+    /// sweep never aborts such an upload, whatever its age.
+    pub(crate) fn holds_open_upload(&self, location: &object_store::path::Path) -> bool {
+        self.open_uploads
+            .lock()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|uploads| uploads.contains(location))
     }
 
     /// The deletion-vector files still held, by name.
@@ -609,6 +641,7 @@ impl UncommittedFilesObserver {
                 &self.schema.schema,
             )?),
             schema,
+            dictionary_columns: Some(crate::json_shred::dictionary_columns(footer)),
         })
     }
 }
@@ -641,6 +674,7 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         size: u64,
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
+        _digest: Option<u128>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {

@@ -551,6 +551,16 @@ impl Table {
     }
 }
 
+/// Appends as many 2,000-row files after `last` as the tables here take to trigger a
+/// small-file pass (3), and returns the new last id.
+async fn append_a_trigger_of_files(table: &Table, mut last: i64) -> i64 {
+    for _ in 0..3 {
+        table.insert(last + 1, last + 2_000).await;
+        last += 2_000;
+    }
+    last
+}
+
 /// Calls the small-file compaction entry until it reports a pass, within a bound.
 async fn try_compact(table: &Table) -> bool {
     for _ in 0..40 {
@@ -623,9 +633,9 @@ async fn subset_compaction(rig: &Rig) {
     let mut last = 10_000;
     let mut compacted = try_compact(&table).await;
     if !compacted {
-        // The background pass spent the one-shot credit; one more append restores it.
-        table.insert(10_001, 12_000).await;
-        last = 12_000;
+        // The background passes merged the appends already; a trigger's worth of
+        // appends makes a pass due again.
+        last = append_a_trigger_of_files(&table, last).await;
         compacted = try_compact(&table).await;
     }
     table
@@ -737,8 +747,7 @@ async fn sweeps(rig: &Rig) {
     let (table_id, _) = rig.current_snapshot(&table.name).await;
     let mut last = 10_000;
     if !try_compact(&table).await {
-        table.insert(10_001, 12_000).await;
-        last = 12_000;
+        last = append_a_trigger_of_files(&table, last).await;
         assert!(
             try_compact(&table).await,
             "{}: the compaction ran",
