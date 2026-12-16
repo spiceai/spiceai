@@ -127,6 +127,9 @@ pub struct ObjectNativeCatalog {
     data_store: Option<Arc<dyn ObjectStore>>,
     /// The node disk cache `data_store` reads through, if any.
     disk_cache: Option<crate::disk_cache::DiskCacheBinding>,
+    /// The location's multipart uploads begun and never completed or aborted,
+    /// when its store can list them.
+    unfinished_uploads: Option<Arc<dyn object_store_occ::UnfinishedUploads>>,
     pub(super) config: NativeCatalogConfig,
     /// The name registry's log, at the catalog's prefix. It also holds tables
     /// created before datasets had logs of their own, and positions whose key
@@ -474,6 +477,7 @@ impl ObjectNativeCatalog {
             store,
             data_store: None,
             disk_cache: None,
+            unfinished_uploads: None,
             config,
             registry,
             prefix,
@@ -1416,6 +1420,24 @@ impl ObjectNativeCatalog {
         self.data_store = Some(binding.wrap(self.data_store()));
         self.disk_cache = Some(binding);
         self
+    }
+    /// The orphan sweep of each dataset in the location aborts, through
+    /// `uploads`, the multipart uploads a write that stopped mid-upload left
+    /// under its data path. `uploads` lists the same keys as [`Self::store`].
+    #[must_use]
+    pub fn with_unfinished_uploads(
+        mut self,
+        uploads: Arc<dyn object_store_occ::UnfinishedUploads>,
+    ) -> Self {
+        self.unfinished_uploads = Some(uploads);
+        self
+    }
+    /// The location's unfinished uploads ([`Self::with_unfinished_uploads`]):
+    /// `None` for a store that cannot list them, such as an in-memory one,
+    /// whose uploads end with the process.
+    #[must_use]
+    pub fn unfinished_uploads(&self) -> Option<&Arc<dyn object_store_occ::UnfinishedUploads>> {
+        self.unfinished_uploads.as_ref()
     }
     /// The node disk cache [`Self::data_store`] reads through, if any.
     #[must_use]

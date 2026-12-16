@@ -30,6 +30,7 @@ limitations under the License.
 //! registered a store for that bucket, and the session's shared `file://` store
 //! each keep their own entry.
 
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -296,6 +297,8 @@ pub struct DatasetStorage {
     /// dataset in the location: its deletion-vector writes hold their files there
     /// until a commit names them (see [`crate::provider::uncommitted_files`]).
     writer_record: Option<Arc<crate::provider::uncommitted_files::UncommittedFiles>>,
+    /// The multipart uploads begun through [`Self::store`] and not finished.
+    open_uploads: Arc<OpenUploads>,
     /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
     removals: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -342,6 +345,7 @@ impl DatasetStorage {
             .to_string();
         let dataset: Arc<str> = Arc::from(dataset);
         let table_path: Arc<str> = Arc::from(table_path.trim_end_matches('/'));
+        let open_uploads = Arc::new(OpenUploads::default());
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
@@ -350,6 +354,7 @@ impl DatasetStorage {
             dataset: Arc::clone(&dataset),
             table_path: Arc::clone(&table_path),
             writes,
+            open_uploads: Arc::clone(&open_uploads),
             removals: Arc::clone(&removals),
         });
         Ok(Self {
@@ -364,6 +369,7 @@ impl DatasetStorage {
             dataset,
             table_path,
             writer_record: None,
+            open_uploads,
         })
     }
 
@@ -376,6 +382,7 @@ impl DatasetStorage {
         record: Arc<crate::provider::uncommitted_files::UncommittedFiles>,
     ) -> Self {
         if self.in_location {
+            record.add_open_uploads(&self.open_uploads);
             self.writer_record = Some(record);
         }
         self
@@ -603,15 +610,76 @@ pub(crate) async fn delete_in_batches(
     outcome
 }
 
+/// The writes of an object this process has begun through a dataset's store
+/// and not yet finished, by key: its multipart uploads and its single PUTs. A
+/// local directory stages both the same way, as a numbered hidden file beside
+/// the key, which lists as an unfinished upload until the write finishes.
+///
+/// A multipart upload stays open from before its first request until its
+/// handle is dropped, after it completes or aborts; a PUT, while its caller
+/// awaits it. A caller that drops a PUT before it returns, like one that
+/// drops an upload's handle, gives up the write: a local directory may still
+/// finish it, and the sweep may abort its stage once it is older than the
+/// floor. A write completes its uploads only when it publishes them, after
+/// the sink has closed every file, so a long write keeps uploads open, and
+/// unnamed by any record of its files, for its whole duration. The orphan
+/// sweep never aborts an upload of a key open here.
+#[derive(Debug, Default)]
+pub struct OpenUploads {
+    keys: parking_lot::Mutex<HashMap<String, usize>>,
+}
+
+impl OpenUploads {
+    /// Records an upload of `location` as open until the returned guard drops.
+    /// Called before the upload's first request, so an upload the store lists
+    /// is open here from before the store dates it.
+    fn begin(self: &Arc<Self>, location: &Path) -> OpenUpload {
+        let key = location.to_string();
+        *self.keys.lock().entry(key.clone()).or_default() += 1;
+        OpenUpload {
+            uploads: Arc::clone(self),
+            key,
+        }
+    }
+
+    /// Whether an upload of `location` is open.
+    #[must_use]
+    pub fn contains(&self, location: &Path) -> bool {
+        self.keys.lock().contains_key(location.as_ref())
+    }
+}
+
+/// One open upload in [`OpenUploads`], closed when dropped.
+#[derive(Debug)]
+struct OpenUpload {
+    uploads: Arc<OpenUploads>,
+    key: String,
+}
+
+impl Drop for OpenUpload {
+    fn drop(&mut self) {
+        let mut keys = self.uploads.keys.lock();
+        if let Some(open) = keys.get_mut(&self.key) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                keys.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// A multipart upload of a dataset's store that sends no further part, and
 /// does not complete, once the instance stops writing the dataset: the upload
 /// then never becomes visible, and its parts are an unfinished upload the
-/// writer's orphan handling reclaims. A part already sent is not recalled.
+/// writer's orphan sweep aborts once it is older than the floor. A part already
+/// sent is not recalled. The upload is open in the store's [`OpenUploads`]
+/// while this handle lives.
 #[derive(Debug)]
 struct GatedUpload {
     inner: Box<dyn MultipartUpload>,
     writes: crate::catalog::DataWriteGate,
     dataset: Arc<str>,
+    _open: OpenUpload,
 }
 
 #[async_trait]
@@ -650,6 +718,7 @@ struct CreateOnlyUpload {
     location: Path,
     parts: Vec<Bytes>,
     opts: PutOptions,
+    open_uploads: Arc<OpenUploads>,
 }
 
 #[async_trait]
@@ -661,6 +730,7 @@ impl MultipartUpload for CreateOnlyUpload {
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         let payload: PutPayload = std::mem::take(&mut self.parts).into_iter().collect();
+        let _open = self.open_uploads.begin(&self.location);
         self.inner
             .put_opts(&self.location, payload, self.opts.clone())
             .await
@@ -782,6 +852,8 @@ struct DatasetScopedStore {
     /// if the object exists, for the writer to commit. A request already sent
     /// when it closes is not recalled.
     writes: crate::catalog::DataWriteGate,
+    /// The multipart uploads begun through this store and not finished.
+    open_uploads: Arc<OpenUploads>,
     /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
     removals: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -917,6 +989,7 @@ impl ObjectStore for DatasetScopedStore {
     ) -> Result<PutResult, ObjectStoreError> {
         self.check(location)?;
         let opts = self.put_options(location, opts)?;
+        let _open = self.open_uploads.begin(location);
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -946,13 +1019,16 @@ impl ObjectStore for DatasetScopedStore {
                 location: location.clone(),
                 parts: Vec::new(),
                 opts,
+                open_uploads: Arc::clone(&self.open_uploads),
             }));
         }
+        let open = self.open_uploads.begin(location);
         let upload = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(GatedUpload {
             inner: upload,
             writes: self.writes.clone(),
             dataset: Arc::clone(&self.dataset),
+            _open: open,
         }))
     }
 
