@@ -127,15 +127,32 @@ async fn insert(table: &CayenneTableProvider, batch: RecordBatch) -> BTreeSet<St
         .collect()
 }
 
+/// The table's ids, checked against its `count(*)`, which a table with no
+/// primary key answers from its files' statistics.
 async fn ids(ctx: &SessionContext) -> Vec<i64> {
-    ids_of(
+    let ids = ids_of(
         ctx.sql(&format!("SELECT id FROM {TABLE} ORDER BY id"))
             .await
             .expect("plan")
             .collect()
             .await
             .expect("scan"),
-    )
+    );
+    let counted = ctx
+        .sql(&format!("SELECT count(*) FROM {TABLE}"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("count");
+    let counted = counted[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count column")
+        .value(0);
+    assert_eq!(usize::try_from(counted).ok(), Some(ids.len()), "count(*)");
+    ids
 }
 
 fn ids_of(batches: Vec<RecordBatch>) -> Vec<i64> {

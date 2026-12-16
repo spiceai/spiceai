@@ -111,11 +111,14 @@ impl CayenneDeletionSink {
     /// The current snapshot's manifest when a delete of `main`, the table's main
     /// scan source, may take files out of it whole: the table has no primary key,
     /// its catalog keeps the record that holds a removed file until no reader can
-    /// still use it, and `main` reads the snapshot's committed files.
+    /// still use it, `main` reads the snapshot's committed files, and the sink
+    /// has the table, whose scans the removal is published to.
     fn removable_manifest(&self, main: &DeleteScanTable) -> Option<Arc<CommittedManifest>> {
-        (self.pk_deletion_strategy.is_position_based() && self.catalog.keeps_retirement_record())
-            .then(|| main.committed_manifest().map(Arc::clone))
-            .flatten()
+        (self.pk_deletion_strategy.is_position_based()
+            && self.catalog.keeps_retirement_record()
+            && self.owner.is_some())
+        .then(|| main.committed_manifest().map(Arc::clone))
+        .flatten()
     }
 
     /// The file-local positions of the rows the filter matches in `tables`, per
