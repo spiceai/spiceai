@@ -990,8 +990,10 @@ mod tests {
         attributes
             .iter()
             .find(|kv| kv.key.as_str() == key)
-            .map(|kv| kv.value.as_str().into_owned())
-            .unwrap_or_else(|| panic!("no attribute '{key}'"))
+            .map_or_else(
+                || panic!("no attribute '{key}'"),
+                |kv| kv.value.as_str().into_owned(),
+            )
     }
 
     /// Under `redacted` a span sent to another exporter holds neither a prompt nor the model's
