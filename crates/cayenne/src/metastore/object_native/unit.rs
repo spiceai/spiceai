@@ -42,10 +42,13 @@ limitations under the License.
 //!   each renewal nor ignores a handoff request.
 //! - **Handoff.** An instance that writes fewer units than its share asks the
 //!   instance writing the most for one, by writing a request object beside
-//!   that unit's lease. The holder reads it at its next renewal, stops the
-//!   unit's data writes, commits what it accepted, and hands the lease to the
-//!   requester, which takes it over at once. Each instance asks at most once,
-//!   and hands over at most one unit, per lease duration.
+//!   that unit's lease that names that instance. The holder reads it at its
+//!   next renewal. When the request names it, the holder stops the unit's
+//!   data writes, commits what it accepted, and hands the lease to the
+//!   requester, which takes it over at once. Any other holder ignores it, so
+//!   a unit that moved after the requester last read its holder stays where
+//!   it is. Each instance asks at most once, and hands over at most one
+//!   unit, per lease duration.
 //! - **Shutdown.** A graceful shutdown hands every unit it writes back the
 //!   same way before anything else stops, so another instance takes over
 //!   without waiting for the leases to lapse.
@@ -127,6 +130,9 @@ fn consumer_record_path(prefix: &Path) -> Path {
 #[serde(rename_all = "kebab-case")]
 struct HandoffRequest {
     requester: String,
+    /// The instance the requester read holding the unit, and asks: only it
+    /// answers the request.
+    holder: String,
     /// Unique to each request, so a repeated request is a new version of the
     /// object, even on a store whose version is a hash of the content: the
     /// holder answers each version once.
@@ -135,9 +141,10 @@ struct HandoffRequest {
 }
 
 impl HandoffRequest {
-    fn new(requester: &str) -> Self {
+    fn new(requester: &str, holder: &str) -> Self {
         Self {
             requester: requester.to_string(),
+            holder: holder.to_string(),
             request_id: uuid::Uuid::now_v7().to_string(),
         }
     }
@@ -561,7 +568,7 @@ impl Units {
         else {
             return;
         };
-        let body = match serde_json::to_vec(&HandoffRequest::new(&self.identity)) {
+        let body = match serde_json::to_vec(&HandoffRequest::new(&self.identity, &busiest)) {
             Ok(body) => body,
             Err(error) => {
                 tracing::debug!("Failed to serialize a handoff request: {error}");
@@ -1661,7 +1668,8 @@ impl UnitLease {
     }
 
     /// Hand the unit to the instance whose request is waiting beside the
-    /// lease, at most once per lease duration.
+    /// lease, when the request asks this instance, at most once per lease
+    /// duration.
     async fn answer_handoff_request(&self) {
         let request = match self.store.get(&self.request).await {
             Ok(request) => request,
@@ -1689,10 +1697,13 @@ impl UnitLease {
             return;
         };
         *self.handled_request.lock() = Some(version);
-        let Ok(HandoffRequest { requester, .. }) = serde_json::from_slice(&bytes) else {
+        let Ok(HandoffRequest {
+            requester, holder, ..
+        }) = serde_json::from_slice(&bytes)
+        else {
             return;
         };
-        if requester == self.identity() {
+        if requester == self.identity() || holder != self.identity() {
             return;
         }
         self.hand_over(Some(&requester)).await;
@@ -1905,8 +1916,8 @@ mod tests {
     /// holder would never answer it.
     #[test]
     fn each_handoff_request_is_new_content() {
-        let first = serde_json::to_vec(&HandoffRequest::new("b")).expect("serialize");
-        let second = serde_json::to_vec(&HandoffRequest::new("b")).expect("serialize");
+        let first = serde_json::to_vec(&HandoffRequest::new("b", "a")).expect("serialize");
+        let second = serde_json::to_vec(&HandoffRequest::new("b", "a")).expect("serialize");
         assert_ne!(first, second);
         let read: HandoffRequest = serde_json::from_slice(&first).expect("parse");
         assert_eq!(read.requester, "b");
@@ -2047,7 +2058,7 @@ mod tests {
                 .put(
                     &request_path(&unit.path),
                     PutPayload::from(
-                        serde_json::to_vec(&HandoffRequest::new("r")).expect("serialize"),
+                        serde_json::to_vec(&HandoffRequest::new("r", "w")).expect("serialize"),
                     ),
                 )
                 .await
@@ -2063,6 +2074,46 @@ mod tests {
                 "the unit was not handed to the instance that asked for it"
             );
             let _ = (holder_units, asker_units);
+        }
+
+        /// An instance that asks for a unit from a holder it read before
+        /// another instance took the unit over leaves the unit with its new
+        /// holder: moving it again would not narrow the gap.
+        #[tokio::test]
+        async fn a_request_made_before_a_unit_moved_leaves_it_with_its_new_holder() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let a_units = units(&store, "a", WriteUnits::default());
+            let b_units = units(&store, "b", WriteUnits::default());
+            let c_units = units(&store, "c", WriteUnits::default());
+            let a_x = open(&store, &a_units, "a", "x", true).await;
+            let a_y = open(&store, &a_units, "a", "y", true).await;
+            let b_x = open(&store, &b_units, "b", "x", false).await;
+            let b_y = open(&store, &b_units, "b", "y", false).await;
+            let c_x = open(&store, &c_units, "c", "x", false).await;
+            let c_y = open(&store, &c_units, "c", "y", false).await;
+            for standby in [&b_x, &b_y, &c_x, &c_y] {
+                keep(standby).await;
+            }
+            b_units.balance().await;
+            keep(&a_x).await;
+            keep(&b_x).await;
+            assert!(
+                b_x.writer_generation().await.is_some(),
+                "b, which wrote no unit, did not take x over from a"
+            );
+            // c last read a writing both units, so it asks for x too.
+            c_units.balance().await;
+            keep(&b_x).await;
+            keep(&c_x).await;
+            assert_eq!(
+                (
+                    b_x.writer_generation().await.is_some(),
+                    c_x.writer_generation().await
+                ),
+                (true, None),
+                "x moved again, from b to c"
+            );
+            let _ = (a_y, a_units, b_units, c_units);
         }
 
         /// Datasets declared on a consumer after the instance opened (a
@@ -2100,7 +2151,7 @@ mod tests {
                 .put(
                     &request_path(&unit.path),
                     PutPayload::from(
-                        serde_json::to_vec(&HandoffRequest::new("r")).expect("serialize"),
+                        serde_json::to_vec(&HandoffRequest::new("r", "w")).expect("serialize"),
                     ),
                 )
                 .await
