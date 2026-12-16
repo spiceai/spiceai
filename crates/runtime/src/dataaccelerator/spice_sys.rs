@@ -140,27 +140,26 @@ async fn dataset_sidecar(
     sidecar_for(dataset, registry, open_option).await
 }
 
-/// Construct the **blob** checkpoint store backed by the source's own
+/// Construct the per-dataset **blob** checkpoint store backed by the dataset's own
 /// accelerator, writing into the sidecar `table_name`.
 ///
-/// Returns `None` when the source has no usable accelerator connection (acceleration
+/// Returns `None` when the dataset has no usable accelerator connection (acceleration
 /// disabled, or the engine isn't compiled in), so a CDC connector degrades to
 /// re-bootstrapping from scratch rather than failing.
 pub async fn checkpoint_store(
-    source: &dyn AccelerationSource,
-    registry: Arc<AcceleratorEngineRegistry>,
+    dataset: &crate::component::dataset::Dataset,
     table_name: &'static str,
 ) -> Option<Arc<dyn BlobCheckpointStore>> {
-    let sidecar = match sidecar_for(source, registry, OpenOption::CreateIfNotExists).await {
+    let sidecar = match dataset_sidecar(dataset, OpenOption::CreateIfNotExists).await {
         Ok(sidecar) => sidecar,
         Err(e) => {
-            if source.as_any().is::<crate::component::dataset::Dataset>() {
-                tracing::warn!(
-                    dataset = %source.name(),
-                    error = %e,
-                    "Could not resolve the dataset's accelerator connection for checkpoint storage; the connector will run without a persisted checkpoint"
-                );
-            }
+            // Surface *why* checkpointing is unavailable (missing engine feature,
+            // missing file, pool-init failure, …) instead of a silent `None`.
+            tracing::warn!(
+                dataset = %dataset.name,
+                error = %e,
+                "Could not resolve the dataset's accelerator connection for checkpoint storage; the connector will run without a persisted checkpoint"
+            );
             return None;
         }
     };
@@ -168,13 +167,11 @@ pub async fn checkpoint_store(
     match sidecar.blob_checkpoint_store(table_name) {
         Ok(store) => Some(store),
         Err(e) => {
-            if source.as_any().is::<crate::component::dataset::Dataset>() {
-                tracing::warn!(
-                    dataset = %source.name(),
-                    error = %e,
-                    "The dataset's accelerator does not store connector checkpoints; the connector will run without a persisted checkpoint"
-                );
-            }
+            tracing::warn!(
+                dataset = %dataset.name,
+                error = %e,
+                "The dataset's accelerator does not store connector checkpoints; the connector will run without a persisted checkpoint"
+            );
             None
         }
     }
@@ -191,13 +188,9 @@ pub async fn append_cursor_store(
 ) -> crate::accelerated::refresh_task::append_cursor::AppendCursorStore {
     use crate::accelerated::refresh_task::append_cursor::{APPEND_CURSOR_TABLE, AppendCursorStore};
     let persisted = if dataset.is_file_accelerated() {
-        checkpoint_store(
-            dataset,
-            dataset.runtime.accelerator_engine_registry(),
-            APPEND_CURSOR_TABLE,
-        )
-        .await
-        .map(AppendCursorStore::persisted)
+        checkpoint_store(dataset, APPEND_CURSOR_TABLE)
+            .await
+            .map(AppendCursorStore::persisted)
     } else {
         None
     };

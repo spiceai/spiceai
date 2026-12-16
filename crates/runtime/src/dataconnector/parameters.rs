@@ -141,13 +141,7 @@ impl ConnectorContext for RuntimeConnectorContext {
         dataset: &DatasetSpec,
         table_name: &'static str,
     ) -> Option<Arc<dyn BlobCheckpointStore>> {
-        let dataset = self.bind(dataset);
-        spice_sys::checkpoint_store(
-            &dataset,
-            dataset.runtime.accelerator_engine_registry(),
-            table_name,
-        )
-        .await
+        spice_sys::checkpoint_store(&self.bind(dataset), table_name).await
     }
 
     async fn kafka_checkpoint_store(

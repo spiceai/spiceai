@@ -264,6 +264,15 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display(
+        "{component} '{name}' could not open the record of its initial load in the shared state location: {source}"
+    ))]
+    SharedInitialLoadRecord {
+        component: &'static str,
+        name: TableReference,
+        source: runtime_checkpoint_api::CheckpointError,
+    },
+
     #[snafu(display("Table already exists"))]
     TableAlreadyExists {},
 
@@ -4096,9 +4105,12 @@ impl DataFusion {
         self.ctx.catalog(catalog).is_some()
     }
 
-    pub async fn remove_view(&self, view_name: &TableReference) -> Result<()> {
+    pub async fn remove_view(
+        &self,
+        view_name: &TableReference,
+    ) -> Result<Option<runtime_acceleration::change_sink::Publication>> {
         if !self.ctx.table_exist(view_name.clone()).unwrap_or(false) {
-            return Ok(());
+            return Ok(None);
         }
 
         let accelerated = self.is_accelerated(view_name).await;
@@ -4117,19 +4129,16 @@ impl DataFusion {
             .fail();
         }
 
-        if let Some(provider) = provider
-            && let Some(table) = spice_table::find_layer::<AcceleratedTable>(
-                provider.as_ref(),
-                spice_table::LayerWalk::Read,
-            )
-        {
-            let _ = table.begin_changes_drain();
-        }
+        // A dependent view can still hold this provider after deregistration.
+        let drain = provider.as_deref().and_then(|provider| {
+            spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Read)
+                .map(AcceleratedTable::begin_changes_drain)
+        });
         if accelerated {
             self.accelerated_tables.write().await.remove(view_name);
         }
 
-        Ok(())
+        Ok(drain)
     }
 
     pub async fn remove_table(&self, dataset_name: &TableReference) -> Result<()> {
@@ -7272,7 +7281,7 @@ impl DataFusion {
         start: ViewStart,
     ) -> Result<JoinHandle<Option<ViewRegistration>>> {
         let writer_changed = start == ViewStart::WriterChanged;
-        if !writer_changed {
+        if !matches!(start, ViewStart::WriterChanged | ViewStart::WriterRecreate) {
             tracing::info!("Initializing view {}", &view.name);
         }
         if !writer_changed && self.ctx.table_exist(view.name.clone()).unwrap_or(false) {
@@ -7311,8 +7320,10 @@ impl DataFusion {
 
         let register_task: JoinHandle<Option<ViewRegistration>> = spawn(async move {
             let report_failure = |reason: String| {
-                tracing::error!("Failed to create view '{table}': {reason}");
-                if !writer_changed {
+                if writer_changed {
+                    tracing::warn!("{}", view::view_reopen_warning(&table, reason));
+                } else {
+                    tracing::error!("Failed to create view '{table}': {reason}");
                     status.update_view(&table, status::ComponentStatus::error_with_message(reason));
                 }
             };
@@ -7598,27 +7609,6 @@ impl DataFusion {
             spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Read)
         });
 
-        // Like a dataset, a view that deferred `file_create` must initialize
-        // again once it can write. Its replacement starts with an empty load.
-        let mut recreated = false;
-        if start == ViewStart::WriterChanged
-            && let Some(engine) = self
-                .accelerator_engine_registry
-                .get_accelerator_engine(acceleration.engine)
-                .await
-            && engine.recreate_awaits_writer(view)
-            && engine
-                .writer_role(view)
-                .await
-                .is_some_and(|role| *role.writes.borrow())
-        {
-            engine
-                .init(view)
-                .await
-                .context(AccelerationRegistrationSnafu)?;
-            recreated = !engine.recreate_awaits_writer(view);
-        }
-
         let (accelerated_table_provider, rebuilt) = self
             .create_view_accelerator_table(view, view_plan, schema, acceleration, secrets)
             .await
@@ -7631,14 +7621,11 @@ impl DataFusion {
                 },
             })?;
 
-        let same_acceleration = !recreated && !rebuilt;
-        // A failed `file_create` reopen may already have dropped the old
-        // acceleration. Use the new table's checkpoint to establish readiness.
-        let inherit_load = same_acceleration && acceleration.mode != Mode::FileCreate;
+        let inherit_load = !rebuilt;
         // A replacement can serve committed rows as soon as it is registered.
         let mut initial_load_complete = inherit_load
             && previous.is_some_and(|table| table.refresher().initial_load_completed());
-        if same_acceleration
+        if !rebuilt
             && !initial_load_complete
             && let Ok(checkpoint) = dataset_checkpointer(
                 view,
@@ -7758,7 +7745,9 @@ impl DataFusion {
             let _ = previous.begin_changes_drain();
         }
 
-        if start != ViewStart::WriterChanged {
+        if matches!(start, ViewStart::WriterChanged | ViewStart::WriterRecreate) {
+            tracing::info!("Reopened accelerated view '{table}' after its writer changed.");
+        } else {
             tracing::info!("{}", view_registered_trace(table, Some(acceleration)));
         }
 
@@ -8851,20 +8840,15 @@ async fn shared_initial_load_record(
     registry: Arc<AcceleratorEngineRegistry>,
     component: AcceleratedComponent,
 ) -> Result<Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>> {
-    crate::dataaccelerator::spice_sys::checkpoint_store(
-        source,
-        registry,
-        runtime_checkpoint_api::INITIAL_LOAD_TABLE,
-    )
-    .await
-    .ok_or_else(|| Error::AccelerationRegistration {
-        source: format!(
-            "{} '{}' could not open the record of its initial load in the shared state location",
-            component.titled_noun(),
-            source.name()
-        )
-        .into(),
-    })
+    crate::dataaccelerator::spice_sys::sidecar_for(source, registry, OpenOption::CreateIfNotExists)
+        .await
+        .and_then(|sidecar| {
+            sidecar.blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
+        })
+        .with_context(|_| SharedInitialLoadRecordSnafu {
+            component: component.titled_noun(),
+            name: source.name().clone(),
+        })
 }
 
 /// How often a `sink` dataset waiting for its first write checks whether the

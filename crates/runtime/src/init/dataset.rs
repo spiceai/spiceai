@@ -2112,8 +2112,10 @@ impl Runtime {
             let name = match change {
                 WriterRoleChange::Dataset(name) => name,
                 WriterRoleChange::View(name, instance) => {
-                    if let Some(instance) = instance.get() {
-                        this.reload_view_on_writer_change(&name, instance).await;
+                    if let Some(instance) = instance.get().cloned() {
+                        tokio::spawn(async move {
+                            this.reload_view_on_writer_change(&name, &instance).await;
+                        });
                     }
                     continue;
                 }
@@ -2177,26 +2179,25 @@ impl Runtime {
             .await
     }
 
-    /// Whether `ds` waits to drop its acceleration for `mode: file_create`
+    /// The engine if `source` waits to drop its acceleration for `mode: file_create`
     /// (see `DataAccelerator::recreate_awaits_writer`) and this instance now
     /// writes it.
-    async fn recreate_awaits_writer_and_writes(&self, ds: &Dataset) -> bool {
-        let Some(acceleration) = &ds.acceleration else {
-            return false;
-        };
-        let Some(engine) = self
+    pub(super) async fn recreate_awaits_writer_and_writes(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Option<Arc<dyn crate::dataaccelerator::DataAccelerator>> {
+        let acceleration = source.acceleration()?;
+        let engine = self
             .df
             .accelerator_engine_registry()
             .get_accelerator_engine(acceleration.engine)
-            .await
-        else {
-            return false;
-        };
-        engine.recreate_awaits_writer(ds)
+            .await?;
+        (engine.recreate_awaits_writer(source)
             && engine
-                .writer_role(ds)
+                .writer_role(source)
                 .await
-                .is_some_and(|role| *role.writes.borrow())
+                .is_some_and(|role| *role.writes.borrow()))
+        .then_some(engine)
     }
 
     /// Returns the bootstrap to load the dataset with, retrying, when the full
@@ -2242,7 +2243,10 @@ impl Runtime {
         // initializes the dataset again, rather than the table being swapped
         // for one over the same committed state.
         let recreate = cause == ReloadCause::WriterChanged
-            && self.recreate_awaits_writer_and_writes(&ds).await;
+            && self
+                .recreate_awaits_writer_and_writes(ds.as_ref())
+                .await
+                .is_some();
 
         match Arc::clone(&self)
             .load_dataset_connector(Arc::clone(&ds))

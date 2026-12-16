@@ -22,7 +22,7 @@ use crate::{
     AcceleratorEngineNotAvailableSnafu, AcceleratorInitializationFailedSnafu, LogErrors, Result,
     Runtime, UnableToAttachViewSnafu,
     component::view::{View, ViewBuilder},
-    dataaccelerator::AccelerationSource,
+    dataaccelerator::{AccelerationSource, DataAccelerator},
     datafusion::{
         DeferredRefreshOutcome, TableInstance, ViewRefreshSchedule, resolve_table_reference,
     },
@@ -36,6 +36,7 @@ use datafusion::{
     sql::{parser::DFParser, sqlparser::dialect::PostgreSqlDialect},
 };
 use itertools::Itertools;
+use runtime_acceleration::change_sink::Publication;
 use runtime_metrics as metrics;
 use snafu::prelude::*;
 use tokio::sync::RwLock;
@@ -785,7 +786,7 @@ impl Runtime {
             let validated_views = Arc::clone(&self).get_valid_views(&app, LogErrors(false));
             let readers = views_reading(&self.df.ctx.state(), &validated_views, &view.name);
             let ended = Arc::clone(&self)
-                .replace_view(&view, ViewStart::Definition)
+                .replace_view(&view, ViewStart::Definition, None)
                 .await;
             (ended, readers)
         };
@@ -844,6 +845,16 @@ impl Runtime {
             return;
         };
 
+        if let Some(engine) = self
+            .recreate_awaits_writer_and_writes(current.view.as_ref())
+            .await
+        {
+            Arc::clone(&self)
+                .replace_view(&current.view, ViewStart::WriterRecreate, Some(engine))
+                .await;
+            return;
+        }
+
         // Track the reopen so a Spicepod change can cancel it while the view
         // waits for its dependencies. Readers can plan against either provider.
         let load = self.view_loads.begin_replacement(name).await;
@@ -854,9 +865,7 @@ impl Runtime {
             Some(load),
             ViewStart::WriterChanged,
         ) {
-            tracing::error!(
-                "Failed to reopen accelerated view '{name}' after its writer changed: {e}"
-            );
+            tracing::warn!("{}", view::view_reopen_warning(name, e));
         }
     }
 
@@ -874,7 +883,7 @@ impl Runtime {
         }
         Some(
             Arc::clone(&self)
-                .replace_view(&current.view, ViewStart::ExistingAcceleration)
+                .replace_view(&current.view, ViewStart::ExistingAcceleration, None)
                 .await,
         )
     }
@@ -886,20 +895,40 @@ impl Runtime {
         self: Arc<Self>,
         view: &Arc<View>,
         start: ViewStart,
+        recreate: Option<Arc<dyn DataAccelerator>>,
     ) -> CancellationToken {
         let load = self.view_loads.begin_replacement(&view.name).await;
         self.status
             .update_view(&view.name, status::ComponentStatus::Refreshing);
-        Arc::clone(&self).remove_view(&view.name).await;
-        let secrets = self.secrets();
+        let drain = Arc::clone(&self).remove_view(&view.name).await;
         let ended = CancellationToken::new();
-        if let Err(e) = self.load_view_signalling(
-            view,
-            secrets,
-            Some(ended.clone().drop_guard()),
-            Some(load),
-            start,
-        ) {
+        let registered = ended.clone().drop_guard();
+        if let Some(engine) = recreate {
+            // Finish accepted writes and maintenance before initialization can
+            // drop the acceleration.
+            let drained = match drain {
+                Some(drain) => drain.wait().await.map_err(Into::into),
+                None => Ok(()),
+            };
+            let result = match drained {
+                Ok(()) => engine.init(view.as_ref()).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                let name = &view.name;
+                let message = format!(
+                    "Failed to recreate accelerated view '{name}' after this instance took over writing it, so the view is unavailable. Review the cause and restart Spice to retry. Cause: {e}"
+                );
+                tracing::warn!("{message}");
+                self.status
+                    .update_view(name, status::ComponentStatus::error_with_message(message));
+                return ended;
+            }
+        }
+        let secrets = self.secrets();
+        if let Err(e) =
+            self.load_view_signalling(view, secrets, Some(registered), Some(load), start)
+        {
             tracing::error!("Unable to load view {}: {e}", view.name);
         }
         ended
@@ -980,18 +1009,36 @@ impl Runtime {
                         ViewRefreshSchedule::None => return,
                         ViewRefreshSchedule::Ready => {}
                         ViewRefreshSchedule::AfterRefresh(completion) => {
-                            if !matches!(
-                                df.await_refresh_completion(instance.clone(), Some(completion))
-                                    .await,
-                                DeferredRefreshOutcome::Apply
-                            ) {
-                                return;
+                            match df
+                                .await_refresh_completion(instance.clone(), Some(completion))
+                                .await
+                            {
+                                DeferredRefreshOutcome::Apply => {}
+                                DeferredRefreshOutcome::Abandoned => {
+                                    tracing::debug!(
+                                        "Accelerated view '{view_name}' was removed before its initial refresh completed; not creating a refresh schedule."
+                                    );
+                                    return;
+                                }
+                                DeferredRefreshOutcome::Failed => {
+                                    tracing::debug!(
+                                        "Accelerated view '{view_name}' initial refresh failed terminally; not creating a refresh schedule."
+                                    );
+                                    return;
+                                }
+                                DeferredRefreshOutcome::TableChanged => {
+                                    tracing::debug!(
+                                        "Accelerated view '{view_name}' was removed or replaced after its initial refresh completed; not creating a refresh schedule."
+                                    );
+                                    return;
+                                }
                             }
                         }
                     }
 
-                    // The name must still belong to this registration when
-                    // the schedule is installed, including for startup.
+                    // A startup refresh can finish as a writer change swaps
+                    // the table. Once the swap removes the old schedule, the
+                    // startup task must not install it again.
                     let _serialize = runtime.apply_app_lock.lock().await;
                     if df.table_instance_is_current(&instance).await
                         && let Err(e) = Arc::clone(&runtime)
@@ -1015,8 +1062,8 @@ impl Runtime {
         Ok(())
     }
 
-    async fn remove_view(self: Arc<Self>, name: &TableReference) {
-        if self.df.table_exists(name) {
+    async fn remove_view(self: Arc<Self>, name: &TableReference) -> Option<Publication> {
+        let drain = if self.df.table_exists(name) {
             if self.df.is_accelerated(name).await
                 && let Err(e) = Arc::clone(&self)
                     .remove_dataset_or_view_schedule(name)
@@ -1028,23 +1075,29 @@ impl Runtime {
                 );
             }
 
-            if let Err(e) = self.df.remove_view(name).await {
-                tracing::warn!("Unable to unload view {}: {}", name, e);
-                return;
+            match self.df.remove_view(name).await {
+                Ok(drain) => drain,
+                Err(e) => {
+                    tracing::warn!("Unable to unload view {}: {}", name, e);
+                    return None;
+                }
             }
-        }
+        } else {
+            None
+        };
 
         // Cached plans and results that read through the view are obsolete. A result
         // records the tables the view reads, not the view, so no table stamp reaches it.
         self.df.clear_cached_plans_and_results().await;
 
         tracing::info!("Unloaded view {}", name);
+        drain
     }
 
     async fn update_view(self: Arc<Self>, view: &Arc<View>) {
         self.status
             .update_view(&view.name, status::ComponentStatus::Refreshing);
-        Arc::clone(&self).remove_view(&view.name).await;
+        let _ = Arc::clone(&self).remove_view(&view.name).await;
         let secrets = self.secrets();
         let _ = self.load_view(view, secrets);
     }
@@ -1077,7 +1130,7 @@ impl Runtime {
             if self.df.table_exists(&vv.view.name) {
                 self.status
                     .update_view(&vv.view.name, status::ComponentStatus::Refreshing);
-                Arc::clone(self).remove_view(&vv.view.name).await;
+                let _ = Arc::clone(self).remove_view(&vv.view.name).await;
             }
         }
     }
@@ -1179,7 +1232,7 @@ impl Runtime {
                     };
                 self.status
                     .update_view(&view_builder.name, status::ComponentStatus::Disabled);
-                Arc::clone(&self).remove_view(&view_builder.name).await;
+                let _ = Arc::clone(&self).remove_view(&view_builder.name).await;
             }
         }
 

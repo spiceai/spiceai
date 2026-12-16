@@ -424,9 +424,17 @@ pub(crate) enum ViewStart {
     ExistingAcceleration,
     /// Reopen the acceleration while the registered view continues serving queries.
     WriterChanged,
+    /// Load after unregistering the old view and initializing its deferred recreate.
+    WriterRecreate,
     /// Build its plan first: its existing acceleration was built from another
     /// definition.
     Definition,
+}
+
+pub(crate) fn view_reopen_warning(name: &TableReference, cause: impl std::fmt::Display) -> String {
+    format!(
+        "Failed to reopen accelerated view '{name}' after its writer changed, so this instance keeps its current registration and cannot resume refreshes until it reopens the view. Cause: {cause}"
+    )
 }
 
 /// The source of an accelerated view registered from its existing acceleration
