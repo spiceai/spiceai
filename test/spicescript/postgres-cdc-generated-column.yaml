@@ -1,8 +1,7 @@
-# Known failing: a stored generated column of a PostgreSQL table is NULL in
-# every row that arrives through the change stream: PostgreSQL does not put
-# generated columns in the logical replication stream, and nothing in Spice
-# reads them or says that they are missing. The rows of the initial snapshot
-# have them, so a dataset holds both.
+# Guards that a stored generated column of a PostgreSQL table keeps its value
+# in rows that arrive through the change stream. The publication must send
+# generated columns (PostgreSQL 18 `publish_generated_columns = stored`); the
+# rows of the initial snapshot always have them.
 name: postgres-cdc-generated-column
 duration: 60s
 description: >
