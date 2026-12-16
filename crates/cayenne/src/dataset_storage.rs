@@ -724,8 +724,9 @@ pub async fn wait_for_open_uploads(within: std::time::Duration) -> usize {
 /// does not complete, once the instance stops writing the dataset: the upload
 /// then never becomes visible, and its parts are an unfinished upload the
 /// writer's orphan sweep aborts once it is older than the floor. A part already
-/// sent is not recalled. The upload is open in the store's [`OpenUploads`], and
-/// counted for [`wait_for_open_uploads`], while this handle lives.
+/// sent is not recalled. The upload is open in the store's [`OpenUploads`]
+/// while this handle lives, and counted for [`wait_for_open_uploads`] until it
+/// completes or is aborted.
 ///
 /// Dropped before it completed or was aborted, it aborts the upload from a task
 /// on the current runtime, which keeps the upload open and counted until the
@@ -740,8 +741,12 @@ struct GatedUpload {
     dataset: Arc<str>,
     /// Whether the upload completed or was aborted.
     ended: bool,
-    /// Held while the upload is open; taken only by [`Drop`].
-    open: Option<(OpenUpload, UploadInProcess)>,
+    /// Keeps the orphan sweep off the upload's key while this handle lives;
+    /// taken only by [`Drop`].
+    open: Option<OpenUpload>,
+    /// Counts the upload for [`wait_for_open_uploads`] until it ends: released
+    /// when it completes or is aborted, or by the abort [`Drop`] starts.
+    counted: Option<UploadInProcess>,
 }
 
 impl GatedUpload {
@@ -757,7 +762,8 @@ impl GatedUpload {
             writes,
             dataset,
             ended: false,
-            open: Some((open, counted)),
+            open: Some(open),
+            counted: Some(counted),
         }
     }
 
@@ -789,12 +795,14 @@ impl MultipartUpload for GatedUpload {
         }
         let completed = self.inner()?.complete().await?;
         self.ended = true;
+        self.counted = None;
         Ok(completed)
     }
 
     async fn abort(&mut self) -> Result<(), ObjectStoreError> {
         self.inner()?.abort().await?;
         self.ended = true;
+        self.counted = None;
         Ok(())
     }
 }
@@ -804,7 +812,9 @@ impl Drop for GatedUpload {
         if self.ended {
             return;
         }
-        let (Some(mut inner), Some(open)) = (self.inner.take(), self.open.take()) else {
+        let (Some(mut inner), open, counted) =
+            (self.inner.take(), self.open.take(), self.counted.take())
+        else {
             return;
         };
         // With no runtime, the upload is left for the orphan sweep.
@@ -818,7 +828,7 @@ impl Drop for GatedUpload {
                     "Failed to abort the multipart upload of a stopped write of dataset '{dataset}'; the orphan sweep aborts it once it is older than the age floor: {error}"
                 );
             }
-            drop(open);
+            drop((open, counted));
         });
     }
 }

@@ -1628,13 +1628,15 @@ the cascade is not required).
   show this instance's lease generation. The sweep takes the uploads as the
   store lists them, a page of `ListMultipartUploads` or one local directory at
   a time, and aborts each before it lists the next page, so it holds one page
-  however large the backlog. A directory bucket's page continues by key alone;
+  (locally, one directory's uploads and the paths of the directories still to
+  read) and a count of what it aborted, however large the backlog. A directory bucket's page continues by key alone;
   a truncated page with no key marker, or one that repeats the last, stops the
   pass with an error rather than skipping the rest.
 - **A stopped write aborts its own uploads.** An upload handle dropped before it
   completed or was aborted (a write that failed, or a refresh a graceful
   shutdown cancelled) aborts the upload from a task, and the upload stays
-  open in the writer's record until that abort ends. A graceful shutdown waits,
+  open in the writer's record until that abort ends. An upload counts for the
+  shutdown's wait until it completes, is aborted, or that abort ends. A graceful shutdown waits,
   after the runtime has stopped its writes and before the catalogs close, for
   every upload of this process to end, for at most 10 seconds; it aborts
   nothing itself, so a write still running keeps its uploads. An upload still

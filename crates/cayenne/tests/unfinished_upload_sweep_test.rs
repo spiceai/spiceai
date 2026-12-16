@@ -389,6 +389,8 @@ struct Table {
     ctx: SessionContext,
     /// `<data path>/<table id>`, the directory the sweep reclaims under.
     dir: Path,
+    /// The table's recorded data path, a URL.
+    data_url: String,
 }
 
 impl Rig {
@@ -475,6 +477,7 @@ impl Rig {
             provider,
             ctx,
             dir: data.join(stored.table_id.as_str()),
+            data_url: stored.path.clone(),
         }
     }
 
@@ -500,6 +503,17 @@ impl Rig {
             .await
             .expect("send a part");
         std::mem::forget(upload);
+    }
+
+    /// The uploads under `table`'s directory the sweep aborted since the
+    /// events were last cleared, by key relative to the directory, in order.
+    fn aborted(&self, table: &Table) -> Vec<String> {
+        let prefix = format!("aborted {}/", table.dir);
+        self.upload_events
+            .lock()
+            .iter()
+            .filter_map(|event| event.strip_prefix(&prefix).map(str::to_string))
+            .collect()
     }
 
     async fn unfinished(&self, table: &Table) -> Vec<String> {
@@ -597,8 +611,8 @@ async fn an_upload_a_stopped_writer_left_is_aborted_once_older_than_the_floor() 
     table.provider.set_orphan_age_floor(Duration::ZERO);
     let kept = table.sweep().await;
     assert_eq!(
-        (kept.aborted_uploads.clone(), kept.uploads_kept_young),
-        (Vec::<String>::new(), 1),
+        (kept.aborted_uploads, kept.uploads_kept_young),
+        (0, 1),
         "{}: an upload begun after the head is young: {kept:?}",
         rig.label
     );
@@ -610,18 +624,23 @@ async fn an_upload_a_stopped_writer_left_is_aborted_once_older_than_the_floor() 
     table.provider.set_orphan_age_floor(Duration::from_hours(1));
     let kept = table.sweep().await;
     assert_eq!(
-        (kept.aborted_uploads.clone(), kept.uploads_kept_young),
-        (Vec::<String>::new(), 1),
+        (kept.aborted_uploads, kept.uploads_kept_young),
+        (0, 1),
         "{}: an upload younger than the floor is kept: {kept:?}",
         rig.label
     );
     assert_eq!(rig.unfinished(&table).await, vec![left.clone()]);
 
     table.provider.set_orphan_age_floor(Duration::ZERO);
+    rig.upload_events.lock().clear();
     let swept = table.sweep().await;
     assert_eq!(
-        (swept.aborted_uploads.clone(), swept.uploads_skipped.clone()),
-        (vec![left], None),
+        (
+            swept.aborted_uploads,
+            swept.uploads_skipped.clone(),
+            rig.aborted(&table)
+        ),
+        (1, None, vec![left]),
         "{}: {swept:?}",
         rig.label
     );
@@ -629,7 +648,7 @@ async fn an_upload_a_stopped_writer_left_is_aborted_once_older_than_the_floor() 
     assert_eq!(table.count_and_sum().await, expected(&[(1, 2_000)]));
     // Nothing is left to abort.
     let again = table.sweep().await;
-    assert!(again.aborted_uploads.is_empty(), "{again:?}");
+    assert_eq!(again.aborted_uploads, 0, "{again:?}");
 }
 
 /// A write of this process whose upload is still unfinished keeps it, even
@@ -687,8 +706,8 @@ async fn a_write_in_flight_keeps_its_unfinished_upload_whatever_its_age() {
     );
     let second = table.sweep().await;
     assert_eq!(
-        (second.aborted_uploads.clone(), second.uploads_kept_young),
-        (Vec::<String>::new(), 0),
+        (second.aborted_uploads, second.uploads_kept_young),
+        (0, 0),
         "{}: the held upload is older than the head and not aborted: {second:?}",
         rig.label
     );
@@ -783,22 +802,22 @@ async fn a_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_its_age
     // sweep checks what this process holds before an upload's age.
     assert_eq!(
         (
-            first.aborted_uploads.clone(),
+            first.aborted_uploads,
             first.uploads_kept_young,
             first.uploads_kept_in_flight
         ),
-        (Vec::<String>::new(), 0, 1),
+        (0, 0, 1),
         "{}: the first sweep keeps the upload of the held PUT's key: {first:?}",
         rig.label
     );
     let second = table.sweep().await;
     assert_eq!(
         (
-            second.aborted_uploads.clone(),
+            second.aborted_uploads,
             second.uploads_kept_young,
             second.uploads_kept_in_flight
         ),
-        (Vec::<String>::new(), 0, 1),
+        (0, 0, 1),
         "{}: the upload of the held PUT's key is older than the head and kept: {second:?}",
         rig.label
     );
@@ -919,16 +938,16 @@ async fn the_sweep_aborts_each_upload_before_it_takes_the_next_from_the_listing(
 
     rig.upload_events.lock().clear();
     let swept = table.sweep().await;
-    let mut aborted = swept.aborted_uploads.clone();
-    aborted.sort();
+    let aborted = rig.aborted(&table);
+    let mut sorted = aborted.clone();
+    sorted.sort();
     assert_eq!(
-        (aborted, swept.uploads_skipped.clone()),
-        (left, None),
+        (swept.aborted_uploads, swept.uploads_skipped.clone(), sorted),
+        (5, None, left),
         "{}: {swept:?}",
         rig.label
     );
-    let interleaved: Vec<String> = swept
-        .aborted_uploads
+    let interleaved: Vec<String> = aborted
         .iter()
         .flat_map(|file| {
             let key = table.dir.clone().join(file.as_str());
@@ -1012,4 +1031,93 @@ async fn a_stopped_writes_uploads_are_aborted_and_the_shutdown_wait_ends_with_th
     assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
     rig.holding.release();
     assert_eq!(table.count_and_sum().await, expected(&[(1, 1_000)]));
+}
+
+/// An upload handle of a dataset's store dropped before it completed or was
+/// aborted, by any caller, aborts its upload, and the shutdown's wait ends only
+/// once that abort has. A handle kept after its upload completed no longer
+/// holds the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_handle_dropped_unfinished_aborts_its_upload_before_the_shutdown_wait_ends() {
+    common::require_process_per_test("it counts the multipart uploads open in the process");
+    let rig = Rig::new().await;
+    if rig.uploads().is_none() {
+        eprintln!(
+            "{}: the store cannot list uploads; the first test covers it",
+            rig.label
+        );
+        return;
+    }
+    let table = rig.create("orders").await;
+    let storage = cayenne::dataset_storage::DatasetStorage::new(
+        "orders",
+        &table.data_url,
+        "orders-uploads",
+        Arc::clone(&rig.holding) as Arc<dyn ObjectStore>,
+        cayenne::catalog::DataWriteGate::open(),
+    )
+    .expect("dataset storage");
+    let wait = cayenne::dataset_storage::wait_for_open_uploads;
+
+    // Completed and kept: the upload has ended, so the wait does not count it.
+    let mut completed = storage
+        .store()
+        .put_multipart(&table.dir.clone().join("completed.vortex"))
+        .await
+        .expect("begin an upload");
+    completed
+        .put_part(PutPayload::from(vec![1_u8; 5 * 1024 * 1024]))
+        .await
+        .expect("send a part");
+    assert_eq!(wait(Duration::ZERO).await, 1, "{}", rig.label);
+    completed.complete().await.expect("complete");
+    assert_eq!(
+        wait(Duration::ZERO).await,
+        0,
+        "{}: a completed upload has ended",
+        rig.label
+    );
+
+    rig.holding.hold_aborts();
+    let mut dropped = storage
+        .store()
+        .put_multipart(&table.dir.clone().join("dropped.vortex"))
+        .await
+        .expect("begin an upload");
+    dropped
+        .put_part(PutPayload::from(vec![2_u8; 5 * 1024 * 1024]))
+        .await
+        .expect("send a part");
+    assert_eq!(
+        rig.unfinished(&table).await,
+        vec!["dropped.vortex".to_string()],
+        "{}",
+        rig.label
+    );
+    // Given up without an abort, as by a caller that stops between parts.
+    drop(dropped);
+    rig.holding.wait_aborting(1).await;
+    assert_eq!(
+        wait(Duration::from_millis(300)).await,
+        1,
+        "{}: the wait does not end before the dropped upload's abort",
+        rig.label
+    );
+    assert_eq!(
+        rig.unfinished(&table).await,
+        vec!["dropped.vortex".to_string()]
+    );
+    drop(completed);
+    rig.holding.release_aborts();
+    assert_eq!(
+        wait(Duration::from_secs(30)).await,
+        0,
+        "{}: the wait ends once the abort has",
+        rig.label
+    );
+    assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
+    rig.raw
+        .head(&table.dir.clone().join("completed.vortex"))
+        .await
+        .expect("the completed upload's object is whole");
 }

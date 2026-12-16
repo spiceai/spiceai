@@ -114,9 +114,9 @@ pub struct OrphanSweep {
     pub kept_young: usize,
     /// Unnamed objects kept because a write in this process holds them.
     pub kept_in_flight: usize,
-    /// Unfinished multipart uploads aborted, by the keys they would have
-    /// created, relative to the table's directory.
-    pub aborted_uploads: Vec<String>,
+    /// Unfinished multipart uploads aborted. A count, not their keys: a sweep
+    /// of a large backlog holds one page of the listing, not a key per abort.
+    pub aborted_uploads: usize,
     /// Unfinished uploads kept because the store dates them younger than the
     /// floor.
     pub uploads_kept_young: usize,

@@ -1521,10 +1521,7 @@ async fn only_the_writer_aborts_unfinished_uploads_after_a_takeover() {
         vec![(left.to_string(), "left".to_string())],
         "B, the writer, aborts the upload: {swept:?}"
     );
-    assert_eq!(
-        swept.aborted_uploads,
-        vec!["left-unfinished.vortex".to_string()]
-    );
+    assert_eq!(swept.aborted_uploads, 1, "{swept:?}");
     assert_eq!(b.count_and_sum().await, expected(1..=300));
 }
 

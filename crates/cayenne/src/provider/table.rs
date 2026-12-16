@@ -31277,7 +31277,7 @@ impl CayenneTableProvider {
             Ok(report) if report.skipped.is_some() => None,
             // Retiring returns no space itself: the retirement sweep deletes the
             // objects later and counts them under this operation.
-            Ok(report) if !report.retired.is_empty() || !report.aborted_uploads.is_empty() => {
+            Ok(report) if !report.retired.is_empty() || report.aborted_uploads > 0 => {
                 Some(MaintenanceOutcome::Applied)
             }
             Ok(_) => Some(MaintenanceOutcome::NoOp),
@@ -31647,12 +31647,12 @@ impl CayenneTableProvider {
                 report.uploads_skipped = Some(error.to_string());
                 return;
             }
-            report.aborted_uploads.push(relative.to_string());
+            report.aborted_uploads += 1;
         }
-        if !report.aborted_uploads.is_empty() {
+        if report.aborted_uploads > 0 {
             tracing::debug!(
                 table = self.table_name(),
-                aborted = report.aborted_uploads.len(),
+                aborted = report.aborted_uploads,
                 "The orphan sweep aborted multipart uploads that writes which stopped mid-upload left unfinished"
             );
         }

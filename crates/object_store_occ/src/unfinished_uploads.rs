@@ -72,10 +72,11 @@ pub trait UnfinishedUploads: Send + Sync + Debug {
     /// Every unfinished upload whose key is under the directory `prefix`
     /// (`a/b` holds `a/b/c`, not `a/bc`), as the store lists them: S3 one
     /// page of a listing at a time, and a local directory one directory at a
-    /// time. The stream holds at most one page or one directory's uploads, and
-    /// asks the store for the next only when those are taken, so a caller that
-    /// acts on each upload as it comes needs memory for a page, not for every
-    /// upload under `prefix`.
+    /// time. The stream holds at most one page or one directory's uploads (and,
+    /// locally, the paths of the directories still to read), and asks the
+    /// store for the next only when those are taken, so a caller that acts on
+    /// each upload as it comes needs memory for a page, not for every upload
+    /// under `prefix`.
     ///
     /// A listing that cannot continue ends the stream with an error, after the
     /// uploads it listed before it; it never ends early without one.
