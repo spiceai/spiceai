@@ -1877,7 +1877,10 @@ target committed earlier:
 A position delete that leaves no row in a file takes the file out of the
 snapshot in the same record instead of writing a vector for it. Against
 maintenance that read that file it is retryable, not rebasable: there are no
-positions to remap, so the maintenance re-plans without the file.
+positions to remap, so the maintenance re-plans without the file. Until a
+removal names only the files it takes out, its record restates the files it
+keeps, read from the manifest, so it is never replayed unchanged after a lost
+race: the delete fails and the table reloads from the head.
 
 **Remapping a position delete.** A position delete that loses to a compaction
 follows the compaction's row mapping from (input file, position) to the same

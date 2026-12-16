@@ -13067,10 +13067,11 @@ impl CayenneTableProvider {
     /// failure: it commits in one record, so it landed exactly when the manifest
     /// names every file. The read waits while the dataset reads its state back
     /// after a commit whose outcome is unknown, for up to a minute. A commit
-    /// into the current snapshot holds the listing fence through this read: a
-    /// delete that takes files out of that snapshot holds it from before its
-    /// commit through its publish (see [`Self::lock_delete_publish`]), and
-    /// could otherwise remove one of `names` in between.
+    /// into the current snapshot holds `write_lock` or the listing fence
+    /// through this read: a delete that takes files out of that snapshot holds
+    /// the first throughout and the second from before its commit through its
+    /// publish (see [`Self::lock_delete_publish`]), and could otherwise remove
+    /// one of `names` in between.
     ///
     /// # Errors
     ///
@@ -47667,13 +47668,6 @@ impl CayenneTableProvider {
         let listing_fence_wait_start = Instant::now();
         let _fence = self.listing_fence.read().await;
         self.record_listing_fence_wait_duration(listing_fence_wait_start.elapsed());
-        // A commit that held the fence marks the table before releasing it when
-        // it was cancelled or could not learn its outcome, and a scan queued on
-        // the fence passed the check in `query_scan` before that.
-        if self.data_in_object_native_location() {
-            self.ensure_publication_outcome_known()
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        }
         let scan_input_version = self.scan_input_version.load(Ordering::Acquire);
 
         // Capture EVERY shard's in-memory CDC tier with a per-shard atomic `ArcSwap`
@@ -59606,6 +59600,13 @@ impl CayenneTableProvider {
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
+        // A commit that held the listing fence marks the table before releasing
+        // it when it was cancelled or could not learn its outcome, and a view
+        // captured on that fence may hold state the catalog no longer has.
+        if self.data_in_object_native_location() {
+            self.ensure_publication_outcome_known()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        }
         // A table that serves another instance's writes reads files that
         // instance reclaims on its own schedule, so its scans stop at the
         // retention counted from the latest head read that found the view's
