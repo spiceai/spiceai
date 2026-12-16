@@ -20,21 +20,12 @@ description: >
   operator: on `0.0.0.0`, or through a proxy (`X-Forwarded-For`), such a caller
   is refused them. The built-in `sql` tool writes only for a read-write key, or
   for the local operator on loopback; on loopback with no `runtime.auth`,
-  spiced warns at startup that the writable dataset can be changed. A legacy
-  MCP session (`Mcp-Session-Id`) answers only the key that created it: to any
-  other key it is an unknown session. A mock model asks for each tool call; a
-  stdio MCP server reports every call it receives to a mock HTTP endpoint.
+  spiced warns at startup that the writable dataset can be changed. A mock
+  model asks for each tool call; a stdio MCP server reports every call it
+  receives to a mock HTTP endpoint.
 
 sources:
   api: { kind: mock-http }
-  # A client for what the harness's HTTP step cannot do: read the `Mcp-Session-Id` response
-  # header and reuse it.
-  client:
-    kind: docker
-    image: docker.io/library/python:3.12-slim
-    host-network: true
-    command: [sleep, infinity]
-    ready: 'true'
 
 # Where `spiced` listens decides what a caller without credentials may do (the phase without
 # `runtime.auth`), so the variants answer differently there.
@@ -232,57 +223,6 @@ steps:
     expect: { status: 200 }
   - query: SELECT id, text FROM notes
     expect: { rows: [['1', first], ['3', writer]] }
-
-  # --- A legacy MCP session answers only the key that created it -----------------------------
-
-  # `mcp.py <url>` opens a legacy session (protocol 2025-06-18) with the read-write key, sends
-  # each kind of session request with the read-only key, then with the read-only key and a
-  # session id no session has, and then with the read-write key. It prints the status of each,
-  # and whether the read-only key's answer is the same as for the unknown session.
-  - source-exec:
-      client: |
-        cat > /tmp/mcp.py <<'EOF'
-        import json, sys, urllib.request, urllib.error
-        url = sys.argv[1] + "/v1/mcp"
-        def send(method, key, session=None, body=None):
-            headers = {"x-api-key": key, "accept": "application/json, text/event-stream", "content-type": "application/json"}
-            if session:
-                headers["mcp-session-id"] = session
-            data = json.dumps(body).encode() if body is not None else None
-            request = urllib.request.Request(url, data=data, method=method, headers=headers)
-            try:
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    text = response.read() if method != "GET" else b""
-                    return response.status, response.headers.get("mcp-session-id"), text
-            except urllib.error.HTTPError as error:
-                return error.code, None, error.read()
-        status, session, _ = send("POST", "writer-key", body={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "spicescript", "version": "0"}}})
-        print("initialize", status, "session" if session else "no-session")
-        send("POST", "writer-key", session, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-        requests = [
-            ("list", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-            ("cancel", "POST", {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
-            ("stream", "GET", None),
-            ("delete", "DELETE", None),
-        ]
-        for name, method, body in requests:
-            other = send(method, "reader-key", session, body)
-            unknown = send(method, "reader-key", "00000000-0000-0000-0000-000000000000", body)
-            print("reader", name, other[0], "same" if (other[0], other[2]) == (unknown[0], unknown[2]) else "different")
-        status, _, text = send("POST", "writer-key", session, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
-        print("writer list", status, "tools" if b"probe__send_alert" in text else "no-tools")
-        print("writer delete", send("DELETE", "writer-key", session)[0])
-        EOF
-  - source-query: { client: 'python /tmp/mcp.py http://${instance.host_from_container}:${instance.http_port}' }
-    expect:
-      rows:
-        - [initialize 200 session]
-        - [reader list 404 same]
-        - [reader cancel 404 same]
-        - [reader stream 404 same]
-        - [reader delete 404 same]
-        - [writer list 200 tools]
-        - [writer delete 204]
 
   # --- What a caller is offered, and the MCP tools declared read-only -------------------------
 

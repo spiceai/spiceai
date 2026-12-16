@@ -9,7 +9,8 @@ description: >
   local model is free at once: a short question that follows answers within
   20 s, which it could not do behind two 8192-token generations. A client in a
   container sends the requests, as the harness's own HTTP client cannot close
-  a connection early.
+  a connection early. It sends the instance's API key, which `spiced` requires
+  when spicescript serves it beyond loopback (a rootless Docker daemon).
 
 sources:
   api: { kind: mock-http }
@@ -43,20 +44,24 @@ steps:
           headers: { content-type: application/json }
           body: '{"id":"late","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"late"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
   - source-exec:
-      # `chat.py <url> <model> <stream> <seconds> <reasoning_effort> <max_tokens>` posts a chat
-      # request and closes the connection after <seconds>, or prints the answer if it comes first.
+      # `chat.py <url> <api_key> <model> <stream> <seconds> <reasoning_effort> <max_tokens>` posts
+      # a chat request and closes the connection after <seconds>, or prints the answer if it
+      # comes first. A response that is not 200 prints `status <code>: <body>`.
       client: |
         cat > /tmp/chat.py <<'EOF'
         import http.client, json, socket, sys, time
-        url, model, stream, seconds, effort, max_tokens = sys.argv[1:7]
+        url, key, model, stream, seconds, effort, max_tokens = sys.argv[1:8]
         host, port = url.split("//")[1].split(":")
         body = {"model": model, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}],
                 "temperature": 0, "stream": stream == "true", "reasoning_effort": effort, "max_tokens": int(max_tokens)}
         connection = http.client.HTTPConnection(host, int(port), timeout=float(seconds))
         deadline = time.monotonic() + float(seconds)
         try:
-            connection.request("POST", "/v1/chat/completions", json.dumps(body), {"content-type": "application/json"})
+            connection.request("POST", "/v1/chat/completions", json.dumps(body), {"content-type": "application/json", "x-api-key": key})
             response = connection.getresponse()
+            if response.status != 200:
+                print(f"status {response.status}: {response.read().decode(errors='replace')}")
+                sys.exit(0)
             while time.monotonic() < deadline:
                 chunk = response.read1(4096) if body["stream"] else response.read()
                 if not chunk:
@@ -72,11 +77,11 @@ steps:
         EOF
   - start: { ready-timeout: 600s }
 
-  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} qwen3 true 2 high 8192' }
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} ${instance.api_key} qwen3 true 2 high 8192' }
     expect: { rows: [[closed]] }
-  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} qwen3 false 2 high 8192' }
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} ${instance.api_key} qwen3 false 2 high 8192' }
     expect: { rows: [[closed]] }
-  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} slow false 2 none 16' }
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} ${instance.api_key} slow false 2 none 16' }
     expect: { rows: [[closed]] }
 
   - query: >-
@@ -86,5 +91,5 @@ steps:
     eventually: 10s
 
   # The local model's slot is free: a short answer comes within 20 s.
-  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} qwen3 false 20 none 16' }
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} ${instance.api_key} qwen3 false 20 none 16' }
     expect: { rows: [['144']] }
