@@ -879,13 +879,13 @@ impl Runtime {
             self.status
                 .update_view(name, status::ComponentStatus::Refreshing);
             drop(serialize);
+            // The recreate deletes the acceleration's data, so this instance
+            // holds no handle to the old table while it runs.
+            let drain = table.begin_changes_drain();
+            drop(table);
+            drop(provider);
             if !self
-                .initialize_recreated_view(
-                    &current.view,
-                    engine.as_ref(),
-                    table.begin_changes_drain(),
-                    &load,
-                )
+                .initialize_recreated_view(&current.view, engine.as_ref(), drain, &load)
                 .await
             {
                 return;
@@ -906,7 +906,7 @@ impl Runtime {
                 self.report_view_reopen_failure(name, e);
             } else {
                 tracing::error!(
-                    "Failed to load accelerated view '{name}' after recreating it, so it is unavailable. Cause: {e}"
+                    "Failed to load accelerated view '{name}' after recreating it, so it is unavailable until Spice restarts or the Spicepod changes. Cause: {e}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
                 );
             }
         }
@@ -929,7 +929,7 @@ impl Runtime {
         let name = &view.name;
         let unavailable = |cause: &dyn std::fmt::Display, retry: &str| {
             let message = format!(
-                "Failed to recreate accelerated view '{name}' after its writer changed, so the view is unavailable.{retry} Cause: {cause}"
+                "Failed to recreate accelerated view '{name}' after its writer changed, so the view is unavailable.{retry} Cause: {cause}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
             tracing::warn!("{message}");
             self.status

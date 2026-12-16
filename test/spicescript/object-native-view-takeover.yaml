@@ -46,6 +46,8 @@ spicepod:
     - name: even_orders
       sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0
       acceleration: { enabled: true, engine: cayenne, mode: file_create, refresh_check_interval: 2s }
+    - name: even_orders_summary
+      sql: SELECT count(*) AS n FROM even_orders WHERE o_status = 'O'
 
 defaults:
   run-variants: side-by-side
@@ -152,3 +154,31 @@ steps:
     only: a
   - assert-log: { lacks: ["accepts no change from this table"] }
     only: a
+
+  # A stops, handing writing over; B is killed and starts again before its
+  # own lease lapses. B serves the committed views until it writes them again,
+  # then `file_create` drops `even_orders` and loads it again, and both views
+  # follow the source.
+  - stop: {}
+    only: a
+  - kill-spiced: {}
+    only: b
+  - start: {}
+    only: b
+  - source-exec:
+      src: "UPDATE orders SET o_status = 'O' WHERE o_id % 3 = 0 AND o_id < 100"
+    only: b
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
+    eventually: 120s
+    only: b
+  - query: SELECT n FROM even_orders_summary
+    oracle-sql: SELECT count(*) AS n FROM orders WHERE o_id % 2 = 0 AND o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
+    only: b
