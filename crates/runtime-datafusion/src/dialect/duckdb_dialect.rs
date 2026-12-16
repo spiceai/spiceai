@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::common::Result;
 use datafusion::logical_expr::{Expr, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
@@ -222,7 +222,7 @@ impl Dialect for SpiceDuckDBDialect {
     fn timestamp_at_time_zone_to_sql_with_input_type(
         &self,
         input: ast::Expr,
-        input_type: Option<&DataType>,
+        input_type: Option<&datafusion::arrow::datatypes::DataType>,
         tz: &str,
     ) -> Option<ast::Expr> {
         self.inner

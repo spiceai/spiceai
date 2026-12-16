@@ -8,8 +8,9 @@ description: >
   held past data-file retention fails with the retention error while the writer
   reclaims files, then a fresh query matches the source. After the writer is
   killed, the replica takes over the same slot, names itself as writer and
-  reports no lag. The restarted instance follows the new writer and reports
-  lag, then takes over while the source is down and ingests when it returns.
+  reports no lag. The killed instance, restarted on an empty disk, follows
+  the new writer from the location and reports lag, then takes over while
+  the source is down and ingests when it returns.
 
 sources:
   # One database for both instances: they share its replication slot.
@@ -192,7 +193,12 @@ steps:
   - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
     only: b
 
-  # A, started again, follows B, names B the writer and reports its lag.
+  # A comes back on an empty disk, as a replacement node would: it follows B
+  # from the location alone, names B the writer and reports its lag.
+  - wipe-instance-dir: {}
+    only: a
+  - assert-files: { lacks-dirs: ['.spice/'] }
+    only: a
   - start: {}
     only: a
   - source-exec:

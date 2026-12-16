@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `68a80c9e22bc13ae397b55c1dd679e87387c683a` | `spiceai-55` |
+| [datafusion](#datafusion) | `1fbd7770418ce9c5ac9105157787ab7e00f570f2` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d9f3e75c7c623c56b0fb82baf59b8a2718c40158` | `spiceai-55` (carries spiceai/datafusion-table-providers#139 and #140) |
@@ -287,13 +287,16 @@ is named, and the clauses before an `UNNEST` are written once. It also refuses a
 volatile filter on a join input, which the join's `ON` or `WHERE` would draw once
 per joined row. It changes no manifest. #329, which keeps a predicate holding a correlated
 subquery above its input in `PushDownFilter`, lies between #326 and #332 on the branch; #333 reverts
-it, so the pin carries no change to `PushDownFilter`. On top of #333 come #335 (its row below), then
-#269 and #337, both in `datafusion/sql/src/unparser/`, and none of the three changes a manifest. #269
-reads a projection over a sort or limit, and a row limit or fetched sort under another `ORDER BY`,
-from a named derived table, where #332 refused the second; it also keeps a constant key from being
-written as an ordinal. #337 gives `Dialect` a method that receives the input type of a cast to a
-zoned timestamp, which this workspace's `PostgreSQL` dialect overrides. The pin is #337's merge commit
-(`68a80c9e22bc13ae397b55c1dd679e87387c683a`).
+it, so the pin carries no change to `PushDownFilter`. On top of #333, #335 backports the core of
+apache/datafusion#26434, which keeps a file scan that advertises an output ordering from sharing
+files between partitions or pruning by its limit after `LimitPushdown` clears its `preserve_order`;
+it changes no manifest. On top of #335's merge commit (`2c4a88a987b46a623832cbb11565ad5d99dbda36`),
+#269 reads a projection over a sort or limit from a named derived table and derives stacked row limits in
+the unparser; #337 adds `Dialect::timestamp_at_time_zone_to_sql_with_input_type`, a default-implemented
+hook that passes a cast input's type to the dialect; and #338 backports apache/datafusion#26455, which keeps
+a sort key that is constant within each partition but differs between partitions in the key of a
+partitioned TopK. None changes a manifest. The pin is #338's merge commit
+(`1fbd7770418ce9c5ac9105157787ab7e00f570f2`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -473,6 +476,8 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | `HashTableAllocExt::insert_accounted` is `#[inline]` (spiceai/datafusion#325; not upstream) | Whether it inlines into the group-by hash tables that call it once per new group (`ArrowBytesMap::insert_if_new` for `GroupValuesBytes` and `GroupValuesBytesView`, `GroupValuesRows::intern`) depends again on how `datafusion-physical-plan` is split into codegen units: a release `spiced` at fork `27290ffca` called it out of line from all of those, where one at `1fbad07b10` inlined it, so a single-column string `GROUP BY` makes a call per new group: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table of a release `spiced` (`nm -C` lists no `insert_accounted` instantiated for `ArrowBytesMap` or `ArrowBytesViewMap`) and ClickBench q13 |
 | `GroupValuesPacked::intern` inserts a new group through `insert_group`, which is `#[cold]` and `#[inline(never)]` (spiceai/datafusion#325; not upstream) | With `insert_accounted` `#[inline]` (row above), the insert and its table growth inline into the per-row lookup loop, which grows (`GroupValuesPacked<u64>::intern` 484 → 820 bytes) and runs slower for every row that finds its group, so a packed `GROUP BY` of few groups over many rows costs more CPU: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table (an out-of-line `insert_group` instantiated for the packed keys) and the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs` |
 | A spilling `RepartitionExec` whose spill pool holds two open files reads whichever file has the next batch (`SpillPoolReader` in `physical-plan/src/spill/spill_pool.rs`; backport of apache/datafusion#24891; spiceai/datafusion#326) | When two input tasks spill to one output partition at once, the reader waits on the oldest file for a batch that sits in the newer one, and the writers wait for the reader: the query or Cayenne compaction pass never finishes and returns no error, and the refreshes queued behind a compaction pass stop with it | silent (hang) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_spilling_repartition_finishes_when_two_inputs_spill_at_once`; in the fork, `memory_limit::repartition_mem_limit` and `spill_pool.rs`'s scenario fuzzer |
+| A file scan that advertises an output ordering reads each partition's own files in order, even when `LimitPushdown` pushes a `SortPreservingMergeExec`'s fetch into it and clears its `preserve_order`: no file work stealing and no Parquet limit pruning for such a scan (`FileScanConfig::preserves_file_order` in `datasource/src/file_scan_config/mod.rs`, read by `create_sibling_state` and the Parquet morselizer; backport of the core of apache/datafusion#26434, in `56.0.0`; spiceai/datafusion#335) | An `ORDER BY ... LIMIT` over a Cayenne table whose files are sorted runs returns rows out of order: a scan partition takes another partition's sorted run from the shared file queue after its own while still advertising its order, and the merge above it emits a smaller key after a larger one ([#17530](https://github.com/spiceai/spiceai/issues/17530)). Over an ordered Parquet table, limit pruning can also skip the row group that holds the smallest matching keys | silent (wrong data) | `crates/cayenne/tests/datafusion_ordered_scan_backport_test.rs::an_ordered_scan_keeps_each_partitions_files_under_a_limit` (in `cayenne`'s `integration` target) for work stealing, and `crates/runtime-datafusion/src/fork_backport_guards.rs::an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit` for limit pruning; in the fork, `file_scan_config::tests::output_ordering_keeps_files_in_order` and the ordered cases in `limit_pruning.slt` |
+| A sort added under a merge or with a `fetch` over more than one partition keeps a sort key that is constant within each partition but differs between partitions (`AcrossPartitions::Heterogeneous`), instead of dropping it like a constant (`ordering_without_constants` in `physical-optimizer/src/utils.rs`, used by `add_sort_above` and `add_sort_above_with_distribution`; backport of apache/datafusion#26455, spiceai/datafusion#338) | `ORDER BY ... LIMIT` over a `UNION ALL` whose arms each tag their rows with a different constant returns rows from the wrong arm: the partitioned TopK sorts on the key without the constant, and all its partitions share one threshold, so the threshold one arm publishes discards the rows another arm needs (apache/datafusion#26454). The `sample_distinct_columns` tool, which ranks distinct values above the rest with such a constant, returns one value repeated | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm`; in the fork, the `heterogeneous_const` cases in `topk.slt` and `union_topk_partition_constant.slt` (spiceai/datafusion#340) |
 
 ## arrow-rs
 
