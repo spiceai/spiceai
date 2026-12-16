@@ -7,7 +7,9 @@ description: >
   predicate cannot evaluate (NULL); both apply again after every full refresh
   reloads the source's old rows; and a query that finds no rows in the
   acceleration under `on_zero_results: use_source` does not bring the removed
-  rows back from the source. ISO 8601 text times with UTC offsets, in a table
+  rows back from the source. On a table partitioned by day, where each day's
+  rows are all expired or all live, retention takes each expired day's file out
+  whole and writes no deletion vector. ISO 8601 text times with UTC offsets, in a table
   with no primary key, compare as the instants they name: time retention keeps
   the rows inside the period and physically deletes the expired rows a wider
   load window brought in, a `retention_sql` predicate that casts the text to a
@@ -122,6 +124,22 @@ spicepod:
         retention_period: 30d
         retention_check_enabled: true
         retention_check_interval: 1s
+    - from: postgres:public.events
+      name: by_day
+      params: ${sources.src.params}
+      time_column: ts
+      acceleration:
+        enabled: true
+        engine: '${matrix.engine}'
+        mode: file
+        refresh_mode: full
+        refresh_data_window: 365d
+        retention_period: 30d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+        partition_by: ["date_trunc('day', ts)"]
+        # Each day's rows are a file, not inline in the log.
+        params: { cayenne_inline_max_rows: '0' }
 
 defaults:
   # The source's times come from now(), which each instance's writes evaluate
@@ -184,6 +202,13 @@ steps:
     eventually: 30s
   - assert-log: { contains: ['Evicted [1-9][0-9]* records for iso_window'] }
     eventually: 30s
+  # Each day's rows have one age, so every file retention deletes from is one it
+  # empties.
+  - query: SELECT * FROM by_day
+    oracle-sql: SELECT * FROM events WHERE ts >= now()::timestamp - INTERVAL '30 days'
+    eventually: 30s
+  - assert-log: { contains: ['Evicted [1-9][0-9]* records for by_day'] }
+    eventually: 30s
   - assert-log: { lacks: ['Error running retention check'] }
   # The fallback is live: a row added at the source since the last refresh is
   # not in the acceleration, so the query is answered from the source.
@@ -224,4 +249,10 @@ steps:
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/iso_window-, contains: /head, min: 1 }
     only: object-native-s3
   - assert-files: { lacks: ['(^|/)s3:', '\.vortex$', '\.arrow$'] }
+    only: object-native-s3
+  # Retention took the expired days' files out of `by_day` whole, with no
+  # deletion vector.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/by_day-, contains: .vortex, min: 1 }
+    only: object-native-s3
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/by_day-, contains: .arrow, max: 0 }
     only: object-native-s3

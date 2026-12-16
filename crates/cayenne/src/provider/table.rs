@@ -25584,6 +25584,12 @@ impl CayenneTableProvider {
         let _visibility = self.visibility_lock_arc().lock_owned().await;
         let _fence = self.lock_listing_fence_write_owned().await;
         let _view_guard = self.scan_state_lock.write().await;
+        if file_delete
+            .as_ref()
+            .is_some_and(super::delete::PreparedDeletionPublish::removes_data_files)
+        {
+            self.publish_current_snapshot_files_removed_under_held_fence();
+        }
         if let Some(file_delete) = file_delete
             && let Err(error) = file_delete.publish()
         {
@@ -44611,6 +44617,16 @@ impl CayenneTableProvider {
     /// `listing_fence.write()`, so the hand-off cannot race a scan (which holds
     /// `listing_fence.read()` across its listing call) and cannot cross a fence
     /// boundary.
+    /// Publish a committed change that took files out of the current snapshot
+    /// without replacing it. Like the publish of an append, it advances the
+    /// current-dir generation, so a rewrite that read the files does not commit
+    /// them back; it also drops the cached views and statistics that name them.
+    /// The caller holds `listing_fence.write()`.
+    pub(crate) fn publish_current_snapshot_files_removed_under_held_fence(&self) {
+        self.invalidate_scan_views_before_file_removal();
+        self.publish_current_snapshot_files_changed_under_held_fence();
+    }
+
     pub(crate) fn publish_current_snapshot_files_changed_under_held_fence(&self) {
         // Advance the current-dir generation: this is the single fence-held
         // chokepoint where appended files become visible to scans, so a snapshot
@@ -56286,6 +56302,19 @@ impl CayenneTableProvider {
         )))
     }
 
+    /// Where the file a manifest row names is: the row's path is relative to
+    /// `prefix`, and may name a folder under it (`<snapshot>/<name>` in a flat
+    /// table), so each part is joined.
+    pub(crate) fn manifest_file_location(
+        prefix: &object_store::path::Path,
+        file_path: &str,
+    ) -> object_store::path::Path {
+        file_path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .fold(prefix.clone(), object_store::path::Path::join)
+    }
+
     /// The files a snapshot's manifest rows name, as the scan of the snapshot
     /// directory at `prefix` (its parsed path) reads them.
     ///
@@ -56302,13 +56331,7 @@ impl CayenneTableProvider {
             .into_iter()
             .filter(|file| file.file_size_bytes > 0)
             .map(|file| {
-                // A row's path is relative to `prefix`, and may name a folder
-                // under it (`<snapshot>/<name>` in a flat table): join each part.
-                let location = file
-                    .file_path
-                    .split('/')
-                    .filter(|part| !part.is_empty())
-                    .fold(prefix.clone(), object_store::path::Path::join);
+                let location = Self::manifest_file_location(prefix, &file.file_path);
                 // `synthetic_object_meta` stamps the epoch mtime the Vortex
                 // write path also stamps on its footer-cache entries, so
                 // `is_valid_for` matches and post-write scans reuse the

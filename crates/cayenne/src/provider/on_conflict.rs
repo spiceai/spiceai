@@ -757,7 +757,7 @@ impl DeletionSink for InlineAwareDeletionSink {
         let replaced_vectors = match &prepared_file_delete {
             Some(prepared) if prepared.replaces_earlier_deletion_vectors() => {
                 file_sink
-                    .position_deletion_vectors_replaced_by(prepared.delete_files())
+                    .position_deletion_vectors_replaced_by(prepared)
                     .await?
             }
             _ => Vec::new(),
@@ -767,6 +767,10 @@ impl DeletionSink for InlineAwareDeletionSink {
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
+            let removed_files = prepared_file_delete
+                .as_ref()
+                .map(|prepared| prepared.removed_data_files().clone())
+                .unwrap_or_default();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -791,6 +795,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                         .iter()
                         .map(|row| row.delete_file_id.clone())
                         .collect(),
+                    removed_files,
                 )
                 .await
             {
@@ -827,6 +832,16 @@ impl DeletionSink for InlineAwareDeletionSink {
                         table.remove_dropped_deletion_vector_files(replaced_vectors);
                     })
                     .await;
+            } else if prepared_file_delete
+                .as_ref()
+                .is_some_and(super::delete::PreparedDeletionPublish::removes_data_files)
+            {
+                // Taking files out of the snapshot changes what every new scan
+                // reads, so it is published under the fences a scan captures by.
+                self.table
+                    .publish_delete(prepared_file_delete, &inline_rewrite, &awaiting_publish)
+                    .await;
+                file_sink.remove_replaced_deletion_vector_files(replaced_vectors);
             } else {
                 if let Some(prepared) = prepared_file_delete {
                     prepared.publish()?;

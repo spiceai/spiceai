@@ -347,6 +347,7 @@ impl MetadataCatalog for Domain {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         if delete_files.iter().any(|f| f.table_id != table_id) {
             return Err(invalid(
@@ -356,6 +357,17 @@ impl MetadataCatalog for Domain {
         let mut inner = self.inner.take().await;
         let (_, mut batch) =
             inner.delete_batch_after_removal(&delete_files, &replaced_delete_file_ids)?;
+        if !removed_files.is_empty() {
+            inner
+                .check_snapshot(table_id, &removed_files.snapshot_id)
+                .await?;
+            let removal = remove_files_from_snapshot(
+                inner.table(table_id)?,
+                table_id,
+                &removed_files,
+            )?;
+            batch.splice(0..0, removal);
+        }
         if !replaced_delete_file_ids.is_empty() {
             batch.insert(
                 0,
@@ -1855,4 +1867,49 @@ impl Domain {
         })?;
         Ok(table_stats_action(stats, blob, ndv))
     }
+}
+
+/// The actions that take `removed`'s files out of their snapshot of `table`:
+/// the log removes a snapshot's files by snapshot, so they remove its manifest
+/// and add back the files it still holds. The record that applies them retires
+/// exactly the removed files.
+fn remove_files_from_snapshot(
+    table: &cayenne_metastore_actions::TableState,
+    table_id: &str,
+    removed: &crate::catalog::RemovedDataFiles,
+) -> CatalogResult<Vec<Action>> {
+    let manifest = table
+        .snapshot_manifest(&removed.snapshot_id)
+        .unwrap_or_default();
+    if let Some(missing) = removed
+        .paths
+        .iter()
+        .find(|path| !manifest.contains_key(path.as_str()))
+    {
+        return Err(invalid(format!(
+            "cannot remove data file '{missing}' of table_id '{table_id}': snapshot '{}' does not name it",
+            removed.snapshot_id
+        )));
+    }
+    let removed_paths: std::collections::HashSet<&str> =
+        removed.paths.iter().map(String::as_str).collect();
+    let kept: Vec<proto::FileEntry> = manifest
+        .into_iter()
+        .filter(|(path, _)| !removed_paths.contains(path.as_ref()))
+        .map(|(_, file)| (*file).clone())
+        .collect();
+    let mut batch = vec![actions::remove_files(
+        table_id,
+        proto::Select::Listed,
+        std::slice::from_ref(&removed.snapshot_id),
+    )];
+    if !kept.is_empty() {
+        batch.push(Action::new(Kind::AddFiles(proto::AddFiles {
+            table_id: table_id.to_string(),
+            snapshot_id: removed.snapshot_id.clone(),
+            files: kept,
+            upsert: false,
+        })));
+    }
+    Ok(batch)
 }
