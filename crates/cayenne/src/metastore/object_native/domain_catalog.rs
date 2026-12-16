@@ -361,11 +361,8 @@ impl MetadataCatalog for Domain {
             inner
                 .check_snapshot(table_id, &removed_files.snapshot_id)
                 .await?;
-            let removal = remove_files_from_snapshot(
-                inner.table(table_id)?,
-                table_id,
-                &removed_files,
-            )?;
+            let removal =
+                remove_files_from_snapshot(inner.table(table_id)?, table_id, &removed_files)?;
             batch.splice(0..0, removal);
         }
         if !replaced_delete_file_ids.is_empty() {
@@ -880,8 +877,6 @@ impl MetadataCatalog for Domain {
         if file_names.is_empty() {
             return Ok(());
         }
-        // The log removes a snapshot's files by snapshot, so one record removes
-        // the snapshot's manifest and adds back the files it still holds.
         // A replaced snapshot's files come from its kept delta.
         let mut inner = self.inner.take().await;
         let kept: Vec<proto::FileEntry> = inner
@@ -892,20 +887,9 @@ impl MetadataCatalog for Domain {
             .filter(|(path, _)| !file_names.iter().any(|name| name.as_str() == path.as_ref()))
             .map(|(_, file)| (*file).clone())
             .collect();
-        let mut batch = vec![actions::remove_files(
-            table_id,
-            proto::Select::Listed,
-            &[snapshot_id.to_string()],
-        )];
-        if !kept.is_empty() {
-            batch.push(Action::new(Kind::AddFiles(proto::AddFiles {
-                table_id: table_id.to_string(),
-                snapshot_id: snapshot_id.to_string(),
-                files: kept,
-                upsert: false,
-            })));
-        }
-        inner.commit(batch).await
+        inner
+            .commit(keep_only_snapshot_files(table_id, snapshot_id, kept))
+            .await
     }
     async fn verify_existing_stored_data_files(
         &self,
@@ -1869,9 +1853,32 @@ impl Domain {
     }
 }
 
-/// The actions that take `removed`'s files out of their snapshot of `table`:
-/// the log removes a snapshot's files by snapshot, so they remove its manifest
-/// and add back the files it still holds. The record that applies them retires
+/// The actions that leave `snapshot_id` of `table_id` holding only `kept`: the
+/// log removes a snapshot's files by snapshot, so they remove its manifest and
+/// add back the files it still holds.
+fn keep_only_snapshot_files(
+    table_id: &str,
+    snapshot_id: &str,
+    kept: Vec<proto::FileEntry>,
+) -> Vec<Action> {
+    let mut batch = vec![actions::remove_files(
+        table_id,
+        proto::Select::Listed,
+        &[snapshot_id.to_string()],
+    )];
+    if !kept.is_empty() {
+        batch.push(Action::new(Kind::AddFiles(proto::AddFiles {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            files: kept,
+            upsert: false,
+        })));
+    }
+    batch
+}
+
+/// The actions that take `removed`'s files out of their snapshot of `table`,
+/// each of which the snapshot must name. The record that applies them retires
 /// exactly the removed files.
 fn remove_files_from_snapshot(
     table: &cayenne_metastore_actions::TableState,
@@ -1898,18 +1905,9 @@ fn remove_files_from_snapshot(
         .filter(|(path, _)| !removed_paths.contains(path.as_ref()))
         .map(|(_, file)| (*file).clone())
         .collect();
-    let mut batch = vec![actions::remove_files(
+    Ok(keep_only_snapshot_files(
         table_id,
-        proto::Select::Listed,
-        std::slice::from_ref(&removed.snapshot_id),
-    )];
-    if !kept.is_empty() {
-        batch.push(Action::new(Kind::AddFiles(proto::AddFiles {
-            table_id: table_id.to_string(),
-            snapshot_id: removed.snapshot_id.clone(),
-            files: kept,
-            upsert: false,
-        })));
-    }
-    Ok(batch)
+        &removed.snapshot_id,
+        kept,
+    ))
 }

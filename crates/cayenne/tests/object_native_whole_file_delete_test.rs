@@ -67,14 +67,20 @@ fn options(fixture: &TestFixture, partition_column: Option<&str>) -> CreateTable
 }
 
 /// Rows `ids` of `bucket`, each with `ts` from `ts_of`.
-fn rows(ids: std::ops::RangeInclusive<i64>, bucket: i64, ts_of: impl Fn(i64) -> i64) -> RecordBatch {
+fn rows(
+    ids: std::ops::RangeInclusive<i64>,
+    bucket: i64,
+    ts_of: impl Fn(i64) -> i64,
+) -> RecordBatch {
     let ids: Vec<i64> = ids.collect();
     RecordBatch::try_new(
         schema(),
         vec![
             Arc::new(Int64Array::from(ids.clone())),
             Arc::new(Int64Array::from(vec![bucket; ids.len()])),
-            Arc::new(Int64Array::from(ids.iter().map(|&id| ts_of(id)).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(
+                ids.iter().map(|&id| ts_of(id)).collect::<Vec<_>>(),
+            )),
         ],
     )
     .expect("batch")
@@ -119,7 +125,10 @@ fn file_name(path: &str) -> String {
 async fn insert(table: &CayenneTableProvider, batch: RecordBatch) -> BTreeSet<String> {
     let before = current_files(table).await;
     common::insert_batch(table, batch).await.expect("insert");
-    table.flush_pending_maintenance().await.expect("maintenance");
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("maintenance");
     current_files(table)
         .await
         .difference(&before)
@@ -131,7 +140,7 @@ async fn insert(table: &CayenneTableProvider, batch: RecordBatch) -> BTreeSet<St
 /// primary key answers from its files' statistics.
 async fn ids(ctx: &SessionContext) -> Vec<i64> {
     let ids = ids_of(
-        ctx.sql(&format!("SELECT id FROM {TABLE} ORDER BY id"))
+        &ctx.sql(&format!("SELECT id FROM {TABLE} ORDER BY id"))
             .await
             .expect("plan")
             .collect()
@@ -155,7 +164,7 @@ async fn ids(ctx: &SessionContext) -> Vec<i64> {
     ids
 }
 
-fn ids_of(batches: Vec<RecordBatch>) -> Vec<i64> {
+fn ids_of(batches: &[RecordBatch]) -> Vec<i64> {
     let mut ids: Vec<i64> = batches
         .iter()
         .flat_map(|batch| {
@@ -300,7 +309,13 @@ async fn deletes_take_emptied_files_out(
 fn retention_takes_an_expired_file_out() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| async move {
         let ctx = SessionContext::new();
-        let table = create(&fixture, &ctx, Some("bucket"), Some(col("ts").lt(lit(150_i64)))).await;
+        let table = create(
+            &fixture,
+            &ctx,
+            Some("bucket"),
+            Some(col("ts").lt(lit(150_i64))),
+        )
+        .await;
         assert_eq!(
             insert(&table, rows(1..=100, 1, |_| 10)).await,
             BTreeSet::new(),
@@ -337,7 +352,7 @@ fn a_scan_planned_before_the_delete_reads_the_removed_file() -> Result<(), Strin
         assert_eq!(current_files(&table).await, fresh);
         let before: Vec<i64> = (1..=100).chain(201..=300).collect();
         assert_eq!(
-            ids_of(datafusion::physical_plan::collect(planned, ctx.task_ctx()).await?),
+            ids_of(&datafusion::physical_plan::collect(planned, ctx.task_ctx()).await?),
             before,
             "the earlier scan reads the rows it was planned over"
         );
