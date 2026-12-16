@@ -1988,8 +1988,8 @@ pub(crate) const SEQ_RESERVE_BLOCK: i64 = 1024;
 /// BEFORE advancing `next` past the newly reserved range, so a crash/restart
 /// reseeds from a DB high-water that is `>=` every value ever handed out and
 /// therefore never reissues one. See `reserve_sequences_local`. A follow of
-/// the dataset head also moves both past the catalog's sequence
-/// ([`Self::skip_past`]).
+/// the dataset head also raises `persisted_hi` to at least the catalog's
+/// sequence and `next` above it ([`Self::skip_past`]).
 pub(crate) struct SeqAllocator {
     /// Next sequence number to hand out.
     next: i64,
