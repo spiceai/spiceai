@@ -979,6 +979,26 @@ impl Domain {
             .collect()
     }
 
+    /// Remove every counter under `key` in one commit, and leave its value.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub(super) async fn clear_sidecar_counters(&self, key: &str) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        let start = (key.to_string(), "\0".to_string());
+        let actions: Vec<Action> = inner
+            .reader
+            .state
+            .positions
+            .range(start..)
+            .take_while(|((source, _), _)| source == key)
+            .map(|((_, name), _)| super::position(key, name, None))
+            .collect();
+        if actions.is_empty() && inner.stop.is_none() {
+            return Ok(());
+        }
+        inner.commit(actions).await
+    }
+
     /// Change the value under `key` and advance its counters in the same commit.
     /// # Errors
     /// Returns an error when a counter name is empty or the commit is not accepted.

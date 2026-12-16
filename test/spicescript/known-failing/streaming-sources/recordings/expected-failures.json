@@ -181,40 +181,6 @@
       "group": "streaming-sources"
     }
   ],
-  "kafka-topic-recreated": [
-    {
-      "run": "kafka-topic-recreated",
-      "who": "object-native",
-      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #3",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
-      "group": "streaming-sources"
-    },
-    {
-      "run": "kafka-topic-recreated",
-      "who": "object-native",
-      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #4",
-      "kind": "wrong-answer",
-      "signature": "stopped matching after <duration> (<n> attempts): answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
-      "group": "streaming-sources"
-    },
-    {
-      "run": "kafka-topic-recreated",
-      "who": "sqlite",
-      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #3",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
-      "group": "streaming-sources"
-    },
-    {
-      "run": "kafka-topic-recreated",
-      "who": "sqlite",
-      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #4",
-      "kind": "wrong-answer",
-      "signature": "stopped matching after <duration> (<n> attempts): answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
-      "group": "streaming-sources"
-    }
-  ],
   "mongodb-cdc-resume-numeric-id": [
     {
       "run": "mongodb-cdc-resume-numeric-id",

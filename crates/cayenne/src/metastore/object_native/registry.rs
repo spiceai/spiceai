@@ -963,6 +963,14 @@ impl ObjectNativeCatalog {
             .await
     }
 
+    /// Remove every counter under `key`, in one commit, and leave its value. This is
+    /// the only way a counter moves down.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn clear_sidecar_counters(&self, key: &str) -> CatalogResult<()> {
+        self.for_key(key).clear_sidecar_counters(key).await
+    }
+
     /// [`Self::set_sidecar_value`] (when `value` is `Some`) and
     /// [`Self::advance_sidecar_counters`] in the same commit.
     /// # Errors

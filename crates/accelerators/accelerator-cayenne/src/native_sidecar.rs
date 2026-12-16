@@ -125,6 +125,14 @@ impl Values {
             .collect()
     }
 
+    /// Remove every offset counter, leaving the value.
+    async fn clear_offsets(&self) -> Result<(), CheckpointError> {
+        self.catalog
+            .clear_sidecar_counters(&self.key)
+            .await
+            .map_err(store_error)
+    }
+
     async fn set(&self, value: Option<&Value>) -> Result<(), CheckpointError> {
         let bytes = value
             .map(serde_json::to_vec)
@@ -320,6 +328,10 @@ impl KafkaCheckpointStore for NativeKafkaStore {
 
     async fn upsert_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError> {
         self.0.advance_offsets(offsets).await
+    }
+
+    async fn reset_offsets(&self) -> Result<(), CheckpointError> {
+        self.0.clear_offsets().await
     }
 }
 

@@ -1,9 +1,3 @@
-# Known failing: after a Kafka topic is deleted and created again while spiced
-# is down, the new messages load once, but the next restart loads every one of
-# them a second time. The acceleration's stored offsets (100 per partition)
-# are beyond the new log's end, so the consumer resets to the log's start; the
-# checkpoint then logs "Kafka offset went backward for partition; keeping the
-# higher value" and keeps the old offsets, so every later restart resets again.
 name: kafka-topic-recreated
 duration: 160s
 description: >
