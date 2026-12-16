@@ -144,16 +144,15 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     /// settles its recency and bytes.
     fn unlink(&mut self, key: &K) -> Option<StoreEntry<V>> {
         let entry = self.entries.remove(key)?;
+        shrink(&mut self.entries, 1024);
         if let Some(files) = self.files.get_mut(&key.table()) {
             if let Some(keys) = files.get_mut(key.file()) {
                 keys.remove(key);
                 if keys.is_empty() {
                     files.remove(key.file());
-                    // A table that once held many files would otherwise keep
-                    // that index's capacity for as long as it holds one.
-                    if files.capacity() > 4 * files.len().max(16) {
-                        files.shrink_to(2 * files.len());
-                    }
+                    shrink(files, 16);
+                } else {
+                    shrink(keys, 4);
                 }
             }
             if files.is_empty() {
@@ -198,6 +197,7 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
                 self.bytes -= entry.bytes;
             }
         }
+        shrink(&mut self.entries, 1024);
     }
 
     /// The keys of `table`'s entries, in no particular order.
@@ -238,6 +238,47 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     #[cfg(test)]
     pub(crate) fn eviction_order(&self) -> Vec<K> {
         self.recency.values().cloned().collect()
+    }
+}
+
+/// Collections whose spare capacity [`shrink`] gives back.
+trait Shrink {
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn shrink_to(&mut self, capacity: usize);
+}
+
+impl<K: Eq + Hash, V> Shrink for HashMap<K, V> {
+    fn len(&self) -> usize {
+        HashMap::len(self)
+    }
+    fn capacity(&self) -> usize {
+        HashMap::capacity(self)
+    }
+    fn shrink_to(&mut self, capacity: usize) {
+        HashMap::shrink_to(self, capacity);
+    }
+}
+
+impl<K: Eq + Hash> Shrink for HashSet<K> {
+    fn len(&self) -> usize {
+        HashSet::len(self)
+    }
+    fn capacity(&self) -> usize {
+        HashSet::capacity(self)
+    }
+    fn shrink_to(&mut self, capacity: usize) {
+        HashSet::shrink_to(self, capacity);
+    }
+}
+
+/// Halves `collection`'s capacity once it is a quarter full, above `floor`
+/// slots, so a collection that once held many keys does not keep that
+/// capacity, uncharged, for as long as it holds a few. The entries charge
+/// their keys' slots at the load a growing collection keeps.
+fn shrink(collection: &mut impl Shrink, floor: usize) {
+    if collection.capacity() > 4 * collection.len().max(floor) {
+        collection.shrink_to(2 * collection.len());
     }
 }
 
@@ -296,18 +337,27 @@ mod tests {
         assert_eq!(store.bytes(), 300);
     }
 
-    /// A table's file index gives its capacity back as its files go, so a
-    /// table whose entries once covered many files does not keep that index.
+    /// The entries, a table's file index and a file's keys give their
+    /// capacity back as their keys go, so a store that once held many keys
+    /// does not keep the room for them.
     #[test]
-    fn a_table_file_index_shrinks_as_its_files_go() {
+    fn the_store_shrinks_as_its_keys_go() {
         let mut store = Store::new(usize::MAX);
         for file in 0..10_000 {
-            assert!(store.insert(key(1, &file.to_string(), 0), file, 1));
+            assert!(store.insert(key(1, &file.to_string(), 0), 0, 1));
+        }
+        for part in 1..1_000 {
+            assert!(store.insert(key(1, "0", part), 0, 1));
         }
         for file in 1..10_000 {
             store.remove(&key(1, &file.to_string(), 0));
         }
+        for part in 1..1_000 {
+            store.remove(&key(1, "0", part));
+        }
+        assert!(store.entries.capacity() <= 4 * 1024);
         assert!(store.files[&1].capacity() < 64);
+        assert!(store.files[&1]["0"].capacity() < 16);
     }
 
     #[test]

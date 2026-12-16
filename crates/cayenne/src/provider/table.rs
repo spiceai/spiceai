@@ -57262,8 +57262,9 @@ impl CayenneTableProvider {
     }
 
     /// This table's predicate cache entries as `(file path, file size,
-    /// conjunct, positions)`, sorted. Exposed so tests can compare positions a
-    /// write recorded with those a scan computes for the same files.
+    /// conjunct, positions)`, sorted; a conjunct admission forgot shows as its
+    /// id. Exposed so tests can compare positions a write recorded with those
+    /// a scan computes for the same files.
     #[doc(hidden)]
     #[must_use]
     pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
@@ -57284,8 +57285,8 @@ impl CayenneTableProvider {
         self.context.predicate_cache().pending_fills()
     }
 
-    /// Callers awaiting this table's unfinished predicate cache fills of the
-    /// file named `name`. For tests.
+    /// Handles callers hold on this table's unfinished predicate cache fills of
+    /// the file named `name`: two for each caller awaiting one. For tests.
     #[doc(hidden)]
     #[must_use]
     pub fn predicate_cache_fill_waiters(&self, name: &str) -> usize {
