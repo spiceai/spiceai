@@ -1,5 +1,5 @@
 name: object-native-view-takeover
-duration: 46s
+duration: 52s
 tags: []
 description: >
   Two instances share one local-directory state location and one Postgres
@@ -155,10 +155,8 @@ steps:
   - assert-log: { lacks: ["accepts no change from this table"] }
     only: a
 
-  # A stops, handing writing over; B is killed and starts again before its
-  # own lease lapses. B serves the committed views until it writes them again,
-  # then `file_create` drops `even_orders` and loads it again, and both views
-  # follow the source.
+  # A stops; B is killed and started again. Its views, the `file_create` one
+  # and the view that reads it included, follow the source after the restart.
   - stop: {}
     only: a
   - kill-spiced: {}

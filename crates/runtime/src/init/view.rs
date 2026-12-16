@@ -882,7 +882,6 @@ impl Runtime {
             // The recreate deletes the acceleration's data, so this instance
             // holds no handle to the old table while it runs.
             let drain = table.begin_changes_drain();
-            drop(table);
             drop(provider);
             if !self
                 .initialize_recreated_view(&current.view, engine.as_ref(), drain, &load)
