@@ -77,6 +77,9 @@ const QUERY_FAMILIES: [&str; 4] = ["count", "groupby", "fetch", "search"];
 const SEARCH_PROBE_POLL: Duration = Duration::from_millis(250);
 const SEARCH_PROBE_POLL_MAX: Duration = Duration::from_secs(1);
 
+/// Timeout of a search probe's OTLP write.
+const SEARCH_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Timeout of one search probe query.
 const SEARCH_PROBE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -640,6 +643,10 @@ struct Headline {
     /// Search probes in the soak whose write failed, so no endpoint was polled for them.
     #[serde(skip_serializing_if = "Option::is_none")]
     search_probe_write_errors: Option<u64>,
+    /// Scheduled soak search probes not started because their timeout would end after the soak:
+    /// the soak's last `--search-probe-timeout-seconds` plus the write timeout go unsampled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_probes_not_started: Option<u64>,
     ramp_ceiling_reached: bool,
     ramp_steps: Vec<RampStepResult>,
     ingest_error_kinds: BTreeMap<String, ErrorKindSummary>,
@@ -671,7 +678,9 @@ struct SearchProbeSummary {
     found: u64,
     missed: u64,
     sql_missed: u64,
-    query_errors: u64,
+    /// Probe queries that failed or timed out, by query.
+    sql_query_errors: u64,
+    search_query_errors: u64,
     search_p99_ms: Option<f64>,
     search_p999_ms: Option<f64>,
     search_max_ms: Option<f64>,
@@ -863,12 +872,13 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
     for p in &headline.search_probes {
         let ms = |v: Option<f64>| v.map_or_else(|| "none".to_string(), |v| format!("{v:.0} ms"));
         eprintln!(
-            "SEARCH PROBES ({}): {} found of {} (missed={} query_errors={}) search p99={} p99.9={} max={} | sql p99={}",
+            "SEARCH PROBES ({}): {} found of {} (missed={} sql_errors={} search_errors={}) search p99={} p99.9={} max={} | sql p99={}",
             p.endpoint,
             p.found,
             p.probes,
             p.missed,
-            p.query_errors,
+            p.sql_query_errors,
+            p.search_query_errors,
             ms(p.search_p99_ms),
             ms(p.search_p999_ms),
             ms(p.search_max_ms),
@@ -1407,6 +1417,8 @@ struct MetricsRegistry {
     search_probes: Vec<EndpointSearchProbe>,
     /// Search probes whose write failed, by phase.
     search_probe_write_errors: Mutex<PhaseCounters>,
+    /// Soak search probes not started because they could not end inside the soak.
+    search_probes_not_started: AtomicU64,
 }
 
 struct MetricsState {
@@ -1509,8 +1521,10 @@ struct SearchProbeCounts {
     missed: PhaseCounters,
     /// Probes SQL did not see within the timeout.
     sql_missed: PhaseCounters,
-    /// Probe queries that failed.
-    errors: PhaseCounters,
+    /// Probe SQL queries that failed or timed out.
+    sql_errors: PhaseCounters,
+    /// Probe `text_search` queries that failed or timed out.
+    search_errors: PhaseCounters,
 }
 
 impl EndpointSearchProbe {
@@ -1529,7 +1543,8 @@ impl EndpointSearchProbe {
         {
             let mut c = lock_unpoisoned(&self.counts);
             c.probes.add(phase, 1);
-            c.errors.add(phase, outcome.errors);
+            c.sql_errors.add(phase, outcome.sql_errors);
+            c.search_errors.add(phase, outcome.search_errors);
             if outcome.search_ms.is_none() {
                 c.missed.add(phase, 1);
             }
@@ -1568,7 +1583,8 @@ impl EndpointSearchProbe {
             found,
             missed: c.missed.soak,
             sql_missed: c.sql_missed.soak,
-            query_errors: c.errors.soak,
+            sql_query_errors: c.sql_errors.soak,
+            search_query_errors: c.search_errors.soak,
             search_p99_ms: self.search_soak.percentile(0.99).map(round2),
             search_p999_ms: self.search_soak.percentile(0.999).map(round2),
             search_max_ms: (found > 0).then(|| round2(self.search_soak.snapshot().max)),
@@ -1632,18 +1648,26 @@ impl MetricsRegistry {
                 .map(|ep| EndpointSearchProbe::new(ep.clone()))
                 .collect(),
             search_probe_write_errors: Mutex::new(PhaseCounters::default()),
+            search_probes_not_started: AtomicU64::new(0),
         }
     }
 
-    /// Records one search probe: its outcome on each endpoint, or `None` when its write failed.
-    fn record_search_probe(&self, phase: &str, outcomes: Option<&[SearchProbeOutcome]>) {
-        match outcomes {
-            Some(outcomes) => {
+    /// Records how one search probe ended.
+    fn record_search_probe(&self, phase: &str, result: &SearchProbeResult) {
+        match result {
+            SearchProbeResult::Measured(outcomes) => {
                 for (ep, outcome) in self.search_probes.iter().zip(outcomes) {
                     ep.record(phase, outcome);
                 }
             }
-            None => lock_unpoisoned(&self.search_probe_write_errors).add(phase, 1),
+            SearchProbeResult::WriteFailed => {
+                lock_unpoisoned(&self.search_probe_write_errors).add(phase, 1);
+            }
+            SearchProbeResult::NotStarted => {
+                self.search_probes_not_started
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SearchProbeResult::Cancelled => {}
         }
     }
 
@@ -1948,8 +1972,19 @@ impl MetricsRegistry {
                     now_ns,
                 ),
                 sum_phase_series_metric(
-                    "log_ingest_query_search_probe_errors_total",
-                    &series(|c| c.errors),
+                    "log_ingest_query_search_probe_query_errors_total",
+                    &counts
+                        .iter()
+                        .flat_map(|(attrs, c)| {
+                            [("sql", c.sql_errors), ("text_search", c.search_errors)]
+                                .into_iter()
+                                .map(move |(query, n)| {
+                                    let mut attrs = attrs.clone();
+                                    attrs.push(kv_str("query", query));
+                                    (attrs, n)
+                                })
+                        })
+                        .collect::<Vec<_>>(),
                     self.start_time_ns,
                     now_ns,
                 ),
@@ -3136,9 +3171,17 @@ async fn run_benchmark(
                 let phase = metrics.phase();
                 let timeout =
                     Duration::from_secs(cfg_clone.args.search_probe_timeout_seconds.max(1));
-                let ends_after_soak =
-                    (*lock_unpoisoned(&soak_end)).is_some_and(|end| Instant::now() + timeout > end);
-                if phase == "soak" && ends_after_soak {
+                // A soak probe's timeout must end inside the soak; it is checked again once the
+                // write is acknowledged, which the timeout runs from.
+                let end_by = if phase == "soak" {
+                    *lock_unpoisoned(&soak_end)
+                } else {
+                    None
+                };
+                if end_by.is_some_and(|end| Instant::now() + timeout > end) {
+                    metrics
+                        .search_probes_not_started
+                        .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let ch = ch.clone();
@@ -3152,20 +3195,20 @@ async fn run_benchmark(
                     let mut logs_client = LogsServiceClient::new(ch)
                         .send_compressed(CompressionEncoding::Gzip)
                         .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
-                    let outcomes = run_search_probe(
+                    let result = run_search_probe(
                         &mut logs_client,
                         &sql_client,
                         &cfg,
                         auth_header.as_ref(),
                         &run_cancel,
-                        &SearchProbeRow::new(run_salt, seq),
+                        &SearchProbeRow::new(run_salt, seq, end_by),
                         row_ledger.as_deref(),
                     )
                     .await;
                     if run_cancel.is_cancelled() {
                         return;
                     }
-                    metrics.record_search_probe(phase, outcomes.as_deref());
+                    metrics.record_search_probe(phase, &result);
                 });
             }
             while probes.join_next().await.is_some() {}
@@ -3580,6 +3623,8 @@ async fn run_benchmark(
             .collect(),
         search_probe_write_errors: (!metrics.search_probes.is_empty())
             .then(|| lock_unpoisoned(&metrics.search_probe_write_errors).soak),
+        search_probes_not_started: (!metrics.search_probes.is_empty())
+            .then(|| metrics.search_probes_not_started.load(Ordering::Relaxed)),
         ramp_ceiling_reached: any_passed,
         ramp_steps,
         ingest_error_kinds: ingest_error_kinds.snapshot(),
@@ -4482,27 +4527,45 @@ async fn check_freshness_count(
 
 /// What one search probe saw on one endpoint: milliseconds from the probe's acknowledgement
 /// until the row was visible to SQL and until `text_search` found it, `None` when it was not by
-/// `--search-probe-timeout-seconds`, and the polls that failed.
+/// `--search-probe-timeout-seconds`, and the polls of each that failed or timed out.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct SearchProbeOutcome {
     sql_ms: Option<f64>,
     search_ms: Option<f64>,
-    errors: u64,
+    sql_errors: u64,
+    search_errors: u64,
 }
 
-/// One search probe: its number in the run and the token its row carries.
+/// One search probe: its number in the run, the token its row carries, and for a soak probe
+/// the end of the soak, which its timeout must end by.
 struct SearchProbeRow {
     seq: u64,
     token: String,
+    end_by: Option<Instant>,
 }
 
 impl SearchProbeRow {
-    fn new(run_salt: u64, seq: u64) -> Self {
+    fn new(run_salt: u64, seq: u64, end_by: Option<Instant>) -> Self {
         Self {
             seq,
             token: search_probe_token(run_salt, seq),
+            end_by,
         }
     }
+}
+
+/// How a search probe ended.
+#[derive(Debug, Clone, PartialEq)]
+enum SearchProbeResult {
+    /// What each `--search-http-endpoint` saw.
+    Measured(Vec<SearchProbeOutcome>),
+    /// The write failed or the server rejected the row.
+    WriteFailed,
+    /// The write was acknowledged too late for the timeout to end inside the soak, so nothing
+    /// was polled.
+    NotStarted,
+    /// SIGTERM/SIGINT stopped the run.
+    Cancelled,
 }
 
 /// A probe row's search token: lowercase letters only, so the tokenizer keeps it whole, and
@@ -4559,7 +4622,7 @@ async fn run_search_probe(
     cancel: &CancelToken,
     probe: &SearchProbeRow,
     rows: Option<&RowLedger>,
-) -> Option<Vec<SearchProbeOutcome>> {
+) -> SearchProbeResult {
     let token = probe.token.as_str();
     let body = format!("search-probe {token}");
     let probe_scope = cfg
@@ -4598,7 +4661,7 @@ async fn run_search_probe(
         }],
     };
     let mut req = tonic::Request::new(payload);
-    req.set_timeout(Duration::from_secs(10));
+    req.set_timeout(SEARCH_PROBE_WRITE_TIMEOUT);
     if let Some(auth) = auth_header {
         req.metadata_mut().insert("authorization", auth.clone());
     }
@@ -4610,7 +4673,7 @@ async fn run_search_probe(
         res
     } else {
         tokio::select! {
-            () = cancel.cancelled() => return None,
+            () = cancel.cancelled() => return SearchProbeResult::Cancelled,
             r = logs_client.export(req) => r,
         }
     };
@@ -4620,10 +4683,17 @@ async fn run_search_probe(
             .as_ref()
             .is_some_and(|p| p.rejected_log_records > 0)
     });
-    if write_res.is_err() || rejected || cancel.is_cancelled() {
-        return None;
+    if cancel.is_cancelled() {
+        return SearchProbeResult::Cancelled;
+    }
+    if write_res.is_err() || rejected {
+        return SearchProbeResult::WriteFailed;
     }
     let acked = Instant::now();
+    let timeout = Duration::from_secs(cfg.args.search_probe_timeout_seconds.max(1));
+    if probe.end_by.is_some_and(|end| acked + timeout > end) {
+        return SearchProbeResult::NotStarted;
+    }
 
     #[expect(
         clippy::cast_possible_wrap,
@@ -4637,7 +4707,7 @@ async fn run_search_probe(
         probe_secs,
         probe_scope,
     );
-    let deadline = acked + Duration::from_secs(cfg.args.search_probe_timeout_seconds.max(1));
+    let deadline = acked + timeout;
     let polls = search_endpoints(&cfg.args).into_iter().map(|endpoint| {
         let (sql, search) = (&sql, &search);
         async move {
@@ -4658,18 +4728,23 @@ async fn run_search_probe(
             SearchProbeOutcome {
                 sql_ms,
                 search_ms,
-                errors: sql_errors + search_errors,
+                sql_errors,
+                search_errors,
             }
         }
     });
     let outcomes = futures::future::join_all(polls).await;
-    (!cancel.is_cancelled()).then_some(outcomes)
+    if cancel.is_cancelled() {
+        SearchProbeResult::Cancelled
+    } else {
+        SearchProbeResult::Measured(outcomes)
+    }
 }
 
 /// Asks `endpoint` with the `count(*) AS n` query `sql` until it counts a row or `deadline`
 /// passes: every 250 ms at first, growing to every second. Returns the milliseconds from
 /// `acked` until it counted one, `None` when it did not by the deadline, and the queries that
-/// failed before it. An answer after the deadline is a miss, however it reads.
+/// failed or timed out. An answer after the deadline is a miss, however it reads.
 async fn poll_until_found(
     client: &reqwest::Client,
     endpoint: &str,
@@ -4699,8 +4774,10 @@ async fn poll_until_found(
             Ok(n) if n >= 1 && answered <= deadline => {
                 return (Some((answered - acked).as_secs_f64() * 1000.0), errors);
             }
-            Err(_) if answered < deadline => errors += 1,
-            _ => {}
+            // A request the deadline cut short counts too, so an endpoint that does not answer
+            // shows as errors, not only as misses.
+            Err(_) => errors += 1,
+            Ok(_) => {}
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || !cancel.sleep(wait.min(left)).await {
@@ -5567,6 +5644,8 @@ mod tests {
         search_markers: SearchMarkers,
         /// Rejects search probe rows in an OTLP partial success.
         reject_search_probes: Arc<AtomicBool>,
+        /// How long an Export that carries a search probe row takes to answer.
+        search_probe_write_delay: Arc<Mutex<Duration>>,
         records: Arc<AtomicU64>,
         seen_scopes: Arc<Mutex<HashSet<String>>>,
         empty_scopes: Arc<AtomicU64>,
@@ -5588,6 +5667,20 @@ mod tests {
                 return Err(Status::unauthenticated("invalid write key"));
             }
             let req = request.into_inner();
+            let carries_probe = req.resource_logs.iter().any(|rl| {
+                rl.scope_logs.iter().any(|sl| {
+                    sl.log_records.iter().any(|lr| {
+                        matches!(
+                            lr.body.as_ref().and_then(|b| b.value.as_ref()),
+                            Some(any_value::Value::StringValue(body)) if body.starts_with("search-probe ")
+                        )
+                    })
+                })
+            });
+            if carries_probe {
+                let delay = *lock_unpoisoned(&self.search_probe_write_delay);
+                tokio::time::sleep(delay).await;
+            }
             let mut rejected = 0i64;
             for rl in &req.resource_logs {
                 for sl in &rl.scope_logs {
@@ -5908,6 +6001,7 @@ mod tests {
         search_delay: Arc<Mutex<Duration>>,
         probe_sql_delay: Arc<Mutex<Duration>>,
         reject_search_probes: Arc<AtomicBool>,
+        search_probe_write_delay: Arc<Mutex<Duration>>,
         lost_rows: Arc<AtomicU64>,
         lost_for_counts: Arc<AtomicU64>,
         count_calls: Arc<AtomicU64>,
@@ -5926,6 +6020,7 @@ mod tests {
         let search_delay = Arc::new(Mutex::new(Duration::ZERO));
         let probe_sql_delay = Arc::new(Mutex::new(Duration::ZERO));
         let reject_search_probes = Arc::new(AtomicBool::new(false));
+        let search_probe_write_delay = Arc::new(Mutex::new(Duration::ZERO));
         let records = Arc::new(AtomicU64::new(0));
         let seen_scopes = Arc::new(Mutex::new(HashSet::new()));
         let empty_scopes = Arc::new(AtomicU64::new(0));
@@ -5944,6 +6039,7 @@ mod tests {
             markers: Arc::clone(&markers),
             search_markers: Arc::clone(&search_markers),
             reject_search_probes: Arc::clone(&reject_search_probes),
+            search_probe_write_delay: Arc::clone(&search_probe_write_delay),
             records: Arc::clone(&records),
             seen_scopes: Arc::clone(&seen_scopes),
             empty_scopes: Arc::clone(&empty_scopes),
@@ -6027,6 +6123,7 @@ mod tests {
             search_delay,
             probe_sql_delay,
             reject_search_probes,
+            search_probe_write_delay,
             lost_rows,
             lost_for_counts,
             count_calls,
@@ -6204,7 +6301,16 @@ mod tests {
         for p in &headline.search_probes {
             assert!(p.probes > 0, "{p:?}");
             assert_eq!(p.found, p.probes, "every probe is found: {p:?}");
-            assert_eq!((p.missed, p.sql_missed, p.query_errors), (0, 0, 0), "{p:?}");
+            assert_eq!(
+                (
+                    p.missed,
+                    p.sql_missed,
+                    p.sql_query_errors,
+                    p.search_query_errors
+                ),
+                (0, 0, 0, 0),
+                "{p:?}"
+            );
             let p99 = p.search_p99_ms.context("search p99")?;
             assert!(p99 >= 600.0, "found before the index had it: {p:?}");
             assert!(p.search_max_ms.context("search max")? >= p99, "{p:?}");
@@ -6284,6 +6390,32 @@ mod tests {
         for p in &headline.search_probes {
             assert_eq!(p.probes, 0, "{p:?}");
         }
+        // The three scheduled in the 3 s soak are reported as not started.
+        assert!(
+            headline.search_probes_not_started.context("not started")? >= 2,
+            "{:?}",
+            headline.search_probes_not_started
+        );
+        Ok(())
+    }
+
+    /// A soak probe whose write is acknowledged too late for its timeout to end inside the soak
+    /// is not polled, so none is measured after the load stops.
+    #[tokio::test]
+    async fn soak_search_probes_acknowledged_too_late_are_not_started() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(Some(Duration::ZERO), 1, |srv| {
+            *lock_unpoisoned(&srv.search_probe_write_delay) = Duration::from_millis(2500);
+        })
+        .await?;
+        for p in &headline.search_probes {
+            assert_eq!(p.probes, 0, "{p:?}");
+        }
+        assert!(
+            headline.search_probes_not_started.context("not started")? >= 1,
+            "{:?}",
+            headline.search_probes_not_started
+        );
+        assert_eq!(headline.search_probe_write_errors, Some(0));
         Ok(())
     }
 
@@ -6324,10 +6456,9 @@ mod tests {
         for p in &headline.search_probes {
             assert!(p.probes > 0, "{p:?}");
             assert_eq!((p.found, p.missed), (0, p.probes), "{p:?}");
-            assert_eq!(
-                p.query_errors, 0,
-                "a timeout at the deadline is a miss: {p:?}"
-            );
+            // Each probe's text_search timed out at the deadline: a miss, and an error.
+            assert!(p.search_query_errors >= p.probes, "{p:?}");
+            assert_eq!(p.sql_query_errors, 0, "{p:?}");
             assert_eq!(p.sql_missed, 0, "{p:?}");
         }
         Ok(())
