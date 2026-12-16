@@ -8722,7 +8722,7 @@ const fn rewrite_write_policy(is_sorted: bool) -> super::delta_encoding::WritePo
 /// drains the backlog in few passes for the same links, and it keeps up with the load where a
 /// pass of a few dozen files falls further behind.
 const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
-    tiers.target_bytes.saturating_mul(4)
+    tiers.target_file_size.saturating_mul(4)
 }
 
 /// Most files an append-only table's pass merges past the picker's candidate, so a pass over a

@@ -437,7 +437,7 @@ pub(crate) fn compaction_runtime_env() -> Option<Arc<RuntimeEnv>> {
 ///   counts as "small" and is eligible for L0 → L1 compaction.
 /// `mid_max_bytes` = `target_vortex_file_size_bytes` / 2 — anything below counts
 ///   as "mid" and is eligible for L1 → L2 compaction.
-/// `target_bytes` = `target_vortex_file_size_bytes` — the bytes the Mid tier
+/// `target_file_size` = `target_vortex_file_size_bytes` — the bytes the Mid tier
 ///   holds before it merges, so a Mid merge writes at least one full file.
 ///
 /// Files at or above `mid_max_bytes` are settled. The writer closes a file near
@@ -447,7 +447,7 @@ pub(crate) fn compaction_runtime_env() -> Option<Arc<RuntimeEnv>> {
 pub(crate) struct CompactionTiers {
     pub small_max_bytes: u64,
     pub mid_max_bytes: u64,
-    pub target_bytes: u64,
+    pub target_file_size: u64,
 }
 
 impl CompactionTiers {
@@ -457,7 +457,7 @@ impl CompactionTiers {
         Self {
             small_max_bytes: target_file_size_bytes / 4,
             mid_max_bytes: target_file_size_bytes / 2,
-            target_bytes: target_file_size_bytes,
+            target_file_size: target_file_size_bytes,
         }
     }
 
@@ -680,13 +680,13 @@ fn pick_from_bucket<P: Clone>(
     // of data (`>= small_max_bytes`). This is much more responsive to file
     // count than requiring `small_max * trigger_files` total bytes.
     //
-    // For Mid we keep the higher `target_bytes` threshold because those
+    // For Mid we keep the higher `target_file_size` threshold because those
     // files are already closer to the target size and the goal is more about
     // reaching good file sizes.
     let tier_total_bytes: u64 = bucket.iter().map(|entry| entry.size_bytes).sum();
     let byte_threshold = match tier {
         Tier::Small => cfg.tiers.small_max_bytes,
-        Tier::Mid => cfg.tiers.target_bytes,
+        Tier::Mid => cfg.tiers.target_file_size,
     };
     if tier_total_bytes < byte_threshold {
         return None;
@@ -1835,7 +1835,7 @@ mod tests {
         let tiers = CompactionTiers::from_target_file_size_bytes(128 * 1024 * 1024);
         assert_eq!(tiers.small_max_bytes, 32 * 1024 * 1024);
         assert_eq!(tiers.mid_max_bytes, 64 * 1024 * 1024);
-        assert_eq!(tiers.target_bytes, 128 * 1024 * 1024);
+        assert_eq!(tiers.target_file_size, 128 * 1024 * 1024);
     }
 
     #[test]

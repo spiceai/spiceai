@@ -399,7 +399,7 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
     // and the decline no longer holds triggers off.
     let raised_target = crate::provider::compaction::CompactionPickerConfig {
         tiers: crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(
-            cfg.tiers.target_bytes * 4,
+            cfg.tiers.target_file_size * 4,
         ),
         ..cfg.clone()
     };
