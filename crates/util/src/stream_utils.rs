@@ -111,8 +111,8 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 /// everything below it — each sort, and whatever `input` computes per partition
 /// — runs concurrently, not on the one task that drains the result. Otherwise
 /// the partitions are coalesced into one sort, in memory reserved for it too.
-/// Each sort reserves its share of what the pool has free, less a headroom left
-/// to the scan and the merge (see [`sort_share`]), and spills past it.
+/// Each sort reserves its share of half of what the pool has free (see
+/// [`sort_share`]), and spills past it.
 ///
 /// It is all partitions or one, never a subset: re-partitioning the input down
 /// to fewer sorts with a round-robin `RepartitionExec` can deadlock a spilling
@@ -162,12 +162,12 @@ pub fn sort_plan(
     {
         Arc::new(sorts)
     } else {
-        // One sort of every partition, in memory reserved for it: what the pool
-        // has free for sorting them. A pool that refuses even that (a cap on what
-        // may spill, say) still sorts with no reservation: a sort holding nothing
-        // is charged what it needs all the same.
+        // One sort of every partition, in memory reserved for it: half of what
+        // the pool has free. A pool that refuses even that (a cap on what may
+        // spill, say) still sorts with no reservation: a sort holding nothing is
+        // charged what it needs all the same.
         let input: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
-        let bytes = sortable_free(context, partitions);
+        let bytes = half_free(context);
         tracing::debug!(
             partitions,
             bytes,
@@ -227,31 +227,24 @@ fn reserved_partition_sorts(
 }
 
 /// The memory each of `partitions` sorts reserves under `context`: its share of
-/// what a bounded pool has free for them ([`sortable_free`]), or
-/// [`sort_partition_bytes`] where that is more. It is not sized to the rows: a sort is charged for each batch's
+/// half of what a bounded pool has free, or [`sort_partition_bytes`] where that
+/// is more. It is not sized to the rows: a sort is charged for each batch's
 /// memory, buffers the batch shares included, and for its sorted copy, which
 /// can be many times the size its input reports. A sort past its reservation
 /// spills.
 fn sort_share(partitions: usize, context: &TaskContext) -> usize {
-    (sortable_free(context, partitions) / partitions).max(sort_partition_bytes(context))
+    (half_free(context) / partitions).max(sort_partition_bytes(context))
 }
 
-/// What `context`'s bounded memory pool has free for sorting `partitions`
-/// partitions: all of it but [`SORT_HEADROOM_PER_PARTITION`] for each;
-/// unbounded for an unbounded pool.
-fn sortable_free(context: &TaskContext, partitions: usize) -> usize {
+/// Half of what `context`'s bounded memory pool has free; unbounded for an
+/// unbounded pool.
+fn half_free(context: &TaskContext) -> usize {
     let pool = context.memory_pool();
     match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit
-            .saturating_sub(pool.reserved())
-            .saturating_sub(partitions.saturating_mul(SORT_HEADROOM_PER_PARTITION)),
+        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / 2,
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     }
 }
-
-/// Memory [`sort_plan`] leaves free for each partition it sorts: a batch for the
-/// scan that feeds the sort and one for the merge that reads it.
-const SORT_HEADROOM_PER_PARTITION: usize = 2 * MERGE_RUN_WORKING_BYTES;
 
 /// Working memory [`sort_plan`] counts for each partition it sorts, on top of
 /// that partition's `sort_spill_reservation_bytes`: room for several wide
@@ -273,11 +266,11 @@ fn sort_partition_bytes(context: &TaskContext) -> usize {
 }
 
 /// The most partitions [`sort_plan`] sorts separately under `context`: as many
-/// as what a bounded memory pool has free gives each its
-/// `sort_spill_reservation_bytes` plus [`SORT_PARTITION_WORKING_BYTES`], with a
-/// headroom for its scan and its merge left over, and at least one. An
-/// unbounded pool imposes no cap. An input with more partitions than this is
-/// sorted as one.
+/// as half of what a bounded memory pool has free gives each its
+/// `sort_spill_reservation_bytes` plus [`SORT_PARTITION_WORKING_BYTES`], and at
+/// least one. The other half is left to the scan and the merge. An unbounded
+/// pool imposes no cap. An input with more partitions than this is sorted as
+/// one.
 ///
 /// Free, not total: another consumer already holding the pool — a concurrent
 /// rewrite of another table sharing a carved compaction pool, say — leaves
@@ -286,10 +279,10 @@ fn sort_partition_bytes(context: &TaskContext) -> usize {
 /// plan is made, so consumers that start later cannot take it from them.
 #[must_use]
 pub fn max_sort_partitions(context: &TaskContext) -> usize {
-    let per_sort = sort_partition_bytes(context).saturating_add(SORT_HEADROOM_PER_PARTITION);
+    let per_sort = sort_partition_bytes(context);
     let pool = context.memory_pool();
     match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => (limit.saturating_sub(pool.reserved()) / per_sort).max(1),
+        MemoryLimit::Finite(limit) => (limit.saturating_sub(pool.reserved()) / 2 / per_sort).max(1),
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     }
 }
