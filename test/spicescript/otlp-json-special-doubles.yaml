@@ -1,8 +1,6 @@
-# Known failing: OTLP/JSON doubles written as the strings "NaN", "Infinity" and
-# "-Infinity" (the protobuf JSON mapping for special floats) are stored as NULL
-# with a 200 answer, while the same values sent as protobuf are stored as NaN
-# and the infinities. In a log body or attribute the same strings are a 400
-# ("invalid type: string \"NaN\", expected f64").
+# OTLP/JSON doubles written as the strings "NaN", "Infinity" and "-Infinity" (the
+# protobuf JSON mapping for special floats) are stored as those values, as the same
+# points sent as protobuf are, and are accepted in log bodies and attributes.
 name: otlp-json-special-doubles
 duration: 12s
 description: >
