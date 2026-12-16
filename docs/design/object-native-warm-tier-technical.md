@@ -354,9 +354,8 @@ declared), set `cayenne_warm_tier_mb`. The rules are under
 texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
 `cayenne_warm_tier_blocks_file_size_mb` (expert tuning, a whole number of MiB
-from 2 to an eighth of the budget; unset, the size is automatic) sets how
-large new files under `blocks/slabs/` grow. Each file under `blocks/slabs/`
-holds up to this many MiB of blocks, and the warm tier frees space a whole
+from 2 to an eighth of the budget; unset, the size is automatic) sets the size
+of new files under `blocks/slabs/`. Each file holds up to this many MiB of blocks, and the warm tier frees space a whole
 file at a time: smaller files free fewer recently read blocks at once but mean
 more files on disk. Files already on disk keep their size. A value outside
 the range is ignored with one WARN, and the automatic size applies.
@@ -650,9 +649,7 @@ directory and its folders are mode `0700` and every file `0600`, whatever the
 umask.
 
 `cayenne_warm_tier_blocks_file_size_mb` (expert tuning) sets another size for
-new slabs. Each file under `blocks/slabs/` holds up to this many MiB of
-blocks, and the warm tier frees space a whole file at a time: smaller files
-free fewer recently read blocks at once but mean more files on disk.
+new slabs; see [Sizing](#sizing-and-mount-rules) for its range.
 
 **Entry.** A 4 KiB header page, then the block's bytes padded to 4 KiB, so
 data is page-aligned; one positional write covers the entry.

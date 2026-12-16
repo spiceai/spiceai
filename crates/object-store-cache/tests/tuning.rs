@@ -135,7 +135,10 @@ async fn file_size_sets_new_files_and_old_files_keep_theirs() {
         .map(|(_, len)| *len)
         .collect();
     assert_eq!(lens.len(), 4, "four 3-entry files");
-    assert!(lens.iter().all(|len| *len <= file), "{lens:?} within {file}");
+    assert!(
+        lens.iter().all(|len| *len <= file),
+        "{lens:?} within {file}"
+    );
 
     for other in [Some(2 * file), None] {
         let cache = open_with_size(other).await;

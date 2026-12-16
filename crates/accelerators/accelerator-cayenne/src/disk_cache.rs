@@ -1136,14 +1136,14 @@ mod test {
     use super::{
         CAYENNE_VNEXT_PARAM, CAYENNE_WARM_TIER_MB_PARAM, CAYENNE_WARM_TIER_PATH_PARAM, ClusterRole,
         ContainerSignal, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, DiskCacheMount,
-        DiskCacheVolumeChecked, SizingInputs, budget_for_mount, container_signal_from,
-        create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
+        DiskCacheVolumeChecked, SizingInputs, blocks_file_bytes, budget_for_mount,
+        container_signal_from, create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
         disk_cache_default_budget_bytes, disk_cache_failed_folder, disk_cache_files_failed_message,
         disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_open_budget,
         disk_cache_open_failed_message, disk_cache_opened_message, disk_cache_reopen_message,
         disk_cache_unsupported_platform_message, disk_cache_unusable_path_message,
         disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
-        blocks_file_bytes, node_cache_config, parse_ephemeral_storage_limit, storage_limit_ignored_warning,
+        node_cache_config, parse_ephemeral_storage_limit, storage_limit_ignored_warning,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
