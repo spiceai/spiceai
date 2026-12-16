@@ -677,7 +677,10 @@ impl LogsService for LogsIngestService {
                 if let Some(reason) = crate::datafusion::scheduler_write_refusal(&e) {
                     warn_once!(
                         self.once_tracer,
-                        "OpenTelemetry logs dataset '{table}' cannot store exports: {reason}"
+                        "{}",
+                        format!(
+                            "OpenTelemetry logs dataset '{table}' cannot store exports: {reason}"
+                        )
                     );
                     return Err(Status::unimplemented(format!(
                         "The OpenTelemetry logs dataset '{table}' cannot store this export: {reason}"

@@ -408,7 +408,10 @@ impl Service {
                     if let Some(reason) = crate::datafusion::scheduler_write_refusal(&e) {
                         warn_once!(
                             self.once_tracer,
-                            "OpenTelemetry metrics store dataset '{table}' cannot store exports: {reason}"
+                            "{}",
+                            format!(
+                                "OpenTelemetry metrics store dataset '{table}' cannot store exports: {reason}"
+                            )
                         );
                         return StoreOutcome::Unsupported(format!(
                             "The OpenTelemetry metrics store dataset '{table}' cannot store this export: {reason}"
