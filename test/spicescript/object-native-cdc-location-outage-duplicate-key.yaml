@@ -112,8 +112,10 @@ steps:
     only: a
   - sleep: 60s
     only: a
-  # The path under test ran: the writer failed to store a change.
-  - assert-log: { contains: ['Error writing change for orders'] }
+  # The path under test ran: a change the writer was storing hit the outage.
+  # Either the write failed, or its commit's outcome was unknown, so the
+  # dataset paused until it could read its state back.
+  - assert-log: { contains: ["Error writing change for orders|Dataset 'orders' \\(cayenne\\) could not confirm whether its last change was saved"] }
     only: a
   - source-exec: { lake: proxy-enable }
     only: a
