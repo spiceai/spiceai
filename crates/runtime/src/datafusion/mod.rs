@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::accelerated::partition_scope::{PartitionScope, scope_changes};
 use crate::accelerated::refresh::{self, RefreshOverrides};
 use crate::accelerated::refresh_completion::{RefreshCompletionOutcome, RefreshCompletionWaiter};
+use crate::accelerated::refresh_task::SourceSchemaEvolution;
 use crate::accelerated::refresh_task::changes::{CdcSchemaEvolution, install_cdc_schema_evolution};
 use crate::accelerated::refresh_task::probe_acceleration_contents;
 use crate::accelerated::snapshots::{SnapshotRefreshState, reload_on_snapshot_notifications};
@@ -47,6 +48,7 @@ use crate::dataaccelerator::{AcceleratorEngineRegistry, get_acceleration_layout}
 use crate::dataconnector::deferred::DeferredConnector;
 use crate::dataconnector::localpod::LOCALPOD_DATACONNECTOR;
 use crate::dataconnector::parameters::RuntimeConnectorContext;
+use crate::dataconnector::refresh_source::ConnectorRefreshSource;
 use crate::dataconnector::sink::SINK_DATACONNECTOR;
 use crate::dataconnector::sink::SinkConnector;
 use crate::dataconnector::{DataConnector, DataConnectorError};
@@ -873,7 +875,7 @@ pub(super) fn check_scanned_schemas(
                 && !Arc::ptr_eq(raw, &provider)
                 && engine.supports_scan_replanning(raw.as_ref())
             {
-                // The outer metadata layer can retain the old schema as its storage widens.
+                // An outer layer can advertise a schema that still matches after its storage widens.
                 matches = scan_matches_schema(scan, &raw.schema());
             }
             if !matches {
@@ -1379,6 +1381,42 @@ fn initialization_error(error: DataFusionError, dataset_name: String) -> Error {
     }
 }
 
+/// Whether a full refresh of `dataset` takes a source schema change that its
+/// `on_schema_change` policy evolves in place, as registration does, rather than only at
+/// a restart. A full refresh re-reads every row, but only a Cayenne table in a file mode
+/// widens in place while it serves. A dataset whose queries write to its source or read
+/// it when the acceleration has no rows, or whose source carries search indexes or
+/// embeddings, also reads its source outside refreshes, through the provider built at
+/// registration, so it keeps that schema until a restart. So does a dataset in a cluster
+/// (`in_cluster`): its executors refresh it, but its scheduler plans queries with the
+/// schema it registered.
+fn full_refresh_takes_source_schema_changes(
+    dataset: &Dataset,
+    acceleration: &Acceleration,
+    refresh_mode: RefreshMode,
+    in_cluster: bool,
+) -> bool {
+    refresh_mode == RefreshMode::Full
+        && !in_cluster
+        && matches!(
+            dataset.on_schema_change,
+            OnSchemaChange::AppendNewColumns
+                | OnSchemaChange::SyncAllColumns
+                | OnSchemaChange::DropAndRecreate
+        )
+        && engine_supports_in_place_evolution(acceleration.engine)
+        && dataset.is_file_accelerated()
+        && !dataset.access().allows_write()
+        && !matches!(acceleration.on_zero_results, ZeroResultsAction::UseSource)
+        && !dataset.has_embeddings()
+        && !dataset.has_full_text_column()
+        && dataset.fts_engine().is_none()
+        && !dataset
+            .vectors
+            .as_ref()
+            .is_some_and(|vectors| vectors.enabled)
+}
+
 /// A drain that never succeeds, for a failed build whose producers nothing stopped.
 fn unproven_cleanup() -> runtime_acceleration::change_sink::Publication {
     let (_, receiver) =
@@ -1683,6 +1721,11 @@ pub struct DataFusion {
     /// to them at write time, so the tables need not exist yet. Absent when
     /// unconfigured.
     pub(crate) drasi_forwarders: OnceLock<Arc<crate::drasi::internal::InternalForwarders>>,
+    /// One permit per commit of a staged batch this instance keeps for its
+    /// query runtime, waiting or running, whoever sent the batch: another
+    /// instance through `PublisherService` or this instance itself (see
+    /// [`crate::staged_ingest`]).
+    pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
 
     /// Signalled after each completed streaming write; the cluster executor
     /// statistics reporter listens so scheduler-side stats (and the COUNT(*)
@@ -1713,7 +1756,7 @@ pub struct DataFusion {
     pub(crate) task_history_captured_output: bool,
     // Dedicated runtime for CPU-bound DataFusion queries
     cpu_runtime: OnceLock<ManagedTokioRuntime>,
-    // Small runtime for queries that read a bounded set of rows by primary key
+    // Dedicated runtime for queries that read a bounded set of rows by primary key
     // (`point_lookup::is_bounded_key_lookup`), so a lookup does not queue behind
     // analytical work on `cpu_runtime`.
     interactive_runtime: OnceLock<ManagedTokioRuntime>,
@@ -3880,7 +3923,7 @@ impl DataFusion {
     pub async fn hold_accelerator_write_lock(
         &self,
         table_reference: &TableReference,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         let table_provider = self.get_table_provider(table_reference).await.ok()?;
         let lock = accelerated_table_of(&table_provider, AcceleratedTable::accelerator_write_lock)?;
         Some(lock.lock_owned().await)
@@ -4929,7 +4972,8 @@ impl DataFusion {
         };
 
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
-        let accelerator_write_mutex: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock> =
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
         let mut accelerated_table_builder = AcceleratedTable::builder(
             Arc::clone(&self.runtime_status),
@@ -4952,6 +4996,14 @@ impl DataFusion {
         ) {
             accelerated_table_builder.groups_appends_by(grouping);
         }
+        // A file-backed, unpartitioned Cayenne table orders concurrent writes
+        // under its own write lock and commits them together.
+        if acceleration_settings.engine == Engine::Cayenne
+            && !matches!(acceleration_settings.mode, Mode::Memory)
+            && acceleration_settings.partition_by.is_empty()
+        {
+            accelerated_table_builder.orders_concurrent_direct_writes();
+        }
         accelerated_table_builder.data_update_publisher(Some(
             crate::dataupdate::DataUpdatePublisher::new(
                 self.data_update_broadcaster.clone(),
@@ -4968,6 +5020,20 @@ impl DataFusion {
             // Hide the storage-only namespace column from query planning. Users
             // see the same columns they would have seen pre-isolation.
             accelerated_table_builder.user_facing_schema(Arc::clone(&refresh_schema));
+        }
+        if full_refresh_takes_source_schema_changes(
+            dataset,
+            &acceleration_settings,
+            refresh_mode,
+            self.cluster_config.effective_role().is_some(),
+        ) {
+            let dataset_arc = Arc::new(dataset.clone());
+            accelerated_table_builder.source_schema_evolution(SourceSchemaEvolution::new(
+                ConnectorRefreshSource::new_arc(Arc::clone(&source), Arc::clone(&dataset_arc)),
+                Arc::new(dataset.spec.clone()),
+                dataset_arc,
+                constraint_columns.clone(),
+            ));
         }
 
         let retention_builder = Retention::builder(dataset.name.to_string())

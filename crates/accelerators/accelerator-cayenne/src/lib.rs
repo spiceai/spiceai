@@ -1007,6 +1007,12 @@ mod disk_cache_metrics_tests {
     }
 }
 
+/// Reads Cayenne's test-only settings at startup, so one that is set but
+/// ignored is logged once, before any write.
+pub fn check_test_settings() {
+    cayenne::check_staged_test_settings();
+}
+
 /// Register the Cayenne write-path backpressure gauges (pull-based observable
 /// gauges on the global `cayenne` meter) so `/metrics` localizes *where* the CDC
 /// apply path is stalling: the process-global encode budget, the in-memory CDC
@@ -2689,7 +2695,9 @@ impl CayenneAccelerator {
             })
     }
 
-    fn get_unsupported_type_action(source: &dyn AccelerationSource) -> UnsupportedTypeAction {
+    pub(crate) fn get_unsupported_type_action(
+        source: &dyn AccelerationSource,
+    ) -> UnsupportedTypeAction {
         // Check if unsupported_type_action is specified in acceleration params
         if let Some(acceleration) = source.acceleration()
             && let Some(action_str) = acceleration

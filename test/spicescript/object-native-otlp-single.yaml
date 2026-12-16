@@ -1,0 +1,54 @@
+name: object-native-otlp-single
+duration: 3s
+tags: []
+description: >
+  One instance with no shared state location stores the OTLP/HTTP log
+  exports it takes in a Cayenne file logs dataset. With
+  `runtime.params.cayenne_vnext: enabled` it stages them in batches it
+  commits itself; each export is answered once its batch commits, and the
+  commit forgets the query results cached from the dataset, as a direct
+  write does. Without it (`disabled`, the default) the dataset cannot take
+  staged batches, and each export is written directly. Either way, with
+  results cached for an hour, the same query asked before and after the
+  exports reads exactly the acknowledged records, each once, and so does the
+  instance after a restart.
+
+matrix:
+  vnext: [enabled, disabled]
+
+variants:
+  spiced: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-single
+  runtime:
+    params: { cayenne_vnext: '${matrix.vnext}' }
+    caching: { sql_results: { enabled: true, item_ttl: 3600s } }
+  datasets:
+    - from: sink:otel_logs
+      name: otel_logs
+      params: { otlp_logs: all }
+
+steps:
+  - start: {}
+  # The first export loads the dataset; the query after it is cached.
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: first
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['10', '10']] }
+  - background: { id: load, otlp-logs: { exports: 20, records: 10 }, concurrency: 4 }
+  - stop-background: load
+  # The same query, its answer cached before the load: every acknowledged
+  # record, at once.
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['210', '210']] }
+  - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
+    when: { vnext: enabled }
+  - assert-log: { lacks: "Staging OpenTelemetry log exports of dataset 'otel_logs'" }
+    when: { vnext: disabled }
+  - restart: {}
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['210', '210']] }
+    eventually: 60s

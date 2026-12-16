@@ -933,6 +933,25 @@ provision_tools() {
     || { echo "✗ cargo-nextest ${want_nextest} is not runnable"; return 1; }
 }
 
+# Every crate in Cargo.lock, for every target, before the checks and outside
+# nss_wrapper (see run()), so cargo in the checks downloads nothing. Under
+# nss_wrapper, cargo's downloads crashed with "double free or corruption":
+# libcurl resolves names on several threads at once, and nss_wrapper loads its
+# hosts file on the first lookup without a lock. A fetch that fails three times
+# is left to the checks, which report it as they would (a Cargo.lock that needs
+# an update is the branch's).
+fetch_crates() {
+  local attempt start=$SECONDS
+  for attempt in 1 2 3; do
+    if cargo fetch --locked -q; then
+      echo "Fetched the crates in Cargo.lock in $(( SECONDS - start ))s."
+      return 0
+    fi
+    echo "Could not fetch the crates in Cargo.lock (attempt ${attempt} of 3)."
+  done
+  echo "Going on: the checks will download the crates they need."
+}
+
 # The helper that keeps target/ within the disk, by cargo unit. A unit is
 # `<name>-<16 hex>` in <profile>/.fingerprint, with its outputs under deps/ and
 # build/ carrying the same hash (and hard links to them at the profile root).
@@ -1439,6 +1458,7 @@ run() {
 
   # The tools first: the target/ upkeep runs rustc and cargo.
   provision_tools || return 1
+  fetch_crates
   keep_target_within_disk "$unfinished" || return 1
 
   # Unit tests reach their local servers as `localhost.` (the fully qualified
@@ -1448,9 +1468,10 @@ run() {
   #
   # /etc/hosts is not writable without root, so the checks run with
   # nss_wrapper preloaded, reading hosts from a copy that adds `localhost.`;
-  # names not in it still go to the resolver. Not a user namespace: there, a
-  # root-owned file shows as owned by `nobody`, and tests that check ownership
-  # fail for the box's reasons.
+  # names not in it still go to the resolver. Two first lookups at once crash
+  # in it, so cargo fetched every crate before it (fetch_crates). Not a user
+  # namespace: there, a root-owned file shows as owned by `nobody`, and tests
+  # that check ownership fail for the box's reasons.
   local -a wrap=()
   if ! getent ahosts localhost. >/dev/null 2>&1; then
     local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
