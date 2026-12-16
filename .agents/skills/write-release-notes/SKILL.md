@@ -126,7 +126,7 @@ Then write what you saw. For v2.4.5 this corrected four claims:
 - The notes named a Parquet effect as a cause for Spice Cayenne tables. Cayenne data files are Vortex, so that effect cannot occur there. The bug also affected sorted Parquet files, and the notes had left those users out.
 - A draft limited the Parquet bug to queries with a filter. Queries without one failed too.
 
-Count bugs by root cause and fix, not by the setups they appear in. One fix that covers two file formats is one entry that names both. A draft of the v2.4.5 notes listed such a bug twice, and a reviewer had to point it out.
+Count bugs by root cause, not by the setups they appear in. One bug that affects two file formats is one entry that names both. A draft of the v2.4.5 notes listed such a bug twice, and a reviewer had to point it out.
 
 Run a build that contains the fix as well when one exists. Give a frequency with its run count ("wrong rows in 28 of 30 runs"), and call a bug deterministic only if its source says why the timing cannot matter. When you cannot run a claim, keep the PR's own words and list the claim as not reproduced in your report. Stop the runtime and delete the scratch files when you finish.
 
