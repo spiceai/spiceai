@@ -101,6 +101,11 @@ BANNED_TERMS = {
     "rich set": "list them",
 }
 
+# Spice's forks are an internal detail: a reader cannot act on one, and the notes
+# describe what changed for the user instead. The verb ("the skill can fork
+# projects") is a product feature, so a modal or `to` before the word exempts it.
+FORK_RE = re.compile(r"(?<!\bcan )(?<!\bto )(?<!\bmay )(?<!\bwill )\bfork(?:s|ed)?\b", re.IGNORECASE)
+
 # Pairs that must not both appear: the same concept written two ways forces the
 # reader to decide whether the difference is meaningful.
 TERM_VARIANTS = [
@@ -129,7 +134,7 @@ ADJECTIVAL_PARTICIPLES = {
     "advanced", "based", "called", "dedicated", "deprecated", "detailed",
     "disabled", "distributed", "documented", "enabled", "experimental",
     "federated", "fixed", "included", "limited", "licensed", "located",
-    "named", "nested", "related", "required", "shared", "supported",
+    "named", "nested", "recommended", "related", "required", "shared", "supported",
     "unaffected", "unchanged", "undefined", "unsupported", "unused",
 }
 BY_GERUND_RE = re.compile(r"\bby\s+(\w+ing)\b", re.IGNORECASE)
@@ -428,6 +433,17 @@ def check_file(path: str) -> Report:
                         excerpt,
                     )
                 )
+
+        if FORK_RE.search(sentence):
+            report.errors.append(
+                Finding(
+                    line_no,
+                    "internal-detail",
+                    "A Spice fork is an internal detail. Describe what changed "
+                    "for the user, and link the upstream issue.",
+                    excerpt,
+                )
+            )
 
         first_word = re.match(r"([A-Za-z]+)", sentence)
         gerund_hits: list[str] = []
