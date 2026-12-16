@@ -1,8 +1,7 @@
-# Known failing: a PostgreSQL CDC dataset with an `enum` column on the
-# object-native Cayenne metastore (and on SQLite before 2.5) refuses its
-# queries once a change has arrived: "Dictionary replacement detected when
-# writing IPC file format. Arrow IPC files only support a single dictionary for
-# a given field across all batches."
+# Guards that a PostgreSQL CDC dataset with an `enum` column answers queries
+# after changes arrive. Result batches can hold different dictionary values for
+# the enum column; the Flight stream must send each batch's dictionary instead
+# of failing with "Dictionary replacement detected".
 name: postgres-cdc-enum-column
 duration: 60s
 description: >

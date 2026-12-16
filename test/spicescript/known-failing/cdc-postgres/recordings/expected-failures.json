@@ -21,16 +21,6 @@
       "may-pass": true
     }
   ],
-  "postgres-cdc-enum-column": [
-    {
-      "run": "postgres-cdc-enum-column",
-      "who": "object-native",
-      "key": "query: SELECT id, m FROM e #2",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Internal error', message: \"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionary for a given field across all batches.\": co",
-      "group": "cdc-postgres"
-    }
-  ],
   "postgres-cdc-generated-column": [
     {
       "run": "postgres-cdc-generated-column",
