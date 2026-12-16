@@ -634,10 +634,11 @@ impl OpenUploads {
     /// Called before the upload's first request, so an upload the store lists
     /// is open here from before the store dates it.
     fn begin(self: &Arc<Self>, location: &Path) -> OpenUpload {
-        *self.keys.lock().entry(location.to_string()).or_default() += 1;
+        let key = location.to_string();
+        *self.keys.lock().entry(key.clone()).or_default() += 1;
         OpenUpload {
             uploads: Arc::clone(self),
-            key: location.to_string(),
+            key,
         }
     }
 

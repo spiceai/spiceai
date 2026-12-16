@@ -695,13 +695,15 @@ async fn a_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_its_age
         "{}: the first sweep retires the orphan, moving the head: {first:?}",
         rig.label
     );
-    // Background commits may already date the head after the upload.
+    // Background commits may already date the head after the upload; the
+    // sweep checks what this process holds before an upload's age.
     assert_eq!(
         (
             first.aborted_uploads.clone(),
-            first.uploads_kept_young + first.uploads_kept_in_flight
+            first.uploads_kept_young,
+            first.uploads_kept_in_flight
         ),
-        (Vec::<String>::new(), 1),
+        (Vec::<String>::new(), 0, 1),
         "{}: the first sweep keeps the upload of the held PUT's key: {first:?}",
         rig.label
     );

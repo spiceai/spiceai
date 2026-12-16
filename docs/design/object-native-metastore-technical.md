@@ -1622,10 +1622,10 @@ the cascade is not required).
   while its caller awaits it, because a local directory stages it the same way
   as a multipart upload, under a `<key>#<n>` name the listing returns. A
   caller that drops a PUT or an upload's handle unfinished gives the write up,
-  and the sweep may abort what it left once that is older than the floor. Only the instance that writes the
-  table aborts: its write gate must be open before each abort, and before its
-  first, one read of the dataset's head must still show this instance's lease
-  generation.
+  and the sweep may abort what it left once that is older than the floor. Only
+  the instance that writes the table aborts: its write gate must be open before
+  each abort, and before its first, one read of the dataset's head must still
+  show this instance's lease generation.
 - **An abort needs no fence.** An abort can only make an upload fail to
   complete: an upload that has completed is an object, which an abort leaves
   whole (S3 answers `NoSuchUpload`, and the local abort removes only the
