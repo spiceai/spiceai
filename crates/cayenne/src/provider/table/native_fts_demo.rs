@@ -14,13 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Local single-snapshot native FTS adapter for the live runtime demo.
+//! `text_search` over a Cayenne table's native full-text index runs, reading
+//! the rows an ordinary scan of the table reads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{AsArray, Float64Array, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::query::{FileVisibility, RunObject, SearchRequest, Snapshot, search};
 use cayenne_text_search::{Header, object_path};
@@ -37,8 +38,10 @@ use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::file::OpenOptionsSessionExt;
 
-use super::{CayenneTableProvider, SnapshotScanRef};
+use super::CayenneTableProvider;
 use crate::full_text_index::{SIMPLE_ANALYZER, demo_analyzer};
+use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
+use crate::provider::on_conflict::PkDeletionSnapshot;
 
 #[derive(Debug)]
 struct NativeTextQuery {
@@ -105,44 +108,134 @@ fn invalid(message: &str) -> DataFusionError {
     DataFusionError::Execution(message.to_owned())
 }
 
+/// One data file of a scan view, as the native search reads it.
+struct LiveFile {
+    /// The file's object path in the table's store.
+    location: Path,
+    /// Its physical row count, from the manifest.
+    row_count: u64,
+    /// Its deleted physical row numbers, ascending.
+    deleted: Vec<u64>,
+}
+
 impl NativeTextQuery {
-    async fn batches(&self) -> Result<Vec<RecordBatch>> {
+    /// The files a scan of the table reads now, by the name the index runs and
+    /// the manifest give them, with the rows of each that a scan hides.
+    ///
+    /// They come from the same scan view an ordinary scan plans from: the
+    /// current snapshot and every protected snapshot, captured together with
+    /// their position deletes and the key tombstones, and pinned by the view.
+    /// Also returns the table's index runs, read with the manifests.
+    async fn live_files(
+        &self,
+        view: &super::ScanView,
+        catalog: &crate::metastore::object_native::ObjectNativeCatalog,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<(BTreeMap<String, LiveFile>, Vec<crate::metadata::IndexRunRecord>)> {
         let table = &self.table;
-        let table_id = table.table_id();
+        let raw = &view.raw;
+        let root = table
+            .data_files_prefix(&raw.current_snapshot_id)
+            .map_err(external)?
+            .ok_or_else(|| invalid("Native text search needs object-native file storage"))?;
+
+        // A key tombstone hides a current-snapshot row unless the key was
+        // inserted again after the delete; with protected snapshots any
+        // tombstone hides it. A protected snapshot's rows are hidden only by
+        // deletes after that snapshot. These are the rules the scan applies.
+        let current_rule = if raw.protected_map.is_empty() {
+            (InsertRecordHandling::Apply, None)
+        } else {
+            (InsertRecordHandling::Ignore, None)
+        };
+        let mut captured: Vec<(&super::CapturedSnapshotFiles, KeyRule)> =
+            Vec::with_capacity(raw.protected_map.len() + 1);
+        captured.push((&raw.warm_files, current_rule));
+        for (snapshot_id, sequence) in raw.protected_map.iter() {
+            let files = raw.protected_files.get(snapshot_id).ok_or_else(|| {
+                invalid("Native text search found a protected snapshot without its files")
+            })?;
+            captured.push((files, (InsertRecordHandling::Ignore, Some(*sequence))));
+        }
+
+        let mut snapshot_ids = Vec::with_capacity(raw.protected_map.len() + 1);
+        snapshot_ids.push(raw.current_snapshot_id.as_str());
+        snapshot_ids.extend(raw.protected_map.keys().map(String::as_str));
+        let manifest = catalog
+            .local_text_snapshot(table.table_id(), &snapshot_ids)
+            .await
+            .map_err(external)?;
+        let row_counts: HashMap<String, i64> = manifest
+            .files
+            .into_iter()
+            .map(|file| (file.file_path, file.row_count))
+            .collect();
+
+        let mut live = BTreeMap::new();
+        for (files, rule) in captured {
+            for file in files.files.iter() {
+                let location = file.object_meta.location.clone();
+                let name = relative_name(&root, &location)?;
+                let row_count = row_counts.get(&name).ok_or_else(|| {
+                    invalid("Native text search found a data file its manifest does not name")
+                })?;
+                let row_count = u64::try_from(*row_count).map_err(external)?;
+                let mut deleted: Vec<u64> = files
+                    .positions
+                    .get(&location.to_string())
+                    .map(|vector| vector.to_bitmap().iter().map(u64::from).collect())
+                    .unwrap_or_default();
+                deleted.extend(
+                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule)
+                        .await?,
+                );
+                deleted.sort_unstable();
+                deleted.dedup();
+                let file = LiveFile {
+                    location,
+                    row_count,
+                    deleted,
+                };
+                if live.insert(name, file).is_some() {
+                    return Err(invalid(
+                        "Native text search found one data file in two snapshots of a scan",
+                    ));
+                }
+            }
+        }
+        Ok((live, manifest.runs))
+    }
+
+    async fn batches(&self, state: &dyn Session) -> Result<Vec<RecordBatch>> {
+        let table = &self.table;
         let catalog = table
             .catalog()
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-            .ok_or_else(|| invalid("Native text demo needs the object-native catalog"))?;
-        let (root, files, runs, _pin) = {
-            let _fence = table.listing_fence.read().await;
-            let snapshot_id = table.get_current_snapshot_id();
-            let snapshot = catalog
-                .local_text_snapshot(table_id, &snapshot_id)
-                .await
-                .map_err(external)?;
-            let root = table
-                .data_files_prefix(&snapshot_id)
-                .map_err(external)?
-                .ok_or_else(|| invalid("Native text demo needs object-native file storage"))?;
-            let pin =
-                SnapshotScanRef::new(Arc::clone(&table.snapshot_scan_refs), vec![snapshot_id]);
-            (root, snapshot.files, snapshot.runs, pin)
-        };
+            .ok_or_else(|| invalid("Native text search needs the object-native catalog"))?;
         let store = &table.require_object_store().map_err(external)?.store;
-        let visibility = files
-            .into_iter()
-            .map(|file| {
-                let row_count = u64::try_from(file.row_count).map_err(external)?;
-                Ok((
-                    file.file_path,
+        // The view pins the files it captured until it is dropped, after the
+        // hits are read back.
+        let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
+        let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
+        let (live, runs) = self.live_files(&view, catalog, store).await?;
+        let root = table
+            .data_files_prefix(&view.raw.current_snapshot_id)
+            .map_err(external)?
+            .ok_or_else(|| invalid("Native text search needs object-native file storage"))?;
+
+        let visibility = live
+            .iter()
+            .map(|(name, file)| {
+                (
+                    name.clone(),
                     FileVisibility {
-                        row_count,
-                        deleted_rows: &[],
+                        row_count: file.row_count,
+                        deleted_rows: &file.deleted,
                     },
-                ))
+                )
             })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+            .collect::<BTreeMap<_, _>>();
         let runs: Vec<_> = runs
             .into_iter()
             .filter(|run| run.index_key == self.index_key)
@@ -172,14 +265,18 @@ impl NativeTextQuery {
             hits = hits.len(),
             "Executed native Cayenne full-text search"
         );
+        let schema = table.table_schema();
         let mut loaded = HashMap::new();
         let mut batches = Vec::with_capacity(hits.len());
         for hit in hits {
             let file = match loaded.entry(hit.file) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let path = root.clone().join(entry.key().as_str());
-                    let rows = read_file(table, store, &path).await?;
+                    let location = &live
+                        .get(entry.key().as_str())
+                        .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
+                        .location;
+                    let rows = read_file(table, store, location, schema.fields()).await?;
                     entry.insert(rows)
                 }
             };
@@ -201,8 +298,94 @@ impl NativeTextQuery {
             }
             batches.push(RecordBatch::try_new(Arc::clone(&self.schema), columns)?);
         }
+        drop(view);
         Ok(batches)
     }
+}
+
+/// How key tombstones apply to one snapshot's rows: whether a later insert
+/// of the key keeps the row, and the sequence a delete must be newer than.
+type KeyRule = (InsertRecordHandling, Option<i64>);
+
+/// The name of `location` under the table's data directory `root`: the name
+/// the manifest and the index runs give the file.
+fn relative_name(root: &Path, location: &Path) -> Result<String> {
+    let parts = location
+        .prefix_match(root)
+        .ok_or_else(|| invalid("Native text search found a data file outside the table"))?;
+    Ok(parts.map(|part| part.as_ref().to_owned()).collect::<Vec<_>>().join("/"))
+}
+
+/// The physical rows of the file at `location` that the key tombstones in
+/// `deletions` hide under `rule`. Reads only the key columns, and only when
+/// the table has tombstones.
+async fn key_deleted_rows(
+    table: &CayenneTableProvider,
+    store: &Arc<dyn ObjectStore>,
+    location: &Path,
+    deletions: &PkDeletionSnapshot,
+    (handling, min_sequence): KeyRule,
+) -> Result<Vec<u64>> {
+    let has_tombstones = match deletions {
+        PkDeletionSnapshot::PositionBased => false,
+        PkDeletionSnapshot::Int64Pk { tombstones } => !tombstones.is_empty(),
+        PkDeletionSnapshot::RowConverterBased { tombstones } => !tombstones.is_empty(),
+    };
+    if !has_tombstones {
+        return Ok(Vec::new());
+    }
+    let schema = table.table_schema();
+    let key_fields = table
+        .pk_column_indices
+        .iter()
+        .map(|&index| {
+            schema
+                .fields()
+                .get(index)
+                .cloned()
+                .ok_or_else(|| invalid("Native text search found a key column outside the schema"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let batches = read_file(table, store, location, &Fields::from(key_fields)).await?;
+    let mut deleted = Vec::new();
+    let mut row = 0_u64;
+    for batch in &batches {
+        match deletions {
+            PkDeletionSnapshot::PositionBased => {}
+            PkDeletionSnapshot::Int64Pk { tombstones } => {
+                let keys = batch
+                    .column(0)
+                    .as_primitive_opt::<Int64Type>()
+                    .ok_or_else(|| invalid("Native text search expected an Int64 key column"))?;
+                for key in keys {
+                    if key.is_some_and(|key| {
+                        !is_pk_visible_i64(key, tombstones, handling, min_sequence)
+                    }) {
+                        deleted.push(row);
+                    }
+                    row += 1;
+                }
+            }
+            PkDeletionSnapshot::RowConverterBased { tombstones } => {
+                let converter = match table.pk_row_converter.as_ref() {
+                    Some(converter) => Arc::clone(converter),
+                    None => Arc::new(
+                        table
+                            .build_pk_converter(&table.pk_column_indices)
+                            .map_err(external)?,
+                    ),
+                };
+                let keys = converter.convert_columns(batch.columns())?;
+                for key in keys.iter() {
+                    if !is_pk_visible_row_key(key.as_ref(), tombstones, handling, min_sequence) {
+                        deleted.push(row);
+                    }
+                    row += 1;
+                }
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 #[async_trait]
@@ -217,19 +400,21 @@ impl TableProvider for NativeTextQuery {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(MemorySourceConfig::try_new_exec(
-            &[self.batches().await?],
+            &[self.batches(state).await?],
             self.schema(),
             projection.cloned(),
         )?)
     }
 }
 
+/// The UTF-8 bytes of the indexed column over the live rows of `files`, from
+/// the row lengths the runs record. Fails when a live file has no run.
 async fn live_field_bytes(
     store: &dyn ObjectStore,
     runs: &[RunObject],
@@ -261,10 +446,12 @@ async fn live_field_bytes(
                 .get_range(&run.path, file.row_lengths)
                 .await
                 .map_err(external)?;
-            for word in lengths.as_chunks::<8>().0 {
-                let length = u64::from_le_bytes(*word);
+            for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
+                if live.deleted_rows.binary_search(&row).is_ok() {
+                    continue;
+                }
                 sum = sum
-                    .checked_add(length)
+                    .checked_add(u64::from_le_bytes(*word))
                     .ok_or_else(|| invalid("Native text length overflow"))?;
             }
         }
@@ -277,10 +464,14 @@ async fn live_field_bytes(
     Ok(sum)
 }
 
+/// The `fields` (table columns, by name) of every row of the Vortex file at
+/// `path`. Files may carry trailing columns the table schema does not name,
+/// such as each row's arrival, which this does not read.
 async fn read_file(
     table: &CayenneTableProvider,
     store: &Arc<dyn ObjectStore>,
     path: &Path,
+    fields: &Fields,
 ) -> Result<Vec<RecordBatch>> {
     let session = table.context.file_format().session().clone();
     let file = session
@@ -288,11 +479,8 @@ async fn read_file(
         .open_object_store(store, path.clone())
         .await
         .map_err(external)?;
-    // Read only the table's columns: a refresh's files also carry trailing
-    // columns the table schema does not name, such as each row's arrival.
-    let schema = table.table_schema();
     let projection = vortex::expr::pack(
-        schema.fields().iter().map(|field| {
+        fields.iter().map(|field| {
             (
                 field.name().clone(),
                 vortex::expr::get_item(field.name().as_str(), vortex::expr::root()),
@@ -307,11 +495,7 @@ async fn read_file(
         .into_array_stream()
         .map_err(external)?;
     futures::pin_mut!(stream);
-    let target = Field::new(
-        "",
-        DataType::Struct(table.table_schema().fields().clone()),
-        false,
-    );
+    let target = Field::new("", DataType::Struct(fields.clone()), false);
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();

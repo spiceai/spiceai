@@ -840,30 +840,25 @@ impl ObjectNativeCatalog {
             }
         });
     }
-    /// Read the manifest and run roster from one committed dataset view.
+    /// The manifest rows of each of `snapshot_ids` (a scan's current and
+    /// protected snapshots) and the table's full-text index runs, read from one
+    /// committed view of the table's log.
     pub(crate) async fn local_text_snapshot(
         &self,
         table_id: &str,
-        snapshot_id: &str,
+        snapshot_ids: &[&str],
     ) -> CatalogResult<super::LocalTextSnapshot> {
         let reader = self.for_table(table_id).read().await?;
-        let table = reader.state.tables.get(table_id).ok_or_else(|| {
-            crate::catalog::CatalogError::TableNotFound {
+        if !reader.state.tables.contains_key(table_id) {
+            return Err(crate::catalog::CatalogError::TableNotFound {
                 table_name: table_id.to_owned(),
-            }
-        })?;
-        if table.current_snapshot_id != snapshot_id
-            || !table.groups.is_empty()
-            || !reader.get_table_delete_files(table_id).is_empty()
-            || reader.get_inlined_data_count(table_id)? != 0
-        {
-            return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
-                message: "Native text demo requires one live file snapshot without deletions"
-                    .to_owned(),
             });
         }
         Ok(super::LocalTextSnapshot {
-            files: reader.get_snapshot_files(table_id, snapshot_id),
+            files: snapshot_ids
+                .iter()
+                .flat_map(|snapshot_id| reader.get_snapshot_files(table_id, snapshot_id))
+                .collect(),
             runs: reader.list_index_runs(table_id),
         })
     }

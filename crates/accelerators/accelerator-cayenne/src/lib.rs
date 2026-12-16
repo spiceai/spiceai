@@ -4002,21 +4002,23 @@ impl CayenneAccelerator {
             vortex_config,
         };
 
-        let native_text = if placed
-            && table_options.base_path.starts_with("file://")
-            && layout == PartitionLayout::Unpartitioned
-            && !source.allows_write()
-            && acceleration
-                .and_then(|config| config.refresh_mode)
-                .unwrap_or(RefreshMode::Full)
-                == RefreshMode::Full
-            && !table_options.vortex_config.cold_tier_enabled()
-        {
+        // Every table in the object-native location (`placed`) keeps its
+        // full-text index as runs beside its data, whatever its refresh mode,
+        // layout, access or store. The runtime makes the same choice
+        // (`Dataset::uses_native_full_text`) and then builds no other index, so
+        // the two must agree: a dataset-level or column `engine` names an
+        // external engine instead.
+        let native_text = if placed {
             let app = source.app();
             app.datasets
                 .iter()
                 .find(|dataset| dataset.name == source.name().to_string())
-                .filter(|dataset| dataset.full_text_search.is_none())
+                .filter(|dataset| {
+                    dataset
+                        .full_text_search
+                        .as_ref()
+                        .is_none_or(|store| !store.enabled || store.engine.is_none())
+                })
                 .and_then(|dataset| {
                     let mut fields = dataset.columns.iter().filter(|column| {
                         column
