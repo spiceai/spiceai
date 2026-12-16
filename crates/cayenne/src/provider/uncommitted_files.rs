@@ -358,6 +358,13 @@ impl UncommittedFiles {
             })
     }
 
+    /// How many writes that put their files at their final keys have begun
+    /// and not yet ended.
+    #[cfg(test)]
+    pub(crate) fn final_key_writes_open(&self) -> usize {
+        self.final_key_writes.lock().len()
+    }
+
     /// Whether any write that puts its files at their final keys in
     /// `directory`'s directory has begun and not yet ended, pinned or not.
     #[cfg(test)]
@@ -609,6 +616,7 @@ impl UncommittedFilesObserver {
                 &self.schema.schema,
             )?),
             schema,
+            dictionary_columns: Some(crate::json_shred::dictionary_columns(footer)),
         })
     }
 }
@@ -641,6 +649,7 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         size: u64,
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
+        _digest: Option<u128>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {
