@@ -94,9 +94,14 @@ async fn five_files_and_a_delete(
         provider.pk_deletion_strategy().is_position_based(),
         "fixture: a table with no primary key uses position deletes"
     );
-    // The writes' maintenance rebuilds manifests under the compaction lock, and a
-    // rebuild that found the lock held retries later: either would turn away a
-    // pass the test runs.
+    settle(&provider).await;
+    (provider, temp_dir, ctx)
+}
+
+/// Wait out the writes' maintenance: it rebuilds manifests under the compaction
+/// lock, and a rebuild that found the lock held retries later. Either would turn
+/// away a pass the test runs.
+async fn settle(provider: &CayenneTableProvider) {
     provider
         .flush_pending_maintenance()
         .await
@@ -109,7 +114,6 @@ async fn five_files_and_a_delete(
         assert!(Instant::now() < deadline, "the manifest rebuild retry ends");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    (provider, temp_dir, ctx)
 }
 
 async fn current_files(provider: &CayenneTableProvider) -> (String, Vec<(String, u64)>) {
@@ -119,6 +123,75 @@ async fn current_files(provider: &CayenneTableProvider) -> (String, Vec<(String,
         .await
         .expect("listed current snapshot files");
     (snapshot_id, files)
+}
+
+/// A small-file pass that runs out of memory in its own sort pauses: the sort of
+/// a pick larger than the memory it may hold, with spilling disabled, fails with
+/// `ResourcesExhausted`, and that error reaches the pass through the scan, the
+/// sort and the sink as one that pauses it. The table is left as it was.
+#[tokio::test]
+async fn a_small_file_pass_out_of_memory_in_its_sort_pauses_the_pass() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+    const NAME: &str = "small_file_pass_out_of_memory";
+    // Four ~8 MB files make a pick whose sort charges about twice its rows: more
+    // than half this pool, the most a sort may hold before it spills.
+    const POOL_BYTES: usize = 64 * 1024 * 1024;
+    const FILE_ROWS: i64 = 20_000;
+    let runtime_env = Arc::new(
+        RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(POOL_BYTES)))
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build()
+            .expect("finite-pool runtime env"),
+    );
+    let schema = id_value_schema();
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        VortexConfig {
+            sort_columns: vec!["value".to_string()],
+            ..four_file_pick()
+        },
+        Vec::new(),
+        runtime_env,
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for i in 0..5 {
+        insert_batch(&provider, id_value_rows(&schema, i * FILE_ROWS, FILE_ROWS)).await;
+    }
+    settle(&provider).await;
+    let before = current_files(&provider).await;
+    assert_eq!(before.1.len(), 5, "fixture: one file per append");
+
+    let error = provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect_err("the pick's sort runs out of memory");
+    assert!(
+        error.is_resources_exhausted(),
+        "the sort's out-of-memory error reaches the pass as one: {error}"
+    );
+    assert_eq!(
+        provider
+            .compaction_backoff
+            .current_pause()
+            .map(|(length, _)| length),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "running out of memory pauses the small-file pass"
+    );
+    assert_eq!(
+        current_files(&provider).await,
+        before,
+        "the failed pass leaves the table's files"
+    );
 }
 
 /// The small-file pass whose subset rewrite fails returns the failure and leaves

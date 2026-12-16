@@ -29313,7 +29313,7 @@ impl CayenneTableProvider {
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
             left_secs = left.as_secs(),
-            "Skipping current-snapshot small-file compaction: paused after a failure",
+            "Skipping current-snapshot small-file compaction: paused after running out of memory",
         );
         true
     }
@@ -29493,9 +29493,10 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Failed,
                     );
-                    // The pass ends here. A full rewrite would sort the whole table
-                    // where the pick failed and, on a table with no primary key, hold
-                    // writers off throughout.
+                    // The pass ends here, whatever the failure, and a later pass
+                    // tries the pick again. A full rewrite would read every file the
+                    // pick did and the rest of the table besides and, on a table
+                    // with no primary key, hold writers off throughout.
                     return Err(e);
                 }
             }
@@ -29983,10 +29984,13 @@ impl CayenneTableProvider {
         let pass_start = Instant::now();
         #[cfg(test)]
         if self.test_fail_subset_rewrite.load(Ordering::Acquire) {
+            // Shaped like a sort that ran out of memory: DataFusion wraps the
+            // pool's refusal in context.
             return Err(Error::DataFusion {
                 source: DataFusionError::ResourcesExhausted(
                     "injected subset rewrite failure".to_string(),
-                ),
+                )
+                .context("Not enough memory to continue external sort"),
             });
         }
 
@@ -38734,8 +38738,8 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Logs the outcome of a write-driven compaction pass.
-    /// Log the outcome of a write-driven compaction that started at `started`.
+    /// Logs the outcome of a write-driven compaction pass that started at
+    /// `started`.
     fn log_post_write_compaction<E: std::fmt::Display>(
         &self,
         result: &std::result::Result<bool, E>,
