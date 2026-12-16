@@ -1822,6 +1822,7 @@ mod tests {
             stats: Some(p::RecordedStats {
                 blob: prost::bytes::Bytes::from(format!("stats-{path}")),
                 schema: 7,
+                dictionary_columns: None,
             }),
             ..entry(path, seq)
         };
