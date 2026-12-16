@@ -2087,14 +2087,16 @@ impl Runtime {
     /// stopped one's metastore connections to files since replaced.
     pub(crate) async fn reload_on_writer_changes(
         runtime: std::sync::Weak<Self>,
-        mut changes: tokio::sync::mpsc::UnboundedReceiver<TableReference>,
+        mut changes: tokio::sync::mpsc::UnboundedReceiver<crate::datafusion::WriterRoleChange>,
     ) {
+        use crate::datafusion::WriterRoleChange;
+
         let mut queued = std::collections::VecDeque::new();
         loop {
-            let name = match queued.pop_front() {
+            let change = match queued.pop_front() {
                 Some(name) => name,
                 None => match changes.recv().await {
-                    Some(name) => name,
+                    Some(change) => change,
                     None => return,
                 },
             };
@@ -2107,6 +2109,15 @@ impl Runtime {
             if this.status.is_shutdown() {
                 return;
             }
+            let name = match change {
+                WriterRoleChange::Dataset(name) => name,
+                WriterRoleChange::View(name, instance) => {
+                    if let Some(instance) = instance.get() {
+                        this.reload_view_on_writer_change(&name, instance).await;
+                    }
+                    continue;
+                }
+            };
             let Some(app) = this.read_app().await else {
                 continue;
             };
@@ -2144,9 +2155,15 @@ impl Runtime {
             // role asks again), so they are answered; a table that still
             // serves the wrong role asks again later.
             while let Ok(next) = changes.try_recv() {
-                if next != name && !queued.contains(&next) {
-                    queued.push_back(next);
+                if let WriterRoleChange::Dataset(dataset) = &next
+                    && (*dataset == name
+                        || queued.iter().any(|change| {
+                            matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
+                        }))
+                {
+                    continue;
                 }
+                queued.push_back(next);
             }
         }
     }

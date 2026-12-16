@@ -615,6 +615,7 @@ async fn wait_for_writer_load(
     refresher: Arc<refresh::Refresher>,
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
+    is_view: bool,
 ) {
     while !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
@@ -630,17 +631,23 @@ async fn wait_for_writer_load(
     // resolved, even when that happens during the catch-up.
     let mut source_pending = refresher.source_pending();
     refresher.prepare_replica_indexes();
+    let mark_ready = || {
+        refresher.set_initial_load_completed(true);
+        if is_view {
+            runtime_status.update_view(&dataset_name, status::ComponentStatus::Ready);
+        } else {
+            runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        }
+    };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
-        refresher.set_initial_load_completed(true);
-        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        mark_ready();
         revision
     } else {
         // Nothing outside the acceleration to keep in step yet: Cayenne's own
         // replica view refresh follows the head, at its idle cadence when no
         // query runs. Readiness does not wait on the source.
-        refresher.set_initial_load_completed(true);
-        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        mark_ready();
         // Only indexes layered over a deferred source can attach later; follow
         // them once that source resolves to a real provider.
         if !source_pending || !refresher.resolve_deferred_source().await {
@@ -1576,6 +1583,7 @@ impl Builder {
                 .last_updated_at()
                 .map_or(AtomicI64::new(0), AtomicI64::new),
         );
+        let is_view = self.federated_source == VIEW_FEDERATED_SOURCE;
         let mut refresher = refresh::Refresher::new(
             Arc::clone(&self.runtime_status),
             self.dataset_name.clone(),
@@ -1767,6 +1775,7 @@ impl Builder {
                     Arc::clone(&refresher),
                     Arc::clone(&self.runtime_status),
                     self.dataset_name.clone(),
+                    is_view,
                 )));
             }
             Some(SharedAcceleration::Writer { initial_load, .. }) => {

@@ -422,6 +422,8 @@ pub(crate) async fn prepare_view(
 pub(crate) enum ViewStart {
     /// Serve its existing acceleration, if it has one, while its plan is built.
     ExistingAcceleration,
+    /// Reopen the acceleration while the registered view continues serving queries.
+    WriterChanged,
     /// Build its plan first: its existing acceleration was built from another
     /// definition.
     Definition,

@@ -57,7 +57,7 @@ impl AcceleratedComponent {
     }
 
     /// The same word capitalised, to open a log line with.
-    const fn titled_noun(self) -> &'static str {
+    pub(crate) const fn titled_noun(self) -> &'static str {
         match self {
             Self::Dataset => "Dataset",
             Self::View => "View",

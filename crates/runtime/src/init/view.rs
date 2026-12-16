@@ -23,7 +23,9 @@ use crate::{
     Runtime, UnableToAttachViewSnafu,
     component::view::{View, ViewBuilder},
     dataaccelerator::AccelerationSource,
-    datafusion::{DeferredRefreshOutcome, TableInstance, resolve_table_reference},
+    datafusion::{
+        DeferredRefreshOutcome, TableInstance, ViewRefreshSchedule, resolve_table_reference,
+    },
     secrets::Secrets,
     status,
     view::{self, ViewStart},
@@ -818,6 +820,46 @@ impl Runtime {
         }
     }
 
+    pub(crate) async fn reload_view_on_writer_change(
+        self: Arc<Self>,
+        name: &TableReference,
+        instance: &TableInstance,
+    ) {
+        let _serialize = self.apply_app_lock.lock().await;
+        if self.status.is_shutdown()
+            || self.view_loads.is_pending(name)
+            || self.synthesized_datasets.read().contains_key(name)
+            || !self.df.table_instance_is_current(instance).await
+        {
+            return;
+        }
+        let Some(app) = self.read_app().await else {
+            return;
+        };
+        let Some(current) = Arc::clone(&self)
+            .get_valid_views(&app, LogErrors(false))
+            .into_iter()
+            .find(|vv| vv.view.name == *name && vv.view.acceleration().is_some())
+        else {
+            return;
+        };
+
+        // Track the reopen so a Spicepod change can cancel it while the view
+        // waits for its dependencies. Readers can plan against either provider.
+        let load = self.view_loads.begin_replacement(name).await;
+        if let Err(e) = Arc::clone(&self).load_view_signalling(
+            &current.view,
+            self.secrets(),
+            None,
+            Some(load),
+            ViewStart::WriterChanged,
+        ) {
+            tracing::error!(
+                "Failed to reopen accelerated view '{name}' after its writer changed: {e}"
+            );
+        }
+    }
+
     /// Registers `reader` again, unless a Spicepod change since removed or redefined it
     /// (and registered what it changed itself) or its registration is still pending.
     async fn replace_reader(self: Arc<Self>, reader: &Arc<View>) -> Option<CancellationToken> {
@@ -879,10 +921,12 @@ impl Runtime {
             .register_view(Arc::clone(view), secrets, start)
             .context(UnableToAttachViewSnafu)
             .inspect_err(|e| {
-                self.status.update_view(
-                    &view.name,
-                    status::ComponentStatus::error_with_message(e.to_string()),
-                );
+                if start != ViewStart::WriterChanged {
+                    self.status.update_view(
+                        &view.name,
+                        status::ComponentStatus::error_with_message(e.to_string()),
+                    );
+                }
             })?;
 
         let runtime = Arc::clone(&self);
@@ -903,7 +947,7 @@ impl Runtime {
                     () = superseded.cancelled() => {
                         register_task.abort();
                         let _ = register_task.await;
-                        tracing::debug!("Startup registration of view '{view_name}' superseded by a Spicepod change.");
+                        tracing::debug!("Registration of view '{view_name}' superseded by a Spicepod change.");
                         return;
                     }
                 },
@@ -912,44 +956,48 @@ impl Runtime {
             drop(startup_load);
             drop(registered);
             match notifier {
-                Ok(Some((instance, completion))) => {
-                    // `instance` was captured where the view was registered, so
-                    // the schedule below is checked against the view this task
-                    // actually registered rather than against whatever the name
-                    // resolves to once the refresh lands.
-                    match df
-                        .await_refresh_completion(instance, Some(completion))
-                        .await
-                    {
-                        DeferredRefreshOutcome::Apply => {}
-                        DeferredRefreshOutcome::Abandoned => {
-                            // The accelerated table was dropped before its initial
-                            // refresh landed. Creating the schedule now would
-                            // resurrect one for a view that is no longer there.
-                            tracing::debug!(
-                                "Accelerated view '{view_name}' was removed before its initial refresh completed; not creating a refresh schedule."
-                            );
+                Ok(Some(registration)) => {
+                    let instance = registration.instance;
+                    if start == ViewStart::WriterChanged {
+                        let _serialize = runtime.apply_app_lock.lock().await;
+                        if !df.table_instance_is_current(&instance).await {
                             return;
                         }
-                        DeferredRefreshOutcome::Failed => {
-                            tracing::debug!(
-                                "Accelerated view '{view_name}' initial refresh failed terminally; not creating a refresh schedule."
+                        // Cached plans may still hold the provider or inline a
+                        // view that reads it. Clear them once the swap is visible.
+                        df.clear_cached_plans_and_results().await;
+                        if let Err(e) = Arc::clone(&runtime)
+                            .remove_dataset_or_view_schedule(&view_name)
+                            .await
+                        {
+                            tracing::error!(
+                                "Failed to remove the old refresh schedule for accelerated view '{view_name}': {e}"
                             );
-                            return;
-                        }
-                        DeferredRefreshOutcome::TableChanged => {
-                            // A `remove_view` landed after the completion was
-                            // recorded, so this would give a removed view a live
-                            // refresh schedule, or a replaced one a schedule built
-                            // from its predecessor's settings.
-                            tracing::debug!(
-                                "Accelerated view '{view_name}' was removed or replaced after its initial refresh completed; not creating a refresh schedule."
-                            );
-                            return;
                         }
                     }
 
-                    if let Err(e) = runtime.create_dataset_or_view_schedule(view).await {
+                    match registration.schedule {
+                        ViewRefreshSchedule::None => return,
+                        ViewRefreshSchedule::Ready => {}
+                        ViewRefreshSchedule::AfterRefresh(completion) => {
+                            if !matches!(
+                                df.await_refresh_completion(instance.clone(), Some(completion))
+                                    .await,
+                                DeferredRefreshOutcome::Apply
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+
+                    // The name must still belong to this registration when
+                    // the schedule is installed, including for startup.
+                    let _serialize = runtime.apply_app_lock.lock().await;
+                    if df.table_instance_is_current(&instance).await
+                        && let Err(e) = Arc::clone(&runtime)
+                            .create_dataset_or_view_schedule(view)
+                            .await
+                    {
                         tracing::error!(
                             "Failed to create refresh schedule for accelerated view '{view_name}': {e}."
                         );
