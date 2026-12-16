@@ -532,11 +532,15 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         CacheStatus::CacheBypass,
                     )
                 }
+                // An `only-if-cached` request is answered from the cache or refused.
+                (CacheControl::OnlyIfCached(_), None) => {
+                    tracing::trace!("Search cache miss with only-if-cached");
+                    return Err(Error::NotCached {});
+                }
                 (
                     CacheControl::Cache(_)
                     | CacheControl::MaxStale(_, _)
-                    | CacheControl::MinFresh(_, _)
-                    | CacheControl::OnlyIfCached(_),
+                    | CacheControl::MinFresh(_, _),
                     None,
                 ) => {
                     tracing::trace!("Search cache miss");

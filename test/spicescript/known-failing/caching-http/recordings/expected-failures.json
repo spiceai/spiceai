@@ -87,15 +87,5 @@
       "signature": "status 504, expected 200; header results-cache-status: expected 'HIT', got []",
       "group": "caching-http"
     }
-  ],
-  "search-only-if-cached": [
-    {
-      "run": "search-only-if-cached",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"text\\\": \\\"delta\\\", \\\"datasets\\\": [\\\"docs\\\"], \\\"limit\\\": 5}\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
-      "kind": "status",
-      "signature": "status 200, expected 504",
-      "group": "caching-http"
-    }
   ]
 }

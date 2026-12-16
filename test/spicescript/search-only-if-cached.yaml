@@ -1,7 +1,6 @@
-# Known failing: `POST /v1/search` ignores `Cache-Control: only-if-cached`. With
-# no cached entry it runs the search against the dataset and answers 200 with
-# its results, as if no directive were sent, where `POST /v1/sql` answers 504
-# and does not run the query.
+# `Cache-Control: only-if-cached` on `POST /v1/search` is answered from the
+# cache or refused: with no cached entry the search is not run and the status is
+# 504, as for `POST /v1/sql`.
 name: search-only-if-cached
 duration: 20s
 description: >
