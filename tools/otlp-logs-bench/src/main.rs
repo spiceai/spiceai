@@ -262,9 +262,21 @@ struct RunArgs {
     #[arg(long, default_value_t = 20)]
     post_query_runs: usize,
 
-    /// Optional CPU budget per `spiced` node (passed via `--cpu`). When set, `total_cores = nodes * cpu_per_node`; otherwise uses the host's CPU count.
+    /// Optional CPU budget per `spiced` node (passed via `--cpu-cores`). When set, `total_cores = nodes * cpu_per_node`; otherwise uses the host's CPU count.
     #[arg(long)]
     cpu_per_node: Option<usize>,
+
+    /// An extra argument for every `spiced` node, after the harness's own (repeat
+    /// for several, e.g. `--spiced-arg=--allow-insecure-connections`).
+    #[arg(long = "spiced-arg", allow_hyphen_values = true)]
+    spiced_args: Vec<String>,
+
+    /// Send an HTTP/2 PING on every OTLP gRPC connection (writers, probe, warmup) every
+    /// N seconds, and fail an export with `Unavailable` once its connection leaves a
+    /// PING unanswered for 20 s, so a stall fails within N + 20 s. Off by default, so a
+    /// stalled connection holds its writer.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    grpc_keepalive_secs: Option<u64>,
 
     /// Optional `partition_by` expressions on the `otel_logs` dataset (repeatable).
     #[arg(long)]
@@ -455,6 +467,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         &state_cfg,
         &args.partition_by,
         args.cpu_per_node,
+        &args.spiced_args,
     )
     .await?;
 
@@ -491,6 +504,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
             needle_token,
             write_mode,
             post_query_runs: args.post_query_runs,
+            grpc_keepalive: args.grpc_keepalive_secs.map(Duration::from_secs),
             corpus_dir: args.corpus.clone(),
             corpus_max_date: args.corpus_max_date.clone(),
             export_timeout: Duration::from_secs(args.export_timeout_secs),
@@ -606,6 +620,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         services: args.services,
         seed: args.seed,
         partition_by: args.partition_by.clone(),
+        grpc_keepalive_secs: args.grpc_keepalive_secs,
         cpu_per_node: args.cpu_per_node,
         total_cores,
         host_os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
