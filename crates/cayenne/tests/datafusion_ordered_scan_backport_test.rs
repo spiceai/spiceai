@@ -31,8 +31,8 @@ use std::sync::Arc;
 
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
+use cayenne::CayenneTableProvider;
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
-use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -97,7 +97,7 @@ fn keys(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
-test_on_data_store!(an_ordered_scan_keeps_each_partitions_files_under_a_limit);
+test_with_backends!(an_ordered_scan_keeps_each_partitions_files_under_a_limit);
 /// Each partition of an ordered Cayenne scan under `ORDER BY "eventKey" LIMIT n`
 /// returns its rows in key order, whichever partition is polled first.
 ///
@@ -120,7 +120,7 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
         schema: Arc::clone(&schema),
         primary_key: Vec::new(),
         on_conflict: None,
-        base_path: fixture.data_store.base_path(name),
+        base_path: fixture.data_path.to_string_lossy().to_string(),
         partition_column: None,
         vortex_config: VortexConfig {
             sort_columns: vec![KEY.to_string()],
@@ -131,13 +131,13 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
             ..VortexConfig::default()
         },
     };
-    let catalog: Arc<dyn MetadataCatalog> =
-        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let table: Arc<CayenneTableProvider> = Arc::new(
-        fixture
-            .data_store
-            .create(catalog, ctx.runtime_env(), options)
-            .await?,
+        CayenneTableProvider::create_table(
+            Arc::<cayenne::CayenneCatalog>::clone(&fixture.catalog),
+            options,
+            ctx.runtime_env(),
+        )
+        .await?,
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
     for run in RUNS {
