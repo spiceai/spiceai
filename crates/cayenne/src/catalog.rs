@@ -576,22 +576,6 @@ impl DataWriteGate {
             })
     }
 
-    /// Whether another instance may have written the table since it opened:
-    /// writes were refused by a change of writer, or the table opened at an
-    /// older writer generation. A suspension ([`Self::suspend`]) or a passed
-    /// deadline is not one: until a renewal finds another holder, no other
-    /// instance has written, and the table's own state is current.
-    #[must_use]
-    pub fn writer_changed(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let closed = !self.state.allowed.load(Ordering::Acquire)
-            && !self.state.suspended.load(Ordering::Acquire);
-        closed
-            || self
-                .bound
-                .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire))
-    }
-
     /// Follow which instance writes the table (`writer`, by the identity its
     /// lease names) and which identity is this instance's (`own`), so a
     /// refusal names where to send the write. Set once, when the log opens.
@@ -2816,48 +2800,5 @@ mod gate_tests {
         assert!(!gate.suspend(), "a closed gate is not suspended");
         gate.set(true);
         assert!(!table.allows(), "the close ended the generation");
-    }
-
-    /// A writer whose renewal is late, past its deadline or suspended, has not
-    /// been replaced; a close, or a table bound before one, has.
-    #[test]
-    fn only_a_close_changes_the_writer() {
-        let gate = DataWriteGate::open();
-        let table = gate.for_table();
-        assert!(!table.writer_changed(), "the writer");
-
-        gate.hold_until_boot_ns(0);
-        assert!(
-            !table.allows(),
-            "past its deadline the table writes nothing"
-        );
-        assert!(
-            !table.writer_changed(),
-            "a passed deadline is no change of writer"
-        );
-
-        assert!(gate.suspend(), "an open gate is suspended");
-        assert!(
-            !table.writer_changed(),
-            "a suspension is no change of writer"
-        );
-        gate.hold_until_boot_ns(u64::MAX);
-        gate.set(true);
-        assert!(
-            table.allows() && !table.writer_changed(),
-            "a renewal resumes the writer"
-        );
-
-        gate.set(false);
-        assert!(table.writer_changed(), "a close changes the writer");
-        gate.set(true);
-        assert!(
-            table.writer_changed(),
-            "a table bound before the close serves the new writer's state"
-        );
-        assert!(
-            !gate.for_table().writer_changed(),
-            "a table opened now writes"
-        );
     }
 }
