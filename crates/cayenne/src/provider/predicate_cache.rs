@@ -468,7 +468,9 @@ impl Default for PredicateCache {
 
 impl Drop for PredicateCache {
     fn drop(&mut self) {
-        self.store.lock().drop_table(self.id);
+        // Freed after the lock is released, so file opens do not wait on it.
+        let entries = self.store.lock().drop_table(self.id);
+        drop(entries);
     }
 }
 
@@ -550,7 +552,9 @@ impl PredicateCache {
 
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        self.store.lock().drop_table(self.id);
+        // Freed after the lock is released, so file opens do not wait on it.
+        let entries = self.store.lock().drop_table(self.id);
+        drop(entries);
     }
 
     pub(crate) fn counters(&self) -> PredicateCacheCounters {
@@ -1343,7 +1347,14 @@ pub(crate) mod tests {
 
     #[test]
     fn retiring_a_path_makes_its_entries_the_first_evicted() {
-        let cache = PredicateCache::default();
+        // A store of its own, since the test reads the whole store's order.
+        let cache = PredicateCache {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            store: Box::leak(Box::new(Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)))),
+            seen: Mutex::default(),
+            fills: Mutex::default(),
+            counters: Counters::default(),
+        };
         let other_table = cache.id + 1_000_000;
         {
             let mut store = cache.store.lock();
@@ -1384,7 +1395,6 @@ pub(crate) mod tests {
             .first()
             .map(|key| key.name.to_string());
         assert_eq!(first.as_deref(), Some("b.vortex"));
-        store.drop_table(other_table);
     }
 
     /// An evaluator whose answer never comes, so a fill stays unfinished.

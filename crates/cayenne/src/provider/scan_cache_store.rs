@@ -144,15 +144,19 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     /// settles its recency and bytes.
     fn unlink(&mut self, key: &K) -> Option<StoreEntry<V>> {
         let entry = self.entries.remove(key)?;
-        shrink(&mut self.entries, 1024);
+        if let Some(capacity) = shrunk(self.entries.len(), self.entries.capacity(), 1024) {
+            self.entries.shrink_to(capacity);
+        }
         if let Some(files) = self.files.get_mut(&key.table()) {
             if let Some(keys) = files.get_mut(key.file()) {
                 keys.remove(key);
                 if keys.is_empty() {
                     files.remove(key.file());
-                    shrink(files, 16);
-                } else {
-                    shrink(keys, 4);
+                    if let Some(capacity) = shrunk(files.len(), files.capacity(), 16) {
+                        files.shrink_to(capacity);
+                    }
+                } else if let Some(capacity) = shrunk(keys.len(), keys.capacity(), 1) {
+                    keys.shrink_to(capacity);
                 }
             }
             if files.is_empty() {
@@ -186,18 +190,24 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
         }
     }
 
-    /// Removes every entry of `table`.
-    pub(crate) fn drop_table(&mut self, table: u64) {
+    /// Removes every entry of `table` and returns their values, for the
+    /// caller to drop once it has released the store's lock.
+    pub(crate) fn drop_table(&mut self, table: u64) -> Vec<V> {
         let Some(files) = self.files.remove(&table) else {
-            return;
+            return Vec::new();
         };
+        let mut values = Vec::new();
         for key in files.into_values().flatten() {
             if let Some(entry) = self.entries.remove(&key) {
                 self.recency.remove(&entry.last_used);
                 self.bytes -= entry.bytes;
+                values.push(entry.value);
             }
         }
-        shrink(&mut self.entries, 1024);
+        if let Some(capacity) = shrunk(self.entries.len(), self.entries.capacity(), 1024) {
+            self.entries.shrink_to(capacity);
+        }
+        values
     }
 
     /// The keys of `table`'s entries, in no particular order.
@@ -241,45 +251,13 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     }
 }
 
-/// Collections whose spare capacity [`shrink`] gives back.
-trait Shrink {
-    fn len(&self) -> usize;
-    fn capacity(&self) -> usize;
-    fn shrink_to(&mut self, capacity: usize);
-}
-
-impl<K: Eq + Hash, V> Shrink for HashMap<K, V> {
-    fn len(&self) -> usize {
-        HashMap::len(self)
-    }
-    fn capacity(&self) -> usize {
-        HashMap::capacity(self)
-    }
-    fn shrink_to(&mut self, capacity: usize) {
-        HashMap::shrink_to(self, capacity);
-    }
-}
-
-impl<K: Eq + Hash> Shrink for HashSet<K> {
-    fn len(&self) -> usize {
-        HashSet::len(self)
-    }
-    fn capacity(&self) -> usize {
-        HashSet::capacity(self)
-    }
-    fn shrink_to(&mut self, capacity: usize) {
-        HashSet::shrink_to(self, capacity);
-    }
-}
-
-/// Halves `collection`'s capacity once it is a quarter full, above `floor`
-/// slots, so a collection that once held many keys does not keep that
-/// capacity, uncharged, for as long as it holds a few. The entries charge
+/// The capacity to shrink a collection of `len` keys and `capacity` slots to,
+/// once it is a quarter full: twice its keys, so a collection that once held
+/// many keys does not keep that capacity, uncharged, for as long as it holds a
+/// few. One of at most four times `floor` slots keeps them. The entries charge
 /// their keys' slots at the load a growing collection keeps.
-fn shrink(collection: &mut impl Shrink, floor: usize) {
-    if collection.capacity() > 4 * collection.len().max(floor) {
-        collection.shrink_to(2 * collection.len());
-    }
+fn shrunk(len: usize, capacity: usize, floor: usize) -> Option<usize> {
+    (capacity > 4 * len.max(floor)).then_some(2 * len)
 }
 
 #[cfg(test)]
@@ -357,7 +335,7 @@ mod tests {
         }
         assert!(store.entries.capacity() <= 4 * 1024);
         assert!(store.files[&1].capacity() < 64);
-        assert!(store.files[&1]["0"].capacity() < 16);
+        assert!(store.files[&1]["0"].capacity() <= 4);
     }
 
     #[test]
@@ -407,7 +385,7 @@ mod tests {
         for (table, file) in [(1, "a"), (1, "b"), (2, "a")] {
             assert!(store.insert(key(table, file, 0), 0, 100));
         }
-        store.drop_table(1);
+        assert_eq!(store.drop_table(1).len(), 2, "its values go to the caller");
         assert_eq!((store.len(), store.bytes()), (1, 100));
         assert_eq!(store.table_keys(1).count(), 0);
         assert_eq!(names(store.table_keys(2).cloned().collect()), vec!["2/a/0"]);

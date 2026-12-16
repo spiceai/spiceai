@@ -557,7 +557,9 @@ impl Default for FileAggregateCache {
 
 impl Drop for FileAggregateCache {
     fn drop(&mut self) {
-        self.store.lock().drop_table(self.id);
+        // Freed after the lock is released, so file opens do not wait on it.
+        let entries = self.store.lock().drop_table(self.id);
+        drop(entries);
     }
 }
 
@@ -604,7 +606,9 @@ impl FileAggregateCache {
 
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        self.store.lock().drop_table(self.id);
+        // Freed after the lock is released, so file opens do not wait on it.
+        let entries = self.store.lock().drop_table(self.id);
+        drop(entries);
     }
 
     pub(crate) fn counters(&self) -> FileAggregateCacheCounters {
