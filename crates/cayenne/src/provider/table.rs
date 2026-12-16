@@ -4365,13 +4365,6 @@ pub struct CayenneTableProvider {
     /// one at once, so a merge that cannot shrink its tier does not repeat back
     /// to back.
     subset_pass_shrank: Arc<AtomicBool>,
-    /// Set when a subset rewrite of a table with no primary key aborted because a
-    /// position delete landed during its encode. While it is set and the table holds
-    /// position deletes, the current-snapshot pass takes the full rewrite, which holds
-    /// writers off and so always lands; a table that deletes faster than one subset
-    /// encode would otherwise abort every pass. Cleared once no position delete is
-    /// pending. Shared across writer clones.
-    subset_rewrite_lost_to_delete: Arc<AtomicBool>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -16990,7 +16983,6 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::new(AtomicU64::new(0)),
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             subset_pass_shrank: Arc::new(AtomicBool::new(false)),
-            subset_rewrite_lost_to_delete: Arc::new(AtomicBool::new(false)),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -19957,7 +19949,6 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::clone(&self.small_file_pass_declined_at),
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             subset_pass_shrank: Arc::clone(&self.subset_pass_shrank),
-            subset_rewrite_lost_to_delete: Arc::clone(&self.subset_rewrite_lost_to_delete),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -29519,9 +29510,6 @@ impl CayenneTableProvider {
             .rewrite_current_snapshot_for_compaction_tracked(position_guards)
             .await?;
         if committed {
-            // It retired every position delete a lost subset rewrite waited on.
-            self.subset_rewrite_lost_to_delete
-                .store(false, Ordering::Release);
             self.record_small_file_compact_path(LastSmallFileCompactPath::Full);
         }
         Ok(committed)
@@ -29853,23 +29841,15 @@ impl CayenneTableProvider {
     }
 
     /// Whether the table's position deletes close the subset rewrite whatever it
-    /// picks: a primary-key table that records them (or holds any), or a table with no
-    /// primary key whose last subset rewrite lost to a delete while one is pending
-    /// ([`Self::subset_rewrite_lost_to_delete`]).
+    /// picks: a primary-key table that records them, or holds any. A table with no
+    /// primary key holds only position deletes scoped to a file, which a pick that
+    /// takes in every file they name retires; a subset rewrite that loses to a delete
+    /// landing during its encode leaves the next pass to pick again, never to rewrite
+    /// the table whole.
     fn subset_rewrite_closed_by_position_deletes(&self) -> bool {
-        if self.should_capture_positions() {
-            return true;
-        }
-        let holds_position_deletes = !self.pk_deletion_strategy.position_cache().load().is_empty();
-        if !self.pk_deletion_strategy.is_position_based() {
-            return holds_position_deletes;
-        }
-        if !holds_position_deletes {
-            self.subset_rewrite_lost_to_delete
-                .store(false, Ordering::Release);
-            return false;
-        }
-        self.subset_rewrite_lost_to_delete.load(Ordering::Acquire)
+        self.should_capture_positions()
+            || (!self.pk_deletion_strategy.is_position_based()
+                && !self.pk_deletion_strategy.position_cache().load().is_empty())
     }
 
     /// Whether the table's layout is kept by rewriting it whole: `cluster_by`, or sort
@@ -30416,9 +30396,7 @@ impl CayenneTableProvider {
                         table = self.table_metadata.table_name.as_str(),
                         "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
                     );
-                    // The next pass takes the full rewrite, which retires every delete.
-                    self.subset_rewrite_lost_to_delete
-                        .store(true, Ordering::Release);
+                    // The next pass picks again, taking in the file this delete names.
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
                     return Ok(false);
@@ -30745,11 +30723,8 @@ impl CayenneTableProvider {
         let positions_unchanged = Arc::ptr_eq(&positions_now, positions_at_capture)
             || (positions_now.is_empty() && positions_at_capture.is_empty());
         // Only a table with no primary key takes this arm, and position deletes are
-        // the only deletes it holds.
-        if !positions_unchanged {
-            self.subset_rewrite_lost_to_delete
-                .store(true, Ordering::Release);
-        }
+        // the only deletes it holds. After either race the next pass picks again from
+        // the snapshot and deletes then current.
         if !positions_unchanged || self.get_current_snapshot_id() != source_snapshot_id {
             tracing::debug!(
                 target: "cayenne::compaction",
@@ -64389,6 +64364,43 @@ mod tests {
         assert!(!subset_rewrite_eligibility(true, false, 0, 10, 10, true));
         assert!(!subset_rewrite_eligibility(false, true, 0, 10, 10, true));
         assert!(!subset_rewrite_eligibility(false, false, 1, 10, 10, true));
+    }
+
+    /// [`files_that_can_merge`], the files a partitioned table's pass that rewrites
+    /// it whole qualifies from: a file whose key holds another file of its tier.
+    /// A key's lone file of a tier, a settled file and a file whose key was not
+    /// recorded never merge.
+    #[test]
+    fn files_that_can_merge_are_those_whose_key_holds_another_of_their_tier() {
+        let tiers = crate::provider::compaction::CompactionTiers {
+            small_max_bytes: 100,
+            mid_max_bytes: 1_000,
+        };
+        let files: Vec<(String, u64)> = [
+            ("a1", 10),
+            ("a2", 20),
+            ("b1", 10),
+            ("c1", 10),
+            ("c2", 500),
+            ("d1", 500),
+            ("d2", 600),
+            ("e1", 5_000),
+            ("e2", 6_000),
+            ("f1", 10),
+        ]
+        .into_iter()
+        .map(|(path, size)| (path.to_string(), size))
+        .collect();
+        let tags: HashMap<String, Vec<String>> = files
+            .iter()
+            .filter(|(path, _)| !path.starts_with('f'))
+            .map(|(path, _)| (path.clone(), vec![path[..1].to_string()]))
+            .collect();
+        let merging: Vec<String> = files_that_can_merge(&files, &tags, &tiers)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(merging, ["a1", "a2", "d1", "d2"]);
     }
 
     /// A two-file subset candidate over the first two of `files`, for tests that

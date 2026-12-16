@@ -173,13 +173,12 @@ async fn pk_less_subset_rewrite_carries_an_append_that_raced_it() {
     );
 }
 
-/// A delete that lands while a PK-less table's subset rewrite encodes aborts it, and
-/// a table deleting faster than one encode would abort every such pass. After a pass
-/// loses to a delete, the subset gate closes while the table holds position deletes,
-/// so the next pass takes the full rewrite, which holds writers off and lands; once
-/// it retires the deletes the gate opens again. Every deleted row stays deleted.
+/// A delete that lands while a PK-less table's subset rewrite encodes aborts it. The
+/// next pass picks again and takes the subset rewrite, which takes in the files both
+/// deletes name and retires them; it never escalates to the full rewrite, which would
+/// hold writers off for the whole table. Every deleted row stays deleted.
 #[tokio::test]
-async fn pk_less_subset_rewrite_lost_to_a_delete_yields_to_the_full_rewrite() {
+async fn pk_less_subset_rewrite_lost_to_a_delete_retries_as_a_subset() {
     const NAME: &str = "pk_less_subset_lost_to_delete";
     let schema = id_value_schema();
     let ctx = SessionContext::new();
@@ -247,15 +246,20 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_yields_to_the_full_rewrite() {
     let listed = list_current(&provider).await;
     let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
     assert!(
-        !provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
-        "after a pass lost to a delete, a pass holding position deletes takes the full rewrite"
+        provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
+        "after a pass lost to a delete, the next pass takes the subset rewrite again"
     );
     assert!(
         provider
-            .rewrite_current_snapshot_for_compaction()
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
             .await
-            .expect("the full rewrite runs"),
-        "the full rewrite commits"
+            .expect("the subset rewrite runs"),
+        "the retry commits"
     );
     assert!(
         provider
@@ -263,24 +267,16 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_yields_to_the_full_rewrite() {
             .position_cache()
             .load()
             .is_empty(),
-        "the full rewrite retires the position deletes"
+        "the retry retires both deletes"
     );
-    insert_batch(&provider, id_value_rows(&schema, 200, 50)).await;
-    let listed = list_current(&provider).await;
-    assert!(
-        provider.can_subset_rewrite_current_small_files(&whole_set(&listed.files), &listed.files),
-        "with no position delete pending the subset rewrite is open again: {:?}",
-        listed.files
-    );
-    let expected: Vec<i64> = (10..60).chain(70..250).collect();
     assert_eq!(scan_sorted_ids(&provider).await, expected);
     assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
 }
 
 /// The subset rewrite that retires a PK-less table's position deletes clears every
 /// delete-file row the catalog holds, so it commits only when each names a file it
-/// rewrote. A row naming a file outside the pick aborts it, keeps the row, and sends
-/// the next pass to the full rewrite.
+/// rewrote. A row naming a file outside the pick aborts it and keeps the row; the
+/// next pass picks again.
 #[tokio::test]
 async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick() {
     const NAME: &str = "pk_less_subset_unread_delete";
@@ -355,8 +351,8 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
         "the unread delete stays recorded: {rows:?}"
     );
     assert!(
-        !provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
-        "the next pass takes the full rewrite"
+        provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
+        "the next pass picks again, never the full rewrite"
     );
     assert_eq!(
         scan_sorted_ids(&provider).await,

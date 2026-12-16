@@ -286,6 +286,99 @@ async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_the_pass
     assert_eq!(scan_sorted_ids(&reopened).await, rows, "after a reopen");
 }
 
+/// The retention check evicts rows from a table with no primary key while its
+/// small-file pass encodes, as the hourly check does under a steady load. The
+/// eviction changes a position delete the pass read, so the pass aborts and leaves
+/// the table's files as they were. The next pass picks again: a subset rewrite that
+/// takes in the file the eviction names and retires it, never a rewrite of the
+/// whole table. The evicted rows stay gone, also after a reopen.
+#[tokio::test]
+async fn retention_during_a_small_file_pass_leaves_the_next_pass_a_subset_rewrite() {
+    use crate::provider::maintenance::RetentionPass;
+
+    const NAME: &str = "retention_during_small_file_pass";
+    let (mut provider, _temp_dir, _ctx) = five_files_and_a_delete(NAME).await;
+    // The table's retention as a fixed cutoff, which the runtime derives from the
+    // retention period: ids below 30 have expired.
+    provider.retention_filters = vec![datafusion_expr::col("id").lt(datafusion_expr::lit(30_i64))];
+    let before = current_files(&provider).await;
+    let retention = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // A pass that held writers off while it encodes would hold the check off
+            // too, and never reach its commit.
+            let evicted = tokio::time::timeout(
+                Duration::from_secs(30),
+                retention.apply_retention_filters(),
+            )
+            .await
+            .expect("the retention check does not wait for the pass")
+            .expect("the retention check runs");
+            assert_eq!(
+                evicted,
+                RetentionPass::Deleted(20),
+                "the check evicts ids 10 to 29 while the pass encodes"
+            );
+        })
+    }));
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass runs"),
+        "the pass aborts: the eviction landed during its encode"
+    );
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "the check ran inside the pass"
+    );
+    assert_eq!(
+        current_files(&provider).await,
+        before,
+        "the aborted pass leaves the table's files"
+    );
+    let rows: Vec<i64> = (30..400).collect();
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        rows,
+        "the evicted rows are gone"
+    );
+
+    assert!(
+        provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the next pass runs"),
+        "the next pass commits"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset,
+        "the next pass rewrites the files it picks, not the whole table"
+    );
+    assert!(
+        provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .is_empty(),
+        "it retires the eviction and the earlier delete"
+    );
+    assert_eq!(
+        current_files(&provider).await.1.len(),
+        1,
+        "the five picked files merge into one"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    let ctx = SessionContext::new();
+    let reopened =
+        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
+            .open(NAME)
+            .await
+            .expect("reopen the table from its catalog");
+    assert_eq!(scan_sorted_ids(&reopened).await, rows, "after a reopen");
+}
+
 /// The tiered pass whose subset rewrite fails returns the failure and leaves the
 /// table as it was.
 #[tokio::test]
