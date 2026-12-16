@@ -85,6 +85,16 @@
       "group": "api-and-errors"
     }
   ],
+  "ready-allow-unhealthy-all-failed": [
+    {
+      "run": "ready-allow-unhealthy-all-failed",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\",\"query\":{\"allow_unhealthy\":\"true\"}}",
+      "kind": "status",
+      "signature": "status 200, expected 503",
+      "group": "api-and-errors"
+    }
+  ],
   "refresh-api-changes": [
     {
       "run": "refresh-api-changes",
@@ -126,6 +136,34 @@
       "key": "http: {\"body\":\"{\\\"refresh_sql\\\": \\\"DELETE FROM t\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"PATCH\",\"path\":\"/v1/datasets/t/acceleration\"}",
       "kind": "status",
       "signature": "status 500, expected 400",
+      "group": "api-and-errors"
+    }
+  ],
+  "object-native-location-down-status": [
+    {
+      "run": "object-native-location-down-status",
+      "who": "default",
+      "key": "http: {\"body\":\"SELECT count(*) AS n FROM items\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 400, expected 503",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "object-native-location-down-status",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\"} #2",
+      "kind": "status",
+      "signature": "status 200, expected 503",
+      "group": "api-and-errors"
+    }
+  ],
+  "object-native-replica-write-status": [
+    {
+      "run": "object-native-replica-write-status",
+      "who": "b",
+      "key": "http: {\"body\":\"INSERT INTO w VALUES (101, 1010)\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 400, expected 409",
       "group": "api-and-errors"
     }
   ]

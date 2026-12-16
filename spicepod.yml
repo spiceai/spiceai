@@ -34,9 +34,9 @@ datasets:
     name: issues
     description: github.com/spiceai/spiceai GitHub Issues
     params: &github_params
-      github_client_id: ${secrets:GITHUB_CLIENT_ID}
-      github_private_key: ${secrets:GITHUB_PRIVATE_KEY}
-      github_installation_id: ${secrets:GITHUB_INSTALLATION_ID}
+      github_client_id: ${secrets:GITHUB_APP_CLIENT_ID}
+      github_private_key_kms: ${secrets:GITHUB_APP_PRIVATE_KEY_KMS}
+      github_installation_id: ${secrets:GITHUB_APP_INSTALLATION_ID}
     time_column: updated_at
     time_format: timestamp
     acceleration: *github_acceleration

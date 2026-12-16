@@ -127,8 +127,16 @@ impl Values {
 
     /// Remove every offset counter, leaving the value.
     async fn clear_offsets(&self) -> Result<(), CheckpointError> {
+        let names: Vec<String> = self
+            .catalog
+            .sidecar_counters(&self.key)
+            .await
+            .map_err(store_error)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         self.catalog
-            .clear_sidecar_counters(&self.key)
+            .clear_sidecar_counters(&self.key, &names)
             .await
             .map_err(store_error)
     }

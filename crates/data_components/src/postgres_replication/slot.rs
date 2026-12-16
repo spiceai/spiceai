@@ -216,6 +216,12 @@ pub struct SharedMemberSetup {
     /// ([`super::config::ReplicationParams::previous_slot`]) did, when it has
     /// one. Dropping it never fails setup.
     pub previous_slot: Option<super::PreviousSlotDrop>,
+    /// The inactive slots the joining member's dataset left under its slot name
+    /// for another state location or instance, when it has a previous slot (its
+    /// slot is generated and named for its location): see
+    /// [`super::previous_slot::other_inactive_generated_slots`]. Listing them
+    /// never fails setup.
+    pub other_inactive_slots: Option<std::result::Result<Vec<String>, String>>,
     /// The source's current WAL insert position (`pg_current_wal_lsn()`), read
     /// in the same setup session and before the slot is ensured. An applied
     /// position a previous process recorded can never legitimately be ahead of
@@ -290,11 +296,23 @@ pub async fn setup_shared_member(
                 let current_wal_lsn = current_wal_lsn(&client).await?;
                 let slot = ensure_slot(&client, params, &history).await?;
                 let slot_restart_lsn = read_slot_restart_lsn(&client, &params.slot_name).await?;
+                let previous_slot_name = previous_slot;
                 let previous_slot = match previous_slot {
                     Some(previous) if previous != params.slot_name => {
                         Some(super::drop_previous_slot(&client, previous).await)
                     }
                     _ => None,
+                };
+                let other_inactive_slots = match previous_slot_name {
+                    Some(previous) => Some(
+                        super::previous_slot::other_inactive_generated_slots(
+                            &client,
+                            &params.slot_name,
+                            &[params.slot_name.as_str(), previous],
+                        )
+                        .await,
+                    ),
+                    None => None,
                 };
                 Ok(SharedMemberSetup {
                     slot,
@@ -304,6 +322,7 @@ pub async fn setup_shared_member(
                     publication_tables,
                     slot_restart_lsn,
                     previous_slot,
+                    other_inactive_slots,
                     current_wal_lsn,
                 })
             }
@@ -1596,7 +1615,7 @@ const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
 /// retries would leave the connect itself free to hang for the OS timeout —
 /// exactly the case where the source is gone and this cleanup matters least.
 ///
-/// Call only *after* the replication connection has been dropped; `PostgreSQL`
+/// Call only *after* the replication connection has been closed; `PostgreSQL`
 /// refuses to drop a slot an active walsender still holds.
 pub async fn drop_slot_after_shutdown(params: &ReplicationParams) {
     // Bound the connect explicitly. Everything below is governed by

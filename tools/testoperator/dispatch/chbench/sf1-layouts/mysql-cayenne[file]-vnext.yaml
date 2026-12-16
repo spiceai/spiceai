@@ -1,0 +1,13 @@
+# chbench/sf1-layouts/mysql-cayenne[file].yaml on `cayenne_vnext`.
+# Layouts with `partition` are left out: `cayenne_vnext` refuses `partition_by`.
+schedule: weekly
+tests:
+  htap:
+    spicepod_path: accelerated/mysql-cayenne[file]-vnext.yaml
+    runner_type: spiceai-dev-large-runners
+    scale_factor: 1
+    duration: 1800
+    ready_wait: 60
+    rate: 9250
+    layouts:
+      - indexes,sort,time_column

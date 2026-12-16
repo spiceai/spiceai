@@ -17,6 +17,8 @@ Every run outputs two unbounded numbers (higher is better, gated on zero lost ro
 | Freshness Lag | 15% | `1,000 ms` |
 | S3 Efficiency | 10% | `500 ops / 1M rows` |
 
+An export that gets no reply within `--export-timeout-secs` (default 30, at least 1), from a writer or from the freshness probe, counts as failed and as `timed_out_exports`, and its sender reconnects, so a lost reply can't hang the run. The error rate is failed exports over all writer and probe exports. The server may still have stored a timed-out export's rows (`timed_out_rows`), so the exact row-count check can then fail; the invalid reason says when every node's surplus fits in those rows.
+
 ## Usage
 
 ```bash
@@ -33,9 +35,83 @@ cargo run --release -p otlp-logs-bench -- run \
   --spiced target/release/spiced \
   --nodes 3 --cpu-per-node 4 --write-mode all-nodes
 
+# Pass extra flags or switches to every spiced node (repeatable)
+cargo run --release -p otlp-logs-bench -- run \
+  --spiced target/release/spiced \
+  --nodes 3 --write-mode all-nodes \
+  --spiced-arg=--allow-insecure-connections
+
+# Send HTTP/2 keepalive PINGs every 5 s, so an export whose connection stops
+# answering fails with `Unavailable` within 25 s (5 s + a 20 s PING timeout)
+# instead of holding its writer
+cargo run --release -p otlp-logs-bench -- run \
+  --spiced target/release/spiced \
+  --nodes 3 --write-mode all-nodes --grpc-keepalive-secs 5 \
+  --spiced-arg=--allow-insecure-connections
+
 # Re-render a saved result
 cargo run -p otlp-logs-bench -- show results-20261208-e97c439b.json
 
 # Compare two saved runs side by side
 cargo run -p otlp-logs-bench -- compare results-20261208-e97c439b.json results-20261209-abc12345.json
 ```
+
+## Real-Log Corpus
+
+`otlp-logs-bench` can harvest real logs into sanitized, zstd-compressed OTLP protobuf chunks (`.otlp.zst`) with incremental watermarks, and replay them with timestamp restamping instead of synthetic log generation.
+
+- **Sources**: `github-actions` (GitHub Actions workflow logs across configured repositories, defaulting to public `spiceai/*` repos), `github-artifacts` (log files extracted from artifacts in `--artifacts-repo <owner/name>`), `spice-sql` (live rows from a Spice `/v1/sql` endpoint, excluding `cloud_replay`), `local-files` (local `.log`/`.txt`/`.jsonl`/`.ndjson`/`.zst` files), and `cayenne-vnext` (direct read-only replica scan of an object-native Cayenne `runtime.state.location` in S3/RustFS or local storage; requires `--features cayenne`).
+- **Sanitization**: tokens, AWS/Slack/Google/Azure/API keys, JWTs, URL userinfo credentials, `Authorization` / `X-API-Key` headers, single- and multi-line PEM private keys, signed URL parameters, inline/JSON secret assignments, and ANSI escapes are scrubbed before writing chunks. A corpus built from private repositories or internal environments can still contain internal metadata or PII and must never be committed or uploaded to public issues or PRs.
+- **Queries**: replaying `--corpus` runs four SQL queries modeled on the Hippodrome log search categories (recent log fetch, multi-term count, exact trace lookup, and minute/service group-by histogram) using services and error tokens extracted from the corpus. Synthetic mode keeps the original Q1–Q4 definitions unchanged.
+
+```bash
+# Incrementally harvest real logs into a local corpus directory
+cargo run --release -p otlp-logs-bench -- corpus harvest \
+  --out ./log-corpus \
+  --sources github-actions \
+  --target-raw-mib 1024
+
+# Harvest directly from an object-native Cayenne state location (read-only replica, requires --features cayenne)
+cargo run --release -p otlp-logs-bench --features cayenne -- corpus harvest \
+  --out ./log-corpus \
+  --sources cayenne-vnext \
+  --cayenne-state-location s3://log-ingest-query/state \
+  --cayenne-s3-endpoint http://rustfs-svc.dataplatform.svc.cluster.local:9000 \
+  --target-raw-mib 0
+
+# Inspect corpus chunks, compression ratio, and extracted query targets
+cargo run --release -p otlp-logs-bench -- corpus inspect ./log-corpus
+
+# Replay a harvested corpus (optionally pinned to a date for A/B runs)
+cargo run --release -p otlp-logs-bench -- run \
+  --spiced target/release/spiced \
+  --corpus ./log-corpus \
+  --corpus-max-date 2026-12-10 \
+  --label real-corpus
+```
+
+## Cluster Scenario (`scenario`)
+
+`otlp-logs-bench scenario` drives an external Spice runtime with adaptive raw-MiB/s ramp steps followed by a sustained soak using real `.otlp.zst` corpus chunks from S3/RustFS or local disk, concurrent log-analytics SQL queries, end-to-end freshness probes, and periodic OTLP/HTTP protobuf metrics export. Passing `--tenants <N>` enables multi-tenant mode: each OTLP export batch and freshness probe stamps tenant identity onto the configured `--tenant-column` (default `scope_name`, via `ScopeLogs.scope.name`) using `--tenant-distribution` (`zipf` or `uniform`), scopes every SQL query and freshness probe to a single tenant, and verifies returned fetch rows for zero `cross_tenant_leaks`. On `SIGTERM`/`SIGINT`, it flushes final metrics with `cancelled=true`, writes `headline.json` and `summary.json`, and exits `130`.
+
+```bash
+otlp-logs-bench scenario \
+  --flight-endpoint spice-sink:50051 \
+  --http-endpoint http://spice-sink:8090 \
+  --otel-metrics-endpoint http://otel-collector:4318/v1/metrics \
+  --corpus-s3-endpoint http://rustfs:9000 \
+  --corpus-s3-bucket log-corpus \
+  --tenants 32 \
+  --tenant-column scope_name \
+  --tenant-distribution zipf \
+  --headline-path /results/headline.json \
+  --summary-path /results/summary.json
+```
+
+`--flight-endpoint` takes a comma-separated list, such as the per-pod DNS names of a headless Service (`sink-0.sink-headless:50051,sink-1.sink-headless:50051`). Each endpoint gets `--grpc-conns` channels and an equal share of the offered rate and of the ingest workers. At each ramp step the worker count grows to what the offered rate needs at `--max-ingest-p99-ms` per Export, with `--ingest-workers` as the minimum and 1024 as the maximum, rounded up to a multiple of the endpoint count. `--backfill-hours N` stamps each ingest frame into the current hour or one of the N-1 hours before it, picked by a hash of the frame's sequence number, so a run writes N hourly partitions, and `--ingest-time-shift-hours S` adds S hours to every ingest timestamp (negative values write into the past). Rows shifted into the future stay inside the queries' `now() - INTERVAL` windows until the clock passes them. Freshness probes keep current timestamps. Freshness probes write to the first endpoint. The ingest metrics (`*_rows_total`, `*_raw_bytes_total`, `*_ingest_errors_total`, `*_ingest_duration_ms`) carry an `endpoint` attribute with the address as given, and `headline.json` `endpoints` lists the workers and the acknowledged rows, raw bytes, requests and errors for each endpoint. `*_tb_per_day_total` is `*_tb_per_day_per_unit` × `--units`.
+
+Each ramp step and the soak are judged by the same load gates: ingest error ratio at most `--max-ingest-error-ratio`, achieved rate at least `--min-achieved-ratio` of offered, dropped queries at most `--max-query-drop-ratio` of offered, and visible freshness probes at least `--min-freshness-coverage` of all probes run plus the scheduled times (every `--freshness-interval-seconds`) that passed while a failed probe ran. Ramp steps and the soak also gate on the ingest, query and freshness P99 limits. The soak offers `--soak-mib` (env `SCENARIO_SOAK_MIB`) when set, whatever the ramp found; otherwise the highest ramp step that passed. The soak also fails when the generator, not the server, limited it (`generator_bound`): it used at least 90% of the CPU it may use (`generator_cpu_cores` of `generator_cpu_available_cores`), or the soak rate needed more ingest workers than the pool has (it stops at 1024), those workers were inside Exports at least 95% of the soak, and the soak fell short of `--min-achieved-ratio` while its Exports stayed within the error-ratio and P99 limits; the soak rate is then not a valid server result. Busy workers with failing or slow Exports are a server result, which the server's gates judge. `ingest_in_flight_mean` is the mean number of Exports in flight. The soak result is `soak_passed` and `soak_breach_reason` in `summary.json`; it does not change the exit code.
+
+`summary.json` `schema_version` 2 counts every Export, failed ones at their elapsed time, in `ingest_p99_ms` and `ingest_p999_ms`. Events count in the ramp step or soak window in which they complete, and events that complete while one phase is judged and the next is set up count in neither. A probe or Export that fails at its timeout early in the soak can belong to the step before it, so keep the soak many times longer than `--freshness-timeout-seconds` and the 30 s Export timeout. `ingest_stall_seconds` is the worker time spent in failed Exports and `ingest_stall_ratio` its share of the time all Exports took. `generator_saturated` is true when the ingest workers were inside Exports at least 95% of the time, so the generator sent less than the offered rate; below the 1024-worker limit, workers are sized for `--max-ingest-p99-ms`, so that means Exports took longer than that budget. The soak gates also fail when the run was cancelled, when no SQL query succeeded, or when any query in the run returned another tenant's rows. `ingest_error_kinds` and `query_error_kinds` count each error kind, which is the gRPC code or HTTP status with the root cause, and give its first and last offset in seconds from scenario start (`soak_start_offset_seconds` marks the soak). `timeseries.jsonl` beside `summary.json` (or `--timeseries-path`, env `TIMESERIES_PATH`) has one JSON row per minute and per phase boundary with that interval's rates, errors, stall, drops, freshness probes (visible, failed and skipped) and P99s.
+
+`--verify-rows` (env `SCENARIO_VERIFY_ROWS`) counts `otel_logs` rows before the first Export and after the last, and fails the soak unless the table gained every row the run's Exports acknowledged. `extra_rows` reports rows beyond those: failed Exports that landed, or duplicates. Exports in flight when the run stops finish first, and the count repeats for up to `--verify-rows-wait-seconds` (default 60) until the acknowledged rows are visible. The result is `row_check` in `summary.json` and a `ROW CHECK:` line on stderr. Both counts skip rows stamped more than five minutes before the earliest timestamp this run writes (replayed rows, shifted and backfilled, or freshness probes at the current time when they run), so retention of older rows does not change them; `--verify-rows-where` (env `SCENARIO_VERIFY_ROWS_WHERE`) adds an SQL predicate that leaves out other writers' rows, for example `scope_name LIKE 'tenant-%'` with `--tenants`. The predicate must keep freshness probe rows, which the acknowledged count includes. Rows a server rejects in an OTLP partial success are not acknowledged. A cancelled run skips the count after it. `row_check.count_sql` is the count both sides ran, so a harness can run it again after a restart.

@@ -23,11 +23,13 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::WideningPlan;
 use async_trait::async_trait;
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use runtime_acceleration::AccelerationSource;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -53,6 +55,33 @@ pub trait StagedAppend: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// What the dataset's publisher did with a staged batch
+/// ([`AcceleratedStore::publish_staged_batch`]). Each is definite: the batch
+/// is committed now, was committed before, or was not committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The batch committed now, adding `rows`.
+    Committed { rows: u64 },
+    /// The dataset already holds the batch: its slice has committed through
+    /// batch `position`. Nothing was added.
+    AlreadyCommitted { position: u64 },
+    /// The batch was not committed, for `reason`; sending it again as it is
+    /// does not commit it.
+    Refused { reason: String },
+    /// The batch was not committed, as its slice has committed only through
+    /// batch `position`, short of the batch before it; sent again once its
+    /// predecessors have committed, it commits.
+    OutOfOrder { position: u64, reason: String },
+    /// This instance does not write the dataset, so it committed nothing:
+    /// the batch is for the instance that does.
+    NotPublisher,
+    /// The batch was not committed, for `reason`: the dataset changed after
+    /// the batch was staged (its schema, or the files the batch was staged
+    /// against) in a way the batch does not fit. Staged again from its rows
+    /// against the dataset as it is now, it may commit.
+    Conflict { reason: String },
+}
+
 /// The engine operations the runtime needs on one accelerated table.
 #[async_trait]
 pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
@@ -65,6 +94,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Waits for the table's background maintenance to settle.
     async fn quiesce(&self);
 
+    /// Whether the table refuses every write and query until it is reloaded
+    /// from what its catalog committed: a write could not learn whether its
+    /// change committed, so nothing it had not saved can be saved any more.
+    fn refuses_work_until_reload(&self) -> bool;
+
     /// Stages `data` for an atomic append.
     ///
     /// # Errors
@@ -75,6 +109,34 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
         target_partitions: usize,
     ) -> datafusion::error::Result<Box<dyn StagedAppend>>;
 
+    /// Whether the table takes [`Self::stage_batch`] and
+    /// [`Self::publish_staged_batch`]; a table that does not is written
+    /// directly. No default, so every implementation answers for itself.
+    fn stages_batches(&self) -> bool;
+
+    /// Writes `data` as data files in the dataset's location for its
+    /// publisher to commit, as batch `number` (from 1) of the stager's
+    /// `slice`, and returns the batch, encoded for
+    /// [`Self::publish_staged_batch`] on whichever instance publishes the
+    /// dataset. Nothing is visible until it commits. Any instance may stage.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot stage appends or the write fails.
+    async fn stage_batch(
+        &self,
+        data: SendableRecordBatchStream,
+        slice: &str,
+        number: u64,
+    ) -> Result<Vec<u8>, BoxError>;
+
+    /// Commits the staged batch `batch` ([`Self::stage_batch`]) exactly once:
+    /// a resent batch is [`PublishOutcome::AlreadyCommitted`].
+    ///
+    /// # Errors
+    /// Returns an error when the commit failed in a way that may or may not
+    /// have committed the batch; sending it again is safe.
+    async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError>;
+
     fn is_durable_write_back(&self) -> bool;
 
     /// Refuses a write this table may not take now (another instance writes
@@ -84,6 +146,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// The refusal, naming the instance that writes the dataset when known.
     fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
+
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late: the write changed nothing, and
+    /// succeeds if sent again once the renewal lands.
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
 
     async fn takes_versioned_append(&self) -> bool;
 
@@ -117,7 +184,30 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     fn table_schema(&self) -> SchemaRef;
 
+    /// Widens the table's schema in place to `plan`'s evolved schema while the table
+    /// keeps serving: the rows already stored read with the widened types, and later
+    /// writes carry them. Each new type is stored as the engine stores it when it
+    /// creates the table for `source`. The caller holds the dataset's write lock.
+    ///
+    /// # Errors
+    /// Returns an error if the plan is not a widening of the table's current schema, the
+    /// engine refuses a new type, or the table cannot change its schema in place.
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError>;
+
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
+
+    /// Signalled each time a committed transaction leaves new undelivered
+    /// write-back markers, so the backlog gauge can be re-counted at commit time
+    /// rather than after the next delivery attempt returns.
+    ///
+    /// The signal carries no count; read it with [`Self::dirty_key_count`]. It is
+    /// signalled with `notify_one`, so a commit that lands while the watcher is
+    /// busy is never missed.
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify>;
 
     /// # Errors
     /// Returns an error if the undelivered-marker backlog cannot be read.

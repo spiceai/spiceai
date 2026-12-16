@@ -2,9 +2,9 @@
 
 Driver output of `cayenne-metastore-model` for the `transactions` family, replayed
 through two real dataset logs by
-`src/metastore/object_native/catalog/replay_tests.rs` (on `InMemory` and
+`src/metastore/object_native/transactions/replay_tests.rs` (on `InMemory` and
 `LocalConditionalPut::new_durable`). The module's doc comment gives the mapping
-from model actions to prototype calls and the guarantees checked after every
+from model actions to catalog calls and the guarantees checked after every
 action.
 
 | File | Run | Content |
@@ -25,7 +25,7 @@ Generated serially from the repository root (TRACE_JSON appends):
     EXHAUST=1 WALK=42:20:40 TRACE_JSON=$R/txn.jsonl target/release/cayenne-metastore-model run transactions-txn-1-exhaust
     EXHAUST=1 TRACE_JSON=$R/control-<c>.jsonl target/release/cayenne-metastore-model run transactions-txn-no-<c>-<bound>-exhaust
 
-The `no-reader-log` control has no counterpart: the prototype's readers never
+The `no-reader-log` control has no counterpart: the catalog's readers never
 read the decision object. `no-owner-resolve` removes a capability rather than
 breaking an invariant, and the positive set already reaches a non-owner
 `Resolve` after turnover. `no-roots` removes a participant's staged objects
@@ -35,9 +35,9 @@ the replay counts it rather than drives it.
 ## Coverage
 
 Every trace replays to its end on both backends: the model writes a `Prepare`
-only under the coordinator's lease, as the prototype does.
+only under the coordinator's lease, as the catalog does.
 
-A `Report` is the prototype's `confirmed_outcome`, which `commit_across` reports
+A `Report` is the catalog's `confirmed_outcome`, which `commit_across` reports
 by. The coordinator's retries until the deadline, the switch to an abort and the
 background finish are covered by `object_native_transaction_test`, not by
 replay.
@@ -46,15 +46,17 @@ The coordinator's removal is checked against the model's coordinator state,
 not driven through `commit_across`: the replay refuses `Forget(0)` while the
 model's coordinator has a `Prepare` in flight, which `commit_across` never does
 because it removes the records only after every `Prepare` it sent has returned
-(code inspection). Another process's removal is the prototype's
+(code inspection). Another process's removal is the catalog's
 `remove_if_finished`, from storage alone.
 
 ## Controls
 
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
-decision or a removal, the prototype refuses it. With the matching safeguard
-removed from the prototype, each reports the broken guarantee instead:
+decision or a removal, the catalog refuses it. The checked-in tests replay
+only against the safe code. When each safeguard was removed from the
+code by hand, the control reported the broken guarantee below; that
+experiment is not a checked-in test, so it is not re-run:
 
 | Safeguard removed | Test | Reported |
 |---|---|---|
@@ -75,6 +77,7 @@ removed from the prototype, each reports the broken guarantee instead:
 | mem-tier-no-one-call.jsonl | mem-tier-no-one-call | split-commit control witnesses |
 | mem-tier-no-capture-reservation.jsonl | mem-tier-no-capture-reservation | late seal reservation control witnesses |
 | mem-tier-no-pruned-floor.jsonl | mem-tier-no-pruned-floor | bake tag without the pruned-delete floor control witnesses |
+| mem-tier-cancel-no-flush.jsonl | mem-tier-cancel-no-flush | reload after a cancelled seal or checkpoint without committing its buffered changes control witnesses |
 
 Generated serially from the repository root, starting with absent output files
 (`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
@@ -91,6 +94,7 @@ EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-current-3-exhaust.json
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-one-call.jsonl target/release/cayenne-metastore-model run mem-tier-no-one-call
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-capture-reservation.jsonl target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-pruned-floor.jsonl target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
+EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-cancel-no-flush.jsonl target/release/cayenne-metastore-model run mem-tier-cancel-no-flush
 ```
 
 `provider/table/tests/mem_tier_model_replay.rs` drives the real CDC apply, seal,
@@ -98,6 +102,12 @@ checkpoint, seq-prefix bake and full rewrite paths. Test-only rendezvous hooks
 park maintenance tasks at each modeled boundary. Every prefix checks live row
 multiplicity, source acknowledgement and recovery from a copied durable catalog
 and data directory with the unacknowledged source suffix redelivered.
+
+`Cancel` aborts the parked seal or checkpoint while the process runs on, waits
+for the reopen its unknown outcome asks for (which commits what the table
+buffered), requires that the engine asked for it, and opens a new table on the
+same catalog, as the runtime's reload does. `Crash` stops that reopen from
+running, as a crash stops every task.
 
 The control tests take the FAIL witness's schedule but require the candidate
 model's rows. Split-model `*StageRest` actions are omitted only for those control

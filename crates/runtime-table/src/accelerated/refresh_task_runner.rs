@@ -37,7 +37,7 @@ use tokio::{
 
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::{any::Any, panic::AssertUnwindSafe, sync::Arc};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 use super::refresh::Refresh;
 use datafusion::{common::TableReference, datasource::TableProvider};
@@ -65,7 +65,7 @@ pub struct RefreshTaskRunnerBuilder {
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
     /// Shared with `CachingAccelerationScanExec`.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     last_updated_at: Arc<AtomicI64>,
     initial_load_completed: Option<Arc<AtomicBool>>,
     /// Whether the acceleration uses S3 Express One Zone storage.
@@ -80,6 +80,9 @@ pub struct RefreshTaskRunnerBuilder {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl RefreshTaskRunnerBuilder {
@@ -93,7 +96,7 @@ impl RefreshTaskRunnerBuilder {
         refresh: Arc<RwLock<Refresh>>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -120,7 +123,19 @@ impl RefreshTaskRunnerBuilder {
             in_flight_revalidations: None,
             append_cursor_store: None,
             data_update_publisher: None,
+            source_schema_evolution: None,
         }
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
+        self
     }
 
     /// Forward each committed append refresh to the dataset's `DoExchange`
@@ -265,7 +280,8 @@ impl RefreshTaskRunnerBuilder {
         .with_cache_write_sender(self.cache_write_sender)
         .with_last_updated_at(Arc::clone(&self.last_updated_at))
         .with_metrics(self.metrics)
-        .with_data_update_publisher(self.data_update_publisher);
+        .with_data_update_publisher(self.data_update_publisher)
+        .with_source_schema_evolution(self.source_schema_evolution);
 
         if let Some(semaphore) = self.semaphore {
             refresh_task_builder = refresh_task_builder.with_semaphore(semaphore);
@@ -353,7 +369,7 @@ impl RefreshTaskRunner {
         refresh: Arc<RwLock<Refresh>>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> RefreshTaskRunnerBuilder {
         RefreshTaskRunnerBuilder::new(
             runtime_status,
@@ -584,7 +600,7 @@ mod tests {
             Arc::clone(&refresh),
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         let (start, mut completed) = runner.start().expect("the runner starts");
@@ -684,7 +700,7 @@ mod tests {
             Arc::new(RwLock::new(refresh)),
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         let (start, mut completed) = runner.start().expect("the runner starts");

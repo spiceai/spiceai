@@ -207,7 +207,7 @@ fn extract_column_name(expr: &Expr) -> Option<&str> {
 mod tests {
     use super::*;
     use datafusion::common::Column;
-    use datafusion::logical_expr::{col, lit};
+    use datafusion::logical_expr::{col, ident, lit};
 
     // =========================================================================
     // try_extract_key_filter: Partition Key Tests
@@ -269,16 +269,13 @@ mod tests {
 
     #[test]
     fn test_partition_key_case_sensitive() {
-        // DataFusion's col() lowercases unquoted identifiers per SQL standard
-        // col("User_Id") becomes Column { name: "user_id" }
-        let expr = col("User_Id").eq(lit("value"));
+        // Spice SQL keeps `User_Id` as written, so the filter matches only the key spelled the same.
+        let expr = ident("User_Id").eq(lit("value"));
 
-        // Matches lowercase key name because col() normalized it
-        let result = try_extract_key_filter(&expr, "user_id", None);
+        let result = try_extract_key_filter(&expr, "User_Id", None);
         assert!(matches!(result, Some(KeyFilter::Partition(_))));
 
-        // Does NOT match mixed case because col() normalized to lowercase
-        let result = try_extract_key_filter(&expr, "User_Id", None);
+        let result = try_extract_key_filter(&expr, "user_id", None);
         assert!(result.is_none());
     }
 

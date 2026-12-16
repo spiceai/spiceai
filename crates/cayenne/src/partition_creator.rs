@@ -94,6 +94,8 @@ pub struct CayennePartitionCreator {
     /// Scan-view reuse inherited from the parent dataset (read-only `changes` =
     /// timed lag, otherwise invalidate on write).
     scan_view_reuse: ScanViewReuse,
+    /// See [`crate::CayenneTableProviderBuilder::with_replica_view_lag`].
+    replica_view_lag: std::time::Duration,
     secondary_indexes: Vec<Vec<String>>,
 }
 
@@ -169,6 +171,7 @@ impl CayennePartitionCreator {
             compaction_semaphore: None,
             accepts_direct_partition_writes: false,
             scan_view_reuse: ScanViewReuse::UntilInvalidated,
+            replica_view_lag: std::time::Duration::ZERO,
             secondary_indexes: Vec::new(),
         }
     }
@@ -197,6 +200,14 @@ impl CayennePartitionCreator {
         self
     }
 
+    /// Give every partition the parent dataset's replica view lag. See
+    /// [`crate::CayenneTableProviderBuilder::with_replica_view_lag`].
+    #[must_use]
+    pub fn with_replica_view_lag(mut self, lag: std::time::Duration) -> Self {
+        self.replica_view_lag = lag;
+        self
+    }
+
     /// Maintain the parent dataset's secondary indexes in every partition. See
     /// [`crate::CayenneTableProviderBuilder::with_secondary_indexes`].
     #[must_use]
@@ -215,6 +226,7 @@ impl CayennePartitionCreator {
         .with_context(Arc::clone(&self.context))
         .with_retention_filters(self.retention_filters.clone())
         .with_scan_view_reuse(self.scan_view_reuse)
+        .with_replica_view_lag(self.replica_view_lag)
         .with_secondary_indexes(self.secondary_indexes.clone())
         .with_schema_indexes(&self.schema)
         .with_dataset_name(&self.table_name)
@@ -666,6 +678,44 @@ mod tests {
             .await
             .expect("partitions are inferred with a shared budget");
         assert_background_compaction(&reopened_shared, true, "reopened with a budget");
+    }
+
+    /// Every partition, created or reopened, serves another instance's writes
+    /// with the parent dataset's replica view lag, and a creator given none
+    /// keeps its partitions strict.
+    #[tokio::test]
+    async fn partitions_take_the_parent_datasets_replica_view_lag() {
+        let fixture = fixture().await;
+        let lag = std::time::Duration::from_millis(250);
+        let cases = [
+            (creator_for(&fixture), std::time::Duration::ZERO, "strict"),
+            (
+                creator_for(&fixture).with_replica_view_lag(lag),
+                lag,
+                "lagged",
+            ),
+        ];
+        for (creator, expected, name) in cases {
+            let created = creator
+                .create_partition(vec![bucket(name)])
+                .await
+                .expect("partition is created");
+            let reopened = creator
+                .infer_existing_partitions()
+                .await
+                .expect("partitions are inferred");
+            for partition in std::iter::once(&created).chain(&reopened) {
+                let provider = partition
+                    .table_provider
+                    .downcast_ref::<CayenneTableProvider>()
+                    .expect("a Cayenne partition is backed by a CayenneTableProvider");
+                assert_eq!(
+                    provider.replica_view_lag(),
+                    expected,
+                    "{name}: a partition's replica view lag"
+                );
+            }
+        }
     }
 
     /// A created partition must be recoverable: the Hive-style directory exists

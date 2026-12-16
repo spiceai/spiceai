@@ -52,7 +52,6 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
@@ -773,19 +772,33 @@ fn time_format_mismatch_fix(data_type: &arrow::datatypes::DataType, format_key: 
     }
 }
 
+/// The format a time column is read with when its Spicepod sets none.
+const DEFAULT_TIME_FORMAT: TimeFormat = TimeFormat::Timestamp;
+
+/// The error for a time column whose data type does not match its format: `time_format` is the
+/// format the Spicepod sets, or `None` when it sets none and [`DEFAULT_TIME_FORMAT`] applies.
 fn time_format_mismatch_message(
     table_name: &str,
     column_name: &str,
-    time_format: TimeFormat,
+    time_format: Option<TimeFormat>,
     data_type: &arrow::datatypes::DataType,
     keys: TimeFormatConfigKeys,
 ) -> String {
+    let format_key = keys.format;
+    let configured = match time_format {
+        Some(format) => format!(
+            "`{format_key}` is configured as '{}'",
+            time_format_spicepod_name(format)
+        ),
+        None => format!(
+            "`{format_key}` is not set, so it defaults to '{}'",
+            time_format_spicepod_name(DEFAULT_TIME_FORMAT)
+        ),
+    };
     format!(
-        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but `{format_key}` is configured as '{format}'. {fix} See: {TIME_FORMAT_DOCS}",
+        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but {configured}. {fix} See: {TIME_FORMAT_DOCS}",
         column_key = keys.column,
-        format_key = keys.format,
-        format = time_format_spicepod_name(time_format),
-        fix = time_format_mismatch_fix(data_type, keys.format),
+        fix = time_format_mismatch_fix(data_type, format_key),
     )
 }
 
@@ -847,8 +860,7 @@ fn validate_time_format_for_column(
         return Ok(());
     }
 
-    let time_format = time_format.unwrap_or(TimeFormat::Timestamp);
-    if time_format_matches_data_type(data_type, time_format) {
+    if time_format_matches_data_type(data_type, time_format.unwrap_or(DEFAULT_TIME_FORMAT)) {
         return Ok(());
     }
 
@@ -946,7 +958,7 @@ pub struct Refresher {
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -966,6 +978,10 @@ pub struct Refresher {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; the checkpoint after it records the source
+    /// schema it read.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl std::fmt::Debug for Refresher {
@@ -992,7 +1008,7 @@ impl Refresher {
         cpu_runtime: Option<Handle>,
         cdc_apply_runtime: Option<Handle>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -1032,6 +1048,7 @@ impl Refresher {
             data_update_publisher: None,
             initial_status: None,
             append_cursor_store: None,
+            source_schema_evolution: None,
         }
     }
 
@@ -1200,6 +1217,16 @@ impl Refresher {
     /// Set whether the acceleration uses S3 Express One Zone storage.
     pub fn with_s3_express_acceleration(&mut self, is_s3_express: bool) -> &mut Self {
         self.is_s3_express_acceleration = is_s3_express;
+        self
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    pub fn with_source_schema_evolution(
+        &mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> &mut Self {
+        self.source_schema_evolution = evolution;
         self
     }
 
@@ -1663,6 +1690,9 @@ impl Refresher {
             refresh_task_runner.with_engine_type_rewrites(self.engine_type_rewrites);
 
         refresh_task_runner =
+            refresh_task_runner.with_source_schema_evolution(self.source_schema_evolution.clone());
+
+        refresh_task_runner =
             refresh_task_runner.with_snapshot_refresh_state(self.snapshot_refresh_state.clone());
 
         refresh_task_runner =
@@ -1696,6 +1726,7 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let accelerator = Arc::clone(&self.accelerator);
+        let source_schema_evolution = self.source_schema_evolution.clone();
 
         let synchronize_with = self.synchronize_with.clone();
 
@@ -1939,6 +1970,21 @@ impl Refresher {
 
                         if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer {
                             let refresh_sql = refresh.read().await.sql.as_ref().map(RefreshSQL::to_sql);
+                            // Once a full refresh took a new source schema (evolving the table
+                            // to it), the checkpoint records that schema, as a restart would.
+                            let checkpoint_schema = match source_schema_evolution
+                                .as_ref()
+                                .and_then(super::refresh_task::SourceSchemaEvolution::adopted_schema)
+                            {
+                                Some(adopted_schema) => canonical_checkpoint_schema(
+                                    &accelerator.schema(),
+                                    &super::checkpoint_primary_key::with_acceleration_primary_key(
+                                        adopted_schema,
+                                        &accelerator,
+                                    ),
+                                ),
+                                None => Arc::clone(&checkpoint_schema),
+                            };
                             create_checkpoint_and_snapshot(
                                 checkpointer,
                                 snapshot_manager.as_ref(),
@@ -2932,7 +2978,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3133,6 +3179,30 @@ mod tests {
         let (_refresher, refresh_completion, trigger, open, entered, refresh_handle) =
             started_gated_refresher().await;
 
+        // A full refresher with no checkpoint schedules a startup refresh, which
+        // races a trigger sent now. Let it finish with the gate open first, so
+        // the refresh the gate holds below is the one this test triggers, and
+        // its id is issued before the waiters are taken.
+        open.send_replace(true);
+        assert_eq!(
+            timeout(Duration::from_secs(5), refresh_completion.any().wait())
+                .await
+                .expect("the startup refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the startup refresh succeeds"
+        );
+        open.send_replace(false);
+        let settled = refresh_completion.completed_requests();
+        assert_eq!(
+            refresh_completion.issued_requests(),
+            settled,
+            "no refresh may be pending once the startup refresh has completed"
+        );
+
+        // Taken before the trigger, so it is answered by the triggered refresh
+        // itself: how the test knows that refresh finished without polling.
+        let first_done = refresh_completion.next();
+
         // Trigger the first refresh and wait until it is inside the source scan,
         // where the gate holds it. It cannot complete from here.
         let mut entered_rx = entered.subscribe();
@@ -3144,30 +3214,39 @@ mod tests {
 
         // Independent waiters, both taken with that refresh in flight: one to
         // prove it does not answer them, one left for the refresh triggered
-        // afterwards. `first_done` is how the test knows the first refresh
-        // finished without polling for it.
+        // afterwards.
         let in_flight_waiter = refresh_completion.next();
         let next_request_waiter = refresh_completion.next();
-        let first_done = refresh_completion.any();
         assert_eq!(
-            refresh_completion.completed_requests(),
-            0,
-            "the gate must hold the first refresh open until its waiters are taken"
+            (
+                refresh_completion.issued_requests(),
+                refresh_completion.completed_requests()
+            ),
+            (settled + 1, settled),
+            "the held refresh must be the triggered one, numbered before its waiters were taken and not yet complete"
         );
 
         open.send_replace(true);
-        timeout(Duration::from_secs(5), first_done.wait())
-            .await
-            .expect("the released refresh completes");
+        assert_eq!(
+            timeout(Duration::from_secs(5), first_done.wait())
+                .await
+                .expect("the released refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the released refresh succeeds"
+        );
 
         let _ = timeout(Duration::from_millis(500), in_flight_waiter.wait())
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
         trigger.send(None).await.expect("trigger is accepted");
-        timeout(Duration::from_secs(5), next_request_waiter.wait())
-            .await
-            .expect("the refresh requested after the waiter must answer it");
+        assert_eq!(
+            timeout(Duration::from_secs(5), next_request_waiter.wait())
+                .await
+                .expect("the refresh requested after the waiter must answer it"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the refresh requested after the waiter succeeds"
+        );
 
         drop(refresh_handle);
     }
@@ -3218,7 +3297,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3324,7 +3403,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.caching(&Some(Arc::clone(&caching)));
@@ -3464,7 +3543,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.checkpointer(Some(MockCheckpointer::new_arc(
@@ -3662,7 +3741,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.set_initial_status(Some(status::ComponentStatus::Ready));
         refresher
@@ -3727,7 +3806,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
 
         refresher.with_refresh_completion(refresh_completion.clone());
@@ -3936,7 +4015,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4088,7 +4167,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4224,7 +4303,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4430,7 +4509,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4855,7 +4934,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Utf8,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4887,7 +4966,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &data_type,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4997,7 +5076,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "day",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Date32,
                 TIME_PARTITION_FORMAT_KEYS,
             )
@@ -5013,6 +5092,24 @@ mod tests {
         assert!(
             message.contains("`time_partition_column` 'day'"),
             "{message}"
+        );
+    }
+
+    /// A Spicepod that sets no `time_format` is not told it configured the default.
+    #[test]
+    fn test_validate_time_column_without_time_format_says_it_defaulted() {
+        let refresh = Refresh::new(RefreshMode::Append).time_column("ts".to_string());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let err = refresh
+            .validate_time_format("events", &schema)
+            .expect_err("the default `timestamp` format does not match a timestamptz column");
+        assert_eq!(
+            err.to_string(),
+            "`time_column` 'ts' in dataset 'events' has data type 'Timestamp(µs, \"UTC\")', but `time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`. See: https://spiceai.org/docs/reference/spicepod/datasets#time_format"
         );
     }
 

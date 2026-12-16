@@ -60,10 +60,13 @@ pub(crate) mod boot_clock;
 pub mod catalog;
 pub mod catalog_provider;
 pub mod cayenne_catalog;
-#[cfg(feature = "partition-table-provider")]
 pub mod ddl;
 pub mod hll;
-#[cfg(feature = "partition-table-provider")]
+/// The stored form of an inline entry's rows. Public for the crate's integration
+/// tests, which read stored entries back; not a stable API.
+#[doc(hidden)]
+pub mod inline_payload;
+pub mod json_shred;
 pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
@@ -80,6 +83,15 @@ pub mod metastore_layout;
 #[doc(hidden)]
 pub mod __bench_clustering {
     pub use crate::provider::clustering::cluster_keys;
+}
+
+/// The write strategies Cayenne encodes its files with, re-exported for benchmarks only. Not a
+/// stable API.
+#[doc(hidden)]
+pub mod __bench_write_strategy {
+    pub use crate::provider::delta_encoding::{
+        AUTO_LIGHT_LEVEL, FULL_LEVEL, full_strategy_builder_for, write_strategy_for,
+    };
 }
 
 /// In-memory segment statistics pruning, re-exported for benchmarks only. Not a stable API.
@@ -102,7 +114,6 @@ pub fn is_clusterable_type(data_type: &arrow_schema::DataType) -> bool {
     provider::clustering::is_clusterable(data_type)
 }
 pub mod optimizer_rules;
-#[cfg(feature = "partition-table-provider")]
 pub(crate) mod partition_creator;
 pub mod partition_naming;
 pub mod provider;
@@ -113,6 +124,20 @@ pub(crate) mod resource_starvation;
 pub mod lookup_index {
     pub use crate::provider::IndexPersistence;
     pub use crate::provider::lookup_index::{LookupIndexCounters, LookupIndexVerification};
+}
+
+/// Predicate cache accounting, so a check can prove a scan answered an
+/// expensive conjunct from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod predicate_cache {
+    pub use crate::provider::predicate_cache::PredicateCacheCounters;
+}
+
+/// Per-file aggregate cache accounting, so a check can prove a query answered
+/// data files from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod file_aggregate_cache {
+    pub use crate::provider::file_aggregate_cache::FileAggregateCacheCounters;
 }
 
 /// Per-file scan statistics accounting, so a check can prove concurrent cold
@@ -128,7 +153,9 @@ pub mod stats;
 pub mod stats_aggregate;
 
 pub use catalog::MetadataCatalog;
-pub use catalog::{CatalogError, CatalogResult, ColdTombstoneKeep};
+pub use catalog::{
+    CatalogError, CatalogResult, ClearedTableState, ColdTombstoneKeep, DatalakeMoveRead,
+};
 pub use catalog_provider::{
     CayenneCatalogProvider, CayenneCatalogProviderConfig, CayenneSchemaProvider,
 };
@@ -145,7 +172,6 @@ pub use metadata::{
 pub use metastore::sqlite::{
     SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config, sqlite_metastore_config,
 };
-#[cfg(feature = "partition-table-provider")]
 pub use partition_creator::{CayennePartitionCreator, partition_column_labels};
 pub use provider::RebuildableWrite;
 pub use provider::constants::{
@@ -158,12 +184,13 @@ pub use provider::{
     LookupIndexSnapshotHold, PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry,
     PreparedOverwrite, PreparedStagedAppend, PreparedTxnCommit, QueryObservations, ScanViewReuse,
     SlotAdvancer, SnapshotDirPins, TableStorage, TimeRetentionFilterBuilder, TransactionCommit,
-    TransactionWriteToken, TxnTable, auto_keeps_small_tables_compacted, auto_key_deletes_reason,
-    begin_compaction_shutdown, cap_global_encode_concurrency, clear_global_mem_tier_pool_account,
-    compaction_budget, compaction_budget_permits, deregister_query_observations,
-    drain_compaction_tasks, encode_budget_snapshot, global_mem_tier_pool_account_bytes,
-    global_mem_tier_total, global_mem_tier_used, global_pk_keyset_total, global_pk_keyset_used,
-    global_qph, in_flight_compaction_tasks, record_global_query, record_query_latency,
+    TransactionWriteToken, TxnTable, WritePermit, auto_keeps_small_tables_compacted,
+    auto_key_deletes_reason, begin_compaction_shutdown, cap_global_encode_concurrency,
+    check_staged_test_settings, clear_global_mem_tier_pool_account, compaction_budget,
+    compaction_budget_permits, deregister_query_observations, drain_compaction_tasks,
+    encode_budget_snapshot, global_mem_tier_pool_account_bytes, global_mem_tier_total,
+    global_mem_tier_used, global_pk_keyset_total, global_pk_keyset_used, global_qph,
+    in_flight_compaction_tasks, record_global_query, record_query_latency,
     register_query_observations, release_global_mem_tier_bytes, replica_lags,
     reset_compaction_shutdown, set_compaction_runtime_env, set_compaction_runtime_handle,
     set_cpu_burstable, set_global_encode_concurrency, set_global_mem_tier_bytes,

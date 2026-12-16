@@ -38,7 +38,8 @@ use bytes::Bytes;
 use chrono::DateTime;
 use futures::StreamExt;
 use object_store_cache::testing::{
-    BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Tuning, entry_len, open_with,
+    BLOCKS_DIR, BlockKey, BlockStore, ObjectKey, Reserve, SLAB_DIR, SlabStore, StoredMeta, Stream,
+    Tuning, entry_len, open_with,
 };
 use object_store_cache::{Error as CacheError, NodeCache, NodeCacheConfig};
 
@@ -88,10 +89,10 @@ fn report_rss(label: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Apparent bytes of the `.dat` and `.idx` files under `<dir>/slabs`.
+/// Apparent bytes of the `.dat` and `.idx` files under `<dir>/blocks/slabs`.
 fn disk_bytes(dir: &Path) -> Result<(u64, u64), Error> {
     let (mut dat, mut idx) = (0, 0);
-    for e in std::fs::read_dir(dir.join("slabs"))? {
+    for e in std::fs::read_dir(dir.join(BLOCKS_DIR).join(SLAB_DIR))? {
         let e = e?;
         let len = e.metadata()?.len();
         match e.path().extension().and_then(|x| x.to_str()) {
@@ -139,7 +140,7 @@ async fn fill(dir: &Path, entries: u64) -> Result<(), Error> {
             let data = data.clone();
             async move {
                 let (key, meta) = block_key(n);
-                store_ref.put(&key, data, &meta).await
+                store_ref.put(&key, data, &meta, Stream::Fill).await
             }
         })
         .buffer_unordered(PUTS_IN_FLIGHT);
@@ -237,7 +238,8 @@ async fn main() -> Result<(), Error> {
     );
 
     report_rss("before fill")?;
-    fill(&dir, entries).await?;
+    // Where the cache keeps its blocks, so the reopen finds them.
+    fill(&dir.join(BLOCKS_DIR), entries).await?;
     report_rss("after fill")?;
     let (dat, idx) = disk_bytes(&dir)?;
     println!(
@@ -250,7 +252,7 @@ async fn main() -> Result<(), Error> {
         cache.close().await?;
         drop(cache);
         let mut dropped = 0;
-        for e in std::fs::read_dir(dir.join("slabs"))? {
+        for e in std::fs::read_dir(dir.join(BLOCKS_DIR).join(SLAB_DIR))? {
             let p = e?.path();
             if p.extension().is_some_and(|x| x == "idx") {
                 std::fs::remove_file(p)?;
