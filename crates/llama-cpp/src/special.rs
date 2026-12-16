@@ -150,7 +150,10 @@ impl Markup {
             }
             parts
         });
-        parts.contains(&word.to_ascii_lowercase())
+        if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return parts.contains(&word.to_ascii_lowercase());
+        }
+        parts.contains(word)
     }
 
     /// Where to break `text`, in order, so that it spells none of the markup.

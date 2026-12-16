@@ -405,8 +405,9 @@ pub(crate) fn render(
         let breaks = markup.of(kind).breaks(&whole(texts));
         in_each(texts, breaks.into_iter().map(|at| (at, Side::Before)))
     });
+    let marks = unused(&markup.marks, &messages, &mut tools);
     let broken = |kept: &BTreeSet<Place>, tried: &BTreeSet<Place>| {
-        broken(&messages, &tools, (kept, tried), markup, &template)
+        broken(&messages, &tools, (kept, tried), marks, markup, &template)
     };
     let found = broken(&spelled, &BTreeSet::new())?.prompt;
 
@@ -417,8 +418,9 @@ pub(crate) fn render(
     // that has the same tokens, no message added one.
     let written = markup.written_in(found.markup());
     let written = written.map_err(|e| e.to_string())?;
-    let parts = |part: Part| {
-        places(&mut messages.clone(), &mut tools.clone(), |texts, kind| {
+    let (mut texts, mut schemas) = (messages.clone(), tools.clone());
+    let mut parts = |part: Part| {
+        places(&mut texts, &mut schemas, |texts, kind| {
             parts_of_tokens(texts, kind, part, markup, written.of(kind))
         })
     };
@@ -500,6 +502,7 @@ fn broken(
     messages: &Messages,
     tools: &[Tool],
     (kept, tried): (&BTreeSet<Place>, &BTreeSet<Place>),
+    marks: Option<Marks>,
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
 ) -> Result<Broken, String> {
@@ -510,7 +513,7 @@ fn broken(
             parts_token: false,
         });
     }
-    let marks = unused(&markup.marks, &mut messages, &mut tools).ok_or(
+    let marks = marks.ok_or(
         "a message or a tool spells a special token, and Spice needs two characters that the request does not hold to read it as text. Remove the characters from U+40000 to U+BFFFF from the request.",
     )?;
     let mut breaks: BTreeMap<_, _> = tried.iter().map(|place| (*place, marks.tried)).collect();
@@ -565,7 +568,7 @@ impl Marks {
 /// escape that a template may read. After `marks` come characters that Unicode assigns to
 /// nothing: the model's vocabulary may not read those back, which [`Prompt::tokenize`] finds, but
 /// they show whether a text is a part of a token.
-fn unused(marks: &[char], messages: &mut Messages, tools: &mut [Tool]) -> Option<Marks> {
+fn unused(marks: &[char], messages: &Messages, tools: &mut [Tool]) -> Option<Marks> {
     let marks: Vec<_> = marks
         .iter()
         .copied()
@@ -573,7 +576,11 @@ fn unused(marks: &[char], messages: &mut Messages, tools: &mut [Tool]) -> Option
         .collect();
     let mut used = BTreeSet::new();
     let mut read = |text: &str| {
-        let mut read = |text: &str| used.extend(text.chars().filter(|c| marks.contains(c)));
+        // Every mark is after the characters that texts are mostly of.
+        let mut read = |text: &str| {
+            let marks = |c: &char| *c >= '\u{FDD0}' && marks.contains(c);
+            used.extend(text.chars().filter(marks));
+        };
         read(text);
         if text.contains('\\') {
             read(&Unescaped::read(text, true).text);
@@ -582,7 +589,7 @@ fn unused(marks: &[char], messages: &mut Messages, tools: &mut [Tool]) -> Option
             used.extend(marks.iter().filter(|mark| text.contains(&escaped(**mark))));
         }
     };
-    for message in messages.iter() {
+    for message in messages {
         for value in message.values() {
             match value {
                 Either::Left(text) => read(text),

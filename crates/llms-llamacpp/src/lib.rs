@@ -253,13 +253,13 @@ const GEMMA_THINK_TOKEN: &str = "<|think|>";
 pub struct LlamaCpp {
     decoder: DecodeThread,
     model_name: String,
-    template: Template,
-    special: SpecialTokens,
+    template: Arc<Template>,
+    special: Arc<SpecialTokens>,
     /// The markers of the reply formats the templates write (Harmony, Inkling), which a reply
     /// in one of them is read by.
     formats: reply::Formats,
     /// The special tokens that are the chat's markup, which a message's text may only spell.
-    markup: ChatMarkup,
+    markup: Arc<ChatMarkup>,
     reasoning_support: ReasoningSupport,
     /// Which shapes of a message's content each of the model's chat templates reads.
     content_support: ContentSupport,
@@ -537,10 +537,10 @@ impl LlamaCpp {
         Ok(Self {
             decoder,
             model_name,
-            template,
-            special: loaded.special,
+            template: Arc::new(template),
+            special: Arc::new(loaded.special),
             formats,
-            markup,
+            markup: Arc::new(markup),
             reasoning_support,
             content_support,
             counter: AtomicUsize::new(0),
@@ -579,45 +579,71 @@ impl LlamaCpp {
         )
         .map_err(OpenAIError::InvalidArgument)?;
         let tools = req.tools.iter().flatten().map(convert_tool).collect();
-        self.prompt(&req.messages, reasoning, tools, true)
-            .map(Prompt::into_text)
+        self.rendering(&req.messages, reasoning, tools, true)?().map(Prompt::into_text)
     }
 
     /// The conversation as the chat template renders it, with its generation prompt when
     /// `generation_prompt`.
-    fn prompt(
+    async fn prompt(
         &self,
         messages: &[ChatCompletionRequestMessage],
         reasoning: ReasoningControls,
         tools: Vec<Tool>,
         generation_prompt: bool,
     ) -> std::result::Result<Prompt, OpenAIError> {
+        let rendering = self.rendering(messages, reasoning, tools, generation_prompt)?;
+        // A long conversation takes a millisecond or more, in which this thread could serve
+        // others. A panic in a template is an error here, and would end the process on a thread
+        // of rayon's.
+        tokio::task::spawn_blocking(rendering)
+            .await
+            .unwrap_or_else(|e| {
+                Err(api_error(&format!(
+                    "Failed to render the chat template: {e}"
+                )))
+            })
+    }
+
+    /// What renders [`Self::prompt`], on any thread.
+    fn rendering(
+        &self,
+        messages: &[ChatCompletionRequestMessage],
+        reasoning: ReasoningControls,
+        tools: Vec<Tool>,
+        generation_prompt: bool,
+    ) -> std::result::Result<
+        impl FnOnce() -> std::result::Result<Prompt, OpenAIError> + Send + use<>,
+        OpenAIError,
+    > {
         let messages = messages
             .iter()
             .map(message_to_mistral)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|part| OpenAIError::InvalidArgument(part.refusal(&self.model_name)))?;
-        prompt::render(messages, tools, &self.markup, |mut messages, tools| {
-            self.content_support
-                .rewrite(&mut messages, !tools.is_empty());
-            render(
-                &self.template,
-                &self.special,
-                messages,
-                reasoning.enable_thinking,
-                reasoning.reasoning_effort,
-                tools,
-                generation_prompt,
-            )
-        })
-        .map_err(|e| {
-            OpenAIError::InvalidArgument(format!("Failed to render the chat template: {e}"))
+        let (template, special) = (Arc::clone(&self.template), Arc::clone(&self.special));
+        let (markup, content_support) = (Arc::clone(&self.markup), self.content_support);
+        Ok(move || {
+            prompt::render(messages, tools, &markup, |mut messages, tools| {
+                content_support.rewrite(&mut messages, !tools.is_empty());
+                render(
+                    &template,
+                    &special,
+                    messages,
+                    reasoning.enable_thinking,
+                    reasoning.reasoning_effort,
+                    tools,
+                    generation_prompt,
+                )
+            })
+            .map_err(|e| {
+                OpenAIError::InvalidArgument(format!("Failed to render the chat template: {e}"))
+            })
         })
     }
 
     /// Validates `req`, renders its prompt and queues one job per choice on the decode
     /// thread, which decodes them in turn. The receivers are in choice order.
-    fn submit(
+    async fn submit(
         &self,
         req: &CreateChatCompletionRequest,
         namespace: &CacheNamespace,
@@ -687,17 +713,23 @@ impl LlamaCpp {
         } else {
             reply::Held::Nothing
         };
-        let prompt = self.prompt(&req.messages, reasoning, tools.clone(), true)?;
+        let prompt = self
+            .prompt(&req.messages, reasoning, tools.clone(), true)
+            .await?;
         // Every choice's reply starts where the prompt leaves it, so the prompt is read once,
         // from what the generation prompt adds after the conversation the template renders
         // without it (`harmony::reply_text`, `inkling::reply_text`).
-        let reader = format.map(|format| {
-            let conversation = self
-                .prompt(&req.messages, reasoning, tools.clone(), false)
-                .ok();
-            let conversation = conversation.as_ref().map(Prompt::markup);
-            format.reader(nameable, held, parallel, &prompt, conversation)
-        });
+        let reader = match format {
+            Some(format) => {
+                let conversation = self
+                    .prompt(&req.messages, reasoning, tools.clone(), false)
+                    .await
+                    .ok();
+                let conversation = conversation.as_ref().map(Prompt::markup);
+                Some(format.reader(nameable, held, parallel, &prompt, conversation))
+            }
+            None => None,
+        };
         // A grammar over a format's markers holds the whole reply by the vocabulary's markers,
         // from where the prompt leaves it.
         let grammar = match &reader {
@@ -788,7 +820,7 @@ impl Chat for LlamaCpp {
         &self,
         req: CreateChatCompletionRequest,
     ) -> std::result::Result<ChatCompletionResponseStream, OpenAIError> {
-        let choices = self.submit(&req, &caller().await)?.into();
+        let choices = self.submit(&req, &caller().await).await?.into();
         let id = self.id();
         let model = req.model;
         let created = now();
@@ -909,7 +941,7 @@ impl Chat for LlamaCpp {
         let mut choices = Vec::new();
         let (mut prompt, mut completion) = (None, Completion::default());
         let namespace = caller().await;
-        for (index, mut rx) in (0..).zip(self.submit(&req, &namespace)?) {
+        for (index, mut rx) in (0..).zip(self.submit(&req, &namespace).await?) {
             let (mut reasoning, mut content, mut tool_calls) =
                 (String::new(), String::new(), Vec::new());
             let outcome = loop {
@@ -4633,6 +4665,17 @@ mod tests {
     /// with `<|end|>`, as gpt-oss's own template renders one.
     const HARMONY_OPENS: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistantOPENS{% endif %}";
 
+    /// What `llama` queues for `req`.
+    fn submitted(
+        llama: &LlamaCpp,
+        req: &CreateChatCompletionRequest,
+    ) -> std::result::Result<Vec<mpsc::Receiver<Event>>, OpenAIError> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(llama.submit(req, &CacheNamespace::Public))
+    }
+
     /// The markup of a chat that `template` renders, for a vocabulary with the special tokens
     /// `markers`.
     fn markup_of(template: &Template, markers: &[&str]) -> ChatMarkup {
@@ -4658,7 +4701,7 @@ mod tests {
     fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Work>) {
         let (decoder, queued) = DecodeThread::queue_only("gpt-oss");
         let llama = LlamaCpp {
-            markup: markup_of(
+            markup: Arc::new(markup_of(
                 &Either::Left(template.clone()),
                 &[
                     "<|start|>",
@@ -4669,11 +4712,11 @@ mod tests {
                     "<|call|>",
                     "<|constrain|>",
                 ],
-            ),
+            )),
             decoder,
             model_name: "gpt-oss".to_string(),
-            template: Either::Left(template),
-            special: SpecialTokens::default(),
+            template: Arc::new(Either::Left(template)),
+            special: Arc::default(),
             formats: HARMONY_FORMATS,
             reasoning_support: ReasoningSupport::default(),
             content_support: ContentSupport::default(),
@@ -4700,12 +4743,32 @@ mod tests {
             req.extend(fields);
         }
         let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
-        let receivers = llama
-            .submit(&req, &CacheNamespace::Public)
-            .expect("the request is queued");
+        let receivers = submitted(&llama, &req).expect("the request is queued");
         let rx = receivers.into_iter().next().expect("one choice");
         let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
         (llama, prompt.into_text(), sampling, out, rx)
+    }
+
+    /// A long conversation takes a while to render, in which the thread a request came in on
+    /// serves others.
+    #[tokio::test]
+    async fn rendering_a_prompt_leaves_the_thread_to_others() {
+        let (llama, _queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let message = serde_json::json!({ "role": "user", "content": "a < b ".repeat(100) });
+        let req = serde_json::json!({ "model": "gpt-oss", "messages": vec![message; 200] });
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let others = std::cell::Cell::new(false);
+        tokio::join!(
+            async {
+                let queued = llama.submit(&req, &CacheNamespace::Public).await;
+                assert_eq!(queued.expect("the request is queued").len(), 1);
+                assert!(
+                    others.get(),
+                    "nothing else ran before the prompt was rendered"
+                );
+            },
+            async { others.set(true) },
+        );
     }
 
     /// What a Harmony model's `reply` sends when the template's generation prompt goes on from
@@ -5994,7 +6057,7 @@ mod tests {
     {
         let (decoder, queued) = DecodeThread::queue_only("inkling");
         let llama = LlamaCpp {
-            markup: markup_of(
+            markup: Arc::new(markup_of(
                 &Either::Left(template.to_string()),
                 &[
                     "<|message_model|>",
@@ -6006,11 +6069,11 @@ mod tests {
                     "<|end_message|>",
                     "<|content_model_end_sampling|>",
                 ],
-            ),
+            )),
             decoder,
             model_name: "inkling".to_string(),
-            template: Either::Left(template.to_string()),
-            special: SpecialTokens::default(),
+            template: Arc::new(Either::Left(template.to_string())),
+            special: Arc::default(),
             formats: INKLING_FORMATS,
             reasoning_support: ReasoningSupport::default(),
             content_support: ContentSupport::default(),
@@ -6027,7 +6090,7 @@ mod tests {
             req.extend(fields);
         }
         let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
-        let receivers = llama.submit(&req, &CacheNamespace::Public)?;
+        let receivers = submitted(&llama, &req)?;
         let rx = receivers.into_iter().next().expect("one choice");
         let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
         Ok((llama, prompt.into_text(), sampling, out, rx))
