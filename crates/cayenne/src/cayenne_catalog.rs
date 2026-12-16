@@ -5763,6 +5763,46 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        limit: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        self.metastore
+            .query_helper(
+                QueryParams {
+                    sql: r"
+                    SELECT inlined_id, table_id, partition_key, data_ipc, record_count, sequence_number, created_at
+                    FROM cayenne_inlined_data
+                    WHERE table_id = ?1 AND sequence_number > ?2 AND sequence_number <= ?3
+                    ORDER BY sequence_number
+                    LIMIT ?4
+                    ",
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Integer(after_sequence),
+                        MetastoreValue::Integer(through_sequence),
+                        MetastoreValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+                    ],
+                },
+                |row| {
+                    Ok(InlinedData {
+                        inlined_id: row.get_string(0)?,
+                        table_id: row.get_string(1)?,
+                        partition_key: row.get_optional_string(2)?,
+                        data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
+                        record_count: row.get_i64(4)?,
+                        sequence_number: row.get_i64(5)?,
+                        created_at: row.get_string(6)?,
+                    })
+                },
+            )
+            .await
+    }
+
     async fn get_inlined_data_for_partition(
         &self,
         table_id: &str,

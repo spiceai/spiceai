@@ -2515,6 +2515,29 @@ pub trait MetadataCatalog: Send + Sync {
         Ok(all)
     }
 
+    /// The first `limit` inlined data entries of a table whose
+    /// `sequence_number` is above `after_sequence` and at most
+    /// `through_sequence`, ordered by `sequence_number`.
+    ///
+    /// An inline flush that cannot use the decoded inline view reads the corpus
+    /// in these pages, so it never holds every entry's payload at once. The
+    /// default implementation reads the full corpus; implementors override it
+    /// to read only the page.
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        limit: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        let mut all = self.get_inlined_data(table_id).await?;
+        all.retain(|entry| {
+            entry.sequence_number > after_sequence && entry.sequence_number <= through_sequence
+        });
+        all.truncate(limit);
+        Ok(all)
+    }
+
     /// Get inlined data entries for a specific partition of a table.
     async fn get_inlined_data_for_partition(
         &self,

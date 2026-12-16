@@ -623,7 +623,8 @@ fn a_restart_at_each_flush_step_reads_every_row_once_object_native() -> Result<(
 /// The process stops while a flush is at each of its steps, and a new instance
 /// opens the table: every acknowledged row is read exactly once. Before its
 /// commit the flush's file is discarded and the rows are still inline; after
-/// it, the file is the table's and the rows are no longer inline.
+/// it, the file is the table's and the rows are no longer inline. (The new
+/// instance then flushes rows over its caps before it serves.)
 async fn a_restart_at_each_flush_step_reads_every_row_once(
     fixture: common::TestFixture,
 ) -> TestResult {
@@ -659,17 +660,17 @@ async fn a_restart_at_each_flush_step_reads_every_row_once(
         // The process stops here: this instance never takes another step.
         let _ = tokio::time::timeout(Duration::from_millis(50), table.quiesce()).await;
         std::mem::forget(hold);
+        assert_eq!(
+            fixture.catalog.get_inlined_data_count(&table_id).await?,
+            inline_after_restart,
+            "after a restart at {step:?}"
+        );
 
         let reopened = reopen_logs_table(&fixture, &name, Arc::clone(&runtime_env)).await?;
         assert_eq!(
             scan_rows(Arc::clone(&reopened)).await?,
             expected_rows(0..acknowledged),
             "after a restart at {step:?}, every acknowledged row is read once"
-        );
-        assert_eq!(
-            fixture.catalog.get_inlined_data_count(&table_id).await?,
-            inline_after_restart,
-            "after a restart at {step:?}"
         );
         // The table takes writes and flushes again afterwards. The append makes
         // a background flush due; a direct flush runs only once it is done.

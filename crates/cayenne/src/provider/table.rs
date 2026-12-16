@@ -1299,6 +1299,14 @@ pub(crate) const INLINE_FLUSH_MAX_BYTES: i64 = crate::metadata::DEFAULT_INLINE_F
 #[cfg(test)]
 pub(crate) const INLINE_MAX_BUFFER_BYTES: usize = crate::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES;
 
+/// Most bytes of decoded rows one inline flush holds when it reads the inline
+/// corpus from the catalog ([`CayenneTableProvider::capture_inline_flush_slice`]).
+const INLINE_FLUSH_SLICE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// About how many stored bytes of inline entries such a flush reads from the
+/// catalog and decodes at a time.
+const INLINE_FLUSH_PAGE_BYTES: i64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InlineMemtablePressure {
     Rows,
@@ -17122,6 +17130,8 @@ impl CayenneTableProvider {
         // protected sequences, candidates), a fourth when the datalake tier is
         // enabled, one directory listing only when the manifest reads back empty,
         // and one `listing_fence` read acquisition across them.
+        provider.drain_inline_backlog_at_open().await?;
+
         provider.schedule_orphan_dv_sweep();
 
         // Startup replay for the durable retirement record: the files of
@@ -53080,11 +53090,97 @@ impl CayenneTableProvider {
         // where a directory listing finds them, before its catalog change clears
         // the inline rows they hold. So it is admitted before it writes anything,
         // and a provider opened over this one's pins waits for it to end.
+        //
+        // A flush that reads the corpus from the catalog takes a slice of it
+        // ([`Self::capture_inline_flush_slice`]), so this flushes until a flush
+        // finds nothing left to remove.
         let permit = self.admit_write()?;
-        Ok(permit
-            .within(self.flush_inline_corpus(InlineFlushLocking::CallerHolds))
-            .await?
-            .rows)
+        permit
+            .within(async {
+                let mut rows = 0_u64;
+                loop {
+                    let outcome = self
+                        .flush_inline_corpus(InlineFlushLocking::CallerHolds)
+                        .await?;
+                    rows = rows.saturating_add(outcome.rows);
+                    if !outcome.removed {
+                        return Ok(rows);
+                    }
+                }
+            })
+            .await
+    }
+
+    /// Flush the inline corpus of a position-based table this instance writes
+    /// until it is under its flush caps, before the table serves anything.
+    ///
+    /// Retention, scans and the inline flush itself each read the decoded
+    /// inline view, which holds the whole corpus. A corpus left far over its
+    /// caps (a flush that failed for long, then a restart) decodes into many
+    /// times its stored size, more than the process may hold. With no view
+    /// cached at open, each flush takes a bounded slice
+    /// ([`Self::capture_inline_flush_slice`]) and commits it, so a restart
+    /// during the drain keeps what it flushed.
+    async fn drain_inline_backlog_at_open(&self) -> Result<()> {
+        if !self.pk_deletion_strategy.is_position_based() || !self.writes_dataset() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut slices = 0_u64;
+        let mut flushed_rows = 0_u64;
+        loop {
+            let stats = self
+                .catalog
+                .get_inlined_data_stats(&self.table_metadata.table_id)
+                .await?;
+            if inline_memtable_pressure_with_thresholds(
+                stats,
+                self.context.inline_flush_max_rows(),
+                self.context.inline_flush_max_segments(),
+                self.context.inline_flush_max_bytes(),
+            )
+            .is_none()
+            {
+                break;
+            }
+            if slices == 0 {
+                tracing::info!(
+                    table = %self.table_metadata.table_name,
+                    rows = stats.record_count,
+                    stored_bytes = stats.ipc_bytes,
+                    "Flushing the inline rows of {} to files before it serves queries: {} rows ({} MiB stored) are over the inline flush limits",
+                    self.table_metadata.table_name,
+                    stats.record_count,
+                    stats.ipc_bytes / (1024 * 1024),
+                );
+            }
+            let _write_guard = self.write_lock.lock().await;
+            let outcome = self
+                .admit_write()?
+                .within(self.flush_inline_corpus(InlineFlushLocking::CallerHolds))
+                .await?;
+            if !outcome.removed {
+                break;
+            }
+            slices += 1;
+            flushed_rows = flushed_rows.saturating_add(outcome.rows);
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                rows = outcome.rows,
+                "Flushed a slice of the inline rows before serving"
+            );
+        }
+        if slices > 0 {
+            tracing::info!(
+                table = %self.table_metadata.table_name,
+                rows = flushed_rows,
+                slices,
+                "Flushed {flushed_rows} inline rows of {} to files in {:.1}s",
+                self.table_metadata.table_name,
+                started.elapsed().as_secs_f64(),
+            );
+        }
+        Ok(())
     }
 
     /// Flush the inline corpus to a Vortex file.
@@ -53181,50 +53277,9 @@ impl CayenneTableProvider {
         );
         self.wait_for_held_publishes().await?;
         let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
-        // The view built for the current generation, never an older one another
-        // reader stored in the shared slot: the flush removes the entries of
-        // this view, so it must write exactly their rows.
-        let view = self.cached_inlined_view().await?;
-        #[cfg(test)]
-        {
-            let hook = self.test_after_inline_populate_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
-        let mut entry_ids = Vec::with_capacity(view.len());
-        let mut stored_rows = 0_i64;
-        let mut batches = Vec::new();
-        for entry in view.iter() {
-            entry_ids.push(entry.envelope.inlined_id.clone());
-            stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
-            batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
-        }
-        // Inline tombstones hide inline rows only, and the view applied them, so
-        // the ones present now have nothing left to hide once the entries go.
-        // A position-based table writes none.
-        let tombstones = if self.pk_deletion_strategy.is_position_based() {
-            Vec::new()
-        } else {
-            self.catalog
-                .get_inlined_deletes(&self.table_metadata.table_id)
-                .await?
-        };
-        let tombstone_bytes = tombstones.iter().fold(0_i64, |bytes, tombstone| {
-            bytes
-                .saturating_add(i64::try_from(tombstone.delete_ipc.len()).unwrap_or(i64::MAX))
-                .saturating_add(crate::metadata::INLINED_DELETE_ROW_OVERHEAD_BYTES)
-        });
-        let capture = InlineFlushCapture {
-            batches,
-            entry_ids,
-            stored_rows,
-            tombstone_ids: tombstones
-                .into_iter()
-                .map(|tombstone| tombstone.inlined_id)
-                .collect(),
-            tombstone_bytes,
-            structural_epoch,
+        let capture = match self.capture_inline_flush_slice(structural_epoch).await? {
+            Some(capture) => capture,
+            None => self.capture_inline_flush_view(structural_epoch).await?,
         };
         if !capture.batches.is_empty() {
             return Ok(InlineFlushCaptured::Rows(capture));
@@ -53268,6 +53323,185 @@ impl CayenneTableProvider {
         Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome {
             rows: 0,
             removed: true,
+        }))
+    }
+
+    /// The capture of [`Self::capture_inline_flush`] from the decoded inline
+    /// view: every entry readers see, and every inline tombstone.
+    async fn capture_inline_flush_view(&self, structural_epoch: u64) -> Result<InlineFlushCapture> {
+        // The view built for the current generation, never an older one another
+        // reader stored in the shared slot: the flush removes the entries of
+        // this view, so it must write exactly their rows.
+        let view = self.cached_inlined_view().await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_after_inline_populate_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let mut entry_ids = Vec::with_capacity(view.len());
+        let mut stored_rows = 0_i64;
+        let mut batches = Vec::new();
+        for entry in view.iter() {
+            entry_ids.push(entry.envelope.inlined_id.clone());
+            stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
+            batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
+        }
+        // Inline tombstones hide inline rows only, and the view applied them, so
+        // the ones present now have nothing left to hide once the entries go.
+        // A position-based table writes none.
+        let tombstones = if self.pk_deletion_strategy.is_position_based() {
+            Vec::new()
+        } else {
+            self.catalog
+                .get_inlined_deletes(&self.table_metadata.table_id)
+                .await?
+        };
+        let tombstone_bytes = tombstones.iter().fold(0_i64, |bytes, tombstone| {
+            bytes
+                .saturating_add(i64::try_from(tombstone.delete_ipc.len()).unwrap_or(i64::MAX))
+                .saturating_add(crate::metadata::INLINED_DELETE_ROW_OVERHEAD_BYTES)
+        });
+        Ok(InlineFlushCapture {
+            batches,
+            entry_ids,
+            stored_rows,
+            tombstone_ids: tombstones
+                .into_iter()
+                .map(|tombstone| tombstone.inlined_id)
+                .collect(),
+            tombstone_bytes,
+            structural_epoch,
+            _memory: None,
+        })
+    }
+
+    /// The capture of [`Self::capture_inline_flush`] on a position-based table
+    /// whose decoded inline view is not cached: the oldest entries readers see,
+    /// read from the catalog a page at a time, up to
+    /// [`INLINE_FLUSH_SLICE_BYTES`] of decoded rows reserved from the memory
+    /// pool. Building the view instead would decode the whole corpus into
+    /// memory no pool counts, and a corpus that grew while flushes failed is
+    /// many times larger once decoded than as stored. The flush of a slice
+    /// removes exactly its entries, and the pass that ran it flushes again
+    /// while the corpus is over its caps.
+    ///
+    /// `None` when the flush captures the view: on a primary-key table, whose
+    /// tombstones span entries; when the view is cached, so its rows cost
+    /// nothing more to hold; and while a write holds back entries it replaced.
+    async fn capture_inline_flush_slice(
+        &self,
+        structural_epoch: u64,
+    ) -> Result<Option<InlineFlushCapture>> {
+        if !self.pk_deletion_strategy.is_position_based()
+            || self.try_read_inlined_view_cached().is_some()
+            || !self.inlined_entries_awaiting_publish.lock().is_empty()
+        {
+            return Ok(None);
+        }
+        let table_id = &self.table_metadata.table_id;
+        // Captured before the corpus is read, as a rebuild of the view
+        // captures them (`rebuild_inlined_cache_full`): a slice that reaches
+        // the end of the corpus is that view, and is cached as it is.
+        let generation = self.inlined_generation.load(Ordering::Acquire);
+        // Entries above the watermark are not published yet, so readers do
+        // not see them: they stay inline, as they would out of the view.
+        let watermark = self.published_inlined_seq.load(Ordering::Acquire);
+        let tombstone_delta_seq = self.pending_tombstone_deltas.lock().seq;
+        let stats = self.catalog.get_inlined_data_stats(table_id).await?;
+        let entry_bytes = (stats.ipc_bytes / stats.entry_count.max(1)).max(1);
+        let page_entries =
+            usize::try_from((INLINE_FLUSH_PAGE_BYTES / entry_bytes).max(1)).unwrap_or(1);
+        let deletions = self.load_inlined_deletion_maps().await?;
+        let memory = datafusion::execution::memory_pool::MemoryConsumer::new(format!(
+            "cayenne_inline_flush:{}",
+            self.table_metadata.table_name
+        ))
+        .register(&self.context.runtime_env().memory_pool);
+        let mut batches = Vec::new();
+        let mut entry_ids = Vec::new();
+        let mut stored_rows = 0_i64;
+        let mut view = Vec::new();
+        let mut complete = true;
+        let mut after_sequence = i64::MIN;
+        // The sequence number of the last entry taken. The entries of one write
+        // share its sequence number, and a slice takes a write whole.
+        let mut last_taken = None;
+        'pages: loop {
+            let mut page = self
+                .catalog
+                .get_inlined_data_range(table_id, after_sequence, watermark, page_entries)
+                .await?;
+            let Some(last) = page.last().map(|entry| entry.sequence_number) else {
+                break;
+            };
+            if page.len() == page_entries {
+                // The page may end among one write's entries: read that write
+                // whole.
+                page.retain(|entry| entry.sequence_number < last);
+                page.extend(
+                    self.catalog
+                        .get_inlined_data_range(table_id, last.saturating_sub(1), last, usize::MAX)
+                        .await?,
+                );
+            }
+            after_sequence = last;
+            for entry in self
+                .decode_and_filter_inlined_entries(page, deletions.clone())
+                .await?
+            {
+                let bytes =
+                    usize::try_from(arrow_tools::batch_bytes::RetainedBytes::of(&entry.batches))
+                        .unwrap_or(usize::MAX);
+                let sequence = entry.envelope.sequence_number;
+                let fits = memory.size().saturating_add(bytes) <= INLINE_FLUSH_SLICE_BYTES
+                    && memory.try_grow(bytes).is_ok();
+                if !fits {
+                    if last_taken.is_some_and(|taken| taken != sequence) {
+                        complete = false;
+                        break 'pages;
+                    }
+                    // The oldest write, and the rest of a write the slice took
+                    // part of, are flushed whatever they cost, so every flush
+                    // makes progress and leaves whole writes inline.
+                    memory.grow(bytes);
+                }
+                last_taken = Some(sequence);
+                entry_ids.push(entry.envelope.inlined_id.clone());
+                stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
+                batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
+                view.push(entry);
+            }
+        }
+        #[cfg(test)]
+        {
+            let hook = self.test_after_inline_populate_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        // The whole visible corpus fit: keep it as the view readers use, as
+        // a flush that read the view does. Readers then serve these rows until
+        // the flush publishes its file, even if it stops after its commit.
+        if complete {
+            self.inlined_cache
+                .store(Arc::new(Self::assemble_inlined_cache(
+                    generation,
+                    structural_epoch,
+                    watermark,
+                    tombstone_delta_seq,
+                    view,
+                )));
+        }
+        Ok(Some(InlineFlushCapture {
+            batches,
+            entry_ids,
+            stored_rows,
+            tombstone_ids: Vec::new(),
+            tombstone_bytes: 0,
+            structural_epoch,
+            _memory: Some(memory),
         }))
     }
 
@@ -60292,6 +60526,10 @@ struct InlineFlushCapture {
     /// The inline structural epoch at the capture. Every change to the corpus
     /// other than an append advances it.
     structural_epoch: u64,
+    /// The memory pool's reservation for `batches` when the flush decoded them
+    /// itself ([`CayenneTableProvider::capture_inline_flush_slice`]), released
+    /// with the capture.
+    _memory: Option<MemoryReservation>,
 }
 
 impl InlineFlushCapture {
@@ -110262,6 +110500,7 @@ mod tests {
     mod final_key_append_compaction;
     mod grouped_inline_checkpoint;
     mod grouped_write_publish;
+    mod inline_backlog_drain;
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
