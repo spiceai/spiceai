@@ -230,6 +230,16 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
         self.inner.timestamp_at_time_zone_to_sql(input, tz)
     }
 
+    fn timestamp_at_time_zone_to_sql_with_input_type(
+        &self,
+        input: ast::Expr,
+        input_type: Option<&arrow::datatypes::DataType>,
+        tz: &str,
+    ) -> Option<ast::Expr> {
+        self.inner
+            .timestamp_at_time_zone_to_sql_with_input_type(input, input_type, tz)
+    }
+
     fn date32_cast_dtype(&self) -> ast::DataType {
         self.inner.date32_cast_dtype()
     }
@@ -862,5 +872,66 @@ mod tests {
             assert_eq!(sql, literal, "{value:?}");
             assert_eq!(read_with_tokenizer(&SnowflakeDialect, &sql), value);
         }
+    }
+}
+
+#[cfg(test)]
+mod time_zone_hook_forwarding_tests {
+    use arrow::datatypes::DataType;
+
+    use super::*;
+
+    /// An inner dialect that writes a cast of a timezone-aware input to a zoned
+    /// timestamp differently from a cast of a zone-less one.
+    struct ZonedInputDialect;
+
+    impl Dialect for ZonedInputDialect {
+        fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
+            Some('"')
+        }
+
+        fn timestamp_at_time_zone_to_sql_with_input_type(
+            &self,
+            input: ast::Expr,
+            input_type: Option<&DataType>,
+            tz: &str,
+        ) -> Option<ast::Expr> {
+            match input_type {
+                Some(DataType::Timestamp(_, Some(_))) => {
+                    Some(ast::Expr::Identifier(ast::Ident::new("zoned_input")))
+                }
+                _ => self.timestamp_at_time_zone_to_sql(input, tz),
+            }
+        }
+    }
+
+    #[test]
+    fn the_wrapper_passes_the_input_type_to_the_inner_dialects_time_zone_hook() {
+        let wrapper = BackslashEscapedStrings::new(ZonedInputDialect, QuoteEscape::Doubled);
+        let input = ast::Expr::Identifier(ast::Ident::new("ts"));
+        let zoned = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let zone_less = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        assert_eq!(
+            wrapper.timestamp_at_time_zone_to_sql_with_input_type(
+                input.clone(),
+                Some(&zoned),
+                "Asia/Seoul"
+            ),
+            Some(ast::Expr::Identifier(ast::Ident::new("zoned_input"))),
+            "a timezone-aware input reaches the inner dialect's override"
+        );
+        assert_eq!(
+            wrapper.timestamp_at_time_zone_to_sql_with_input_type(
+                input.clone(),
+                Some(&zone_less),
+                "Asia/Seoul"
+            ),
+            ZonedInputDialect.timestamp_at_time_zone_to_sql_with_input_type(
+                input,
+                Some(&zone_less),
+                "Asia/Seoul"
+            ),
+            "a zone-less input is written as the inner dialect writes it"
+        );
     }
 }

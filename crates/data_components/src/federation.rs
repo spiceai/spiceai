@@ -1537,8 +1537,8 @@ mod tests {
     /// Regression test for #17396: unparsing is top-down, and each row limit was
     /// written over the one already on the query, so `LIMIT 3 OFFSET 2` over
     /// `LIMIT 5` came out as `LIMIT 5 OFFSET 2` and returned five rows. Stacked
-    /// limits are merged, and a limit that runs before another clause is refused.
-    /// Guards the fork's row-limit fix (spiceai/datafusion#331).
+    /// limits are merged, and a limit under a sort is read from a derived table.
+    /// Guards the fork's row-limit fixes (spiceai/datafusion#331, #269).
     #[tokio::test]
     async fn stacked_row_limits_return_the_plans_rows() {
         let a: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
@@ -1588,8 +1588,9 @@ mod tests {
             assert_unparsed_sql_returns_the_plans_rows(shape, plan, &tables).await;
         }
 
-        // A sort over a limit runs after it, which one `SELECT` cannot state:
-        // its `ORDER BY` would decide which rows the `LIMIT` keeps.
+        // A sort over a limit runs after it, so the limited rows are read from a
+        // derived table and the outer `ORDER BY` cannot decide which rows the
+        // `LIMIT` keeps.
         let sort_over_limit = sorted()
             .limit(0, Some(3))
             .expect("limit")
@@ -1597,15 +1598,12 @@ mod tests {
             .expect("outer sort")
             .build()
             .expect("build");
-        let error = Unparser::new(&DefaultDialect {})
-            .plan_to_sql(&sort_over_limit)
-            .expect_err("a sort over a limit has no single-SELECT spelling");
-        assert!(
-            error
-                .to_string()
-                .contains("Unparsing a row limit below another row limit or sort"),
-            "refused for another reason: {error}"
-        );
+        assert_unparsed_sql_returns_the_plans_rows(
+            "ORDER BY id DESC over LIMIT 3",
+            &sort_over_limit,
+            &tables,
+        )
+        .await;
     }
 
     /// Regression test for #17399: a join input that projects a filtered scan
@@ -2546,7 +2544,7 @@ mod tests {
             (
                 "limited",
                 read_out(projected().limit(0, Some(5)).expect("limit")),
-                None,
+                Some("derived_limit"),
             ),
             (
                 // The inner ORDER BY sorts by the output, so this arm fails unless the
@@ -2560,7 +2558,7 @@ mod tests {
                         .limit(0, Some(3))
                         .expect("limit"),
                 ),
-                None,
+                Some("derived_limit"),
             ),
             (
                 "distinct",
