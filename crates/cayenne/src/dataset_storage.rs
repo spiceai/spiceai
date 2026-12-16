@@ -620,10 +620,10 @@ pub(crate) async fn delete_in_batches(
 /// until the abort it starts then ends ([`GatedUpload`]); a PUT, while its
 /// caller awaits it. A caller that drops a PUT before it returns gives up the
 /// write: a local directory may still finish it, and the sweep may abort its
-/// stage once it is older than the floor. A write completes its uploads only when it publishes them, after
-/// the sink has closed every file, so a long write keeps uploads open, and
-/// unnamed by any record of its files, for its whole duration. The orphan
-/// sweep never aborts an upload of a key open here.
+/// stage once it is older than the floor. A write completes its uploads only
+/// when it publishes them, after the sink has closed every file, so a long
+/// write keeps uploads open, and unnamed by any record of its files, for its
+/// whole duration. The orphan sweep never aborts an upload of a key open here.
 #[derive(Debug, Default)]
 pub struct OpenUploads {
     keys: parking_lot::Mutex<HashMap<String, usize>>,
@@ -714,6 +714,14 @@ impl Drop for UploadInProcess {
 /// complete: a write that is still running when this is called keeps its
 /// uploads, and the wait ends when they complete, at the bound, or when the
 /// write stops.
+///
+/// The count is the process's, not one runtime's: a process that runs several
+/// runtimes waits for the uploads of all of them. It counts handles and the
+/// aborts they start, so `0` does not prove every abort reached the store: an
+/// abort spawned on a runtime that is itself shutting down never runs, and a
+/// part still in flight when an abort lands can still be stored (S3 documents
+/// both outcomes for an abort that races a part). The sweep aborts what those
+/// leave once it is older than the floor.
 pub async fn wait_for_open_uploads(within: std::time::Duration) -> usize {
     let mut open = UPLOADS_IN_PROCESS.subscribe();
     let _ = tokio::time::timeout(within, open.wait_for(|open| *open == 0)).await;
