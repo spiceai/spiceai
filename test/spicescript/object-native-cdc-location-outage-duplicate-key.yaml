@@ -1,9 +1,8 @@
-# Known failing (#17341): after a 60 s state-location outage while a change is
-# being stored, a PostgreSQL CDC dataset keeps two rows for the updated key (the
-# versions before and after the update), stored in the location: they survive
-# a restart, and the instance that takes over serves them too.
-# With one instance every run has reproduced it; with two, most runs have, so
-# the ledger lets that variant pass.
+# Regression test for #17341: after a 60 s state-location outage while a
+# change is being stored, a PostgreSQL CDC dataset kept two rows for the
+# updated key (the versions before and after the update), stored in the
+# location, so they survived a restart and the instance that took over served
+# them too.
 name: object-native-cdc-location-outage-duplicate-key
 duration: 394s
 description: >
@@ -125,14 +124,14 @@ steps:
 
   # Once the location answers, every instance serves the source's rows again.
   # The rows beyond one per key: 0 in the source. A count, not the row
-  # total, so the known failure records the same answer whatever the
-  # changes above add up to.
+  # total, so a failure shows the same answer whatever the changes above add
+  # up to.
   - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders
     comparison: exact
     eventually: 180s
-  # Every key the source holds, and no other: a key lost besides the extra
-  # row fails here rather than hiding behind the known failure. Not `SELECT
-  # DISTINCT id`: on the duplicated key it returns both rows.
+  # Every key the source holds, and no other: a lost key fails here on its
+  # own, apart from any extra row. Not `SELECT DISTINCT id`: on a duplicated
+  # key it returns both rows.
   - query: SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY id) AS copy FROM orders) WHERE copy = 1 ORDER BY id
     comparison: exact
     eventually: 30s
@@ -143,13 +142,13 @@ steps:
   - query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status
     expect: { rows: [] }
     expect-empty: true
-  # Every key with one row holds the source's values; this passes, so a wrong
-  # value fails here rather than hiding behind the known failure.
+  # Every key with one row holds the source's values, so a wrong value fails
+  # here on its own, apart from any extra row.
   - query: SELECT o.id, o.amount, o.status FROM orders o JOIN (SELECT id FROM orders GROUP BY id HAVING count(*) = 1) single ON o.id = single.id EXCEPT ALL SELECT id, amount, status FROM orders_source
     expect: { rows: [] }
     expect-empty: true
-  # Of a key's rows, the source's version is one; the known failure keeps one
-  # more, which this does not check.
+  # Of a key's rows, the source's version is one; an extra row is the checks
+  # above.
   - query: SELECT count(*) AS keys_without_source_version FROM (SELECT id FROM orders GROUP BY id EXCEPT SELECT o.id FROM orders o JOIN orders_source s ON o.id = s.id AND o.amount = s.amount AND o.status = s.status)
     expect: { rows: [['0']] }
 
@@ -167,12 +166,12 @@ steps:
   - query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status
     expect: { rows: [] }
     expect-empty: true
-  # Every key with one row holds the source's values; this passes, so a wrong
-  # value fails here rather than hiding behind the known failure.
+  # Every key with one row holds the source's values, so a wrong value fails
+  # here on its own, apart from any extra row.
   - query: SELECT o.id, o.amount, o.status FROM orders o JOIN (SELECT id FROM orders GROUP BY id HAVING count(*) = 1) single ON o.id = single.id EXCEPT ALL SELECT id, amount, status FROM orders_source
     expect: { rows: [] }
     expect-empty: true
-  # Of a key's rows, the source's version is one; the known failure keeps one
-  # more, which this does not check.
+  # Of a key's rows, the source's version is one; an extra row is the checks
+  # above.
   - query: SELECT count(*) AS keys_without_source_version FROM (SELECT id FROM orders GROUP BY id EXCEPT SELECT o.id FROM orders o JOIN orders_source s ON o.id = s.id AND o.amount = s.amount AND o.status = s.status)
     expect: { rows: [['0']] }

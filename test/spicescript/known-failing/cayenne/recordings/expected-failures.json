@@ -1205,170 +1205,6 @@
       "group": "cayenne"
     }
   ],
-  "object-native-cdc-location-outage-duplicate-key": [
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=one]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=one]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 45530, actual: 45531 }",
-      "pattern": "answer differs from the expected one: RowCountMismatch \\{ expected: [0-9]+, actual: [0-9]+ \\}",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=one]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 2 rows from Spice and 0 expected",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=one]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=one]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders ORDER BY id #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 45530, actual: 45531 }",
-      "pattern": "answer differs from the expected one: RowCountMismatch \\{ expected: [0-9]+, actual: [0-9]+ \\}",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=one]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 2 rows from Spice and 0 expected",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 45530, actual: 45531 }",
-      "pattern": "answer differs from the expected one: RowCountMismatch \\{ expected: [0-9]+, actual: [0-9]+ \\}",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "b",
-      "key": "query: SELECT id, amount, status FROM orders ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 45530, actual: 45531 }",
-      "pattern": "answer differs from the expected one: RowCountMismatch \\{ expected: [0-9]+, actual: [0-9]+ \\}",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 2 rows from Spice and 0 expected",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "b",
-      "key": "query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 2 rows from Spice and 0 expected",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders ORDER BY id #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 45530, actual: 45531 }",
-      "pattern": "answer differs from the expected one: RowCountMismatch \\{ expected: [0-9]+, actual: [0-9]+ \\}",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "b",
-      "key": "query: SELECT id, amount, status FROM orders ORDER BY id #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 45530, actual: 45531 }",
-      "pattern": "answer differs from the expected one: RowCountMismatch \\{ expected: [0-9]+, actual: [0-9]+ \\}",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "a",
-      "key": "query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 2 rows from Spice and 0 expected",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-location-outage-duplicate-key[instances=two]",
-      "who": "b",
-      "key": "query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 2 rows from Spice and 0 expected",
-      "group": "cayenne",
-      "may-pass": true
-    }
-  ],
   "object-native-rolling-add-dataset": [
     {
       "run": "object-native-rolling-add-dataset",
@@ -1414,28 +1250,6 @@
       "group": "cayenne"
     }
   ],
-  "object-native-replica-cdc-update-duplicate": [
-    {
-      "run": "object-native-replica-cdc-update-duplicate",
-      "who": "a",
-      "key": "stop-background: {\"id\":\"lines-served\",\"known\":\"^invariant broken: keys_seen_twice = Some\\\\(.pair [0-9]+( pair [0-9]+)*.\\\\), expected Some\\\\(.none.\\\\)$\"}",
-      "kind": "other",
-      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some(\"pair 336401 pair 336402 pair 336403 pair 336404 pair 336405 pair 336406 pair 336407 pair 336408 pair 336409\"), expected Some(\"none\")",
-      "pattern": "iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some\\(.pair [0-9]+",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-replica-cdc-update-duplicate",
-      "who": "b",
-      "key": "stop-background: {\"id\":\"orders-served\",\"known\":\"^invariant broken: keys_seen_twice = Some\\\\(.pair [0-9]+( pair [0-9]+)*.\\\\), expected Some\\\\(.none.\\\\)$\"}",
-      "kind": "other",
-      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some(\"pair 21182\"), expected Some(\"none\")",
-      "pattern": "iterations failed with the known failure; first: invariant broken: keys_seen_twice = Some\\(.pair [0-9]+",
-      "group": "cayenne",
-      "may-pass": true
-    }
-  ],
   "object-native-cdc-short-outage-stops-changes": [
     {
       "run": "object-native-cdc-short-outage-stops-changes",
@@ -1460,26 +1274,6 @@
     {
       "run": "object-native-cdc-short-outage-stops-changes",
       "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"extra_rows\", row_number: 1, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9]\\\\\"\"",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"1\\\"\" }",
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"extra_rows\", row_number: 1, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9]\\\\\"\"",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
       "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
@@ -1492,26 +1286,6 @@
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows_after_restart FROM orders",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows_after_restart\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"2\\\"\" }",
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"extra_rows_after_restart\", row_number: 1, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9]\\\\\"\"",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS extra_rows_after_restart FROM lines",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"extra_rows_after_restart\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"2\\\"\" }",
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"extra_rows_after_restart\", row_number: 1, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9]\\\\\"\"",
-      "group": "cayenne",
-      "may-pass": true
     }
   ]
 }

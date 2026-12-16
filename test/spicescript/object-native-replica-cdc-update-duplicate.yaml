@@ -1,14 +1,9 @@
-# Known failing: while PostgreSQL CDC updates rows of an object-native dataset,
-# a query on an instance that does not write the dataset (a replica) sometimes
-# returns two rows for one key: the row before the update and the row after
-# it, a few hundred milliseconds after the source commits. Reads on the
-# instance that writes the dataset never have, nor has a single instance of
-# plain Cayenne under the same changes. Every answer after the changes stop
-# matches the source. #17121 (fixed by #17296) was the same symptom after a SQL
-# UPDATE on the writer; this is the CDC path, #17510.
-# Not every run reproduces it, so the ledger lets each replica's read check
-# pass. That check fails for the ledger only when every error it saw was such a
-# pair; the writer's reads and the final comparisons have no ledger entry.
+# Regression test for #17510: while PostgreSQL CDC updated rows of an
+# object-native dataset, a query on an instance that does not write the
+# dataset (a replica) sometimes returned two rows for one key: the row before
+# the update and the row after it, a few hundred milliseconds after the source
+# committed. #17121 (fixed by #17296) was the same symptom after a SQL UPDATE
+# on the writer; this is the CDC path.
 name: object-native-replica-cdc-update-duplicate
 duration: 357s
 description: >
@@ -114,7 +109,7 @@ steps:
     only: a
   - start: {}
     only: b
-  # The handover takes about 40 s; known-failing runs cap each wait at 30 s.
+  # The handover takes about 40 s.
   - sleep: 30s
   - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }
     eventually: 120s
@@ -130,8 +125,7 @@ steps:
   # that differ only in the column the update sets, one before the update and
   # one after it, with every other column equal and not NULL, and `other <key> ...` for anything else. Reads of the dataset
   # an instance writes must list nothing. Reads of the dataset it serves as a
-  # replica may list pairs, the known defect, which fails the step once for the
-  # ledger; anything else, `other` included, fails as itself.
+  # replica must list nothing too; a `pair` is #17510.
   - background:
       id: orders-written
       query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND customer_rows = 2 AND line_counts = 1 AND line_count_rows = 2 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(o_c_id) AS customer_rows, count(DISTINCT o_ol_cnt) AS line_counts, count(o_ol_cnt) AS line_count_rows FROM orders GROUP BY o_id HAVING count(*) > 1)"
@@ -163,9 +157,9 @@ steps:
     only: a
   - stop-background: { id: lines-written }
     only: b
-  - stop-background: { id: lines-served, known: '^invariant broken: keys_seen_twice = Some\(.pair [0-9]+( pair [0-9]+)*.\), expected Some\(.none.\)$' }
+  - stop-background: lines-served
     only: a
-  - stop-background: { id: orders-served, known: '^invariant broken: keys_seen_twice = Some\(.pair [0-9]+( pair [0-9]+)*.\), expected Some\(.none.\)$' }
+  - stop-background: orders-served
     only: b
   # The datasets were written by the same instances throughout.
   - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }

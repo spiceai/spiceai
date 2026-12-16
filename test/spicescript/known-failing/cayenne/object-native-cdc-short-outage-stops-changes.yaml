@@ -2,19 +2,17 @@
 # while a PostgreSQL CDC change is being stored, the write fails, the dataset
 # leaves the replication slot, and it doesn't rejoin: the instance renews its
 # writer lease and keeps serving the dataset, but applies no later change from
-# the source until spiced restarts. The outage often also leaves a key with
-# two rows (#17341), and rarely loses loaded keys the source still holds
-# until a restart (#17520). After a 60 s outage the dataset does rejoin
-# (object-native-cdc-location-outage-duplicate-key.yaml).
+# the source until spiced restarts. The outage rarely also loses loaded keys
+# the source still holds until a restart (#17520). After a 60 s outage the
+# dataset does rejoin (object-native-cdc-location-outage-duplicate-key.yaml).
 #
 # Every key is updated at most once (37 and 41 are coprime with the table
 # sizes, and the run is far shorter than either), so each row has at most two
 # legal versions, which the source's final row determines. The checks of those
 # versions and of gaps have no ledger entry: while the changes are stuck, only
 # rows the source has not yet delivered may differ. The ledger lets the
-# timing-dependent checks pass, and bounds what they may show: at most 1,000
-# lost loaded keys (#17520) and at most 9 extra rows (#17341), before and
-# after the restart.
+# timing-dependent loaded-key checks pass, and bounds what they may show: at
+# most 1,000 lost loaded keys (#17520).
 name: object-native-cdc-short-outage-stops-changes
 duration: 189s
 description: >
@@ -152,8 +150,7 @@ steps:
   - query: SELECT count(DISTINCT id) = max(id) - 100000 AS no_gap FROM lines WHERE id > 100000
     expect: { rows: [[true]] }
     eventually: 30s
-  # One row per key. These usually fail too, as in #17341: the outage leaves
-  # a key with two rows. Not every run, so their ledger entries may pass.
+  # One row per key (#17341 left a key with two rows).
   - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders
     expect: { rows: [[0]] }
     eventually: 30s
@@ -161,8 +158,7 @@ steps:
     expect: { rows: [[0]] }
     eventually: 30s
   # Every source row is there. These fail: no change after the first failed
-  # write is applied. A duplicated key doesn't affect them, so they pass once
-  # the changes resume. With the checks above, they amount to holding exactly
+  # write is applied. With the checks above, they amount to holding exactly
   # the source's rows.
   - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)
     expect: { rows: [[true]] }
@@ -172,8 +168,8 @@ steps:
     eventually: 60s
 
   # A restart applies every change the source holds: no source row is
-  # missing (including keys #17520 lost), and every row is still legal. Each
-  # key has one row; the duplicates #17341 leaves survive the restart.
+  # missing (including keys #17520 lost), every row is still legal, and each
+  # key has one row.
   - stop: {}
   - start: {}
   - query: >-
