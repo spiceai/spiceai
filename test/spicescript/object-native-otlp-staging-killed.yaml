@@ -1,0 +1,172 @@
+name: object-native-otlp-staging-killed
+duration: 72s
+tags: []
+description: >
+  As object-native-otlp-staging.yaml: A writes an OTLP logs dataset, and B
+  and C store the exports they take through staged batches sent to A
+  (`runtime.params.cayenne_vnext: enabled`; each lane keeps several batches
+  in flight).
+  `kill: publisher`: A is killed (SIGKILL) while B and C take exports;
+  their batches wait, are sent again until another instance takes writing
+  over, and every export is acknowledged once its batch, and every batch
+  before it in its slice, commits there: each instance then reads
+  exactly the acknowledged records, each once. `kill: stager`: with A dead,
+  B takes an export, whose batch can commit nowhere yet, and B is killed
+  too: every record B acknowledged is stored once C takes over, and none
+  twice.
+
+matrix:
+  kill: [publisher, stager]
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  a: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  b: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  c: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-staging-killed
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: sink:otel_logs
+      name: otel_logs
+      params: { otlp_logs: all }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first export opens the dataset, so A writes it.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['10']] }
+    eventually: 60s
+    only: [b, c]
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: [b, c]
+
+  # kill: publisher. B and C each send 600 exports of 20 records, 4 at a
+  # time; A is killed 2 s in. Every export must still be acknowledged.
+  - background: { id: load, otlp-logs: { exports: 600, records: 20 }, concurrency: 4 }
+    when: { kill: publisher }
+    only: [b, c]
+  - sleep: 2s
+    when: { kill: publisher }
+    only: a
+  - kill-spiced: {}
+    when: { kill: publisher }
+    only: a
+  - stop-background: load
+    when: { kill: publisher }
+    only: [b, c]
+  # Their batches were in flight when A died: each was sent again until
+  # another instance wrote the dataset.
+  - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' again until its outcome is known" }
+    when: { kill: publisher }
+    only: [b, c]
+  - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
+    when: { kill: publisher }
+    only: b
+  - &publisher_rows
+    query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['24010', '24010']] }
+    eventually: 60s
+    when: { kill: publisher }
+    only: [b, c]
+  - &publisher_by_load
+    query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '1']
+        - ['b', 'load', '12000', '600']
+        - ['c', 'load', '12000', '600']
+    when: { kill: publisher }
+    only: [b, c]
+  # A, restarted, reads the same records.
+  - start: {}
+    when: { kill: publisher }
+    only: a
+  - <<: *publisher_rows
+    only: a
+  - <<: *publisher_by_load
+    only: a
+
+  # kill: stager. With A dead and its lease not yet lapsed, no instance
+  # can commit B's batch: B's export waits, and B is killed while it does.
+  - kill-spiced: {}
+    when: { kill: stager }
+    only: a
+  - sleep: 2s
+    when: { kill: stager }
+    only: b
+  - background: { id: probe, otlp-logs: { exports: 1, records: 10 } }
+    when: { kill: stager }
+    only: b
+  - sleep: 3s
+    when: { kill: stager }
+    only: b
+  - kill-spiced: {}
+    when: { kill: stager }
+    only: b
+  # The export's answer, if any, came before B died.
+  - stop-background: { id: probe, allow: ['export 1 got no answer', 'connection lost'] }
+    when: { kill: stager }
+    only: b
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.c.id}' } }
+    eventually: 90s
+    when: { kill: stager }
+    only: c
+  - start: {}
+    when: { kill: stager }
+    only: [a, b]
+  # Every record B acknowledged is stored (none, unless B answered the
+  # export before its batch committed), and no record twice.
+  - query: >
+      SELECT count(*) = ${captured.probe_acked_records} AS acknowledged_stored FROM otel_logs
+      WHERE split_part(body, '/', 1) = 'b' AND split_part(body, '/', 2) = 'probe'
+        AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.probe_acked_exports})
+    expect: { rows: [['true']] }
+    eventually: 60s
+    when: { kill: stager }
+    only: b
+  - query: SELECT count(*) = count(DISTINCT body) AS each_once, count(*) >= 10 AS first_kept FROM otel_logs
+    expect: { rows: [['true', 'true']] }
+    eventually: 60s
+    when: { kill: stager }

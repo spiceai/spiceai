@@ -398,6 +398,11 @@ impl Service {
                 return StoreOutcome::Failed;
             }
         };
+        let df = self
+            .runtime
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|runtime| runtime.datafusion());
         let mut failed = false;
         for batch in batches {
             let batch = match batch {
@@ -408,6 +413,32 @@ impl Service {
                 }
             };
             for table in &tables {
+                // This instance takes no write to a dataset another instance writes, so
+                // the rows go to that instance. Building the dataset here first tells
+                // which instance that is.
+                if let Some(df) = df.as_ref()
+                    && df
+                        .ensure_sink_dataset(table.clone(), batch.schema())
+                        .await
+                        .is_ok()
+                    && let Some(writer) =
+                        crate::staged_ingest::writer_elsewhere(df, &table.to_string())
+                {
+                    match crate::staged_ingest::append_at(df, &table.to_string(), &writer, &batch)
+                        .await
+                    {
+                        Ok(rows) => tracing::debug!(
+                            "OpenTelemetry export: instance '{writer}' stored {rows} data point(s) in metrics store dataset '{table}', which it writes"
+                        ),
+                        Err(cause) => {
+                            tracing::warn!(
+                                "Failed to store OpenTelemetry metrics in metrics store dataset '{table}' through instance '{writer}', which writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
+                            );
+                            failed = true;
+                        }
+                    }
+                    continue;
+                }
                 if let Err(e) = self
                     .datafusion
                     .write_data(

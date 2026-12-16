@@ -218,6 +218,12 @@ impl NdvSketches {
         self.columns.entry(column_index).or_default()
     }
 
+    /// The sketch for `column_index`, if there is one.
+    #[must_use]
+    pub fn get(&self, column_index: u32) -> Option<&HyperLogLog> {
+        self.columns.get(&column_index)
+    }
+
     /// The estimated distinct count for `column_index`, if a sketch exists and is
     /// non-empty.
     #[must_use]
