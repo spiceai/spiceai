@@ -424,8 +424,6 @@ pub(crate) enum ViewStart {
     ExistingAcceleration,
     /// Reopen the acceleration while the registered view continues serving queries.
     WriterChanged,
-    /// Load after unregistering the old view and initializing its deferred recreate.
-    WriterRecreate,
     /// Build its plan first: its existing acceleration was built from another
     /// definition.
     Definition,
@@ -436,6 +434,19 @@ pub(crate) fn view_reopen_warning(name: &TableReference, cause: impl std::fmt::D
         "Failed to reopen accelerated view '{name}' after its writer changed, so this instance continues serving its existing rows, which may be stale, and refuses refreshes until the view reopens. Spice retries every {} seconds. Cause: {cause}. See https://spiceai.org/docs/components/data-accelerators/cayenne",
         crate::datafusion::WRITER_ROLE_RELOAD_RETRY.as_secs(),
     )
+}
+
+pub(crate) fn report_view_reopen_failure(
+    status: &RuntimeStatus,
+    name: &TableReference,
+    cause: impl std::fmt::Display,
+) {
+    let message = view_reopen_warning(name, cause);
+    tracing::warn!("{message}");
+    status.update_view(
+        name,
+        crate::status::ComponentStatus::error_with_message(message),
+    );
 }
 
 /// The source of an accelerated view registered from its existing acceleration
