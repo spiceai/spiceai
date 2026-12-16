@@ -9,48 +9,6 @@
       "group": "otlp"
     }
   ],
-  "otlp-json-invalid-numbers": [
-    {
-      "run": "otlp-json-invalid-numbers",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_text\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000001\\\",\\\"asInt\\\":\\\"abc\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
-      "kind": "status",
-      "signature": "status 200, expected 400",
-      "group": "otlp"
-    },
-    {
-      "run": "otlp-json-invalid-numbers",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_float_text\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000002\\\",\\\"asInt\\\":\\\"1.5\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
-      "kind": "status",
-      "signature": "status 200, expected 400",
-      "group": "otlp"
-    },
-    {
-      "run": "otlp-json-invalid-numbers",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_overflow\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000003\\\",\\\"asInt\\\":\\\"9223372036854775808\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
-      "kind": "status",
-      "signature": "status 200, expected 400",
-      "group": "otlp"
-    },
-    {
-      "run": "otlp-json-invalid-numbers",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_double\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000004\\\",\\\"asDouble\\\":\\\"x\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
-      "kind": "status",
-      "signature": "status 200, expected 400",
-      "group": "otlp"
-    },
-    {
-      "run": "otlp-json-invalid-numbers",
-      "who": "default",
-      "key": "query: SELECT count(*) AS n FROM otel_metrics WHERE value_int IS NULL AND value_double IS NULL",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"4\\\"\" }",
-      "group": "otlp"
-    }
-  ],
   "otlp-json-special-doubles": [
     {
       "run": "otlp-json-special-doubles",

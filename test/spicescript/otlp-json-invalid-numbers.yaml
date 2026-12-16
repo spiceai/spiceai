@@ -1,7 +1,7 @@
-# Known failing: a number in OTLP/JSON that is not a valid value of its field
-# (`asInt` "abc", "1.5" or 9223372036854775808, `asDouble` "x") is accepted with
-# a 200 answer and stored as a data point with no value (both value columns
-# NULL), so the sender is told its data arrived and the store holds nothing.
+# A number in OTLP/JSON that is not a valid value of its field (`asInt` "abc",
+# "1.5" or 9223372036854775808, `asDouble` "x") fails the request with a 400
+# and stores no data point, so the sender never believes it stored a value
+# that the store holds as NULL.
 name: otlp-json-invalid-numbers
 duration: 12s
 description: >

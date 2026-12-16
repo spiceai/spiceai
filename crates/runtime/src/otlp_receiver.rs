@@ -386,10 +386,98 @@ pub const MAX_JSON_VALUES: usize = 4 * 1024 * 1024;
 
 /// Decodes an OTLP JSON metrics export.
 pub fn decode_json(body: &[u8]) -> Result<ExportMetricsServiceRequest, String> {
+    check_metric_numbers(body)?;
     decode_json_as::<
         opentelemetry_proto_json::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
         _,
     >(body)
+}
+
+/// Rejects a metrics body with a data point or exemplar whose `asInt` or `asDouble` is not a valid
+/// number. The `opentelemetry-proto` JSON mapping flattens the value `oneof` into an `Option`, so
+/// serde swallows such an error and the point would be stored with no value.
+fn check_metric_numbers(body: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<NumberCheck>(body)
+        .map(|_| ())
+        .map_err(|e| format!("Invalid OTLP JSON body: {e}"))
+}
+
+/// An `asInt` value: a JSON integer, or a string holding one, that fits `i64`.
+struct JsonInt64;
+
+impl<'de> serde::Deserialize<'de> for JsonInt64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntVisitor;
+
+        impl serde::de::Visitor<'_> for IntVisitor {
+            type Value = JsonInt64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an `asInt` that is an i64 integer or a string holding one")
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<JsonInt64, E> {
+                Ok(JsonInt64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<JsonInt64, E> {
+                i64::try_from(value)
+                    .map(|_| JsonInt64)
+                    .map_err(|_| E::custom(format!("`asInt` {value} is out of range for i64")))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<JsonInt64, E> {
+                value
+                    .parse::<i64>()
+                    .map(|_| JsonInt64)
+                    .map_err(|e| E::custom(format!("`asInt` {value:?} is not an i64: {e}")))
+            }
+        }
+
+        deserializer.deserialize_any(IntVisitor)
+    }
+}
+
+/// The number fields of a data point or exemplar. Other fields are ignored.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NumberFields {
+    as_int: Option<JsonInt64>,
+    as_double: Option<f64>,
+    exemplars: Option<Vec<NumberFields>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PointList {
+    data_points: Option<Vec<NumberFields>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricNumbers {
+    gauge: Option<PointList>,
+    sum: Option<PointList>,
+    histogram: Option<PointList>,
+    exponential_histogram: Option<PointList>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeNumbers {
+    metrics: Option<Vec<MetricNumbers>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceNumbers {
+    scope_metrics: Option<Vec<ScopeNumbers>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NumberCheck {
+    resource_metrics: Option<Vec<ResourceNumbers>>,
 }
 
 /// Decodes an OTLP JSON export with its `opentelemetry-proto` 0.33.1 JSON mapping `J`, then
@@ -897,6 +985,35 @@ mod tests {
             Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(42))
         );
         assert_eq!(point.attributes[0].key, "route");
+    }
+
+    #[test]
+    fn invalid_metric_numbers_are_rejected() {
+        let body = |point: &str| {
+            format!(
+                r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"m","gauge":{{"dataPoints":[{point}]}}}}]}}]}}]}}"#
+            )
+        };
+        for point in [
+            r#"{"asInt":"abc"}"#,
+            r#"{"asInt":"1.5"}"#,
+            r#"{"asInt":"9223372036854775808"}"#,
+            r#"{"asInt":9223372036854775808}"#,
+            r#"{"asDouble":"x"}"#,
+            r#"{"asInt":"1","exemplars":[{"asInt":"abc"}]}"#,
+        ] {
+            let error = decode_json(body(point).as_bytes()).expect_err(point);
+            assert!(error.starts_with("Invalid OTLP JSON body"), "{error}");
+        }
+        for point in [
+            r#"{"asInt":"-9223372036854775808"}"#,
+            r#"{"asInt":5}"#,
+            r#"{"asDouble":1.5}"#,
+            r#"{"asDouble":2}"#,
+            r#"{}"#,
+        ] {
+            decode_json(body(point).as_bytes()).expect(point);
+        }
     }
 
     #[test]
