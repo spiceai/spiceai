@@ -385,8 +385,10 @@ The holder of a slot's unit also holds each member's own `leases/writer.json`,
 all or none, so instances that disagree on the grouping never both write one
 dataset: the one that finds a member's own lease held elsewhere releases its own
 and writes none of the unit (model: `write-units-grouping`).
-An instance asks for a unit by writing `<lease>-request.json` beside it, and the
-holder hands it over at a commit boundary, naming the requester in the lease.
+An instance asks for a unit by writing `<lease>-request.json` beside it, naming
+the holder it asks; only that holder answers, so a unit that moved since the
+requester read its holder stays put. The holder hands it over at a commit
+boundary, naming the requester in the lease.
 Every older writer's CAS is conditioned on an earlier version and fails; on
 re-reading the head, the generation tells it to stop. Nothing about ownership is
 checked at replay, and the old writer's unacknowledged buffer is discarded.

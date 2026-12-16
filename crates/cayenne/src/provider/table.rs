@@ -1987,7 +1987,9 @@ pub(crate) const SEQ_RESERVE_BLOCK: i64 = 1024;
 /// The refill durably bumps `persisted_hi` (an fsynced `UPDATE … RETURNING`)
 /// BEFORE advancing `next` past the newly reserved range, so a crash/restart
 /// reseeds from a DB high-water that is `>=` every value ever handed out and
-/// therefore never reissues one. See `reserve_sequences_local`.
+/// therefore never reissues one. See `reserve_sequences_local`. Reloading the
+/// inline visibility watermark from the catalog also raises `persisted_hi` to
+/// at least the catalog's sequence and `next` above it ([`Self::skip_past`]).
 pub(crate) struct SeqAllocator {
     /// Next sequence number to hand out.
     next: i64,
@@ -1996,6 +1998,15 @@ pub(crate) struct SeqAllocator {
     /// Whether this table may write: bound when it opened, so a table seeded
     /// before another instance wrote the dataset refuses until it reopens.
     writes: crate::catalog::DataWriteGate,
+}
+
+impl SeqAllocator {
+    /// Hand out only sequences above `sequence`, the catalog's sequence for
+    /// the table, as opening the table at that sequence does.
+    fn skip_past(&mut self, sequence: i64) {
+        self.persisted_hi = self.persisted_hi.max(sequence);
+        self.next = self.next.max(sequence.saturating_add(1));
+    }
 }
 
 /// Reserve `count` (>= 1) consecutive sequence numbers from a shared in-memory
@@ -2917,6 +2928,9 @@ struct CachedSnapshotListing {
     /// Captured file set these statistics enrich, when built for a scan view.
     /// A query may reuse the enrichment only for that same immutable file set.
     source_files: Option<Arc<Vec<PartitionedFile>>>,
+    /// The tag index of `files` for a table with a partition key, built by the
+    /// first scan that prunes by the key.
+    tagged: std::sync::OnceLock<super::partition_key::TaggedListing>,
 }
 
 impl ScanViewCache {
@@ -44477,6 +44491,12 @@ impl CayenneTableProvider {
             .get_sequence_number(table_id)
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // `sequence` is the top of the last block a writer reserved, not the
+        // last sequence it published. Seed this table's allocator past it, as
+        // opening the table does, so a write it makes once its writer lease is
+        // renewed publishes above the watermark set below. Only a block refill
+        // holds the allocator across an await.
+        self.seq_allocator.lock().await.skip_past(sequence);
         // Drop the materialized inline view first: invalidating also zeroes the
         // counters, which are then set to what the catalog holds, and the
         // structural bump publishes them to the next scan.
@@ -56467,6 +56487,25 @@ impl CayenneTableProvider {
             .collect()
     }
 
+    /// The positions of the files of `files` whose partition keys `filter`
+    /// allows, and the number it excludes. Uses the tag index of the cached
+    /// listing when `files` is that listing, building it on first use.
+    fn files_with_allowed_keys(
+        &self,
+        files: &Arc<Vec<PartitionedFile>>,
+        filter: &super::partition_key::TagFilter,
+    ) -> (Vec<usize>, usize) {
+        if let Some(cached) = self.cached_snapshot_listing.load_full()
+            && Arc::ptr_eq(&cached.files, files)
+        {
+            return cached
+                .tagged
+                .get_or_init(|| super::partition_key::TaggedListing::new(files))
+                .candidates(filter);
+        }
+        super::partition_key::TaggedListing::new(files).candidates(filter)
+    }
+
     async fn list_files_for_snapshot_scan(
         &self,
         request: &SnapshotScanListingRequest<'_>,
@@ -56511,23 +56550,27 @@ impl CayenneTableProvider {
             .partition_key
             .as_ref()
             .and_then(|key| key.tag_filter(request.data_filters));
-        let mut kept = Vec::new();
-        for part_file in unpruned.iter() {
-            if let Some(tag_filter) = tag_filter.as_ref()
-                && part_file
-                    .extensions
-                    .get::<super::partition_key::FilePartitionTags>()
-                    .is_some_and(|tags| tag_filter.excludes(&tags.0))
-            {
-                // Not counted by `track_scan_files`, whose counters measure the
-                // footer-statistics pruning of the files the key leaves.
+        // A file the key excludes is skipped without being visited, so the
+        // listing's other keys cost a scan nothing. Not counted by
+        // `track_scan_files`, whose counters measure the footer-statistics
+        // pruning of the files the key leaves.
+        let candidates = tag_filter.as_ref().map(|tag_filter| {
+            let (candidates, excluded) = self.files_with_allowed_keys(&unpruned, tag_filter);
+            if excluded > 0 {
                 tracing::debug!(
                     table = %table_name,
-                    file = %part_file.object_meta.location,
-                    "Pruned Vortex file at listing time via its partition key"
+                    excluded,
+                    "Pruned Vortex files at listing time via their partition key"
                 );
-                continue;
             }
+            candidates
+        });
+        let visited: Box<dyn Iterator<Item = &PartitionedFile>> = match &candidates {
+            Some(candidates) => Box::new(candidates.iter().map(|&position| &unpruned[position])),
+            None => Box::new(unpruned.iter()),
+        };
+        let mut kept = Vec::new();
+        for part_file in visited {
             let prune = if let Some((col_idx, value)) = pk_eq {
                 super::file_pruning::should_prune_i64_eq(part_file, col_idx, value)
             } else if let Some(ref predicate) = listing_pruning_predicate {
@@ -56834,6 +56877,7 @@ impl CayenneTableProvider {
                             source_files: request
                                 .captured_files
                                 .map(|captured| Arc::clone(&captured.files)),
+                            tagged: std::sync::OnceLock::new(),
                         })));
                 }
                 current = true;

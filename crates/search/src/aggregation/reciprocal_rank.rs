@@ -472,7 +472,9 @@ async fn reciprocal_rank_fusion_plan(
     let mut builder = LogicalPlanBuilder::from(first_plan.clone());
     let mut joined_table_names = vec![first_table_name.clone()];
 
-    // 3) FULL OUTER JOIN remaining tables on primary key columns
+    // 3) FULL OUTER JOIN remaining tables on primary key columns. A NULL key component is
+    //    part of the key, so the keys compare with IS NOT DISTINCT FROM: with `=`, a row whose
+    //    key has a NULL component would not join to itself and would come out once per search.
     for (table_name, plan) in ranked_plans.iter().skip(1) {
         let on_exprs = primary_key.iter().map(|pk| {
             let mut left_key_parts = joined_table_names
@@ -485,7 +487,11 @@ async fn reciprocal_rank_fusion_plan(
                 coalesce(left_key_parts)
             };
 
-            left_key.eq(Expr::Column(pk.clone().with_relation(table_name.clone())))
+            binary_expr(
+                left_key,
+                Operator::IsNotDistinctFrom,
+                Expr::Column(pk.clone().with_relation(table_name.clone())),
+            )
         });
 
         builder = builder.join_on(plan.clone(), JoinType::Full, on_exprs)?;

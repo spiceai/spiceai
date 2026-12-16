@@ -11938,6 +11938,7 @@ dependencies = [
 name = "llama-cpp"
 version = "2.5.0-unstable"
 dependencies = [
+ "aho-corasick",
  "bindgen 0.72.1",
  "cc",
  "cmake",
@@ -12057,6 +12058,7 @@ dependencies = [
  "llms",
  "mistralrs-core",
  "nix 0.30.1",
+ "parking_lot",
  "rand 0.10.4",
  "runtime-request-context",
  "runtime-resources",
@@ -22761,6 +22763,7 @@ dependencies = [
  "http-egress",
  "http-retry",
  "jsonwebtoken",
+ "parking_lot",
  "reqwest 0.13.4",
  "secrecy",
  "serde",
