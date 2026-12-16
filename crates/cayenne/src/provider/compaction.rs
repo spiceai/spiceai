@@ -518,7 +518,7 @@ impl CompactionPickerConfig {
 }
 
 /// The shortest pause [`CompactionBackoff`] holds the small-file pass for after
-/// it fails.
+/// it runs out of memory.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(30);
 /// The longest pause [`CompactionBackoff`] holds the small-file pass for.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);

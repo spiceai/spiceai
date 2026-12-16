@@ -416,6 +416,42 @@ pub(crate) mod recorded_compactions {
     }
 }
 
+/// Record a compaction pass of `kind` that ran out of memory.
+pub(crate) fn track_memory_exhausted(table: &str, kind: &'static str) {
+    #[cfg(test)]
+    recorded_memory_exhausted::record(table, kind);
+    telemetry::cayenne::track_compaction_memory_exhausted(&[
+        KeyValue::new("table", table.to_string()),
+        KeyValue::new("kind", kind),
+    ]);
+}
+
+/// Every compaction pass this test process recorded as out of memory, by table.
+#[cfg(test)]
+pub(crate) mod recorded_memory_exhausted {
+    static RECORDED: parking_lot::Mutex<Vec<(String, &'static str)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn record(table: &str, kind: &'static str) {
+        RECORDED.lock().push((table.to_string(), kind));
+    }
+
+    /// Removes and returns the kinds recorded for `table`, oldest first.
+    pub(crate) fn take(table: &str) -> Vec<&'static str> {
+        let mut recorded = RECORDED.lock();
+        let mut taken = Vec::new();
+        recorded.retain(|(name, kind)| {
+            if name == table {
+                taken.push(*kind);
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
+}
+
 /// Record which threshold asked for a compaction pass.
 pub(crate) fn track_trigger(table: &str, kind: CompactionKind, trigger: CompactionTrigger) {
     telemetry::cayenne::track_compaction_trigger(&[

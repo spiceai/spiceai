@@ -29292,16 +29292,8 @@ impl CayenneTableProvider {
             return Ok(committed);
         }
 
-        let outcome = self
-            .compact_current_small_files(compaction_guard, position_guards)
-            .await;
-        // Only running out of memory pauses the pass: that failure recurs each time
-        // the pass runs, where a lost commit response or an I/O error does not.
-        match &outcome {
-            Err(error) if !error.is_resources_exhausted() => {}
-            _ => self.compaction_backoff.record(&outcome),
-        }
-        outcome
+        self.compact_current_small_files(compaction_guard, position_guards)
+            .await
     }
 
     /// Whether the small-file pass sits out a pause after a failure now.
@@ -29319,12 +29311,40 @@ impl CayenneTableProvider {
     }
 
     /// The small-file pass of [`Self::compact_current_snapshot_small_files`], run
-    /// holding the compaction lock and, on a position-delete table, the writers'
-    /// guards: merge the files the picker chose as a subset where that applies,
-    /// or rewrite the snapshot whole.
+    /// holding the compaction lock: its outcome pauses the pass or ends a pause
+    /// before the lock is released, so a later pass's outcome cannot be
+    /// overtaken by this one's.
     async fn compact_current_small_files(
         &self,
         compaction_guard: CompactionLockGuard<'_>,
+        position_guards: Option<PositionRewriteGuards>,
+    ) -> Result<bool> {
+        let outcome = self.merge_current_small_files(position_guards).await;
+        // Only running out of memory pauses the pass: run again at once, it adds to
+        // the pressure it failed under, and a pause lets other work release
+        // memory. A lost commit response or an I/O error is no reason to wait.
+        match &outcome {
+            Err(error) if !error.is_resources_exhausted() => {}
+            _ => self.compaction_backoff.record(&outcome),
+        }
+        // A pass that merged its picks into fewer files asked for the next pass
+        // while it held the lock, which turns away a pass that is not the one the
+        // write-driven task runs (as when the periodic tick ran this one). Ask
+        // again with the lock released, so a backlog drains without waiting for
+        // the next write or tick. A pass that did not shrink asks for none. Taken
+        // while the lock is held, so the signal is this pass's own.
+        if matches!(outcome, Ok(true)) && self.subset_pass_shrank.swap(false, Ordering::AcqRel) {
+            drop(compaction_guard);
+            self.schedule_post_write_compaction();
+        }
+        outcome
+    }
+
+    /// Run the small-file pass, on a position-delete table holding the writers'
+    /// guards: merge the files the picker chose as a subset where that applies,
+    /// or rewrite the snapshot whole.
+    async fn merge_current_small_files(
+        &self,
         position_guards: Option<PositionRewriteGuards>,
     ) -> Result<bool> {
         let table_name = self.table_metadata.table_name.as_str();
@@ -29457,18 +29477,6 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Committed,
                     );
-                    // A pass that merged its picks into fewer files asked for the
-                    // next pass while it held the lock, which turns away a pass
-                    // that is not the one the write-driven task runs (as when the
-                    // periodic tick ran this one). Ask again with the lock
-                    // released, so a backlog drains without waiting for the next
-                    // write or tick. A pass that did not shrink asks for none. Taken
-                    // while the lock is held, so the signal is this pass's own.
-                    let shrank = self.subset_pass_shrank.swap(false, Ordering::AcqRel);
-                    drop(compaction_guard);
-                    if shrank {
-                        self.schedule_post_write_compaction();
-                    }
                     return Ok(true);
                 }
                 Ok(false) => {
@@ -29493,6 +29501,9 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Failed,
                     );
+                    if e.is_resources_exhausted() {
+                        maintenance_metrics::track_memory_exhausted(table_name, "subset");
+                    }
                     // The pass ends here, whatever the failure, and a later pass
                     // tries the pick again. A full rewrite would read every file the
                     // pick did and the rest of the table besides and, on a table
@@ -33639,6 +33650,9 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Failed,
                     );
+                    if e.is_resources_exhausted() {
+                        maintenance_metrics::track_memory_exhausted(table_name, "subset");
+                    }
                     // The pass ends here, as the small-file pass's does.
                     return Err(e);
                 }
@@ -35652,16 +35666,8 @@ impl CayenneTableProvider {
                 },
             );
         }
-        if matches!(
-            &result,
-            Result::Err(Error::DataFusion {
-                source: DataFusionError::ResourcesExhausted(_)
-            })
-        ) {
-            telemetry::cayenne::track_compaction_memory_exhausted(&[
-                telemetry::KeyValue::new("table", table),
-                telemetry::KeyValue::new("kind", "full"),
-            ]);
+        if matches!(&result, Err(error) if error.is_resources_exhausted()) {
+            maintenance_metrics::track_memory_exhausted(&table, "full");
         }
         result
     }
@@ -37625,16 +37631,8 @@ impl CayenneTableProvider {
                     CompactionOutcome::Failed
                 },
             );
-            if matches!(
-                &result,
-                Result::Err(Error::DataFusion {
-                    source: DataFusionError::ResourcesExhausted(_)
-                })
-            ) {
-                telemetry::cayenne::track_compaction_memory_exhausted(&[
-                    telemetry::KeyValue::new("table", table),
-                    telemetry::KeyValue::new("kind", "datalake"),
-                ]);
+            if matches!(&result, Err(error) if error.is_resources_exhausted()) {
+                maintenance_metrics::track_memory_exhausted(&table, "datalake");
             }
         }
         result
@@ -38809,16 +38807,8 @@ impl CayenneTableProvider {
                     CompactionOutcome::Failed
                 },
             );
-            if matches!(
-                &result,
-                Result::Err(Error::DataFusion {
-                    source: DataFusionError::ResourcesExhausted(_)
-                })
-            ) {
-                telemetry::cayenne::track_compaction_memory_exhausted(&[
-                    telemetry::KeyValue::new("table", table),
-                    telemetry::KeyValue::new("kind", "subset"),
-                ]);
+            if matches!(&result, Err(error) if error.is_resources_exhausted()) {
+                maintenance_metrics::track_memory_exhausted(&table, "subset");
             }
         }
 
@@ -40090,16 +40080,8 @@ impl CayenneTableProvider {
                     CompactionOutcome::Failed
                 },
             );
-            if matches!(
-                &result,
-                Result::Err(Error::DataFusion {
-                    source: DataFusionError::ResourcesExhausted(_)
-                })
-            ) {
-                telemetry::cayenne::track_compaction_memory_exhausted(&[
-                    telemetry::KeyValue::new("table", table),
-                    telemetry::KeyValue::new("kind", "bake"),
-                ]);
+            if matches!(&result, Err(error) if error.is_resources_exhausted()) {
+                maintenance_metrics::track_memory_exhausted(&table, "bake");
             }
         }
 

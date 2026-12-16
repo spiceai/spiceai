@@ -128,7 +128,8 @@ async fn current_files(provider: &CayenneTableProvider) -> (String, Vec<(String,
 /// A small-file pass that runs out of memory in its own sort pauses: the sort of
 /// a pick larger than the memory it may hold, with spilling disabled, fails with
 /// `ResourcesExhausted`, and that error reaches the pass through the scan, the
-/// sort and the sink as one that pauses it. The table is left as it was.
+/// sort and the sink as one that pauses it and counts as running out of
+/// memory. The table is left as it was.
 #[tokio::test]
 async fn a_small_file_pass_out_of_memory_in_its_sort_pauses_the_pass() {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -186,6 +187,11 @@ async fn a_small_file_pass_out_of_memory_in_its_sort_pauses_the_pass() {
             .map(|(length, _)| length),
         Some(COMPACTION_FAILURE_BACKOFF_MIN),
         "running out of memory pauses the small-file pass"
+    );
+    assert_eq!(
+        crate::provider::maintenance_metrics::recorded_memory_exhausted::take(NAME),
+        vec!["subset"],
+        "the pass counts as one that ran out of memory"
     );
     assert_eq!(
         current_files(&provider).await,
