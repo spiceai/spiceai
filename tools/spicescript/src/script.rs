@@ -1042,6 +1042,24 @@ pub enum BackgroundWork {
     /// microseconds its writer stamped it with, and `${since}` the greatest
     /// stamp seen so far.
     Lag(String),
+    /// OTLP/HTTP log exports to `/v1/logs`, JSON encoded: `exports` in all,
+    /// shared out among the loops, each of `records` records whose bodies
+    /// are `<variant>/<id>/<export>/<record>`, unique within a script. Each
+    /// export must be accepted (2xx), so once the loops are done the
+    /// instance has acknowledged exactly `exports` x `records` records.
+    OtlpLogs {
+        exports: u64,
+        records: u64,
+    },
+    /// OTLP/HTTP metric exports to `/v1/metrics`, JSON encoded, shared out
+    /// as [`Self::OtlpLogs`] are: each is one gauge named
+    /// `<variant>/<id>/<export>`, unique within a script, with `points` data
+    /// points at the time it is sent, numbered from 0 by their `point`
+    /// attribute. Each export must be accepted (2xx).
+    OtlpMetrics {
+        exports: u64,
+        points: u64,
+    },
 }
 
 impl BackgroundWork {
@@ -1050,6 +1068,12 @@ impl BackgroundWork {
             Self::Query(sql) => format!("query {sql}"),
             Self::SourceExec { source, sql } => format!("source-exec {source}: {sql}"),
             Self::Lag(sql) => format!("lag {sql}"),
+            Self::OtlpLogs { exports, records } => {
+                format!("otlp-logs {exports} exports of {records} records")
+            }
+            Self::OtlpMetrics { exports, points } => {
+                format!("otlp-metrics {exports} exports of {points} points")
+            }
         }
     }
 }
@@ -1087,6 +1111,9 @@ pub struct HttpStep {
     pub key: crate::spiced::Key,
     /// Nothing answers: the connection is refused (`expect: { refused: true }`).
     pub refused: bool,
+    /// Send the request and go on to the next step without waiting for the
+    /// response; `stop-background: <id>` waits for it and checks it.
+    pub background: Option<String>,
 }
 
 /// Checks the instance's `spiced.log`, across every start.
@@ -1641,6 +1668,13 @@ impl Script {
             }
             if let Action::Background(b) = &step.action {
                 backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+            }
+            if let Action::Http(HttpStep {
+                background: Some(id),
+                ..
+            }) = &step.action
+            {
+                backgrounds.insert(id.clone(), false);
             }
             if let Action::StopBackground {
                 id,
@@ -2688,23 +2722,37 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let query = inner.string("query")?;
             let source_exec = inner.take("source-exec");
             let lag = inner.string("lag")?;
-            let work = match (query, source_exec, lag) {
-                (Some(sql), None, None) => BackgroundWork::Query(sql),
-                (None, Some(Value::Object(m)), None) => {
+            let otlp_logs = inner.take("otlp-logs");
+            let otlp_metrics = inner.take("otlp-metrics");
+            let work = match (query, source_exec, lag, otlp_logs, otlp_metrics) {
+                (None, None, None, Some(spec), None) => {
+                    let (exports, records) = otlp_exports("otlp-logs", "record", spec)?;
+                    BackgroundWork::OtlpLogs { exports, records }
+                }
+                (None, None, None, None, Some(spec)) => {
+                    let (exports, points) = otlp_exports("otlp-metrics", "point", spec)?;
+                    BackgroundWork::OtlpMetrics { exports, points }
+                }
+                (Some(sql), None, None, None, None) => BackgroundWork::Query(sql),
+                (None, Some(Value::Object(m)), None, None, None) => {
                     let (source, sql) = single_entry(m, "`source-exec` takes exactly one source")?;
                     let Value::String(sql) = sql else {
                         bail!("background `source-exec` SQL must be a string");
                     };
                     BackgroundWork::SourceExec { source, sql }
                 }
-                (None, None, Some(sql)) => {
+                (None, None, Some(sql), None, None) => {
                     ensure!(
                         sql.contains("${since}"),
                         "background `lag` must filter on `${{since}}`, the greatest stamp seen so far, or every poll reads every change again"
                     );
                     BackgroundWork::Lag(sql)
                 }
-                _ => bail!("`background` needs one of `query`, `source-exec` or `lag`"),
+                _ => {
+                    bail!(
+                        "`background` needs one of `query`, `source-exec`, `lag`, `otlp-logs` or `otlp-metrics`"
+                    )
+                }
             };
             let concurrency = inner
                 .parse("concurrency", "`concurrency` must be a number")?
@@ -2754,6 +2802,17 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 measure.is_none() || matches!(work, BackgroundWork::Query(_)),
                 "background `measure` applies to a `query`"
             );
+            match &work {
+                BackgroundWork::OtlpLogs { .. } => ensure!(
+                    every.is_none(),
+                    "background `otlp-logs` sends its exports back to back; it takes no `every`"
+                ),
+                BackgroundWork::OtlpMetrics { .. } => ensure!(
+                    every.is_none(),
+                    "background `otlp-metrics` sends its exports back to back; it takes no `every`"
+                ),
+                _ => {}
+            }
             if matches!(work, BackgroundWork::Lag(_)) {
                 ensure!(
                     concurrency == 1 && every.is_some(),
@@ -2846,6 +2905,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 Some(_) => bail!("`query` must map parameter names to values"),
             };
             let key = api_key_choice(inner.string("api-key")?);
+            let background = inner.string("background")?;
             let mut body_matches = Vec::new();
             let mut body_lacks = Vec::new();
             let mut headers_match = Vec::new();
@@ -2922,6 +2982,11 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 Some(_) => bail!("`capture` must map names to JSON Pointers"),
             };
             let timing = opts.timing("a check")?;
+            ensure!(
+                background.is_none()
+                    || (matches!(timing, Timing::Once) && !refused && capture.is_empty()),
+                "an `http` step with `background` sends its request once and checks the response at its `stop-background`, so it takes no `eventually`, `consistently`, `refused` or `capture`"
+            );
             Action::Http(HttpStep {
                 method,
                 path,
@@ -2940,6 +3005,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 timing,
                 key,
                 refused,
+                background,
             })
         }
         "assert-log" => {
@@ -3481,6 +3547,27 @@ fn single_entry(map: Map<String, Value>, error: &str) -> Result<(String, Value)>
         .try_into()
         .map_err(|_| anyhow!("{error}"))?;
     Ok(entry)
+}
+
+/// A background `kind` (`otlp-logs` or `otlp-metrics`) mapping: its
+/// `exports`, and the `<unit>s` of each.
+fn otlp_exports(kind: &str, unit: &str, spec: Value) -> Result<(u64, u64)> {
+    let Value::Object(m) = spec else {
+        bail!("background `{kind}` takes a mapping with `exports` and `{unit}s`");
+    };
+    let mut m = Opts(m);
+    let exports: u64 = m
+        .parse("exports", "`exports` must be a number")?
+        .with_context(|| format!("background `{kind}` needs `exports`"))?;
+    let each: u64 = m
+        .parse(&format!("{unit}s"), &format!("`{unit}s` must be a number"))?
+        .with_context(|| format!("background `{kind}` needs `{unit}s`"))?;
+    m.finish()?;
+    ensure!(
+        exports > 0 && each > 0,
+        "background `{kind}` needs at least one export of at least one {unit}"
+    );
+    Ok((exports, each))
 }
 
 /// A string or a list of strings, empty when absent; `expected` completes
@@ -4175,7 +4262,31 @@ mod tests {
             ),
             (
                 "  - background: { id: lag, query: SELECT 1, lag: 'SELECT ${since}', every: 25ms }\n",
-                "step 1: `background` needs one of `query`, `source-exec` or `lag`",
+                "step 1: `background` needs one of `query`, `source-exec`, `lag`, `otlp-logs` or `otlp-metrics`",
+            ),
+            (
+                "  - background: { id: o, query: SELECT 1, otlp-logs: { exports: 1, records: 1 } }\n",
+                "step 1: `background` needs one of `query`, `source-exec`, `lag`, `otlp-logs` or `otlp-metrics`",
+            ),
+            (
+                "  - background: { id: o, otlp-logs: { exports: 0, records: 1 } }\n",
+                "step 1: background `otlp-logs` needs at least one export of at least one record",
+            ),
+            (
+                "  - background: { id: o, otlp-logs: { exports: 1, records: 1 }, every: 1s }\n",
+                "step 1: background `otlp-logs` sends its exports back to back; it takes no `every`",
+            ),
+            (
+                "  - background: { id: o, otlp-logs: { exports: 1, records: 1 }, otlp-metrics: { exports: 1, points: 1 } }\n",
+                "step 1: `background` needs one of `query`, `source-exec`, `lag`, `otlp-logs` or `otlp-metrics`",
+            ),
+            (
+                "  - background: { id: o, otlp-metrics: { exports: 1, points: 0 } }\n",
+                "step 1: background `otlp-metrics` needs at least one export of at least one point",
+            ),
+            (
+                "  - background: { id: o, otlp-metrics: { exports: 1, records: 1 } }\n",
+                "step 1: background `otlp-metrics` needs `points`",
             ),
             (
                 "  - stop-background: { id: lag, expect-samples: SELECT 1 }\n",

@@ -30,9 +30,9 @@ use crate::{compare, template};
 
 use super::{
     DEFAULT_READY_TIMEOUT, Instance, POLL, STOP_TIMEOUT, SourceState, Sources, apply_patch,
-    assert_files, assert_log, assert_status, check_error_text, explain, http_step, mark_files,
-    namespace, random_queries, refresh, run_query, run_slt, source_query, spice_cli,
-    start_background, start_executors, stop_background, tlp, wait_metric,
+    assert_files, assert_log, assert_status, check_error_text, explain, finish_http_background,
+    http_step, mark_files, namespace, random_queries, refresh, run_query, run_slt, source_query,
+    spice_cli, start_background, start_executors, stop_background, tlp, wait_metric,
 };
 
 pub(super) fn describe(action: &Action) -> String {
@@ -1137,6 +1137,17 @@ async fn run_step(
             expect_samples,
             writer,
         } => {
+            if let Some(outcome) = finish_http_background(instance, id).await {
+                ensure!(
+                    allow.is_empty() && expect_samples.is_none() && writer.is_none(),
+                    "`allow`, `expect-samples` and `writer` apply to a looping background, and '{id}' is an `http` request"
+                );
+                let shown = outcome?;
+                return Ok(format!(
+                    " ({:.1}s) {shown}",
+                    started.elapsed().as_secs_f64()
+                ));
+            }
             let shown = stop_background(
                 instance,
                 id,
