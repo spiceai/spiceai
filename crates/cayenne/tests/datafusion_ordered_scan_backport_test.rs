@@ -150,11 +150,6 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
         )
         .await?;
     }
-    // The answer, from the inserted rows rather than from the engine.
-    let mut expected: Vec<i64> = RUNS.into_iter().flatten().collect();
-    expected.sort_unstable();
-    expected.truncate(LIMIT);
-
     let sql = format!("SELECT \"{KEY}\" FROM {name} ORDER BY \"{KEY}\" LIMIT {LIMIT}");
     let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
     let shown = displayable(plan.as_ref()).indent(true).to_string();
@@ -178,7 +173,9 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
     // The conditions the old fork needed to return rows out of order: file
     // work stealing on, and an ordered scan whose `preserve_order` the pushed
     // fetch cleared. With either missing, the test could not fail without the
-    // backport.
+    // backport. `DataFusion` 56 carries apache/datafusion#26434, whose
+    // `LimitPushdown` no longer clears the flag; once the fork is on it, this
+    // guard and its `docs/dev/fork_patches.md` row retire with the patch.
     assert!(
         ctx.state()
             .config()
@@ -197,7 +194,9 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
     assert!(
         !file_scan.output_ordering.is_empty() && !file_scan.preserve_order,
         "the scan advertises the runs' order, and the pushed fetch cleared its \
-         `preserve_order` (preserve_order={}, output orderings={}):\n{shown}",
+         `preserve_order` (preserve_order={}, output orderings={}). If `DataFusion` \
+         no longer clears it (apache/datafusion#26434), retire this guard with the \
+         fork patch rather than loosening it:\n{shown}",
         file_scan.preserve_order,
         file_scan.output_ordering.len()
     );
@@ -228,6 +227,7 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
     );
     let mut every_row: Vec<i64> = per_partition.into_iter().flatten().collect();
     every_row.sort_unstable();
+    // The answers, from the inserted rows rather than from the engine.
     let mut inserted: Vec<i64> = RUNS.into_iter().flatten().collect();
     inserted.sort_unstable();
     assert_eq!(
@@ -235,10 +235,16 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
         "the partitions read every inserted row exactly once"
     );
 
-    let answer = keys(&ctx.sql(&sql).await?.collect().await?);
-    assert_eq!(
-        answer, expected,
-        "the query returns the smallest keys in order"
-    );
+    // The query itself, with a limit above and below the row count.
+    for limit in [LIMIT, 5] {
+        let mut expected = inserted.clone();
+        expected.truncate(limit);
+        let sql = format!("SELECT \"{KEY}\" FROM {name} ORDER BY \"{KEY}\" LIMIT {limit}");
+        let answer = keys(&ctx.sql(&sql).await?.collect().await?);
+        assert_eq!(
+            answer, expected,
+            "`LIMIT {limit}` returns the smallest keys in order"
+        );
+    }
     Ok(())
 }
