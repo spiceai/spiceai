@@ -36,7 +36,7 @@ use datafusion::datasource::TableProvider;
 use runtime_acceleration::AccelerationSource;
 use runtime_component::dataset::DatasetSpec;
 use runtime_component::schema_evolution::evolution_allowed;
-use runtime_datafusion::refresh_sql;
+use runtime_datafusion::refresh_sql::{self, RefreshSQL};
 use spice_table::LayerWalk;
 
 use super::RefreshTask;
@@ -135,7 +135,7 @@ impl RefreshTask {
         refresh: &super::Refresh,
     ) {
         if refresh.override_sql_raw.is_none() {
-            self.take_source_schema_change().await;
+            self.take_source_schema_change(refresh.sql.as_ref()).await;
         }
     }
 
@@ -145,8 +145,9 @@ impl RefreshTask {
     /// place when the change needs it, and makes the provider over the new schema the
     /// one [`Self::source_provider`] returns. Any other change, and a change the table
     /// could not be widened to, is left to the refresh to read as before; a later refresh
-    /// tries again.
-    async fn take_source_schema_change(&self) {
+    /// tries again. `query` is the refresh SQL that refreshes read with now, which
+    /// replaces the dataset's when it is changed while the dataset runs.
+    async fn take_source_schema_change(&self, query: Option<&RefreshSQL>) {
         let Some(evolution) = &self.source_schema_evolution else {
             return;
         };
@@ -188,7 +189,7 @@ impl RefreshTask {
             return;
         }
 
-        let loaded_schema = match evolution.dataset.refresh_sql() {
+        let loaded_schema = match query.map(RefreshSQL::to_sql) {
             Some(sql) => {
                 match refresh_sql::parse_refresh_sql(
                     self.dataset_name.clone(),

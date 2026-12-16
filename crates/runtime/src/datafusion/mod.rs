@@ -1387,13 +1387,17 @@ fn initialization_error(error: DataFusionError, dataset_name: String) -> Error {
 /// widens in place while it serves. A dataset whose queries write to its source or read
 /// it when the acceleration has no rows, or whose source carries search indexes or
 /// embeddings, also reads its source outside refreshes, through the provider built at
-/// registration, so it keeps that schema until a restart.
+/// registration, so it keeps that schema until a restart. So does a dataset in a cluster
+/// (`cluster_role` is `Some`): its executors refresh it, but its scheduler plans queries
+/// with the schema it registered.
 fn full_refresh_takes_source_schema_changes(
     dataset: &Dataset,
     acceleration: &Acceleration,
     refresh_mode: RefreshMode,
+    cluster_role: Option<crate::config::ClusterRole>,
 ) -> bool {
     refresh_mode == RefreshMode::Full
+        && cluster_role.is_none()
         && matches!(
             dataset.on_schema_change,
             OnSchemaChange::AppendNewColumns
@@ -4971,7 +4975,12 @@ impl DataFusion {
             // see the same columns they would have seen pre-isolation.
             accelerated_table_builder.user_facing_schema(Arc::clone(&refresh_schema));
         }
-        if full_refresh_takes_source_schema_changes(dataset, &acceleration_settings, refresh_mode) {
+        if full_refresh_takes_source_schema_changes(
+            dataset,
+            &acceleration_settings,
+            refresh_mode,
+            self.cluster_config.effective_role(),
+        ) {
             let dataset_arc = Arc::new(dataset.clone());
             accelerated_table_builder.source_schema_evolution(SourceSchemaEvolution::new(
                 ConnectorRefreshSource::new_arc(Arc::clone(&source), Arc::clone(&dataset_arc)),
