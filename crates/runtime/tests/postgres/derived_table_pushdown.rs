@@ -14,11 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Federated queries that order or limit rows which an inner query already ordered
-//! and limited. The unparser writes the limited rows as a named derived table, with
-//! the outer `ORDER BY` and `LIMIT` on the enclosing `SELECT`
-//! (spiceai/datafusion#269). Each query has to reach `PostgreSQL` whole, as one
-//! statement, and return exactly the rows `PostgreSQL` returns for the same SQL.
+//! Federated queries that rename or compute over the rows of an ordered, limited
+//! subquery. The unparser reads those rows from a named derived table (`derived_limit`)
+//! and writes every reference above it, and the `ORDER BY`, against that name
+//! (spiceai/datafusion#269). A reference left on the scanned table's name is refused by
+//! `PostgreSQL` with `missing FROM-clause entry for table`, so the query fails. Each
+//! query has to reach `PostgreSQL` whole, as one statement, and return exactly the rows
+//! `PostgreSQL` returns, in the subquery's order.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -44,18 +46,24 @@ const SEED: &str = "DROP TABLE IF EXISTS derived_rows;
      CREATE TABLE derived_rows (id bigint PRIMARY KEY, v bigint NOT NULL, w bigint NOT NULL);
      INSERT INTO derived_rows SELECT g, (g * 7) % 20, (g * 3) % 11 FROM generate_series(1, 20) g;";
 
-/// Each query, written over `{table}`, and how many `ORDER BY` clauses its pushed-down
-/// SQL holds when it reaches `PostgreSQL` whole.
-const CASES: [(&str, usize); 2] = [
-    // The top five by `v`, re-sorted ascending.
+/// Each query as Spice plans it, over `derived_fed`, and the same question asked of
+/// `PostgreSQL` without a subquery, over `derived_rows`, which states the order its rows
+/// are compared in.
+const CASES: [(&str, &str); 3] = [
+    // Renamed columns over the top five by `v`.
     (
-        "SELECT id, v FROM (SELECT id, v FROM {table} ORDER BY v DESC LIMIT 5) AS top_five ORDER BY v ASC",
-        2,
+        "SELECT id AS a, v AS b FROM (SELECT id, v FROM derived_fed ORDER BY v DESC LIMIT 5)",
+        "SELECT id AS a, v AS b FROM derived_rows ORDER BY v DESC LIMIT 5",
     ),
-    // The six lowest `v`, then the three lowest `w` among them.
+    // A computed column, ordered by a column that is not returned.
     (
-        "SELECT id, v, w FROM (SELECT id, v, w FROM {table} ORDER BY v LIMIT 6) AS low_v ORDER BY w, id LIMIT 3",
-        2,
+        "SELECT id + 1 AS x FROM (SELECT id, v FROM derived_fed ORDER BY v LIMIT 6)",
+        "SELECT id + 1 AS x FROM derived_rows ORDER BY v LIMIT 6",
+    ),
+    // Two sort keys and an offset.
+    (
+        "SELECT id + 1 AS x, w FROM (SELECT id, v, w FROM derived_fed ORDER BY w, id LIMIT 4 OFFSET 2)",
+        "SELECT id + 1 AS x, w FROM derived_rows ORDER BY w, id LIMIT 4 OFFSET 2",
     ),
 ];
 
@@ -89,8 +97,7 @@ fn spice_rows(batches: &[RecordBatch]) -> Result<Vec<Vec<i64>>, anyhow::Error> {
 }
 
 #[tokio::test]
-async fn limited_and_ordered_inputs_reach_postgres_as_derived_tables() -> Result<(), anyhow::Error>
-{
+async fn a_projection_over_limited_rows_reads_a_named_derived_table() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
 
     test_request_context()
@@ -125,12 +132,9 @@ async fn limited_and_ordered_inputs_reach_postgres_as_derived_tables() -> Result
             runtime_ready_check(&rt).await;
 
             let mut failures = Vec::new();
-            for (query, order_bys) in CASES {
-                let spice_sql = query.replace("{table}", "derived_fed");
-                let postgres_sql = query.replace("{table}", "derived_rows");
-
+            for (spice_sql, postgres_sql) in CASES {
                 let expected = client
-                    .query(postgres_sql.as_str(), &[])
+                    .query(postgres_sql, &[])
                     .await?
                     .iter()
                     .map(|row| (0..row.len()).map(|i| row.get::<_, i64>(i)).collect())
@@ -138,20 +142,25 @@ async fn limited_and_ordered_inputs_reach_postgres_as_derived_tables() -> Result
                 if expected.is_empty() {
                     failures.push(format!("{postgres_sql}: PostgreSQL returned no rows"));
                 }
-                let rows = spice_rows(&run_query(&rt, &spice_sql).await?)?;
-                if rows != expected {
-                    failures.push(format!(
-                        "{spice_sql}: Spice returned {rows:?}, PostgreSQL {expected:?}"
-                    ));
+                match run_query(&rt, spice_sql).await {
+                    Ok(batches) => {
+                        let rows = spice_rows(&batches)?;
+                        if rows != expected {
+                            failures.push(format!(
+                                "{spice_sql}: Spice returned {rows:?}, PostgreSQL {expected:?}"
+                            ));
+                        }
+                    }
+                    Err(error) => failures.push(format!("{spice_sql}: Spice failed: {error}")),
                 }
 
                 let plan = run_query(&rt, &format!("EXPLAIN {spice_sql}")).await?;
                 let pushed = pushed_down_sql(&plan)?;
                 let scans = pushed.lines().count();
                 let found = pushed.matches("ORDER BY").count();
-                if scans != 1 || found != order_bys {
+                if scans != 1 || found != 1 {
                     failures.push(format!(
-                        "{spice_sql}: expected one federated scan with {order_bys} ORDER BY clauses, got {scans} scan(s) with {found}: {pushed}"
+                        "{spice_sql}: expected one federated scan with 1 ORDER BY clause, got {scans} scan(s) with {found}: {pushed}"
                     ));
                 }
             }

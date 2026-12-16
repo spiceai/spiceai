@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -252,6 +252,11 @@ impl Dialect for SpicePostgreSqlDialect {
     /// A bare column whose type resolves to timezone-aware is therefore written
     /// `CAST(col AS TIMESTAMP WITH TIME ZONE)`, which keeps its instant whatever the
     /// session `TimeZone` is.
+    ///
+    /// `PostgreSQL` reads that instant in the session `TimeZone` where it needs a
+    /// wall-clock time: in a comparison with a zone-less bound, and in `date_trunc` or
+    /// `extract`. Those follow UTC because the connection pool sets every session's
+    /// `TimeZone` to UTC.
     ///
     /// Everything else keeps `AT TIME ZONE`. A zone-less column has to be read in the
     /// zone, which is what `AT TIME ZONE` does to a `timestamp`. A nested cast or a zoned

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -31,9 +31,10 @@ limitations under the License.
 //!   the column to UTC. On a `timestamptz` column the dialect writes that cast as
 //!   `CAST(ts AS TIMESTAMP WITH TIME ZONE)`, which keeps the instant, so the window
 //!   does not depend on the session `TimeZone`;
-//! - a `date_trunc` on the column is unparsed into `ev_fed`'s scan SQL, where
-//!   `PostgreSQL` truncates in the session `TimeZone` and `DataFusion` in UTC, so it
-//!   relies on that pin too;
+//! - a `date_trunc` on the column, and a comparison of the column cast to UTC with a
+//!   zone-less bound, are unparsed into `ev_fed`'s scan SQL, where `PostgreSQL` reads
+//!   the column in the session `TimeZone` and `DataFusion` in UTC, so they rely on the
+//!   connection pool setting every session's `TimeZone` to UTC;
 //! - the refresh window's comparison, as `ev_fed`'s scan writes it, has to count the
 //!   same rows on a session that is not pinned, for a `timestamptz` and a `timestamp`
 //!   column: the dialect writes both sides of it as instants.
@@ -221,6 +222,22 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                         "ts >= TIMESTAMPTZ '{day}' AND ts < TIMESTAMPTZ '{day}' + INTERVAL '24 hours'"
                     ),
                 ),
+                // The column cast to UTC, read as a wall-clock time.
+                (
+                    "ev_fed",
+                    format!("ts AT TIME ZONE 'UTC' < TIMESTAMP '{}'", bound.trim_end_matches('Z')),
+                    format!("ts < TIMESTAMPTZ '{bound}'"),
+                ),
+                (
+                    "ev_fed",
+                    format!(
+                        "date_trunc('day', ts AT TIME ZONE 'UTC') = TIMESTAMP '{}'",
+                        day.trim_end_matches('Z')
+                    ),
+                    format!(
+                        "ts >= TIMESTAMPTZ '{day}' AND ts < TIMESTAMPTZ '{day}' + INTERVAL '24 hours'"
+                    ),
+                ),
             ];
             for (table, spice_filter, pg_filter) in &cases {
                 let spice = single_count(
@@ -300,7 +317,10 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     &format!("EXPLAIN SELECT id FROM ev_fed WHERE {spice_filter}"),
                 )
                 .await?;
-                let sql = pushed_down_sql(&plan)?;
+                // The statement is the last field of a row of the plan's table.
+                let sql = pushed_down_sql(&plan)?
+                    .trim_end_matches(|c: char| c == '|' || c.is_whitespace())
+                    .to_string();
                 let expected =
                     postgres_count(&client, &format!("SELECT count(*) FROM events WHERE {pg_filter}"))
                         .await?;
