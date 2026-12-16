@@ -137,6 +137,13 @@ async fn open_catalog(bucket: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
     .expect("open the object-native catalog")
 }
 
+/// The small files that qualify a pass on a table with no primary key
+/// ([`super::super::compaction::pick_append_only_candidates`]).
+fn files_that_qualify(provider: &CayenneTableProvider) -> usize {
+    let cfg = provider.context.compaction_picker_config();
+    cfg.max_files_per_pick.max(cfg.trigger_files)
+}
+
 /// A table keyed by `id % KEYS` in the object-native location.
 async fn keyed_table(name: &str, layout: Layout, keyed_rows: Rows) -> Table {
     keyed_table_of(name, layout, keyed_rows, DeletionMode::Key, schema(), KEYS).await
@@ -441,6 +448,85 @@ async fn a_clustered_keyed_table_merges_only_the_keys_that_hold_two_files_and_ke
         Rows::AppendOnly,
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_merge() {
+    let table = keyed_table(
+        "position_deletes_keyed",
+        Layout::Unordered,
+        Rows::AppendOnly,
+    )
+    .await;
+    let first = every_key();
+    table.insert_and_settle(&first).await;
+    let ctx = SessionContext::new();
+    let deleted = 0_i64;
+    let delete = table
+        .provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("id").eq(datafusion_expr::lit(deleted))],
+        )
+        .await
+        .expect("plan the delete");
+    datafusion::physical_plan::collect(delete, ctx.task_ctx())
+        .await
+        .expect("run the delete");
+    // As after a subset pass that lost to a delete landing during its encode:
+    // while a deletion vector is pending, every small-file pass rewrites the
+    // table whole ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
+    table
+        .provider
+        .subset_rewrite_lost_to_delete
+        .store(true, Ordering::Release);
+    let qualify = files_that_qualify(&table.provider);
+    let keys = usize::try_from(KEYS).expect("key count");
+    let before = table.files().await;
+    assert_eq!(
+        (
+            before.len(),
+            keys >= qualify,
+            table.provider.has_rows_hidden_from_file_statistics(),
+            table.provider.small_file_pass_rewrites_whole_snapshot(),
+        ),
+        (keys, true, true, true),
+        "premise: one file per key, enough to qualify a pass, and a delete scoped to a file, which only the full rewrite folds"
+    );
+
+    // One key gains a second file: two files can merge, fewer than qualify a pass.
+    let second = more_of(0..1, 50);
+    table.insert_and_settle(&second).await;
+    let after_one = table.files().await;
+    assert!(
+        before.iter().all(|name| after_one.contains(name)) && after_one.len() == keys + 1,
+        "two files that can merge do not rewrite the table: before {before:?}, after {after_one:?}"
+    );
+
+    // Enough keys gain a second file that the files that can merge qualify a
+    // pass: the full rewrite runs and merges them.
+    let gaining = i64::try_from(qualify / 2).expect("qualifying files");
+    let third = more_of(1..gaining, 50);
+    table.insert_and_settle(&third).await;
+    let after = table.files().await;
+    assert_eq!(
+        (table.provider.last_small_file_compact_path(), after.len()),
+        (LastSmallFileCompactPath::Full, keys),
+        "the files that can merge qualified a pass, so the full rewrite merged them: {after:?}"
+    );
+
+    let mut expected: Vec<i64> = first
+        .into_iter()
+        .chain(second)
+        .chain(third)
+        .filter(|id| *id != deleted)
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once, the deleted one gone"
+    );
 }
 
 /// A keyed table with no primary key holds position deletes the subset rewrite
