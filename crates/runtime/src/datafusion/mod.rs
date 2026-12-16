@@ -875,7 +875,7 @@ pub(super) fn check_scanned_schemas(
                 && !Arc::ptr_eq(raw, &provider)
                 && engine.supports_scan_replanning(raw.as_ref())
             {
-                // The outer metadata layer can retain the old schema as its storage widens.
+                // An outer layer can advertise a schema that still matches after its storage widens.
                 matches = scan_matches_schema(scan, &raw.schema());
             }
             if !matches {
