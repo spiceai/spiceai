@@ -1620,6 +1620,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_logs_mode_stays_unset_when_the_spicepod_is_written_out() {
+        // A Spicepod that is serialized and read again must not carry `mode: memory` for a
+        // block that never set a mode: the logs defaults keep an explicit `memory`, so that
+        // would make the sink volatile again.
+        let ds = dataset(
+            "from: sink:otel_logs\nname: otel_logs\nparams:\n  otlp_logs: all\n\
+             acceleration:\n  retention_period: 7d\n",
+        );
+        let written = yaml::to_string(&ds).expect("dataset should serialize");
+        let mut read: SpicepodDataset = yaml::from_str(&written).expect("dataset should parse");
+        assert_eq!(read.acceleration.as_ref().expect("acceleration").mode, None);
+        apply_dataset_defaults(&mut read);
+        assert_eq!(
+            read.acceleration.as_ref().expect("acceleration").mode,
+            Some(Mode::File)
+        );
+
+        // Once the defaults have run, the mode they chose is written out.
+        let resolved = yaml::to_string(&read).expect("dataset should serialize");
+        let read_again: SpicepodDataset = yaml::from_str(&resolved).expect("dataset should parse");
+        assert_eq!(
+            read_again.acceleration.expect("acceleration").mode,
+            Some(Mode::File)
+        );
+    }
+
+    #[test]
     fn explicit_logs_dataset_settings_are_kept() {
         let mut ds = dataset(
             "from: sink:otel_logs\nname: otel_logs\nparams:\n  otlp_logs: ALL\n\
