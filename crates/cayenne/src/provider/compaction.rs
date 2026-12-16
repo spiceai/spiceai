@@ -529,9 +529,10 @@ pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(
 /// (a rewrite the memory pool cannot hold) would otherwise run after every write. A
 /// paused pass spends no file credit, so the first trigger after the pause runs
 /// it. A pass that commits ends the pause; one that declines (a write in flight,
-/// the compaction lock held) keeps it. A failing pass pauses for at least as long
-/// as it ran. One that started more than [`COMPACTION_FAILURE_BACKOFF_MAX`] after
-/// the last pause ended starts again at the shortest pause.
+/// the compaction lock held) keeps it. A failing pass pauses for as long as it ran,
+/// up to [`COMPACTION_FAILURE_BACKOFF_MAX`]. One that started more than
+/// [`COMPACTION_FAILURE_BACKOFF_MAX`] after the last pause ended starts again at the
+/// shortest pause.
 #[derive(Debug, Default)]
 pub(crate) struct CompactionBackoff {
     /// When the pause ends, and how long it was.
@@ -563,8 +564,9 @@ impl CompactionBackoff {
         self.record_at(outcome, started, Instant::now());
     }
 
-    /// A failure pauses the pass for at least as long as the pass ran, so a pass
-    /// that holds writers off while it fails leaves them as long to catch up. Its
+    /// A failure pauses the pass for as long as the pass ran, up to the longest
+    /// pause, so a pass that holds writers off while it fails leaves them as long to
+    /// catch up. Its
     /// quiet spell is measured from when it started, so a pass that ran past the
     /// longest pause still counts as the next consecutive failure.
     fn record_at<E>(&self, outcome: &Result<bool, E>, started: Instant, now: Instant) {

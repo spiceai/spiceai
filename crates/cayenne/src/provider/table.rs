@@ -8757,23 +8757,6 @@ fn file_name_of(path: &str) -> &str {
 
 /// Whether every position deletion vector in `positions` names one of `files`, by the
 /// key a scan of them looks it up under.
-/// Whether the subset scan applied every position `row` deletes: `row` names a file
-/// whose vector in `positions` holds at least as many positions as the row records.
-/// A table with no primary key writes each file's whole vector, so the row a vector
-/// was read from never records more.
-fn applied(row: &crate::metadata::DeleteFile, positions: &PositionBitmap) -> bool {
-    let Some(source) = row.source_data_file_path.as_deref() else {
-        return false;
-    };
-    let name = file_name_of(source);
-    let Ok(recorded) = u64::try_from(row.delete_count) else {
-        return false;
-    };
-    positions
-        .iter()
-        .any(|(location, vector)| file_name_of(location) == name && vector.len() >= recorded)
-}
-
 fn position_deletes_all_picked(positions: &PositionBitmap, files: &[PartitionedFile]) -> bool {
     if positions.is_empty() {
         return true;
@@ -8783,6 +8766,24 @@ fn position_deletes_all_picked(positions: &PositionBitmap, files: &[PartitionedF
         .map(|file| file.object_meta.location.to_string())
         .collect();
     positions.keys().all(|location| picked.contains(location))
+}
+
+/// Whether the subset scan applied the position delete `row` records. `applied` maps
+/// each file the scan read a vector for, by file name, to that vector's length. A
+/// table with no primary key writes each file's whole vector, so the row a vector was
+/// read from never records more positions than the vector holds.
+fn scan_applied_delete_row(
+    row: &crate::metadata::DeleteFile,
+    applied: &HashMap<&str, u64>,
+) -> bool {
+    let Some(source) = row.source_data_file_path.as_deref() else {
+        return false;
+    };
+    u64::try_from(row.delete_count).is_ok_and(|recorded| {
+        applied
+            .get(file_name_of(source))
+            .is_some_and(|&held| held >= recorded)
+    })
 }
 
 /// Pure gate for the current-snapshot small-file **subset** rewrite (hardlink
@@ -29104,8 +29105,8 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        // A small-file pass sits out the pause after a failed one; a deletion index
-        // over its trigger is reclaimed all the same.
+        // A small-file pass sits out the pause after one ran out of memory; a
+        // deletion index over its trigger is reclaimed all the same.
         if deletion_index_trigger.is_none() && self.small_file_pass_paused() {
             return Ok(false);
         }
@@ -29301,11 +29302,11 @@ impl CayenneTableProvider {
             return Ok(committed);
         }
 
-        self.compact_current_small_files(compaction_guard, position_guards)
+        self.run_small_file_pass_recording_backoff(compaction_guard, position_guards)
             .await
     }
 
-    /// Whether the small-file pass sits out a pause after a failure now.
+    /// Whether the small-file pass sits out a pause after running out of memory now.
     fn small_file_pass_paused(&self) -> bool {
         let Some((_, left)) = self.compaction_backoff.current_pause() else {
             return false;
@@ -29323,7 +29324,7 @@ impl CayenneTableProvider {
     /// holding the compaction lock: its outcome pauses the pass or ends a pause
     /// before the lock is released, so a later pass's outcome cannot be
     /// overtaken by this one's.
-    async fn compact_current_small_files(
+    async fn run_small_file_pass_recording_backoff(
         &self,
         compaction_guard: CompactionLockGuard<'_>,
         position_guards: Option<PositionRewriteGuards>,
@@ -30050,6 +30051,11 @@ impl CayenneTableProvider {
             return Ok(false);
         }
         let retires_position_deletes = !positions_at_capture.is_empty();
+        // Each captured vector's length by the file it names, for the commit check.
+        let applied_lengths: HashMap<&str, u64> = positions_at_capture
+            .iter()
+            .map(|(location, vector)| (file_name_of(location), vector.len()))
+            .collect();
         // A non-flat table reads the picked files through links in a staging
         // directory, so a file-based retention delete that unlinks a source file
         // during the encode cannot pull it out from under the scan. A flat table
@@ -30380,19 +30386,28 @@ impl CayenneTableProvider {
             }
         };
 
-        // The vector rows the commit retires, read with writers held, so they are the
-        // rows it clears; their files are removed once it lands.
-        let retired_vectors = if retires_position_deletes {
+        // The delete rows the catalog holds, read with writers held. Each must be a
+        // position delete the scan applied: a commit that retires position deletes
+        // clears every row, and any other leaves a row of a picked file naming a file
+        // it replaced. The rows a retiring commit clears have their files removed once
+        // it lands.
+        let retired_vectors = if append_only {
             match self
                 .catalog
                 .get_table_delete_files(&self.table_metadata.table_id)
                 .await
             {
-                // The commit clears every delete-file row the catalog holds, so each
-                // must be a position delete the scan applied: of a file this pass
-                // rewrote, with no more positions than the vector the scan read for
-                // it holds (each vector holds every position deleted from its file).
-                Ok(rows) if rows.iter().all(|row| applied(row, &positions_at_capture)) => rows,
+                Ok(rows)
+                    if rows
+                        .iter()
+                        .all(|row| scan_applied_delete_row(row, &applied_lengths)) =>
+                {
+                    if retires_position_deletes {
+                        rows
+                    } else {
+                        Vec::new()
+                    }
+                }
                 // A row the in-memory vectors lack: this table's deletes differ from
                 // its catalog's, and clearing the row would drop a delete the scan
                 // did not apply. With writers held, no delete publishes a vector
@@ -30419,7 +30434,7 @@ impl CayenneTableProvider {
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
                         %error,
-                        "Aborting subset small-file rewrite: could not list the deletes it retires"
+                        "Aborting subset small-file rewrite: could not list the table's deletes"
                     );
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;

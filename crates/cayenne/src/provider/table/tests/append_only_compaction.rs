@@ -278,6 +278,13 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_retries_as_a_subset() {
 async fn four_files_and_a_delete(
     name: &str,
 ) -> (CayenneTableProvider, tempfile::TempDir, SessionContext) {
+    let (provider, temp_dir, ctx) = four_files(name).await;
+    delete_ids(&provider, &ctx, 0, 10).await;
+    (provider, temp_dir, ctx)
+}
+
+/// Four files of 50 rows each: ids 0 to 199, one file per append.
+async fn four_files(name: &str) -> (CayenneTableProvider, tempfile::TempDir, SessionContext) {
     let schema = id_value_schema();
     let ctx = SessionContext::new();
     let (provider, temp_dir) = create_cayenne_table_with_config(
@@ -291,7 +298,6 @@ async fn four_files_and_a_delete(
     for i in 0..4 {
         insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
     }
-    delete_ids(&provider, &ctx, 0, 10).await;
     (provider, temp_dir, ctx)
 }
 
@@ -402,6 +408,64 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
             .load()
             .is_empty(),
         "it retires both deletes"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// A table's first delete committed, but its vector never reached memory, which
+/// holds no delete. A subset rewrite of the file it names would replace that file
+/// with the deleted rows live and leave the row naming a file the snapshot lacks, so
+/// the pass aborts and reloads the table's deletes, and the next pass retires it.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
+    const NAME: &str = "pk_less_subset_unseen_first_delete";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    assert!(before.is_empty(), "fixture: the table holds no delete");
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(before);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..200).collect::<Vec<i64>>(),
+        "fixture: the delete's vector is not in memory"
+    );
+
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts: the catalog holds a delete it did not read"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    let rows = live_ids(&[0..150, 155..200]);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        rows,
+        "the reload hides the deleted rows"
+    );
+
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the next pass commits"
     );
     assert_eq!(scan_sorted_ids(&provider).await, rows);
     assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
