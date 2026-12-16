@@ -1308,6 +1308,11 @@ hint (`statistics_to_inexact`).
   writer that opens the table next reads its unsketched files, sketches them
   again and publishes the result. An inline flush's file is a write's: the
   record that adds the flushed rows' sketches to the published ones names it.
+  A batch staged on any instance and committed by the table's publisher is a
+  write too: the record that publishes the batch's sketches names its files.
+  A batch that arrives without sketches, on a table that sketches a column,
+  leaves its files for the next open to sketch, since its sender may have
+  failed to serialize them.
   A compaction marks none of its own files; a subset compaction records no
   statistics. A full compaction replaces the
   statistics: it sketches every row it rewrites, plus the rows of any write

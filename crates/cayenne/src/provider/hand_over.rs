@@ -1312,6 +1312,7 @@ impl MetadataCatalog for FencedCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
         let _change = self.admit_change()?;
         self.inner
@@ -1321,6 +1322,7 @@ impl MetadataCatalog for FencedCatalog {
                 deleted_inlined_ids,
                 data,
                 assigned_sequence,
+                delete_files,
             )
             .await
     }

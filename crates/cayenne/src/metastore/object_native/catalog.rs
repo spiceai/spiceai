@@ -807,6 +807,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
         self.for_table(table_id)
             .commit_inlined_mutation(
@@ -815,6 +816,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 deleted_inlined_ids,
                 data,
                 assigned_sequence,
+                delete_files,
             )
             .await
     }
