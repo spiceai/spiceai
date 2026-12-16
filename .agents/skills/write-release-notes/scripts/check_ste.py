@@ -101,10 +101,14 @@ BANNED_TERMS = {
     "rich set": "list them",
 }
 
-# Spice's forks are an internal detail: a reader cannot act on one, and the notes
-# describe what changed for the user instead. The verb ("the skill can fork
-# projects") is a product feature, so a modal or `to` before the word exempts it.
-FORK_RE = re.compile(r"(?<!\bcan )(?<!\bto )(?<!\bmay )(?<!\bwill )\bfork(?:s|ed)?\b", re.IGNORECASE)
+# The forks that Spice builds from are an internal detail: a reader cannot act on
+# one, so the notes describe what changed for the user instead. A project fork is
+# a product feature of the Spice.ai platform, so it is removed before the search.
+PROJECT_FORK_RE = re.compile(r"\bfork(?:s|ed|ing)?\s+(?:\w+\s+)?projects?\b|\bprojects?\s+forks?\b", re.IGNORECASE)
+FORK_RE = re.compile(r"\bfork(?:s|ed|ing)?\b", re.IGNORECASE)
+
+# The wording that SKILL.md gives for the upgrade verdict.
+UPGRADE_VERDICT_RE = re.compile(r"\bit is recommended to upgrade\b", re.IGNORECASE)
 
 # Pairs that must not both appear: the same concept written two ways forces the
 # reader to decide whether the difference is meaningful.
@@ -134,7 +138,7 @@ ADJECTIVAL_PARTICIPLES = {
     "advanced", "based", "called", "dedicated", "deprecated", "detailed",
     "disabled", "distributed", "documented", "enabled", "experimental",
     "federated", "fixed", "included", "limited", "licensed", "located",
-    "named", "nested", "recommended", "related", "required", "shared", "supported",
+    "named", "nested", "related", "required", "shared", "supported",
     "unaffected", "unchanged", "undefined", "unsupported", "unused",
 }
 BY_GERUND_RE = re.compile(r"\bby\s+(\w+ing)\b", re.IGNORECASE)
@@ -209,12 +213,13 @@ def strip_markdown(text: str) -> str:
     return text.strip()
 
 
-def prose_lines(lines: list[str]) -> list[tuple[int, str, bool]]:
+def prose_lines(lines: list[str], include_structure: bool = False) -> list[tuple[int, str, bool]]:
     """Yield (line_number, prose, is_list_item) for author-written prose only.
 
     The list flag bounds a block: a run of bullets is already the structure the
     paragraph-length rule asks for, so bullets must neither be counted together
-    as one long paragraph nor joined into one long sentence.
+    as one long paragraph nor joined into one long sentence. `include_structure`
+    also yields the headings and table rows of the authored sections.
     """
     out: list[tuple[int, str, bool]] = []
     in_code = False
@@ -236,11 +241,15 @@ def prose_lines(lines: list[str]) -> list[tuple[int, str, bool]]:
                 in_mechanical = True
             elif line.startswith("## "):
                 in_mechanical = False
+            if include_structure and not in_mechanical:
+                out.append((idx, strip_markdown(line.lstrip("# ")), False))
             continue
 
         if in_mechanical:
             continue
         if line.strip().startswith("|"):  # table row
+            if include_structure:
+                out.append((idx, strip_markdown(line), False))
             continue
         if line.strip().startswith("<!--"):
             continue
@@ -434,17 +443,6 @@ def check_file(path: str) -> Report:
                     )
                 )
 
-        if FORK_RE.search(sentence):
-            report.errors.append(
-                Finding(
-                    line_no,
-                    "internal-detail",
-                    "A Spice fork is an internal detail. Describe what changed "
-                    "for the user, and link the upstream issue.",
-                    excerpt,
-                )
-            )
-
         first_word = re.match(r"([A-Za-z]+)", sentence)
         gerund_hits: list[str] = []
         if first_word and first_word.group(1).lower() in PARTICIPLE_CONNECTIVES:
@@ -474,7 +472,7 @@ def check_file(path: str) -> Report:
                 )
             )
 
-        passive_match = PASSIVE_RE.search(sentence)
+        passive_match = PASSIVE_RE.search(UPGRADE_VERDICT_RE.sub("", sentence))
         if passive_match and passive_match.group(1).lower() in ADJECTIVAL_PARTICIPLES:
             passive_match = None
         if passive_match:
@@ -498,6 +496,19 @@ def check_file(path: str) -> Report:
                     f"Four or more stacked nouns ('{stack}'). Break them with a "
                     "preposition or a hyphen.",
                     excerpt,
+                )
+            )
+
+    # Headings and table cells are not sentences, but a reader sees them.
+    for line_no, text, _ in prose_lines(lines, include_structure=True):
+        if FORK_RE.search(PROJECT_FORK_RE.sub("", text)):
+            report.errors.append(
+                Finding(
+                    line_no,
+                    "internal-detail",
+                    "A fork that Spice builds from is an internal detail. Describe "
+                    "what changed for the user, and link the upstream issue.",
+                    text if len(text) <= 120 else text[:117] + "...",
                 )
             )
 

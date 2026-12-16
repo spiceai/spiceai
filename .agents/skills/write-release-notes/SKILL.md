@@ -28,24 +28,20 @@ A wrong claim is not an editorial decision. When a PR, an advisory, or [a run of
 
 Release candidates after rc.1 and patch releases ship from a release branch, `release/X.Y`, by cherry-pick, while trunk keeps moving. A range that ends at trunk or `HEAD` silently pulls in work that is not in the release, and the notes then describe changes users will not get.
 
-- Run `git fetch origin --tags` first. If it reports `would clobber existing tag` for a release tag, that tag moved on the remote after you last fetched it, and your local copy is stale. Read the remote tag into its own ref and use that as `<prev-tag>`: `git fetch origin refs/tags/<tag>:refs/remotes/origin/tags/<tag>`.
-- If the new tag exists, use `<prev-tag>..<new-tag>`.
-- Otherwise, if `origin/release/X.Y` exists for the version, use `<prev-tag>..origin/release/X.Y`.
+- Run `git fetch origin --tags` first. A release tag can move on the remote, and then the fetch prints `would clobber existing tag` and keeps your stale copy. So read the previous tag from the remote into its own ref: `git fetch origin refs/tags/<prev-tag>:refs/remotes/origin/tags/<prev-tag>`. Below, `<prev-ref>` is that ref, for `git`, and `<prev-tag>` is the tag name, for `gh`.
+- If the new tag exists, use `<prev-ref>..<new-tag>`.
+- Otherwise, if `origin/release/X.Y` exists for the version, use `<prev-ref>..origin/release/X.Y`.
 - Use `origin/trunk` only for a release cut directly from trunk. Never use `HEAD`: the current checkout can be any branch. If you cannot tell which ref the release is cut from, ask.
 - Cherry-picked commits can lack the PR number or carry a suffix such as `(release/2.4)`. Find the original PR from the subject: `git log origin/trunk --fixed-strings --grep='<subject>' --format='%s'`, or `gh pr list --state merged --search '<subject>'`. One PR can arrive as several commits (the fix plus its test or doc follow-ups); list the PR once.
 - Release-branch housekeeping (version bumps, regenerated schema files) is noise.
 - A fix can be in the notes while its PR is still open. Check the state of every PR that the notes list (`gh pr view <num> --json state`), and name each open one in your report: the notes must not merge before it does.
-- A PR can merge after the previous release's notes were written and before its tag, and then it is in no notes at all. This lists the merges of the previous release that its notes do not mention:
+- A PR can merge after the previous release's notes were written and before its tag, and then it is in no notes at all. This lists the merges of the previous release that its notes do not link:
 
   ```bash
-  prev=<prev-tag> older=<tag-before-prev> notes=docs/release_notes/<prev-version>.md
-  git log $older..$prev --first-parent --format='%s' | while IFS= read -r subject; do
-    nums=$(grep -oE '#[0-9]+' <<<"$subject" | tr -d '#' | paste -sd'|' -)
-    [ -n "$nums" ] && grep -qE "pull/($nums)\)" "$notes" || echo "$subject"
-  done
+  python3 .agents/skills/write-release-notes/scripts/unlisted_merges.py <ref-before-prev> <prev-ref> docs/release_notes/<prev-version>.md
   ```
 
-  Most of the list is noise. The user-visible PRs in it shipped in the previous release, so do not add them to this one. Report them as a gap in the previous notes. The GitHub release page can be newer than the file, so also compare the file with `gh release view <prev-tag> --json body -q .body`, and report a claim on which they differ.
+  Most of the list is noise, and a later revert can cancel a merge in it. The user-visible changes that remain shipped in the previous release, so do not add them to this one. Report them as a gap in the previous notes. The GitHub release page can be newer than the file, so also compare the file with `gh release view <prev-tag> --json body -q .body`, and report a claim on which they differ.
 - For the first RC of a minor release, fixes that were cherry-picked into the previous line's patch releases already shipped. Check the previous patch notes before you describe them as new.
 
 ## Shape the notes as an inverted pyramid
@@ -280,7 +276,7 @@ Use the thematic order below to group the remaining subsections and to break tie
 
   When Spice already had an upstream fix before the upgrade, say that the behavior does not change. Link the upstream release.
 - **Fork changes.** Spice pins forks of DataFusion, Arrow, duckdb-rs, and others. A fork is an internal detail: do not mention a fork, a pin, a revision, or a backport in the authored prose or in the version table. The improvements that a moved pin brings in are not internal, and a PR title such as "bump the pin" hides them. Pull each one through as its own ranked change:
-  1. Run `scripts/dependency_changes.py <prev-tag> <release-ref>` (below). It prints each git revision that moved, with the command that lists the commits in between. A PR that is still open moves the pin again, so read its diff too. If the status is `diverged`, the fork was cut again from a new base, so compare the patch lists in `docs/dev/fork_patches.md` at both refs.
+  1. Run `python3 .agents/skills/write-release-notes/scripts/dependency_changes.py <prev-ref> <release-ref>`. It prints each git revision that moved, with the command that lists the commits in between. An open PR that the notes list can move a pin again, so read its diff too. If the status is `diverged`, the new revision lacks some commits of the old one, so also compare the patch lists in `docs/dev/fork_patches.md` at both refs.
   2. For each commit, read the fork PR, the upstream PR, and the upstream issue. The upstream text usually has the widest trigger, the affected versions, and the cost. The Spice PR usually has only the case that Spice hit.
   3. Describe the symptom and the trigger in the user's terms, in the section for the area, such as `### SQL Query Bug Fixes`. Link the upstream issue (`apache/datafusion#26454`), not the fork PR.
 
@@ -297,10 +293,10 @@ Use the thematic order below to group the remaining subsections and to break tie
   | `zip` 3                | v3.0.0  | Removed |
   ```
 
-  DataFusion is the first row. Use the product name for a major dependency and the backticked crate name for a crate. Read every version from the previous tag and from the release ref, never from a PR title. A crates.io dependency's version comes from `Cargo.lock`. This lists every crate whose locked versions changed:
+  When the DataFusion version changes, it is the first row. Use the product name for a major dependency and the backticked crate name for a crate. Read every version from the previous tag and from the release ref, never from a PR title. A crates.io dependency's version comes from `Cargo.lock`. The script from [Fork changes](#dependencies) lists every crate whose locked versions changed:
 
   ```bash
-  python3 .agents/skills/write-release-notes/scripts/dependency_changes.py v2.4.2 origin/release/2.4
+  python3 .agents/skills/write-release-notes/scripts/dependency_changes.py <prev-ref> origin/release/2.4
   ```
 
   A git dependency, which the script marks `(git)`, can carry a placeholder version there. Vortex's tagged releases publish `0.1.0`, so `Cargo.lock` reads `vortex 0.1.0` for Vortex v0.86.1. For such a dependency, take the release from the comment on its pin in the root `Cargo.toml` at both refs (`# branch: spiceai-55 (vortex 0.86.1)`), and check it against the fork branch or the upstream tag.
