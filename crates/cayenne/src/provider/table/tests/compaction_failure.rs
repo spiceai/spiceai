@@ -424,7 +424,9 @@ async fn a_paused_small_file_pass_leaves_the_bake_running() {
     )
     .await;
     install_int64_deletes(&provider, &[(0, 15)]);
-    provider.compaction_backoff.record(&Err::<bool, ()>(()));
+    provider
+        .compaction_backoff
+        .record(&Err::<bool, ()>(()), std::time::Instant::now());
     assert!(
         provider.compaction_backoff.current_pause().is_some(),
         "fixture: the small-file pass is paused"
@@ -484,7 +486,9 @@ async fn a_paused_small_file_pass_leaves_the_reclaim_running() {
         "fixture: the upserts' tombstones are over the trigger of two"
     );
     provider.forget_auto_reclaim_pace();
-    provider.compaction_backoff.record(&Err::<bool, ()>(()));
+    provider
+        .compaction_backoff
+        .record(&Err::<bool, ()>(()), std::time::Instant::now());
 
     assert!(
         provider

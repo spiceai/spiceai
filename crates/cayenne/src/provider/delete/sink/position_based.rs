@@ -1102,12 +1102,16 @@ impl CayenneDeletionSink {
             Ok(rows) => {
                 // The catalog assigns a row its id when it commits it, so the
                 // rows are matched by the files they name.
+                let recorded: std::collections::HashSet<&str> =
+                    rows.iter().map(|row| row.path.as_str()).collect();
                 let landed = delete_file_paths
                     .iter()
-                    .all(|path| rows.iter().any(|row| &row.path == path));
+                    .all(|path| recorded.contains(path.as_str()));
                 if landed {
-                    tracing::warn!(
-                        "Dataset '{table}': the metastore reported that a delete failed to commit, but it did commit, so it is published. Cause: {error}"
+                    tracing::debug!(
+                        table,
+                        %error,
+                        "A delete whose commit reported a failure did commit, so it is published"
                     );
                 }
                 Ok(landed)

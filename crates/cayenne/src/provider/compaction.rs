@@ -529,9 +529,9 @@ pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(
 /// (a rewrite the memory pool cannot hold) would otherwise run after every write. A
 /// paused pass spends no file credit, so the first trigger after the pause runs
 /// it. A pass that commits ends the pause; one that declines (a write in flight,
-/// the compaction lock held) keeps it. A failure more than
-/// [`COMPACTION_FAILURE_BACKOFF_MAX`] after the last pause ended starts again at
-/// the shortest pause.
+/// the compaction lock held) keeps it. A failing pass pauses for at least as long
+/// as it ran. One that started more than [`COMPACTION_FAILURE_BACKOFF_MAX`] after
+/// the last pause ended starts again at the shortest pause.
 #[derive(Debug, Default)]
 pub(crate) struct CompactionBackoff {
     /// When the pause ends, and how long it was.
@@ -557,23 +557,30 @@ impl CompactionBackoff {
         })
     }
 
-    /// Record the outcome of a pass that ran: `Ok(true)` when it committed.
-    pub(crate) fn record<E>(&self, outcome: &Result<bool, E>) {
-        self.record_at(outcome, Instant::now());
+    /// Record the outcome of a pass that ran from `started` until now: `Ok(true)`
+    /// when it committed.
+    pub(crate) fn record<E>(&self, outcome: &Result<bool, E>, started: Instant) {
+        self.record_at(outcome, started, Instant::now());
     }
 
-    fn record_at<E>(&self, outcome: &Result<bool, E>, now: Instant) {
+    /// A failure pauses the pass for at least as long as the pass ran, so a pass
+    /// that holds writers off while it fails leaves them as long to catch up. Its
+    /// quiet spell is measured from when it started, so a pass that ran past the
+    /// longest pause still counts as the next consecutive failure.
+    fn record_at<E>(&self, outcome: &Result<bool, E>, started: Instant, now: Instant) {
         let mut pause = self.pause.lock();
         match outcome {
             Ok(true) => *pause = None,
             Ok(false) => {}
             Err(_) => {
                 let next = match *pause {
-                    Some((until, last)) if now <= until + COMPACTION_FAILURE_BACKOFF_MAX => {
-                        last.saturating_mul(2).min(COMPACTION_FAILURE_BACKOFF_MAX)
+                    Some((until, last)) if started <= until + COMPACTION_FAILURE_BACKOFF_MAX => {
+                        last.saturating_mul(2)
                     }
                     _ => COMPACTION_FAILURE_BACKOFF_MIN,
-                };
+                }
+                .max(now.saturating_duration_since(started))
+                .min(COMPACTION_FAILURE_BACKOFF_MAX);
                 *pause = Some((now + next, next));
             }
         }
@@ -1934,45 +1941,65 @@ mod tests {
     #[test]
     fn the_failure_pause_doubles_until_a_pass_commits_or_failures_stop() {
         let backoff = CompactionBackoff::default();
-        backoff.record(&Err::<bool, ()>(()));
+        backoff.record(&Err::<bool, ()>(()), Instant::now());
         backoff.end_pause();
-        backoff.record(&Ok::<bool, ()>(false));
+        backoff.record(&Ok::<bool, ()>(false), Instant::now());
         assert_eq!(
             backoff.last_pause(),
             Some(COMPACTION_FAILURE_BACKOFF_MIN),
             "a pass that declines keeps the pause"
         );
-        backoff.record(&Err::<bool, ()>(()));
+        backoff.record(&Err::<bool, ()>(()), Instant::now());
         assert_eq!(
             backoff.last_pause(),
             Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
             "a failure in a row doubles it"
         );
-        backoff.record(&Ok::<bool, ()>(true));
+        backoff.record(&Ok::<bool, ()>(true), Instant::now());
         assert_eq!(backoff.last_pause(), None, "a pass that commits ends it");
         assert_eq!(backoff.current_pause(), None);
 
-        // The window runs for the longest pause from when the last pause ended.
+        // The window runs for the longest pause from when the last pause ended,
+        // to when the next failing pass started.
         let second = Duration::from_secs(1);
+        let minute = Duration::from_secs(60);
         let start = Instant::now();
-        backoff.record_at(&Err::<bool, ()>(()), start);
+        backoff.record_at(&Err::<bool, ()>(()), start, start);
         let ended = start + COMPACTION_FAILURE_BACKOFF_MIN;
         let inside = ended + COMPACTION_FAILURE_BACKOFF_MAX.saturating_sub(second);
-        backoff.record_at(&Err::<bool, ()>(()), inside);
+        backoff.record_at(&Err::<bool, ()>(()), inside, inside);
         assert_eq!(
             backoff.last_pause(),
             Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
             "a failure just inside the window doubles the pause"
         );
         let ended = inside + COMPACTION_FAILURE_BACKOFF_MIN * 2;
-        backoff.record_at(
-            &Err::<bool, ()>(()),
-            ended + COMPACTION_FAILURE_BACKOFF_MAX + second,
-        );
+        let late = ended + COMPACTION_FAILURE_BACKOFF_MAX + second;
+        backoff.record_at(&Err::<bool, ()>(()), late, late);
         assert_eq!(
             backoff.last_pause(),
             Some(COMPACTION_FAILURE_BACKOFF_MIN),
             "a failure past the window starts over"
+        );
+
+        // A pass that starts as the pause ends and fails long after is the next
+        // failure in a row, and pauses for as long as it ran.
+        let ended = late + COMPACTION_FAILURE_BACKOFF_MIN;
+        let failed = ended + COMPACTION_FAILURE_BACKOFF_MAX + minute;
+        backoff.record_at(&Err::<bool, ()>(()), ended, failed);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MAX),
+            "a pass that ran past the longest pause pauses for the longest"
+        );
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed);
+        let started = failed + minute;
+        let failed = started + 3 * minute;
+        backoff.record_at(&Err::<bool, ()>(()), started, failed);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(3 * minute),
+            "a first failure that ran three minutes pauses three minutes"
         );
     }
 
@@ -1982,7 +2009,7 @@ mod tests {
     fn a_pause_belongs_to_the_failure_that_started_it() {
         let backoff = CompactionBackoff::default();
         let started = Instant::now();
-        backoff.record_at(&Err::<bool, ()>(()), started);
+        backoff.record_at(&Err::<bool, ()>(()), started, started);
         let before = started
             .checked_sub(Duration::from_secs(1))
             .expect("an earlier instant");

@@ -273,17 +273,15 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_retries_as_a_subset() {
     assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
 }
 
-/// The subset rewrite that retires a PK-less table's position deletes clears every
-/// delete-file row the catalog holds, so it refuses a row the in-memory vectors lack
-/// that names a file it keeps: clearing it would drop a delete the scan did not
-/// apply. It aborts and keeps the row.
-#[tokio::test]
-async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick() {
-    const NAME: &str = "pk_less_subset_unread_delete";
+/// Four files of 50 rows each (ids 0 to 199, one file per append), and a delete of
+/// ids below 10, in the first file.
+async fn four_files_and_a_delete(
+    name: &str,
+) -> (CayenneTableProvider, tempfile::TempDir, SessionContext) {
     let schema = id_value_schema();
     let ctx = SessionContext::new();
-    let (provider, _temp_dir) = create_cayenne_table_with_config(
-        NAME,
+    let (provider, temp_dir) = create_cayenne_table_with_config(
+        name,
         Arc::clone(&schema),
         one_file_per_append(),
         Vec::new(),
@@ -293,58 +291,69 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
     for i in 0..4 {
         insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
     }
+    delete_ids(&provider, &ctx, 0, 10).await;
+    (provider, temp_dir, ctx)
+}
+
+/// Delete the rows whose id is in `first..end`.
+async fn delete_ids(provider: &CayenneTableProvider, ctx: &SessionContext, first: i64, end: i64) {
+    use datafusion_expr::{col, lit};
     let plan = provider
         .delete_from(
             &ctx.state(),
-            vec![datafusion_expr::col("id").lt(datafusion_expr::lit(10_i64))],
+            vec![col("id").gt_eq(lit(first)).and(col("id").lt(lit(end)))],
         )
         .await
         .expect("filtered delete plan");
     datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .expect("filtered delete executed");
+}
 
-    let listed = list_current(&provider).await;
-    let named: std::collections::HashSet<String> = provider
-        .pk_deletion_strategy()
-        .position_cache()
+fn live_ids(ranges: &[std::ops::Range<i64>]) -> Vec<i64> {
+    ranges.iter().cloned().flatten().collect()
+}
+
+/// The subset rewrite that retires a PK-less table's position deletes clears every
+/// delete-file row the catalog holds, so it refuses a row the in-memory vectors lack:
+/// clearing it would drop a delete the scan did not apply. Here a delete committed
+/// but its vector never reached memory, so the pick leaves out the file it names.
+/// The pass aborts and reloads the table's deletes, which hides the deleted rows,
+/// and the next pick takes in the file and retires the delete.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
+    const NAME: &str = "pk_less_subset_unread_delete";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    let unseen = cache
         .load()
         .keys()
-        .map(|location| file_name_of(location).to_string())
-        .collect();
-    let kept = listed
+        .find(|location| !before.contains_key(*location))
+        .cloned()
+        .expect("fixture: the delete names a file no earlier delete did");
+    cache.store(before);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..200).collect::<Vec<i64>>(),
+        "fixture: the delete's vector is not in memory"
+    );
+
+    let listed = list_current(&provider).await;
+    let others: Vec<(String, u64)> = listed
         .files
         .iter()
-        .position(|(path, _)| !named.contains(file_name_of(path)))
-        .expect("fixture: a file no delete names");
-    let mut others = listed.files.clone();
-    let (kept_path, _) = others.remove(kept);
-    provider
-        .catalog
-        .add_delete_file(crate::metadata::DeleteFile {
-            delete_file_id: uuid::Uuid::now_v7().to_string(),
-            table_id: provider.table_metadata.table_id.clone(),
-            source_data_file_path: Some(file_name_of(&kept_path).to_string()),
-            path: "never-loaded.arrow".to_string(),
-            path_is_relative: true,
-            format: "arrow_ipc".to_string(),
-            delete_count: 1,
-            file_size_bytes: 0,
-            deletion_type: crate::metadata::DeletionType::PositionBased,
-            sequence_number: 0,
-            reinsert_sequence: None,
-        })
-        .await
-        .expect("record a delete the cache lacks");
-
+        .filter(|(path, _)| file_name_of(path) != file_name_of(&unseen))
+        .cloned()
+        .collect();
     let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
     assert!(
-        !candidate.paths.contains(&kept_path.as_str()),
-        "fixture: the pick keeps the file the recorded delete names"
-    );
-    assert!(
-        provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
-        "fixture: the in-memory vectors all name picked files"
+        !candidate
+            .paths
+            .iter()
+            .any(|path| file_name_of(path) == file_name_of(&unseen)),
+        "fixture: the pick leaves out the file the unseen delete names"
     );
     assert!(
         !provider
@@ -359,21 +368,104 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
         "the pass aborts: the catalog holds a delete it did not read"
     );
     assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
-    let rows = provider
-        .catalog
-        .get_table_delete_files(&provider.table_metadata.table_id)
-        .await
-        .expect("delete files listed");
-    assert!(
-        rows.iter()
-            .any(|row| row.source_data_file_path.as_deref() == Some(file_name_of(&kept_path))),
-        "the unread delete stays recorded: {rows:?}"
-    );
-
+    let rows = live_ids(&[10..150, 155..200]);
     assert_eq!(
         scan_sorted_ids(&provider).await,
-        (10..200).collect::<Vec<i64>>()
+        rows,
+        "the reload hides the deleted rows"
     );
+
+    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    assert!(
+        candidate
+            .paths
+            .iter()
+            .any(|path| file_name_of(path) == file_name_of(&unseen)),
+        "the next pick takes in the file the delete names"
+    );
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the next pass commits"
+    );
+    assert!(
+        provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .is_empty(),
+        "it retires both deletes"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// A picked file whose vector in memory holds fewer positions than its recorded
+/// delete: a later delete of the same file committed, but memory kept the earlier
+/// vector. The subset rewrite would clear the newer delete without applying it, so
+/// it aborts and reloads the table's deletes, and the next pass retires it.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
+    const NAME: &str = "pk_less_subset_short_vector";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 20, 25).await;
+    assert_eq!(
+        cache.load().len(),
+        before.len(),
+        "fixture: the second delete names the same file as the first"
+    );
+    cache.store(before);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..200).collect::<Vec<i64>>(),
+        "fixture: memory holds the first delete's vector"
+    );
+
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts: the scan held a shorter vector than the catalog records"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    let rows = live_ids(&[10..20, 25..200]);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        rows,
+        "the reload hides the deleted rows"
+    );
+
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the next pass commits"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
 }
 
 /// A table with no primary key compacts by the subset rewrite: the pass re-encodes only

@@ -796,8 +796,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 )
                 .await
             {
-                // A commit that records deletion vectors may land with its
-                // response lost, so it is read back.
+                // A commit may land with its response lost. One that records
+                // deletion vectors is read back, since a vector the table did not
+                // publish stops compaction; an inline-only rewrite is not.
                 let landed = if delete_file_paths.is_empty() {
                     Ok(false)
                 } else {
