@@ -362,15 +362,50 @@ async fn two_file_table(
     (bucket, data_url, ctx, provider)
 }
 
+/// How a test deletes every row up to `cut`: with a SQL `DELETE`, or with a
+/// retention pass whose filter expires those rows.
+#[derive(Clone, Copy)]
+enum DeleteBy {
+    Sql,
+    Retention,
+}
+
+impl DeleteBy {
+    async fn run(
+        self,
+        table: CayenneTableProvider,
+        state: datafusion::execution::SessionState,
+        cut: i64,
+    ) -> datafusion_common::Result<()> {
+        let up_to_cut = datafusion_expr::col("id").lt_eq(datafusion_expr::lit(cut));
+        match self {
+            Self::Sql => {
+                let plan = table.delete_from(&state, vec![up_to_cut]).await?;
+                datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+            }
+            Self::Retention => {
+                let mut table = table;
+                table.retention_filters = vec![up_to_cut];
+                assert_eq!(
+                    table
+                        .apply_retention_filters()
+                        .await
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?,
+                    RetentionPass::Deleted(u64::try_from(cut).expect("a count"))
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A delete on a table with no primary key that leaves no row in one file and
 /// some rows in another takes the first file out of the manifest and writes a
 /// vector for the second, in one commit. A scan that lists the snapshot after
 /// that commit and before its publish sees all of the delete or none of it,
 /// never the removed file gone while the other file's deleted rows remain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_or_none_of_it() {
-    const NAME: &str = "removal_window";
-    let (bucket, data_url, ctx, provider) = two_file_table(NAME).await;
+async fn a_scan_in_the_commit_window_sees_all_or_none(name: &'static str, by: DeleteBy) {
+    let (bucket, data_url, ctx, provider) = two_file_table(name).await;
     let total = 2 * ROWS_PER_WRITE;
     let cut = ROWS_PER_WRITE + ROWS_PER_WRITE / 2;
     let before = expected_after(2);
@@ -395,14 +430,7 @@ async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_o
             })
         }));
     }
-    let plan = provider
-        .delete_from(
-            &ctx.state(),
-            vec![datafusion_expr::col("id").lt_eq(datafusion_expr::lit(cut))],
-        )
-        .await
-        .expect("delete plan");
-    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+    by.run(provider.clone_for_write(), ctx.state(), cut)
         .await
         .expect("delete");
     let task = scan
@@ -425,20 +453,28 @@ async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_o
         Arc::new(Placed::open_catalog(&bucket).await),
         &reopen_ctx,
     )
-    .open(NAME)
+    .open(name)
     .await
     .expect("reopen the placed table");
     assert_eq!(count_and_sum(&reopened).await, after, "rows after a reopen");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_or_none_of_it() {
+    a_scan_in_the_commit_window_sees_all_or_none("removal_window", DeleteBy::Sql).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_file_removing_retention_commit_and_its_publish_sees_all_or_none_of_it() {
+    a_scan_in_the_commit_window_sees_all_or_none("retention_window", DeleteBy::Retention).await;
 }
 
 /// The same delete cancelled after its commit lands and before its publish,
 /// with a scan that lists the snapshot again waiting on the fence the delete
 /// holds: the scan is refused rather than shown the removal without the other
 /// file's vector, and a reopen serves the committed delete.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_file_removing_delete_cancelled_before_its_publish_refuses_a_waiting_scan() {
-    const NAME: &str = "removal_cancelled";
-    let (bucket, data_url, ctx, provider) = two_file_table(NAME).await;
+async fn cancelled_before_its_publish_refuses_a_waiting_scan(name: &'static str, by: DeleteBy) {
+    let (bucket, data_url, ctx, provider) = two_file_table(name).await;
     let total = 2 * ROWS_PER_WRITE;
     let cut = ROWS_PER_WRITE + ROWS_PER_WRITE / 2;
     let after = (total - cut, (cut + 1..=total).map(|id| id * 10).sum());
@@ -469,19 +505,7 @@ async fn a_file_removing_delete_cancelled_before_its_publish_refuses_a_waiting_s
             })
         }));
     }
-    let delete = {
-        let writer = provider.clone_for_write();
-        let state = ctx.state();
-        tokio::spawn(async move {
-            let plan = writer
-                .delete_from(
-                    &state,
-                    vec![datafusion_expr::col("id").lt_eq(datafusion_expr::lit(cut))],
-                )
-                .await?;
-            datafusion::physical_plan::collect(plan, state.task_ctx()).await
-        })
-    };
+    let delete = tokio::spawn(by.run(provider.clone_for_write(), ctx.state(), cut));
     tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified())
         .await
         .expect("the delete commits and runs the hook");
@@ -507,8 +531,19 @@ async fn a_file_removing_delete_cancelled_before_its_publish_refuses_a_waiting_s
         Arc::new(Placed::open_catalog(&bucket).await),
         &reopen_ctx,
     )
-    .open(NAME)
+    .open(name)
     .await
     .expect("reopen the placed table");
     assert_eq!(count_and_sum(&reopened).await, after, "rows after a reopen");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_removing_delete_cancelled_before_its_publish_refuses_a_waiting_scan() {
+    cancelled_before_its_publish_refuses_a_waiting_scan("removal_cancelled", DeleteBy::Sql).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_removing_retention_pass_cancelled_before_its_publish_refuses_a_waiting_scan() {
+    cancelled_before_its_publish_refuses_a_waiting_scan("retention_cancelled", DeleteBy::Retention)
+        .await;
 }

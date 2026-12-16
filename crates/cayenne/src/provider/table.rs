@@ -25608,6 +25608,7 @@ impl CayenneTableProvider {
     /// catalog commit, because a scan that lists the snapshot reads the
     /// catalog's manifest: between the commit and the publish it would find the
     /// files gone and the deletion vectors of the same delete not yet applied.
+    /// Scans of the table wait for such a commit, its retries included.
     pub(crate) async fn lock_delete_publish(&self) -> DeletePublishFences {
         DeletePublishFences {
             _visibility: self.visibility_lock_arc().lock_owned().await,

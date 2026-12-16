@@ -1129,6 +1129,10 @@ impl CayenneDeletionSink {
             }
         };
         prepared.mark_catalog_committed();
+        #[cfg(test)]
+        if let Some(table) = &self.owner {
+            table.run_test_after_delete_commit_hook().await;
+        }
         let deleted = prepared.deleted_count();
         match &removal {
             Some((table, fences)) => table.publish_delete_under_fences(
