@@ -442,8 +442,14 @@ impl Service {
                     && let Some(writer) =
                         crate::staged_ingest::writer_elsewhere(df, &table.to_string())
                 {
-                    match crate::staged_ingest::append_at(df, &table.to_string(), &writer, &batch)
-                        .await
+                    match crate::staged_ingest::append_at(
+                        df,
+                        &table.to_string(),
+                        &writer,
+                        &batch,
+                        Some(OtlpSignal::Metrics),
+                    )
+                    .await
                     {
                         Ok(rows) => tracing::debug!(
                             "OpenTelemetry export: instance '{writer}' stored {rows} data point(s) in metrics store dataset '{table}', which it writes"

@@ -3572,7 +3572,7 @@ impl DataFusion {
     }
 
     /// [`Self::write_data`], or with `signal` [`Self::write_data_storing`].
-    async fn write_data_checked(
+    pub(crate) async fn write_data_checked(
         &self,
         table_reference: &TableReference,
         data_update: DataUpdate,

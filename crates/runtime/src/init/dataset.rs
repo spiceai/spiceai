@@ -294,6 +294,11 @@ impl DatasetLoadSummary {
     }
 }
 
+/// The OpenTelemetry signal the table a load of `dataset` registers stores, if any.
+fn stored_signal(dataset: &Dataset) -> Option<crate::otlp_datasets::OtlpSignal> {
+    crate::dataconnector::sink::stores_of(dataset).map(|store| store.signal)
+}
+
 impl Runtime {
     /// Reports that `ds`'s configuration was refused: no retry loads it, only a new
     /// configuration ([`DatasetLoads::refuse`]).
@@ -318,13 +323,34 @@ impl Runtime {
     ///
     /// [`DatasetLoads::refuses`]: crate::init::dataset_loads::DatasetLoads::refuses
     pub(crate) fn refuses(&self, dataset: &str) -> bool {
-        if self.dataset_loads.rejects(dataset) {
+        if self.rejects(dataset) {
             return true;
         }
         match Dataset::parse_table_reference(dataset) {
             Ok(name) => self.dataset_loads.refuses(&name),
             Err(_) => true,
         }
+    }
+
+    /// Whether the definition the spicepod gives the dataset it names `dataset` was rejected
+    /// before any load, or names it with a name no dataset can take, so it never loads until
+    /// it changes.
+    pub(crate) fn rejects(&self, dataset: &str) -> bool {
+        self.dataset_loads.rejects(dataset) || Dataset::parse_table_reference(dataset).is_err()
+    }
+
+    /// Whether a load of the dataset the spicepod names `dataset` is still running that may
+    /// register a table storing `signal`, as one of the definition an edit replaced with one
+    /// that was rejected ([`DatasetLoads::may_register_store`]).
+    ///
+    /// [`DatasetLoads::may_register_store`]: crate::init::dataset_loads::DatasetLoads::may_register_store
+    pub(crate) fn may_register_store(
+        &self,
+        dataset: &str,
+        signal: crate::otlp_datasets::OtlpSignal,
+    ) -> bool {
+        Dataset::parse_table_reference(dataset)
+            .is_ok_and(|name| self.dataset_loads.may_register_store(&name, signal))
     }
 
     pub(crate) async fn load_datasets(self: Arc<Self>) {
@@ -463,7 +489,7 @@ impl Runtime {
             let ds_clone = Arc::clone(ds);
             let cloned_self = Arc::clone(&self);
             let load_semaphore = Arc::clone(&semaphore);
-            let load = self.dataset_loads.begin(&ds.name);
+            let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
             let future: PendingDatasetLoad = Box::pin(async move {
                 cloned_self
                     .load_dataset(ds_clone, bootstrap_status, load_semaphore, load)
@@ -1373,7 +1399,7 @@ impl Runtime {
         };
 
         let semaphore = Arc::clone(&self.dataset_load_semaphore);
-        let load = self.dataset_loads.begin(&ds.name);
+        let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
         self.load_dataset(ds, bootstrap_status, semaphore, load)
             .await;
     }
@@ -2193,7 +2219,9 @@ impl Runtime {
             {
                 let runtime = Arc::clone(&this);
                 let load_semaphore = Arc::clone(&this.dataset_load_semaphore);
-                let load = this.dataset_loads.begin(&dataset.name);
+                let load = this
+                    .dataset_loads
+                    .begin(&dataset.name, stored_signal(&dataset));
                 tokio::spawn(async move {
                     runtime
                         .load_dataset(dataset, bootstrap, load_semaphore, load)
@@ -3298,7 +3326,7 @@ impl Runtime {
                     let runtime = Arc::clone(&self);
                     let ds_clone = Arc::clone(ds);
                     let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-                    let load = self.dataset_loads.begin(&ds.name);
+                    let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
                     added_futures.insert(
                         resolve_table_reference(ds.name.clone()),
                         Box::pin(async move {
@@ -3318,7 +3346,7 @@ impl Runtime {
                         let runtime = Arc::clone(&self);
                         let ds_clone = Arc::clone(ds);
                         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-                        let load = self.dataset_loads.begin(&ds.name);
+                        let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
                         added_futures.insert(
                             resolve_table_reference(ds.name.clone()),
                             Box::pin(async move {
@@ -3395,9 +3423,10 @@ impl Runtime {
             let ds_clone = Arc::clone(ds);
             let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
             let load = if retains_registration {
-                self.dataset_loads.begin_replacing(&ds.name)
+                self.dataset_loads
+                    .begin_replacing(&ds.name, stored_signal(&ds))
             } else {
-                self.dataset_loads.begin(&ds.name)
+                self.dataset_loads.begin(&ds.name, stored_signal(&ds))
             };
             let load_future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                 runtime
@@ -3532,9 +3561,10 @@ impl Runtime {
         // Registered now rather than once the parent has loaded, so a Spicepod
         // change can supersede the load while it waits.
         let load = if retains_registration {
-            self.dataset_loads.begin_replacing(&ds.name)
+            self.dataset_loads
+                .begin_replacing(&ds.name, stored_signal(&ds))
         } else {
-            self.dataset_loads.begin(&ds.name)
+            self.dataset_loads.begin(&ds.name, stored_signal(&ds))
         };
         Box::pin(async move {
             let name = ds.name.clone();

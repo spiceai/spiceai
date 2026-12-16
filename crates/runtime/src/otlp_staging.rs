@@ -185,9 +185,9 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
-/// The stagers of this process, by dataset. Each lives as long as the
-/// process.
-static STAGERS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Stager>>>> =
+/// The stagers of this process, by dataset and signal. Each lives as long as
+/// the process.
+static STAGERS: LazyLock<parking_lot::Mutex<HashMap<(String, OtlpSignal), Arc<Stager>>>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 /// Reads the test settings now, so they are logged at startup.
@@ -262,7 +262,7 @@ pub(crate) async fn store_export(
 ) -> Result<(), Status> {
     let dataset = table.to_string();
     let name = signal.name();
-    df.ensure_sink_dataset(table.clone(), schema)
+    df.ensure_sink_dataset_storing(table.clone(), schema, Some(signal))
         .await
         .map_err(|error| {
             Status::unavailable(format!(
@@ -328,16 +328,18 @@ impl Stager {
     }
 }
 
-/// `dataset`'s stager, started on first use. Its lanes run on the query
-/// runtime, as commits do: staging encodes the rows into data files.
+/// The stager of `dataset`'s `signal` exports, started on first use. Its lanes
+/// run on the query runtime, as commits do: staging encodes the rows into data
+/// files.
 ///
-/// A dataset has one stager, whatever it stores: its lanes name their slices
-/// by lane and generation alone, so a second stager for the dataset would
-/// reuse the slice names of the first. `signal`, the one of its first export,
-/// only names the exports in the lanes' log lines.
+/// A dataset has one stager per signal, and its lanes stage and commit a
+/// batch only while the dataset stores that signal, so an edit that changes
+/// what the dataset stores refuses the exports of the old signal still
+/// waiting, as retryable. The lanes name their slices by signal, so two
+/// stagers of one dataset never share a slice.
 fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager> {
     let mut stagers = STAGERS.lock();
-    if let Some(stager) = stagers.get(dataset) {
+    if let Some(stager) = stagers.get(&(dataset.to_string(), signal)) {
         return Arc::clone(stager);
     }
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
@@ -356,18 +358,19 @@ fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager
             Arc::clone(&stager),
         ));
     }
-    stagers.insert(dataset.to_string(), Arc::clone(&stager));
+    stagers.insert((dataset.to_string(), signal), Arc::clone(&stager));
     stager
 }
 
 /// The name of a lane's slice: this process's, never reused by another run
 /// of the instance, whose batches would otherwise be taken for ones already
 /// committed.
-fn slice_name(lane: usize, generation: u64) -> String {
+fn slice_name(signal: OtlpSignal, lane: usize, generation: u64) -> String {
     format!(
-        "otlp-{}-{}-{lane}-{generation}",
+        "otlp-{}-{}-{}-{lane}-{generation}",
         util::instance_id::instance_id(),
-        util::instance_id::process_id().simple()
+        util::instance_id::process_id().simple(),
+        signal.name()
     )
 }
 
@@ -407,7 +410,8 @@ struct Staging {
 struct Lane {
     df: Arc<DataFusion>,
     dataset: String,
-    /// The signal whose exports the lane's log lines name.
+    /// The signal whose exports the lane stages: its batches are staged and
+    /// committed only while the dataset stores it.
     signal: OtlpSignal,
     /// The lane's index among its dataset's lanes.
     index: usize,
@@ -578,7 +582,7 @@ impl Lane {
     }
 
     fn slice(&self) -> String {
-        slice_name(self.index, self.generation)
+        slice_name(self.signal, self.index, self.generation)
     }
 
     /// Start a new slice when the current one has gone [`SLICE_IDLE_ROLL`]
@@ -628,6 +632,7 @@ impl Lane {
         });
         let df = Arc::clone(&self.df);
         let dataset = self.dataset.clone();
+        let signal = self.signal;
         let task = tokio::spawn(async move {
             let Some(schema) = schema else {
                 return Err("the batch held no rows".to_string());
@@ -649,7 +654,7 @@ impl Lane {
                 ));
             tokio::time::timeout(
                 STAGE_DEADLINE,
-                staged_ingest::stage(&df, &dataset, data, &slice, number),
+                staged_ingest::stage(&df, &dataset, data, &slice, number, Some(signal)),
             )
             .await
             .unwrap_or_else(|_| {
@@ -848,8 +853,11 @@ async fn send_until_definite(
         // writer's answer): the deadline bounds it, and once the batch may
         // have been sent its outcome is unknown, as a commit already started
         // may still finish.
-        let Ok(sent) =
-            tokio::time::timeout_at(deadline, staged_ingest::send(&df, &dataset, &staged)).await
+        let Ok(sent) = tokio::time::timeout_at(
+            deadline,
+            staged_ingest::send(&df, &dataset, &staged, Some(signal)),
+        )
+        .await
         else {
             return give_up(
                 "its send was not answered by the deadline, and a commit it started may still finish"

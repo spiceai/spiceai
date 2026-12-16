@@ -201,6 +201,9 @@ steps:
             - { from: 'otlp:traces', name: traces_bad_time, access: read_write, time_column: start_time, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             - { from: 'otlp:traces', name: traces_search_no_key, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: timestamp }, { name: span_name, full_text_search: { enabled: true } }], acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             - { from: 'otlp:metrics', name: metrics_list_index, access: read_write, time_column: time_unix_nano, time_format: unix_nanos, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)', indexes: { explicit_bounds: enabled } } }
+            # Another name for `otel_traces`, which it does not load: each export is
+            # stored in that table once.
+            - { <<: *traces, name: spice.public.otel_traces }
             # Its name is not one a dataset can take, so it cannot load either.
             - { from: 'otlp:traces', name: spice.public.traces_qualified, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             # Its definition does not build, so it cannot load until it changes either.

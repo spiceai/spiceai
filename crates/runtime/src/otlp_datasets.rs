@@ -28,6 +28,7 @@ limitations under the License.
 //! `from: sink` with the released `params.otlp_metrics: all` still stores metrics, with a
 //! deprecation warning; the unreleased `params.otlp_logs` fails the dataset's load.
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Weak};
 
 use arrow::datatypes::{Schema, SchemaRef};
@@ -916,7 +917,11 @@ impl StoreTarget {
 /// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) or by
 /// the runtime ([`Runtime::refuses`]: rejected before any load, or refused by a load that is
 /// no longer running), never loads until the spicepod changes, and its error explains why, so
-/// it is not waited for: that would hold back every export of its signal ([`readiness`]).
+/// it is not waited for: that would hold back every export of its signal ([`readiness`]). The
+/// exception is a rejected definition whose predecessor's load still runs and may register a
+/// table that stores the signal ([`Runtime::may_register_store`]).
+///
+/// Spicepod names that resolve to one table are one target.
 pub(crate) async fn store_targets(
     runtime: Option<&Weak<Runtime>>,
     signal: OtlpSignal,
@@ -933,12 +938,30 @@ pub(crate) async fn store_targets(
     };
     let datafusion = runtime.datafusion();
     let mut targets = Vec::new();
+    // Two spicepod names can name one table (`events` and `spice.public.events`); it is a
+    // target once, or each export would be stored in it twice.
+    let mut tables = HashSet::new();
     for dataset in &app.datasets {
         let table = TableReference::from(dataset.name.as_str());
+        let resolved = crate::datafusion::resolve_table_reference(table.clone());
+        if tables.contains(&resolved) {
+            continue;
+        }
         if let Some(store) = live_store(engine, &datafusion, &table).await
             && store.signal == signal
         {
+            tables.insert(resolved);
             targets.push(StoreTarget::of_store(store, table));
+            continue;
+        }
+        // A rejected definition never loads. A load of the definition it replaced may still run,
+        // and register a table that stores the signal: the export waits for it, or that table
+        // would miss an acknowledged export.
+        if runtime.rejects(&dataset.name) {
+            if runtime.may_register_store(&dataset.name, signal) {
+                tables.insert(resolved);
+                targets.push(StoreTarget::waiting(signal, table));
+            }
             continue;
         }
         if dataset_signal(dataset) != Some(signal) {
@@ -978,6 +1001,7 @@ pub(crate) async fn store_targets(
         }
         // No table that stores the signal serves it yet: it is loading, or a table its
         // configuration replaces still serves another signal or none.
+        tables.insert(resolved);
         targets.push(StoreTarget::waiting(signal, table));
     }
     targets

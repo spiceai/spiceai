@@ -569,6 +569,13 @@ message PublishRequest {
     // committed since the files were read.
     reserved 5;
     reserved "replace_files";
+    // The OpenTelemetry signal whose records the change holds (`logs`,
+    // `metrics` or `traces`), or empty for any other rows. The publisher
+    // refuses the change unless the dataset stores that signal, so records
+    // sent just before a Spicepod edit changed what the dataset stores are not
+    // committed into it, and their exporter retries them. A publisher that
+    // does not know the field commits the change without the check.
+    string signal = 6;
 }
 
 // What the publisher did with a change. Each outcome is definite; a failure
