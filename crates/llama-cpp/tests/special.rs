@@ -18,7 +18,6 @@ limitations under the License.
 //! tokenizer, over the chat models' vocabularies llama.cpp's source tree carries: BPE and
 //! `SentencePiece` ones, with tokens that strip the white space beside them and without.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use llama_cpp::{Backend, Markup, Model, ModelParams, SpecialToken, Token, VOCABULARIES, Vocab};
@@ -282,35 +281,6 @@ fn an_added_token_is_markup_when_it_is_written_as_markup_or_by_a_template() {
     }
 }
 
-/// A text goes on with a spelling only where the template writes the start of one right before a
-/// value. `python` is a word of `<|python_tag|>` and no template writes a value after `<|` there.
-#[test]
-fn a_text_goes_on_with_a_spelling_the_template_starts() {
-    let special = ["<|im_end|>", "<|python_tag|>"].map(control).to_vec();
-    for (template, goes_on) in [
-        ("{{ '<|' + x + '|>' }}", true),
-        ("{{ \"<|\" ~ x }}", true),
-        ("<|{{ x }}|>", true),
-        ("<|\n{{- x }}|>", true),
-        ("{{ '<|%s|>' % x }}", true),
-        ("<|im_{{ x }}", false),
-        ("<|python_tag|>{{ x }}<|im_end|>", false),
-    ] {
-        let markup = Markup::new(special.clone(), &[template]).expect("the markup reads");
-        for text in ["im_end", " IM_End|>\n", "i", "python"] {
-            assert_eq!(markup.continued_by(text), goes_on, "{template}, {text:?}");
-        }
-        assert_eq!(
-            markup.continued_by("end"),
-            template.starts_with("<|im_{"),
-            "{template}"
-        );
-        for text in ["", " ", "im_start", "x"] {
-            assert!(!markup.continued_by(text), "{template}, {text:?}");
-        }
-    }
-}
-
 /// GLM-4.6's `/nothink` is a control token that its users type to turn reasoning off.
 #[test]
 fn a_switch_its_users_type_is_not_markup() {
@@ -341,12 +311,12 @@ fn spellings_that_overlap_are_all_broken() {
     }
 }
 
-/// A break is told from the spelling it is in, whatever comes before that: many vocabularies have
-/// tokens that hold a space and the first byte of a character after it, or a character's last
-/// byte and the next character.
+/// A break is told from the text around it, whatever that is: many vocabularies have tokens that
+/// hold a space and the first byte of a character after it, or a character's last byte and the
+/// next character.
 #[test]
-fn a_break_is_read_back_in_any_text() {
-    let before = [
+fn a_break_is_read_back_beside_any_text() {
+    let beside = [
         "", " ", "  ", "\n", "\t", "a", "Z", "0", "<", "|", "</", "{\"", "é", "—", "▁", "｜", "中",
         "中文", "示", "す", "한", "ш", "ا", "हि", "😀", "\u{FDD0}", "\u{E000}", "\u{200d}",
     ];
@@ -354,19 +324,16 @@ fn a_break_is_read_back_in_any_text() {
         let vocab = model.vocab();
         let marks = vocab.marks();
         assert_eq!(marks.len(), 64, "{name}");
-        let mut marks = marks.into_iter().cycle();
-        let special = vocab.special_tokens();
-        let mut after: BTreeSet<_> = special.iter().flat_map(|t| t.text.chars()).collect();
-        after.extend(after.clone().iter().map(char::to_ascii_uppercase));
-        for before in before {
-            for after in &after {
-                let mark = marks.next().expect("a mark");
-                let text = format!("x{before}{mark}{after}x");
-                let read = vocab.tokenize_broken(&text, mark);
-                let read = read.unwrap_or_else(|e| panic!("{name}, {text:?}: {e}"));
-                let text = text.replace(mark, "");
-                let plain = vocab.tokenize(&text, false, true).expect("tokenizes");
-                assert_eq!(spelled(vocab, &read), spelled(vocab, &plain), "{name}");
+        for before in beside {
+            for after in beside {
+                for mark in [marks[0], marks[63]] {
+                    let text = format!("x{before}{mark}{after}x");
+                    let read = vocab.tokenize_broken(&text, mark);
+                    let read = read.unwrap_or_else(|e| panic!("{name}, {text:?}: {e}"));
+                    let text = text.replace(mark, "");
+                    let plain = vocab.tokenize(&text, false, true).expect("tokenizes");
+                    assert_eq!(spelled(vocab, &read), spelled(vocab, &plain), "{name}");
+                }
             }
         }
     }

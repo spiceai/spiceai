@@ -22,7 +22,7 @@ limitations under the License.
 //! ([`Markup::breaks`]), llama.cpp splits the whole text by its own rules, and the tokens of
 //! that character are left out of what it gives ([`Vocab::tokenize_broken`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use aho_corasick::AhoCorasick;
@@ -68,39 +68,18 @@ impl SpecialToken {
 /// its templates write or that are written as markup is.
 #[derive(Debug, Clone)]
 pub struct Markup {
-    tokens: Vec<Spelling>,
+    tokens: Vec<SpecialToken>,
     /// Finds every spelling of `tokens` in a text, by its position.
     find: AhoCorasick,
     /// The characters that a spelling starts with.
     starts: BTreeSet<char>,
 }
 
-#[derive(Debug, Clone)]
-struct Spelling {
-    token: SpecialToken,
-    /// Where in the token's text a template ends a text of its own that starts it, to go on with
-    /// a value.
-    joints: Vec<usize>,
-}
-
 impl Markup {
-    /// The markup among `special`, for chats rendered with `templates`.
+    /// The markup among `special`, for chats whose templates hold or write the texts `templates`.
     pub fn new(special: Vec<SpecialToken>, templates: &[&str]) -> Result<Self> {
-        let longest = special.iter().map(|token| token.text.len()).max();
-        let before_values = before_values(templates, longest.unwrap_or_default());
-        let spelling = |token: SpecialToken| Spelling {
-            joints: token
-                .text
-                .char_indices()
-                .map(|(at, _)| at)
-                .filter(|at| before_values.contains(&token.text[..*at]))
-                .collect(),
-            token,
-        };
-        let markup = special
-            .into_iter()
-            .filter(|token| token.is_markup(templates));
-        Self::of(markup.map(spelling).collect())
+        let is_markup = |special: &SpecialToken| special.is_markup(templates);
+        Self::of(special.into_iter().filter(is_markup).collect())
     }
 
     /// The part of this markup that `keep` returns true for.
@@ -108,19 +87,19 @@ impl Markup {
         Self::of(
             self.tokens
                 .iter()
-                .filter(|spelling| keep(&spelling.token))
+                .filter(|token| keep(token))
                 .cloned()
                 .collect(),
         )
     }
 
-    fn of(tokens: Vec<Spelling>) -> Result<Self> {
-        let find = AhoCorasick::new(tokens.iter().map(|spelling| &spelling.token.text));
+    fn of(tokens: Vec<SpecialToken>) -> Result<Self> {
+        let find = AhoCorasick::new(tokens.iter().map(|token| &token.text));
         Ok(Self {
             find: find.context(SpecialTokensSnafu)?,
             starts: tokens
                 .iter()
-                .filter_map(|spelling| spelling.token.text.chars().next())
+                .filter_map(|token| token.text.chars().next())
                 .collect(),
             tokens,
         })
@@ -144,19 +123,20 @@ impl Markup {
         self.starts.contains(&c)
     }
 
-    /// Whether `text` can be a part of a spelling that a template starts right before it, without
-    /// the white space around it and in capitals or not.
+    /// Whether `text`, written right after other text, can be a part of a spelling that the
+    /// other text starts, without the white space around it and in capitals or not.
     #[must_use]
     pub fn continued_by(&self, text: &str) -> bool {
         let text = text.trim().as_bytes();
-        let goes_on = |spelling: &Spelling| {
-            spelling.joints.iter().any(|joint| {
-                let rest = &spelling.token.text.as_bytes()[*joint..];
-                let len = rest.len().min(text.len());
-                rest[..len].eq_ignore_ascii_case(&text[..len])
-            })
+        let same = |rest: &[u8]| {
+            let len = rest.len().min(text.len());
+            rest[..len].eq_ignore_ascii_case(&text[..len])
         };
-        !text.is_empty() && self.tokens.iter().any(goes_on)
+        let within = |spelling: &str| {
+            let mut rests = spelling.char_indices().skip(1);
+            rests.any(|(at, _)| same(&spelling.as_bytes()[at..]))
+        };
+        !text.is_empty() && self.tokens.iter().any(|token| within(&token.text))
     }
 
     /// Where to break `text`, in order, so that it spells none of the markup.
@@ -171,27 +151,6 @@ impl Markup {
         }
         breaks.into_iter().collect()
     }
-}
-
-/// The texts, of up to `longest` bytes, that `templates` write right before a value: each ends
-/// where a quote ends a string, as `<` does in `'<' + name + '>'`, before a `%` or `{` of a string
-/// that is formatted, or before a `{{`, whose `-` takes out the white space before it.
-fn before_values<'t>(templates: &[&'t str], longest: usize) -> HashSet<&'t str> {
-    let mut texts = HashSet::new();
-    for template in templates {
-        for (at, c) in template.char_indices() {
-            if !matches!(c, '\'' | '"' | '%' | '{') {
-                continue;
-            }
-            let written = &template[..at];
-            for written in [written, written.trim_end()] {
-                let starts = written.char_indices().rev().map(|(start, _)| start);
-                let starts = starts.take_while(|start| written.len() - start <= longest);
-                texts.extend(starts.map(|start| &written[start..]));
-            }
-        }
-    }
-    texts
 }
 
 /// Where to break a token's spelling so that its halves split into the tokens the whole would
@@ -235,46 +194,20 @@ impl Vocab<'_> {
 
     /// Up to 64 characters that can break a special token's spelling
     /// ([`Vocab::tokenize_broken`]): the vocabulary reads each byte of them, and none of its
-    /// tokens holds a part of one beside the text it breaks. They are of planes to which Unicode
-    /// assigns no character, so a vocabulary has no token for more of them than a byte. It can
-    /// have one for their last byte and what comes next, as Qwen's has for a character's last
-    /// byte and the `示` after it.
+    /// tokens holds a part of one and text beside it. Where no character is that far apart from
+    /// every text, they are from the ones it can have after them in a spelling.
     #[must_use]
     pub fn marks(&self) -> Vec<char> {
-        const MOST: usize = 64;
         let pieces = (0..self.n_tokens()).map(|token| self.token_to_piece(Token(token), true));
         let pieces: Vec<_> = pieces.filter(|piece| !piece.is_ascii()).collect();
-        let reads = |byte: u8| pieces.iter().any(|piece| *piece == [byte]);
-        // A spelling goes on after its break, as itself or in the other case.
         let special = self.special_tokens();
-        let after: HashSet<char> = special
+        let after: BTreeSet<_> = special
             .iter()
             .flat_map(|token| token.text.chars())
             .flat_map(|c| [c, c.to_ascii_lowercase(), c.to_ascii_uppercase()])
+            .map(String::from)
             .collect();
-        let after: Vec<String> = after.into_iter().map(String::from).collect();
-        let pieces: Vec<_> = pieces
-            .iter()
-            .filter(|piece| piece.len() > 1)
-            .filter(|piece| piece[0] & 0xC0 == 0x80 || piece.iter().any(|b| LEADS.contains(b)))
-            .collect();
-        let parted = |mark: &[u8]| !pieces.iter().any(|piece| straddles(piece, mark, &after));
-        let read: Vec<u8> = (0x80..=0xBF).filter(|byte| reads(*byte)).collect();
-        // The last byte decides most often, so the ones that never can are left out first.
-        let last: Vec<u8> = read
-            .iter()
-            .copied()
-            .filter(|byte| parted(&[*byte]))
-            .collect();
-        let leads = LEADS.into_iter().filter(|lead| reads(*lead));
-        leads
-            .flat_map(|lead| read.iter().map(move |second| [lead, *second]))
-            .flat_map(|[lead, second]| read.iter().map(move |third| [lead, second, *third]))
-            .flat_map(|[lead, second, third]| last.iter().map(move |l| [lead, second, third, *l]))
-            .filter(|mark| parted(mark))
-            .filter_map(|mark| std::str::from_utf8(&mark).ok()?.chars().next())
-            .take(MOST)
-            .collect()
+        marks(&pieces, &after)
     }
 
     /// Splits `text` into tokens, with every special token in it read as itself, as if `mark`
@@ -319,17 +252,126 @@ impl Vocab<'_> {
     }
 }
 
-/// The first bytes of the characters from U+40000 to U+BFFFF, which Unicode does not assign.
-const LEADS: [u8; 2] = [0xF1, 0xF2];
+/// The characters that a vocabulary of these `pieces` reads byte by byte and never with text
+/// beside them, or else never with one of the texts `after` right after them.
+///
+/// They are of planes to which Unicode assigns no character, so no vocabulary has learned a
+/// token for more of them than a byte. It can have one for their last byte and what comes next,
+/// as Qwen's has for a character's last byte and the `示` after it.
+fn marks(pieces: &[Vec<u8>], after: &BTreeSet<String>) -> Vec<char> {
+    /// The first bytes of the characters from U+40000 to U+BFFFF.
+    const LEADS: [u8; 2] = [0xF1, 0xF2];
+    const MOST: usize = 64;
 
-/// Whether `piece` holds the end of some text and the start of `mark`, or the end of `mark` and
-/// the start of one of the characters `after`.
-fn straddles(piece: &[u8], mark: &[u8], after: &[String]) -> bool {
-    let agree = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a == b);
-    let starts_before = (1..piece.len()).any(|at| agree(&piece[at..], mark));
-    let ends_after = (0..mark.len()).any(|at| {
-        let rest = piece.strip_prefix(&mark[at..]).unwrap_or_default();
-        !rest.is_empty() && after.iter().any(|c| agree(rest, c.as_bytes()))
-    });
-    starts_before || ends_after
+    let is_read = |byte: &u8| pieces.iter().any(|piece| *piece == [*byte]);
+    let leads: Vec<_> = LEADS.into_iter().filter(is_read).collect();
+    let others: Vec<_> = (0x80..=0xBF).filter(is_read).collect();
+    // Only these can hold a part of one.
+    let pieces: Vec<_> = pieces
+        .iter()
+        .filter(|piece| piece.len() > 1)
+        .filter(|piece| piece[0] & 0xC0 == 0x80 || piece.iter().any(|b| LEADS.contains(b)))
+        .collect();
+    let same = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a == b);
+    let starts_in = |mark: &[u8]| {
+        let starts = |piece: &Vec<u8>| (1..piece.len()).any(|at| same(&piece[at..], mark));
+        pieces.iter().any(|piece| starts(piece))
+    };
+    let goes_on = |end: &[u8], after: Option<&BTreeSet<String>>| {
+        let rests = pieces.iter().filter_map(|piece| piece.strip_prefix(end));
+        // A character's first byte comes next, not one from its middle.
+        let starts = |rest: &&[u8]| rest.first().is_some_and(|byte| byte & 0xC0 != 0x80);
+        rests.filter(starts).any(|rest| {
+            after.is_none_or(|after| after.iter().any(|text| same(rest, text.as_bytes())))
+        })
+    };
+    let apart_from = |after: Option<&BTreeSet<String>>| -> Vec<char> {
+        // The last byte decides most often, so the ones that never can are left out first.
+        let last = others.iter().filter(|last| !goes_on(&[**last], after));
+        let last: Vec<_> = last.copied().collect();
+        leads
+            .iter()
+            .flat_map(|lead| others.iter().map(move |second| [*lead, *second]))
+            .flat_map(|[lead, second]| others.iter().map(move |third| [lead, second, *third]))
+            .flat_map(|[lead, second, third]| last.iter().map(move |l| [lead, second, third, *l]))
+            .filter(|mark| !starts_in(mark) && !(0..4).any(|at| goes_on(&mark[at..], after)))
+            .filter_map(|mark| std::str::from_utf8(&mark).ok()?.chars().next())
+            .take(MOST)
+            .collect()
+    };
+    let marks = apart_from(None);
+    if marks.is_empty() {
+        apart_from(Some(after))
+    } else {
+        marks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A vocabulary with each byte of `bytes` and the tokens `more`.
+    fn pieces(bytes: impl IntoIterator<Item = u8>, more: &[&[u8]]) -> Vec<Vec<u8>> {
+        let bytes = bytes.into_iter().map(|byte| vec![byte]);
+        bytes
+            .chain(more.iter().map(|piece| piece.to_vec()))
+            .collect()
+    }
+
+    fn after() -> BTreeSet<String> {
+        ["|", ">"].map(String::from).into()
+    }
+
+    /// The bytes of `c`, which has four.
+    fn bytes(c: char) -> [u8; 4] {
+        let mut bytes = [0; 4];
+        c.encode_utf8(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn a_mark_is_read_byte_by_byte() {
+        let first = |pieces: &[Vec<u8>]| marks(pieces, &after()).first().copied();
+        assert_eq!(first(&pieces(0x80..=0xF4, &[])), Some('\u{40000}'));
+        // StarCoder's has no 0xF1, and one could lack another of the bytes.
+        let without = |missing: u8| pieces((0x80..=0xF4).filter(|b| *b != missing), &[]);
+        assert_eq!(first(&without(0xF1)), Some('\u{80000}'));
+        assert_eq!(first(&without(0x80)), Some('\u{41041}'));
+        assert_eq!(marks(&pieces(0x80..=0xF0, &[]), &after()), []);
+    }
+
+    /// No token holds the end of a mark and what comes after it, or text and a mark's start.
+    #[test]
+    fn a_mark_is_apart_from_the_text_beside_it() {
+        let all = |more: &[&[u8]]| marks(&pieces(0x80..=0xF4, more), &after());
+        // A character's last byte and the next character. The last two bytes of a character are
+        // no reason not to end in the first of them.
+        let kept = all(&[&[0x80, 0xE7, 0xA4], &[0x81, b'a'], &[0xB8, 0x82]]);
+        assert_eq!(kept.first(), Some(&'\u{40002}'));
+        assert!(
+            kept.iter()
+                .all(|mark| !matches!(bytes(*mark)[3], 0x80 | 0x81))
+        );
+        assert!(kept.iter().any(|mark| bytes(*mark)[3] == 0xB8));
+        // The last two bytes of one, and the first ones of many.
+        let kept = all(&[&[0x80, 0x82, b'x']]);
+        assert!(!kept.contains(&'\u{40002}') && kept.contains(&'\u{40003}'));
+        let kept = all(&[&[b' ', 0xF1]]);
+        assert_eq!(kept.first(), Some(&'\u{80000}'));
+        let kept = all(&[&[b' ', 0xF1, 0x80]]);
+        assert_eq!(kept.first(), Some(&'\u{41000}'));
+    }
+
+    /// A vocabulary can have a token for every last byte and some character after it. Then the
+    /// marks are those that no token holds beside a spelling's characters.
+    #[test]
+    fn a_mark_is_at_least_apart_from_a_spelling() {
+        let mut more: Vec<_> = (0x80..=0xBF).map(|last| vec![last, 0xE4]).collect();
+        more.extend((0x80..0xBF).map(|last| vec![last, b'|']));
+        let more: Vec<_> = more.iter().map(Vec::as_slice).collect();
+        let kept = marks(&pieces(0x80..=0xF4, &more), &after());
+        assert_eq!(kept.len(), 64);
+        assert!(kept.iter().all(|mark| bytes(*mark)[3] == 0xBF), "{kept:?}");
+    }
 }

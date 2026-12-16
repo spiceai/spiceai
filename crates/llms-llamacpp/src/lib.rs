@@ -98,7 +98,7 @@ mod inkling;
 mod prompt;
 mod reply;
 
-use decode_thread::{DecodeThread, Threads, Work, shutting_down};
+use decode_thread::{DecodeThread, Thread, Threads, Work, shutting_down};
 use reply::{Block, Reply};
 
 llms::register_local_chat_engine!(
@@ -237,10 +237,11 @@ const SEND_RETRY: Duration = Duration::from_millis(1);
 static THREADS: Threads = Threads::new();
 
 /// Frees every model this engine holds, whatever still uses it: a running request fails, and a
-/// load that is running or starts later does too. For a process that is about to exit. On Apple
-/// GPUs ggml aborts one that exits with Metal memory allocated.
+/// load that is running or starts later does too. For a process that is about to exit, in which
+/// no thread may still decode. On Apple GPUs ggml aborts one that exits with Metal memory
+/// allocated. Elsewhere a load cannot be stopped, and is not waited for.
 pub fn unload_all() {
-    THREADS.stop_all();
+    THREADS.stop_all(cfg!(target_os = "macos"));
 }
 
 /// Why a request ends early: its decode thread stopped, as when the model is unloaded.
@@ -429,7 +430,7 @@ impl LlamaCpp {
         let decoder = DecodeThread::spawn(
             &THREADS,
             options.reasoning.model_name,
-            move |queue, stopping| {
+            move |queue, thread| {
                 serve(
                     &name,
                     &first,
@@ -437,7 +438,7 @@ impl LlamaCpp {
                     &devices,
                     (n_ctx, concurrent),
                     ready_tx,
-                    (queue, stopping),
+                    (queue, thread),
                 );
             },
         )?;
@@ -515,10 +516,9 @@ impl LlamaCpp {
             let (tokens, marks) = (loaded.special_tokens, loaded.marks);
             tokio::task::spawn_blocking(move || {
                 let written: Vec<_> = templates(&template).collect();
-                ChatMarkup::new(tokens, marks, &written, |mut messages| {
+                ChatMarkup::new(tokens, marks, &written, |mut messages, tools| {
                     content_support.rewrite(&mut messages, false);
-                    let none = Vec::new();
-                    render(&template, &special, messages, None, None, none, false)
+                    render(&template, &special, messages, None, None, tools, false)
                 })
             })
             .await
@@ -1056,8 +1056,9 @@ fn serve(
     devices: &[llama_cpp::rpc::Device],
     (n_ctx, concurrent): (Option<NonZeroU32>, u32),
     ready: oneshot::Sender<std::result::Result<Loaded, ChatError>>,
-    (queue, stopping): (&std_mpsc::Receiver<Work>, &Arc<AtomicBool>),
+    (queue, thread): (&std_mpsc::Receiver<Work>, &Thread),
 ) {
+    let stopping = thread.stopping();
     let backend = Backend::get();
     // On one node the model goes to this node's GPUs; split across nodes, every weight is
     // split across `devices`, and so is a draft model's.
@@ -1202,6 +1203,7 @@ fn serve(
     };
     // Ruled out while a required tool call is outstanding.
     let eog = vocab.eog_tokens();
+    thread.loaded();
     if ready.send(Ok(loaded)).is_err() {
         return;
     }
@@ -4617,10 +4619,10 @@ mod tests {
             ends: false,
         });
         let marks = ('\u{40000}'..='\u{4003F}').collect();
-        ChatMarkup::new(special.collect(), marks, &[template], |messages| {
+        ChatMarkup::new(special.collect(), marks, &[template], |messages, tools| {
             let template = Either::Left(template.to_string());
             let special = SpecialTokens::default();
-            render(&template, &special, messages, None, None, Vec::new(), false)
+            render(&template, &special, messages, None, None, tools, false)
         })
         .expect("the markup reads")
     }

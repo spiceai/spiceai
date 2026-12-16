@@ -53,18 +53,46 @@ struct Running {
 }
 
 /// One decode thread, as its model's handle and the list of threads hold it.
-struct Thread {
+pub(crate) struct Thread {
     /// The model's name, for the log line when the thread is slow to stop.
     model: String,
     work: mpsc::Sender<Work>,
     /// Ends the load or the requests the thread is running.
     stopping: Arc<AtomicBool>,
-    /// Whether the thread has freed everything it held.
-    freed: Mutex<bool>,
+    state: Mutex<State>,
     on_freed: Condvar,
 }
 
+/// What a decode thread does with its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Loading,
+    Serving,
+    /// It has freed everything it held.
+    Freed,
+}
+
 impl Thread {
+    fn new(model: &str, work: mpsc::Sender<Work>, state: State) -> Arc<Self> {
+        Arc::new(Self {
+            model: model.to_string(),
+            work,
+            stopping: Arc::default(),
+            state: Mutex::new(state),
+            on_freed: Condvar::new(),
+        })
+    }
+
+    /// Set when the thread is to stop.
+    pub(crate) fn stopping(&self) -> &Arc<AtomicBool> {
+        &self.stopping
+    }
+
+    /// Says that the thread has loaded its model, and stops soon after it is told to from now on.
+    pub(crate) fn loaded(&self) {
+        *self.state.lock() = State::Serving;
+    }
+
     fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         // Wakes the thread if it is waiting for work. If it has ended already, nothing takes this.
@@ -73,13 +101,13 @@ impl Thread {
 
     /// Waits until the thread has freed its model, or until `deadline`.
     fn wait(&self, deadline: Instant) {
-        let mut freed = self.freed.lock();
-        while !*freed {
-            if self.on_freed.wait_until(&mut freed, deadline).timed_out() {
+        let mut state = self.state.lock();
+        while *state != State::Freed {
+            if self.on_freed.wait_until(&mut state, deadline).timed_out() {
                 break;
             }
         }
-        if !*freed {
+        if *state != State::Freed {
             tracing::debug!(
                 "Model '{}' did not stop decoding within {}s of being unloaded; it is freed when it does.",
                 self.model,
@@ -98,8 +126,9 @@ impl Threads {
     }
 
     /// Stops every thread, what it is loading or decoding included, and waits for up to
-    /// [`UNLOAD_WAIT`] until each has freed its model. None starts afterwards.
-    pub(crate) fn stop_all(&self) {
+    /// [`UNLOAD_WAIT`] until each has freed its model, or only those that have loaded it when
+    /// `loads_stop` is not set. None starts afterwards.
+    pub(crate) fn stop_all(&self, loads_stop: bool) {
         let threads = {
             let mut running = self.0.lock();
             running.stopped = true;
@@ -110,7 +139,9 @@ impl Threads {
         }
         let deadline = Instant::now() + UNLOAD_WAIT;
         for thread in &threads {
-            thread.wait(deadline);
+            if loads_stop || *thread.state.lock() != State::Loading {
+                thread.wait(deadline);
+            }
         }
     }
 }
@@ -135,7 +166,7 @@ impl Drop for Freed {
             .lock()
             .threads
             .retain(|thread| !Arc::ptr_eq(thread, &self.thread));
-        *self.thread.freed.lock() = true;
+        *self.thread.state.lock() = State::Freed;
         self.thread.on_freed.notify_all();
     }
 }
@@ -146,7 +177,7 @@ impl Drop for Freed {
 pub(crate) struct DecodeThread(Arc<Thread>);
 
 impl DecodeThread {
-    /// Starts a thread that runs `serve` with its queue and the flag that tells it to stop. What
+    /// Starts a thread that runs `serve` with its queue and itself, which tells when to stop. What
     /// `serve` holds is freed when it returns.
     ///
     /// # Errors
@@ -156,16 +187,10 @@ impl DecodeThread {
     pub(crate) fn spawn(
         threads: &'static Threads,
         model: &str,
-        serve: impl FnOnce(&mpsc::Receiver<Work>, &Arc<AtomicBool>) + Send + 'static,
+        serve: impl FnOnce(&mpsc::Receiver<Work>, &Thread) + Send + 'static,
     ) -> Result<Self, ChatError> {
         let (work, queue) = mpsc::channel();
-        let thread = Arc::new(Thread {
-            model: model.to_string(),
-            work,
-            stopping: Arc::default(),
-            freed: Mutex::new(false),
-            on_freed: Condvar::new(),
-        });
+        let thread = Thread::new(model, work, State::Loading);
         {
             let mut running = threads.0.lock();
             if running.stopped {
@@ -182,7 +207,7 @@ impl DecodeThread {
             .spawn(move || {
                 // Declared first, so it is dropped last.
                 let freed = freed;
-                serve(&queue, &freed.thread.stopping);
+                serve(&queue, &freed.thread);
             })
             .map_err(|e| ChatError::FailedToLoadModel {
                 source: Box::new(e),
@@ -194,14 +219,7 @@ impl DecodeThread {
     #[cfg(test)]
     pub(crate) fn queue_only(model: &str) -> (Self, mpsc::Receiver<Work>) {
         let (work, queue) = mpsc::channel();
-        let thread = Arc::new(Thread {
-            model: model.to_string(),
-            work,
-            stopping: Arc::default(),
-            freed: Mutex::new(true),
-            on_freed: Condvar::new(),
-        });
-        (Self(thread), queue)
+        (Self(Thread::new(model, work, State::Freed)), queue)
     }
 
     /// Queues `job`, and returns whether the thread still takes jobs.
@@ -266,21 +284,57 @@ mod tests {
         let (threads, count) = (threads(), Arc::default());
         let held = idle(threads, &count).expect("the thread starts");
         let model = Held::new(&count);
-        let busy = DecodeThread::spawn(threads, "busy", move |_, stopping| {
+        let busy = DecodeThread::spawn(threads, "busy", move |_, thread| {
             let _model = model;
-            while !stopping.load(Ordering::Relaxed) {
+            while !thread.stopping().load(Ordering::Relaxed) {
                 thread::yield_now();
             }
         })
         .expect("the thread starts");
         assert_eq!(*count.lock(), 2);
 
-        threads.stop_all();
+        threads.stop_all(true);
         assert_eq!(*count.lock(), 0, "both models are freed");
         let refused = idle(threads, &count).err().expect("no thread starts");
         assert!(refused.to_string().contains("shutting down"), "{refused}");
         assert_eq!(*count.lock(), 0);
         drop((held, busy));
+    }
+
+    /// Where a load cannot be stopped, exiting does not wait for it, but does for a model that is
+    /// loaded.
+    #[test]
+    fn stopping_all_threads_can_leave_out_the_ones_that_load() {
+        let (threads, count) = (threads(), Arc::default());
+        let (finish, finished) = mpsc::channel::<()>();
+        let model = Held::new(&count);
+        let loading = DecodeThread::spawn(threads, "loading", move |_, _| {
+            let _model = model;
+            let _ = finished.recv();
+        })
+        .expect("the thread starts");
+        let (ready, loaded) = mpsc::channel();
+        let model = Held::new(&count);
+        let serving = DecodeThread::spawn(threads, "serving", move |_, thread| {
+            let _model = model;
+            thread.loaded();
+            ready.send(()).expect("the test waits");
+            while !thread.stopping().load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            // Long enough for a stop that does not wait to be seen.
+            thread::sleep(Duration::from_millis(50));
+        })
+        .expect("the thread starts");
+        loaded.recv().expect("the model is loaded");
+
+        let started = Instant::now();
+        threads.stop_all(false);
+        assert!(started.elapsed() < UNLOAD_WAIT, "{:?}", started.elapsed());
+        assert_eq!(*count.lock(), 1, "the loaded model is freed");
+        drop(finish);
+        drop((loading, serving));
+        assert_eq!(*count.lock(), 0);
     }
 
     /// Dropping one model frees it and leaves the others, and a thread that ended, on a panic
