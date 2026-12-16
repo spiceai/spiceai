@@ -31669,6 +31669,7 @@ impl CayenneTableProvider {
             store_now,
             floor,
             &held_keys,
+            &named_now,
             &mut report,
         )
         .await;
@@ -31721,9 +31722,14 @@ impl CayenneTableProvider {
 
     /// Abort the unfinished multipart uploads under the table's directory that
     /// the store dates older than `floor` against `store_now` and that no write
-    /// of this process holds (`held_keys`), when the location's store can list
-    /// them and this instance writes the table (see [`super::orphan_sweep`]). A
-    /// failure is recorded in the report and logged, and never fails the sweep.
+    /// of this process holds (`held_keys` for data files, `named_keys` for
+    /// blobs), when the location's store can list them and this instance writes
+    /// the table (see [`super::orphan_sweep`]). A failure is recorded in the
+    /// report and logged, and never fails the sweep.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the sweep's reads, each taken at its point in the pass"
+    )]
     async fn abort_unfinished_uploads(
         &self,
         native: &crate::metastore::object_native::ObjectNativeCatalog,
@@ -31731,6 +31737,7 @@ impl CayenneTableProvider {
         store_now: chrono::DateTime<chrono::Utc>,
         floor: std::time::Duration,
         held_keys: &HashSet<String>,
+        named_keys: &std::collections::BTreeSet<String>,
         report: &mut super::orphan_sweep::OrphanSweep,
     ) {
         use super::orphan_sweep::{Placement, older_than_floor, placement};
@@ -31777,10 +31784,14 @@ impl CayenneTableProvider {
                     Placement::Flat { file }
                     | Placement::Deletion { file }
                     | Placement::Staging { file, .. } => held_keys.contains(file),
-                    // A blob goes up in one conditional PUT, never as a
-                    // multipart upload, so no blob write of this process
-                    // leaves an unfinished upload behind.
-                    Placement::Blob { .. } | Placement::Other => false,
+                    // A local directory stages a single PUT beside its key, so
+                    // a blob PUT in flight lists as an unfinished upload. One
+                    // made without the log's state is held from before it
+                    // begins, and the committed keys include the hold; one made
+                    // under the state began after those keys were read, and so
+                    // after `store_now`, and is young.
+                    Placement::Blob { .. } => named_keys.contains(relative),
+                    Placement::Other => false,
                 };
             if held {
                 report.uploads_kept_in_flight += 1;

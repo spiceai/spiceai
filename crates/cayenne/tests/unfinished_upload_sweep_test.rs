@@ -63,6 +63,8 @@ struct HoldingStore {
     armed: Arc<std::sync::atomic::AtomicBool>,
     /// Whether PUTs of secondary index runs are held as well.
     hold_index_puts: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether PUTs of metastore blobs are held as well.
+    hold_blob_puts: Arc<std::sync::atomic::AtomicBool>,
     /// The keys of the PUTs held now.
     held_puts: parking_lot::Mutex<Vec<Path>>,
     /// Uploads waiting to complete.
@@ -76,6 +78,7 @@ impl HoldingStore {
             inner,
             armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hold_index_puts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hold_blob_puts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             held_puts: parking_lot::Mutex::new(Vec::new()),
             waiting: tokio::sync::watch::channel(0).0,
             released: tokio::sync::watch::channel(false).0,
@@ -103,6 +106,14 @@ impl HoldingStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Holds every PUT of a metastore blob, before it reaches the store, until
+    /// [`Self::release`].
+    fn arm_blob_puts(&self) {
+        self.released.send_replace(false);
+        self.hold_blob_puts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn held_puts(&self) -> Vec<Path> {
         self.held_puts.lock().clone()
     }
@@ -110,6 +121,8 @@ impl HoldingStore {
     fn release(&self) {
         self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
         self.hold_index_puts
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.hold_blob_puts
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.released.send_replace(true);
     }
@@ -155,11 +168,15 @@ impl ObjectStore for HoldingStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        if self
+        let held = (self
             .hold_index_puts
             .load(std::sync::atomic::Ordering::SeqCst)
-            && location.as_ref().contains("/_lookup_index/")
-        {
+            && location.as_ref().contains("/_lookup_index/"))
+            || (self
+                .hold_blob_puts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && location.as_ref().contains("/blobs/"));
+        if held {
             self.held_puts.lock().push(location.clone());
             self.waiting.send_modify(|n| *n += 1);
             let _ = self
@@ -799,4 +816,89 @@ async fn an_unfinished_blob_upload_is_aborted_and_the_named_blobs_are_kept() {
     assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
     assert_eq!(blobs().await, named, "{}: the named blobs stay", rig.label);
     assert_eq!(table.count_and_sum().await, expected(&[(1, 2_000)]));
+}
+
+/// A blob PUT in flight keeps the unfinished upload of its key whatever its
+/// age, and then lands: a local directory stages a single PUT beside its key as
+/// it does a multipart upload, so the listing shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blob_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_its_age() {
+    let rig = Rig::new().await;
+    if rig.uploads().is_none() {
+        eprintln!(
+            "{}: the store cannot list uploads; the first test covers it",
+            rig.label
+        );
+        return;
+    }
+    let table = Arc::new(rig.create("orders").await);
+    table.insert(1, 1_000).await.expect("first write");
+    table.provider.set_orphan_age_floor(Duration::ZERO);
+    // An orphan the first sweep retires, so its commit dates the head after
+    // the held PUT began.
+    let orphan = table
+        .dir
+        .clone()
+        .join(format!("{}_p000_00000.vortex", uuid::Uuid::now_v7().simple()).as_str());
+    rig.raw
+        .put(&orphan, PutPayload::from_static(b"orphan"))
+        .await
+        .expect("plant an orphan");
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    rig.holding.arm_blob_puts();
+    let writer = {
+        let table = Arc::clone(&table);
+        tokio::spawn(async move { table.insert(1_001, 20_000).await })
+    };
+    rig.holding.wait_held().await;
+    let key = rig
+        .holding
+        .held_puts()
+        .first()
+        .expect("a held blob PUT")
+        .clone();
+    // The stage a local directory's PUT writes before its rename, or an
+    // unfinished upload of the key on any store.
+    rig.leave_unfinished_at(&key).await;
+    let relative = key
+        .as_ref()
+        .strip_prefix(&format!("{}/", table.dir))
+        .expect("the blob is under the table's directory")
+        .to_string();
+    assert!(
+        relative.starts_with("blobs/") && rig.unfinished(&table).await.contains(&relative),
+        "{}: the held PUT's key {relative} lists as unfinished",
+        rig.label
+    );
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let first = table.sweep().await;
+    assert!(
+        first
+            .retired
+            .iter()
+            .any(|retired| orphan.as_ref().ends_with(retired.as_str())),
+        "{}: the first sweep retires the orphan, moving the head: {first:?}",
+        rig.label
+    );
+    let second = table.sweep().await;
+    assert_eq!(
+        (
+            second.aborted_uploads.clone(),
+            second.uploads_kept_young,
+            second.uploads_kept_in_flight
+        ),
+        (Vec::<String>::new(), 0, 1),
+        "{}: the upload of the held blob PUT's key is older than the head and kept: {second:?}",
+        rig.label
+    );
+    assert!(rig.unfinished(&table).await.contains(&relative));
+
+    rig.holding.release();
+    writer
+        .await
+        .expect("join the writer")
+        .expect("the held write finishes");
+    assert_eq!(table.count_and_sum().await, expected(&[(1, 20_000)]));
 }
