@@ -75,7 +75,7 @@ pub(crate) struct UncommittedFiles {
     final_key_writes: Mutex<HashMap<String, FinalKeyWrite>>,
     /// Names of deletion-vector files written and not known to be committed.
     deletion_files: Mutex<HashSet<String>>,
-    /// The open multipart uploads of each dataset store this table and the
+    /// The open uploads and PUTs of each dataset store this table and the
     /// tables it replaced write through ([`Self::holds_open_upload`]).
     open_uploads: Mutex<Vec<std::sync::Weak<crate::dataset_storage::OpenUploads>>>,
 }
@@ -473,8 +473,9 @@ impl UncommittedFiles {
         open.push(Arc::downgrade(uploads));
     }
 
-    /// Whether a write of this process has an upload of `location` open: begun,
-    /// and its handle not yet dropped after it completed or aborted. A write
+    /// Whether a write of this process has an upload of `location` open: a
+    /// multipart upload begun and its handle not yet dropped after it completed
+    /// or aborted, or a PUT whose request has not returned. A write
     /// publishes its uploads only after the sink closes every file, so until
     /// then an upload is open here and no file record names it. The orphan
     /// sweep never aborts such an upload, whatever its age.

@@ -1618,7 +1618,9 @@ the cascade is not required).
   `LastModified`. It keeps an upload that a write of this process holds open:
   every multipart upload is registered in the writer's record before its first
   request and leaves it when its handle drops, completed or not, so a write
-  slower than the floor keeps its uploads. Only the instance that writes the
+  slower than the floor keeps its uploads. A single PUT is registered for the
+  length of its request too, because a local directory stages it the same way
+  as a multipart upload, under a `<key>#<n>` name the listing returns. Only the instance that writes the
   table aborts: its write gate must be open before each abort, and before its
   first, one read of the dataset's head must still show this instance's lease
   generation.

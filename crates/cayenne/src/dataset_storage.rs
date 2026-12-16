@@ -610,14 +610,17 @@ pub(crate) async fn delete_in_batches(
     outcome
 }
 
-/// The multipart uploads this process has begun through a dataset's store and
-/// not yet finished, by key.
+/// The writes of an object this process has begun through a dataset's store
+/// and not yet finished, by key: its multipart uploads and its single PUTs. A
+/// local directory stages both the same way, as a numbered hidden file beside
+/// the key, which lists as an unfinished upload until the write finishes.
 ///
-/// An upload stays open from before its first request until its handle is
-/// dropped, after it completes or aborts. A write completes its uploads only
-/// when it publishes them, after the sink has closed every file, so a long
-/// write keeps uploads open, and unnamed by any record of its files, for its
-/// whole duration. The orphan sweep never aborts an upload open here.
+/// A multipart upload stays open from before its first request until its
+/// handle is dropped, after it completes or aborts; a PUT, until its request
+/// returns. A write completes its uploads only when it publishes them, after
+/// the sink has closed every file, so a long write keeps uploads open, and
+/// unnamed by any record of its files, for its whole duration. The orphan
+/// sweep never aborts an upload of a key open here.
 #[derive(Debug, Default)]
 pub struct OpenUploads {
     keys: parking_lot::Mutex<HashMap<String, usize>>,
@@ -711,6 +714,7 @@ struct CreateOnlyUpload {
     location: Path,
     parts: Vec<Bytes>,
     opts: PutOptions,
+    open_uploads: Arc<OpenUploads>,
 }
 
 #[async_trait]
@@ -722,6 +726,7 @@ impl MultipartUpload for CreateOnlyUpload {
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         let payload: PutPayload = std::mem::take(&mut self.parts).into_iter().collect();
+        let _open = self.open_uploads.begin(&self.location);
         self.inner
             .put_opts(&self.location, payload, self.opts.clone())
             .await
@@ -980,6 +985,7 @@ impl ObjectStore for DatasetScopedStore {
     ) -> Result<PutResult, ObjectStoreError> {
         self.check(location)?;
         let opts = self.put_options(location, opts)?;
+        let _open = self.open_uploads.begin(location);
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -1009,6 +1015,7 @@ impl ObjectStore for DatasetScopedStore {
                 location: location.clone(),
                 parts: Vec::new(),
                 opts,
+                open_uploads: Arc::clone(&self.open_uploads),
             }));
         }
         let open = self.open_uploads.begin(location);
