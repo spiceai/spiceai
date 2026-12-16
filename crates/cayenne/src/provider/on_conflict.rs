@@ -790,7 +790,8 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
-            if let Err(error) = self
+            let removed_read_back = removed_files.clone();
+            let commit = self
                 .table
                 .metadata_catalog()
                 .commit_delete_files_with_inlined_rewrite(
@@ -803,16 +804,35 @@ impl DeletionSink for InlineAwareDeletionSink {
                         .map(|row| row.delete_file_id.clone())
                         .collect(),
                     removed_files,
-                )
-                .await
-            {
-                if let Some(prepared) = &mut prepared_file_delete {
-                    prepared.catalog_commit_returned_error();
+                );
+            // Declared after the fences, so it drops before them.
+            let committed: std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> =
+                match &removal_fences {
+                    Some(fences) => self
+                        .table
+                        .commit_file_removing_delete(fences, &removed_read_back, commit)
+                        .await
+                        .map(Some)
+                        .map_err(|error| match error {
+                            super::Error::Catalog { source } => Box::new(source) as _,
+                            error => Box::new(error) as _,
+                        }),
+                    None => commit
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| Box::new(error) as _),
+                };
+            let outcome = match committed {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let Some(prepared) = &mut prepared_file_delete {
+                        prepared.catalog_commit_returned_error();
+                    }
+                    self.table
+                        .release_replaced_inlined_entries(&awaiting_publish);
+                    return Err(error);
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
-                return Err(Box::new(error));
-            }
+            };
             if let Some(prepared) = &mut prepared_file_delete {
                 prepared.mark_catalog_committed();
             }
@@ -848,6 +868,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                     &inline_rewrite,
                     &awaiting_publish,
                 );
+                if let Some(outcome) = outcome {
+                    outcome.disarm();
+                }
                 drop(fences);
                 file_sink.remove_replaced_deletion_vector_files(replaced_vectors);
             } else {

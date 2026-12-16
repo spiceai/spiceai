@@ -1094,37 +1094,54 @@ impl CayenneDeletionSink {
             &self.table_metadata.table_id,
             self.publication_outcome_unknown.as_ref(),
         );
-        let committed = if replaced.is_empty() && removed_files.is_empty() {
-            self.catalog.add_delete_files(delete_files).await
-        } else {
-            self.catalog
-                .commit_delete_files_with_inlined_rewrite(
-                    delete_files,
-                    &self.table_metadata.table_id,
-                    Vec::new(),
-                    Vec::new(),
-                    replaced
-                        .iter()
-                        .map(|row| row.delete_file_id.clone())
-                        .collect(),
-                    removed_files,
-                )
-                .await
+        let removed_read_back = removed_files.clone();
+        let commit = async {
+            if replaced.is_empty() && removed_files.is_empty() {
+                self.catalog.add_delete_files(delete_files).await
+            } else {
+                self.catalog
+                    .commit_delete_files_with_inlined_rewrite(
+                        delete_files,
+                        &self.table_metadata.table_id,
+                        Vec::new(),
+                        Vec::new(),
+                        replaced
+                            .iter()
+                            .map(|row| row.delete_file_id.clone())
+                            .collect(),
+                        removed_files,
+                    )
+                    .await
+            }
         };
-        if committed.is_err() {
-            prepared.catalog_commit_returned_error();
-        }
-        committed?;
+        // Declared after the fences, so it drops before them.
+        let committed = match &removal {
+            Some((table, fences)) => table
+                .commit_file_removing_delete(fences, &removed_read_back, commit)
+                .await
+                .map(Some),
+            None => commit.await.map(|()| None).map_err(Into::into),
+        };
+        let outcome = match committed {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                prepared.catalog_commit_returned_error();
+                return Err(error);
+            }
+        };
         prepared.mark_catalog_committed();
         let deleted = prepared.deleted_count();
-        match removal {
+        match &removal {
             Some((table, fences)) => table.publish_delete_under_fences(
-                &fences,
+                fences,
                 Some(prepared),
                 &crate::provider::on_conflict::InlinedDataRewrite::default(),
                 &crate::provider::table::HeldInlinedEntries::default(),
             ),
             None => prepared.publish()?,
+        }
+        if let Some(outcome) = outcome {
+            outcome.disarm();
         }
         self.remove_replaced_deletion_vector_files(replaced);
         Ok(deleted)

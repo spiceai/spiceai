@@ -6247,7 +6247,7 @@ pub(crate) fn ensure_outcome_known(
 /// the listing fence its commit holds, it drops before the fence on a
 /// cancellation, so the next holder of the fence sees the mark.
 #[must_use]
-struct CommitOutcomeGuard<'a> {
+pub(crate) struct CommitOutcomeGuard<'a> {
     table: &'a CayenneTableProvider,
     armed: bool,
 }
@@ -6259,7 +6259,7 @@ impl<'a> CommitOutcomeGuard<'a> {
 
     /// The commit's outcome is published in memory, or known not to have
     /// landed.
-    fn disarm(mut self) {
+    pub(crate) fn disarm(mut self) {
         self.armed = false;
     }
 }
@@ -41213,6 +41213,76 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Run `commit`, the catalog commit of a delete that takes `removed` out of
+    /// the current snapshot, under the `fences` the delete took before it (see
+    /// [`Self::lock_delete_publish`]). The returned guard is disarmed once the
+    /// delete is published: dropped armed, when the delete is cancelled, it
+    /// marks the outcome unknown before the caller releases the fences, so a
+    /// scan waiting on them is refused instead of listing the commit unpublished.
+    ///
+    /// A commit that reports an error may have landed, so the snapshot's
+    /// manifest is read back, as [`Self::compaction_commit_landed`] reads a
+    /// compaction's: the commit landed when it no longer names the files. The
+    /// caller holds `write_lock` and the fences, so no other commit of this
+    /// process changes the snapshot's files meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// The commit's error when it did not land, and [`Error::IncompleteWrite`]
+    /// when its outcome cannot be read back: the table then refuses writes and
+    /// queries until it is reloaded.
+    pub(crate) async fn commit_file_removing_delete<'a>(
+        &'a self,
+        _fences: &DeletePublishFences,
+        removed: &crate::catalog::RemovedDataFiles,
+        commit: impl std::future::Future<Output = crate::catalog::CatalogResult<()>>,
+    ) -> Result<CommitOutcomeGuard<'a>> {
+        let outcome = CommitOutcomeGuard::arm(self);
+        let Err(error) = commit.await else {
+            return Ok(outcome);
+        };
+        let table = self.table_metadata.table_name.as_str();
+        let table_id = self.table_metadata.table_id.as_str();
+        match super::append_commit::once_readable(|| {
+            self.catalog
+                .get_snapshot_files(table_id, &removed.snapshot_id)
+        })
+        .await
+        {
+            Ok(files) => {
+                let named: HashSet<&str> =
+                    files.iter().map(|file| file.file_path.as_str()).collect();
+                let landed = !removed
+                    .paths
+                    .iter()
+                    .any(|path| named.contains(path.as_str()));
+                tracing::debug!(
+                    table,
+                    landed,
+                    %error,
+                    "Read back the outcome of a delete commit that reported a failure"
+                );
+                if landed {
+                    Ok(outcome)
+                } else {
+                    outcome.disarm();
+                    Err(error.into())
+                }
+            }
+            Err(read_error) => {
+                self.mark_publication_outcome_unknown();
+                outcome.disarm();
+                Err(unresolved_commit_error(
+                    table.to_string(),
+                    "a delete",
+                    &error,
+                    &read_error,
+                    true,
+                ))
+            }
+        }
+    }
+
     /// Create a `SessionContext` for data operations using the shared `RuntimeEnv`.
     ///
     /// The shared `RuntimeEnv` (from [`CayenneContext`]) already has the S3 object
@@ -42350,8 +42420,10 @@ impl CayenneTableProvider {
                 MaintenanceOutcome::NoOp
             },
         );
-        // Rows TOMBSTONED, not space freed: a later compaction and
-        // deletion-vector sweep turn them back into bytes. Its own family rather
+        // Rows deleted, not space freed: a file the pass emptied leaves the
+        // snapshot and its bytes go when the retired-file sweep deletes it, and
+        // the other rows are tombstones until a compaction and deletion-vector
+        // sweep turn them back into bytes. Its own family rather
         // than the reclaim one because the sweep counts a tombstone REMOVED under
         // `reclaimed_rows` — the opposite event — so one summable series cannot
         // hold both without counting each row twice over its life. A rising count
@@ -44645,7 +44717,12 @@ impl CayenneTableProvider {
     /// planned after this lists them. The caller holds `listing_fence.write()`.
     pub(crate) fn publish_current_snapshot_files_removed_under_held_fence(&self) {
         self.invalidate_scan_views_before_file_removal();
+        // A removal evicts the cached listing rather than adding to it.
+        drop(self.last_moved_snapshot_files.lock().take());
+        // Files taken out of a sorted, non-overlapping run leave it one.
+        let sorted = self.current_sorted_snapshot.load_full();
         self.publish_current_snapshot_files_changed_under_held_fence();
+        self.current_sorted_snapshot.store(sorted);
     }
 
     /// Publish file additions/removals in the current snapshot without
@@ -47610,6 +47687,13 @@ impl CayenneTableProvider {
         let listing_fence_wait_start = Instant::now();
         let _fence = self.listing_fence.read().await;
         self.record_listing_fence_wait_duration(listing_fence_wait_start.elapsed());
+        // A commit that held the fence marks the table before releasing it when
+        // it was cancelled or could not learn its outcome, and a scan queued on
+        // the fence passed the check in `query_scan` before that.
+        if self.data_in_object_native_location() {
+            self.ensure_publication_outcome_known()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        }
         let scan_input_version = self.scan_input_version.load(Ordering::Acquire);
 
         // Capture EVERY shard's in-memory CDC tier with a per-shard atomic `ArcSwap`

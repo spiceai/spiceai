@@ -307,26 +307,27 @@ async fn a_protected_snapshot_published_during_a_full_rewrite_keeps_its_rows() {
     );
 }
 
-/// A delete on a table with no primary key that leaves no row in one file and
-/// some rows in another takes the first file out of the manifest and writes a
-/// vector for the second, in one commit. A scan that lists the snapshot after
-/// that commit and before its publish sees all of the delete or none of it,
-/// never the removed file gone while the other file's deleted rows remain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_or_none_of_it() {
-    const NAME: &str = "removal_window";
+/// A placed table with no primary key and two files of [`ROWS_PER_WRITE`] rows.
+async fn two_file_table(
+    name: &str,
+) -> (
+    Arc<dyn ObjectStore>,
+    String,
+    SessionContext,
+    CayenneTableProvider,
+) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog = Placed::open_catalog(&bucket).await;
     catalog.init().await.expect("init the catalog");
     let data_url = format!(
         "s3://bucket/{}/{}/data",
         catalog.datasets_prefix(),
-        new_dataset_folder(NAME)
+        new_dataset_folder(name)
     );
     let ctx = SessionContext::new();
     let provider = Placed::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
         .create(CreateTableOptions {
-            table_name: NAME.to_string(),
+            table_name: name.to_string(),
             schema: schema(),
             primary_key: Vec::new(),
             on_conflict: None,
@@ -358,6 +359,18 @@ async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_o
         )
         .await;
     }
+    (bucket, data_url, ctx, provider)
+}
+
+/// A delete on a table with no primary key that leaves no row in one file and
+/// some rows in another takes the first file out of the manifest and writes a
+/// vector for the second, in one commit. A scan that lists the snapshot after
+/// that commit and before its publish sees all of the delete or none of it,
+/// never the removed file gone while the other file's deleted rows remain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_or_none_of_it() {
+    const NAME: &str = "removal_window";
+    let (bucket, data_url, ctx, provider) = two_file_table(NAME).await;
     let total = 2 * ROWS_PER_WRITE;
     let cut = ROWS_PER_WRITE + ROWS_PER_WRITE / 2;
     let before = expected_after(2);
@@ -405,6 +418,88 @@ async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_o
     assert_eq!(count_and_sum(&provider).await, after);
 
     provider.quiesce().await;
+    let reopen_ctx = SessionContext::new();
+    let reopened = Placed::builder(
+        &bucket,
+        &data_url,
+        Arc::new(Placed::open_catalog(&bucket).await),
+        &reopen_ctx,
+    )
+    .open(NAME)
+    .await
+    .expect("reopen the placed table");
+    assert_eq!(count_and_sum(&reopened).await, after, "rows after a reopen");
+}
+
+/// The same delete cancelled after its commit lands and before its publish,
+/// with a scan that lists the snapshot again waiting on the fence the delete
+/// holds: the scan is refused rather than shown the removal without the other
+/// file's vector, and a reopen serves the committed delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_removing_delete_cancelled_before_its_publish_refuses_a_waiting_scan() {
+    const NAME: &str = "removal_cancelled";
+    let (bucket, data_url, ctx, provider) = two_file_table(NAME).await;
+    let total = 2 * ROWS_PER_WRITE;
+    let cut = ROWS_PER_WRITE + ROWS_PER_WRITE / 2;
+    let after = (total - cut, (cut + 1..=total).map(|id| id * 10).sum());
+
+    let scan: Arc<ParkingMutex<Option<tokio::task::JoinHandle<String>>>> = Arc::default();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    {
+        let reader = provider.clone_for_write();
+        let slot = Arc::clone(&scan);
+        let reached = Arc::clone(&reached);
+        *provider.test_after_delete_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let task = tokio::spawn(async move {
+                    let ctx = SessionContext::new();
+                    ctx.register_table("t", Arc::new(reader)).expect("register");
+                    match ctx.sql("SELECT count(*) FROM t").await {
+                        Ok(frame) => match frame.collect().await {
+                            Ok(batches) => format!("answered {batches:?}"),
+                            Err(error) => error.to_string(),
+                        },
+                        Err(error) => error.to_string(),
+                    }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                *slot.lock() = Some(task);
+                reached.notify_one();
+                std::future::pending::<()>().await;
+            })
+        }));
+    }
+    let delete = {
+        let writer = provider.clone_for_write();
+        let state = ctx.state();
+        tokio::spawn(async move {
+            let plan = writer
+                .delete_from(
+                    &state,
+                    vec![datafusion_expr::col("id").lt_eq(datafusion_expr::lit(cut))],
+                )
+                .await?;
+            datafusion::physical_plan::collect(plan, state.task_ctx()).await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the delete commits and runs the hook");
+    delete.abort();
+    assert!(
+        delete.await.is_err_and(|error| error.is_cancelled()),
+        "the delete was cancelled"
+    );
+    let task = scan.lock().take().expect("the scan waiting on the delete");
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("the waiting scan ends")
+        .expect("the scan task");
+    assert!(
+        refused.contains("writes and queries are refused until the dataset reloads"),
+        "a scan that waited on the cancelled delete: {refused}"
+    );
+
     let reopen_ctx = SessionContext::new();
     let reopened = Placed::builder(
         &bucket,
