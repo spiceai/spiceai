@@ -131,6 +131,7 @@ impl LocalCluster {
         state: &StateLocationConfig,
         partition_by: &[String],
         cpu_per_node: Option<usize>,
+        spiced_args: &[String],
     ) -> Result<Self> {
         let work_root = tempfile::Builder::new()
             .prefix("otlp-logs-bench-")
@@ -173,6 +174,8 @@ impl LocalCluster {
                 .env("RUST_LOG", "warn,runtime=info")
                 .stdout(Stdio::from(stdout_file))
                 .stderr(Stdio::from(stderr_file));
+
+            cmd.args(spiced_args);
 
             let child = cmd.spawn().with_context(|| {
                 format!(
