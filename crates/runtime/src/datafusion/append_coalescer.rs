@@ -58,10 +58,14 @@ limitations under the License.
 //! appends each stores in the time it takes. It counts appends stored and not
 //! how long an append queues, because the wait also changes what the queue
 //! cannot see: callers answered together come back together, and may take
-//! longer to. It keeps the wait only while more appends are stored with it,
-//! and tries the other way again after a number of trials that grows each time
-//! the same way wins; a trial of the other way that is clearly behind ends
-//! early.
+//! longer to. A trial's time is its writes and the time before each, up to the
+//! longest wait: longer than that, nothing was arriving, which is not the
+//! wait's doing. A trial of the other way is compared with the trials of the
+//! kept way before and after it, so a load that is speeding up or slowing
+//! down decides nothing. The queue keeps the wait only while more appends are
+//! stored with it, and tries the other way again after a number of trials that
+//! doubles each time the same way wins; a trial of the other way that is
+//! clearly behind ends early.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -173,20 +177,20 @@ const TRIAL_SETTLING_WRITES: u32 = 2;
 /// Without it nothing waits, so a tie keeps that.
 const WAIT_MUST_GAIN: u32 = 20;
 
-/// The difference between the two ways that settles a comparison: one part in
-/// this many of the time the slower way takes for each append. The way that
-/// wins by this much is held four times as long as before, where a narrower
-/// win holds it twice as long; and a trial of the way that is not kept ends
-/// once it is this far behind ([`TRIAL_EARLY_WRITES`]).
+/// How far behind a way is clearly behind: one part in this many of the time
+/// it takes for each append. A trial of the way that is not kept ends once it
+/// is this far behind the kept one ([`TRIAL_EARLY_WRITES`]), and a kept wait
+/// this far behind its own time when it last won is tried against no wait at
+/// once.
 const CLEARLY_BEHIND: u32 = 10;
 
 /// The measured writes after which a trial of the way that is not kept ends
 /// if it is clearly behind ([`CLEARLY_BEHIND`]): a way that stores fewer
 /// appends costs every write of its trial.
-const TRIAL_EARLY_WRITES: u32 = 3;
+const TRIAL_EARLY_WRITES: u32 = 4;
 
 /// The most trials the queue writes the way that won before it tries the other
-/// way again. The number grows, up to this, each time the same way wins.
+/// way again. The number doubles, up to this, each time the same way wins.
 const MAX_TRIALS_HELD: u32 = 64;
 
 /// Nearly all of the `answered` appends of a write: seven in eight, rounded up.
@@ -342,19 +346,33 @@ struct Fill {
     kept: Way,
     /// The writes of the current trial so far.
     trial_writes: u32,
-    /// The appends the measured writes of the current trial stored, and when
-    /// the last write before them returned: the trial is timed from there, so
-    /// its time holds each measured write and the wait before it.
+    /// The appends the measured writes of the current trial stored, and the
+    /// time they took: each write and the time before it
+    /// ([`AppendQueue::written`]).
     trial_appends: u32,
-    trial_since: Option<tokio::time::Instant>,
+    trial_time: Duration,
     /// The time the last trial of each way took for each append it stored.
     plain_time: Option<Duration>,
     waiting_time: Option<Duration>,
-    /// The trials left of the kept way before the other is tried, and what
-    /// the kept way's wins in a row have earned it: the number of trials it
-    /// is held doubles with each ([`Self::count_write`]).
+    /// A trial of the other way that is over, to be compared once the kept
+    /// way has written one more trial.
+    tried: Option<Tried>,
+    /// The time the kept way took for each append in the trial that closed
+    /// the last comparison.
+    won_with: Option<Duration>,
+    /// The trials left of the kept way before the other is tried, and how
+    /// many comparisons in a row the kept way has won: the number of trials
+    /// it is held doubles with each ([`Self::count_write`]).
     held: u32,
     wins: u32,
+}
+
+/// A trial of the way that is not kept, waiting to be compared.
+struct Tried {
+    /// The time it took for each append it stored.
+    time: Option<Duration>,
+    /// The time the kept way's trial before it took for each append.
+    kept_before: Option<Duration>,
 }
 
 impl Fill {
@@ -381,33 +399,32 @@ impl Fill {
         times[kept / 2]
     }
 
-    /// Count a write that returned at `now` and stored `appends` appends in the
-    /// current trial. At the end of a trial, choose the way the next one
-    /// writes; `may_wait` says whether callers are back soon enough for the
-    /// wait to be tried.
+    /// Count a write that stored `appends` appends in the current trial, and
+    /// took `cycle` with the time before it. At the end of a trial, choose the
+    /// way the next one writes; `may_wait` says whether callers are back soon
+    /// enough for the wait to be tried.
     ///
     /// The queue writes the kept way for `held` trials, then tries the other
-    /// for one. The wait wins that comparison only if its trial took less time
-    /// for each append it stored, by one part in [`WAIT_MUST_GAIN`]. A way that
-    /// wins again is held for twice as many trials, or four times as many when
-    /// it won clearly ([`CLEARLY_BEHIND`]), up to [`MAX_TRIALS_HELD`]. A trial
-    /// of the other way ends once it is clearly behind, after
-    /// [`TRIAL_EARLY_WRITES`] measured writes. A kept wait whose own trial no
-    /// longer wins against the last one without it is tried against one at
-    /// once.
-    fn count_write(&mut self, appends: usize, now: tokio::time::Instant, may_wait: bool) {
+    /// for one, then writes the kept way for one more and compares: the trial
+    /// of the other way against the mean of the kept way's trials before and
+    /// after it, so that a load speeding up or slowing down through the three
+    /// favours neither. The wait wins only if its time for each append stored
+    /// is less by one part in [`WAIT_MUST_GAIN`]. A way that wins again is
+    /// held for twice as many trials, up to [`MAX_TRIALS_HELD`]. A trial of
+    /// the other way ends once it is clearly behind the kept way's last trial,
+    /// after [`TRIAL_EARLY_WRITES`] measured writes. A kept wait whose trial
+    /// is clearly behind its own time when it last won is tried against a
+    /// trial without it at once.
+    fn count_write(&mut self, appends: usize, cycle: Duration, may_wait: bool) {
         self.trial_writes += 1;
         if self.trial_writes <= TRIAL_SETTLING_WRITES {
-            self.trial_since = Some(now);
             return;
         }
         self.trial_appends = self
             .trial_appends
             .saturating_add(u32::try_from(appends).unwrap_or(u32::MAX));
-        let took = self
-            .trial_since
-            .filter(|_| self.trial_appends > 0)
-            .map(|since| now.saturating_duration_since(since) / self.trial_appends);
+        self.trial_time = self.trial_time.saturating_add(cycle);
+        let took = (self.trial_appends > 0).then(|| self.trial_time / self.trial_appends);
         let trying = self.way != self.kept;
         let kept_time = match self.kept {
             Way::Plain => self.plain_time,
@@ -421,22 +438,28 @@ impl Fill {
         }
         self.trial_writes = 0;
         self.trial_appends = 0;
-        self.trial_since = None;
+        self.trial_time = Duration::ZERO;
         match self.way {
             Way::Plain => self.plain_time = took,
             Way::Waiting => self.waiting_time = took,
         }
-        if !trying {
+        if trying {
+            // Compared after the kept way's next trial.
+            self.tried = Some(Tried {
+                time: took,
+                kept_before: kept_time,
+            });
+            self.way = self.kept;
+            return;
+        }
+        let Some(tried) = self.tried.take() else {
             self.held = self.held.saturating_sub(1);
-            // A wait that no longer wins against the last trial without it is
-            // checked against one now, however long it was to be held: callers
-            // that have become slow to come back would cost every write a wait.
+            // A wait that has fallen clearly behind its own time is checked
+            // against a trial without it now, however long it was to be held:
+            // callers that have become slow to come back cost every write a
+            // wait.
             let lapsed = self.kept == Way::Waiting
-                && matches!(
-                    (self.waiting_time, self.plain_time),
-                    (Some(waiting), Some(plain))
-                        if waiting > plain.saturating_sub(plain / WAIT_MUST_GAIN)
-                );
+                && matches!((took, self.won_with), (Some(now), Some(won)) if clearly_behind(now, won));
             if self.held == 0 || lapsed {
                 // Try the other way, if it can be tried now.
                 match self.kept {
@@ -446,25 +469,32 @@ impl Fill {
                 }
             }
             return;
-        }
-        // A trial of the other way is over: compare the two.
-        let (waiting_wins, clearly) = match (self.waiting_time, self.plain_time) {
-            (Some(waiting), Some(plain)) => (
-                waiting <= plain.saturating_sub(plain / WAIT_MUST_GAIN),
-                clearly_behind(waiting, plain) || clearly_behind(plain, waiting),
-            ),
-            _ => (false, false),
         };
+        // The kept way's trial after a trial of the other way: compare the two.
+        let kept_around = match (tried.kept_before, took) {
+            (Some(before), Some(after)) => Some((before + after) / 2),
+            (before, after) => before.or(after),
+        };
+        let (waiting, plain) = match self.kept {
+            Way::Plain => (tried.time, kept_around),
+            Way::Waiting => (kept_around, tried.time),
+        };
+        let waiting_wins = matches!(
+            (waiting, plain),
+            (Some(waiting), Some(plain)) if waiting <= plain.saturating_sub(plain / WAIT_MUST_GAIN)
+        );
         let winner = if waiting_wins {
             Way::Waiting
         } else {
             Way::Plain
         };
         if winner == self.kept {
-            self.wins = self.wins.saturating_add(if clearly { 2 } else { 1 });
+            self.wins = self.wins.saturating_add(1);
+            self.won_with = took;
         } else {
             self.kept = winner;
             self.wins = 0;
+            self.won_with = tried.time;
         }
         self.held = 1_u32
             .checked_shl(self.wins)
@@ -717,7 +747,8 @@ impl AppendQueue {
     /// ([`Self::fill_deadline`]): for the appends this write answered, whose
     /// callers send their next ones now, beside those already queued.
     ///
-    /// It asks for the wait only in a trial that writes with it
+    /// The write counts in the current trial with the time before it
+    /// ([`Fill::count_write`]). It asks for the wait only in a trial that writes with it
     /// ([`Fill::count_write`]) and while callers have been coming back within
     /// half of what a write usually takes ([`Fill::usual_write`]), at most
     /// [`FILL_WAIT_MAX`]: for twice the time they have been taking, at least
@@ -732,18 +763,25 @@ impl AppendQueue {
         };
         let now = tokio::time::Instant::now();
         let mut fill = self.fill.lock();
-        // Nearly all callers of the write before are still not back: their
-        // return takes at least the time since it returned.
-        if let Some(last) = fill.last.take()
-            && !last.timed
-        {
-            fill.time_return(now.saturating_duration_since(last.returned));
+        // The time before this write that counts in a trial: since the write
+        // before it returned, less the write itself. None after a write that
+        // failed, which is neither's doing, and no more than the longest wait:
+        // longer than that, nothing was arriving.
+        let mut before = Duration::ZERO;
+        if let Some(last) = fill.last.take() {
+            let since = now.saturating_duration_since(last.returned);
+            before = since.saturating_sub(took).min(FILL_WAIT_MAX);
+            // Nearly all callers of the write before are still not back: their
+            // return takes at least the time since it returned.
+            if !last.timed {
+                fill.time_return(since);
+            }
         }
         let soon = (fill.usual_write(took) / FILL_WAIT_DIVISOR).min(FILL_WAIT_MAX);
         let back_in_time = fill
             .return_time
             .filter(|back| soon >= FILL_WAIT_MIN && *back <= soon);
-        fill.count_write(appends, now, back_in_time.is_some());
+        fill.count_write(appends, took.saturating_add(before), back_in_time.is_some());
         let wait = back_in_time
             .filter(|_| fill.way == Way::Waiting && appends.saturating_add(waiting) >= 2)
             .map(|back| back.saturating_mul(2).clamp(FILL_WAIT_MIN, FILL_WAIT_MAX));
