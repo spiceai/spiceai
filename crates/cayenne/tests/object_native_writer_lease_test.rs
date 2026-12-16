@@ -187,6 +187,15 @@ impl Instance {
     }
 
     async fn create(&self) -> String {
+        self.create_with(VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            ..VortexConfig::default()
+        })
+        .await
+    }
+
+    async fn create_with(&self, vortex_config: VortexConfig) -> String {
         let table = self
             .builder(&self.data_url)
             .create(CreateTableOptions {
@@ -196,11 +205,7 @@ impl Instance {
                 on_conflict: None,
                 base_path: self.data_url.clone(),
                 partition_column: None,
-                vortex_config: VortexConfig {
-                    inline_max_rows: 0,
-                    inline_max_bytes: 0,
-                    ..VortexConfig::default()
-                },
+                vortex_config,
             })
             .await
             .expect("create the table");
@@ -878,6 +883,84 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
     assert!(
         !stopped.await.unwrap_or(false),
         "a late renewal at the same generation is not a change of writer"
+    );
+}
+
+/// A query while a late renewal holds A's writes back reads the dataset head
+/// as a replica's would. Once the renewal lands, the rows A inlines are served
+/// and flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_writes_after_a_late_renewal_are_served() {
+    let lease = Duration::from_secs(3);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    a.create_with(VortexConfig::default()).await;
+    a.insert(1, 100).await.expect("A writes");
+    let provider = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+
+    a.requests
+        .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
+    tokio::time::timeout(lease * 2, a.requests.wait_gated(1))
+        .await
+        .expect("a renewal reads the lease");
+    tokio::time::sleep(lease).await;
+    let refused = a
+        .insert(101, 200)
+        .await
+        .expect_err("past its lease's deadline, A sends no write");
+    assert!(table.refused_until_renewal(&refused), "{refused}");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+
+    a.requests.open_reads();
+    let deadline = Instant::now() + lease;
+    while let Err(error) = table.ensure_writes_allowed() {
+        assert!(Instant::now() < deadline, "A never wrote again: {error}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.insert(101, 200).await.expect("A writes again");
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+
+    assert_eq!(
+        table.checkpoint_inlined_data().await.expect("flush"),
+        200,
+        "the flush takes every inlined row"
+    );
+    let inlined = a
+        .catalog
+        .get_inlined_data_stats(table.table_id())
+        .await
+        .expect("inline stats");
+    assert_eq!(inlined.record_count, 0);
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+}
+
+/// A writer table that follows the dataset head reloads what it caches from
+/// the catalog. The rows it writes after that are served and flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_after_a_writer_follows_the_head_are_served() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create_with(VortexConfig::default()).await;
+    a.insert(1, 100).await.expect("A writes");
+    let provider = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+
+    table
+        .follow_committed_revision()
+        .await
+        .expect("A follows the head");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+    a.insert(101, 200).await.expect("A writes again");
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+    assert_eq!(
+        table.checkpoint_inlined_data().await.expect("flush"),
+        200,
+        "the flush takes every inlined row"
     );
 }
 

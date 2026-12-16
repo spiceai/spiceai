@@ -1987,7 +1987,9 @@ pub(crate) const SEQ_RESERVE_BLOCK: i64 = 1024;
 /// The refill durably bumps `persisted_hi` (an fsynced `UPDATE … RETURNING`)
 /// BEFORE advancing `next` past the newly reserved range, so a crash/restart
 /// reseeds from a DB high-water that is `>=` every value ever handed out and
-/// therefore never reissues one. See `reserve_sequences_local`.
+/// therefore never reissues one. See `reserve_sequences_local`. Reloading the
+/// inline visibility watermark from the catalog also raises `persisted_hi` to
+/// at least the catalog's sequence and `next` above it ([`Self::skip_past`]).
 pub(crate) struct SeqAllocator {
     /// Next sequence number to hand out.
     next: i64,
@@ -1996,6 +1998,15 @@ pub(crate) struct SeqAllocator {
     /// Whether this table may write: bound when it opened, so a table seeded
     /// before another instance wrote the dataset refuses until it reopens.
     writes: crate::catalog::DataWriteGate,
+}
+
+impl SeqAllocator {
+    /// Hand out only sequences above `sequence`, the catalog's sequence for
+    /// the table, as opening the table at that sequence does.
+    fn skip_past(&mut self, sequence: i64) {
+        self.persisted_hi = self.persisted_hi.max(sequence);
+        self.next = self.next.max(sequence.saturating_add(1));
+    }
 }
 
 /// Reserve `count` (>= 1) consecutive sequence numbers from a shared in-memory
@@ -44476,6 +44487,12 @@ impl CayenneTableProvider {
             .get_sequence_number(table_id)
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // `sequence` is the top of the last block a writer reserved, not the
+        // last sequence it published. Seed this table's allocator past it, as
+        // opening the table does, so a write it makes once its writer lease is
+        // renewed publishes above the watermark set below. Only a block refill
+        // holds the allocator across an await.
+        self.seq_allocator.lock().await.skip_past(sequence);
         // Drop the materialized inline view first: invalidating also zeroes the
         // counters, which are then set to what the catalog holds, and the
         // structural bump publishes them to the next scan.
