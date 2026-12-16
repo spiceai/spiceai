@@ -187,10 +187,9 @@ pub fn sort_plan(
     Ok(Arc::new(SortPreservingMergeExec::new(ordering, sorted)))
 }
 
-/// A sort for each of `input`'s `partitions`, each with [`sort_share`] reserved
-/// now (at least [`sort_partition_bytes`]), or `None` when the pool cannot grant
-/// every share: a pass planned at the same time may have taken the memory this
-/// one counted as free.
+/// A sort for each of `input`'s `partitions`, each with its [`sort_share`]
+/// reserved now, or `None` when the pool cannot grant every share: a pass
+/// planned at the same time may have taken the memory this one counted as free.
 fn reserved_partition_sorts(
     input: &Arc<dyn ExecutionPlan>,
     sort_columns: &[String],
@@ -251,15 +250,16 @@ fn half_free(context: &TaskContext) -> usize {
     }
 }
 
-/// Working memory [`sort_plan`] reserves for each partition it sorts, on top
-/// of that partition's `sort_spill_reservation_bytes`: room for several wide
+/// Working memory [`sort_plan`] counts for each partition it sorts, on top of
+/// that partition's `sort_spill_reservation_bytes`: room for several wide
 /// batches (a batch of wide rows runs past 10 MiB), since a spilling sort must
 /// buffer a batch before it can spill one.
 pub const SORT_PARTITION_WORKING_BYTES: usize = 128 * 1024 * 1024;
 
-/// The memory [`sort_plan`] reserves for each partition it sorts under
-/// `context`: the session's `sort_spill_reservation_bytes` plus
-/// [`SORT_PARTITION_WORKING_BYTES`].
+/// The memory [`sort_plan`] counts for each partition it sorts under
+/// `context` (the session's `sort_spill_reservation_bytes` plus
+/// [`SORT_PARTITION_WORKING_BYTES`]) when it decides how many to sort
+/// separately, and reserves for a sort with no size estimate.
 fn sort_partition_bytes(context: &TaskContext) -> usize {
     context
         .session_config()
@@ -270,9 +270,9 @@ fn sort_partition_bytes(context: &TaskContext) -> usize {
 }
 
 /// The most partitions [`sort_plan`] sorts separately under `context`: as many
-/// as half of what a bounded memory pool has free gives each the memory it
-/// reserves (its `sort_spill_reservation_bytes` plus
-/// [`SORT_PARTITION_WORKING_BYTES`]), and at least one. The other half is left to the scan and the merge. An unbounded
+/// as half of what a bounded memory pool has free gives each its
+/// `sort_spill_reservation_bytes` plus [`SORT_PARTITION_WORKING_BYTES`], and at
+/// least one. The other half is left to the scan and the merge. An unbounded
 /// pool imposes no cap. An input with more partitions than this is sorted as
 /// one.
 ///
