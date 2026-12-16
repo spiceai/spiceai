@@ -111,7 +111,7 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 /// everything below it — each sort, and whatever `input` computes per partition
 /// — runs concurrently, not on the one task that drains the result. Otherwise
 /// the partitions are coalesced into one sort, in memory reserved for it too.
-/// Each sort reserves what it is estimated to hold, within bounds (see
+/// Each sort reserves what it is estimated to need, within bounds (see
 /// [`sort_share`]), and spills past it.
 ///
 /// It is all partitions or one, never a subset: re-partitioning the input down
@@ -162,11 +162,10 @@ pub fn sort_plan(
     {
         Arc::new(sorts)
     } else {
-        // One sort of every partition, in memory reserved for it: as much of a
-        // partition sort's reservation as half the free pool allows. A pool that
-        // refuses even that (a cap on what may spill, say) still sorts with no
-        // reservation: a sort holding nothing is charged what it needs all the
-        // same.
+        // One sort of every partition, in memory reserved for it: what it is
+        // estimated to need, up to half the free pool. A pool that refuses even
+        // that (a cap on what may spill, say) still sorts with no reservation: a
+        // sort holding nothing is charged what it needs all the same.
         let input: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
         let least = sort_partition_bytes(context).min(half_free(context));
         let bytes = sort_share(&input, 1, least, context);
@@ -221,11 +220,13 @@ fn reserved_partition_sorts(
 }
 
 /// The memory each of `partitions` sorts of `input`'s rows reserves under
-/// `context`: what each is estimated to hold (`input`'s statistics, split
-/// evenly), and at most its share of half of what a bounded pool has free (or
-/// `least`, where that is more); `least` when there is no estimate. A sort past
-/// its reservation spills, so an estimate that falls short costs spilling, not
-/// a failure.
+/// `context`: what each is estimated to need, and at most its share of half of
+/// what a bounded pool has free (or `least`, where that is more); that share
+/// when there is no estimate. A sort needs twice the rows it holds (it is
+/// charged for each batch and for that batch's sorted copy) plus the session's
+/// `sort_spill_reservation_bytes` for its merge; its rows are `input`'s
+/// statistics, split evenly. A sort past its reservation spills, so an
+/// estimate that falls short costs spilling, not a failure.
 fn sort_share(
     input: &Arc<dyn ExecutionPlan>,
     partitions: usize,
@@ -233,11 +234,22 @@ fn sort_share(
     context: &TaskContext,
 ) -> usize {
     let most = (half_free(context) / partitions).max(least);
+    let merge_bytes = context
+        .session_config()
+        .options()
+        .execution
+        .sort_spill_reservation_bytes;
     StatisticsContext::new()
         .compute(input.as_ref(), &StatisticsArgs::new())
         .ok()
         .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-        .map_or(least, |bytes| bytes.div_ceil(partitions).min(most))
+        .map_or(most, |bytes| {
+            bytes
+                .div_ceil(partitions)
+                .saturating_mul(2)
+                .saturating_add(merge_bytes)
+                .min(most)
+        })
 }
 
 /// Half of what `context`'s bounded memory pool has free; unbounded for an
@@ -259,7 +271,7 @@ pub const SORT_PARTITION_WORKING_BYTES: usize = 128 * 1024 * 1024;
 /// The memory [`sort_plan`] counts for each partition it sorts under
 /// `context` (the session's `sort_spill_reservation_bytes` plus
 /// [`SORT_PARTITION_WORKING_BYTES`]) when it decides how many to sort
-/// separately, and reserves for a sort with no size estimate.
+/// separately; no sort's share is capped below it.
 fn sort_partition_bytes(context: &TaskContext) -> usize {
     context
         .session_config()

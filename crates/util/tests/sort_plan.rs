@@ -29,14 +29,19 @@ use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt;
-use util::stream_utils::{SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan};
+use util::stream_utils::{
+    SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan, stream_plan,
+};
 
 type Row = (Option<i64>, String);
 
@@ -323,8 +328,43 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
+/// In a pool with room for every sort, each partition's sort reserves what
+/// sorting its rows in memory charges (twice its rows), so it never needs to
+/// spill: with spilling disabled, a sort that ran past its reservation would
+/// fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_roomy_pool_sorts_every_partition_in_memory() {
+    let reservation = 1024 * 1024;
+    let mut config = SessionConfig::new();
+    config.options_mut().execution.sort_spill_reservation_bytes = reservation;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(1024 * 1024 * 1024)))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()
+        .expect("runtime");
+    let ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(config)
+            .with_runtime(runtime),
+    );
+    // Many small batches a partition, so a sort holding only its rows' size
+    // runs out of room long before its last batch.
+    let parts: Vec<Vec<Row>> = (0..4)
+        .map(|p| rows(&scrambled(200_000, 11 + p), &format!("part{p}")))
+        .collect();
+    let plan = sort_plan(source(&parts, 2_000), &["k".to_string()], &ctx).expect("plan builds");
+    assert!(
+        plan_text(&plan).contains("ReservedSortExec"),
+        "a sort per partition:\n{}",
+        plan_text(&plan)
+    );
+    assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
+}
+
 /// Planning a sort per partition reserves for each what it is estimated to
-/// hold, and no more than its share of half of what the pool has free however
+/// need, and no more than its share of half of what the pool has free however
 /// large its input. Dropping the plan returns it.
 #[test]
 fn each_partition_sort_reserves_its_estimated_input_up_to_its_share() {
@@ -342,7 +382,7 @@ fn each_partition_sort_reserves_its_estimated_input_up_to_its_share() {
     let held = ctx.memory_pool().reserved();
     assert!(
         held > 0 && held < per_sort,
-        "a small input reserves what it is estimated to hold: {held}"
+        "a small input reserves what it is estimated to need: {held}"
     );
     drop(small);
     assert_eq!(
@@ -367,6 +407,34 @@ fn each_partition_sort_reserves_its_estimated_input_up_to_its_share() {
         "a large input reserves each sort's share of half the free pool, not more"
     );
     drop(large);
+}
+
+/// With no estimate of its input (a stream reports no size), each partition's
+/// sort reserves its whole share of half of what the pool has free.
+#[test]
+fn a_sort_with_no_estimate_reserves_its_share() {
+    let reservation = 1024 * 1024;
+    let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
+    let ctx = bounded_context(8 * per_sort, reservation);
+    let streams = (0..2)
+        .map(|_| {
+            stream_plan(Box::pin(
+                MemoryStream::try_new(Vec::new(), schema(), None).expect("memory stream"),
+            ))
+        })
+        .collect();
+    let input = UnionExec::try_new(streams).expect("union");
+    let plan = sort_plan(input, &["k".to_string()], &ctx).expect("plan builds");
+    assert!(
+        plan_text(&plan).contains("ReservedSortExec"),
+        "a sort per partition:\n{}",
+        plan_text(&plan)
+    );
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        2 * (2 * per_sort),
+        "each of two sorts reserves half of half the free pool"
+    );
 }
 
 /// A pool that refuses every spillable reservation (as a pool capping what may
