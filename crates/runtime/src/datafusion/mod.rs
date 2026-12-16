@@ -265,7 +265,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "{component} '{name}' could not open the record of its initial load in the shared state location: {source}"
+        "Failed to open the initial-load record of {component} '{name}' in the shared state location, so this instance cannot open its shared acceleration. Cause: {source}"
     ))]
     SharedInitialLoadRecord {
         component: &'static str,
@@ -4105,22 +4105,10 @@ impl DataFusion {
         self.ctx.catalog(catalog).is_some()
     }
 
-    pub async fn remove_view(
-        &self,
-        view_name: &TableReference,
-    ) -> Result<Option<runtime_acceleration::change_sink::Publication>> {
+    pub async fn remove_view(&self, view_name: &TableReference) -> Result<()> {
         if !self.ctx.table_exist(view_name.clone()).unwrap_or(false) {
-            return Ok(None);
+            return Ok(());
         }
-
-        let accelerated = self.is_accelerated(view_name).await;
-        let provider = if accelerated {
-            self.get_accelerated_table_provider(&view_name.to_string())
-                .await
-                .ok()
-        } else {
-            None
-        };
 
         if let Err(e) = self.ctx.deregister_table(view_name.clone()) {
             return UnableToDeleteTableSnafu {
@@ -4129,16 +4117,11 @@ impl DataFusion {
             .fail();
         }
 
-        // A dependent view can still hold this provider after deregistration.
-        let drain = provider.as_deref().and_then(|provider| {
-            spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Read)
-                .map(AcceleratedTable::begin_changes_drain)
-        });
-        if accelerated {
+        if self.is_accelerated(view_name).await {
             self.accelerated_tables.write().await.remove(view_name);
         }
 
-        Ok(drain)
+        Ok(())
     }
 
     pub async fn remove_table(&self, dataset_name: &TableReference) -> Result<()> {
@@ -5992,7 +5975,7 @@ impl DataFusion {
         schema: SchemaRef,
         acceleration_settings: &Acceleration,
         secrets: Arc<TokioRwLock<Secrets>>,
-    ) -> Result<(Arc<dyn TableProvider>, bool)> {
+    ) -> Result<Arc<dyn TableProvider>> {
         match self
             .create_accelerator_table_for(view, &schema, None, acceleration_settings, &secrets)
             .await
@@ -6010,7 +5993,6 @@ impl DataFusion {
                             &secrets,
                         )
                         .await
-                        .map(|provider| (provider, true))
                         .context(UnableToCreateDataAcceleratorSnafu);
                 }
                 let mut held_view = view.clone();
@@ -6027,12 +6009,9 @@ impl DataFusion {
                     &secrets,
                 )
                 .await
-                .map(|provider| (provider, false))
                 .context(UnableToCreateDataAcceleratorSnafu)
             }
-            result => result
-                .map(|provider| (provider, false))
-                .context(UnableToCreateDataAcceleratorSnafu),
+            result => result.context(UnableToCreateDataAcceleratorSnafu),
         }
     }
 
@@ -7321,7 +7300,10 @@ impl DataFusion {
         let register_task: JoinHandle<Option<ViewRegistration>> = spawn(async move {
             let report_failure = |reason: String| {
                 if writer_changed {
-                    tracing::warn!("{}", view::view_reopen_warning(&table, reason));
+                    let message = view::view_reopen_warning(&table, reason);
+                    tracing::warn!("{message}");
+                    status
+                        .update_view(&table, status::ComponentStatus::error_with_message(message));
                 } else {
                     tracing::error!("Failed to create view '{table}': {reason}");
                     status.update_view(&table, status::ComponentStatus::error_with_message(reason));
@@ -7609,7 +7591,7 @@ impl DataFusion {
             spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Read)
         });
 
-        let (accelerated_table_provider, rebuilt) = self
+        let accelerated_table_provider = self
             .create_view_accelerator_table(view, view_plan, schema, acceleration, secrets)
             .await
             .map_err(|e| Error::UnableToCreateView {
@@ -7621,12 +7603,10 @@ impl DataFusion {
                 },
             })?;
 
-        let inherit_load = !rebuilt;
-        // A replacement can serve committed rows as soon as it is registered.
-        let mut initial_load_complete = inherit_load
-            && previous.is_some_and(|table| table.refresher().initial_load_completed());
-        if !rebuilt
-            && !initial_load_complete
+        // A writer-change reopen serves the same committed rows as its predecessor.
+        let mut initial_load_complete =
+            previous.is_some_and(|table| table.refresher().initial_load_completed());
+        if !initial_load_complete
             && let Ok(checkpoint) = dataset_checkpointer(
                 view,
                 self.accelerator_engine_registry(),
@@ -7708,10 +7688,6 @@ impl DataFusion {
             )));
         }
         let refresher = accelerated_table.refresher();
-        if inherit_load && previous.is_some_and(|table| table.refresher().initial_load_completed())
-        {
-            refresher.set_initial_load_completed(true);
-        }
         let initial_load_complete = refresher.initial_load_completed();
         let schedule = if replica {
             ViewRefreshSchedule::None
@@ -7745,7 +7721,7 @@ impl DataFusion {
             let _ = previous.begin_changes_drain();
         }
 
-        if matches!(start, ViewStart::WriterChanged | ViewStart::WriterRecreate) {
+        if start == ViewStart::WriterChanged {
             tracing::info!("Reopened accelerated view '{table}' after its writer changed.");
         } else {
             tracing::info!("{}", view_registered_trace(table, Some(acceleration)));
@@ -8846,7 +8822,7 @@ async fn shared_initial_load_record(
             sidecar.blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
         })
         .with_context(|_| SharedInitialLoadRecordSnafu {
-            component: component.titled_noun(),
+            component: component.noun(),
             name: source.name().clone(),
         })
 }
@@ -8910,7 +8886,7 @@ async fn reload_when_shared_sink_is_recorded(
 
 /// How often a table that serves the wrong writer role asks again for its
 /// dataset to be reloaded, after a reload that did not replace it.
-const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
+pub(crate) const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 
 /// Ask for `dataset` to be reloaded once this instance starts or stops
 /// writing its acceleration, or the engine asks for it to be reopened: a

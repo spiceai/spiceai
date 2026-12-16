@@ -2116,6 +2116,10 @@ impl Runtime {
                         tokio::spawn(async move {
                             this.reload_view_on_writer_change(&name, &instance).await;
                         });
+                    } else {
+                        tracing::debug!(
+                            "Skipping writer-change reload for accelerated view '{name}' because the table has not finished opening."
+                        );
                     }
                     continue;
                 }
@@ -3863,7 +3867,7 @@ fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str)
 /// as `runtime.state.location` being unreachable at startup, or a read waiting
 /// for reconciliation of a write whose outcome is unknown. The latter retries
 /// initialization, never the original write.
-fn retries_initialization(err: &Error) -> bool {
+pub(super) fn retries_initialization(err: &Error) -> bool {
     matches!(err, Error::AcceleratorInitializationFailed { .. })
         && (runtime_acceleration::is_transient_object_store_failure(err)
             || std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source())

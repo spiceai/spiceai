@@ -49,7 +49,7 @@ pub(crate) enum AcceleratedComponent {
 impl AcceleratedComponent {
     /// The component word as the operator's Spicepod spells it, lower case, for
     /// mid-sentence use.
-    const fn noun(self) -> &'static str {
+    pub(crate) const fn noun(self) -> &'static str {
         match self {
             Self::Dataset => "dataset",
             Self::View => "view",
@@ -57,7 +57,7 @@ impl AcceleratedComponent {
     }
 
     /// The same word capitalised, to open a log line with.
-    pub(crate) const fn titled_noun(self) -> &'static str {
+    const fn titled_noun(self) -> &'static str {
         match self {
             Self::Dataset => "Dataset",
             Self::View => "View",

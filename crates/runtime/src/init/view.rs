@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{collections::HashMap, collections::HashSet, collections::VecDeque, sync::Arc};
+use std::{
+    collections::HashMap, collections::HashSet, collections::VecDeque, sync::Arc, time::Duration,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +45,7 @@ use tokio::sync::RwLock;
 use util::topological_ordering::{
     construct_effected_in_topological_order, construct_topological_ordering,
 };
-use util::warn_spaced;
+use util::{fibonacci_backoff::FibonacciBackoffBuilder, warn_spaced};
 
 /// Represents a validated view with its parsed dependencies
 pub(crate) struct ValidatedView {
@@ -786,7 +788,7 @@ impl Runtime {
             let validated_views = Arc::clone(&self).get_valid_views(&app, LogErrors(false));
             let readers = views_reading(&self.df.ctx.state(), &validated_views, &view.name);
             let ended = Arc::clone(&self)
-                .replace_view(&view, ViewStart::Definition, None)
+                .replace_view(&view, ViewStart::Definition)
                 .await;
             (ended, readers)
         };
@@ -826,12 +828,14 @@ impl Runtime {
         name: &TableReference,
         instance: &TableInstance,
     ) {
-        let _serialize = self.apply_app_lock.lock().await;
-        if self.status.is_shutdown()
-            || self.view_loads.is_pending(name)
-            || self.synthesized_datasets.read().contains_key(name)
-            || !self.df.table_instance_is_current(instance).await
-        {
+        let serialize = self.apply_app_lock.lock().await;
+        if self.view_loads.is_pending(name) {
+            tracing::debug!(
+                "Skipping writer-change reload for accelerated view '{name}' because a load is already pending."
+            );
+            return;
+        }
+        if self.status.is_shutdown() || !self.df.table_instance_is_current(instance).await {
             return;
         }
         let Some(app) = self.read_app().await else {
@@ -845,28 +849,135 @@ impl Runtime {
             return;
         };
 
-        if let Some(engine) = self
+        // A Spicepod change can supersede this load while it retries or waits for dependencies.
+        let load = self.view_loads.begin_replacement(name).await;
+        let start = if let Some(engine) = self
             .recreate_awaits_writer_and_writes(current.view.as_ref())
             .await
         {
-            Arc::clone(&self)
-                .replace_view(&current.view, ViewStart::WriterRecreate, Some(engine))
+            let provider = self
+                .df
+                .get_accelerated_table_provider(&name.to_string())
                 .await;
-            return;
-        }
+            let table = provider.as_deref().ok().and_then(|provider| {
+                spice_table::find_layer::<crate::accelerated::AcceleratedTable>(
+                    provider,
+                    spice_table::LayerWalk::Read,
+                )
+            });
+            let Some(table) = table else {
+                self.report_view_reopen_failure(
+                    name,
+                    "the current acceleration could not be opened for draining",
+                );
+                return;
+            };
+            if !Arc::clone(&self).remove_view(name).await {
+                self.report_view_reopen_failure(name, "the current view could not be removed");
+                return;
+            }
+            self.status
+                .update_view(name, status::ComponentStatus::Refreshing);
+            drop(serialize);
+            if !self
+                .initialize_recreated_view(
+                    &current.view,
+                    engine.as_ref(),
+                    table.begin_changes_drain(),
+                    &load,
+                )
+                .await
+            {
+                return;
+            }
+            ViewStart::WriterRecreate
+        } else {
+            ViewStart::WriterChanged
+        };
 
-        // Track the reopen so a Spicepod change can cancel it while the view
-        // waits for its dependencies. Readers can plan against either provider.
-        let load = self.view_loads.begin_replacement(name).await;
         if let Err(e) = Arc::clone(&self).load_view_signalling(
             &current.view,
             self.secrets(),
             None,
             Some(load),
-            ViewStart::WriterChanged,
+            start,
         ) {
-            tracing::warn!("{}", view::view_reopen_warning(name, e));
+            if start == ViewStart::WriterChanged {
+                self.report_view_reopen_failure(name, e);
+            } else {
+                tracing::error!(
+                    "Failed to load accelerated view '{name}' after recreating it, so it is unavailable. Cause: {e}"
+                );
+            }
         }
+    }
+
+    fn report_view_reopen_failure(&self, name: &TableReference, cause: impl std::fmt::Display) {
+        let message = view::view_reopen_warning(name, cause);
+        tracing::warn!("{message}");
+        self.status
+            .update_view(name, status::ComponentStatus::error_with_message(message));
+    }
+
+    async fn initialize_recreated_view(
+        &self,
+        view: &View,
+        engine: &dyn DataAccelerator,
+        drain: Publication,
+        load: &crate::init::view_loads::ViewLoad,
+    ) -> bool {
+        let name = &view.name;
+        let unavailable = |cause: &dyn std::fmt::Display, retry: &str| {
+            let message = format!(
+                "Failed to recreate accelerated view '{name}' after its writer changed, so the view is unavailable.{retry} Cause: {cause}"
+            );
+            tracing::warn!("{message}");
+            self.status
+                .update_view(name, status::ComponentStatus::error_with_message(message));
+        };
+        if let Err(error) = drain.wait().await {
+            unavailable(&error, "");
+            return false;
+        }
+
+        let superseded = load.token();
+        let shutdown = self.status.shutdown_token();
+        let mut backoff = FibonacciBackoffBuilder::new()
+            .max_duration(Some(Duration::from_mins(5)))
+            .build();
+        while !superseded.is_cancelled() && !shutdown.is_cancelled() {
+            // Let an in-flight initialization finish before a new definition can
+            // touch the same storage. Only the delay between attempts is cancelled.
+            let Err(error) =
+                engine
+                    .init(view)
+                    .await
+                    .context(AcceleratorInitializationFailedSnafu {
+                        name: engine.name().to_string(),
+                    })
+            else {
+                if superseded.is_cancelled() || shutdown.is_cancelled() {
+                    return false;
+                }
+                self.status
+                    .update_view(name, status::ComponentStatus::Refreshing);
+                return true;
+            };
+            let Some(delay) = backoff
+                .next_duration()
+                .filter(|_| super::dataset::retries_initialization(&error))
+            else {
+                unavailable(&error, "");
+                return false;
+            };
+            unavailable(&error, " Spice will retry opening it.");
+            tokio::select! {
+                () = superseded.cancelled() => return false,
+                () = shutdown.cancelled() => return false,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        false
     }
 
     /// Registers `reader` again, unless a Spicepod change since removed or redefined it
@@ -883,7 +994,7 @@ impl Runtime {
         }
         Some(
             Arc::clone(&self)
-                .replace_view(&current.view, ViewStart::ExistingAcceleration, None)
+                .replace_view(&current.view, ViewStart::ExistingAcceleration)
                 .await,
         )
     }
@@ -895,40 +1006,20 @@ impl Runtime {
         self: Arc<Self>,
         view: &Arc<View>,
         start: ViewStart,
-        recreate: Option<Arc<dyn DataAccelerator>>,
     ) -> CancellationToken {
         let load = self.view_loads.begin_replacement(&view.name).await;
         self.status
             .update_view(&view.name, status::ComponentStatus::Refreshing);
-        let drain = Arc::clone(&self).remove_view(&view.name).await;
+        Arc::clone(&self).remove_view(&view.name).await;
         let ended = CancellationToken::new();
-        let registered = ended.clone().drop_guard();
-        if let Some(engine) = recreate {
-            // Finish accepted writes and maintenance before initialization can
-            // drop the acceleration.
-            let drained = match drain {
-                Some(drain) => drain.wait().await.map_err(Into::into),
-                None => Ok(()),
-            };
-            let result = match drained {
-                Ok(()) => engine.init(view.as_ref()).await.map(|_| ()),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = result {
-                let name = &view.name;
-                let message = format!(
-                    "Failed to recreate accelerated view '{name}' after this instance took over writing it, so the view is unavailable. Review the cause and restart Spice to retry. Cause: {e}"
-                );
-                tracing::warn!("{message}");
-                self.status
-                    .update_view(name, status::ComponentStatus::error_with_message(message));
-                return ended;
-            }
-        }
         let secrets = self.secrets();
-        if let Err(e) =
-            self.load_view_signalling(view, secrets, Some(registered), Some(load), start)
-        {
+        if let Err(e) = self.load_view_signalling(
+            view,
+            secrets,
+            Some(ended.clone().drop_guard()),
+            Some(load),
+            start,
+        ) {
             tracing::error!("Unable to load view {}: {e}", view.name);
         }
         ended
@@ -982,6 +1073,12 @@ impl Runtime {
                 },
                 None => register_task.await,
             };
+            if let Err(e) = &notifier
+                && start == ViewStart::WriterChanged
+            {
+                runtime.report_view_reopen_failure(&view_name, e);
+                return;
+            }
             drop(startup_load);
             drop(registered);
             match notifier {
@@ -1000,7 +1097,7 @@ impl Runtime {
                             .await
                         {
                             tracing::error!(
-                                "Failed to remove the old refresh schedule for accelerated view '{view_name}': {e}"
+                                "Failed to remove the old refresh schedule for accelerated view '{view_name}', so it may still trigger refresh requests on this instance. Cause: {e}"
                             );
                         }
                     }
@@ -1062,8 +1159,8 @@ impl Runtime {
         Ok(())
     }
 
-    async fn remove_view(self: Arc<Self>, name: &TableReference) -> Option<Publication> {
-        let drain = if self.df.table_exists(name) {
+    async fn remove_view(self: Arc<Self>, name: &TableReference) -> bool {
+        if self.df.table_exists(name) {
             if self.df.is_accelerated(name).await
                 && let Err(e) = Arc::clone(&self)
                     .remove_dataset_or_view_schedule(name)
@@ -1075,29 +1172,24 @@ impl Runtime {
                 );
             }
 
-            match self.df.remove_view(name).await {
-                Ok(drain) => drain,
-                Err(e) => {
-                    tracing::warn!("Unable to unload view {}: {}", name, e);
-                    return None;
-                }
+            if let Err(e) = self.df.remove_view(name).await {
+                tracing::warn!("Unable to unload view {}: {}", name, e);
+                return false;
             }
-        } else {
-            None
-        };
+        }
 
         // Cached plans and results that read through the view are obsolete. A result
         // records the tables the view reads, not the view, so no table stamp reaches it.
         self.df.clear_cached_plans_and_results().await;
 
         tracing::info!("Unloaded view {}", name);
-        drain
+        true
     }
 
     async fn update_view(self: Arc<Self>, view: &Arc<View>) {
         self.status
             .update_view(&view.name, status::ComponentStatus::Refreshing);
-        let _ = Arc::clone(&self).remove_view(&view.name).await;
+        Arc::clone(&self).remove_view(&view.name).await;
         let secrets = self.secrets();
         let _ = self.load_view(view, secrets);
     }
@@ -1232,7 +1324,7 @@ impl Runtime {
                     };
                 self.status
                     .update_view(&view_builder.name, status::ComponentStatus::Disabled);
-                let _ = Arc::clone(&self).remove_view(&view_builder.name).await;
+                Arc::clone(&self).remove_view(&view_builder.name).await;
             }
         }
 

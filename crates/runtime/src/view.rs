@@ -433,7 +433,8 @@ pub(crate) enum ViewStart {
 
 pub(crate) fn view_reopen_warning(name: &TableReference, cause: impl std::fmt::Display) -> String {
     format!(
-        "Failed to reopen accelerated view '{name}' after its writer changed, so this instance keeps its current registration and cannot resume refreshes until it reopens the view. Cause: {cause}"
+        "Failed to reopen accelerated view '{name}' after its writer changed, so this instance continues serving its existing rows, which may be stale, and refuses refreshes until the view reopens. Spice retries every {} seconds. Cause: {cause}. See https://spiceai.org/docs/components/data-accelerators/cayenne",
+        crate::datafusion::WRITER_ROLE_RELOAD_RETRY.as_secs(),
     )
 }
 
@@ -559,7 +560,7 @@ impl RefreshSource for ViewRefreshSource {
 
 #[cfg(test)]
 mod tests {
-    use super::SchemaFollowingView;
+    use super::{SchemaFollowingView, view_reopen_warning};
     use arrow::array::{Int32Array, Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::{
@@ -572,6 +573,17 @@ mod tests {
     };
     use runtime_datafusion::schema_provider::SpiceSchemaProvider;
     use std::sync::Arc;
+
+    #[test]
+    fn reopen_warning_explains_reads_refresh_and_retry() {
+        assert_eq!(
+            view_reopen_warning(
+                &TableReference::bare("orders"),
+                "state location is unreachable"
+            ),
+            "Failed to reopen accelerated view 'orders' after its writer changed, so this instance continues serving its existing rows, which may be stale, and refuses refreshes until the view reopens. Spice retries every 15 seconds. Cause: state location is unreachable. See https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     fn items(ids: &[i32]) -> Arc<dyn TableProvider> {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
