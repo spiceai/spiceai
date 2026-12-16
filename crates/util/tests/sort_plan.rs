@@ -328,17 +328,17 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
-/// In a pool with room for every sort, each partition's sort reserves what
-/// sorting its rows in memory charges (twice its rows), so it never needs to
-/// spill: with spilling disabled, a sort that ran past its reservation would
-/// fail.
+/// In a pool with room for every sort, each partition's sort reserves its share
+/// of half the free pool, which holds what sorting its rows in memory is charged,
+/// so it never needs to spill: with spilling disabled, a sort that ran past its
+/// reservation would fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_roomy_pool_sorts_every_partition_in_memory() {
     let reservation = 1024 * 1024;
     let mut config = SessionConfig::new();
     config.options_mut().execution.sort_spill_reservation_bytes = reservation;
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(1024 * 1024 * 1024)))
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024 * 1024)))
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
         )
@@ -355,19 +355,19 @@ async fn a_roomy_pool_sorts_every_partition_in_memory() {
         .map(|p| rows(&scrambled(200_000, 11 + p), &format!("part{p}")))
         .collect();
     let plan = sort_plan(source(&parts, 2_000), &["k".to_string()], &ctx).expect("plan builds");
+    let text = plan_text(&plan);
     assert!(
-        plan_text(&plan).contains("ReservedSortExec"),
-        "a sort per partition:\n{}",
-        plan_text(&plan)
+        text.contains("ReservedSortExec") && !text.contains("CoalescePartitionsExec"),
+        "a sort per partition:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
-/// Planning a sort per partition reserves for each what it is estimated to
-/// need, and no more than its share of half of what the pool has free however
-/// large its input. Dropping the plan returns it.
+/// Planning a sort per partition reserves for each its share of half of what the
+/// pool has free, however small its input or whether its size is known (a stream
+/// reports none). Dropping the plan returns it.
 #[test]
-fn each_partition_sort_reserves_its_estimated_input_up_to_its_share() {
+fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
     let reservation = 1024 * 1024;
     let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
     let parts = partitions();
@@ -379,10 +379,10 @@ fn each_partition_sort_reserves_its_estimated_input_up_to_its_share() {
         "a sort per partition:\n{}",
         plan_text(&small)
     );
-    let held = ctx.memory_pool().reserved();
-    assert!(
-        held > 0 && held < per_sort,
-        "a small input reserves what it is estimated to need: {held}"
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        parts.len() * (2 * per_sort),
+        "a small input reserves each sort's share of half the free pool"
     );
     drop(small);
     assert_eq!(
@@ -391,31 +391,6 @@ fn each_partition_sort_reserves_its_estimated_input_up_to_its_share() {
         "dropping the plan returns it"
     );
 
-    // Each partition repeats one batch, so the source reports the size of every
-    // copy while the test holds one.
-    let batch = batches(&rows(&scrambled(20_000, 3), "big"), 20_000)
-        .pop()
-        .expect("one batch");
-    let copies = 3 * per_sort / batch.get_array_memory_size() + 1;
-    let input =
-        MemorySourceConfig::try_new_exec(&vec![vec![batch; copies]; parts.len()], schema(), None)
-            .expect("memory source");
-    let large = sort_plan(input, &["k".to_string()], &ctx).expect("plan builds");
-    assert_eq!(
-        ctx.memory_pool().reserved(),
-        parts.len() * (2 * per_sort),
-        "a large input reserves each sort's share of half the free pool, not more"
-    );
-    drop(large);
-}
-
-/// With no estimate of its input (a stream reports no size), each partition's
-/// sort reserves its whole share of half of what the pool has free.
-#[test]
-fn a_sort_with_no_estimate_reserves_its_share() {
-    let reservation = 1024 * 1024;
-    let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
-    let ctx = bounded_context(8 * per_sort, reservation);
     let streams = (0..2)
         .map(|_| {
             stream_plan(Box::pin(
@@ -423,18 +398,14 @@ fn a_sort_with_no_estimate_reserves_its_share() {
             ))
         })
         .collect();
-    let input = UnionExec::try_new(streams).expect("union");
-    let plan = sort_plan(input, &["k".to_string()], &ctx).expect("plan builds");
-    assert!(
-        plan_text(&plan).contains("ReservedSortExec"),
-        "a sort per partition:\n{}",
-        plan_text(&plan)
-    );
+    let unsized_input = UnionExec::try_new(streams).expect("union");
+    let unsized_plan = sort_plan(unsized_input, &["k".to_string()], &ctx).expect("plan builds");
     assert_eq!(
         ctx.memory_pool().reserved(),
-        2 * (2 * per_sort),
-        "each of two sorts reserves half of half the free pool"
+        2 * (parts.len() * per_sort),
+        "an input of unknown size reserves each sort's share of half the free pool"
     );
+    drop(unsized_plan);
 }
 
 /// A pool that refuses every spillable reservation (as a pool capping what may
@@ -510,13 +481,16 @@ async fn a_pool_refusing_the_sorts_floor_still_sorts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tight_pool_sorts_all_partitions_as_one() {
     let reservation = 1024 * 1024;
-    let ctx = bounded_context(
-        4 * (reservation + SORT_PARTITION_WORKING_BYTES) + 1,
-        reservation,
-    );
+    let pool_bytes = 4 * (reservation + SORT_PARTITION_WORKING_BYTES) + 1;
+    let ctx = bounded_context(pool_bytes, reservation);
     assert_eq!(max_sort_partitions(&ctx), 2);
     let parts = partitions();
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
+    assert_eq!(
+        ctx.memory_pool().reserved(),
+        pool_bytes / 2,
+        "the one sort reserves half of what the pool has free"
+    );
     let text = plan_text(&plan);
     assert!(
         text.contains("ReservedSortExec")

@@ -111,7 +111,7 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 /// everything below it — each sort, and whatever `input` computes per partition
 /// — runs concurrently, not on the one task that drains the result. Otherwise
 /// the partitions are coalesced into one sort, in memory reserved for it too.
-/// Each sort reserves what it is estimated to need, within bounds (see
+/// Each sort reserves its share of half of what the pool has free (see
 /// [`sort_share`]), and spills past it.
 ///
 /// It is all partitions or one, never a subset: re-partitioning the input down
@@ -162,13 +162,12 @@ pub fn sort_plan(
     {
         Arc::new(sorts)
     } else {
-        // One sort of every partition, in memory reserved for it: what it is
-        // estimated to need, up to half the free pool. A pool that refuses even
-        // that (a cap on what may spill, say) still sorts with no reservation: a
-        // sort holding nothing is charged what it needs all the same.
+        // One sort of every partition, in memory reserved for it: half of what
+        // the pool has free. A pool that refuses even that (a cap on what may
+        // spill, say) still sorts with no reservation: a sort holding nothing is
+        // charged what it needs all the same.
         let input: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
-        let least = sort_partition_bytes(context).min(half_free(context));
-        let bytes = sort_share(&input, 1, least, context);
+        let bytes = half_free(context);
         tracing::debug!(
             partitions,
             bytes,
@@ -203,7 +202,7 @@ fn reserved_partition_sorts(
     partitions: usize,
     context: &TaskContext,
 ) -> Option<ReservedSortExec> {
-    let share = sort_share(input, partitions, sort_partition_bytes(context), context);
+    let share = sort_share(partitions, context);
     match ReservedSortExec::try_new(Arc::clone(input), sort_columns, share, context) {
         Ok(sorts) => {
             tracing::debug!(
@@ -227,37 +226,14 @@ fn reserved_partition_sorts(
     }
 }
 
-/// The memory each of `partitions` sorts of `input`'s rows reserves under
-/// `context`: what each is estimated to need, and at most its share of half of
-/// what a bounded pool has free (or `least`, where that is more); that share
-/// when there is no estimate. A sort needs twice the rows it holds (it is
-/// charged for each batch and for that batch's sorted copy) plus the session's
-/// `sort_spill_reservation_bytes` for its merge; its rows are `input`'s
-/// statistics, split evenly. A sort past its reservation spills, so an
-/// estimate that falls short costs spilling, not a failure.
-fn sort_share(
-    input: &Arc<dyn ExecutionPlan>,
-    partitions: usize,
-    least: usize,
-    context: &TaskContext,
-) -> usize {
-    let most = (half_free(context) / partitions).max(least);
-    let merge_bytes = context
-        .session_config()
-        .options()
-        .execution
-        .sort_spill_reservation_bytes;
-    StatisticsContext::new()
-        .compute(input.as_ref(), &StatisticsArgs::new())
-        .ok()
-        .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-        .map_or(most, |bytes| {
-            bytes
-                .div_ceil(partitions)
-                .saturating_mul(2)
-                .saturating_add(merge_bytes)
-                .min(most)
-        })
+/// The memory each of `partitions` sorts reserves under `context`: its share of
+/// half of what a bounded pool has free, or [`sort_partition_bytes`] where that
+/// is more. It is not sized to the rows: a sort is charged for each batch's
+/// memory, buffers the batch shares included, and for its sorted copy, which
+/// can be many times the size its input reports. A sort past its reservation
+/// spills.
+fn sort_share(partitions: usize, context: &TaskContext) -> usize {
+    (half_free(context) / partitions).max(sort_partition_bytes(context))
 }
 
 /// Half of what `context`'s bounded memory pool has free; unbounded for an
