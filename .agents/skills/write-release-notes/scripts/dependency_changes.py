@@ -100,7 +100,10 @@ def report(old: tuple[Versions, Revisions], new: tuple[Versions, Revisions]) -> 
         slug = repository.removeprefix("https://github.com/")
         if slug == repository:
             continue
-        for start in sorted(before - after):
+        if not before:
+            lines.append("    New git dependency: compare the revision with the version it replaces, in the repository.")
+        # A crate can keep its old revision and add another, so nothing is dropped.
+        for start in sorted(before - after or before):
             for end in sorted(after - before):
                 lines.append(
                     f"    gh api --paginate 'repos/{slug}/compare/{start}...{end}?per_page=100' --jq "

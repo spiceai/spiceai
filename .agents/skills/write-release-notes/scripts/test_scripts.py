@@ -55,7 +55,18 @@ class DependencyChanges(unittest.TestCase):
         new = lock(("core", "1.0.0", repo + B), ("left", "1.0.0", repo + A), ("right", "1.0.0", repo + B))
         lines = dependency_changes.report(old, new)
         self.assertIn(f"  https://github.com/spiceai/x: {A} -> {B} (1 crates: core)", lines)
-        self.assertTrue(any(f"repos/spiceai/x/compare/{A}...{B}?per_page=100" in line for line in lines))
+        self.assertIn(
+            f"    gh api --paginate 'repos/spiceai/x/compare/{A}...{B}?per_page=100' --jq "
+            "'\"\\(.status), \\(.total_commits) commits\", (.commits[].commit.message | split(\"\\n\")[0])'",
+            lines,
+        )
+
+    def test_an_added_revision_still_gets_a_comparison(self) -> None:
+        repo = "git+https://github.com/spiceai/x.git?rev=1#"
+        kept = dependency_changes.report(lock(("x", "1.0.0", repo + A)), lock(("x", "1.0.0", repo + A), ("x", "1.0.0", repo + B)))
+        self.assertTrue(any(f"compare/{A}...{B}" in line for line in kept))
+        new = dependency_changes.report(lock(("x", "1.0.0", CRATES_IO)), lock(("x", "1.0.0", repo + B)))
+        self.assertIn("    New git dependency: compare the revision with the version it replaces, in the repository.", new)
 
     def test_a_source_outside_github_is_reported(self) -> None:
         for url in ("https://gitlab.com/org/repo.git", "ssh://git@github.com/org/repo"):
@@ -80,8 +91,11 @@ class UnlistedMerges(unittest.TestCase):
             "[2.4] fix: c (#20) (#30)",  # only its original is linked
             "Merge pull request #40 from spiceai/fix-#10",
             "fix: no number",
+            "fix: linked only in another repository (#50)",
         ]
+        linked += " [upstream](https://github.com/apache/datafusion/pull/50)"
         self.assertEqual(unlisted_merges.unlisted(subjects, linked), subjects[2:])
+        self.assertEqual(unlisted_merges.unlisted(["[2.4] fix: d #10"], linked), [])
 
 
 class CheckSte(unittest.TestCase):
@@ -94,12 +108,13 @@ class CheckSte(unittest.TestCase):
             "Spice began forking Arrow.\n\n"  # 9
             "| Arrow (Spice fork) | v1 | v2 |\n\n"  # 11
             "```\ngit fork\n```\n\n"
+            "- **Spice Arrow fork**: Arrow reads more files.\n\n"  # 17
             "## What's Changed\n\n### Changelog\n\n- pin the fork by [@a](https://github.com/a)\n"
         )
-        self.assertEqual(findings(text, "internal-detail"), [3, 7, 9, 11])
+        self.assertEqual(findings(text, "internal-detail"), [3, 7, 9, 11, 17])
 
     def test_a_project_fork_is_a_product_feature(self) -> None:
-        for sentence in ("You can now fork projects.", "The portal lists your project forks.", "You can fork a project."):
+        for sentence in ("You can now fork projects.", "The portal lists your project forks.", "You can fork a project.", "You can now fork a\nproject."):
             self.assertEqual(findings(f"# Spice v9\n\n{sentence}\n", "internal-detail"), [], sentence)
 
     def test_only_the_upgrade_verdict_may_be_passive(self) -> None:
