@@ -41213,74 +41213,40 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Run `commit`, the catalog commit of a delete that takes `removed` out of
-    /// the current snapshot, under the `fences` the delete took before it (see
+    /// Run `commit`, the catalog commit of a delete that takes files out of the
+    /// current snapshot, under the `fences` the delete took before it (see
     /// [`Self::lock_delete_publish`]). The returned guard is disarmed once the
     /// delete is published: dropped armed, when the delete is cancelled, it
     /// marks the outcome unknown before the caller releases the fences, so a
     /// scan waiting on them is refused instead of listing the commit unpublished.
     ///
-    /// A commit that reports an error may have landed, so the snapshot's
-    /// manifest is read back, as [`Self::compaction_commit_landed`] reads a
-    /// compaction's: the commit landed when it no longer names the files. The
-    /// caller holds `write_lock` and the fences, so no other commit of this
-    /// process changes the snapshot's files meanwhile.
+    /// A commit that reports an error is not acknowledged, and the table is
+    /// marked before the fences are released, so it refuses work until it
+    /// reloads from what committed. The commit may have landed, and the
+    /// catalog may have replaced its state with another writer's that already
+    /// lacks the files (a takeover fences this one), so neither the state nor
+    /// the manifest this table caches tells whether it did.
     ///
     /// # Errors
     ///
-    /// The commit's error when it did not land, and [`Error::IncompleteWrite`]
-    /// when its outcome cannot be read back: the table then refuses writes and
-    /// queries until it is reloaded.
+    /// The commit's error.
     pub(crate) async fn commit_file_removing_delete<'a>(
         &'a self,
         _fences: &DeletePublishFences,
-        removed: &crate::catalog::RemovedDataFiles,
         commit: impl std::future::Future<Output = crate::catalog::CatalogResult<()>>,
     ) -> Result<CommitOutcomeGuard<'a>> {
         let outcome = CommitOutcomeGuard::arm(self);
-        let Err(error) = commit.await else {
-            return Ok(outcome);
-        };
-        let table = self.table_metadata.table_name.as_str();
-        let table_id = self.table_metadata.table_id.as_str();
-        match super::append_commit::once_readable(|| {
-            self.catalog
-                .get_snapshot_files(table_id, &removed.snapshot_id)
-        })
-        .await
-        {
-            Ok(files) => {
-                let named: HashSet<&str> =
-                    files.iter().map(|file| file.file_path.as_str()).collect();
-                let landed = !removed
-                    .paths
-                    .iter()
-                    .any(|path| named.contains(path.as_str()));
-                tracing::debug!(
-                    table,
-                    landed,
-                    %error,
-                    "Read back the outcome of a delete commit that reported a failure"
-                );
-                if landed {
-                    Ok(outcome)
-                } else {
-                    outcome.disarm();
-                    Err(error.into())
-                }
-            }
-            Err(read_error) => {
-                self.mark_publication_outcome_unknown();
-                outcome.disarm();
-                Err(unresolved_commit_error(
-                    table.to_string(),
-                    "a delete",
-                    &error,
-                    &read_error,
-                    true,
-                ))
-            }
+        if let Err(error) = commit.await {
+            tracing::debug!(
+                table = self.table_metadata.table_name.as_str(),
+                %error,
+                "A delete that removes files failed to commit, so the table reloads from its catalog"
+            );
+            self.mark_publication_outcome_unknown();
+            outcome.disarm();
+            return Err(error.into());
         }
+        Ok(outcome)
     }
 
     /// Create a `SessionContext` for data operations using the shared `RuntimeEnv`.
@@ -42413,8 +42379,8 @@ impl CayenneTableProvider {
             table_name,
             MaintenanceOp::Retention,
             if deleted_count > 0 {
-                // `applied`, NOT `reclaimed`: this pass writes tombstones and
-                // returns no space by itself.
+                // `applied`, NOT `reclaimed`: this pass frees no space by
+                // itself.
                 MaintenanceOutcome::Applied
             } else {
                 MaintenanceOutcome::NoOp

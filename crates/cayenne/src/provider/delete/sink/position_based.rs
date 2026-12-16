@@ -1094,7 +1094,6 @@ impl CayenneDeletionSink {
             &self.table_metadata.table_id,
             self.publication_outcome_unknown.as_ref(),
         );
-        let removed_read_back = removed_files.clone();
         let commit = async {
             if replaced.is_empty() && removed_files.is_empty() {
                 self.catalog.add_delete_files(delete_files).await
@@ -1117,7 +1116,7 @@ impl CayenneDeletionSink {
         // Declared after the fences, so it drops before them.
         let committed = match &removal {
             Some((table, fences)) => table
-                .commit_file_removing_delete(fences, &removed_read_back, commit)
+                .commit_file_removing_delete(fences, commit)
                 .await
                 .map(Some),
             None => commit.await.map(|()| None).map_err(Into::into),

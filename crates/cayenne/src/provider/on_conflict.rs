@@ -790,7 +790,6 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
-            let removed_read_back = removed_files.clone();
             let commit = self
                 .table
                 .metadata_catalog()
@@ -810,7 +809,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                 match &removal_fences {
                     Some(fences) => self
                         .table
-                        .commit_file_removing_delete(fences, &removed_read_back, commit)
+                        .commit_file_removing_delete(fences, commit)
                         .await
                         .map(Some)
                         .map_err(|error| match error {

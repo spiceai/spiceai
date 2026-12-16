@@ -1992,17 +1992,15 @@ mod data_path {
 
     /// A delete that empties one file and keeps five rows of another, so its
     /// commit takes the first file out and writes a vector for the second,
-    /// whose commit lands, or does not, with its response lost. When the state
-    /// becomes readable only after the catalog gave the commit up as unknown,
-    /// the delete reads its outcome back: acknowledged and served when it
-    /// landed. When the state stays unreadable, the table refuses queries
-    /// until it reloads, then serves what the store holds.
-    async fn file_removing_delete_with_lost_response(landed: bool, readable_later: bool) {
+    /// whose commit lands, or does not, with its response lost while the head
+    /// cannot be read. The delete is not acknowledged, and the table refuses
+    /// queries until it reloads, then serves what the store holds.
+    async fn file_removing_delete_with_lost_response(landed: bool) {
         let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
         let native = Arc::new(catalog(&store).await);
         let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
-        let mut placed = place_with_config(
+        let placed = place_with_config(
             &store,
             &shared,
             "orders",
@@ -2051,51 +2049,35 @@ mod data_path {
             faults.fail_while(Op::Cas, move |path: &Path| path == &retry_head);
         }
         faults.drop_response(request).expect("the response is lost");
-        if readable_later {
-            // Past the catalog's own read-back of the commit.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            faults.clear_rules();
-        }
         let deleted = tokio::time::timeout(std::time::Duration::from_secs(70), delete)
             .await
             .expect("the delete resolves")
             .expect("the delete task");
+        deleted.expect_err("a delete whose outcome is unknown is not acknowledged");
+        let refused = count(&placed.ctx, "orders")
+            .await
+            .expect_err("a delete whose outcome is unknown refuses queries")
+            .to_string();
+        assert!(
+            refused.contains("writes and queries are refused until the dataset reloads"),
+            "{refused}"
+        );
+        faults.clear_rules();
+        tokio::time::timeout(std::time::Duration::from_secs(30), reopens.changed())
+            .await
+            .expect("the dataset asks to reload once its log serves reads")
+            .expect("the log is open");
+        let placed = place(&store, &shared, "orders", false, Some(placed.data_url)).await;
         let after: Vec<(i64, i64)> = (16..=20).map(|id| (id, id * 10)).collect();
         let expected = if landed { after } else { before };
-        if readable_later {
-            assert_eq!(deleted.is_ok(), landed, "landed: {landed}: {deleted:?}");
-        } else {
-            deleted.expect_err("a delete whose outcome is unknown is not acknowledged");
-            let refused = count(&placed.ctx, "orders")
-                .await
-                .expect_err("a delete whose outcome is unknown refuses queries")
-                .to_string();
-            assert!(
-                refused.contains("writes and queries are refused until the dataset reloads"),
-                "{refused}"
-            );
-            faults.clear_rules();
-            tokio::time::timeout(std::time::Duration::from_secs(30), reopens.changed())
-                .await
-                .expect("the dataset asks to reload once its log serves reads")
-                .expect("the log is open");
-            placed = place(&store, &shared, "orders", false, Some(placed.data_url)).await;
-        }
         assert_eq!(rows(&placed.ctx).await, expected, "landed: {landed}");
-    }
-
-    #[tokio::test]
-    async fn a_file_removing_delete_whose_commit_response_is_lost_serves_its_durable_outcome() {
-        for landed in [true, false] {
-            file_removing_delete_with_lost_response(landed, true).await;
-        }
     }
 
     #[tokio::test]
     async fn a_file_removing_delete_whose_outcome_is_unknown_refuses_queries_until_reload() {
         tokio::join!(
-            file_removing_delete_with_lost_response(true, false),
-            file_removing_delete_with_lost_response(false, false),
+            file_removing_delete_with_lost_response(true),
+            file_removing_delete_with_lost_response(false),
         );
     }
 
