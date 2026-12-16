@@ -9,10 +9,7 @@ jobs:
     name: Generate Acknowledgements
     runs-on: self-hosted
     permissions:
-      pull-requests: write
-      contents: write
-      # Approves the PR's held pull_request runs.
-      actions: write
+      contents: read
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,29 +32,134 @@ jobs:
           rm acknowledgements.md.bak
           cat acknowledgements.md
 
-      - name: Create PR
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          git config --global user.name 'Spice Acknowledgements Bot'
-          git config --global user.email 'acknowledgements-bot@spice.ai'
-          git checkout -b acknowledgements/${GITHUB_RUN_ID}
-          git diff acknowledgements.md
-          if [[ $(git diff --exit-code acknowledgements.md) ]]; then
-            git add acknowledgements.md
-            git commit -m "Update acknowledgements"
-            # Non-interactive: a credential helper on the runner can otherwise intercept
-            # this push and block on a prompt forever. See
-            # scripts/check_ci_git_push_noninteractive.py.
-            git -c credential.helper='' -c credential.interactive=false \
-              push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:acknowledgements/${GITHUB_RUN_ID}
-            gh pr create --title "Update acknowledgements" --body "Updated OSS acknowledgements" --base trunk --head acknowledgements/${GITHUB_RUN_ID}
-            # Release the pull_request runs GitHub holds on a GITHUB_TOKEN push (see the script).
-            bash .github/scripts/approve_bot_pr_runs.sh "acknowledgements/${GITHUB_RUN_ID}" "$(git rev-parse HEAD)"
-          else
-            echo "No changes detected"
-          fi
+      - name: Upload the acknowledgements
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acknowledgements
+          path: acknowledgements.md
+          if-no-files-found: error
+          retention-days: 14
+
+  push:
+    # Pushes the acknowledgements the generate job built and opens their PR. The generate job runs
+    # build scripts and holds no write token. On trunk and release branches this job pushes as the
+    # benchmark snapshot GitHub App, like push-snapshots in testoperator_run_bench.yml:
+    # GITHUB_TOKEN has no `workflows` permission, so GitHub refuses it a new branch from a release
+    # commit, whose workflow files differ from trunk's. Key Vault holds the app's private key and
+    # signs the app's JWT. Other branches push with GITHUB_TOKEN.
+    needs: generate
+    environment: bench-snapshots
+    name: Push acknowledgements
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write  # approves the held runs of its PR
+      contents: write  # pushes the acknowledgements branch with GITHUB_TOKEN
+      pull-requests: write  # and opens its PR
+      id-token: write  # signs in to Azure to sign the snapshot app's JWT
+    timeout-minutes: 15
+    steps:
+      - name: Get a snapshot app token
+        id: app_token
+        if: github.ref_name == 'trunk' || startsWith(github.ref_name, 'release/')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_ID: ${{ vars.BENCH_SNAPSHOT_APP_ID }}
+          AZURE_CLIENT_ID: ${{ vars.BENCH_SNAPSHOT_AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.BENCH_SNAPSHOT_AZURE_TENANT_ID }}
+          KEY_VAULT: ${{ vars.BENCH_SNAPSHOT_KEY_VAULT }}
+          KEY_NAME: ${{ vars.BENCH_SNAPSHOT_KEY_NAME }}
+        run: |
+          set -euo pipefail
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          # Sets <variable> to the value at <jq path> in <response> and masks it. On a
+          # failure it prints only the response's error fields: a successful response
+          # carries a credential.
+          need() { # <variable> <response> <jq path> <what failed>
+            local value
+            value="$(jq -r "$3 // empty" <<<"$2" 2>/dev/null || true)"
+            if [ -z "${value}" ]; then
+              echo "::error::$4: $(jq -c '{error, error_description, message}' <<<"$2" 2>/dev/null || echo 'no JSON response')"
+              exit 1
+            fi
+            echo "::add-mask::${value}"
+            printf -v "$1" '%s' "${value}"
+          }
+          gh_api() { curl -sS -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${jwt}" "$@"; }
+
+          resp="$(curl -sS --get -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            --data-urlencode "audience=api://AzureADTokenExchange" "${ACTIONS_ID_TOKEN_REQUEST_URL}")"
+          need oidc "${resp}" .value "GitHub issued no OIDC token"
+          resp="$(curl -sS "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            --data-urlencode "client_id=${AZURE_CLIENT_ID}" \
+            --data-urlencode "scope=https://vault.azure.net/.default" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \
+            --data-urlencode "client_assertion=${oidc}")"
+          need vault_token "${resp}" .access_token "Azure refused this job's federated sign-in"
+
+          now="$(date +%s)"
+          unsigned="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url).$(jq -cjn --arg iss "${APP_ID}" --argjson now "${now}" \
+            '{iat: ($now - 60), exp: ($now + 540), iss: $iss}' | b64url)"
+          digest="$(printf '%s' "${unsigned}" | openssl dgst -sha256 -binary | b64url)"
+          resp="$(curl -sS -X POST "https://${KEY_VAULT}.vault.azure.net/keys/${KEY_NAME}/sign?api-version=7.4" \
+            -H "Authorization: Bearer ${vault_token}" -H "Content-Type: application/json" \
+            -d "$(jq -cn --arg value "${digest}" '{alg: "RS256", value: $value}')")"
+          need signature "${resp}" .value "Key Vault refused to sign the app JWT"
+          jwt="${unsigned}.${signature//=/}"
+          echo "::add-mask::${jwt}"
+
+          resp="$(gh_api "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/installation")"
+          installation="$(jq -r '.id // empty' <<<"${resp}")"
+          if [ -z "${installation}" ]; then
+            echo "::error::The snapshot app is not installed on ${GITHUB_REPOSITORY}: $(jq -c '{message}' <<<"${resp}")"
+            exit 1
+          fi
+          resp="$(gh_api -X POST "${GITHUB_API_URL}/app/installations/${installation}/access_tokens" \
+            -d "$(jq -cn --arg repo "${GITHUB_REPOSITORY#*/}" \
+              '{repositories: [$repo], permissions: {contents: "write", workflows: "write", pull_requests: "write", actions: "write"}}')")"
+          need token "${resp}" .token "GitHub refused an installation token"
+          echo "token=${token}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: acknowledgements
+          path: ${{ runner.temp }}/acknowledgements
+
+      - name: Create PR
+        run: |
+          set -euo pipefail
+          # The file comes from the generate job, which runs code this job must not trust
+          # with its token: accept one plain file and commit nothing else.
+          generated="${RUNNER_TEMP}/acknowledgements/acknowledgements.md"
+          if [ ! -f "${generated}" ] || [ -L "${generated}" ]; then
+            echo "::error::The acknowledgements artifact is not a single acknowledgements.md file."
+            exit 1
+          fi
+          cp "${generated}" acknowledgements.md
+          git diff -- acknowledgements.md
+          if git diff --quiet -- acknowledgements.md; then
+            echo "No changes detected"
+            exit 0
+          fi
+          BRANCH_NAME="acknowledgements/${GITHUB_RUN_ID}"
+          git checkout -b "${BRANCH_NAME}"
+          git add acknowledgements.md
+          git -c user.name='Spice Acknowledgements Bot' -c user.email='acknowledgements-bot@spice.ai' \
+            commit -m "Update acknowledgements"
+          # Non-interactive: a credential helper on the runner can otherwise intercept
+          # this push and block on a prompt forever. See
+          # scripts/check_ci_git_push_noninteractive.py.
+          git -c credential.helper='' -c credential.interactive=false \
+            push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/${BRANCH_NAME}"
+          # Target the branch the run was dispatched on.
+          gh pr create --title "Update acknowledgements" --body "Updated OSS acknowledgements" --base "${GITHUB_REF_NAME}" --head "${BRANCH_NAME}"
+          # Release the pull_request runs GitHub holds on a GITHUB_TOKEN push (see the script).
+          bash .github/scripts/approve_bot_pr_runs.sh "${BRANCH_NAME}" "$(git rev-parse HEAD)"
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
           # Never fall back to an interactive prompt; fail fast if auth is rejected.
           GIT_TERMINAL_PROMPT: '0'
           GCM_INTERACTIVE: 'never'
