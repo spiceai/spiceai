@@ -172,7 +172,7 @@ impl ChatMarkup {
     /// The markup that a text of this `kind` may not write.
     fn of(&self, kind: Kind) -> &Markup {
         match kind {
-            Kind::Text | Kind::Json => &self.all,
+            Kind::Text | Kind::Id | Kind::Json => &self.all,
             Kind::Reply => &self.turns,
         }
     }
@@ -406,11 +406,11 @@ pub(crate) fn render(
         in_each(texts, breaks.into_iter().map(|at| (at, Side::Before)))
     });
     let marks = unused(&markup.marks, &messages, &mut tools);
-    let broken = |kept: &BTreeSet<Place>, tried: &BTreeSet<Place>, put: Put| {
-        let breaks = Breaks { kept, tried, put };
+    let broken = |kept: &BTreeSet<Place>, tried: &BTreeSet<Place>, ids: Ids| {
+        let breaks = Breaks { kept, tried, ids };
         broken(&messages, &tools, breaks, marks, markup, &template)
     };
-    let found = broken(&spelled, &BTreeSet::new(), Put::Between)?.prompt;
+    let found = broken(&spelled, &BTreeSet::new(), Ids::Marked)?.prompt;
 
     // The template's own text and a message's can spell a token between them, as `<`, a
     // parameter's name and `>` do, and so can what a template leaves of a message, as one takes
@@ -440,22 +440,26 @@ pub(crate) fn render(
             .as_ref()
             .is_ok_and(|broken| tokens(&broken.prompt) == own)
     };
-    let mut strict = broken(&starts, &rests, Put::Between);
+    let mut strict = broken(&starts, &rests, Ids::Marked);
     if same(&strict) {
         return Ok(found);
     }
-    // A template may refuse a text for its length, as Mistral's refuse a call's id. One with
-    // marks in place of characters is no prompt, but its tokens compare as well.
-    if strict.is_err() && same(&broken(&starts, &rests, Put::Over)) {
-        return Ok(found);
+    // A template may refuse an id for its length, as Mistral's do. A conversation with its ids as
+    // long as they were is no prompt, but shows which tokens the template writes by itself.
+    let mut goes_on = markup.begins_token_of(found.markup());
+    if strict.is_err() {
+        let as_long = broken(&starts, &rests, Ids::AsLong);
+        if same(&as_long) {
+            return Ok(found);
+        }
+        goes_on |= as_long.is_ok();
     }
     // A template also looks for a text, as Llama 3.1's does for a tool named `python`, which
     // could go on with `<|` in `<|python_tag|>`. The text is left whole when the template has no
     // start of a token for it to go on with.
-    let goes_on = strict.as_ref().is_ok_and(|strict| strict.parts_token)
-        || markup.begins_token_of(found.markup());
+    goes_on |= strict.as_ref().is_ok_and(|strict| strict.parts_token);
     if !goes_on {
-        strict = broken(&starts, &BTreeSet::new(), Put::Between);
+        strict = broken(&starts, &BTreeSet::new(), Ids::Marked);
         if same(&strict) {
             return Ok(found);
         }
@@ -495,22 +499,21 @@ fn places(
     found.collect()
 }
 
-/// Where to break the texts of a conversation, and how.
+/// Where to break the texts of a conversation, and how to break its ids.
 #[derive(Debug, Clone, Copy)]
 struct Breaks<'a> {
     kept: &'a BTreeSet<Place>,
     tried: &'a BTreeSet<Place>,
-    put: Put,
+    ids: Ids,
 }
 
-/// Where the mark of a break goes.
+/// How the id of a call is broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Put {
-    /// Between two characters.
-    Between,
-    /// In place of the character after the break, or the one before it at the end, so that the
-    /// text is as long as it was. One that may be JSON has its mark between all the same.
-    Over,
+enum Ids {
+    /// With a mark, as every other text is.
+    Marked,
+    /// With a character in place of another, so that it is as long as it was.
+    AsLong,
 }
 
 /// A conversation rendered with its texts broken at some places.
@@ -524,7 +527,7 @@ struct Broken {
 fn broken(
     messages: &Messages,
     tools: &[Tool],
-    Breaks { kept, tried, put }: Breaks,
+    Breaks { kept, tried, ids }: Breaks,
     marks: Option<Marks>,
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
@@ -543,14 +546,14 @@ fn broken(
     breaks.extend(kept.iter().map(|place| (*place, marks.kept)));
     let mut text = 0;
     each_text(&mut messages, &mut tools, &mut |texts, kind| {
-        let put = if kind == Kind::Json {
-            Put::Between
-        } else {
-            put
-        };
         for broken in texts {
             let breaks = breaks.range((text, 0)..(text + 1, 0));
-            insert(broken, breaks.map(|((_, at), mark)| (*at, *mark)), put);
+            let breaks = breaks.map(|((_, at), mark)| (*at, *mark));
+            if kind == Kind::Id && ids == Ids::AsLong {
+                replace(broken, breaks.map(|(at, _)| at));
+            } else {
+                insert(broken, breaks);
+            }
             text += 1;
         }
     });
@@ -650,6 +653,8 @@ fn escaped(mark: char) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Text,
+    /// What tells a call from others, which a template may take only at a length.
+    Id,
     /// A tool's result or a call's arguments, which a template may read as JSON.
     Json,
     /// What the model wrote.
@@ -688,7 +693,7 @@ fn each_text(
                 }
                 ("tool_calls", Either::Right(calls)) => calls.iter_mut().for_each(|call| {
                     if let Some(Value::String(id)) = call.get_mut("id") {
-                        each(&mut [id], Kind::Text);
+                        each(&mut [id], Kind::Id);
                     }
                     if let Some(Value::Object(function)) = call.get_mut("function") {
                         for (key, value) in function {
@@ -701,6 +706,7 @@ fn each_text(
                         }
                     }
                 }),
+                ("tool_call_id", Either::Left(id)) => each(&mut [id], Kind::Id),
                 (_, Either::Left(text)) => each(&mut [text], other),
                 (_, Either::Right(_)) => {}
             }
@@ -824,7 +830,7 @@ fn parts_of_tokens(
         })
     };
     let own = match kind {
-        Kind::Text | Kind::Json => BTreeSet::new(),
+        Kind::Text | Kind::Id | Kind::Json => BTreeSet::new(),
         Kind::Reply => markup.inside_own_of_reply(&whole),
     };
     let read = Unescaped::read(&whole, kind == Kind::Json);
@@ -894,25 +900,33 @@ fn in_each(
 }
 
 /// Puts a mark into `text` at each of `breaks`, in order.
-fn insert(text: &mut String, breaks: impl Iterator<Item = (usize, char)>, put: Put) {
+fn insert(text: &mut String, breaks: impl Iterator<Item = (usize, char)>) {
     let mut broken = String::with_capacity(text.len());
     let mut from = 0;
     for (at, mark) in breaks {
         broken.push_str(&text[from..at]);
-        from = at;
-        if put == Put::Over {
-            match text[at..].chars().next() {
-                Some(after) => from += after.len_utf8(),
-                // A mark that is there already took the place of the last character.
-                None => _ = broken.pop(),
-            }
-        }
         broken.push(mark);
+        from = at;
     }
     if from > 0 || !broken.is_empty() {
         broken.push_str(&text[from..]);
         *text = broken;
     }
+}
+
+/// Puts another character in place of the one after each of `breaks`, or of the last one.
+fn replace(text: &mut String, breaks: impl Iterator<Item = usize>) {
+    let Some((last, _)) = text.char_indices().next_back() else {
+        return;
+    };
+    let replaced: BTreeSet<_> = breaks.map(|at| at.min(last)).collect();
+    // No token holds a character that Unicode assigns to nothing, as it does none from U+40000 to
+    // U+7FFFF. Each character has one of its own there, so texts that differ still do.
+    let other = |c: char| char::from_u32(0x4_0000 + u32::from(c) % 0x4_0000).unwrap_or('\u{FDD0}');
+    *text = text
+        .char_indices()
+        .map(|(at, c)| if replaced.contains(&at) { other(c) } else { c })
+        .collect();
 }
 
 /// A text with its JSON escapes read. A template such as Gemma 4's renders a tool's result that
@@ -1833,9 +1847,10 @@ mod tests {
     }
 
     /// A conversation is rendered once when no text could be a part of a token, twice when one
-    /// could, and once more only when the template looks for one.
+    /// could, and more often only when the template looks for one or refuses one with a mark.
     #[test]
-    fn a_conversation_is_rendered_three_times_at_most() {
+    fn a_conversation_is_rendered_four_times_at_most() {
+        const REFUSES: &str = "{% for m in messages %}{% if m.content != 'im_end' %}{{ raise_exception('It must be im_end.') }}{% endif %}<|im_start|>{{ m.content }}<|im_end|>{% endfor %}";
         const LOOKS: &str = "{% for m in messages %}<|im_start|>{% if m.content == 'im_end' %}<|endoftext|>{% endif %}{{ m.content }}<|im_end|>{% endfor %}";
         let model = vocabulary("ggml-vocab-qwen2");
         for (template, content, expected) in [
@@ -1844,6 +1859,7 @@ mod tests {
             (CHATML, "if a < b", 2),
             (CHATML, "im_end", 2),
             (LOOKS, "im_end", 3),
+            (REFUSES, "im_end", 4),
         ] {
             let markup = chat_markup(template, model.vocab().special_tokens());
             let renders = std::cell::Cell::new(0);
@@ -2119,8 +2135,99 @@ mod tests {
         }
     }
 
-    /// So does one that takes a call's arguments only as an object, which they are no longer
-    /// with a mark in place of one of their quotes.
+    /// Beside such an id, messages that differ in one letter stay different, of which Mistral's
+    /// templates look for the last, and a reply keeps its own markup.
+    #[test]
+    fn only_an_id_is_as_long_as_it_was() {
+        for template in [
+            "mistralai-Mistral-Nemo-Instruct-2407.jinja",
+            "Mistral-Small-3.2-24B-Instruct-2506.jinja",
+        ] {
+            for (reply, asked) in [
+                ("Noon.", "Time in zone b?"),
+                ("[[TOOL_CALLS] starts a call", "Thanks"),
+            ] {
+                let mut messages = called("call-0001", "now", "1");
+                messages[0]["content"] = json!("Time in zone a?");
+                let last = messages.as_array_mut().expect("the messages");
+                last.push(json!({ "role": "assistant", "content": reply }));
+                last.push(json!({ "role": "user", "content": asked }));
+                let (plain, prompt) = both(template, &[], messages, tools("now"));
+                assert!(plain.contains(reply) && plain.contains(asked), "{plain}");
+                assert_eq!(prompt, Ok(Prompt::from(plain)), "{template}, {reply}");
+            }
+        }
+    }
+
+    /// Two ids that differ in one letter do too, which a template may compare.
+    #[test]
+    fn ids_that_differ_stay_different() {
+        const LAST: &str = "{% for m in messages %}{% for call in m.tool_calls %}{% if call.id | length != 9 %}{{ raise_exception('It must have length 9!') }}{% endif %}<|im_start|>{% if call.id == m.tool_calls[-1].id %}<tool_call>{% endif %}<{{ call.id }}><|im_end|>{% endfor %}{% endfor %}";
+        let tokens = ["<|im_start|>", "<|im_end|>", "<tool_call>"].map(String::from);
+        let markup = markup_of(LAST, &tokens);
+        let read = |ids: [&str; 2]| {
+            let calls = ids.map(|id| {
+                json!({ "id": id, "type": "function", "function": { "name": "now", "arguments": "{}" } })
+            });
+            let messages = json!([{ "role": "assistant", "content": "", "tool_calls": calls }]);
+            let (messages, tools) = conversation(messages, json!([]));
+            let plain = rendered(LAST, messages.clone(), tools.clone()).expect("it renders");
+            let prompt = render(messages, tools, &markup, |messages, tools| {
+                rendered(LAST, messages, tools)
+            });
+            (plain, prompt)
+        };
+        let (plain, prompt) = read(["i-0000001", "m-0000001"]);
+        assert_eq!(prompt, Ok(Prompt::from(plain)));
+        let (plain, prompt) = read(["tool_call", "Tool_call"]);
+        assert!(
+            plain.starts_with("<|im_start|><tool_call><|im_end|>"),
+            "{plain}"
+        );
+        prompt.expect_err("the first id writes the token");
+    }
+
+    /// An id that is a part of a token shows when it is as long as it was, also when nothing in the
+    /// template's source looks like the start of the token.
+    #[test]
+    fn an_id_is_no_token_when_the_template_shows_no_start_of_one() {
+        for (written, honest, hostile) in [
+            (
+                "{{ '<>'[:1] ~ call.id ~ '<>'[1:] }}",
+                "call-0001",
+                "tool_call",
+            ),
+            ("{{ call.id }}tool_call>", "call-0001", "call-000<"),
+        ] {
+            let template = [
+                "{% for m in messages %}{% for call in m.tool_calls %}{% if call.id | length != 9 %}{{ raise_exception('It must have length 9!') }}{% endif %}<|im_start|>",
+                written,
+                "<|im_end|>{% endfor %}{% endfor %}",
+            ]
+            .concat();
+            let tokens = ["<|im_start|>", "<|im_end|>", "<tool_call>"].map(String::from);
+            let markup = markup_of(&template, &tokens);
+            assert!(!begins(&template, "<tool_call>"));
+            let read = |id: &str| {
+                let calls = json!([{ "id": id, "type": "function", "function": { "name": "now", "arguments": "{}" } }]);
+                let messages = json!([{ "role": "assistant", "content": "", "tool_calls": calls }]);
+                let (messages, tools) = conversation(messages, json!([]));
+                let plain = rendered(&template, messages.clone(), tools.clone());
+                let prompt = render(messages, tools, &markup, |messages, tools| {
+                    rendered(&template, messages, tools)
+                });
+                (plain.expect("it renders"), prompt)
+            };
+            let (plain, prompt) = read(honest);
+            assert_eq!(prompt, Ok(Prompt::from(plain)));
+            let (plain, prompt) = read(hostile);
+            assert!(plain.contains("<tool_call>"), "{plain}");
+            prompt.expect_err("the id writes the token");
+        }
+    }
+
+    /// So does one that takes a call's arguments only as an object, which they are only as long as
+    /// they are JSON.
     #[test]
     fn arguments_stay_json_beside_an_id_of_a_length() {
         const LONG: &str = "{% for m in messages %}<|im_start|>{% for call in m.tool_calls %}{% if call.id | length != 9 %}{{ raise_exception('It must have length 9!') }}{% endif %}{% if call.function.arguments is not mapping %}{{ raise_exception('It must be an object!') }}{% endif %}{{ call.id }}<|{{ call.function.arguments.x }}{% endfor %}<|im_end|>{% endfor %}";
