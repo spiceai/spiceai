@@ -43898,13 +43898,15 @@ impl CayenneTableProvider {
     }
 
     /// Whether this table serves another instance's writes: its data is in an
-    /// object-native location and it may not write it (a replica, or a table
-    /// whose instance stopped writing the dataset since it opened). Its scan
-    /// views then confirm the dataset head before they capture (see
-    /// [`Self::confirm_head`]), and are reused for [`Self::replica_view_lag`]
-    /// whatever the table's own reuse mode.
+    /// object-native location and another instance may have written it since
+    /// it opened (a replica, or a table whose instance stopped writing the
+    /// dataset). Its scan views then confirm the dataset head before they
+    /// capture (see [`Self::confirm_head`]), and are reused for
+    /// [`Self::replica_view_lag`] whatever the table's own reuse mode. A writer
+    /// whose lease renewal is late is not one: it serves its own state, which
+    /// holds writes it has not published yet.
     fn serves_from_writer(&self) -> bool {
-        !self.table_writes.allows() && self.data_in_object_native_location()
+        self.table_writes.writer_changed() && self.data_in_object_native_location()
     }
 
     /// Whether `error` is this table's refusal of a write while the renewal of

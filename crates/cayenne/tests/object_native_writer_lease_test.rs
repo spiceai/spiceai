@@ -29,6 +29,9 @@ use cayenne::metastore::object_native::{
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
+use datafusion_table_providers::util::{
+    column_reference::ColumnReference, on_conflict::OnConflict,
+};
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -883,6 +886,120 @@ async fn inline_writes_after_a_late_renewal_are_served() {
         .expect("inline stats");
     assert_eq!(inlined.record_count, 0);
     assert_eq!(a.count_and_sum().await, expected(1..=200));
+}
+
+/// A change-stream record that rewrites every key of A's keyed table, written
+/// before A's renewal is late and committed once it lands: a query while the
+/// renewal is late serves the rows as they were before the record, one
+/// version of each key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_committed_after_a_late_renewal_is_served_once() {
+    let lease = Duration::from_secs(3);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    let table = Arc::new(
+        a.builder(&a.data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: a.data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create the keyed table"),
+    );
+    a.ctx
+        .register_table(
+            TABLE,
+            Arc::clone(&table) as Arc<dyn datafusion::datasource::TableProvider>,
+        )
+        .expect("register");
+    a.insert(1, 100).await.expect("A writes");
+
+    let rows = arrow::record_batch::RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(1..=100)),
+            Arc::new(Int64Array::from_iter_values(
+                (1..=100).map(|id| id * 10 + 1),
+            )),
+        ],
+    )
+    .expect("rows");
+    let stream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            schema(),
+            futures::stream::iter([Ok(rows)]),
+        ),
+    );
+    let (written, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        table
+            .write_cdc_append_stream(stream, &a.ctx.task_ctx())
+            .await?
+            .finish()
+            .await
+    })
+    .await;
+    written.expect("the record's rows are written");
+
+    a.requests
+        .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
+    tokio::time::timeout(lease * 2, a.requests.wait_gated(1))
+        .await
+        .expect("a renewal reads the lease");
+    tokio::time::sleep(lease).await;
+    let refused = a
+        .insert(1000, 1000)
+        .await
+        .expect_err("past its lease's deadline, A sends no write");
+    assert!(table.refused_until_renewal(&refused), "{refused}");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+
+    a.requests.open_reads();
+    let deadline = Instant::now() + lease;
+    while let Err(error) = table.ensure_writes_allowed() {
+        assert!(Instant::now() < deadline, "A never wrote again: {error}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    table
+        .catalog()
+        .commit_pending_for(table.table_id())
+        .await
+        .expect("the record commits");
+    after_commit.run().await;
+    assert_eq!(a.count_and_sum().await, (100, 50_600));
+}
+
+/// A writer table that follows the dataset head reloads what it caches from
+/// the catalog. The rows it writes after that are served and flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_after_a_writer_follows_the_head_are_served() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create_with(VortexConfig::default()).await;
+    a.insert(1, 100).await.expect("A writes");
+    let provider = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+
+    table
+        .follow_committed_revision()
+        .await
+        .expect("A follows the head");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+    a.insert(101, 200).await.expect("A writes again");
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+    assert_eq!(
+        table.checkpoint_inlined_data().await.expect("flush"),
+        200,
+        "the flush takes every inlined row"
+    );
 }
 
 /// Batches sent to a streaming insert, one at a time, as a long-lived client
