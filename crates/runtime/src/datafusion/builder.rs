@@ -1494,9 +1494,9 @@ pub(crate) fn effective_query_memory_limit(
 
 /// 1/N of host RAM bounding the aggregate off-pool Cayenne in-memory CDC tier (the
 /// ceiling, 1/5 = 20%), and the headroom reserve held beyond the pools+tier for the
-/// off-pool per-table CDC caches, inline memtables, encode buffers, the Cayenne scan
-/// caches (see [`scan_cache_budget`]), and OS/allocator overhead (1/10 = 10%). With
-/// the 70% query+compaction block the host partitions as 70% / 20% / 10% = 100%.
+/// off-pool per-table CDC caches, inline memtables, encode buffers, and OS/allocator
+/// overhead (1/10 = 10%). With the 70% query+compaction block the host partitions as
+/// 70% / 20% / 10% = 100%.
 const MEM_TIER_CEILING_FRACTION: u64 = 5;
 const MEM_TIER_HEADROOM_FRACTION: u64 = 10;
 /// Raised tier ceiling (1/N of host, > the base `MEM_TIER_CEILING_FRACTION`) the
@@ -1517,17 +1517,6 @@ const MEM_TIER_FLOAT_CEILING_FRACTION: u64 = 4;
 /// across a fleet: the original no-global-cap OOM). Memory mode then leans on the
 /// per-table caps + spill/durable backstops, and the caller warns.
 pub(crate) const MEM_TIER_FLOOR_FRACTION: u64 = 32;
-
-/// Share (1/N) of the headroom reserve (see [`MEM_TIER_HEADROOM_FRACTION`]) the
-/// Cayenne scan caches may hold: a quarter, 2.5% of host.
-const SCAN_CACHE_HEADROOM_SHARE: u64 = 4;
-
-/// Bytes the off-pool Cayenne scan caches (predicate positions and per-file
-/// aggregate states) may hold together: a share of the headroom reserve, so the
-/// pools, the in-memory CDC tier and the headroom still sum to at most the host.
-pub(crate) fn scan_cache_budget(total_memory: u64) -> u64 {
-    total_memory / MEM_TIER_HEADROOM_FRACTION / SCAN_CACHE_HEADROOM_SHARE
-}
 
 /// Coordinated aggregate byte budget for the off-pool Cayenne in-memory CDC tier.
 ///
@@ -2116,7 +2105,7 @@ mod tests {
         MEM_TIER_FLOAT_CEILING_FRACTION, MEM_TIER_FLOOR_FRACTION, MEM_TIER_HEADROOM_FRACTION,
         build_compaction_runtime_env, configure_hash_join_memory_limits,
         coordinated_mem_tier_budget, decide_spark_collision, effective_query_memory_limit,
-        runtime_env_with_effective_memory_limit_and_object_store_registry, scan_cache_budget,
+        runtime_env_with_effective_memory_limit_and_object_store_registry,
         validate_compaction_memory_fraction,
     };
     use super::{
@@ -2391,21 +2380,6 @@ mod tests {
                     "overcommit at {gib} GiB host, compaction {compaction_pct}%: query={query_pool} compaction={compaction} tier={tier} headroom={headroom} sum={sum} > total={total}"
                 );
             }
-        }
-    }
-
-    /// The scan caches take a share of the headroom, leaving the rest to what else
-    /// lives off-pool.
-    #[test]
-    fn scan_caches_take_a_share_of_the_headroom() {
-        for gib in [1_u64, 8, 64, 1024] {
-            let total = gib << 30;
-            let headroom = total / MEM_TIER_HEADROOM_FRACTION;
-            let scan = scan_cache_budget(total);
-            assert!(
-                scan > 0 && scan <= headroom / 2,
-                "{gib} GiB host: scan caches {scan} of headroom {headroom}"
-            );
         }
     }
 

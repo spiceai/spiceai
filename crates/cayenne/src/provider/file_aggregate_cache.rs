@@ -93,7 +93,7 @@ limitations under the License.
 //! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
 //! its shapes, forgetting those of the least recently run shapes first.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,8 +126,15 @@ const MAX_FILL_BUFFER_BYTES: usize = 4 * MAX_ENTRY_BYTES;
 /// one-row, one-column state.
 const ENTRY_OVERHEAD_BYTES: usize = 1_086;
 
-/// Distinct plan shapes a table remembers having run, for admission.
-const MAX_TRACKED_SHAPES: usize = 4096;
+/// Bytes each column of a state past the first costs beyond its buffers: its
+/// array structure and allocations. Measured as resident bytes per compacted
+/// state of 1 to 16 columns: 128 with glibc malloc, 133 with jemalloc.
+const COLUMN_OVERHEAD_BYTES: usize = 136;
+
+/// Distinct plan shapes a table remembers having run, for admission. A shape
+/// keeps its plan's expressions and schemas alive: about 7 KB of heap each,
+/// measured over the logs dashboard's aggregates.
+const MAX_TRACKED_SHAPES: usize = 256;
 
 /// Runs of a plan shape before its files are cached.
 const ADMIT_AFTER_RUNS: u32 = 2;
@@ -342,6 +349,10 @@ fn file_digest(name: &str, size: u64) -> u64 {
 struct SeenShapes {
     clock: u64,
     seen: HashMap<Arc<ShapeKey>, Seen>,
+    /// Every tracked shape by its last run, least recent first.
+    by_last: BTreeMap<u64, Arc<ShapeKey>>,
+    /// The tracked shapes that hold unprovable files, by their last run.
+    unprovable_by_last: BTreeMap<u64, Arc<ShapeKey>>,
     /// Files in every shape's `unprovable`, at most [`MAX_UNPROVABLE_FILES`].
     unprovable_files: usize,
 }
@@ -362,18 +373,14 @@ impl SeenShapes {
     fn record(&mut self, key: &Arc<ShapeKey>) -> bool {
         self.clock += 1;
         let clock = self.clock;
-        if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_SHAPES {
-            let oldest = self
-                .seen
-                .iter()
-                .min_by_key(|(_, seen)| seen.last)
-                .map(|(key, _)| Arc::clone(key));
-            if let Some(oldest) = oldest
-                && let Some(removed) = self.seen.remove(&oldest)
-                && let Some(unprovable) = removed.unprovable
-            {
-                self.unprovable_files -= unprovable.len();
-            }
+        if !self.seen.contains_key(key)
+            && self.seen.len() >= MAX_TRACKED_SHAPES
+            && let Some((_, oldest)) = self.by_last.pop_first()
+            && let Some(removed) = self.seen.remove(&oldest)
+            && let Some(unprovable) = removed.unprovable
+        {
+            self.unprovable_by_last.remove(&removed.last);
+            self.unprovable_files -= unprovable.len();
         }
         let entry = self.seen.entry(Arc::clone(key)).or_insert(Seen {
             runs: 0,
@@ -381,6 +388,12 @@ impl SeenShapes {
             oversized: false,
             unprovable: None,
         });
+        self.by_last.remove(&entry.last);
+        self.by_last.insert(clock, Arc::clone(key));
+        if entry.unprovable.is_some() {
+            self.unprovable_by_last.remove(&entry.last);
+            self.unprovable_by_last.insert(clock, Arc::clone(key));
+        }
         entry.runs = entry.runs.saturating_add(1);
         entry.last = clock;
         !entry.oversized && entry.runs >= ADMIT_AFTER_RUNS
@@ -415,6 +428,7 @@ impl SeenShapes {
             return;
         };
         if let Some(old) = seen.unprovable.take() {
+            self.unprovable_by_last.remove(&seen.last);
             self.unprovable_files -= old.len();
         }
         let len = unprovable.len();
@@ -422,19 +436,20 @@ impl SeenShapes {
             return;
         }
         while self.unprovable_files + len > MAX_UNPROVABLE_FILES {
-            let Some(oldest) = self
-                .seen
-                .values_mut()
-                .filter(|seen| seen.unprovable.is_some())
-                .min_by_key(|seen| seen.last)
-                .and_then(|seen| seen.unprovable.take())
-            else {
+            let Some((_, oldest)) = self.unprovable_by_last.pop_first() else {
                 break;
             };
-            self.unprovable_files -= oldest.len();
+            if let Some(old) = self
+                .seen
+                .get_mut(&oldest)
+                .and_then(|seen| seen.unprovable.take())
+            {
+                self.unprovable_files -= old.len();
+            }
         }
         if let Some(seen) = self.seen.get_mut(key) {
             self.unprovable_files += len;
+            self.unprovable_by_last.insert(seen.last, Arc::clone(key));
             seen.unprovable = Some(Arc::new(unprovable));
         }
     }
@@ -531,11 +546,6 @@ pub(crate) enum Lookup {
 }
 
 impl FileAggregateCache {
-    /// Adds `n` to the counter `pick` selects.
-    fn count(&self, pick: fn(&Counters) -> &AtomicU64, n: u64) {
-        pick(&self.counters).fetch_add(n, Ordering::Relaxed);
-    }
-
     /// Makes the entries of files Cayenne retired the first to be evicted.
     ///
     /// They are not dropped, because a retired path need not be the file's
@@ -610,7 +620,7 @@ impl FileAggregateCache {
         if unprovable.is_some_and(|unprovable| all_unprovable(&unprovable)) {
             return false;
         }
-        self.count(|c| &c.runs, 1);
+        self.counters.runs.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -632,15 +642,19 @@ impl FileAggregateCache {
 
     /// Records files a run opened to prove its filter's range conjuncts on.
     pub(crate) fn record_proofs(&self, proofs: u64) {
-        self.count(|c| &c.proofs, proofs);
+        self.counters.proofs.fetch_add(proofs, Ordering::Relaxed);
     }
 
     /// Records files a run read with its ordinary scan: `fresh` in all, of
     /// which `unproven` because their statistics did not prove the filter's
     /// range conjuncts.
     pub(crate) fn record_fresh(&self, fresh: u64, unproven: u64) {
-        self.count(|c| &c.fresh_files, fresh);
-        self.count(|c| &c.unproven_files, unproven);
+        self.counters
+            .fresh_files
+            .fetch_add(fresh, Ordering::Relaxed);
+        self.counters
+            .unproven_files
+            .fetch_add(unproven, Ordering::Relaxed);
     }
 
     /// The entry of the file named `name` of `size` bytes with position
@@ -662,7 +676,7 @@ impl FileAggregateCache {
             shape: Arc::clone(shape),
         };
         if let Some(batches) = self.store.lock().get(&key) {
-            self.count(|c| &c.hits, 1);
+            self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
         let mut fills = self.fills.lock();
@@ -671,11 +685,11 @@ impl FileAggregateCache {
         }
         // Published between the lookup above and taking the lock.
         if let Some(batches) = self.store.lock().get(&key) {
-            self.count(|c| &c.hits, 1);
+            self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
         fills.insert(key.clone());
-        self.count(|c| &c.fills, 1);
+        self.counters.fills.fetch_add(1, Ordering::Relaxed);
         Lookup::Fill(Arc::new(Fill {
             cache: Arc::clone(self),
             key,
@@ -701,7 +715,8 @@ impl FileAggregateCache {
             .iter()
             .map(RecordBatch::get_array_memory_size)
             .sum::<usize>()
-            + ENTRY_OVERHEAD_BYTES;
+            + ENTRY_OVERHEAD_BYTES
+            + schema.fields().len().saturating_sub(1) * COLUMN_OVERHEAD_BYTES;
         if bytes > MAX_ENTRY_BYTES {
             self.give_up(key);
             return;
@@ -712,14 +727,14 @@ impl FileAggregateCache {
             .lock()
             .insert(key.clone(), Arc::from(compacted), bytes)
         {
-            self.count(|c| &c.inserts, 1);
+            self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         }
         fills.remove(key);
     }
 
     /// Stops caching `key`'s shape: one of its files' states is too large.
     fn give_up(&self, key: &EntryKey) {
-        self.count(|c| &c.oversized, 1);
+        self.counters.oversized.fetch_add(1, Ordering::Relaxed);
         self.seen.lock().mark_oversized(&key.shape);
     }
 }
@@ -894,6 +909,31 @@ mod tests {
         assert!(seen.record(&shape));
         seen.mark_oversized(&shape);
         assert!(!seen.record(&shape));
+    }
+
+    /// A table tracks at most [`MAX_TRACKED_SHAPES`] shapes, and a new one
+    /// makes room by forgetting the least recently run, with its unprovable
+    /// files.
+    #[test]
+    fn a_new_shape_forgets_the_least_recently_run() {
+        let shapes: Vec<Arc<ShapeKey>> = (0..=MAX_TRACKED_SHAPES as u64)
+            .map(|i| Arc::new(ShapeKey::new(Arc::from(vec![Part::Number(i)]), Vec::new())))
+            .collect();
+        let mut seen = SeenShapes::default();
+        for shape in &shapes[..MAX_TRACKED_SHAPES] {
+            seen.record(shape);
+        }
+        let mut unprovable = Unprovable::new(&[]);
+        unprovable.insert("a.vortex", 1);
+        seen.remember_unprovable(&shapes[1], unprovable);
+        // Shape 0 runs again, so shape 1 is now the least recently run.
+        assert!(seen.record(&shapes[0]), "a second run is cached");
+        seen.record(&shapes[MAX_TRACKED_SHAPES]);
+        assert_eq!(seen.seen.len(), MAX_TRACKED_SHAPES);
+        assert!(!seen.seen.contains_key(&shapes[1]), "shape 1 is forgotten");
+        assert_eq!(seen.unprovable_files, 0, "with its unprovable files");
+        assert!(seen.record(&shapes[0]), "shape 0 keeps its runs");
+        assert!(!seen.record(&shapes[1]), "a forgotten shape starts over");
     }
 
     /// Two shapes differing only in a residual literal are different keys.

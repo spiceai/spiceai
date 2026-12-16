@@ -590,9 +590,6 @@ pub struct EngineBudgets {
     pub query_admission: Option<(Arc<tokio::sync::Semaphore>, usize)>,
     pub memory_budget: u64,
     pub pk_keyset_budget_bytes: u64,
-    /// Bytes the engine's scan caches may hold together, carved from the memory
-    /// the runtime keeps outside its pools.
-    pub scan_cache_budget_bytes: u64,
     pub mem_tier_budget_bytes: Option<u64>,
     pub query_memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     pub query_memory_pool_bytes: u64,
@@ -612,6 +609,9 @@ pub struct EngineConfig<'a> {
     pub runtime_params: &'a HashMap<String, String>,
     pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
     pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+    /// Bytes the engine's process-wide scan caches may hold together. The
+    /// runtime counts them in the memory it reserves for the engine.
+    pub scan_cache_budget_bytes: u64,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.

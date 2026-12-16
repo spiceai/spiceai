@@ -2726,7 +2726,6 @@ impl DataFusion {
                     .map(|semaphore| (Arc::clone(semaphore), semaphore.available_permits())),
                 memory_budget: self.total_memory,
                 pk_keyset_budget_bytes: self.total_memory / 16,
-                scan_cache_budget_bytes: builder::scan_cache_budget(self.total_memory),
                 mem_tier_budget_bytes: self.mem_tier_budget_bytes,
                 query_memory_pool: Arc::clone(&rt.memory_pool),
                 query_memory_pool_bytes: self.query_memory_pool_bytes,

@@ -4990,17 +4990,6 @@ impl DataAccelerator for CayenneAccelerator {
             );
         }
 
-        // Bound the predicate and per-file aggregate caches by the share of the
-        // runtime's headroom it carved for them.
-        let scan_cache_budget_bytes = budgets.scan_cache_budget_bytes;
-        cayenne::set_scan_cache_budget(scan_cache_budget_bytes);
-        if cayenne_configured {
-            tracing::info!(target: "runtime::datafusion",
-                scan_cache_budget_bytes,
-                "Cayenne scan cache budget active (predicate positions and per-file aggregate states)"
-            );
-        }
-
         // Install the process-global in-memory CDC tier byte budget: the hard
         // aggregate RAM ceiling for `cdc_durability: memory` across ALL Cayenne
         // tables. Per-table `cayenne_cdc_mem_tier_max_bytes` is sized in
@@ -5075,6 +5064,7 @@ impl DataAccelerator for CayenneAccelerator {
     fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
         let runtime_params = config.runtime_params;
         disk_cache::install(runtime_params, config.state, config.cluster_role);
+        cayenne::set_scan_cache_budget(config.scan_cache_budget_bytes);
         let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
         if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_CACHE_MB_PARAM)
         {

@@ -124,13 +124,25 @@ const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bytes an entry costs beyond its serialized bitmap: its key, the store's
 /// index and recency entries, and the in-memory bitmap's slack over its
-/// serialized form. Measured as resident bytes per entry over 400,000 entries
-/// (glibc malloc): 580 for an empty bitmap and 706 for one of ten scattered
-/// positions. The larger is charged, so the store errs toward evicting early.
+/// serialized form for one container. Measured as resident bytes per entry over
+/// 400,000 entries (glibc malloc): 580 for an empty bitmap and 706 for one of
+/// ten scattered positions. The larger is charged.
 const ENTRY_OVERHEAD_BYTES: usize = 706;
+
+/// Bytes each container of a bitmap past the first costs beyond its
+/// serialized form: its slot in the bitmap and its own allocation. Measured as
+/// resident bytes per bitmap of 1 to 256 sparse containers: 62 with glibc
+/// malloc, 38 with jemalloc.
+const CONTAINER_OVERHEAD_BYTES: usize = 64;
 
 /// Distinct conjuncts a table remembers having seen, for admission.
 const MAX_TRACKED_CONJUNCTS: usize = 256;
+
+/// Abandoned fills (unfinished, and no caller awaits them) a table keeps for
+/// the next caller to resume. Each new fill drops the oldest beyond this many,
+/// so a table holds at most this many plus the fills running when its last
+/// fill started.
+const MAX_PARKED_FILLS: usize = 16;
 
 /// Scans of a table that must have used a conjunct before it is admitted.
 const ADMIT_AFTER_SCANS: u32 = 2;
@@ -216,7 +228,13 @@ fn file_name(path: &Path) -> &str {
 
 /// What an entry of `positions` costs against the budget.
 fn entry_bytes(positions: &RoaringTreemap) -> usize {
-    positions.serialized_size() + ENTRY_OVERHEAD_BYTES
+    let containers: usize = positions
+        .bitmaps()
+        .map(|(_, bitmap)| bitmap.statistics().n_containers as usize)
+        .sum();
+    positions.serialized_size()
+        + ENTRY_OVERHEAD_BYTES
+        + containers.saturating_sub(1) * CONTAINER_OVERHEAD_BYTES
 }
 
 /// Scans per conjunct, bounded to the most recently seen conjuncts.
@@ -237,18 +255,23 @@ struct Seen {
 
 impl SeenConjuncts {
     /// Records one more scan that used `key` over `schema` and returns how many
-    /// have.
-    fn record(&mut self, key: &Arc<ConjunctKey>, schema: &Arc<Schema>) -> u32 {
+    /// have, and the conjunct forgotten to make room for `key`, if any.
+    fn record(
+        &mut self,
+        key: &Arc<ConjunctKey>,
+        schema: &Arc<Schema>,
+    ) -> (u32, Option<Arc<ConjunctKey>>) {
         self.clock += 1;
         let clock = self.clock;
+        let mut forgotten = None;
         if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_CONJUNCTS {
-            let oldest = self
+            forgotten = self
                 .seen
                 .iter()
                 .min_by_key(|(_, seen)| seen.last)
                 .map(|(key, _)| Arc::clone(key));
-            if let Some(oldest) = oldest {
-                self.seen.remove(&oldest);
+            if let Some(oldest) = &forgotten {
+                self.seen.remove(oldest);
             }
         }
         let now = std::time::Instant::now();
@@ -261,7 +284,7 @@ impl SeenConjuncts {
         entry.scans = entry.scans.saturating_add(1);
         entry.last = clock;
         entry.last_used = now;
-        entry.scans
+        (entry.scans, forgotten)
     }
 
     /// The admitted conjuncts a write evaluates: those a scan used within
@@ -330,6 +353,61 @@ struct Counters {
 
 type Fill = Shared<BoxFuture<'static, Option<Arc<RoaringTreemap>>>>;
 
+/// A table's unfinished fills, each with the order it started in.
+#[derive(Default)]
+struct Fills {
+    started: u64,
+    running: HashMap<EntryKey, (u64, Fill)>,
+}
+
+impl Fills {
+    /// Adds `fill` under `key` and returns the order it started in.
+    fn insert(&mut self, key: EntryKey, fill: Fill) -> u64 {
+        self.started += 1;
+        self.running.insert(key, (self.started, fill));
+        self.started
+    }
+
+    /// Removes the fills no caller awaits whose keys `pick` selects.
+    fn remove_parked(&mut self, pick: impl Fn(&EntryKey) -> bool) -> Vec<Fill> {
+        let keys: Vec<EntryKey> = self
+            .running
+            .iter()
+            .filter(|(key, (_, fill))| parked(fill) && pick(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.iter()
+            .filter_map(|key| self.running.remove(key))
+            .map(|(_, fill)| fill)
+            .collect()
+    }
+
+    /// Removes the oldest fills no caller awaits beyond [`MAX_PARKED_FILLS`].
+    fn trim_parked(&mut self) -> Vec<Fill> {
+        let mut parked: Vec<(u64, EntryKey)> = self
+            .running
+            .iter()
+            .filter(|(_, (_, fill))| parked(fill))
+            .map(|(key, (started, _))| (*started, key.clone()))
+            .collect();
+        let excess = parked.len().saturating_sub(MAX_PARKED_FILLS);
+        if excess == 0 {
+            return Vec::new();
+        }
+        parked.select_nth_unstable_by_key(excess - 1, |(started, _)| *started);
+        parked[..excess]
+            .iter()
+            .filter_map(|(_, key)| self.running.remove(key))
+            .map(|(_, fill)| fill)
+            .collect()
+    }
+}
+
+/// Whether no caller awaits `fill`: only its table's map holds it.
+fn parked(fill: &Fill) -> bool {
+    fill.strong_count() == Some(1)
+}
+
 /// One table's predicate cache: its admission state and in-flight fills, and
 /// its entries in the process-wide store.
 pub(crate) struct PredicateCache {
@@ -339,8 +417,9 @@ pub(crate) struct PredicateCache {
     /// Fills not finished yet, each published and removed by the first of its
     /// callers to see it finish. One whose callers all left stays here, so the
     /// next caller resumes it rather than evaluating the file again, until its
-    /// file is retired or the table dropped.
-    fills: Mutex<HashMap<EntryKey, Fill>>,
+    /// file is retired, its conjunct forgotten, a new fill finds
+    /// [`MAX_PARKED_FILLS`] newer ones, or the table dropped.
+    fills: Mutex<Fills>,
     counters: Counters,
 }
 
@@ -371,11 +450,6 @@ impl Drop for PredicateCache {
 }
 
 impl PredicateCache {
-    /// Adds `n` to the counter `pick` selects.
-    fn count(&self, pick: fn(&Counters) -> &AtomicU64, n: u64) {
-        pick(&self.counters).fetch_add(n, Ordering::Relaxed);
-    }
-
     /// Makes the entries of files Cayenne retired the first to be evicted.
     ///
     /// They are not dropped, because a retired path need not be the file's
@@ -395,17 +469,10 @@ impl PredicateCache {
             return;
         }
         self.store.lock().demote_files(self.id, &names);
-        let abandoned: Vec<Fill> = {
-            let mut fills = self.fills.lock();
-            let keys: Vec<EntryKey> = fills
-                .iter()
-                .filter(|(key, fill)| {
-                    names.contains(key.name.as_ref()) && fill.strong_count() == Some(1)
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            keys.iter().filter_map(|key| fills.remove(key)).collect()
-        };
+        let abandoned = self
+            .fills
+            .lock()
+            .remove_parked(|key| names.contains(key.name.as_ref()));
         // Dropping an unfinished evaluation can take longer than the lock
         // should be held.
         drop(abandoned);
@@ -433,16 +500,17 @@ impl PredicateCache {
 
     /// Fills of this table that have not finished.
     pub(crate) fn pending_fills(&self) -> usize {
-        self.fills.lock().len()
+        self.fills.lock().running.len()
     }
 
     /// Callers awaiting this table's unfinished fills of the file `name`.
     pub(crate) fn fill_waiters(&self, name: &str) -> usize {
         self.fills
             .lock()
+            .running
             .iter()
             .filter(|(key, _)| &*key.name == name)
-            .map(|(_, fill)| fill.strong_count().map_or(0, |handles| handles - 1))
+            .map(|(_, (_, fill))| fill.strong_count().map_or(0, |handles| handles - 1))
             .sum()
     }
 
@@ -497,15 +565,30 @@ impl PredicateCache {
         if candidates.is_empty() {
             return candidates;
         }
-        self.count(|c| &c.scans_observed, 1);
+        self.counters.scans_observed.fetch_add(1, Ordering::Relaxed);
+        let mut forgotten: Vec<Arc<ConjunctKey>> = Vec::new();
         let admitted: Vec<AdmittedConjunct> = {
             let mut seen = self.seen.lock();
             candidates
                 .into_iter()
-                .filter(|candidate| seen.record(&candidate.key, file_schema) >= ADMIT_AFTER_SCANS)
+                .filter(|candidate| {
+                    let (scans, gone) = seen.record(&candidate.key, file_schema);
+                    forgotten.extend(gone);
+                    scans >= ADMIT_AFTER_SCANS
+                })
                 .collect()
         };
-        self.count(|c| &c.conjuncts_admitted, admitted.len() as u64);
+        if !forgotten.is_empty() {
+            // No caller asks for a forgotten conjunct until it is admitted again.
+            let abandoned = self
+                .fills
+                .lock()
+                .remove_parked(|key| forgotten.contains(&key.conjunct));
+            drop(abandoned);
+        }
+        self.counters
+            .conjuncts_admitted
+            .fetch_add(admitted.len() as u64, Ordering::Relaxed);
         admitted
     }
 
@@ -524,7 +607,7 @@ impl PredicateCache {
     fn cached(&self, key: &EntryKey) -> Option<Arc<RoaringTreemap>> {
         let positions = self.store.lock().get(key);
         if positions.is_some() {
-            self.count(|c| &c.hits, 1);
+            self.counters.hits.fetch_add(1, Ordering::Relaxed);
         }
         positions
     }
@@ -542,13 +625,13 @@ impl PredicateCache {
         admitted: &AdmittedConjunct,
         evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<RoaringTreemap>> {
-        let shared = {
+        let (shared, started, abandoned) = {
             let mut in_flight = self.fills.lock();
-            if let Some(running) = in_flight.get(&key) {
-                running.clone()
+            if let Some((started, running)) = in_flight.running.get(&key) {
+                (running.clone(), *started, Vec::new())
             } else if let Some(positions) = self.store.lock().get(&key) {
                 // Published between the caller's lookup and taking the lock.
-                self.count(|c| &c.hits, 1);
+                self.counters.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(positions);
             } else {
                 let evaluator = Arc::clone(evaluator);
@@ -570,12 +653,13 @@ impl PredicateCache {
                 }
                 .boxed()
                 .shared();
-                in_flight.insert(key.clone(), evaluation.clone());
-                self.count(|c| &c.fills, 1);
-                evaluation
+                let started = in_flight.insert(key.clone(), evaluation.clone());
+                self.counters.fills.fetch_add(1, Ordering::Relaxed);
+                (evaluation, started, in_flight.trim_parked())
             }
         };
-        let positions = shared.clone().await;
+        drop(abandoned);
+        let positions = shared.await;
         // The first waiter to finish publishes the answer and retires the fill,
         // in that order and under the fills lock, so no caller can find neither
         // the entry nor the fill and evaluate the file again. A fill started
@@ -583,8 +667,9 @@ impl PredicateCache {
         {
             let mut in_flight = self.fills.lock();
             if in_flight
+                .running
                 .get(&key)
-                .is_some_and(|current| current.ptr_eq(&shared))
+                .is_some_and(|(current, _)| *current == started)
             {
                 match positions.as_ref() {
                     Some(positions) => {
@@ -594,14 +679,14 @@ impl PredicateCache {
                             .lock()
                             .insert(key.clone(), Arc::clone(positions), bytes)
                         {
-                            self.count(|c| &c.inserts, 1);
+                            self.counters.inserts.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     None => {
-                        self.count(|c| &c.fills_declined, 1);
+                        self.counters.fills_declined.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                in_flight.remove(&key);
+                in_flight.running.remove(&key);
             }
         }
         positions
@@ -750,8 +835,11 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
             let positions = Arc::new(positions);
             let bytes = entry_bytes(&positions);
             if store.insert(key, positions, bytes) {
-                self.cache.count(|c| &c.inserts, 1);
-                self.cache.count(|c| &c.write_fills, 1);
+                self.cache.counters.inserts.fetch_add(1, Ordering::Relaxed);
+                self.cache
+                    .counters
+                    .write_fills
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -844,7 +932,10 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
         let mut missed = missed.into_iter();
         while let Some((key, conjunct)) = missed.next() {
             if selection.as_ref().is_some_and(RoaringTreemap::is_empty) {
-                cache.count(|c| &c.fills_skipped_empty, 1 + missed.len() as u64);
+                cache
+                    .counters
+                    .fills_skipped_empty
+                    .fetch_add(1 + missed.len() as u64, Ordering::Relaxed);
                 break;
             }
             let Some(positions) = cache.fill(key, file, conjunct, evaluator).await else {
@@ -854,7 +945,7 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
             decided.push(Arc::clone(&conjunct.conjunct));
         }
         let selection = selection?;
-        cache.count(|c| &c.files_decided, 1);
+        cache.counters.files_decided.fetch_add(1, Ordering::Relaxed);
         Some(Arc::new(
             VortexAccessPlan::default()
                 .with_selection(Selection::IncludeRoaring(selection))
@@ -1266,6 +1357,112 @@ pub(crate) mod tests {
             .map(|key| key.name.to_string());
         assert_eq!(first.as_deref(), Some("b.vortex"));
         store.drop_table(other_table);
+    }
+
+    /// An evaluator whose answer never comes, so a fill stays unfinished.
+    fn stalled_evaluator() -> Arc<dyn VortexConjunctEvaluator> {
+        struct Stalled;
+        #[async_trait]
+        impl VortexConjunctEvaluator for Stalled {
+            async fn true_positions(
+                &self,
+                _conjunct: &PhysicalExprRef,
+            ) -> DFResult<Option<RoaringTreemap>> {
+                std::future::pending().await
+            }
+        }
+        Arc::new(Stalled)
+    }
+
+    fn like(pattern: &str) -> AdmittedConjunct {
+        let conjunct = physical(&col("body").like(lit(pattern)));
+        let columns = cacheable_columns(&conjunct, &schema()).expect("cacheable");
+        AdmittedConjunct {
+            key: Arc::new(ConjunctKey {
+                conjunct: Arc::clone(&conjunct),
+                columns,
+            }),
+            conjunct,
+        }
+    }
+
+    /// Starts the fill of `admitted` over the file `name`. The returned future
+    /// is its caller: dropping it leaves the fill parked.
+    fn start_fill<'a>(
+        cache: &'a PredicateCache,
+        name: &str,
+        admitted: &'a AdmittedConjunct,
+        evaluator: &'a Arc<dyn VortexConjunctEvaluator>,
+    ) -> BoxFuture<'a, Option<Arc<RoaringTreemap>>> {
+        let key = cache.entry_key(&Arc::from(name), 1, admitted);
+        let file = PartitionedFile::new(name.to_string(), 1);
+        let mut caller = async move { cache.fill(key, &file, admitted, evaluator).await }.boxed();
+        assert!(
+            (&mut caller).now_or_never().is_none(),
+            "the fill is stalled"
+        );
+        caller
+    }
+
+    fn parked_files(cache: &PredicateCache) -> Vec<String> {
+        let mut names: Vec<String> = cache
+            .fills
+            .lock()
+            .running
+            .iter()
+            .filter(|(_, (_, fill))| parked(fill))
+            .map(|(key, _)| key.name.to_string())
+            .collect();
+        names.sort_by_key(|name| name.trim_end_matches(".vortex").parse::<u32>().ok());
+        names
+    }
+
+    /// A new fill leaves its table the newest [`MAX_PARKED_FILLS`] abandoned
+    /// fills, and never drops a fill a caller awaits, however old.
+    #[test]
+    fn a_new_fill_keeps_the_sixteen_newest_abandoned_fills() {
+        let cache = PredicateCache::default();
+        let evaluator = stalled_evaluator();
+        let admitted = like("%a%");
+        let oldest = start_fill(&cache, "0.vortex", &admitted, &evaluator);
+        for file in 1..=20 {
+            drop(start_fill(
+                &cache,
+                &format!("{file}.vortex"),
+                &admitted,
+                &evaluator,
+            ));
+        }
+        let newest = start_fill(&cache, "21.vortex", &admitted, &evaluator);
+        let kept: Vec<String> = (5..=20).map(|file| format!("{file}.vortex")).collect();
+        assert_eq!(parked_files(&cache), kept);
+        assert_eq!(cache.fill_waiters("0.vortex"), 1, "an awaited fill is kept");
+        assert_eq!(cache.pending_fills(), MAX_PARKED_FILLS + 2);
+        drop((oldest, newest));
+    }
+
+    /// When admission forgets a conjunct, the table drops the fills of it that
+    /// no caller awaits, and keeps the others.
+    #[test]
+    fn forgetting_a_conjunct_drops_its_abandoned_fills() {
+        let cache = PredicateCache::default();
+        let schema = Arc::new(schema());
+        let evaluator = stalled_evaluator();
+        let old = like("%old%");
+        cache.observe_scan(Some(&old.conjunct), &schema);
+        drop(start_fill(&cache, "1.vortex", &old, &evaluator));
+        for i in 0..MAX_TRACKED_CONJUNCTS {
+            let conjunct = like(&format!("%new{i}%"));
+            cache.observe_scan(Some(&conjunct.conjunct), &schema);
+            if i == 0 {
+                drop(start_fill(&cache, "2.vortex", &conjunct, &evaluator));
+            }
+        }
+        assert_eq!(
+            parked_files(&cache),
+            vec!["2.vortex".to_string()],
+            "only the forgotten conjunct's fill is dropped"
+        );
     }
 
     #[test]
