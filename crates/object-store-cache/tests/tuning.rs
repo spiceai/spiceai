@@ -28,7 +28,7 @@ use object_store_cache::{NodeCache, NodeCacheConfig};
 
 use crate::support::{
     MIB, TestStore, TestVolume, all_paths, assert_same, blocks_dir, data, open_retrying, put,
-    slab_names, slice,
+    slab_files, slab_names, slice,
 };
 
 async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCache> {
@@ -37,6 +37,7 @@ async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCac
         budget_bytes: budget,
         volume: Arc::new(TestVolume::roomy()),
         in_container: false,
+        file_bytes: None,
     };
     open_retrying(config, tuning).await
 }
@@ -97,6 +98,124 @@ async fn slab_size_override_sets_the_slab_size() {
         files.push(dat_files(dir.path()));
     }
     assert_eq!(files, vec![2, 4], "slab files: default, then 3-entry slabs");
+}
+
+/// `NodeCacheConfig::file_bytes` sets the size of new slab files: 12 one-MiB
+/// blocks in 3-entry files make four files, none longer than the setting. A
+/// reopen with 5-entry files serves every old block with no GET and writes a
+/// new object's 10 blocks as two full 5-entry files (the automatic 8 MiB size
+/// would give 7 + 3, the old size 3 + 3 + 3 + 1); a reopen with none serves
+/// both objects with no GET. Old files keep their length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_size_sets_new_files_and_old_files_keep_theirs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let want = data(1, 12 * MIB);
+    let more = data(2, 10 * MIB);
+    put(&store, "t/a.vortex", &want).await;
+    put(&store, "t/b.vortex", &more).await;
+    let file = 3 * entry_len(MIB);
+    let open_with_size = |file_bytes: Option<u64>| {
+        open_retrying(
+            NodeCacheConfig {
+                dir: dir.path().to_path_buf(),
+                budget_bytes: 64 * MIB,
+                volume: Arc::new(TestVolume::roomy()),
+                in_container: false,
+                file_bytes,
+            },
+            Tuning::default(),
+        )
+    };
+    let files = || -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+        slab_files(&blocks_dir(dir.path()), "dat")
+            .into_iter()
+            .collect()
+    };
+
+    let cache = open_with_size(Some(file)).await;
+    let cached = wrap(&cache, &store);
+    read_blocks(&cached, "t/a.vortex", &want).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 12);
+    cache.close().await.expect("close");
+    drop((cached, cache));
+    let first = files();
+    assert_eq!(first.len(), 4, "four 3-entry files: {first:?}");
+    assert!(
+        first.values().all(|len| *len <= file),
+        "{first:?} within {file}"
+    );
+
+    let cache = open_with_size(Some(5 * entry_len(MIB))).await;
+    let cached = wrap(&cache, &store);
+    let before = store.gets();
+    read_blocks(&cached, "t/a.vortex", &want).await;
+    assert_eq!(store.gets(), before, "old blocks served with no GET");
+    read_blocks(&cached, "t/b.vortex", &more).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 22);
+    cache.close().await.expect("close");
+    drop((cached, cache));
+    let second = files();
+    let new: Vec<u64> = second
+        .iter()
+        .filter(|(path, _)| !first.contains_key(*path))
+        .map(|(_, len)| *len)
+        .collect();
+    assert_eq!(
+        new,
+        vec![5 * entry_len(MIB); 2],
+        "two full 5-entry files of the new size"
+    );
+    for (path, len) in &first {
+        assert_eq!(second.get(path), Some(len), "{path:?} keeps its length");
+    }
+
+    let cache = open_with_size(None).await;
+    let cached = wrap(&cache, &store);
+    let before = store.gets();
+    read_blocks(&cached, "t/a.vortex", &want).await;
+    read_blocks(&cached, "t/b.vortex", &more).await;
+    assert_eq!(store.gets(), before, "every block served with no GET");
+    cache.close().await.expect("close");
+    drop((cached, cache));
+    assert_eq!(files(), second, "files on disk keep their length");
+}
+
+/// A file size over an eighth of the budget, not a multiple of 4 KiB, or too
+/// small for one entry is refused; an eighth and exactly one entry are
+/// accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_size_is_validated() {
+    let budget = 64 * MIB;
+    let mut seen = Vec::new();
+    for file in [
+        budget / 8 + 4096,
+        budget / 8 + 1,
+        4096,
+        4 * MIB + 1,
+        budget / 8,
+        entry_len(MIB),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = NodeCacheConfig {
+            dir: dir.path().to_path_buf(),
+            budget_bytes: budget,
+            volume: Arc::new(TestVolume::roomy()),
+            in_container: false,
+            file_bytes: Some(file),
+        };
+        let result = object_store_cache::testing::open_with(config, Tuning::default()).await;
+        seen.push(matches!(
+            result,
+            Err(object_store_cache::Error::InvalidConfig { .. })
+        ));
+        if let Ok(cache) = result {
+            cache.close().await.expect("close");
+        }
+    }
+    assert_eq!(seen, vec![true, true, true, true, false, false]);
 }
 
 /// An upload through the wrapper is copied into the cache by default and not
@@ -277,6 +396,7 @@ async fn slab_size_override_is_validated() {
             budget_bytes: budget,
             volume: Arc::new(TestVolume::roomy()),
             in_container: false,
+            file_bytes: None,
         };
         let tuning = Tuning {
             slab_bytes: Some(slab),

@@ -212,7 +212,10 @@ pub(crate) fn create_api_bindings_config() -> Config {
 }
 
 fn get_taxi_trips_dataset() -> Dataset {
-    let mut dataset = Dataset::new("s3://spice-datasets-gjezag77s0hu/taxi_trips/", "taxi_trips");
+    let mut dataset = Dataset::new(
+        "s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/",
+        "taxi_trips",
+    );
     dataset.params = Some(Params::from_string_map(
         vec![
             ("file_format".to_string(), "parquet".to_string()),
