@@ -7938,15 +7938,15 @@ mod tests {
         );
         let accelerator = Arc::clone(&table) as Arc<dyn TableProvider>;
         let task = Arc::new(make_refresh_task_named(dataset, Arc::clone(&accelerator)));
-        let search = cache::lru_cache::build_from_config::<
-            cache::result::search::CachedSearchResult,
-        >(&spicepod::component::caching::CacheConfig::default())
-        .expect("valid search cache")
-        .as_tabled_provider();
+        let search =
+            cache::lru_cache::build_from_config::<cache::result::search::CachedSearchResult>(
+                &spicepod::component::caching::CacheConfig::default(),
+            )
+            .expect("valid search cache")
+            .as_tabled_provider();
         let caching = Arc::new(Caching::new().with_search_cache(Arc::clone(&search)));
-        let tables = std::collections::HashSet::from([datafusion::common::TableReference::bare(
-            dataset,
-        )]);
+        let tables =
+            std::collections::HashSet::from([datafusion::common::TableReference::bare(dataset)]);
 
         // Hold the snapshot's commit once its rows are written, before they publish.
         let paused = Arc::new(Notify::new());
@@ -7962,8 +7962,11 @@ mod tests {
             })
         });
 
-        // A snapshot of two rows, its boundary, then a source that stays open.
+        // A snapshot too large to inline, its boundary, then a source that stays
+        // open.
+        const ROWS: i32 = 2_000;
         let log = CommitLog::new();
+        let names: Vec<String> = (1..=ROWS).map(|id| format!("row {id}")).collect();
         let snapshot = ChangeEnvelope::new(
             Box::new(TrackingCommitter {
                 id: 1,
@@ -7971,17 +7974,17 @@ mod tests {
                 outcome: Ok(()),
             }),
             create_test_change_batch(
-                vec!["r", "r"],
-                &[vec!["id"], vec!["id"]],
-                vec![1, 2],
-                vec![Some("one"), Some("two")],
+                vec!["r"; names.len()],
+                &vec![vec!["id"]; names.len()],
+                (1..=ROWS).collect(),
+                names.iter().map(|name| Some(name.as_str())).collect(),
             ),
             false,
         )
         .with_snapshot_rows();
         let stream: ChangesStream = fstream::iter(vec![
             Ok(snapshot),
-            Ok(make_tracked_envelope(3, Arc::clone(&log), false)),
+            Ok(make_tracked_envelope(ROWS + 1, Arc::clone(&log), false)),
         ])
         .chain(fstream::pending())
         .boxed();
@@ -8010,7 +8013,10 @@ mod tests {
 
         consumer.abort();
         let aborted = consumer.await.expect_err("the consumer was aborted");
-        assert!(aborted.is_cancelled(), "the consumer was cancelled: {aborted}");
+        assert!(
+            aborted.is_cancelled(),
+            "the consumer was cancelled: {aborted}"
+        );
         let read_before_publishing = std::time::Instant::now();
         // The commit is held, so nothing may let the dataset back in meanwhile.
         let watch_until = std::time::Instant::now() + Duration::from_millis(200);
@@ -8031,9 +8037,15 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let published = id_name_rows(Arc::clone(&accelerator)).await;
         assert_eq!(
-            id_name_rows(Arc::clone(&accelerator)).await,
-            vec![(1, "one".to_string()), (2, "two".to_string())],
+            published.len(),
+            names.len(),
+            "every snapshot row is published"
+        );
+        assert_eq!(
+            published.first(),
+            Some(&(1, "row 1".to_string())),
             "the snapshot's rows are the ones published"
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(10);

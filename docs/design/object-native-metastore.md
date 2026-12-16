@@ -74,6 +74,12 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   against the exact state it follows.
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
+- **SQL and full-text search answer the same commit** (designed, not built). A
+  dataset's full-text index is committed with its data files, and each instance
+  opens the index segments the revision it reads names. A replica whose segments
+  take longer to open than the freshness the user asked for lets its SQL move
+  ahead and reports how far search trails (model: `search-segments*`;
+  [Full-text index segments](object-native-metastore-technical.md#full-text-index-segments)).
 - **A replica's query sees every commit acknowledged at least S (the view
   lag) before it started.** S is the dataset's scan view lag, the one a
   read-only `changes` dataset's writer reuses a view for

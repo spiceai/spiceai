@@ -26,6 +26,7 @@ mod reads;
 mod replicas;
 mod retention;
 mod schema;
+mod search_segments;
 mod seq_order;
 mod snapshot_deltas;
 mod source_positions;
@@ -698,6 +699,46 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "query includes every commit completed more than S before it started",
+        },
+        Run {
+            name: "search-segments",
+            family: "search-segments",
+            mode: "search-segments",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "search-segments-after-commit",
+            family: "search-segments",
+            mode: "search-segments-after-commit",
+            bound: 0,
+            seed: None,
+            failure: "every segment a committed revision names is stored when a replica opens it",
+        },
+        Run {
+            name: "search-segments-no-retire",
+            family: "search-segments",
+            mode: "search-segments-no-retire",
+            bound: 0,
+            seed: None,
+            failure: "no query reads a deleted segment",
+        },
+        Run {
+            name: "search-segments-orphan-direct-delete",
+            family: "search-segments",
+            mode: "search-segments-orphan-direct-delete",
+            bound: 0,
+            seed: None,
+            failure: "every segment a committed revision names is stored when a replica opens it",
+        },
+        Run {
+            name: "search-segments-view-before-open",
+            family: "search-segments",
+            mode: "search-segments-view-before-open",
+            bound: 0,
+            seed: None,
+            failure: "a query's scan and search answer one revision unless the bound lifted",
         },
         Run {
             name: "standby",
@@ -4256,6 +4297,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "retention" => v.visit(retention::Protocol::new(r.mode), r, None),
         "replicas" => v.visit(replicas::Protocol::new(r.mode), r, None),
+        "search-segments" => v.visit(search_segments::Protocol::new(r.mode), r, None),
         "commits" => v.visit(commits::Protocol::new(r.mode, r.bound), r, None),
         "transactions" => v.visit(
             transactions::Protocol::new(r.mode, r.bound),

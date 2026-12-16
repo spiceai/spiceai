@@ -1193,6 +1193,46 @@ write, the object-native placement did not show the file. The same test counted
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
 
+### Full-text index segments
+
+Designed, not built. A dataset's full-text index is committed state, like its
+data files, so SQL and search answer the same commit on every instance.
+
+- **Segments at final keys.** The writer writes each Tantivy segment file once,
+  under a unique name (the segment's id; a delete bitset by segment and
+  opstamp), at `data/<table_id>/_search/<index>/`, through the dataset's store,
+  and holds it in the writer's record of uncommitted uploads until a record
+  names it, as for a data file. A write prepares the index's commit
+  (`prepare_commit`), uploads its segments and a manifest blob, and commits one
+  record carrying the write's file actions and a `SetSearchIndex` action that
+  names the manifest. A segment no committed record names is an orphan.
+- **Readers open by revision.** An instance opens the segment set its revision
+  names, through the dataset's store and the warm tier (segments are write-once
+  under unique names). A replica opens a newly confirmed revision's segments,
+  then publishes that revision's scan view and searcher together. If opening
+  takes longer than the freshness the user asked for (`target_freshness` under
+  adaptive tuning, else the view lag S), it publishes the scan view anyway and
+  search answers from the previous segments until they open, which it reports.
+  A replica confirms again before it opens a revision confirmed more than T ago.
+- **Merges are maintenance commits.** A merge uploads its output and commits a
+  `SetSearchIndex` without the segments it replaces, under the writer's lease.
+- **Retirement and orphans.** `apply` retires every segment file that leaves the
+  set, and the retirement sweep deletes it after T, as for data files; a query
+  reads a revision's segments only until T after its confirmation. The orphan
+  sweep retires unnamed segments through a record conditional on the view it
+  judged from, never by a direct delete, and no record makes a retired segment
+  live again.
+- **Rollout.** A `search_segments` head feature gates the action: read from
+  release N, written from N+1. Each dataset builds its committed index on its
+  next write after the upgrade, one at a time per instance.
+
+Model: `search-segments` (holds); controls that must fail:
+`search-segments-after-commit` (segments uploaded after the record names them),
+`search-segments-no-retire` (replaced segments deleted at once),
+`search-segments-orphan-direct-delete` (the orphan sweep deletes from a stale
+view), `search-segments-view-before-open` (the scan view published before its
+segments open, unreported).
+
 ### Deletion vectors under CDC
 
 A change stream writes deletion vectors at every checkpoint of the mem-tier, so

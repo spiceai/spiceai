@@ -454,9 +454,9 @@ pub(crate) mod test_seams {
     }
 }
 
-/// A pause in one table's next resolved-append commit, after its files are
-/// written and before it takes the locks that publish them. The tests of the
-/// crates above Cayenne reach it through `cayenne::test_support`.
+/// A pause in one table's next append publication, resolved or plain, after its
+/// files are written and before it takes the locks that publish them. The tests
+/// of the crates above Cayenne reach it through `cayenne::test_support`.
 #[cfg(any(test, feature = "test-support"))]
 pub mod commit_pause {
     use std::collections::HashMap;
@@ -470,13 +470,13 @@ pub mod commit_pause {
     static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    /// Run `pause` in the next commit of the table `table_id`, before it takes the
-    /// visibility locks.
+    /// Run `pause` in the next append publication of the table `table_id`, before
+    /// it takes the visibility locks.
     pub fn pause_before_commit(table_id: &str, pause: Pause) {
         PAUSES.lock().insert(table_id.to_string(), pause);
     }
 
-    pub(super) fn take(table_id: &str) -> Option<Pause> {
+    pub(crate) fn take(table_id: &str) -> Option<Pause> {
         PAUSES.lock().remove(table_id)
     }
 }
