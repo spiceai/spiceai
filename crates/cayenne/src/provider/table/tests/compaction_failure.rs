@@ -307,13 +307,11 @@ async fn retention_during_a_small_file_pass_leaves_the_next_pass_a_subset_rewrit
         Box::pin(async move {
             // A pass that held writers off while it encodes would hold the check off
             // too, and never reach its commit.
-            let evicted = tokio::time::timeout(
-                Duration::from_secs(30),
-                retention.apply_retention_filters(),
-            )
-            .await
-            .expect("the retention check does not wait for the pass")
-            .expect("the retention check runs");
+            let evicted =
+                tokio::time::timeout(Duration::from_secs(30), retention.apply_retention_filters())
+                    .await
+                    .expect("the retention check does not wait for the pass")
+                    .expect("the retention check runs");
             assert_eq!(
                 evicted,
                 RetentionPass::Deleted(20),
