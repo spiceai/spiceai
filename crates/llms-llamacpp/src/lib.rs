@@ -293,6 +293,8 @@ struct Loaded {
     /// The markers of each reply format the vocabulary holds.
     formats: reply::Formats,
     special_tokens: Vec<SpecialToken>,
+    /// The characters that can break a special token's spelling ([`Vocab::marks`]).
+    marks: Vec<char>,
     /// The context llama.cpp created, in tokens: what one request can hold.
     context_window: u32,
     /// How many prompt tokens each request reads from the KV cache, as the thread sets it.
@@ -458,7 +460,6 @@ impl LlamaCpp {
                         .into(),
             })?;
         let formats = check_reply_format(&template, loaded.architecture, loaded.formats, file)?;
-        let markup = chat_markup(&template, &loaded.special, loaded.special_tokens)?;
 
         let model_name = options.reasoning.model_name.to_string();
         let reasoning_support = {
@@ -507,6 +508,26 @@ impl LlamaCpp {
             })
             .await
             .unwrap_or_default()
+        };
+        let markup = {
+            let template = template.clone();
+            let special = loaded.special.clone();
+            let (tokens, marks) = (loaded.special_tokens, loaded.marks);
+            tokio::task::spawn_blocking(move || {
+                let written: Vec<_> = templates(&template).collect();
+                ChatMarkup::new(tokens, marks, &written, |mut messages| {
+                    content_support.rewrite(&mut messages, false);
+                    let none = Vec::new();
+                    render(&template, &special, messages, None, None, none, false)
+                })
+            })
+            .await
+            .map_err(|e| ChatError::FailedToLoadModel {
+                source: Box::new(e),
+            })?
+            .map_err(|e| ChatError::FailedToLoadModel {
+                source: Box::new(e),
+            })?
         };
         if let Some(effort) = options.reasoning.effort {
             reasoning_controls(Some(effort), &reasoning_support, &model_name).map_err(
@@ -679,7 +700,7 @@ impl LlamaCpp {
                 .prompt(&req.messages, reasoning, tools.clone(), false)
                 .ok();
             let conversation = conversation.as_ref().map(Prompt::markup);
-            format.reader(nameable, held, parallel, prompt.markup(), conversation)
+            format.reader(nameable, held, parallel, &prompt, conversation)
         });
         // A grammar over a format's markers holds the whole reply by the vocabulary's markers,
         // from where the prompt leaves it.
@@ -1025,29 +1046,6 @@ fn render(
     .map_err(|e| e.to_string())
 }
 
-/// The markup of the chats that `template` renders, for a model with these `tokens`.
-fn chat_markup(
-    template: &Template,
-    special: &SpecialTokens,
-    tokens: Vec<SpecialToken>,
-) -> Result<ChatMarkup> {
-    let message = |role: &str| {
-        IndexMap::from([
-            ("role".to_string(), Either::Left(role.to_string())),
-            ("content".to_string(), Either::Left("Hi".to_string())),
-        ])
-    };
-    let rendered = |messages| render(template, special, messages, None, None, Vec::new(), false);
-    // Some templates write a system message of their own when there is none, and some refuse one.
-    let turns = rendered(vec![message("system"), message("user")])
-        .or_else(|_| rendered(vec![message("user")]))
-        .unwrap_or_default();
-    let templates: Vec<_> = templates(template).collect();
-    ChatMarkup::new(tokens, &templates, &turns).map_err(|e| ChatError::FailedToLoadModel {
-        source: Box::new(e),
-    })
-}
-
 /// The decode thread: loads the model, reports readiness, then runs jobs: one at a time, in
 /// order, or up to `concurrent` together, each in its own sequence of one shared cache, with
 /// idle prompts saved to host memory for later requests to continue ([`HOST_CACHE_BYTES`]).
@@ -1197,6 +1195,7 @@ fn serve(
         special,
         formats: reply::Formats::find(vocab),
         special_tokens: vocab.special_tokens(),
+        marks: vocab.marks(),
         context_window,
         reused_prompt_tokens: Arc::clone(&cache.reused),
         prompt_ends_in_steps: Arc::clone(&cache.ends_in_steps),
@@ -2806,7 +2805,7 @@ impl<'v> Picker<'v> {
         sampling: &Sampling,
         eog: &[Token],
         window: u32,
-        pending: &str,
+        pending: &Prompt,
     ) -> std::result::Result<Self, String> {
         let frequency = sampling.frequency_penalty.unwrap_or(0.0);
         let presence = sampling.presence_penalty.unwrap_or(0.0);
@@ -2839,13 +2838,11 @@ impl<'v> Picker<'v> {
             .transpose()?;
         let mut goes_on = true;
         if let (Some(grammar), Some(fed)) = (sampling.grammar.as_deref(), constrained.as_mut())
-            && !pending.is_empty()
+            && !pending.markup().is_empty()
         {
             // The grammar follows the penalties and the end-of-generation ban in its chain.
             let at = i32::from(penalized) + i32::from(sampling.ban_eog);
-            let tokens = vocab
-                .tokenize(pending, false, true)
-                .map_err(|e| e.to_string())?;
+            let tokens = pending.tokenize(vocab).map_err(|e| e.to_string())?;
             goes_on = tokens.into_iter().all(|token| {
                 let allowed = fed.allows_at(at, token);
                 if allowed {
@@ -4610,12 +4607,41 @@ mod tests {
     /// with `<|end|>`, as gpt-oss's own template renders one.
     const HARMONY_OPENS: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistantOPENS{% endif %}";
 
+    /// The markup of a chat that `template` renders, for a vocabulary with the special tokens
+    /// `markers`.
+    fn chat_markup(template: &str, markers: &[&str]) -> ChatMarkup {
+        let special = markers.iter().map(|marker| SpecialToken {
+            token: Token(0),
+            text: (*marker).to_string(),
+            added: false,
+            ends: false,
+        });
+        let marks = ('\u{40000}'..='\u{4003F}').collect();
+        ChatMarkup::new(special.collect(), marks, &[template], |messages| {
+            let template = Either::Left(template.to_string());
+            let special = SpecialTokens::default();
+            render(&template, &special, messages, None, None, Vec::new(), false)
+        })
+        .expect("the markup reads")
+    }
+
     /// An engine serving `template` for a model whose vocabulary holds Harmony's markers, with
     /// no decode thread: the jobs it queues come out of the receiver.
     fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Work>) {
         let (decoder, queued) = DecodeThread::queue_only("gpt-oss");
         let llama = LlamaCpp {
-            markup: ChatMarkup::new(Vec::new(), &[], "").expect("no markup"),
+            markup: chat_markup(
+                &template,
+                &[
+                    "<|start|>",
+                    "<|channel|>",
+                    "<|message|>",
+                    "<|end|>",
+                    "<|return|>",
+                    "<|call|>",
+                    "<|constrain|>",
+                ],
+            ),
             decoder,
             model_name: "gpt-oss".to_string(),
             template: Either::Left(template),
@@ -4907,6 +4933,50 @@ mod tests {
             ],
             [prefill, call, prefill]
         );
+    }
+
+    /// A template may leave the last assistant message open for the reply to go on from. The
+    /// text a client gets of it, and what a grammar is advanced over, is the message's, though
+    /// it spells tokens that end a message.
+    #[test]
+    fn a_reply_that_goes_on_from_the_last_message_has_its_text() {
+        const OPEN_BLOCK: &str = "{% for m in messages %}{% if m.role == 'assistant' %}<|message_model|>{% else %}<|message_user|>{% endif %}<|content_text|>{{ m.content }}{% if not loop.last %}<|end_message|>{% endif %}{% endfor %}{% if false %}<|content_image|>{% endif %}";
+        const GOES_ON: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}{% if not loop.last %}<|end|>{% endif %}{% endfor %}{% if false %}<|call|><|return|>{% endif %}";
+        let begun = "{\"note\":\"<|end|>\",\"capital\":\"Ro";
+        let request = |extra: serde_json::Value| {
+            let mut request = extra;
+            request["messages"] = serde_json::json!([
+                { "role": "user", "content": "What is the capital of Italy?" },
+                { "role": "assistant", "content": begun },
+            ]);
+            request
+        };
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({ "response_format": { "type": "json_object" } }),
+        ] {
+            let (_llama, _, _, mut out, rx) =
+                harmony_job(GOES_ON.to_string(), request(extra.clone()));
+            out.begin(true);
+            let finish = generate_harmony(&mut out, "me\"}<|return|>")
+                .0
+                .expect("the reply ends at `<|return|>`");
+            out.finish(finish, 1).expect("the reply is read");
+            assert_eq!(joined(sent(rx)), [format!("c:{begun}me\"}}")], "{extra}");
+        }
+
+        // Inkling's reader has its own.
+        let begun = "a <|end_message|> b";
+        let request = serde_json::json!({ "messages": [
+            { "role": "user", "content": "What is the capital of Italy?" },
+            { "role": "assistant", "content": begun },
+        ] });
+        let (_llama, _, _, mut out, rx) = inkling_job(OPEN_BLOCK, request).expect("it is queued");
+        out.begin(true);
+        let finish = generate_inkling(&mut out, "!<|end_message|><|content_model_end_sampling|>").0;
+        out.finish(finish.expect("the reply ends"), 1)
+            .expect("the reply is read");
+        assert_eq!(joined(sent(rx)), [format!("c:{begun}!")]);
     }
 
     /// A template may write the reply's role header whatever is asked for and add the rest of
@@ -5845,7 +5915,19 @@ mod tests {
     {
         let (decoder, queued) = DecodeThread::queue_only("inkling");
         let llama = LlamaCpp {
-            markup: ChatMarkup::new(Vec::new(), &[], "").expect("no markup"),
+            markup: chat_markup(
+                template,
+                &[
+                    "<|message_model|>",
+                    "<|content_thinking|>",
+                    "<|content_text|>",
+                    "<|content_invoke_tool_json|>",
+                    "<|content_invoke_tool_text|>",
+                    "<|content_tool_error|>",
+                    "<|end_message|>",
+                    "<|content_model_end_sampling|>",
+                ],
+            ),
             decoder,
             model_name: "inkling".to_string(),
             template: Either::Left(template.to_string()),

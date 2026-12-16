@@ -16,17 +16,22 @@ limitations under the License.
 
 //! A process exits while a request still holds its model.
 
-use std::process::Command;
+use std::time::Duration;
 
 use futures::StreamExt;
 use llms::chat::Chat;
 use serde_json::json;
+use tokio::process::Command;
 
 use crate::content_parts::load;
 use crate::{qwen3_gguf, request};
 
 /// Set in the process that this test starts and watches exit.
 const CHILD: &str = "SPICE_TEST_EXITS_WITH_A_MODEL";
+
+/// How long that process may take: it loads the model and stops, which takes seconds, or more
+/// where the model is still to be downloaded.
+const EXITS_WITHIN: Duration = Duration::from_secs(600);
 
 /// On Apple GPUs ggml aborts a process that exits with a model's memory allocated. The test
 /// runs itself in a second process, because no model loads after `unload_all`.
@@ -37,7 +42,11 @@ async fn a_process_exits_cleanly_while_a_request_holds_its_model() {
         let child = Command::new(std::env::current_exe().expect("this test's binary"))
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
-            .output()
+            .kill_on_drop(true)
+            .output();
+        let child = tokio::time::timeout(EXITS_WITHIN, child)
+            .await
+            .expect("the second process exits")
             .expect("the second process starts");
         let (out, err) = (
             String::from_utf8_lossy(&child.stdout),

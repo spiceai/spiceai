@@ -1117,7 +1117,7 @@ fn start<'m, S: Shared<'m>>(
         &sampling,
         &out.ruled_out(eog),
         n_ctx,
-        out.pending(),
+        &prompt.part(out.pending()),
     );
     let mut picker = match picker {
         Ok(picker) => picker,

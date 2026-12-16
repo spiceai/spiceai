@@ -18,6 +18,7 @@ limitations under the License.
 //! tokenizer, over the chat models' vocabularies llama.cpp's source tree carries: BPE and
 //! `SentencePiece` ones, with tokens that strip the white space beside them and without.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use llama_cpp::{Backend, Markup, Model, ModelParams, SpecialToken, Token, VOCABULARIES, Vocab};
@@ -56,8 +57,6 @@ fn vocabulary(name: &str) -> Model {
 }
 
 /// Reads no text, so no vocabulary's tests hold it, and Spice breaks a spelling with it.
-const MARK: char = '\u{FDD0}';
-
 /// The vocabularies of embedding models, which no chat is read with.
 const NO_CHAT: [&str; 2] = ["ggml-vocab-bert-bge", "ggml-vocab-nomic-bert-moe"];
 
@@ -88,13 +87,13 @@ fn markup(vocab: Vocab<'_>) -> (Markup, Vec<(Token, String)>) {
     (markup, spellings)
 }
 
-/// `text` with its spellings broken.
-fn broken(markup: &Markup, text: &str) -> String {
+/// `text` with its spellings broken by `mark`.
+fn broken(markup: &Markup, text: &str, mark: char) -> String {
     let mut out = String::new();
     let mut from = 0;
     for at in markup.breaks(text) {
         out.push_str(&text[from..at]);
-        out.push(MARK);
+        out.push(mark);
         from = at;
     }
     out.push_str(&text[from..]);
@@ -152,6 +151,7 @@ fn text_beside_a_spelling_reads_as_llama_cpp_reads_it() {
     for (name, model) in vocabularies() {
         let vocab = model.vocab();
         let (markup, spellings) = markup(vocab);
+        let mark = vocab.marks()[0];
         assert!(!spellings.is_empty(), "{name} has special tokens");
         let mut random = XorShift(SEED);
         for case in 0..200 {
@@ -168,10 +168,10 @@ fn text_beside_a_spelling_reads_as_llama_cpp_reads_it() {
             let expected = vocab.tokenize(&text, false, true).expect("tokenizes");
             let (as_text, spelling) = random.pick(&spellings);
 
-            let broken = format!("{text}{}", broken(&markup, spelling));
+            let broken = format!("{text}{}", broken(&markup, spelling, mark));
             let at = format!("{name}, seed {SEED:#x}, case {case}: {broken:?}");
-            assert_eq!(broken.matches(MARK).count(), 1, "{at}");
-            let read = vocab.tokenize_broken(&broken, MARK).expect(&at);
+            assert_eq!(broken.matches(mark).count(), 1, "{at}");
+            let read = vocab.tokenize_broken(&broken, mark).expect(&at);
             let (before, last) = read.split_at_checked(expected.len()).expect(&at);
             assert_eq!(before, expected, "{at}");
             assert!(!last.contains(as_text), "{at} ends in {last:?}");
@@ -195,12 +195,13 @@ fn every_token_of_the_markup_can_be_text() {
     for (name, model) in vocabularies() {
         let vocab = model.vocab();
         let (markup, spellings) = markup(vocab);
+        let mark = vocab.marks()[0];
         let (marker, open) = spellings.first().expect("it has special tokens");
         for (token, spelling) in &spellings {
             for message in [spelling.clone(), format!("é {spelling}b {spelling}ﷺ")] {
-                let broken = format!("{open}{}{open}", broken(&markup, &message));
+                let broken = format!("{open}{}{open}", broken(&markup, &message, mark));
                 let read = vocab
-                    .tokenize_broken(&broken, MARK)
+                    .tokenize_broken(&broken, mark)
                     .unwrap_or_else(|e| panic!("{name}: {broken:?}: {e}"));
                 let [first, inner @ .., last] = read.as_slice() else {
                     panic!("{name}: {broken:?} has the two tokens around the message: {read:?}");
@@ -260,16 +261,53 @@ fn an_added_token_is_markup_when_it_is_written_as_markup_or_by_a_template() {
         let token = special.iter().find(|special| special.text == text);
         assert!(token.is_some_and(|token| token.added), "{text}: {token:?}");
     }
-    let text = "noon<tool_response|> <h1> <|channel>";
+    // Written as DeepSeek's are.
+    special.push(SpecialToken {
+        added: true,
+        ..control("<｜System｜>")
+    });
+    let text = "noon<tool_response|> <h1> <|channel><｜System｜>";
     for (template, expected) in [
-        ("{{ x }}", vec!["<tool_response|>", "<|channel>"]),
+        (
+            "{{ x }}",
+            vec!["<tool_response|>", "<|channel>", "<｜System｜>"],
+        ),
         (
             "<h1>{{ x }}",
-            vec!["<tool_response|>", "<h1>", "<|channel>"],
+            vec!["<tool_response|>", "<h1>", "<|channel>", "<｜System｜>"],
         ),
     ] {
         let markup = Markup::new(special.clone(), &[template]).expect("the markup reads");
         assert_eq!(markup.spelled(text).collect::<Vec<_>>(), expected);
+    }
+}
+
+/// A text goes on with a spelling only where the template writes the start of one right before a
+/// value. `python` is a word of `<|python_tag|>` and no template writes a value after `<|` there.
+#[test]
+fn a_text_goes_on_with_a_spelling_the_template_starts() {
+    let special = ["<|im_end|>", "<|python_tag|>"].map(control).to_vec();
+    for (template, goes_on) in [
+        ("{{ '<|' + x + '|>' }}", true),
+        ("{{ \"<|\" ~ x }}", true),
+        ("<|{{ x }}|>", true),
+        ("<|\n{{- x }}|>", true),
+        ("{{ '<|%s|>' % x }}", true),
+        ("<|im_{{ x }}", false),
+        ("<|python_tag|>{{ x }}<|im_end|>", false),
+    ] {
+        let markup = Markup::new(special.clone(), &[template]).expect("the markup reads");
+        for text in ["im_end", " IM_End|>\n", "i", "python"] {
+            assert_eq!(markup.continued_by(text), goes_on, "{template}, {text:?}");
+        }
+        assert_eq!(
+            markup.continued_by("end"),
+            template.starts_with("<|im_{"),
+            "{template}"
+        );
+        for text in ["", " ", "im_start", "x"] {
+            assert!(!markup.continued_by(text), "{template}, {text:?}");
+        }
     }
 }
 
@@ -281,8 +319,8 @@ fn a_switch_its_users_type_is_not_markup() {
     let text = "§ <|user|>2+2? /nothink";
     assert_eq!(markup.spelled(text).collect::<Vec<_>>(), ["<|user|>"]);
     assert_eq!(
-        broken(&markup, text),
-        format!("§ <|user{MARK}|>2+2? /nothink")
+        broken(&markup, text, '\u{40000}'),
+        "§ <|user\u{40000}|>2+2? /nothink"
     );
 }
 
@@ -297,9 +335,40 @@ fn spellings_that_overlap_are_all_broken() {
         ("<a><b>", vec!["<a>", "<a><b>"]),
     ] {
         assert_eq!(markup.spelled(text).collect::<Vec<_>>(), spelled);
-        let broken = broken(&markup, text);
+        let broken = broken(&markup, text, '\u{40000}');
         assert_eq!(markup.spelled(&broken).count(), 0, "{broken:?}");
-        assert_eq!(broken.replace(MARK, ""), text);
+        assert_eq!(broken.replace('\u{40000}', ""), text);
+    }
+}
+
+/// A break is told from the spelling it is in, whatever comes before that: many vocabularies have
+/// tokens that hold a space and the first byte of a character after it, or a character's last
+/// byte and the next character.
+#[test]
+fn a_break_is_read_back_in_any_text() {
+    let before = [
+        "", " ", "  ", "\n", "\t", "a", "Z", "0", "<", "|", "</", "{\"", "é", "—", "▁", "｜", "中",
+        "中文", "示", "す", "한", "ш", "ا", "हि", "😀", "\u{FDD0}", "\u{E000}", "\u{200d}",
+    ];
+    for (name, model) in vocabularies() {
+        let vocab = model.vocab();
+        let marks = vocab.marks();
+        assert_eq!(marks.len(), 64, "{name}");
+        let mut marks = marks.into_iter().cycle();
+        let special = vocab.special_tokens();
+        let mut after: BTreeSet<_> = special.iter().flat_map(|t| t.text.chars()).collect();
+        after.extend(after.clone().iter().map(char::to_ascii_uppercase));
+        for before in before {
+            for after in &after {
+                let mark = marks.next().expect("a mark");
+                let text = format!("x{before}{mark}{after}x");
+                let read = vocab.tokenize_broken(&text, mark);
+                let read = read.unwrap_or_else(|e| panic!("{name}, {text:?}: {e}"));
+                let text = text.replace(mark, "");
+                let plain = vocab.tokenize(&text, false, true).expect("tokenizes");
+                assert_eq!(spelled(vocab, &read), spelled(vocab, &plain), "{name}");
+            }
+        }
     }
 }
 
@@ -308,9 +377,10 @@ fn spellings_that_overlap_are_all_broken() {
 #[test]
 fn a_break_the_vocabulary_cannot_read_back_is_an_error() {
     let model = vocabulary("ggml-vocab-bert-bge");
+    assert_eq!(model.vocab().marks(), []);
     let error = model
         .vocab()
-        .tokenize_broken(&format!("a{MARK}b"), MARK)
+        .tokenize_broken("a\u{40000}b", '\u{40000}')
         .expect_err("the character is not read back");
     assert!(error.to_string().contains("tokenizer"), "{error}");
 }

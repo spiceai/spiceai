@@ -22,7 +22,7 @@ limitations under the License.
 //! ([`Markup::breaks`]), llama.cpp splits the whole text by its own rules, and the tokens of
 //! that character are left out of what it gives ([`Vocab::tokenize_broken`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use aho_corasick::AhoCorasick;
@@ -57,10 +57,10 @@ impl SpecialToken {
         // Some vocabularies hold HTML tags and runs of white space as added tokens, which text
         // is meant to be read as. One is markup when a template writes it, or it is written as
         // the rest of a format's is: gpt-oss's template never writes its `<|constrain|>`.
-        !self.added
-            || text.starts_with("<|")
-            || text.ends_with("|>")
-            || templates.iter().any(|template| template.contains(text))
+        // DeepSeek writes its bars as `｜`.
+        let written_as_markup =
+            text.starts_with("<|") || text.ends_with("|>") || text.starts_with("<｜");
+        !self.added || written_as_markup || templates.iter().any(|template| template.contains(text))
     }
 }
 
@@ -68,18 +68,39 @@ impl SpecialToken {
 /// its templates write or that are written as markup is.
 #[derive(Debug, Clone)]
 pub struct Markup {
-    tokens: Vec<SpecialToken>,
+    tokens: Vec<Spelling>,
     /// Finds every spelling of `tokens` in a text, by its position.
     find: AhoCorasick,
     /// The characters that a spelling starts with.
     starts: BTreeSet<char>,
 }
 
+#[derive(Debug, Clone)]
+struct Spelling {
+    token: SpecialToken,
+    /// Where in the token's text a template ends a text of its own that starts it, to go on with
+    /// a value.
+    joints: Vec<usize>,
+}
+
 impl Markup {
     /// The markup among `special`, for chats rendered with `templates`.
     pub fn new(special: Vec<SpecialToken>, templates: &[&str]) -> Result<Self> {
-        let is_markup = |special: &SpecialToken| special.is_markup(templates);
-        Self::of(special.into_iter().filter(is_markup).collect())
+        let longest = special.iter().map(|token| token.text.len()).max();
+        let before_values = before_values(templates, longest.unwrap_or_default());
+        let spelling = |token: SpecialToken| Spelling {
+            joints: token
+                .text
+                .char_indices()
+                .map(|(at, _)| at)
+                .filter(|at| before_values.contains(&token.text[..*at]))
+                .collect(),
+            token,
+        };
+        let markup = special
+            .into_iter()
+            .filter(|token| token.is_markup(templates));
+        Self::of(markup.map(spelling).collect())
     }
 
     /// The part of this markup that `keep` returns true for.
@@ -87,19 +108,19 @@ impl Markup {
         Self::of(
             self.tokens
                 .iter()
-                .filter(|token| keep(token))
+                .filter(|spelling| keep(&spelling.token))
                 .cloned()
                 .collect(),
         )
     }
 
-    fn of(tokens: Vec<SpecialToken>) -> Result<Self> {
-        let find = AhoCorasick::new(tokens.iter().map(|token| &token.text));
+    fn of(tokens: Vec<Spelling>) -> Result<Self> {
+        let find = AhoCorasick::new(tokens.iter().map(|spelling| &spelling.token.text));
         Ok(Self {
             find: find.context(SpecialTokensSnafu)?,
             starts: tokens
                 .iter()
-                .filter_map(|t| t.text.chars().next())
+                .filter_map(|spelling| spelling.token.text.chars().next())
                 .collect(),
             tokens,
         })
@@ -123,20 +144,19 @@ impl Markup {
         self.starts.contains(&c)
     }
 
-    /// Whether `text`, written right after other text, can be a part of a spelling that the
-    /// other text starts, without the white space around it and in capitals or not.
+    /// Whether `text` can be a part of a spelling that a template starts right before it, without
+    /// the white space around it and in capitals or not.
     #[must_use]
     pub fn continued_by(&self, text: &str) -> bool {
         let text = text.trim().as_bytes();
-        let same = |rest: &[u8]| {
-            let len = rest.len().min(text.len());
-            rest[..len].eq_ignore_ascii_case(&text[..len])
+        let goes_on = |spelling: &Spelling| {
+            spelling.joints.iter().any(|joint| {
+                let rest = &spelling.token.text.as_bytes()[*joint..];
+                let len = rest.len().min(text.len());
+                rest[..len].eq_ignore_ascii_case(&text[..len])
+            })
         };
-        let within = |spelling: &str| {
-            let mut rests = spelling.char_indices().skip(1);
-            rests.any(|(at, _)| same(&spelling.as_bytes()[at..]))
-        };
-        !text.is_empty() && self.tokens.iter().any(|token| within(&token.text))
+        !text.is_empty() && self.tokens.iter().any(goes_on)
     }
 
     /// Where to break `text`, in order, so that it spells none of the markup.
@@ -151,6 +171,27 @@ impl Markup {
         }
         breaks.into_iter().collect()
     }
+}
+
+/// The texts, of up to `longest` bytes, that `templates` write right before a value: each ends
+/// where a quote ends a string, as `<` does in `'<' + name + '>'`, before a `%` or `{` of a string
+/// that is formatted, or before a `{{`, whose `-` takes out the white space before it.
+fn before_values<'t>(templates: &[&'t str], longest: usize) -> HashSet<&'t str> {
+    let mut texts = HashSet::new();
+    for template in templates {
+        for (at, c) in template.char_indices() {
+            if !matches!(c, '\'' | '"' | '%' | '{') {
+                continue;
+            }
+            let written = &template[..at];
+            for written in [written, written.trim_end()] {
+                let starts = written.char_indices().rev().map(|(start, _)| start);
+                let starts = starts.take_while(|start| written.len() - start <= longest);
+                texts.extend(starts.map(|start| &written[start..]));
+            }
+        }
+    }
+    texts
 }
 
 /// Where to break a token's spelling so that its halves split into the tokens the whole would
@@ -189,6 +230,50 @@ impl Vocab<'_> {
                     ends: self.is_eog(token),
                 })
             })
+            .collect()
+    }
+
+    /// Up to 64 characters that can break a special token's spelling
+    /// ([`Vocab::tokenize_broken`]): the vocabulary reads each byte of them, and none of its
+    /// tokens holds a part of one beside the text it breaks. They are of planes to which Unicode
+    /// assigns no character, so a vocabulary has no token for more of them than a byte. It can
+    /// have one for their last byte and what comes next, as Qwen's has for a character's last
+    /// byte and the `示` after it.
+    #[must_use]
+    pub fn marks(&self) -> Vec<char> {
+        const MOST: usize = 64;
+        let pieces = (0..self.n_tokens()).map(|token| self.token_to_piece(Token(token), true));
+        let pieces: Vec<_> = pieces.filter(|piece| !piece.is_ascii()).collect();
+        let reads = |byte: u8| pieces.iter().any(|piece| *piece == [byte]);
+        // A spelling goes on after its break, as itself or in the other case.
+        let special = self.special_tokens();
+        let after: HashSet<char> = special
+            .iter()
+            .flat_map(|token| token.text.chars())
+            .flat_map(|c| [c, c.to_ascii_lowercase(), c.to_ascii_uppercase()])
+            .collect();
+        let after: Vec<String> = after.into_iter().map(String::from).collect();
+        let pieces: Vec<_> = pieces
+            .iter()
+            .filter(|piece| piece.len() > 1)
+            .filter(|piece| piece[0] & 0xC0 == 0x80 || piece.iter().any(|b| LEADS.contains(b)))
+            .collect();
+        let parted = |mark: &[u8]| !pieces.iter().any(|piece| straddles(piece, mark, &after));
+        let read: Vec<u8> = (0x80..=0xBF).filter(|byte| reads(*byte)).collect();
+        // The last byte decides most often, so the ones that never can are left out first.
+        let last: Vec<u8> = read
+            .iter()
+            .copied()
+            .filter(|byte| parted(&[*byte]))
+            .collect();
+        let leads = LEADS.into_iter().filter(|lead| reads(*lead));
+        leads
+            .flat_map(|lead| read.iter().map(move |second| [lead, *second]))
+            .flat_map(|[lead, second]| read.iter().map(move |third| [lead, second, *third]))
+            .flat_map(|[lead, second, third]| last.iter().map(move |l| [lead, second, third, *l]))
+            .filter(|mark| parted(mark))
+            .filter_map(|mark| std::str::from_utf8(&mark).ok()?.chars().next())
+            .take(MOST)
             .collect()
     }
 
@@ -232,4 +317,19 @@ impl Vocab<'_> {
         ensure!(left_out == text.matches(mark).count(), BrokenSpellingSnafu);
         Ok(kept)
     }
+}
+
+/// The first bytes of the characters from U+40000 to U+BFFFF, which Unicode does not assign.
+const LEADS: [u8; 2] = [0xF1, 0xF2];
+
+/// Whether `piece` holds the end of some text and the start of `mark`, or the end of `mark` and
+/// the start of one of the characters `after`.
+fn straddles(piece: &[u8], mark: &[u8], after: &[String]) -> bool {
+    let agree = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a == b);
+    let starts_before = (1..piece.len()).any(|at| agree(&piece[at..], mark));
+    let ends_after = (0..mark.len()).any(|at| {
+        let rest = piece.strip_prefix(&mark[at..]).unwrap_or_default();
+        !rest.is_empty() && after.iter().any(|c| agree(rest, c.as_bytes()))
+    });
+    starts_before || ends_after
 }

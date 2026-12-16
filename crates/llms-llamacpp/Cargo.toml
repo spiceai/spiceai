@@ -34,7 +34,7 @@ uuid = { workspace = true, features = ["v4"] }
 tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["resource"] }

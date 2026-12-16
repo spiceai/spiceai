@@ -439,9 +439,10 @@ fn declare_vortex_parallelism() {
 }
 
 /// Frees the models the runtime's own engines still hold, for a process about to exit: ggml
-/// aborts one that exits with memory allocated on an Apple GPU.
+/// aborts one that exits with memory allocated on an Apple GPU. Elsewhere the operating system
+/// frees them, and the process does not wait for a load that cannot be stopped.
 pub fn unload_models() {
-    #[cfg(feature = "llamacpp")]
+    #[cfg(all(feature = "llamacpp", target_os = "macos"))]
     llms_llamacpp::unload_all();
 }
 
