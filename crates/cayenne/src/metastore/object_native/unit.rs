@@ -291,6 +291,7 @@ impl Units {
             held: tokio::sync::Mutex::new(Held::default()),
             holder: Mutex::new(None),
             handled_request: Mutex::new(None),
+            own_requests: Mutex::new(BTreeSet::new()),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
             deadline: Mutex::new(None),
@@ -490,6 +491,7 @@ impl Units {
         self.closing.store(true, Ordering::Release);
         let units = self.live_units();
         futures::future::join_all(units.iter().map(|unit| unit.hand_over(None))).await;
+        futures::future::join_all(units.iter().map(|unit| unit.withdraw_own_requests())).await;
         let requested = self.requested.lock().take();
         if let Some(request) = requested
             && let Err(error) = self.store.delete(&request).await
@@ -642,6 +644,47 @@ fn request_path(lease: &Path) -> Path {
     Path::from_iter(parts).join(format!("{file}-request.json"))
 }
 
+/// The handoff requests one wait writes ([`UnitLease::request_handoff`]):
+/// dropping it withdraws every one of them that may still be stored, also when
+/// the wait is cancelled, even mid-write, so no later holder hands the lease to
+/// an instance that no longer asks for it. A graceful shutdown withdraws them
+/// too, and retries a withdrawal that failed ([`Units::release_all`]).
+pub(super) struct HandoffRequested {
+    unit: Arc<UnitLease>,
+    ids: Vec<String>,
+}
+
+impl HandoffRequested {
+    pub(super) fn new(unit: Arc<UnitLease>) -> Self {
+        Self {
+            unit,
+            ids: Vec::new(),
+        }
+    }
+
+    /// Ask for the lease again, as a new request.
+    pub(super) async fn request(&mut self) {
+        // Recorded before the write, which a cancellation may interrupt.
+        let id = uuid::Uuid::now_v7().to_string();
+        self.ids.push(id.clone());
+        self.unit.request_handoff(&id).await;
+    }
+}
+
+impl Drop for HandoffRequested {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.ids);
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let unit = Arc::clone(&self.unit);
+        runtime.spawn(async move { unit.withdraw_requests(&ids).await });
+    }
+}
+
 /// The lease this process holds on a unit.
 #[derive(Default)]
 struct Held {
@@ -701,6 +744,9 @@ pub(super) struct UnitLease {
     /// The version of the last handoff request this process read, whether it
     /// answered it or ignored it.
     handled_request: Mutex<Option<UpdateVersion>>,
+    /// The ids of the requests for this lease that this instance wrote and
+    /// may still have stored ([`HandoffRequested`]).
+    own_requests: Mutex<BTreeSet<String>>,
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
@@ -1149,6 +1195,29 @@ impl UnitLease {
         }
         domain.hand_over(None).await;
         self.release_member_lease(prefix.as_ref()).await;
+    }
+
+    /// Stop counting `domain`, the log at `prefix`, as a member: a create that
+    /// did not register its dataset leaves that log unnamed. Its lease is
+    /// handed back, the unit's own for a dataset's own unit, and the member's
+    /// own for a shared consumer's, and no renewal writes it again, so the
+    /// folder ages and a later open reclaims it.
+    pub(super) async fn forget_member(&self, domain: &Arc<Domain>, prefix: &Path) {
+        let mut held = self.held.lock().await;
+        let key = prefix.to_string();
+        self.prefixes.lock().remove(&key);
+        if self.shared {
+            self.release_member_lease(&key).await;
+            self.member_leases.lock().remove(&key);
+        } else {
+            // A dataset's own unit has no other member.
+            self.hand_over_held(&mut held, None).await;
+        }
+        self.members.lock().retain(|member| {
+            member
+                .upgrade()
+                .is_some_and(|member| !Arc::ptr_eq(&member, domain))
+        });
     }
 
     /// Hand back the own lease of the member log at `prefix`.
@@ -1726,6 +1795,98 @@ impl UnitLease {
         self.hand_over_held(&mut held, to).await;
     }
 
+    /// The instance that holds the lease as last read, unless that is this one.
+    pub(super) fn holder_elsewhere(&self) -> Option<Arc<str>> {
+        self.other_holder()
+    }
+
+    /// Ask the instance that holds the lease to hand it to this instance, which
+    /// it does at its next renewal, at a commit boundary ([`Self::keep`]), as
+    /// request `id`. The id is recorded before the request is written, and
+    /// kept until a withdrawal finds the request gone or deletes it
+    /// ([`Self::withdraw_requests`]), so a request whose write failed, was
+    /// cancelled, or has an unknown outcome is still withdrawn.
+    ///
+    /// The request names the holder as last read, and only that holder answers
+    /// it. When the lease names no other instance, nothing is asked: a vacant
+    /// lease is taken at this instance's next renewal.
+    pub(super) async fn request_handoff(&self, id: &str) {
+        let Some(holder) = self.other_holder() else {
+            return;
+        };
+        let request = HandoffRequest {
+            requester: self.identity().to_string(),
+            holder: holder.to_string(),
+            request_id: id.to_string(),
+        };
+        self.own_requests.lock().insert(id.to_string());
+        match serde_json::to_vec(&request) {
+            Ok(body) => {
+                if let Err(error) = self.store.put(&self.request, PutPayload::from(body)).await {
+                    tracing::debug!(
+                        "Failed to ask for the writer lease at {}: {error}",
+                        self.path
+                    );
+                }
+            }
+            Err(error) => tracing::debug!("Failed to serialize a handoff request: {error}"),
+        }
+    }
+
+    /// Withdraw whichever of the requests `ids` is stored, and leave any other
+    /// request, another instance's or a later one of this instance's: a request
+    /// left behind would hand the lease to this instance whenever its next
+    /// holder renews. The ids stay recorded until the read finds none of them
+    /// stored or the delete lands, so a graceful shutdown retries a withdrawal
+    /// that failed ([`Units::release_all`]).
+    ///
+    /// The read and the delete are two requests, so another request written
+    /// between them is deleted too, and its requester asks again a lease
+    /// duration later. A request of `ids` whose write lands after the read is
+    /// left; the holder then hands the lease to this instance once, and if
+    /// this instance does not take it, the lease lapses a lease duration
+    /// later, as when an instance stops without withdrawing its request.
+    pub(super) async fn withdraw_requests(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let stored = match self.store.get(&self.request).await {
+            Ok(found) => match found.bytes().await {
+                Ok(bytes) => serde_json::from_slice::<HandoffRequest>(&bytes).ok(),
+                Err(error) => {
+                    tracing::debug!("Failed to read handoff request {}: {error}", self.request);
+                    return;
+                }
+            },
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(error) => {
+                tracing::debug!("Failed to read handoff request {}: {error}", self.request);
+                return;
+            }
+        };
+        let ours = stored.is_some_and(|request| {
+            request.requester == self.identity() && ids.contains(&request.request_id)
+        });
+        if ours && let Err(error) = self.store.delete(&self.request).await {
+            tracing::debug!(
+                "Failed to withdraw handoff request {}: {error}",
+                self.request
+            );
+            return;
+        }
+        let mut own = self.own_requests.lock();
+        for id in ids {
+            own.remove(id);
+        }
+    }
+
+    /// Withdraw every request this instance may still have stored: at a
+    /// graceful shutdown, so no holder hands the lease to a stopped instance.
+    async fn withdraw_own_requests(&self) {
+        let ids: Vec<String> = self.own_requests.lock().iter().cloned().collect();
+        self.withdraw_requests(&ids).await;
+    }
+
     /// Whether a member's copy was refused this instance
     /// ([`Domain::decline_lease`]): it then writes no member of the unit.
     pub(super) fn declined(&self) -> bool {
@@ -2083,6 +2244,316 @@ mod tests {
                 "the unit was not handed to the instance that asked for it"
             );
             let _ = (holder_units, asker_units);
+        }
+
+        /// The object's version, or `None` when it does not exist.
+        async fn version(store: &Arc<dyn ObjectStore>, path: &Path) -> Option<String> {
+            match store.head(path).await {
+                Ok(meta) => Some(meta.e_tag.expect("the store tags each version")),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(error) => panic!("read {path}: {error}"),
+            }
+        }
+
+        /// A log a create left unnamed, after losing the race to register its
+        /// dataset, is forgotten by its shared unit: its own lease is handed
+        /// back once and never renewed again, so its folder ages and a later
+        /// open reclaims it, while the unit's members are still renewed.
+        #[tokio::test]
+        async fn a_forgotten_member_is_no_longer_renewed() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["a", "b"]),
+            );
+            let a = open(&store, &units, "w", "a", true).await;
+            let _b = open(&store, &units, "w", "b", true).await;
+            let orphan = Arc::new(
+                Domain::create_with_config(
+                    Arc::clone(&store),
+                    Path::from("b-unnamed"),
+                    config("w"),
+                    true,
+                    None,
+                    "b",
+                    Some(&units),
+                )
+                .await
+                .expect("create the unnamed log"),
+            );
+            orphan.join_unit().await;
+            keep(&a).await;
+            let unnamed = Path::from("b-unnamed").join("leases").join("writer.json");
+            let member = Path::from("b").join("leases").join("writer.json");
+            let held = version(&store, &unnamed).await;
+            assert!(held.is_some(), "the unit holds the unnamed log's own lease");
+
+            let unit = a.unit.as_ref().expect("a leased log has a unit");
+            unit.forget_member(&orphan, &Path::from("b-unnamed")).await;
+            drop(orphan);
+            let released = version(&store, &unnamed).await;
+            assert_ne!(released, held, "the unnamed log's lease is handed back");
+            let renewed = version(&store, &member).await;
+            for _ in 0..3 {
+                keep(&a).await;
+            }
+            assert_eq!(
+                version(&store, &unnamed).await,
+                released,
+                "no renewal writes the unnamed log's lease"
+            );
+            assert_ne!(
+                version(&store, &member).await,
+                renewed,
+                "the unit still renews its members' leases"
+            );
+        }
+
+        /// A log a create left unnamed whose dataset has a unit of its own:
+        /// forgetting it hands that unit's lease back, and the unit no longer
+        /// counts it as a member.
+        #[tokio::test]
+        async fn a_forgotten_log_of_its_own_unit_hands_its_lease_back() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(&store, "w", WriteUnits::default());
+            let orphan = Arc::new(
+                Domain::create_with_config(
+                    Arc::clone(&store),
+                    Path::from("c-unnamed"),
+                    config("w"),
+                    true,
+                    None,
+                    "c",
+                    Some(&units),
+                )
+                .await
+                .expect("create the unnamed log"),
+            );
+            orphan.join_unit().await;
+            let lease = Path::from("c-unnamed").join("leases").join("writer.json");
+            let record = |bytes: &[u8]| {
+                object_store_occ::lease::LeaseRecord::parse(bytes).expect("a lease record")
+            };
+            let held = record(
+                &store
+                    .get(&lease)
+                    .await
+                    .expect("the lease is stored")
+                    .bytes()
+                    .await
+                    .expect("read the lease"),
+            );
+            assert_eq!(held.holder_identity, "w");
+            assert_ne!(held.lease_duration_ms, 0);
+            let unit =
+                std::sync::Arc::clone(orphan.unit.as_ref().expect("a leased log has a unit"));
+            unit.forget_member(&orphan, &Path::from("c-unnamed")).await;
+            let released = record(
+                &store
+                    .get(&lease)
+                    .await
+                    .expect("the lease is stored")
+                    .bytes()
+                    .await
+                    .expect("read the lease"),
+            );
+            assert_eq!(released.lease_duration_ms, 0, "the lease is handed back");
+            assert!(unit.members().is_empty(), "the unit counts no member");
+        }
+
+        /// Dataset `a`, opened by instance `r` as a replica of instance `w`,
+        /// which took its lease and stopped without handing it back: `r`'s
+        /// requests name `w`, and nothing answers them.
+        async fn standby_of_a_stopped_writer(
+            store: &Arc<dyn ObjectStore>,
+            r_units: &Arc<Units>,
+        ) -> Arc<Domain> {
+            let w_units = units(store, "w", WriteUnits::default());
+            let w = open(store, &w_units, "w", "a", true).await;
+            let a = open(store, r_units, "r", "a", false).await;
+            let unit = a.unit.as_ref().expect("a leased log has a unit");
+            assert_eq!(
+                unit.holder_elsewhere().as_deref(),
+                Some("w"),
+                "r reads w holding the lease"
+            );
+            drop((w, w_units));
+            a
+        }
+
+        /// The stored request of `unit`, or `None` when there is none.
+        async fn stored_request(
+            store: &Arc<dyn ObjectStore>,
+            unit: &super::super::UnitLease,
+        ) -> Option<HandoffRequest> {
+            match store.get(&unit.request).await {
+                Ok(found) => Some(
+                    serde_json::from_slice(&found.bytes().await.expect("read the request"))
+                        .expect("parse the request"),
+                ),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(error) => panic!("read the request: {error}"),
+            }
+        }
+
+        /// Withdrawing a request removes only that request: a later request
+        /// of the same instance, which a delayed withdrawal finds in its place,
+        /// stays.
+        #[tokio::test]
+        async fn a_withdrawal_removes_only_its_own_request() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(&store, "r", WriteUnits::default());
+            let a = standby_of_a_stopped_writer(&store, &units).await;
+            let unit = a.unit.as_ref().expect("a leased log has a unit");
+            unit.request_handoff("first").await;
+            unit.request_handoff("second").await;
+            unit.withdraw_requests(&["first".to_string()]).await;
+            assert_eq!(
+                stored_request(&store, unit)
+                    .await
+                    .map(|request| request.request_id),
+                Some("second".to_string())
+            );
+            unit.withdraw_requests(&["second".to_string()]).await;
+            assert_eq!(
+                stored_request(&store, unit)
+                    .await
+                    .map(|request| request.request_id),
+                None
+            );
+        }
+
+        /// A graceful shutdown withdraws the request the instance still waits
+        /// on, so no holder hands its lease to the stopped instance.
+        #[tokio::test]
+        async fn a_graceful_shutdown_withdraws_a_pending_request() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(&store, "r", WriteUnits::default());
+            let a = standby_of_a_stopped_writer(&store, &units).await;
+            let unit = a.unit.as_ref().expect("a leased log has a unit");
+            unit.request_handoff("pending").await;
+            assert!(stored_request(&store, unit).await.is_some());
+            units.release_all().await;
+            assert_eq!(
+                stored_request(&store, unit)
+                    .await
+                    .map(|request| request.request_id),
+                None
+            );
+        }
+
+        /// A wait whose later request failed to be written still withdraws the
+        /// earlier request it left stored.
+        #[tokio::test]
+        async fn a_wait_whose_refresh_failed_withdraws_its_earlier_request() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(&store, "r", WriteUnits::default());
+            let a = standby_of_a_stopped_writer(&store, &units).await;
+            let unit = Arc::clone(a.unit.as_ref().expect("a leased log has a unit"));
+            let mut requested = super::super::HandoffRequested::new(Arc::clone(&unit));
+            requested.request().await;
+            let first = stored_request(&objects, &unit)
+                .await
+                .expect("the first request is stored")
+                .request_id;
+            let request = unit.request.clone();
+            faults.arm(Op::Put, move |path| path == &request, Fault::Fail);
+            requested.request().await;
+            faults.clear_rules();
+            assert_eq!(
+                stored_request(&objects, &unit)
+                    .await
+                    .map(|request| request.request_id),
+                Some(first),
+                "the failed request left the first one stored"
+            );
+            drop(requested);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while stored_request(&objects, &unit).await.is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the first request is withdrawn"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        /// A withdrawal that could not read the request is retried by a
+        /// graceful shutdown.
+        #[tokio::test]
+        async fn a_graceful_shutdown_retries_a_withdrawal_that_failed() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(&store, "r", WriteUnits::default());
+            let a = standby_of_a_stopped_writer(&store, &units).await;
+            let unit = a.unit.as_ref().expect("a leased log has a unit");
+            unit.request_handoff("pending").await;
+            let request = unit.request.clone();
+            faults.arm(Op::Get, move |path| path == &request, Fault::Fail);
+            unit.withdraw_requests(&["pending".to_string()]).await;
+            faults.clear_rules();
+            assert!(
+                stored_request(&objects, unit).await.is_some(),
+                "the failed withdrawal left the request"
+            );
+            units.release_all().await;
+            assert_eq!(
+                stored_request(&objects, unit)
+                    .await
+                    .map(|request| request.request_id),
+                None
+            );
+        }
+
+        /// A wait cancelled while its request's write is in flight, after the
+        /// request reached storage, still withdraws it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_wait_cancelled_mid_request_withdraws_it() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(&store, "r", WriteUnits::default());
+            let a = standby_of_a_stopped_writer(&store, &units).await;
+            let unit = Arc::clone(a.unit.as_ref().expect("a leased log has a unit"));
+            let request = unit.request.clone();
+            faults.arm(Op::Put, move |path| path == &request, Fault::Hold);
+            let wait = tokio::spawn({
+                let unit = Arc::clone(&unit);
+                async move {
+                    let mut requested = super::super::HandoffRequested::new(unit);
+                    requested.request().await;
+                    std::future::pending::<()>().await;
+                }
+            });
+            let held = tokio::time::timeout(LEASE, faults.wait_held(None))
+                .await
+                .expect("the request is written");
+            faults.clear_rules();
+            faults
+                .deliver(held)
+                .await
+                .expect("the request reaches storage");
+            assert!(stored_request(&objects, &unit).await.is_some());
+            wait.abort();
+            let _ = wait.await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while stored_request(&objects, &unit).await.is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the cancelled wait's request is withdrawn"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         }
 
         /// An instance that asks for a unit from a holder it read before

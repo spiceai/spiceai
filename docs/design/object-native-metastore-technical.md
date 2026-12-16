@@ -477,6 +477,59 @@ source follows three rules:
   redelivers undeleted messages, so the new holder skips files the log already
   records.
 
+The name registry is a unit of its own, never balanced, and only its holder
+registers a dataset. Instances started together with one Spicepod all load
+each dataset, and the holder creates it. So an instance that loads a dataset
+the registry does not name waits while the registry still gains datasets, and
+one renewal period after the last one, for up to four lease durations. When the
+registry stays the same that long, or keeps changing longer, the holder may not
+load the dataset at all. That happens in a rolling
+update that adds a dataset, while the holder still runs the previous Spicepod.
+So the instance asks for the registry with a handoff request, repeated each
+lease duration, naming the holder it last read. The holder hands the registry
+over at its next renewal, at a commit boundary; a request naming a holder that
+has since handed it on is ignored, and the next one names the new holder. The instance then opens every dataset registered meanwhile
+and creates the dataset under its own lease. After four lease durations without
+the dataset, the registry, or a dataset newly registered within the first four,
+the load fails with an error that names the holder.
+
+Each request has its own id. When the instance stops waiting, also when the
+wait is cancelled, it withdraws every request it wrote that may still be
+stored, and a graceful shutdown retries a withdrawal that failed. So no holder
+later hands the registry to an instance that no longer asks for it, with two
+exceptions. A request another instance writes between the withdrawal's read
+and its delete is deleted too, and its requester asks again a lease duration
+later. A request whose write lands after the withdrawal's read is left, as is
+the request of an instance that stops without a graceful shutdown. A holder
+that reads such a request hands the registry to that instance, and when it
+does not take it, the registry's lease lapses a lease duration later. Only the
+holder a request names answers it, and it deletes the request it answered.
+Each failed delete can cost one more lease duration.
+Balancing requests have the same bound.
+
+A create's registration commits only while the registry still names no folder
+for the dataset, and holds exactly the bookkeeping the create moved into its
+log. Both are checked against the state the commit applies to. A create on an
+instance that no longer holds the registry is fenced by the registry head's
+generation, and the instance starts the create again in a new folder, since the
+log it created keeps its own, waiting for the dataset or the registry. A create
+that began before the registry changed writer can also resume after its instance
+holds the registry again. It then finds the dataset registered and opens that
+copy, as a create that loses the race does. Either way, and whenever the create
+fails after creating its log, that log stays unnamed: its write unit stops
+counting it and hands its lease back, so the folder ages, and a later open
+reclaims it. The `registry-create` run moves the registry between two instances,
+up to three times, while either creates the dataset, in a rolling update and
+with one Spicepod on both. A registered folder is never replaced, and every
+serving instance reads it. Its control `registry-create-unconditional` registers
+without the check and replaces the folder the other instance registered (model:
+`registry-create`, `registry-create-unconditional`; the handoff itself:
+`standby-handoff`, `standby-handoff-three`). The integration test
+`a_create_resumed_after_the_registry_moved_away_and_back_opens_the_registered_copy`
+replays that schedule through the catalog, and
+`a_create_fenced_by_a_registry_handoff_starts_again_in_a_new_folder` the one
+where the other instance does not load the dataset.
+
 A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
 and rebuilds derived sidecar indexes, such as full-text search, from the
