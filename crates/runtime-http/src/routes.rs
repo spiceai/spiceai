@@ -464,6 +464,13 @@ pub(crate) fn routes(
         .route("/v1/datasets", get(v1::datasets::get))
         .route("/v1/spicepods", get(v1::spicepods::get))
         .merge(write_router);
+    if runtime::staged_ingest::test_hook_enabled() {
+        authenticated_router = authenticated_router.route(
+            runtime::staged_ingest::TEST_HOOK_PATH,
+            post(runtime::staged_ingest::test_hook)
+                .route_layer(middleware::from_fn(v1::require_write_access)),
+        );
+    }
 
     let iceberg_router = Router::new()
         .route("/v1/config", get(v1::iceberg::get_config))

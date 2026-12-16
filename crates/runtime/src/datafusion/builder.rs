@@ -1209,6 +1209,9 @@ impl DataFusionBuilder {
             query_cancel_registry: Arc::new(super::query::registry::QueryCancelRegistry::new()),
             plan_capture: OnceLock::new(),
             drasi_forwarders: OnceLock::new(),
+            staged_commit_admission: Arc::new(tokio::sync::Semaphore::new(
+                crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS,
+            )),
             write_stats_notify: tokio::sync::Notify::new(),
             accelerated_tables: TokioRwLock::new(HashSet::new()),
             snapshot_notifications: Arc::new(
