@@ -37,8 +37,8 @@ use super::{
 };
 use crate::component::dataset::DatasetSpec;
 use crate::otlp_datasets::{
-    LoadedStore, OTLP_CONNECTOR, StoreAcceleration, StoreKind, otlp_store_columns, signal_of_from,
-    unknown_signal_message,
+    LoadedStore, OTLP_CONNECTOR, StoreAcceleration, StoreKind, embedded_column, otlp_store_columns,
+    signal_of_from, unknown_signal_message,
 };
 
 /// Connector name for `from: otlp:<signal>`.
@@ -66,6 +66,7 @@ fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
         signal,
         StoreAcceleration::of_dataset(spec.acceleration.as_ref()).as_ref(),
         &spec.columns,
+        embedded_column(&spec.columns, &spec.embeddings),
         spec.time_column.as_deref(),
     )?;
     let schema = signal.store_schema();
@@ -302,13 +303,24 @@ mod tests {
     /// embedding column, and every export would be refused.
     #[test]
     fn embeddings_on_a_column_fail() {
-        let mut spec = spec("otlp:logs", Some(cayenne()), &["timestamp", "body"]);
-        spec.columns[1].embeddings = vec![
+        let mut on_column = spec("otlp:logs", Some(cayenne()), &["timestamp", "body"]);
+        on_column.columns[1].embeddings = vec![
             serde_json::from_value(serde_json::json!({ "from": "potion" }))
                 .expect("an embedding column config"),
         ];
         assert_eq!(
-            connector_for(&spec).err(),
+            connector_for(&on_column).err(),
+            Some("OpenTelemetry logs datasets do not support `embeddings`, set on column 'body'. Remove it. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+        );
+
+        // The dataset's own `embeddings:` list adds the same computed column.
+        let mut on_dataset = spec("otlp:logs", Some(cayenne()), &[]);
+        on_dataset.embeddings = vec![
+            serde_json::from_value(serde_json::json!({ "column": "body", "use": "potion" }))
+                .expect("a dataset embedding config"),
+        ];
+        assert_eq!(
+            connector_for(&on_dataset).err(),
             Some("OpenTelemetry logs datasets do not support `embeddings`, set on column 'body'. Remove it. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
         );
     }

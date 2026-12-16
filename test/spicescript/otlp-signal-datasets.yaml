@@ -1,5 +1,5 @@
 name: otlp-signal-datasets
-duration: 18s
+duration: 22s
 tags: []
 description: >
   `from: otlp:traces` stores OpenTelemetry spans posted to `/v1/traces` as
@@ -25,7 +25,9 @@ description: >
   columns it has. A store that fails in the acceleration for another reason
   holds its signal's exports back, refused as retryable, until it loads. An
   edit the connector refuses keeps the dataset's table serving, and storing
-  the signal it stored, even when the edit names another one.
+  the signal it stored, even when the edit names another one, which does not
+  wait for it. A deprecated metrics store whose table its first export
+  created stores the next export too.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -420,6 +422,47 @@ steps:
       body-contains: 'No dataset stores OpenTelemetry logs, so this export was not stored.'
   - query: SELECT count(*) FROM otel_spans WHERE span_name IS NULL
     expect: { rows: [['0']] }
+  # An edit the connector refuses for a reason the columns do not show (a
+  # secret it cannot resolve) also leaves the trace table serving and storing.
+  # The signal it names does not wait for it: a healthy logs store stores the
+  # logs.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *traces
+          - { <<: *spans, from: 'otlp:logs', columns: [{ name: timestamp }, { name: trace_id }], params: { otlp_token: '${ secrets:no_such_secret_key }' } }
+          - *metrics
+          - *legacy
+          - *first_edit
+          - { from: 'otlp:logs', name: logs_store, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"logs_store"' }
+    eventually: 30s
+  - assert-status:
+      dataset: otel_spans
+      status: Error
+      message-contains: 'Unable to resolve secret reference(s): parameter `otlp_token`'
+    eventually: 30s
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000006000000000","body":{"stringValue":"a log"}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT body, CAST(timestamp AS BIGINT) AS ts FROM logs_store
+    expect: { rows: [[a log, '1700000006000000000']] }
+    eventually: 30s
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8adc","name":"after_secret_edit","startTimeUnixNano":"1700000006000000000","endTimeUnixNano":"1700000006000000500"}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT span_name, duration_ns FROM otel_spans WHERE span_name = 'after_secret_edit'
+    expect: { rows: [[after_secret_edit, '500']] }
+    eventually: 30s
+  - query: SELECT count(*) FROM otel_traces
+    expect: { rows: [['7']] }
 
   # Moving the deprecated dataset to `from: otlp:metrics`, with the same name
   # and acceleration, keeps the rows it stored, and it stores the next export.
@@ -444,4 +487,28 @@ steps:
     expect: { status: 200 }
   - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM legacy_metrics ORDER BY t
     expect: { rows: [['7', '1763500000000000000'], ['8', '1763500001000000000'], ['9', '1763500002000000000'], ['5', '1763500003000000000']] }
+    eventually: 30s
+
+  # A deprecated metrics store whose table is created by its first export
+  # keeps storing: a second export, without a restart, reaches it too.
+  - restart:
+      patch:
+        spicepod:
+          datasets:
+            - *metrics
+            - { <<: *legacy, from: 'sink:legacy_fresh', name: legacy_fresh }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeMetrics":[{"metrics":[{"name":"checkout_requests","gauge":{"dataPoints":[{"asInt":"3","timeUnixNano":"1763500010000000000"}]}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeMetrics":[{"metrics":[{"name":"checkout_requests","gauge":{"dataPoints":[{"asInt":"4","timeUnixNano":"1763500011000000000"}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM legacy_fresh ORDER BY t
+    expect: { rows: [['3', '1763500010000000000'], ['4', '1763500011000000000']] }
     eventually: 30s

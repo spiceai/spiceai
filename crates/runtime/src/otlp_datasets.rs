@@ -34,11 +34,13 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion::common::TableReference;
+use datafusion::datasource::TableProvider;
 use opentelemetry::KeyValue as MetricLabel;
 use opentelemetry::metrics::Counter;
 use runtime_acceleration::acceleration::RefreshMode;
 use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use spicepod::component::dataset::Dataset as SpicepodDataset;
+use spicepod::component::embeddings::ColumnEmbeddingConfig;
 use spicepod::semantic::Column;
 use tonic::Status;
 use util::tracers::OnceTracer;
@@ -314,8 +316,27 @@ pub fn refresh_sql_message(signal: OtlpSignal) -> String {
     )
 }
 
-/// E5, for a `columns:` entry that sets `embeddings`: a store writes the records exported to
-/// it as they arrive, with no column computed from them, so its table could take none.
+/// The first column a dataset computes an embedding of: one whose `columns:` entry sets
+/// `embeddings`, or one the dataset's `embeddings:` names.
+#[must_use]
+pub fn embedded_column<'a>(
+    columns: &'a [Column],
+    embeddings: &'a [ColumnEmbeddingConfig],
+) -> Option<&'a str> {
+    columns
+        .iter()
+        .find(|column| !column.embeddings.is_empty())
+        .map(|column| column.name.as_str())
+        .or_else(|| {
+            embeddings
+                .first()
+                .map(|embedding| embedding.column.as_str())
+        })
+}
+
+/// E5, for a column the dataset computes an embedding of ([`embedded_column`]): a store writes
+/// the records exported to it as they arrive, with no column computed from them, so its table
+/// could take none.
 #[must_use]
 pub fn embeddings_message(signal: OtlpSignal, column: &str) -> String {
     format!(
@@ -506,6 +527,7 @@ pub fn otlp_store_columns(
     signal: OtlpSignal,
     acceleration: Option<&StoreAcceleration>,
     columns: &[Column],
+    embedded_column: Option<&str>,
     time_column: Option<&str>,
 ) -> Result<Option<Vec<usize>>, String> {
     let Some(acceleration) =
@@ -519,8 +541,8 @@ pub fn otlp_store_columns(
     if acceleration.refresh_sql {
         return Err(refresh_sql_message(signal));
     }
-    if let Some(column) = columns.iter().find(|column| !column.embeddings.is_empty()) {
-        return Err(embeddings_message(signal, &column.name));
+    if let Some(column) = embedded_column {
+        return Err(embeddings_message(signal, column));
     }
     let projection = store_projection(
         signal,
@@ -932,10 +954,14 @@ pub(crate) async fn store_targets(
         // them all.
         let checked = match StoreAcceleration::of_spicepod(dataset) {
             Err(_) => None,
-            Ok(acceleration) if otlp => {
-                otlp_store_columns(signal, acceleration.as_ref(), &dataset.columns, time_column)
-                    .ok()
-            }
+            Ok(acceleration) if otlp => otlp_store_columns(
+                signal,
+                acceleration.as_ref(),
+                &dataset.columns,
+                embedded_column(&dataset.columns, &dataset.embeddings),
+                time_column,
+            )
+            .ok(),
             Ok(acceleration) => legacy_metrics_store_error(
                 param_is_set(dataset, RETIRED_LOGS_PARAM),
                 acceleration.as_ref(),
@@ -951,15 +977,16 @@ pub(crate) async fn store_targets(
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
             continue;
         }
+        // Its configuration was refused when it last loaded, so it does not load until the
+        // spicepod changes. A table its last accepted configuration left serving stores the
+        // signal that one named, above.
+        if runtime.status().is_dataset_refused(&table) {
+            continue;
+        }
         match live {
-            // Its table has not loaded. It is waited for, unless its load was refused.
-            None => {
-                if !runtime.status().is_dataset_refused(&table) {
-                    targets.push(StoreTarget::waiting(signal, table));
-                }
-            }
-            // Its table serves another signal, or none, until this configuration replaces it.
-            Some(LiveStore::Stores(_) | LiveStore::Other) => {
+            // Its table has not loaded, or serves another signal, or none, until this
+            // configuration replaces it.
+            None | Some(LiveStore::Stores(_) | LiveStore::Other) => {
                 targets.push(StoreTarget::waiting(signal, table));
             }
             // The layers its registration wraps around its connector hide what it stores, so
@@ -978,10 +1005,22 @@ pub(crate) async fn store_targets(
 pub(crate) enum LiveStore {
     /// The exports of a signal.
     Stores(LoadedStore),
-    /// No signal: its connector is not `otlp`, or a `sink` that stores none.
+    /// No signal: the connector its acceleration reads from is not `otlp`, or a `sink` that
+    /// stores none.
     Other,
-    /// Not known yet: the connector its acceleration reads from has not resolved.
+    /// Not known: no accelerated table was found under the registration, or the connector its
+    /// acceleration reads from has not resolved.
     Unknown,
+}
+
+impl LiveStore {
+    /// The signal it stores, if known.
+    pub(crate) fn store(self) -> Option<LoadedStore> {
+        match self {
+            Self::Stores(store) => Some(store),
+            Self::Other | Self::Unknown => None,
+        }
+    }
 }
 
 /// What the writable table registered for `table` stores, or `None` while no table that takes
@@ -990,12 +1029,19 @@ fn live_store(engine: &dyn QueryEngine, table: &TableReference) -> Option<LiveSt
     if !engine.is_writable(table) {
         return None;
     }
-    let Some(provider) = engine.get_table_sync(table) else {
-        return Some(LiveStore::Unknown);
-    };
-    // Every store is accelerated, and its acceleration reads from its connector, under the
-    // layers its columns add (full-text search, embeddings).
-    let source = crate::datafusion::accelerated_table_of(&provider, |accelerated| {
+    Some(
+        engine
+            .get_table_sync(table)
+            .map_or(LiveStore::Unknown, |provider| connector_store(&provider)),
+    )
+}
+
+/// What the connector `provider`'s acceleration reads from stores.
+///
+/// Every store is accelerated, and its acceleration reads from its connector under the layers
+/// its columns add (full-text search, embeddings).
+pub(crate) fn connector_store(provider: &Arc<dyn TableProvider>) -> LiveStore {
+    crate::datafusion::accelerated_table_of(provider, |accelerated| {
         accelerated
             .get_federated_table_ref()
             .try_table_provider_sync_ref()
@@ -1003,13 +1049,11 @@ fn live_store(engine: &dyn QueryEngine, table: &TableReference) -> Option<LiveSt
                 spice_table::peel_to(source, spice_table::LayerWalk::Source)
                     .downcast_ref::<crate::dataconnector::sink::SinkConnector>()
                     .and_then(crate::dataconnector::sink::SinkConnector::stores)
+                    .map_or(LiveStore::Other, LiveStore::Stores)
             })
-    });
-    Some(match source {
-        Some(None) => LiveStore::Unknown,
-        Some(Some(Some(store))) => LiveStore::Stores(store),
-        None | Some(Some(None)) => LiveStore::Other,
     })
+    .flatten()
+    .unwrap_or(LiveStore::Unknown)
 }
 
 /// Where an ingest service of append-only records (logs, traces) stores its exports: every
@@ -1389,6 +1433,7 @@ mod tests {
                         .iter()
                         .map(|column| Column::new(column))
                         .collect::<Vec<_>>(),
+                    None,
                     time_column,
                 )
             };

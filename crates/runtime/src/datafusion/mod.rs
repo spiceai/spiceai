@@ -1473,6 +1473,9 @@ pub enum FederatedGeneration {
 struct PendingSinkRegistration {
     dataset: Arc<Dataset>,
     secrets: Arc<TokioRwLock<Secrets>>,
+    /// The OpenTelemetry signal the parked connector stores, which the connector built at the
+    /// first write must store too ([`SinkConnector::storing`]).
+    stores: Option<crate::otlp_datasets::LoadedStore>,
 }
 
 /// Removes `key` only while it still holds `claimed`.
@@ -2303,7 +2306,8 @@ impl DataFusion {
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
                     notifier
-                } else if source.as_any().downcast_ref::<SinkConnector>().is_some() {
+                } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>() {
+                    let stores = sink.stores();
                     let bootstrap_lease = bootstrap_status.borrow(&dataset_table_ref)?;
                     let _permit = if bootstrap_lease.is_none() {
                         Some(self.drained_generation(&dataset_table_ref).await?)
@@ -2319,6 +2323,7 @@ impl DataFusion {
                     let slot = Arc::new(Mutex::new(Some(PendingSinkRegistration {
                         dataset: Arc::clone(&dataset),
                         secrets: Arc::clone(&secrets),
+                        stores,
                     })));
                     self.pending_sink_tables
                         .write()
@@ -3404,7 +3409,7 @@ impl DataFusion {
         else {
             return Ok(permit);
         };
-        let (dataset, secrets) = {
+        let (dataset, secrets, stores) = {
             let slot = entry.lock().await;
             let Some(pending_registration) = slot.as_ref() else {
                 return Ok(permit);
@@ -3412,10 +3417,12 @@ impl DataFusion {
             (
                 Arc::clone(&pending_registration.dataset),
                 Arc::clone(&pending_registration.secrets),
+                pending_registration.stores,
             )
         };
 
-        let sink_connector = Arc::new(SinkConnector::new(schema)) as Arc<dyn DataConnector>;
+        let sink_connector =
+            Arc::new(SinkConnector::new(schema).storing(stores)) as Arc<dyn DataConnector>;
         let context = RuntimeConnectorContext::for_dataset(&dataset);
         let read_provider = sink_connector
             .read_provider(&context, &dataset)
@@ -6455,8 +6462,11 @@ impl DataFusion {
                 // Sink schema mutation and producer construction are owned together.
                 // Retain direct-write exclusion through installation; sink callbacks
                 // do not acquire the schema lock or another generation permit.
-                let sink_connector = Arc::new(SinkConnector::new(Arc::clone(&plan.evolved_schema)))
-                    as Arc<dyn DataConnector>;
+                // The rebound table stores the OpenTelemetry signal the one it replaces did.
+                let stores = crate::otlp_datasets::connector_store(&provider).store();
+                let sink_connector =
+                    Arc::new(SinkConnector::new(Arc::clone(&plan.evolved_schema)).storing(stores))
+                        as Arc<dyn DataConnector>;
                 let read_provider = sink_connector
                     .read_provider(
                         &RuntimeConnectorContext::for_dataset(dataset),

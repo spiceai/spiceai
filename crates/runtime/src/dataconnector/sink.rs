@@ -192,8 +192,8 @@ impl SinkConnector {
 
     /// The connector of a dataset that stores the exports of `store`'s signal.
     #[must_use]
-    pub(crate) fn storing(mut self, store: LoadedStore) -> Self {
-        self.stores = Some(store);
+    pub(crate) fn storing(mut self, store: impl Into<Option<LoadedStore>>) -> Self {
+        self.stores = store.into();
         self
     }
 
