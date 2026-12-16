@@ -66,7 +66,15 @@ class DependencyChanges(unittest.TestCase):
         kept = dependency_changes.report(lock(("x", "1.0.0", repo + A)), lock(("x", "1.0.0", repo + A), ("x", "1.0.0", repo + B)))
         self.assertTrue(any(f"compare/{A}...{B}" in line for line in kept))
         new = dependency_changes.report(lock(("x", "1.0.0", CRATES_IO)), lock(("x", "1.0.0", repo + B)))
-        self.assertIn("    New git dependency: compare the revision with the version it replaces, in the repository.", new)
+        self.assertIn("    no earlier revision: if a released version is listed above, read the commits after that version", new)
+
+    def test_a_move_is_compared_with_every_old_revision(self) -> None:
+        repo = "git+https://github.com/spiceai/x.git?rev=1#"
+        old = lock(("x", "1.0.0", repo + A), ("x", "2.0.0", repo + B))
+        new = lock(("x", "1.0.0", repo + C), ("x", "2.0.0", repo + B))
+        lines = "\n".join(dependency_changes.report(old, new))
+        self.assertIn(f"compare/{A}...{C}", lines)
+        self.assertIn(f"compare/{B}...{C}", lines)
 
     def test_a_source_outside_github_is_reported(self) -> None:
         for url in ("https://gitlab.com/org/repo.git", "ssh://git@github.com/org/repo"):
@@ -92,10 +100,12 @@ class UnlistedMerges(unittest.TestCase):
             "Merge pull request #40 from spiceai/fix-#10",
             "fix: no number",
             "fix: linked only in another repository (#50)",
+            "fix: linked only on another host (#60)",
+            "fix: names an issue (fixes #10)",
         ]
         linked += " [upstream](https://github.com/apache/datafusion/pull/50)"
+        linked += " [other](https://notgithub.com/spiceai/spiceai/pull/60)"
         self.assertEqual(unlisted_merges.unlisted(subjects, linked), subjects[2:])
-        self.assertEqual(unlisted_merges.unlisted(["[2.4] fix: d #10"], linked), [])
 
 
 class CheckSte(unittest.TestCase):
@@ -109,9 +119,10 @@ class CheckSte(unittest.TestCase):
             "| Arrow (Spice fork) | v1 | v2 |\n\n"  # 11
             "```\ngit fork\n```\n\n"
             "- **Spice Arrow fork**: Arrow reads more files.\n\n"  # 17
+            "### Arrow fork\nProjects now load faster.\n\n"  # 19
             "## What's Changed\n\n### Changelog\n\n- pin the fork by [@a](https://github.com/a)\n"
         )
-        self.assertEqual(findings(text, "internal-detail"), [3, 7, 9, 11, 17])
+        self.assertEqual(findings(text, "internal-detail"), [3, 7, 9, 11, 17, 19])
 
     def test_a_project_fork_is_a_product_feature(self) -> None:
         for sentence in ("You can now fork projects.", "The portal lists your project forks.", "You can fork a project.", "You can now fork a\nproject."):

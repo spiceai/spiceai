@@ -101,9 +101,10 @@ def report(old: tuple[Versions, Revisions], new: tuple[Versions, Revisions]) -> 
         if slug == repository:
             continue
         if not before:
-            lines.append("    New git dependency: compare the revision with the version it replaces, in the repository.")
-        # A crate can keep its old revision and add another, so nothing is dropped.
-        for start in sorted(before - after or before):
+            lines.append("    no earlier revision: if a released version is listed above, read the commits after that version")
+        # Start from every old revision, also one that stays: with several, only
+        # the history tells which one the new revision follows.
+        for start in sorted(before):
             for end in sorted(after - before):
                 lines.append(
                     f"    gh api --paginate 'repos/{slug}/compare/{start}...{end}?per_page=100' --jq "

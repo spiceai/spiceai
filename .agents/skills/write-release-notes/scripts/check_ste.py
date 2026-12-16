@@ -213,14 +213,14 @@ def strip_markdown(text: str) -> str:
     return text.strip()
 
 
-def prose_lines(lines: list[str], include_structure: bool = False) -> list[tuple[int, str, bool]]:
+def prose_lines(lines: list[str], structure: bool = False) -> list[tuple[int, str, bool]]:
     """Yield (line_number, prose, is_list_item) for author-written prose only.
 
     The list flag bounds a block: a run of bullets is already the structure the
     paragraph-length rule asks for, so bullets must neither be counted together
-    as one long paragraph nor joined into one long sentence. `include_structure`
-    also yields the headings, table rows, and bold labels of the authored
-    sections, with each heading and row as its own block.
+    as one long paragraph nor joined into one long sentence. `structure`
+    yields what this leaves out of the authored sections instead: the headings,
+    table rows, and bold labels.
     """
     out: list[tuple[int, str, bool]] = []
     in_code = False
@@ -242,14 +242,14 @@ def prose_lines(lines: list[str], include_structure: bool = False) -> list[tuple
                 in_mechanical = True
             elif line.startswith("## "):
                 in_mechanical = False
-            if include_structure and not in_mechanical:
+            if structure and not in_mechanical:
                 out.append((idx, strip_markdown(line.lstrip("# ")), True))
             continue
 
         if in_mechanical:
             continue
         if line.strip().startswith("|"):  # table row
-            if include_structure:
+            if structure:
                 out.append((idx, strip_markdown(line), True))
             continue
         if line.strip().startswith("<!--"):
@@ -264,8 +264,13 @@ def prose_lines(lines: list[str], include_structure: bool = False) -> list[tuple
         body = re.sub(r"^\d+\.\s+", "", body)  # ordered list marker
         # A bold lead-in label ("**Shared Replication Slot**:") is a heading in
         # disguise, so drop it rather than fold it into the first sentence.
-        if not include_structure:
-            body = re.sub(r"^\*\*[^*]{1,60}\*\*:\s*", "", body)
+        label = re.match(r"^\*\*[^*]{1,60}\*\*:\s*", body)
+        if structure:
+            if label:
+                out.append((idx, strip_markdown(label[0]), True))
+            continue
+        if label:
+            body = body[label.end():]
 
         text = strip_markdown(body)
         if not text or text in {":", "-"}:
@@ -502,8 +507,8 @@ def check_file(path: str) -> Report:
             )
 
     # Headings, labels, and table cells are not sentences, but a reader sees them.
-    visible = group_blocks(prose_lines(lines, include_structure=True))
-    for line_no, text in (pair for block in visible for pair in block_sentences(block)):
+    structure = [(line_no, text) for line_no, text, _ in prose_lines(lines, structure=True)]
+    for line_no, text in sorted(sentences + structure):
         if FORK_RE.search(PROJECT_FORK_RE.sub("", text)):
             report.errors.append(
                 Finding(

@@ -17,12 +17,13 @@ import subprocess
 import sys
 
 # GitHub's merge subject, or the number a squash merge appends. Other numbers in
-# a subject name the original pull request or an issue.
-MERGED_RE = re.compile(r"^Merge pull request #(\d+) |#(\d+)\)?$")
+# a subject name the original pull request or an issue, so a subject without one
+# of these forms is always listed: noise is safer than a lost change.
+MERGED_RE = re.compile(r"^Merge pull request #(\d+) |\(#(\d+)\)$")
 
 
 def unlisted(subjects: list[str], notes: str) -> list[str]:
-    linked = set(re.findall(r"github\.com/spiceai/spiceai/pull/(\d+)", notes))
+    linked = set(re.findall(r"https://github\.com/spiceai/spiceai/pull/(\d+)", notes))
     out = []
     for subject in subjects:
         match = MERGED_RE.search(subject)
