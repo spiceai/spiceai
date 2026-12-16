@@ -1,9 +1,7 @@
-# Known failing: a PostgreSQL CDC dataset keyed on a fixed-width `char(n)`
-# column stops matching the source's rows from the first change on. PostgreSQL
-# pads the values to the column's width and compares without the padding;
-# the dataset holds them trimmed, so a change that names a row by its padded
-# key (even an update of a non-key column) leaves the old row beside the new
-# one: three updates of a 6-row table give 9 rows.
+# Guards a PostgreSQL CDC dataset keyed on a fixed-width `char(n)` column.
+# PostgreSQL pads the values to the column's width in the change stream; the
+# snapshot reads them without the padding. Both must give the same key, so
+# that updates, key changes and deletes find the rows the snapshot loaded.
 name: postgres-cdc-char-key
 duration: 90s
 description: >
