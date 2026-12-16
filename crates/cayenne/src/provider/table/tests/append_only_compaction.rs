@@ -1664,7 +1664,7 @@ async fn a_small_file_pass_aborts_when_a_delete_removes_a_placed_file_it_listed(
         "the pass published nothing"
     );
     assert_eq!(
-        list_current(&provider).await.files.len(),
+        list_current(provider).await.files.len(),
         3,
         "the delete took the emptied file out of the snapshot"
     );
