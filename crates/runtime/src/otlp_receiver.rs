@@ -481,6 +481,7 @@ impl<'de> serde::Deserialize<'de> for JsonDouble {
 /// The number fields of a data point or exemplar. Other fields are ignored.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
 struct NumberFields {
     as_int: Option<JsonInt64>,
     as_double: Option<JsonDouble>,
@@ -489,12 +490,14 @@ struct NumberFields {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
 struct PointList {
     data_points: Option<Vec<NumberFields>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
 struct MetricNumbers {
     gauge: Option<PointList>,
     sum: Option<PointList>,
@@ -504,18 +507,21 @@ struct MetricNumbers {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
 struct ScopeNumbers {
     metrics: Option<Vec<MetricNumbers>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
 struct ResourceNumbers {
     scope_metrics: Option<Vec<ScopeNumbers>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
 struct NumberCheck {
     resource_metrics: Option<Vec<ResourceNumbers>>,
 }
@@ -1189,7 +1195,7 @@ mod tests {
             r#"{"asDouble":2}"#,
             r#"{"asDouble":"NaN"}"#,
             r#"{"asDouble":"-Infinity"}"#,
-            r#"{}"#,
+            r"{}",
         ] {
             decode_json(body(point).as_bytes()).expect(point);
         }
