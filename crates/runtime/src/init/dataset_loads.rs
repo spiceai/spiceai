@@ -59,6 +59,8 @@ pub(crate) struct DatasetLoads {
     // Only needed until startup takes its app snapshot. Applies after that
     // point are serialized with startup dispatch by the runtime's apply lock.
     before_startup: parking_lot::Mutex<Option<HashSet<ResolvedTableReference>>>,
+    /// Datasets whose configuration was refused ([`DatasetLoads::refuse`]).
+    refused: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
 }
 
 impl Default for DatasetLoads {
@@ -66,6 +68,7 @@ impl Default for DatasetLoads {
         Self {
             loads: parking_lot::Mutex::new(HashMap::new()),
             before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
+            refused: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 }
@@ -99,6 +102,7 @@ impl DatasetLoads {
     /// superseded is not itself superseded.
     pub(crate) fn begin(self: &Arc<Self>, name: &TableReference) -> DatasetLoad {
         let name = resolve_table_reference(name.clone());
+        self.refused.lock().remove(&name);
         let mut loads = self.loads.lock();
         let entry = loads.entry(name.clone()).or_insert_with(|| Entry {
             attempt_lock: Arc::new(Mutex::new(())),
@@ -129,6 +133,32 @@ impl DatasetLoads {
     /// The caller holds that lock through startup initialization and dispatch.
     pub(crate) fn take_before_startup(&self) -> HashSet<ResolvedTableReference> {
         self.before_startup.lock().take().unwrap_or_default()
+    }
+
+    /// Records that the configuration the spicepod gives `name` was refused: no attempt to
+    /// load it can succeed, so none is retried. It holds until a load of `name` begins
+    /// ([`Self::begin`]) or attempts it again ([`Self::attempting`]), which is how a
+    /// configuration that changed is loaded. An edit that changes nothing a load reads loads
+    /// nothing, so the configuration it leaves stays refused.
+    pub(crate) fn refuse(&self, name: &TableReference) {
+        self.refused
+            .lock()
+            .insert(resolve_table_reference(name.clone()));
+    }
+
+    /// Notes that an attempt to load `name` started, so whatever refusal an earlier attempt
+    /// recorded no longer describes the configuration being loaded.
+    pub(crate) fn attempting(&self, name: &TableReference) {
+        self.refused
+            .lock()
+            .remove(&resolve_table_reference(name.clone()));
+    }
+
+    /// Whether the configuration the spicepod gives `name` was refused ([`Self::refuse`]).
+    pub(crate) fn is_refused(&self, name: &TableReference) -> bool {
+        self.refused
+            .lock()
+            .contains(&resolve_table_reference(name.clone()))
     }
 
     /// Whether a load has already been queued, including one still retrying.
@@ -204,6 +234,49 @@ mod tests {
 
     fn name(table: &str) -> TableReference {
         TableReference::bare(table)
+    }
+
+    /// OpenTelemetry routing skips a refused dataset and waits for any other that is not
+    /// loaded, so a refusal left in place while a new configuration loads would acknowledge
+    /// exports that dataset never stores.
+    #[test]
+    fn a_refusal_lasts_until_the_dataset_is_loaded_again() {
+        let loads = Arc::new(DatasetLoads::default());
+        let spans = name("spans");
+        let qualified = TableReference::partial("public", "spans");
+        assert!(!loads.is_refused(&spans), "nothing is refused at first");
+
+        loads.refuse(&spans);
+        assert!(
+            loads.is_refused(&qualified),
+            "a refusal holds for every way of naming the dataset"
+        );
+        assert!(
+            !loads.is_refused(&name("logs")),
+            "a refusal holds for its dataset only"
+        );
+        assert!(
+            loads.is_refused(&spans),
+            "reading a refusal does not clear it"
+        );
+
+        let load = loads.begin(&spans);
+        assert!(
+            !loads.is_refused(&spans),
+            "a load that begins clears the refusal"
+        );
+        loads.refuse(&spans);
+        drop(load);
+        assert!(
+            loads.is_refused(&spans),
+            "a refusal recorded by a load outlives the load"
+        );
+
+        loads.attempting(&qualified);
+        assert!(
+            !loads.is_refused(&spans),
+            "another attempt to load the dataset clears the refusal"
+        );
     }
 
     #[tokio::test]

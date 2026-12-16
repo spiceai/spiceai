@@ -806,11 +806,6 @@ pub struct Runtime {
     spaced_tracer: Arc<util::tracers::SpacedTracer>,
 
     status: Arc<status::RuntimeStatus>,
-    /// The spicepod definition of each dataset whose last load was refused for its
-    /// configuration ([`Runtime::refuse_dataset`]).
-    refused_datasets: Arc<
-        parking_lot::RwLock<HashMap<TableReference, Arc<spicepod::component::dataset::Dataset>>>,
-    >,
     tasks: Arc<RwLock<HashMap<String, CancellableTaskHandle>>>,
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
     token_provider_registry: Arc<TokenProviderRegistry>,

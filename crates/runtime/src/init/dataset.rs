@@ -296,41 +296,25 @@ impl DatasetLoadSummary {
 
 impl Runtime {
     /// Reports that `ds`'s configuration was refused: no retry loads it, only a new
-    /// configuration ([`Self::record_refusal`]).
+    /// configuration ([`DatasetLoads::refuse`]).
+    ///
+    /// [`DatasetLoads::refuse`]: crate::init::dataset_loads::DatasetLoads::refuse
     pub(crate) fn refuse_dataset(&self, ds: &Dataset, message: String) {
         self.status.update_dataset(
             &ds.name,
             status::ComponentStatus::error_with_message(message),
         );
-        self.record_refusal(ds);
+        self.dataset_loads.refuse(&ds.name);
     }
 
-    /// Records that the spicepod's definition of `ds` does not load until it changes, so
-    /// OpenTelemetry routing does not wait for it ([`Self::refuses`]).
+    /// Whether the configuration the spicepod gives the dataset `name` was refused, so it
+    /// does not load until that configuration changes.
     ///
-    /// The record is the definition itself rather than a flag on the dataset's status: other
-    /// components report a dataset `Ready` (a write, a health check), which says nothing about
-    /// whether the configuration its last load tried can load.
-    pub(crate) fn record_refusal(&self, ds: &Dataset) {
-        let Some(definition) = ds
-            .app
-            .datasets
-            .iter()
-            .find(|definition| TableReference::from(definition.name.as_str()) == ds.name)
-        else {
-            return;
-        };
-        self.refused_datasets
-            .write()
-            .insert(ds.name.clone(), Arc::new(definition.clone()));
-    }
-
-    /// Whether the spicepod defines a dataset as `definition`, exactly as a load refused it.
-    pub(crate) fn refuses(&self, definition: &spicepod::component::dataset::Dataset) -> bool {
-        self.refused_datasets
-            .read()
-            .get(&TableReference::from(definition.name.as_str()))
-            .is_some_and(|refused| **refused == *definition)
+    /// The refusal is kept apart from the dataset's status, which other components set
+    /// `Ready` (a write to the table an edit left serving, a health check): that says nothing
+    /// about whether the configuration its last load tried can load.
+    pub(crate) fn refuses(&self, name: &TableReference) -> bool {
+        self.dataset_loads.is_refused(name)
     }
 
     pub(crate) async fn load_datasets(self: Arc<Self>) {
@@ -758,6 +742,7 @@ impl Runtime {
     }
 
     async fn load_dataset_connector(&self, ds: Arc<Dataset>) -> Result<Arc<dyn DataConnector>> {
+        self.dataset_loads.attempting(&ds.name);
         self.build_dataset_connector(Arc::clone(&ds))
             .await
             .map_err(|err| self.report_connector_failure(&ds, err))
@@ -1077,18 +1062,26 @@ impl Runtime {
         }
     }
 
-    /// Tell the accelerator engines that each dataset of `app` missing from
-    /// `valid` (its configuration is invalid) will not open, unless a table
-    /// for it is still registered, as one a Spicepod edit made invalid keeps
-    /// serving. Datasets an engine writes together with it then stop waiting
-    /// for it.
+    /// Refuse each dataset of `app` missing from `valid` (its configuration is
+    /// invalid), and tell the accelerator engines it will not open, unless a
+    /// table for it is still registered, as one a Spicepod edit made invalid
+    /// keeps serving. Datasets an engine writes together with it then stop
+    /// waiting for it.
     async fn refuse_invalid_datasets(&self, app: &App, valid: &[Arc<Dataset>]) {
         let opening: HashSet<&TableReference> = valid.iter().map(|ds| &ds.name).collect();
         for spicepod_ds in &app.datasets {
-            if let Ok(name) = Dataset::parse_table_reference(&spicepod_ds.name)
-                && !opening.contains(&name)
-                && !self.df.table_exists(&name)
-            {
+            let Ok(name) = Dataset::parse_table_reference(&spicepod_ds.name) else {
+                continue;
+            };
+            if opening.contains(&name) {
+                continue;
+            }
+            // Its definition does not load until it changes. A load of the configuration it
+            // replaces that is still running is waited for, as it may yet register a table.
+            if !self.dataset_loads.is_active(&name) {
+                self.dataset_loads.refuse(&name);
+            }
+            if !self.df.table_exists(&name) {
                 self.accelerator_engine_registry
                     .dataset_will_not_open(&name)
                     .await;
@@ -2065,8 +2058,6 @@ impl Runtime {
         cause: CacheInvalidation,
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
-        // A dataset removed, or replaced by a new configuration, is no longer the one refused.
-        self.refused_datasets.write().remove(&ds_name);
         let was_registered = self.df.table_exists(&ds_name);
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
@@ -4155,7 +4146,7 @@ fn refuse_permanently(
         ds_name,
         status::ComponentStatus::error_with_message(err.to_string()),
     );
-    ds.runtime.record_refusal(ds);
+    ds.runtime.dataset_loads.refuse(ds_name);
     metrics::datasets::LOAD_ERROR.add(1, &[]);
     error_spaced!(
         spaced_tracer,

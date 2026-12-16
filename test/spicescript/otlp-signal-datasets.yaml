@@ -190,6 +190,8 @@ steps:
             - { from: 'otlp:traces', name: traces_bad_time, access: read_write, time_column: start_time, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             - { from: 'otlp:traces', name: traces_search_no_key, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: timestamp }, { name: span_name, full_text_search: { enabled: true } }], acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             - { from: 'otlp:metrics', name: metrics_list_index, access: read_write, time_column: time_unix_nano, time_format: unix_nanos, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)', indexes: { explicit_bounds: enabled } } }
+            # Its definition does not build, so it cannot load until it changes either.
+            - { from: 'otlp:traces', name: traces_bad_interval, access: read_write, check_availability_interval: soon, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
   - assert-status:
       dataset: bad_signal
       status: Error
@@ -430,11 +432,11 @@ steps:
       spicepod:
         datasets:
           - *traces
-          - { <<: *spans, from: 'otlp:logs', columns: [{ name: timestamp }, { name: trace_id }], params: { otlp_token: '${ secrets:no_such_secret_key }' } }
+          - &secret_edit { <<: *spans, from: 'otlp:logs', columns: [{ name: timestamp }, { name: trace_id }], params: { otlp_token: '${ secrets:no_such_secret_key }' } }
           - *metrics
           - *legacy
           - *first_edit
-          - { from: 'otlp:logs', name: logs_store, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+          - &logs_store { from: 'otlp:logs', name: logs_store, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
   - http: { method: GET, path: /v1/datasets }
     expect: { body-contains: '"name":"logs_store"' }
     eventually: 30s
@@ -473,6 +475,30 @@ steps:
     expect: { status: 200 }
   - query: SELECT body, CAST(timestamp AS BIGINT) AS ts FROM logs_store ORDER BY ts
     expect: { rows: [[a log, '1700000006000000000'], [another log, '1700000007000000000']] }
+    eventually: 30s
+  # An edit that changes nothing its load reads (a description, metadata) loads
+  # nothing, so the configuration stays refused and the logs are stored.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *traces
+          - { <<: *secret_edit, description: Spans moved to logs, metadata: { owner: ops } }
+          - *metrics
+          - *legacy
+          - *first_edit
+          - *logs_store
+          - { from: 'otlp:logs', name: third_edit, acceleration: { enabled: true, engine: cayenne } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"third_edit"' }
+    eventually: 30s
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000008000000000","body":{"stringValue":"a third log"}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT body, CAST(timestamp AS BIGINT) AS ts FROM logs_store ORDER BY ts
+    expect: { rows: [[a log, '1700000006000000000'], [another log, '1700000007000000000'], [a third log, '1700000008000000000']] }
     eventually: 30s
 
   # Moving the deprecated dataset to `from: otlp:metrics`, with the same name
@@ -514,9 +540,9 @@ steps:
         datasets:
           - *metrics
           - { <<: *legacy, from: 'otlp:metrics', name: legacy_fresh, columns: [], params: { otlp_token: '${ secrets:no_such_secret_key }' } }
-          - { from: 'otlp:logs', name: third_edit, acceleration: { enabled: true, engine: cayenne } }
+          - { from: 'otlp:logs', name: fourth_edit, acceleration: { enabled: true, engine: cayenne } }
   - http: { method: GET, path: /v1/datasets }
-    expect: { body-contains: '"name":"third_edit"' }
+    expect: { body-contains: '"name":"fourth_edit"' }
     eventually: 30s
   - assert-status:
       dataset: legacy_fresh

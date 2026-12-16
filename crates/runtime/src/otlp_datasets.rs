@@ -973,7 +973,7 @@ pub(crate) async fn store_targets(
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
             continue;
         }
-        if runtime.refuses(dataset) {
+        if runtime.refuses(&table) {
             continue;
         }
         // No table that stores the signal serves it yet: it is loading, or a table its
@@ -1171,12 +1171,33 @@ impl SignalStore {
                 continue;
             }
             // One write per dataset holds the whole export, so a failure stores none of it and
-            // the retry the exporter is asked for writes each record once.
-            if let Err(e) = self
-                .datafusion
-                .write_data(table, target.schema(), projected, UpdateType::Append)
-                .await
-            {
+            // the retry the exporter is asked for writes each record once. The table must
+            // still store the signal when the rows are inserted: an edit that replaced it with
+            // one that stores another since the export was routed refuses the write, and the
+            // retry is routed by what the dataset stores now.
+            let signal = self.signal;
+            let written = match df.as_ref() {
+                Some(df) => df
+                    .write_data_into(
+                        table,
+                        runtime_query_engine::query_engine::DataUpdate {
+                            schema: target.schema(),
+                            data: projected,
+                            update_type: UpdateType::Append,
+                        },
+                        |provider| {
+                            connector_store(provider).is_some_and(|store| store.signal == signal)
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => self
+                    .datafusion
+                    .write_data(table, target.schema(), projected, UpdateType::Append)
+                    .await
+                    .map_err(|e| e.to_string()),
+            };
+            if let Err(e) = written {
                 tracing::warn!(
                     "Failed to write OpenTelemetry {name} to dataset '{table}', so the export was refused and the exporter will retry it. Cause: {e}"
                 );

@@ -368,6 +368,11 @@ pub enum Error {
     TableNotWritable { table_name: String },
 
     #[snafu(display(
+        "The table {table_name} was replaced by one that does not take this write; retry the write"
+    ))]
+    TableReplaced { table_name: String },
+
+    #[snafu(display(
         "Unable to plan the table insert for {table_name}: {}",
         format_datafusion_error(source)
     ))]
@@ -3515,6 +3520,21 @@ impl DataFusion {
         table_reference: &TableReference,
         data_update: DataUpdate,
     ) -> Result<()> {
+        self.write_data_into(table_reference, data_update, |_| true)
+            .await
+    }
+
+    /// [`Self::write_data`], refused as [`Error::TableReplaced`] unless `accepts` the table
+    /// provider the rows would be inserted into. It is checked on that provider, under the
+    /// hold that keeps a schema evolution from swapping it, so a caller that chose the
+    /// table for what its provider was never writes into a replacement that is something
+    /// else.
+    pub(crate) async fn write_data_into(
+        &self,
+        table_reference: &TableReference,
+        data_update: DataUpdate,
+        accepts: impl FnOnce(&Arc<dyn TableProvider>) -> bool + Send,
+    ) -> Result<()> {
         if !self.is_writable(table_reference) && !self.is_path_catalog_writable(table_reference) {
             TableNotWritableSnafu {
                 table_name: table_reference.to_string(),
@@ -3532,6 +3552,12 @@ impl DataFusion {
         let rebind_guard = rebind_lock.read_owned().await;
 
         let table_provider = self.get_table_provider(table_reference).await?;
+        ensure!(
+            accepts(&table_provider),
+            TableReplacedSnafu {
+                table_name: table_reference.to_string(),
+            }
+        );
 
         let DataUpdate {
             schema: update_schema,
@@ -10217,6 +10243,76 @@ mod tests {
         assert!(buffer.push(&streaming_broadcast_test_batch(999)));
         assert!(buffer.batches().is_none());
         assert!(!buffer.push(&streaming_broadcast_test_batch(1000)));
+    }
+
+    /// A caller that chose a table for what its provider is (an OpenTelemetry store of one
+    /// signal) must not have its rows inserted into a provider that replaced it since: the
+    /// check runs on the provider the rows would go to.
+    #[tokio::test]
+    async fn a_write_into_a_replaced_table_is_refused_before_any_row_is_inserted() {
+        let runtime = RuntimeBuilder::new().build().await;
+        let df = DataFusion::builder(
+            status::RuntimeStatus::new(),
+            runtime.accelerator_engine_registry(),
+            Handle::current(),
+        )
+        .build();
+        let table = TableReference::full(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA, "stored");
+        let schema = streaming_broadcast_test_batch(1).schema();
+        let mem_table = || -> Arc<dyn TableProvider> {
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("mem table should be created"),
+            )
+        };
+        let chosen = mem_table();
+        df.ctx
+            .register_table(table.clone(), Arc::clone(&chosen))
+            .expect("table should be registered");
+        df.mark_dataset_writable(&table)
+            .expect("table should be marked writable");
+        let replacement = mem_table();
+        df.ctx
+            .deregister_table(table.clone())
+            .expect("table should be deregistered");
+        df.ctx
+            .register_table(table.clone(), Arc::clone(&replacement))
+            .expect("replacement should be registered");
+        let update = |value| DataUpdate {
+            schema: Arc::clone(&schema),
+            data: vec![streaming_broadcast_test_batch(value)],
+            update_type: UpdateType::Append,
+        };
+        let count = || async {
+            df.ctx
+                .sql("SELECT count(*) FROM spice.public.stored")
+                .await
+                .expect("count should plan")
+                .collect()
+                .await
+                .expect("count should run")[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("count is Int64")
+                .value(0)
+        };
+
+        let refused = df
+            .write_data_into(&table, update(1), |provider| Arc::ptr_eq(provider, &chosen))
+            .await;
+        assert!(
+            matches!(refused, Err(Error::TableReplaced { ref table_name }) if table_name == "spice.public.stored"),
+            "a write into a provider the caller did not choose must be refused, got {refused:?}"
+        );
+        assert_eq!(count().await, 0, "a refused write inserts no row");
+
+        df.write_data_into(&table, update(2), |provider| {
+            Arc::ptr_eq(provider, &replacement)
+        })
+        .await
+        .expect("a write into the provider the caller chose succeeds");
+        assert_eq!(count().await, 1, "an accepted write inserts its row");
     }
 
     #[tokio::test]
