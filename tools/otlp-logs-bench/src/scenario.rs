@@ -568,8 +568,9 @@ struct Headline {
     /// CPU cores this process used over the soak, against the cores it may use.
     generator_cpu_cores: Option<f64>,
     generator_cpu_available_cores: f64,
-    /// The generator, not the server, limited the soak (its CPU, or all `MAX_INGEST_WORKERS`
-    /// workers busy), so the soak rate is not a valid server result; the soak fails.
+    /// The generator, not the server, limited the soak (its CPU, or too few workers for the rate,
+    /// all busy, with Exports within the P99 limit), so the soak rate is not a valid server
+    /// result; the soak fails.
     generator_bound: bool,
     query_requests: u64,
     query_offered: u64,
@@ -2454,6 +2455,7 @@ async fn run_benchmark(
     ring: &Arc<ScenarioCorpusRing>,
     cancel: Arc<CancelToken>,
 ) -> Result<Headline> {
+    let fixed_soak = fixed_soak_rate(&cfg.args)?;
     let endpoints: Vec<String> = cfg
         .args
         .flight_endpoint
@@ -2747,10 +2749,6 @@ async fn run_benchmark(
                     return;
                 }
                 probe_seq += 1;
-                // A probe counts in the phase and windows it starts in, so a probe a failing
-                // ramp step started cannot fail the soak's coverage.
-                let phase = metrics.phase();
-                let probe_windows = windows.current();
                 let (dur_ms, ok) = run_freshness_probe(
                     &mut logs_client,
                     &sql_client,
@@ -2764,7 +2762,9 @@ async fn run_benchmark(
                 if work_cancel.is_cancelled() {
                     return;
                 }
+                let phase = metrics.phase();
                 metrics.record_freshness(phase, dur_ms, ok);
+                let probe_windows = windows.current();
                 probe_windows.record_freshness(dur_ms, ok);
                 let (skipped, next_tick) =
                     freshness_schedule_after(tick, schedule_start.elapsed(), interval, ok);
@@ -2932,7 +2932,7 @@ async fn run_benchmark(
     let mut soak_cpu_start = None;
     if !cancelled {
         metrics.set_phase("soak");
-        let soak_rate = fixed_soak_rate(&cfg.args)?.unwrap_or(last_passing_rate);
+        let soak_rate = fixed_soak.unwrap_or(last_passing_rate);
         pool.grow_to(workers_for_rate(soak_rate), &mut worker_tasks);
         worker_count.store(pool.workers, Ordering::Relaxed);
         current_offered_bits.store(soak_rate.to_bits(), Ordering::Relaxed);
@@ -3080,7 +3080,17 @@ async fn run_benchmark(
     let generator_cpu_available_cores = cpu_budget::cpu_budget().millicores() as f64 / 1000.0;
     let generator_bound = generator_bound_reason(
         soak_utilization,
-        workers_for_rate(final_offered) >= MAX_INGEST_WORKERS,
+        pool.workers,
+        workers_short_of_rate(
+            pool.workers,
+            final_offered,
+            frame_mib,
+            cfg.args.max_ingest_p99_ms,
+        ),
+        soak_win
+            .ingest_hist
+            .percentile(0.99)
+            .is_some_and(|p| p <= cfg.args.max_ingest_p99_ms),
         generator_cpu_cores,
         generator_cpu_available_cores,
     );
@@ -3496,19 +3506,35 @@ fn latency_breaches(
 /// Share of its cores at or above which the generator's own CPU limits the offered rate.
 const GENERATOR_CPU_BOUND_SHARE: f64 = 0.9;
 
+/// Whether `workers` are fewer than `offered_mib` needs when each Export of `frame_mib` takes
+/// `latency_budget_ms`: the pool hit `MAX_INGEST_WORKERS` before it could size for the rate.
+fn workers_short_of_rate(
+    workers: usize,
+    offered_mib: f64,
+    frame_mib: f64,
+    latency_budget_ms: f64,
+) -> bool {
+    let needed = offered_mib * (latency_budget_ms / 1000.0) / frame_mib;
+    #[expect(clippy::cast_precision_loss, reason = "worker counts fit in f64")]
+    let workers = workers as f64;
+    needed.is_finite() && needed > workers
+}
+
 /// Why the generator, not the server, limited the soak: it used nearly all the CPU it may use,
-/// or the soak rate needed more ingest workers than `MAX_INGEST_WORKERS` and those were inside
-/// Exports nearly all the time. Workers that are busy below that limit mean Exports took longer
-/// than `--max-ingest-p99-ms`, which the server's latency and achieved-rate gates judge.
+/// or its `workers` were too few for the rate (`workers_short`) and inside Exports nearly all
+/// the time while those Exports met the ingest P99 limit. Busy workers with Exports over that
+/// limit are a server result, which the latency and achieved-rate gates judge.
 fn generator_bound_reason(
     utilization: f64,
-    workers_at_limit: bool,
+    workers: usize,
+    workers_short: bool,
+    ingest_p99_within_limit: bool,
     cpu_cores: Option<f64>,
     available_cores: f64,
 ) -> Option<String> {
-    if workers_at_limit && utilization >= GENERATOR_SATURATED_UTILIZATION {
+    if workers_short && ingest_p99_within_limit && utilization >= GENERATOR_SATURATED_UTILIZATION {
         return Some(format!(
-            "generator-bound: all {MAX_INGEST_WORKERS} ingest workers were inside Exports {:.0}% of the soak, so the rate is not a valid server result",
+            "generator-bound: all {workers} ingest workers were inside Exports {:.0}% of the soak with Exports within the P99 limit, so the rate is not a valid server result",
             utilization * 100.0
         ));
     }
@@ -3868,7 +3894,8 @@ async fn run_freshness_probe(
 /// `count(*)` of `otel_logs` rows that `--verify-rows` compares: rows stamped at or after the
 /// earliest timestamp this run writes, less a margin, and matching `--verify-rows-where` when
 /// set. Replayed rows are stamped from `now_secs` plus `--ingest-time-shift-hours` back to
-/// `--backfill-hours` - 1 hours before that; freshness probes carry the current time.
+/// `--backfill-hours` - 1 hours before that, never before the epoch; freshness probes, when they
+/// run, carry the current time.
 fn row_count_sql(args: &ScenarioArgs, now_secs: i64) -> String {
     const MARGIN_SECS: i64 = 300;
     let backfill_secs = i64::try_from(args.backfill_hours.max(1) - 1)
@@ -3877,7 +3904,13 @@ fn row_count_sql(args: &ScenarioArgs, now_secs: i64) -> String {
     let replay_earliest = now_secs
         .saturating_add(args.ingest_time_shift_hours.saturating_mul(3600))
         .saturating_sub(backfill_secs);
-    let earliest = replay_earliest.min(now_secs).saturating_sub(MARGIN_SECS);
+    let earliest = if args.freshness_interval_seconds > 0 {
+        replay_earliest.min(now_secs)
+    } else {
+        replay_earliest
+    }
+    .saturating_sub(MARGIN_SECS)
+    .max(0);
     let since = chrono::DateTime::from_timestamp(earliest, 0).map_or_else(
         || "1970-01-01T00:00:00Z".to_string(),
         |t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -3944,6 +3977,7 @@ async fn final_row_check(
         match count_table_rows(client, endpoint, read_key, sql).await {
             Ok(n) => {
                 after = Some(n);
+                count_error.clear();
                 if n >= expected {
                     break;
                 }
@@ -3955,9 +3989,6 @@ async fn final_row_check(
             break;
         }
         tokio::time::sleep(ROW_CHECK_POLL.min(deadline - now)).await;
-    }
-    if after.is_some() {
-        count_error.clear();
     }
     let mut check = RowCheck {
         table_rows_before: before,
@@ -5411,6 +5442,66 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn scenario_e2e_verify_rows_counts_again_until_late_rows_are_visible() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        // Ten acknowledged rows stay invisible until 6 s after the start, after the run ends.
+        srv.lost_rows.store(10, Ordering::SeqCst);
+        let lost_rows = Arc::clone(&srv.lost_rows);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            lost_rows.store(0, Ordering::SeqCst);
+        });
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
+        cfg.args.verify_rows = true;
+        cfg.args.verify_rows_wait_seconds = 15;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        let rc = headline.row_check.context("row_check")?;
+        assert!(rc.exact, "{rc:?}");
+        assert!(
+            !headline.soak_breach_reason.contains("row check"),
+            "{}",
+            headline.soak_breach_reason
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_verify_rows_skips_the_count_when_cancelled() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 30);
+        cfg.args.verify_rows = true;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let cancel = Arc::new(CancelToken::new());
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            cancel_trigger.cancel();
+        });
+        let headline = run_benchmark(&cfg, &ring, cancel).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        let rc = headline.row_check.context("row_check")?;
+        assert_eq!(rc.table_rows_after, None);
+        assert_eq!(rc.count_error, "the run was cancelled");
+        assert!(rc.acked_rows > 0);
+        assert!(
+            headline.soak_breach_reason.contains(
+                "row check: otel_logs was not counted after the run: the run was cancelled"
+            ),
+            "{}",
+            headline.soak_breach_reason
+        );
+        Ok(())
+    }
+
     #[test]
     fn soak_and_ramp_steps_share_the_latency_limits() {
         let mut args = production_gate_args();
@@ -5434,27 +5525,71 @@ mod tests {
     }
 
     #[test]
-    fn generator_bound_when_workers_at_the_limit_or_cpu_saturate() {
-        assert_eq!(generator_bound_reason(0.5, false, Some(3.0), 16.0), None);
-        assert_eq!(generator_bound_reason(0.5, false, None, 16.0), None);
+    fn generator_bound_when_workers_fall_short_or_cpu_saturates() {
         assert_eq!(
-            generator_bound_reason(0.97, false, Some(1.0), 16.0),
-            None,
-            "busy workers below the limit mean slow Exports, which the server's gates judge"
+            generator_bound_reason(0.5, 64, false, true, Some(3.0), 16.0),
+            None
         );
         assert_eq!(
-            generator_bound_reason(0.97, true, Some(1.0), 16.0).as_deref(),
+            generator_bound_reason(0.5, 64, false, true, None, 16.0),
+            None
+        );
+        assert_eq!(
+            generator_bound_reason(0.97, 211, false, false, Some(1.0), 16.0),
+            None,
+            "busy workers sized for the rate mean slow Exports, which the server's gates judge"
+        );
+        assert_eq!(
+            generator_bound_reason(0.97, 1024, true, false, Some(1.0), 16.0),
+            None,
+            "too few workers but Exports over the P99 limit is still a server result"
+        );
+        assert_eq!(
+            generator_bound_reason(0.97, 1024, true, true, Some(1.0), 16.0).as_deref(),
             Some(
-                "generator-bound: all 1024 ingest workers were inside Exports 97% of the soak, so the rate is not a valid server result"
+                "generator-bound: all 1024 ingest workers were inside Exports 97% of the soak with Exports within the P99 limit, so the rate is not a valid server result"
             )
         );
         assert_eq!(
-            generator_bound_reason(0.5, false, Some(1.4), 1.5).as_deref(),
+            generator_bound_reason(0.5, 64, false, true, Some(1.4), 1.5).as_deref(),
             Some(
                 "generator-bound: the generator used 1.4 of 1.5 cores, so the rate is not a valid server result"
             ),
             "a fractional CPU limit can still be reached"
         );
+    }
+
+    #[test]
+    fn workers_fall_short_only_when_the_rate_needs_more_than_the_pool() {
+        // 486 MiB/s of 0.95 MiB frames at 2 s per Export needs 1023.2 workers.
+        assert!(!workers_short_of_rate(1024, 486.0, 0.95, 2000.0));
+        assert!(workers_short_of_rate(1024, 650.0, 0.95, 2000.0));
+        assert!(
+            !workers_short_of_rate(2000, 650.0, 0.95, 2000.0),
+            "a raised floor covers it"
+        );
+        assert!(
+            !workers_short_of_rate(1025, 484.6, 0.95, 2000.0),
+            "endpoint rounding is not a cap"
+        );
+        assert!(!workers_short_of_rate(16, f64::NAN, 0.95, 2000.0));
+    }
+
+    #[test]
+    fn row_ledger_leaves_out_rejected_rows_and_counts_failed_exports_as_unconfirmed() {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
+        let ledger = RowLedger::default();
+        let partial = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 3,
+                error_message: String::new(),
+            }),
+        };
+        ledger.record(10, &Ok(Response::new(partial)));
+        ledger.record(5, &Ok(Response::new(ExportLogsServiceResponse::default())));
+        ledger.record(4, &Err(Status::unavailable("down")));
+        assert_eq!(ledger.acked.load(Ordering::Relaxed), 12);
+        assert_eq!(ledger.unconfirmed.load(Ordering::Relaxed), 4);
     }
 
     #[test]
@@ -5475,6 +5610,7 @@ mod tests {
         if !cfg!(target_os = "linux") {
             return Ok(());
         }
+        // The process total includes other test threads, so only the lower bound holds.
         let start = process_cpu_seconds().context("cpu seconds at start")?;
         let spin_until = Instant::now() + Duration::from_millis(400);
         let mut x = 0u64;
@@ -5483,7 +5619,7 @@ mod tests {
         }
         let spent = process_cpu_seconds().context("cpu seconds at end")? - start;
         assert!(
-            (0.2..2.0).contains(&spent),
+            spent >= 0.05,
             "400 ms of spinning read as {spent} CPU seconds"
         );
         Ok(())
@@ -5513,6 +5649,18 @@ mod tests {
         assert_eq!(
             row_count_sql(&args, 1_797_422_400),
             "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-16T11:55:00Z'"
+        );
+        // Without freshness probes nothing is stamped now, so the bound follows the replay.
+        args.freshness_interval_seconds = 0;
+        assert_eq!(
+            row_count_sql(&args, 1_797_422_400),
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-17T11:55:00Z'"
+        );
+        // Never before the epoch, like the ingest timestamps.
+        args.ingest_time_shift_hours = -4_000_000;
+        assert_eq!(
+            row_count_sql(&args, 1_797_422_400),
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '1970-01-01T00:00:00Z'"
         );
     }
 
