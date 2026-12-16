@@ -838,6 +838,63 @@ async fn grouped_count_distinct_through_a_spilling_repartition()
     ))
 }
 
+/// spiceai/datafusion#335 (on 2.4, spiceai/datafusion#336), a backport of
+/// apache/datafusion#26434. Pushing a
+/// `SortPreservingMergeExec`'s fetch into an ordered Parquet scan cleared the
+/// scan's `preserve_order`, which let limit pruning skip a row group that only
+/// partly matches the filter. Here that row group holds the smallest matching
+/// ids, so the query returned `4, 5, 6`. Spice reads Parquet with
+/// `pushdown_filters` on, which limit pruning needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 2;
+    });
+    // Row group 0 of `a.parquet` (ids 1 to 3) partly matches `passes = 1`, since
+    // id 1 does not; row group 1 (ids 4 to 6) fully matches.
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT value AS id, CASE WHEN value = 1 THEN 0 ELSE 1 END AS passes \
+                 FROM generate_series(1, 6)) TO '{}' STORED AS PARQUET \
+                 OPTIONS ('format.max_row_group_size' '3')",
+                dir.path().join("a.parquet").display()
+            ),
+            &format!(
+                "COPY (SELECT value AS id, 1 AS passes FROM generate_series(101, 103)) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '3')",
+                dir.path().join("b.parquet").display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE ordered_prune STORED AS PARQUET LOCATION '{}/' \
+                 WITH ORDER (id ASC)",
+                dir.path().display()
+            ),
+        ],
+    )
+    .await;
+    let sql = "SELECT id FROM ordered_prune WHERE passes = 1 ORDER BY id LIMIT 3";
+
+    // The plan the bug needs: the merge's fetch pushed into an ordered scan.
+    let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+        .await
+        .expect("the query plans")
+        .join("\n");
+    assert!(
+        plan.contains("SortPreservingMergeExec")
+            && plan.contains("limit=3")
+            && plan.contains("output_ordering=[id@0 ASC NULLS LAST]"),
+        "the merge's fetch is pushed into a scan that advertises `id ASC`:\n{plan}"
+    );
+    assert_eq!(
+        answer(&ctx, sql).await,
+        Ok(owned(&["2", "3", "4"])),
+        "the three smallest ids with `passes = 1`, in order"
+    );
+}
+
 /// spiceai/datafusion#327, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in
