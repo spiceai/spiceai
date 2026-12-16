@@ -75,12 +75,13 @@ steps:
     expect: { rows: [['3']] }
 
   # One query slot: a query cut off by the timeout frees it for the next at once.
+  # The join must not finish inside 3s: 10^10 pairs do on a fast runner, so use 10^12.
   - restart:
       patch:
         spicepod:
           runtime:
             query: { memory_limit: 64MiB, timeout: 3s, max_concurrent_queries: 1 }
-  - query: SELECT count(*) AS n FROM generate_series(1, 100000) AS a(x) CROSS JOIN generate_series(1, 100000) AS b(y) WHERE a.x + b.y < 0
-    expect-error: true
+  - query: SELECT count(*) AS n FROM generate_series(1, 1000000) AS a(x) CROSS JOIN generate_series(1, 1000000) AS b(y) WHERE a.x + b.y < 0
+    expect-error: exceeded the configured timeout of 3s
   - query: SELECT 1 AS one
     expect: { rows: [['1']] }
