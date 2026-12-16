@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{collections::HashMap, collections::HashSet, collections::VecDeque, sync::Arc};
+use std::{
+    collections::HashMap, collections::HashSet, collections::VecDeque, sync::Arc, time::Duration,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -22,7 +24,7 @@ use crate::{
     AcceleratorEngineNotAvailableSnafu, AcceleratorInitializationFailedSnafu, LogErrors, Result,
     Runtime, UnableToAttachViewSnafu,
     component::view::{View, ViewBuilder},
-    dataaccelerator::AccelerationSource,
+    dataaccelerator::{AccelerationSource, DataAccelerator},
     datafusion::{
         DeferredRefreshOutcome, TableInstance, ViewRefreshSchedule, resolve_table_reference,
     },
@@ -36,13 +38,14 @@ use datafusion::{
     sql::{parser::DFParser, sqlparser::dialect::PostgreSqlDialect},
 };
 use itertools::Itertools;
+use runtime_acceleration::change_sink::Publication;
 use runtime_metrics as metrics;
 use snafu::prelude::*;
 use tokio::sync::RwLock;
 use util::topological_ordering::{
     construct_effected_in_topological_order, construct_topological_ordering,
 };
-use util::warn_spaced;
+use util::{fibonacci_backoff::FibonacciBackoffBuilder, warn_spaced};
 
 /// Represents a validated view with its parsed dependencies
 pub(crate) struct ValidatedView {
@@ -820,15 +823,19 @@ impl Runtime {
         }
     }
 
-    pub(crate) async fn reload_view_on_writer_change(self: Arc<Self>, name: &TableReference) {
-        let _serialize = self.apply_app_lock.lock().await;
+    pub(crate) async fn reload_view_on_writer_change(
+        self: Arc<Self>,
+        name: &TableReference,
+        instance: &TableInstance,
+    ) {
+        let serialize = self.apply_app_lock.lock().await;
         if self.view_loads.is_pending(name) {
             tracing::debug!(
                 "Skipping writer-change reload for accelerated view '{name}' because a load is already pending."
             );
             return;
         }
-        if self.status.is_shutdown() {
+        if self.status.is_shutdown() || !self.df.table_instance_is_current(instance).await {
             return;
         }
         let Some(app) = self.read_app().await else {
@@ -842,45 +849,47 @@ impl Runtime {
             return;
         };
 
+        // A Spicepod change can supersede this load while it retries or waits for dependencies.
         let load = self.view_loads.begin_replacement(name).await;
-        let start = if self
+        let start = if let Some(engine) = self
             .recreate_awaits_writer_and_writes(current.view.as_ref())
             .await
         {
-            let Some(table) = self.df.accelerated_table(name).await else {
-                view::report_view_reopen_failure(
-                    &self.status,
+            let provider = self
+                .df
+                .get_accelerated_table_provider(&name.to_string())
+                .await;
+            let table = provider.as_deref().ok().and_then(|provider| {
+                spice_table::find_layer::<crate::accelerated::AcceleratedTable>(
+                    provider,
+                    spice_table::LayerWalk::Read,
+                )
+            });
+            let Some(table) = table else {
+                self.report_view_reopen_failure(
                     name,
                     "the current acceleration could not be opened for draining",
                 );
                 return;
             };
             if !Arc::clone(&self).remove_view(name).await {
-                view::report_view_reopen_failure(
-                    &self.status,
-                    name,
-                    "the current view could not be removed",
-                );
+                self.report_view_reopen_failure(name, "the current view could not be removed");
                 return;
             }
             self.status
                 .update_view(name, status::ComponentStatus::Refreshing);
-            // Readers may still hold the old view. Stop its producers before
-            // initialization drops the stored data.
-            let drained = table.drain_changes().await;
-            drop(table);
-            if let Err(cause) = drained {
-                let message = format!(
-                    "Failed to recreate accelerated view '{name}' after its writer changed, so the view is unavailable. Cause: {cause}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
-                );
-                tracing::warn!("{message}");
-                self.status
-                    .update_view(name, status::ComponentStatus::error_with_message(message));
+            drop(serialize);
+            // The recreate deletes the acceleration's data, so this instance
+            // holds no handle to the old table while it runs.
+            let drain = table.begin_changes_drain();
+            drop(provider);
+            if !self
+                .initialize_recreated_view(&current.view, engine.as_ref(), drain, &load)
+                .await
+            {
                 return;
             }
-            self.initialize_views_accelerators(std::slice::from_ref(&current))
-                .await;
-            ViewStart::ExistingAcceleration
+            ViewStart::WriterRecreate
         } else {
             ViewStart::WriterChanged
         };
@@ -893,11 +902,81 @@ impl Runtime {
             start,
         ) {
             if start == ViewStart::WriterChanged {
-                view::report_view_reopen_failure(&self.status, name, e);
+                self.report_view_reopen_failure(name, e);
             } else {
-                tracing::error!("Unable to load view {name}: {e}");
+                tracing::error!(
+                    "Failed to load accelerated view '{name}' after recreating it, so it is unavailable until Spice restarts or the Spicepod changes. Cause: {e}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
+                );
             }
         }
+    }
+
+    fn report_view_reopen_failure(&self, name: &TableReference, cause: impl std::fmt::Display) {
+        let message = view::view_reopen_warning(name, cause);
+        tracing::warn!("{message}");
+        self.status
+            .update_view(name, status::ComponentStatus::error_with_message(message));
+    }
+
+    async fn initialize_recreated_view(
+        &self,
+        view: &View,
+        engine: &dyn DataAccelerator,
+        drain: Publication,
+        load: &crate::init::view_loads::ViewLoad,
+    ) -> bool {
+        let name = &view.name;
+        let unavailable = |cause: &dyn std::fmt::Display, retry: &str| {
+            let message = format!(
+                "Failed to recreate accelerated view '{name}' after its writer changed, so the view is unavailable.{retry} Cause: {cause}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            tracing::warn!("{message}");
+            self.status
+                .update_view(name, status::ComponentStatus::error_with_message(message));
+        };
+        if let Err(error) = drain.wait().await {
+            unavailable(&error, "");
+            return false;
+        }
+
+        let superseded = load.token();
+        let shutdown = self.status.shutdown_token();
+        let mut backoff = FibonacciBackoffBuilder::new()
+            .max_duration(Some(Duration::from_mins(5)))
+            .build();
+        while !superseded.is_cancelled() && !shutdown.is_cancelled() {
+            // Let an in-flight initialization finish before a new definition can
+            // touch the same storage. Only the delay between attempts is cancelled.
+            let Err(error) =
+                engine
+                    .init(view)
+                    .await
+                    .context(AcceleratorInitializationFailedSnafu {
+                        name: engine.name().to_string(),
+                    })
+            else {
+                if superseded.is_cancelled() || shutdown.is_cancelled() {
+                    return false;
+                }
+                self.status
+                    .update_view(name, status::ComponentStatus::Refreshing);
+                return true;
+            };
+            let Some(delay) = backoff
+                .next_duration()
+                .filter(|_| super::dataset::retries_initialization(&error))
+            else {
+                unavailable(&error, "");
+                return false;
+            };
+            unavailable(&error, " Spice will retry opening it.");
+            tokio::select! {
+                () = superseded.cancelled() => return false,
+                () = shutdown.cancelled() => return false,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        false
     }
 
     /// Registers `reader` again, unless a Spicepod change since removed or redefined it
@@ -996,7 +1075,7 @@ impl Runtime {
             if let Err(e) = &notifier
                 && start == ViewStart::WriterChanged
             {
-                view::report_view_reopen_failure(&runtime.status, &view_name, e);
+                runtime.report_view_reopen_failure(&view_name, e);
                 return;
             }
             drop(startup_load);

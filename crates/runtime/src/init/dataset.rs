@@ -2075,9 +2075,9 @@ impl Runtime {
         true
     }
 
-    /// Reload the datasets and accelerated views named on `changes`.
-    /// A takeover reopens the committed acceleration and starts refreshes,
-    /// and a handover stops refreshes.
+    /// Reload each dataset named on `changes`, whose shared acceleration
+    /// changed writer: a takeover reopens it from what the previous writer
+    /// committed and starts its refresh, a handover stops its refresh.
     ///
     /// Holds the runtime only while it handles a change. The senders of
     /// `changes` belong to the runtime's own `DataFusion`, so a strong
@@ -2087,14 +2087,16 @@ impl Runtime {
     /// stopped one's metastore connections to files since replaced.
     pub(crate) async fn reload_on_writer_changes(
         runtime: std::sync::Weak<Self>,
-        mut changes: tokio::sync::mpsc::UnboundedReceiver<TableReference>,
+        mut changes: tokio::sync::mpsc::UnboundedReceiver<crate::datafusion::WriterRoleChange>,
     ) {
+        use crate::datafusion::WriterRoleChange;
+
         let mut queued = std::collections::VecDeque::new();
         loop {
-            let name = match queued.pop_front() {
+            let change = match queued.pop_front() {
                 Some(name) => name,
                 None => match changes.recv().await {
-                    Some(name) => name,
+                    Some(change) => change,
                     None => return,
                 },
             };
@@ -2107,53 +2109,67 @@ impl Runtime {
             if this.status.is_shutdown() {
                 return;
             }
+            let name = match change {
+                WriterRoleChange::Dataset(name) => name,
+                WriterRoleChange::View(name, instance) => {
+                    if let Some(instance) = instance.get().cloned() {
+                        tokio::spawn(async move {
+                            this.reload_view_on_writer_change(&name, &instance).await;
+                        });
+                    } else {
+                        tracing::debug!(
+                            "Skipping writer-change reload for accelerated view '{name}' because the table has not finished opening."
+                        );
+                    }
+                    continue;
+                }
+            };
             let Some(app) = this.read_app().await else {
                 continue;
             };
             // A catalog's tables are synthesized, not declared in the Spicepod.
-            let dataset = Arc::clone(&this)
+            let Some(dataset) = Arc::clone(&this)
                 .get_valid_datasets(&app, LogErrors(false))
                 .into_iter()
                 .find(|ds| ds.name == name)
-                .or_else(|| this.synthesized_datasets.read().get(&name).cloned());
-            if let Some(dataset) = dataset {
-                // A reload that unregistered the dataset and then failed to load it
-                // again is retried as an added dataset's load is, rather than wait
-                // for another change of writer that may never come.
-                if let Some(bootstrap) = Arc::clone(&this)
-                    .update_dataset_with_reload(
-                        Arc::clone(&dataset),
-                        BootstrapStatus::None.into(),
-                        ReloadCause::WriterChanged,
-                    )
-                    .await
-                {
-                    let runtime = Arc::clone(&this);
-                    let load_semaphore = Arc::clone(&this.dataset_load_semaphore);
-                    let load = this.dataset_loads.begin(&dataset.name);
-                    tokio::spawn(async move {
-                        runtime
-                            .load_dataset(dataset, bootstrap, load_semaphore, load)
-                            .await;
-                    });
-                }
-            } else if Arc::clone(&this)
-                .get_valid_views(&app, LogErrors(false))
-                .iter()
-                .any(|view| view.view.name == name && view.view.acceleration().is_some())
+                .or_else(|| this.synthesized_datasets.read().get(&name).cloned())
+            else {
+                continue;
+            };
+            // A reload that unregistered the dataset and then failed to load it
+            // again is retried as an added dataset's load is, rather than wait
+            // for another change of writer that may never come.
+            if let Some(bootstrap) = Arc::clone(&this)
+                .update_dataset_with_reload(
+                    Arc::clone(&dataset),
+                    BootstrapStatus::None.into(),
+                    ReloadCause::WriterChanged,
+                )
+                .await
             {
                 let runtime = Arc::clone(&this);
-                let name = name.clone();
+                let load_semaphore = Arc::clone(&this.dataset_load_semaphore);
+                let load = this.dataset_loads.begin(&dataset.name);
                 tokio::spawn(async move {
-                    runtime.reload_view_on_writer_change(&name).await;
+                    runtime
+                        .load_dataset(dataset, bootstrap, load_semaphore, load)
+                        .await;
                 });
             }
-            // One pending request per table is enough. A table still serving
-            // the wrong role after a reload asks again later.
+            // Requests for this dataset that arrived during its reload were
+            // made by the table it replaced (a table still serving the wrong
+            // role asks again), so they are answered; a table that still
+            // serves the wrong role asks again later.
             while let Ok(next) = changes.try_recv() {
-                if next != name && !queued.contains(&next) {
-                    queued.push_back(next);
+                if let WriterRoleChange::Dataset(dataset) = &next
+                    && (*dataset == name
+                        || queued.iter().any(|change| {
+                            matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
+                        }))
+                {
+                    continue;
                 }
+                queued.push_back(next);
             }
         }
     }
@@ -2167,29 +2183,25 @@ impl Runtime {
             .await
     }
 
-    /// Whether `source` waits to drop its acceleration for `mode: file_create`
+    /// The engine if `source` waits to drop its acceleration for `mode: file_create`
     /// (see `DataAccelerator::recreate_awaits_writer`) and this instance now
     /// writes it.
     pub(super) async fn recreate_awaits_writer_and_writes(
         &self,
         source: &dyn AccelerationSource,
-    ) -> bool {
-        let Some(acceleration) = source.acceleration() else {
-            return false;
-        };
-        let Some(engine) = self
+    ) -> Option<Arc<dyn crate::dataaccelerator::DataAccelerator>> {
+        let acceleration = source.acceleration()?;
+        let engine = self
             .df
             .accelerator_engine_registry()
             .get_accelerator_engine(acceleration.engine)
-            .await
-        else {
-            return false;
-        };
-        engine.recreate_awaits_writer(source)
+            .await?;
+        (engine.recreate_awaits_writer(source)
             && engine
                 .writer_role(source)
                 .await
-                .is_some_and(|role| *role.writes.borrow())
+                .is_some_and(|role| *role.writes.borrow()))
+        .then_some(engine)
     }
 
     /// Returns the bootstrap to load the dataset with, retrying, when the full
@@ -2235,7 +2247,10 @@ impl Runtime {
         // initializes the dataset again, rather than the table being swapped
         // for one over the same committed state.
         let recreate = cause == ReloadCause::WriterChanged
-            && self.recreate_awaits_writer_and_writes(ds.as_ref()).await;
+            && self
+                .recreate_awaits_writer_and_writes(ds.as_ref())
+                .await
+                .is_some();
 
         match Arc::clone(&self)
             .load_dataset_connector(Arc::clone(&ds))
@@ -3852,7 +3867,7 @@ fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str)
 /// as `runtime.state.location` being unreachable at startup, or a read waiting
 /// for reconciliation of a write whose outcome is unknown. The latter retries
 /// initialization, never the original write.
-fn retries_initialization(err: &Error) -> bool {
+pub(super) fn retries_initialization(err: &Error) -> bool {
     matches!(err, Error::AcceleratorInitializationFailed { .. })
         && (runtime_acceleration::is_transient_object_store_failure(err)
             || std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source())
