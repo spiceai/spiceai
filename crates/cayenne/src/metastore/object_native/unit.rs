@@ -47,8 +47,8 @@ limitations under the License.
 //!   data writes, commits what it accepted, and hands the lease to the
 //!   requester, which takes it over at once. Any other holder ignores it, so
 //!   a unit that moved after the requester last read its holder stays where
-//!   it is. Each instance asks at most once, and hands over at most one
-//!   unit, per lease duration.
+//!   it is. Each instance asks at most once per lease duration, and a holder
+//!   hands each unit over at most once per lease duration.
 //! - **Shutdown.** A graceful shutdown hands every unit it writes back the
 //!   same way before anything else stops, so another instance takes over
 //!   without waiting for the leases to lapse.
@@ -582,7 +582,15 @@ impl Units {
                     unit.subject(),
                     held.len(),
                 );
-                *self.requested.lock() = Some(unit.request.clone());
+                // This instance keeps one request open: one for another unit
+                // that its holder ignored would otherwise move that unit if it
+                // returned to the instance the request names.
+                let previous = self.requested.lock().replace(unit.request.clone());
+                if let Some(previous) = previous.filter(|previous| *previous != unit.request)
+                    && let Err(error) = self.store.delete(&previous).await
+                {
+                    tracing::debug!("Failed to withdraw handoff request {previous}: {error}");
+                }
             }
             Err(error) => tracing::debug!(
                 "Failed to ask instance '{busiest}' to hand over {}: {error}",
@@ -690,7 +698,8 @@ pub(super) struct UnitLease {
     held: tokio::sync::Mutex<Held>,
     /// The instance that held the lease when it was last read.
     holder: Mutex<Option<String>>,
-    /// The version of the last handoff request this process answered.
+    /// The version of the last handoff request this process read, whether it
+    /// answered it or ignored it.
     handled_request: Mutex<Option<UpdateVersion>>,
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
@@ -2101,8 +2110,12 @@ mod tests {
                 b_x.writer_generation().await.is_some(),
                 "b, which wrote no unit, did not take x over from a"
             );
-            // c last read a writing both units, so it asks for x too.
+            // c last read a writing both units, so it asks a for x too.
             c_units.balance().await;
+            assert_eq!(
+                request(&store, "x").await,
+                Some(("c".to_string(), "a".to_string()))
+            );
             keep(&b_x).await;
             keep(&c_x).await;
             assert_eq!(
@@ -2114,6 +2127,68 @@ mod tests {
                 "x moved again, from b to c"
             );
             let _ = (a_y, a_units, b_units, c_units);
+        }
+
+        /// The requester and the holder named by the handoff request waiting
+        /// beside dataset `dataset`'s lease, if one is.
+        async fn request(store: &Arc<dyn ObjectStore>, dataset: &str) -> Option<(String, String)> {
+            let path = request_path(&Path::from(dataset).join("leases").join("writer.json"));
+            let bytes = match store.get(&path).await {
+                Ok(found) => found.bytes().await.expect("read the handoff request"),
+                Err(object_store::Error::NotFound { .. }) => return None,
+                Err(error) => panic!("read the handoff request: {error}"),
+            };
+            let request: HandoffRequest =
+                serde_json::from_slice(&bytes).expect("parse the handoff request");
+            Some((request.requester, request.holder))
+        }
+
+        /// An instance that asks for another unit withdraws the request it
+        /// made before: a request its holder ignored would otherwise wait
+        /// beside that lease and move the unit if it returned to the instance
+        /// the request names.
+        #[tokio::test]
+        async fn a_request_for_another_unit_withdraws_the_one_before() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let a_units = units(&store, "a", WriteUnits::default());
+            let b_units = units(&store, "b", WriteUnits::default());
+            let c_units = units(&store, "c", WriteUnits::default());
+            let mut held = Vec::new();
+            for dataset in ["x", "y", "z"] {
+                held.push(open(&store, &a_units, "a", dataset, true).await);
+            }
+            let mut standbys = Vec::new();
+            for (units, identity) in [(&b_units, "b"), (&c_units, "c")] {
+                for dataset in ["x", "y", "z"] {
+                    standbys.push(open(&store, units, identity, dataset, false).await);
+                }
+            }
+            for standby in &standbys {
+                keep(standby).await;
+            }
+            let (b_x, c_x) = (&standbys[0], &standbys[3]);
+            b_units.balance().await;
+            keep(&held[0]).await;
+            keep(b_x).await;
+            c_units.balance().await;
+            keep(b_x).await;
+            assert_eq!(
+                (
+                    b_x.writer_generation().await.is_some(),
+                    request(&store, "x").await
+                ),
+                (true, Some(("c".to_string(), "a".to_string()))),
+                "b, which took x over from a, answered c's request addressed to a"
+            );
+            // c now reads b writing x, and asks a for y instead.
+            keep(c_x).await;
+            c_units.balance().await;
+            assert_eq!(
+                (request(&store, "x").await, request(&store, "y").await),
+                (None, Some(("c".to_string(), "a".to_string()))),
+                "c's request for x still waits beside x's lease"
+            );
+            let _ = (held, a_units, b_units, c_units);
         }
 
         /// Datasets declared on a consumer after the instance opened (a
