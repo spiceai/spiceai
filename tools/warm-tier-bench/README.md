@@ -82,6 +82,7 @@ GET of a block (at the cache's block size) an earlier GET already fetched.
 The cache's volume is fixed and roomy (1 PiB free), so `--disk-mb` alone sets
 its capacity whatever the machine's free space. Its directory is a fresh
 temporary directory per run unless `--cache-dir` is given.
+The warm tier keeps open at most half the shell's open-file limit of slab files (`ulimit -n`); `spiced` raises its own limit at startup, so run the tool with `ulimit -n` of at least 16384 to measure what `spiced` would do.
 
 ### Against RustFS
 
@@ -201,7 +202,7 @@ so queueing is understated.
 | `--arm disk\|none` | `disk` | `none`: the store alone, the no-cache baseline |
 | `--disk-mb` | per workload | the cache budget |
 | `--block-kib` | 1024 | block size |
-| `--slab-mib` | quarter of the budget, at most 256 | slab size |
+| `--slab-mib` | 16, or an eighth of a budget under 128 MiB | slab size, of both write streams |
 | `--eviction value-per-byte\|least-recently-read` | `value-per-byte` | which slab a reclaim takes first: least worth per byte by the read-frequency sketch (shipped), or the slab whose newest read is oldest |
 | `--write-through on\|off` | `on` | `off`: uploads through the cache are not copied into it |
 | `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |
@@ -292,8 +293,8 @@ reference = "shipped"    # the arm the others are compared with
 name = "shipped"
 
 [[arm]]
-name = "slab16"
-args = ["--slab-mib", "16"]
+name = "slab64"
+args = ["--slab-mib", "64"]
 # bin = "/path/to/other/warm-tier-bench"   # another build: A/B of a code change
 
 [[step]]

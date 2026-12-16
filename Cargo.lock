@@ -22756,6 +22756,7 @@ dependencies = [
  "http-egress",
  "http-retry",
  "jsonwebtoken",
+ "parking_lot",
  "reqwest 0.13.4",
  "secrecy",
  "serde",
