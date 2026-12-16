@@ -2979,41 +2979,68 @@ mod tests {
         }
     }
 
-    /// Write `writes` writes of two appends that take 20 ms and whose callers
-    /// are back 2 ms later. A write returns `cycle_plain` after the one before
-    /// it in a trial without the wait and `cycle_waiting` in a trial with it,
-    /// so a trial takes half of that for each append it stores. Returns the
-    /// way of each run of writes, `W` with the wait and `P` without, and how
-    /// many writes the run had.
-    async fn ways_of_writes(
-        writes: usize,
-        cycle_plain: Duration,
-        cycle_waiting: Duration,
-    ) -> String {
-        ways_of_writes_as(
-            writes,
-            |_, waits| {
-                if waits { cycle_waiting } else { cycle_plain }
-            },
-        )
-        .await
+    /// What a test tells the queue of one write: the appends it stored, how
+    /// long it took, and how long after the write before it returned it began.
+    /// `failed_first` reports a write that failed, as long, ahead of it.
+    #[derive(Clone, Copy)]
+    struct Wrote {
+        appends: usize,
+        took: Duration,
+        after: Duration,
+        failed_first: bool,
     }
 
-    /// As [`ways_of_writes`], where `cycle` gives the time after which the next
-    /// write returns, from the number of the write (the first is 1) and
-    /// whether its trial waits.
-    async fn ways_of_writes_as(writes: usize, cycle: impl Fn(usize, bool) -> Duration) -> String {
+    /// A write without the wait: two appends in 20 ms, begun as the write
+    /// before it returned. A trial of them takes 10 ms for each append.
+    const PLAIN: Wrote = Wrote {
+        appends: 2,
+        took: Duration::from_millis(20),
+        after: Duration::ZERO,
+        failed_first: false,
+    };
+
+    /// A write of `appends` appends that took `took` and began `after` after
+    /// the write before it returned.
+    const fn wrote(appends: usize, took: Duration, after: Duration) -> Wrote {
+        Wrote {
+            appends,
+            took,
+            after,
+            failed_first: false,
+        }
+    }
+
+    /// Tell a queue of `writes` writes, one after another. `write` gives each
+    /// from its number (the first is 1) and whether its trial waits. The
+    /// callers of a write are back 2 ms after it returned. Returns the way of
+    /// each run of writes, `W` with the wait and `P` without, and how many
+    /// writes the run had.
+    async fn ways_of(writes: usize, write: impl Fn(usize, bool) -> Wrote) -> String {
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
         let mut runs: Vec<(char, usize)> = Vec::new();
-        for write in 1..=writes {
+        let mut callers = 0;
+        for number in 1..=writes {
             let waits = queue.waits();
             let way = if waits { 'W' } else { 'P' };
             match runs.last_mut() {
                 Some((last, count)) if *last == way => *count += 1,
                 _ => runs.push((way, 1)),
             }
-            write_then_callers_back(&queue, &table, 20 * MS, cycle(write, waits), 2 * MS).await;
+            let this = write(number, waits);
+            let begins_and_takes = this.after + this.took;
+            let back_after = (2 * MS).min(begins_and_takes);
+            tokio::time::advance(back_after).await;
+            for _ in 0..callers {
+                drop(enqueue_unkeyed(&queue, &table, 1).await);
+            }
+            tokio::time::advance(begins_and_takes - back_after).await;
+            if this.failed_first {
+                queue.write_failed();
+                tokio::time::advance(begins_and_takes).await;
+            }
+            queue.written(this.appends, this.took);
+            callers = this.appends;
         }
         runs.iter()
             .map(|(way, count)| format!("{way}{count}"))
@@ -3021,16 +3048,22 @@ mod tests {
             .join(" ")
     }
 
-    /// The wait is kept while more appends are stored with it. A trial takes
-    /// 20 ms for each append without it and 10 ms with it: after its first
-    /// trial the queue tries the wait and keeps it. A trial without the wait
-    /// is then clearly behind, so it ends after its fifth write, and the wait
-    /// is held for four times as many trials each time: 4, 16, then 64.
+    /// A write with the wait that pays: four appends in 22 ms, begun 8 ms
+    /// after the write before it returned. Its trial takes 7.5 ms for each
+    /// append, against the 10 ms of [`PLAIN`], though each of its writes
+    /// comes later than a plain one.
+    const PAYS: Wrote = wrote(4, Duration::from_millis(22), Duration::from_millis(8));
+
+    /// The wait is kept while more appends are stored with it. After its first
+    /// trial the queue tries the wait, writes one more trial without it, and
+    /// compares the wait with both: it keeps the wait. A trial without the wait
+    /// is then clearly behind, so it ends after its sixth write, and the wait
+    /// is held for twice as many trials each time: 2, 4, 8, then 16.
     #[tokio::test(start_paused = true)]
     async fn the_wait_is_kept_while_more_appends_are_stored_with_it() {
         assert_eq!(
-            ways_of_writes(1500, 40 * MS, 20 * MS).await,
-            "P16 W32 P5 W64 P5 W256 P5 W1024 P5 W88"
+            ways_of(632, |_, waits| if waits { PAYS } else { PLAIN }).await,
+            "P16 W16 P16 W16 P6 W48 P6 W80 P6 W144 P6 W272"
         );
     }
 
@@ -3038,55 +3071,114 @@ mod tests {
     /// again after two trials, then four, then eight.
     #[tokio::test(start_paused = true)]
     async fn the_wait_is_dropped_when_no_more_appends_are_stored_with_it() {
+        // Four appends in 24 ms, begun 16 ms late: 10 ms for each, as without.
+        let ties = wrote(4, 24 * MS, 16 * MS);
         assert_eq!(
-            ways_of_writes(304, 40 * MS, 40 * MS).await,
-            "P16 W16 P32 W16 P64 W16 P128 W16"
+            ways_of(352, |_, waits| if waits { ties } else { PLAIN }).await,
+            "P16 W16 P48 W16 P80 W16 P144 W16"
         );
         // Less time for each append by less than one part in twenty is not less.
+        let barely = wrote(4, 24 * MS, Duration::from_micros(14_400));
         assert_eq!(
-            ways_of_writes(80, 40 * MS, Duration::from_micros(38_200)).await,
-            "P16 W16 P32 W16"
+            ways_of(96, |_, waits| if waits { barely } else { PLAIN }).await,
+            "P16 W16 P48 W16"
         );
+        let just = wrote(4, 24 * MS, 14 * MS);
         assert_eq!(
-            ways_of_writes(144, 40 * MS, 38 * MS).await,
-            "P16 W32 P16 W32 P16 W32",
-            "19 ms against 20 ms for each append is one part in twenty: the wait is kept, \
+            ways_of(144, |_, waits| if waits { just } else { PLAIN }).await,
+            "P16 W16 P16 W16 P16 W48 P16",
+            "9.5 ms against 10 ms for each append is one part in twenty: the wait is kept, \
              and a trial without it, not clearly behind, runs all its writes"
         );
     }
 
     /// A trial of the wait that stores clearly fewer appends ends after its
-    /// fifth write, and the wait is tried again after four trials, then
-    /// sixteen, then sixty-four: 24 ms for each append with it against 20 ms.
+    /// sixth write: three appends in 22 ms, begun 14 ms late, are 12 ms for
+    /// each against 10 ms. A trial cut short only doubles the trials before
+    /// the wait is tried again: so few writes may hold one long one.
     #[tokio::test(start_paused = true)]
     async fn a_trial_of_the_wait_that_is_clearly_behind_ends_early() {
+        let behind = wrote(3, 22 * MS, 14 * MS);
         assert_eq!(
-            ways_of_writes(1380, 40 * MS, 48 * MS).await,
-            "P16 W5 P64 W5 P256 W5 P1024 W5"
+            ways_of(312, |_, waits| if waits { behind } else { PLAIN }).await,
+            "P16 W6 P48 W6 P80 W6 P144 W6"
         );
         // Behind by less than one part in ten of its own time is not clearly
-        // behind: the trial runs all its writes, and the hold only doubles.
+        // behind: the trial runs all its writes.
+        let a_little = wrote(4, 24 * MS, 20 * MS);
         assert_eq!(
-            ways_of_writes(80, 40 * MS, 44 * MS).await,
-            "P16 W16 P32 W16"
+            ways_of(96, |_, waits| if waits { a_little } else { PLAIN }).await,
+            "P16 W16 P48 W16"
         );
     }
 
     /// A kept wait that stops paying is tried against writing without it at
-    /// once, not after the trials it was to be held for. With the wait a trial
-    /// takes 10 ms for each append until write 200, and then 22 ms against the
-    /// 20 ms of a trial without it: the first whole trial at 22 ms (writes 203
-    /// to 218) is followed by one without the wait, which wins.
+    /// once, not after the trials it was to be held for. From write 151 a
+    /// write with the wait takes 11 ms for each append: the trial that holds
+    /// writes 141 to 156 is clearly behind the wait's own time when it last
+    /// won, so a trial without the wait follows it, and wins.
     #[tokio::test(start_paused = true)]
     async fn a_kept_wait_that_stops_paying_is_tried_against_no_wait_at_once() {
+        let no_longer = wrote(4, 24 * MS, 20 * MS);
         assert_eq!(
-            ways_of_writes_as(298, |write, waits| match (waits, write > 200) {
-                (false, _) => 40 * MS,
-                (true, false) => 20 * MS,
-                (true, true) => 44 * MS,
+            ways_of(236, |number, waits| match (waits, number > 150) {
+                (false, _) => PLAIN,
+                (true, false) => PAYS,
+                (true, true) => no_longer,
             })
             .await,
-            "P16 W32 P5 W64 P5 W96 P32 W16 P32"
+            "P16 W16 P16 W16 P6 W48 P6 W32 P16 W16 P16 W16 P16"
+        );
+    }
+
+    /// A load that speeds up does not make the later trial win. Every write
+    /// begins a little sooner than the one before, with the wait or without
+    /// it: a trial of the wait is compared with the trials without it before
+    /// and after, and stores no more appends than they do.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_that_speeds_up_does_not_make_the_later_trial_win() {
+        assert_eq!(
+            ways_of(112, |number, _| {
+                let sooner = u64::try_from(number).expect("a small number") * 150;
+                wrote(2, 20 * MS, Duration::from_micros(20_000 - sooner))
+            })
+            .await,
+            "P16 W16 P48 W16 P16"
+        );
+    }
+
+    /// Time in which nothing arrives is not the wait's doing: a write that
+    /// begins two seconds after the one before it does not end a kept wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_gap_does_not_end_a_kept_wait() {
+        assert_eq!(
+            ways_of(236, |number, waits| match (waits, number == 150) {
+                (false, _) => PLAIN,
+                (true, false) => PAYS,
+                (true, true) => wrote(4, 22 * MS, Duration::from_secs(2)),
+            })
+            .await,
+            "P16 W16 P16 W16 P6 W48 P6 W80 P6 W26"
+        );
+    }
+
+    /// Nor are writes that fail: six of them among the writes of one trial do
+    /// not end a kept wait.
+    #[tokio::test(start_paused = true)]
+    async fn failed_writes_do_not_end_a_kept_wait() {
+        assert_eq!(
+            ways_of(236, |number, waits| {
+                match (waits, (145..=150).contains(&number)) {
+                    (false, _) => PLAIN,
+                    (true, false) => PAYS,
+                    (true, true) => Wrote {
+                        failed_first: true,
+                        ..PAYS
+                    },
+                }
+            })
+            .await,
+            "P16 W16 P16 W16 P6 W48 P6 W80 P6 W26"
         );
     }
 
