@@ -285,7 +285,16 @@ verifyFetch() {
         if [ -n "${GITHUB_TOKEN:-}" ]; then
             set -- "$@" -H "Authorization: Bearer $GITHUB_TOKEN"
         fi
-        "$@" "$vf_url" -o "$vf_out"
+        vf_status=$("$@" -w '%{http_code}' "$vf_url" -o "$vf_out") || return
+        # Some curl releases, such as 8.14.1, exit 0 after an HTTP error that --retry does not
+        # retry, such as a 404, so the status of the last response decides.
+        case "$vf_status" in
+            *2[0-9][0-9]) ;;
+            *)
+                rm -f "$vf_out"
+                return 22
+                ;;
+        esac
     else
         # -nv, not -q: on a failure wget then says why, such as a 401 for an invalid GITHUB_TOKEN.
         set -- wget -nv -T 15
