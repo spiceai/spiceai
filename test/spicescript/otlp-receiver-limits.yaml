@@ -8,7 +8,8 @@ description: >
   gzip body) is refused with a 400
   that asks the client to split the export, and spiced keeps serving. The
   large body comes from a client in a container, since a script cannot spell
-  it out.
+  it out, and it sends the instance's API key, which the runner requires when it
+  binds `spiced` beyond loopback.
 
 sources:
   # A client that reaches spiced on the host and builds the large body.
@@ -57,6 +58,7 @@ steps:
             "Host: ${instance.host_from_container}:${instance.http_port}\r\n"
             "Content-Type: application/json\r\n"
             "Content-Encoding: gzip\r\n"
+            "X-API-Key: ${instance.api_key}\r\n"
             f"Content-Length: {len(body)}\r\n"
             "Connection: close\r\n\r\n"
         ).encode()
