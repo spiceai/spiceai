@@ -649,7 +649,7 @@ directory and its folders are mode `0700` and every file `0600`, whatever the
 umask.
 
 `cayenne_warm_tier_blocks_file_size_mb` (expert tuning) sets another size for
-new slabs; see [Sizing](#sizing-and-mount-rules) for its range.
+new slabs; see [Sizing](#sizing) for its range.
 
 **Entry.** A 4 KiB header page, then the block's bytes padded to 4 KiB, so
 data is page-aligned; one positional write covers the entry.
