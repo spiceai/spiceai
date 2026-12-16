@@ -681,6 +681,9 @@ struct SearchProbeSummary {
     /// Probe queries that failed or timed out, by query.
     sql_query_errors: u64,
     search_query_errors: u64,
+    /// Milliseconds from the write's acknowledgement, counting each missed probe as slower than
+    /// every find: `None` when the percentile falls among the misses (beyond the timeout), and
+    /// the maximum is `None` once any probe missed.
     search_p99_ms: Option<f64>,
     search_p999_ms: Option<f64>,
     search_max_ms: Option<f64>,
@@ -870,7 +873,13 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
         headline.soak_passed
     );
     for p in &headline.search_probes {
-        let ms = |v: Option<f64>| v.map_or_else(|| "none".to_string(), |v| format!("{v:.0} ms"));
+        // `None` with misses means beyond the timeout.
+        let ms = |v: Option<f64>, missed: u64| {
+            v.map_or_else(
+                || if missed > 0 { "> timeout" } else { "none" }.to_string(),
+                |v| format!("{v:.0} ms"),
+            )
+        };
         eprintln!(
             "SEARCH PROBES ({}): {} found of {} (missed={} sql_errors={} search_errors={}) search p99={} p99.9={} max={} | sql p99={}",
             p.endpoint,
@@ -879,10 +888,10 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
             p.missed,
             p.sql_query_errors,
             p.search_query_errors,
-            ms(p.search_p99_ms),
-            ms(p.search_p999_ms),
-            ms(p.search_max_ms),
-            ms(p.sql_p99_ms)
+            ms(p.search_p99_ms, p.missed),
+            ms(p.search_p999_ms, p.missed),
+            ms(p.search_max_ms, p.missed),
+            ms(p.sql_p99_ms, p.sql_missed)
         );
     }
     if headline.generator_bound {
@@ -1128,6 +1137,34 @@ impl Histogram {
         let raw_idx = (q * samples.len() as f64).ceil().max(1.0) as usize - 1;
         let idx = raw_idx.min(samples.len() - 1);
         Some(samples[idx])
+    }
+
+    /// The nearest-rank `q` percentile of the observed values together with `censored` more that
+    /// are larger than all of them (probes that timed out): `None` when it falls among those, or
+    /// when there are no values.
+    fn percentile_censored(&self, q: f64, censored: u64) -> Option<f64> {
+        let (mut samples, observed) = {
+            let inner = lock_unpoisoned(&self.inner);
+            if inner.samples.is_empty() {
+                return None;
+            }
+            (inner.samples.clone(), inner.seen)
+        };
+        samples.sort_by(f64::total_cmp);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "ranks fit in u64"
+        )]
+        let rank = (q * (observed + censored) as f64).ceil().max(1.0) as u64;
+        if rank > observed {
+            return None;
+        }
+        // The kept samples are a uniform sample of the observed values; scale the rank to them.
+        let n = samples.len() as u64;
+        let idx = usize::try_from((rank * n).div_ceil(observed).max(1) - 1).ok()?;
+        samples.get(idx.min(samples.len() - 1)).copied()
     }
 }
 
@@ -1585,11 +1622,23 @@ impl EndpointSearchProbe {
             sql_missed: c.sql_missed.soak,
             sql_query_errors: c.sql_errors.soak,
             search_query_errors: c.search_errors.soak,
-            search_p99_ms: self.search_soak.percentile(0.99).map(round2),
-            search_p999_ms: self.search_soak.percentile(0.999).map(round2),
-            search_max_ms: (found > 0).then(|| round2(self.search_soak.snapshot().max)),
-            sql_p99_ms: self.sql_soak.percentile(0.99).map(round2),
-            sql_max_ms: (c.probes.soak > c.sql_missed.soak)
+            // A missed probe took longer than the timeout, so a percentile that falls among the
+            // misses, and the maximum once any probe missed, are unknown: `None`.
+            search_p99_ms: self
+                .search_soak
+                .percentile_censored(0.99, c.missed.soak)
+                .map(round2),
+            search_p999_ms: self
+                .search_soak
+                .percentile_censored(0.999, c.missed.soak)
+                .map(round2),
+            search_max_ms: (found > 0 && c.missed.soak == 0)
+                .then(|| round2(self.search_soak.snapshot().max)),
+            sql_p99_ms: self
+                .sql_soak
+                .percentile_censored(0.99, c.sql_missed.soak)
+                .map(round2),
+            sql_max_ms: (c.probes.soak > c.sql_missed.soak && c.sql_missed.soak == 0)
                 .then(|| round2(self.sql_soak.snapshot().max)),
         }
     }
@@ -6507,6 +6556,29 @@ mod tests {
                 .all(|q| !q.contains("text_search") && !q.contains("search-probe")),
         );
         Ok(())
+    }
+
+    /// Nearest-rank percentiles over 1..=95 ms plus 5 timed-out probes (100 in all): rank
+    /// ceil(q * 100). Ranks up to 95 are observed values; above that the value is unknown.
+    #[test]
+    fn censored_percentiles_count_misses_as_slower_than_every_find() {
+        let h = Histogram::new(1_000);
+        for v in 1..=95 {
+            h.observe(f64::from(v));
+        }
+        assert_eq!(h.percentile_censored(0.5, 5), Some(50.0));
+        assert_eq!(h.percentile_censored(0.95, 5), Some(95.0));
+        assert_eq!(h.percentile_censored(0.96, 5), None);
+        assert_eq!(h.percentile_censored(0.99, 5), None);
+        assert_eq!(h.percentile_censored(0.99, 0), Some(95.0));
+        assert_eq!(Histogram::new(10).percentile_censored(0.5, 3), None);
+        // A kept sample of 10 out of 95 still answers by scaled rank.
+        let kept = Histogram::new(10);
+        for v in 1..=95 {
+            kept.observe(f64::from(v));
+        }
+        assert!(kept.percentile_censored(0.5, 5).is_some());
+        assert_eq!(kept.percentile_censored(0.99, 5), None);
     }
 
     #[test]
