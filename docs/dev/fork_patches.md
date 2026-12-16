@@ -119,7 +119,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `c7e5046ae9fcdb17984afccac547b7d8586ccb6c` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `f2223855492e6d8858588ff4692f5652651c5ef5` | `lukim/postgres-session-timezone-utc` (spiceai/datafusion-table-providers#139, on `spiceai-55`) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d9f3e75c7c623c56b0fb82baf59b8a2718c40158` | `spiceai-55` (includes the merged session TimeZone fix, spiceai/datafusion-table-providers#139) |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
