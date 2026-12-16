@@ -1,0 +1,118 @@
+name: object-native-view-takeover
+tags: []
+description: >
+  Two instances share one local-directory state location and one Postgres
+  source. Both serve a dataset and an accelerated view over it, which the first
+  instance writes. The view follows the writer lease as the dataset does: the
+  instance that does not write it serves the writer's commits and runs no
+  refresh of its own; when the writer is killed, the other takes the view over,
+  keeps answering queries on it through the takeover, and refreshes it, so rows
+  deleted at the source leave the view without a restart. The restarted first
+  instance then serves the new writer's view.
+
+sources:
+  src: { kind: postgres, shared: true }
+  state: { kind: files, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-view-takeover
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s }
+  views:
+    - name: open_orders
+      sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_check_interval: 2s }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_total numeric(15, 2));
+        INSERT INTO orders SELECT i, CASE WHEN i % 3 = 0 THEN 'F' ELSE 'O' END, i * 1.25 FROM generate_series(1, 1000) AS i;
+    only: a
+
+  # A starts first and writes the dataset and the view.
+  - start: {}
+    only: a
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: a
+
+  # B serves A's view and runs no refresh of it (checked from its log at the
+  # end): a refresh there would be refused, as B does not write the view.
+  - start: {}
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 7 = 0"
+    only: a
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+
+  # A dies. B takes the view over once A's lease lapses, answering queries on
+  # it throughout, and its refreshes remove the rows deleted at the source.
+  - background:
+      id: takeover-reads
+      query: SELECT count(*) > 0 AS any FROM open_orders
+      expect: { any: 'true' }
+      every: 200ms
+    only: b
+  - kill-spiced: {}
+    only: a
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 5 = 0"
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 120s
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 120s
+    only: b
+  - stop-background: { id: takeover-reads }
+    only: b
+  # A second change after the takeover: B keeps refreshing the view.
+  - source-exec:
+      src: "UPDATE orders SET o_status = 'F' WHERE o_id % 11 = 0"
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - assert-log: { lacks: ["accepts no change from this table"] }
+    only: b
+
+  # A, started again, serves the view B writes and refreshes nothing itself.
+  - start: {}
+    only: a
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 13 = 0"
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: a
+  - assert-log: { lacks: ["accepts no change from this table"] }
+    only: a
