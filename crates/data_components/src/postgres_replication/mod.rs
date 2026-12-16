@@ -1047,6 +1047,29 @@ mod tests {
         );
     }
 
+    /// A durable acceleration that tracks positions rebuilds on a missing record
+    /// unless a load runs without it; an empty one under operator-disabled
+    /// snapshots is the intended starting point, so it is not rebuilt.
+    #[test]
+    fn a_durable_empty_acceleration_with_snapshots_disabled_is_not_rebuilt() {
+        let cause = |load_runs_without_rebuild| {
+            rebuild_cause(
+                &RecordedPosition::Absent,
+                Some(0),
+                0,
+                absence_implies_gap(
+                    false,
+                    true,
+                    load_runs_without_rebuild,
+                    AccelerationContents::Empty,
+                ),
+                None,
+            )
+        };
+        assert_eq!(cause(false), Some(RebuildCause::NoRecord));
+        assert_eq!(cause(true), None);
+    }
+
     /// A slot that reaches everything, so a case varies only what it is about.
     ///
     /// `contents_implying_gap` is held `None` here: these cases are about what the

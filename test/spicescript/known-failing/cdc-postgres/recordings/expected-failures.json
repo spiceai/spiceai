@@ -41,40 +41,6 @@
       "group": "cdc-postgres"
     }
   ],
-  "postgres-cdc-initial-snapshot-disabled": [
-    {
-      "run": "postgres-cdc-initial-snapshot-disabled",
-      "who": "object-native",
-      "key": "query: SELECT count(*) AS n FROM t",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"100\\\"\" }",
-      "group": "cdc-postgres"
-    },
-    {
-      "run": "postgres-cdc-initial-snapshot-disabled",
-      "who": "object-native",
-      "key": "query: SELECT id, v FROM t",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 101 }",
-      "group": "cdc-postgres"
-    },
-    {
-      "run": "postgres-cdc-initial-snapshot-disabled",
-      "who": "sqlite",
-      "key": "query: SELECT count(*) AS n FROM t",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"100\\\"\" }",
-      "group": "cdc-postgres"
-    },
-    {
-      "run": "postgres-cdc-initial-snapshot-disabled",
-      "who": "sqlite",
-      "key": "query: SELECT id, v FROM t",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 101 }",
-      "group": "cdc-postgres"
-    }
-  ],
   "postgres-cdc-mixed-case-key-aggregates": [
     {
       "run": "postgres-cdc-mixed-case-key-aggregates",
@@ -699,7 +665,7 @@
       "who": "sqlite",
       "key": "assert-status: {\"dataset\":\"n19\",\"ready\":true}",
       "kind": "error",
-      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '9223372036854775807': pgoutput decode error: numeric <19-byte value not shown> parse to i128: number t…",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '9223372036854775807': pgoutput decode error: numeric <19-byte value not shown> parse to i128: number t\u2026",
       "group": "cdc-postgres"
     },
     {
@@ -707,7 +673,7 @@
       "who": "sqlite",
       "key": "assert-status: {\"dataset\":\"n20\",\"ready\":true}",
       "kind": "error",
-      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '12345678901234567890': pgoutput decode error: numeric <20-byte value not shown> parse to i128: number …",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '12345678901234567890': pgoutput decode error: numeric <20-byte value not shown> parse to i128: number \u2026",
       "group": "cdc-postgres"
     },
     {
@@ -715,7 +681,7 @@
       "who": "sqlite",
       "key": "assert-status: {\"dataset\":\"n28\",\"ready\":true}",
       "kind": "error",
-      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '1234567890123456789012345678': pgoutput decode error: numeric <28-byte value not shown> parse to i128:…",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '1234567890123456789012345678': pgoutput decode error: numeric <28-byte value not shown> parse to i128:\u2026",
       "group": "cdc-postgres"
     }
   ],

@@ -1,8 +1,7 @@
-# Known failing: `pg_replication_initial_snapshot: disabled` does not disable
-# the initial snapshot. The documentation says `disabled` "streams changes only
-# (pre-seed the accelerator yourself)", but a dataset that starts with an empty
-# acceleration and a new slot loads every row of the table
-# ("dataset joined shared replication slot ... snapshot=true").
+# Guards `pg_replication_initial_snapshot: disabled`: the dataset streams
+# changes only. A dataset that starts with an empty acceleration and a new slot
+# does not load the rows already in the table, and holds only the rows that are
+# inserted afterwards.
 name: postgres-cdc-initial-snapshot-disabled
 duration: 60s
 description: >
