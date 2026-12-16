@@ -35555,9 +35555,9 @@ impl CayenneTableProvider {
         //     intent whose ordering the scan may advertise, and an
         //     inference-derived key still attests today.
         //   * Two or more columns. One column orders the rows the same either
-        //     way, and the lexicographic sort also merges the sorted runs its
-        //     input already holds (`merge_sorted_runs`) instead of sorting them
-        //     again.
+        //     way, and only the lexicographic rewrite may attest that order
+        //     when the table's sort columns are that one column (the attest
+        //     check after the commit); a clustered rewrite never attests.
         //   * All clusterable. `is_row_sortable_type` admits `Decimal256`,
         //     `Dictionary` and `FixedSizeBinary`, which the curve kernel maps
         //     to the reserved zero key; such a dimension would cost a transpose
