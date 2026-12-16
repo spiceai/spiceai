@@ -28,7 +28,7 @@ use object_store_cache::{NodeCache, NodeCacheConfig};
 
 use crate::support::{
     MIB, TestStore, TestVolume, all_paths, assert_same, blocks_dir, data, open_retrying, put,
-    slab_names, slice,
+    slab_files, slab_names, slice,
 };
 
 async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCache> {
@@ -37,6 +37,7 @@ async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCac
         budget_bytes: budget,
         volume: Arc::new(TestVolume::roomy()),
         in_container: false,
+        file_bytes: None,
     };
     open_retrying(config, tuning).await
 }
@@ -97,6 +98,86 @@ async fn slab_size_override_sets_the_slab_size() {
         files.push(dat_files(dir.path()));
     }
     assert_eq!(files, vec![2, 4], "slab files: default, then 3-entry slabs");
+}
+
+/// `NodeCacheConfig::file_bytes` sets the size of new slab files: 12 one-MiB
+/// blocks in 3-entry files make four files, none longer than the setting; a
+/// reopen with another size (and with none) serves every old block with no
+/// GET, and the files on disk keep their size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_size_sets_new_files_and_old_files_keep_theirs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let want = data(1, 12 * MIB);
+    put(&store, "t/a.vortex", &want).await;
+    let file = 3 * entry_len(MIB);
+    let open_with_size = |file_bytes: Option<u64>| {
+        open_retrying(
+            NodeCacheConfig {
+                dir: dir.path().to_path_buf(),
+                budget_bytes: 64 * MIB,
+                volume: Arc::new(TestVolume::roomy()),
+                in_container: false,
+                file_bytes,
+            },
+            Tuning::default(),
+        )
+    };
+    let cache = open_with_size(Some(file)).await;
+    let cached = wrap(&cache, &store);
+    read_blocks(&cached, "t/a.vortex", &want).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 12);
+    cache.close().await.expect("close");
+    drop((cached, cache));
+    let lens: Vec<u64> = slab_files(&blocks_dir(dir.path()), "dat")
+        .iter()
+        .map(|(_, len)| *len)
+        .collect();
+    assert_eq!(lens.len(), 4, "four 3-entry files");
+    assert!(lens.iter().all(|len| *len <= file), "{lens:?} within {file}");
+
+    for other in [Some(2 * file), None] {
+        let cache = open_with_size(other).await;
+        let before = store.gets();
+        let cached = wrap(&cache, &store);
+        read_blocks(&cached, "t/a.vortex", &want).await;
+        assert_eq!(store.gets(), before, "reopened with {other:?}: no GETs");
+        cache.close().await.expect("close");
+        drop((cached, cache));
+        let reopened: Vec<u64> = slab_files(&blocks_dir(dir.path()), "dat")
+            .iter()
+            .map(|(_, len)| *len)
+            .collect();
+        assert_eq!(reopened, lens, "files on disk keep their size");
+    }
+}
+
+/// A file size over an eighth of the budget, not a multiple of 4 KiB, or too
+/// small for one entry is refused; an eighth is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_size_is_validated() {
+    let budget = 64 * MIB;
+    let mut seen = Vec::new();
+    for file in [budget / 8 + 4096, budget / 8 + 1, 4096, budget / 8] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = NodeCacheConfig {
+            dir: dir.path().to_path_buf(),
+            budget_bytes: budget,
+            volume: Arc::new(TestVolume::roomy()),
+            in_container: false,
+            file_bytes: Some(file),
+        };
+        let result = object_store_cache::testing::open_with(config, Tuning::default()).await;
+        seen.push(matches!(
+            result,
+            Err(object_store_cache::Error::InvalidConfig { .. })
+        ));
+        if let Ok(cache) = result {
+            cache.close().await.expect("close");
+        }
+    }
+    assert_eq!(seen, vec![true, true, true, false]);
 }
 
 /// An upload through the wrapper is copied into the cache by default and not
@@ -277,6 +358,7 @@ async fn slab_size_override_is_validated() {
             budget_bytes: budget,
             volume: Arc::new(TestVolume::roomy()),
             in_container: false,
+            file_bytes: None,
         };
         let tuning = Tuning {
             slab_bytes: Some(slab),
