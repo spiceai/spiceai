@@ -378,10 +378,10 @@ Where it holds data it also publishes `cayenne_read_bytes`, the bytes reads
 were served, by tier:
 
 - `warm` and `cold` start at `0`: the bytes each read of a data file or
-  deletion vector asked for that came from resident blocks (`warm`) or from
-  the store (`cold`, including bytes taken from another read's fetch in
-  flight or from a committed upload's queued blocks, which cost no store
-  request, and reads passed to the store). Footers count here too. A range read
+  deletion vector asked for that came from resident blocks or from a
+  committed upload's queued blocks, which are on their way to the disk and
+  cost no store request (`warm`), or from the store (`cold`, including bytes
+  taken from another read's fetch in flight and reads passed to the store). Footers count here too. A range read
   is counted when it returns, a streamed body one chunk (up to 8 MiB) at a
   time as it reaches each chunk, so a body dropped early can count up to one
   chunk more than was read; a body passed to the store is counted as each of

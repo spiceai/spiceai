@@ -363,7 +363,35 @@ async fn queued_upload_single_block_serves_through_store_failure() {
     let stats = t.cache.stats();
     assert_eq!(
         (stats.entries, stats.warm_read_bytes, stats.cold_read_bytes),
-        (0, 0, 273_117)
+        (0, 273_117, 0)
+    );
+    t.settle().await;
+}
+
+/// Bytes read from a committed upload's queued copy, before they reach the
+/// disk, are warm for a whole-object read and for a range read, with no store
+/// request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_reads_count_as_warm() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let p = Path::from("t/QueuedWarm.vortex");
+    let bytes = data(212, 2 * MIB + 100);
+    let put = t.put(&p, &bytes).await;
+    t.disk.wait_for_gated_puts(1).await;
+    let before = t.cache.stats();
+    t.read(&p, &bytes, &put).await;
+    let range = MIB + 10..MIB + 5010;
+    let got = t.cached.get_range(&p, range.clone()).await.expect("range");
+    assert_same(&got, &slice(&bytes, range), "range");
+    assert_eq!(t.requests(), (0, 0));
+    let after = t.cache.stats();
+    assert_eq!(
+        (
+            after.warm_read_bytes - before.warm_read_bytes,
+            after.cold_read_bytes - before.cold_read_bytes
+        ),
+        (2 * MIB + 100 + 5000, 0)
     );
     t.settle().await;
 }
@@ -407,7 +435,7 @@ async fn queued_upload_multipart_tail_and_disk_blocks_share_a_read() {
     t.disk.wait_for_gated_puts(1).await;
     t.read(&p, &bytes, &put).await;
     assert_eq!(t.requests(), (0, 0));
-    assert_eq!(t.cache.stats().warm_read_bytes, 2 * MIB);
+    assert_eq!(t.cache.stats().warm_read_bytes, 2 * MIB + 47);
     t.settle().await;
 }
 

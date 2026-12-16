@@ -437,13 +437,12 @@ pub struct NodeCacheStats {
     /// committed upload's queue.
     pub hits: u64,
     /// Bytes reads of cacheable paths returned from blocks resident on this
-    /// disk.
+    /// disk or from a committed upload's queued copy, which is on its way to
+    /// the disk and costs no store request.
     pub warm_read_bytes: u64,
     /// Bytes reads of cacheable paths returned from the object store: fetched
     /// by the read, taken from another read's fetch in flight, read directly,
-    /// or passed to the store (a bypass). Bytes taken from a committed
-    /// upload's queue count here too, though they cost no store request:
-    /// they are not resident yet. HEAD requests add nothing. Both
+    /// or passed to the store (a bypass). HEAD requests add nothing. Both
     /// counts take a streamed body a chunk at a time as it reaches each one,
     /// so a body dropped early can count up to one chunk more than was read;
     /// a body passed to the store is counted as each of its pieces is read.
@@ -677,15 +676,25 @@ fn micros_since(t: Instant) -> u64 {
 enum Slot {
     Pending,
     /// A block with the object's metadata from a GET or a committed upload.
-    Ready(Bytes, Arc<StoredMeta>),
+    Ready(Bytes, Arc<StoredMeta>, Origin),
     /// The leader read its requested part from a resident block. A waiter
     /// reads its own part from that block.
     Resident,
     Failed,
 }
 
+/// Where a ready block came from, which decides the tier its bytes count in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A GET from the object store (cold).
+    Fetch,
+    /// A committed upload's queued copy, which is on its way to the disk
+    /// (warm).
+    Queued,
+}
+
 enum Shared {
-    Bytes(Bytes, Arc<StoredMeta>),
+    Bytes(Bytes, Arc<StoredMeta>, Origin),
     Resident,
     Missing,
 }
@@ -1131,8 +1140,9 @@ struct SlotGuard {
 }
 
 impl SlotGuard {
-    fn ready(&self, bytes: Bytes, meta: &Arc<StoredMeta>) {
-        self.tx.send_replace(Slot::Ready(bytes, Arc::clone(meta)));
+    fn ready(&self, bytes: Bytes, meta: &Arc<StoredMeta>, origin: Origin) {
+        self.tx
+            .send_replace(Slot::Ready(bytes, Arc::clone(meta), origin));
     }
 
     fn resident(&self) {
@@ -2143,7 +2153,8 @@ impl NodeCache {
     }
 
     /// Counts the `parts` of a read as they are returned: `warm` of their
-    /// bytes from resident blocks, the rest from the object store. A range
+    /// bytes from resident blocks or a committed upload's queued copy, the
+    /// rest from the object store or another read's fetch in flight. A range
     /// read's parts are counted when it returns, a streamed body's one chunk
     /// (up to 8 MiB) at a time as the body reaches it, so a body dropped early
     /// can count up to one chunk more than its caller read.
@@ -2367,9 +2378,9 @@ impl NodeCache {
         // read from the store without writing them again, and dropping their
         // claims sends waiters there too.
         let mut found = Vec::new();
-        // Requested bytes served from resident blocks. Every other position
-        // is filled from the store: this read's GET, another read's GET in
-        // flight, or a direct GET.
+        // Requested bytes served from resident blocks or a committed upload's
+        // queued copy. Every other position is filled from the store: this
+        // read's GET, another read's GET in flight, or a direct GET.
         let mut warm = 0;
         let (mut hit, to_fetch, mut unresolved) = self
             .lookup_into(
@@ -2408,9 +2419,13 @@ impl NodeCache {
         let mut resident = Vec::new();
         for (j, got) in shared {
             match got {
-                Shared::Bytes(bytes, meta) => {
+                Shared::Bytes(bytes, meta, origin) => {
                     narrow(&mut version, &meta)?;
                     hit += 1;
+                    if origin == Origin::Queued {
+                        let p = part_of(j);
+                        warm += p.end - p.start;
+                    }
                     blocks[j] = Some(part(j, &bytes));
                     fetched_meta.get_or_insert(meta);
                 }
@@ -2503,16 +2518,22 @@ impl NodeCache {
         let mut full: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut version = ctx.pin.clone();
         let mut hit = 0;
-        // Requested bytes served from resident blocks; the rest of the range
-        // within the object came from the store.
+        // Requested bytes served from resident blocks or (below) a queued copy;
+        // the rest of the range within the object came from the store.
         let mut warm = 0;
+        // Positions served from a committed upload's queued copy, counted warm
+        // once the size is known.
+        let mut queued = Vec::new();
         let mut unresolved = Vec::new();
         let mut shared_meta = None;
         for (j, got) in self.core.await_shared(waiting).await {
             match got {
-                Shared::Bytes(bytes, meta) => {
+                Shared::Bytes(bytes, meta, origin) => {
                     narrow(&mut version, &meta)?;
                     hit += 1;
+                    if origin == Origin::Queued {
+                        queued.push(j);
+                    }
                     full[j] = Some(bytes);
                     shared_meta.get_or_insert(meta);
                 }
@@ -2618,6 +2639,9 @@ impl NodeCache {
                 return Err(ReadError::Changed);
             };
             let p = range.start.max(span.start) - span.start..end.min(span.end) - span.start;
+            if queued.contains(&j) {
+                warm += p.end - p.start;
+            }
             let (from, to) = (to_usize(p.start), to_usize(p.end));
             parts.push(if to - from <= SMALL_PART_BYTES {
                 Bytes::copy_from_slice(&block[from..to])
@@ -2816,7 +2840,7 @@ impl FillPart {
         let mut out = Vec::with_capacity(bytes.len());
         let mut jobs = Vec::with_capacity(bytes.len());
         for ((j, key, slot), block) in part.into_iter().zip(bytes) {
-            slot.ready(block.clone(), &meta);
+            slot.ready(block.clone(), &meta, Origin::Fetch);
             jobs.push(WriteJob {
                 key,
                 bytes: block.clone(),
@@ -3206,9 +3230,11 @@ impl Core {
                 .await
             {
                 Ok(Ok(slot)) => match &*slot {
-                    Slot::Ready(bytes, meta) => {
-                        (j, Shared::Bytes(bytes.clone(), Arc::clone(meta)), false)
-                    }
+                    Slot::Ready(bytes, meta, origin) => (
+                        j,
+                        Shared::Bytes(bytes.clone(), Arc::clone(meta), *origin),
+                        false,
+                    ),
                     Slot::Resident => (j, Shared::Resident, false),
                     Slot::Pending | Slot::Failed => (j, Shared::Missing, false),
                 },
@@ -3686,7 +3712,7 @@ impl CutBlock {
     ) {
         let key = (self.digest, generation);
         if self.slot.is_none() && !inflight.map.contains_key(&key) {
-            let ready = Slot::Ready(self.bytes.clone(), Arc::clone(meta));
+            let ready = Slot::Ready(self.bytes.clone(), Arc::clone(meta), Origin::Queued);
             self.slot = Some(inflight.insert(core, key, ready));
         }
     }
@@ -3738,7 +3764,7 @@ impl UploadFeeder {
         };
         if let Some(meta) = job.ticket.committed.get() {
             if let Some(slot) = &block.slot {
-                slot.ready(block.bytes.clone(), meta);
+                slot.ready(block.bytes.clone(), meta, Origin::Queued);
             } else {
                 let core = &job.ticket.core;
                 block.offer(
