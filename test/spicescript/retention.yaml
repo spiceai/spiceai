@@ -10,7 +10,8 @@ description: >
   rows back from the source. On a table with no primary key partitioned by day,
   where each day's rows are all expired or all live, retention takes each
   expired day's file out whole and writes no deletion vector. ISO 8601 text
-  times with UTC offsets, in a table with no primary key, compare as the instants they name: time retention keeps
+  times with UTC offsets, in a table with no primary key, compare as the
+  instants they name: time retention keeps
   the rows inside the period and physically deletes the expired rows a wider
   load window brought in, a `retention_sql` predicate that casts the text to a
   timestamp deletes exactly the rows it is true for, and no retention check

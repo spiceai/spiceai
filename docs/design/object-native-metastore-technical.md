@@ -1874,6 +1874,11 @@ target committed earlier:
 | maintenance | commute | commute | conflict iff inputs intersect | rebasable: remap its positions onto my outputs |
 | position delete | commute | commute | rebasable: remap onto its outputs | commute |
 
+A position delete that leaves no row in a file takes the file out of the
+snapshot in the same record instead of writing a vector for it. Against
+maintenance that read that file it is retryable, not rebasable: there are no
+positions to remap, so the maintenance re-plans without the file.
+
 **Remapping a position delete.** A position delete that loses to a compaction
 follows the compaction's row mapping from (input file, position) to the same
 row's output position, keeping its `seq`. If the mapping shows an earlier

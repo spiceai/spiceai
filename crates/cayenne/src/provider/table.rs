@@ -13066,7 +13066,11 @@ impl CayenneTableProvider {
     /// manifest landed, read back from the catalog after the commit reported a
     /// failure: it commits in one record, so it landed exactly when the manifest
     /// names every file. The read waits while the dataset reads its state back
-    /// after a commit whose outcome is unknown, for up to a minute.
+    /// after a commit whose outcome is unknown, for up to a minute. A commit
+    /// into the current snapshot holds the listing fence through this read: a
+    /// delete that takes files out of that snapshot holds it from before its
+    /// commit through its publish (see [`Self::lock_delete_publish`]), and
+    /// could otherwise remove one of `names` in between.
     ///
     /// # Errors
     ///
@@ -13855,7 +13859,10 @@ impl CayenneTableProvider {
     /// a cached scan view built before it. So the release waits for the pins
     /// taken before the retirement was in effect that name such a snapshot,
     /// and only for those: scans planned later do not hold it, so a steady
-    /// query load, or a long scan planned after it, does not defer it.
+    /// query load, or a long scan planned after it, does not defer it. A
+    /// delete that takes files out of the current snapshot leaves it current,
+    /// so no pin waits for their release, and a scan planned before the delete
+    /// reads them from the store.
     ///
     /// Which pins came before is fixed after the release was queued (see
     /// [`Self::take_due_releases`]): the writer commits a compaction before it

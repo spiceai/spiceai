@@ -1015,7 +1015,7 @@ impl CayenneDeletionSink {
     /// `prepared` replaces: every earlier row naming a data file it writes a
     /// vector for or removes.
     ///
-    /// Only for a table with no primary key. Each vector in `delete_files` holds
+    /// Only for a table with no primary key. Each vector `prepared` writes holds
     /// every position deleted from its data file, because it was built from the
     /// position cache, which every committed vector of the table updates. The
     /// caller holds the table's write lock, which every writer of such a table's
