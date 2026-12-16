@@ -1388,16 +1388,16 @@ fn initialization_error(error: DataFusionError, dataset_name: String) -> Error {
 /// it when the acceleration has no rows, or whose source carries search indexes or
 /// embeddings, also reads its source outside refreshes, through the provider built at
 /// registration, so it keeps that schema until a restart. So does a dataset in a cluster
-/// (`cluster_role` is `Some`): its executors refresh it, but its scheduler plans queries
-/// with the schema it registered.
+/// (`in_cluster`): its executors refresh it, but its scheduler plans queries with the
+/// schema it registered.
 fn full_refresh_takes_source_schema_changes(
     dataset: &Dataset,
     acceleration: &Acceleration,
     refresh_mode: RefreshMode,
-    cluster_role: Option<crate::config::ClusterRole>,
+    in_cluster: bool,
 ) -> bool {
     refresh_mode == RefreshMode::Full
-        && cluster_role.is_none()
+        && !in_cluster
         && matches!(
             dataset.on_schema_change,
             OnSchemaChange::AppendNewColumns
@@ -5025,7 +5025,7 @@ impl DataFusion {
             dataset,
             &acceleration_settings,
             refresh_mode,
-            self.cluster_config.effective_role(),
+            self.cluster_config.effective_role().is_some(),
         ) {
             let dataset_arc = Arc::new(dataset.clone());
             accelerated_table_builder.source_schema_evolution(SourceSchemaEvolution::new(
