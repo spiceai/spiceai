@@ -84,6 +84,13 @@
 //! property as deleting it after T, at a fraction of the graph. `lean` runs have no scans, restore
 //! points or remote readers, so a larger upload bound stays exhaustive.
 //!
+//! In the `abort-uploads` runs any process, holding the lease or not, can
+//! abort any upload still in flight (`AbortUpload`), as the orphan sweep
+//! aborts a multipart upload a stopped writer left unfinished: the upload
+//! never lands, and a writer that still knows it is told it failed and drops
+//! it. The abort is not fenced, because it can only make an upload fail, and a
+//! commit names only uploads that returned.
+//!
 //! The clock advances only while a holder timer or a local or remote query
 //! is running: every time comparison is between two ticks of one of those, so
 //! a tick with neither only shifts every later time and reaches no new outcome.
@@ -108,7 +115,8 @@
 //! `retire-ignores-reservation` lets the retirement sweep do so;
 //! `orphan-deletes-directly` lets the orphan sweep delete what its writer's
 //! view does not name, with no commit, so a fenced writer unaware of the
-//! takeover deletes a file the new holder committed.
+//! takeover deletes a file the new holder committed; `abort-removes-object`
+//! lets an abort also remove an upload that completed (`AbortStored`).
 //!
 //! In the `staged-carry` runs (on top of `retire`) the file a compaction
 //! carries is chosen before the commit is prepared, from the head as it was
@@ -158,6 +166,8 @@ const TICKS_3: u8 = 2;
 /// Independent controls selected once from the model run's mode.
 #[derive(Clone, Copy, Debug)]
 enum ModeFlag {
+    AbortRemovesObject,
+    AbortUploads,
     AdoptByListing,
     ForgetEarly,
     LocalIgnoresRetention,
@@ -357,6 +367,8 @@ pub(crate) struct State {
     fenced_refused: bool,
     /// A fenced writer, still running, had an upload land after the takeover.
     fenced_landed: bool,
+    /// In the `abort-uploads` runs: an abort made an in-flight upload fail.
+    upload_aborted: bool,
     reclaimed: bool,
     /// In the `retire` runs: the orphan sweep committed a retirement.
     orphan_retired: bool,
@@ -422,6 +434,12 @@ pub(crate) struct State {
 pub(crate) enum Action {
     StartUpload(usize),
     FinishUpload(usize),
+    /// In the `abort-uploads` runs: any process, holding the lease or not,
+    /// aborts in-flight upload `i`, so it never lands.
+    AbortUpload(usize),
+    /// Control `abort-removes-object`: an abort also removes stored file `i`,
+    /// an upload that had already completed.
+    AbortStored(usize),
     Commit(usize),
     Deliver(usize),
     Drop(usize),
@@ -524,6 +542,8 @@ impl Protocol {
     pub(crate) fn new(mode: &str, bound: usize) -> Self {
         Self {
             flags: [
+                (ModeFlag::AbortRemovesObject, "abort-removes-object"),
+                (ModeFlag::AbortUploads, "abort-uploads"),
                 (ModeFlag::AdoptByListing, "adopt-by-listing"),
                 (ModeFlag::ForgetEarly, "forget-early"),
                 (ModeFlag::LocalIgnoresRetention, "local-ignores-retention"),
@@ -821,6 +841,8 @@ impl Protocol {
                     && s.uploads < self.uploads
             }
             Action::FinishUpload(i) => i < s.puts.len(),
+            Action::AbortUpload(i) => self.has(ModeFlag::AbortUploads) && i < s.puts.len(),
+            Action::AbortStored(i) => self.has(ModeFlag::AbortRemovesObject) && i < s.store.len(),
             Action::Commit(w) => self.commit_enabled(s, w, CommitKind::Append),
             Action::Compact(w) => self.commit_enabled(s, w, CommitKind::Compact),
             Action::CompactCarry(w) => self.commit_enabled(s, w, CommitKind::CompactCarry),
@@ -958,6 +980,8 @@ impl Protocol {
             !matches!(
                 a,
                 Action::StartUpload(_)
+                    | Action::AbortUpload(_)
+                    | Action::AbortStored(_)
                     | Action::Commit(_)
                     | Action::Compact(_)
                     | Action::CompactCarry(_)
@@ -1127,6 +1151,7 @@ impl Model for Protocol {
             accepted: false,
             fenced_refused: false,
             fenced_landed: false,
+            upload_aborted: false,
             reclaimed: false,
             orphan_retired: false,
             fenced_orphan_refused: false,
@@ -1190,6 +1215,8 @@ impl Model for Protocol {
             }
         }
         a.extend((0..s.puts.len()).map(Action::FinishUpload));
+        a.extend((0..s.puts.len()).map(Action::AbortUpload));
+        a.extend((0..s.store.len()).map(Action::AbortStored));
         for i in 0..s.net.len() {
             a.extend([Action::Deliver(i), Action::Drop(i)]);
         }
@@ -1254,6 +1281,25 @@ impl Model for Protocol {
                     // its upload landed.
                     next.fenced_landed |= file.0.generation < s.lease;
                 }
+            }
+            Action::AbortUpload(i) => {
+                // The abort needs no lease: it can only make the upload fail.
+                // A writer that still knows the upload is told it failed and
+                // drops it; no commit can name it, because a commit names
+                // only uploads that returned.
+                let (w, file) = *s.puts.get(i)?;
+                next.puts.remove(i);
+                next.upload_aborted = true;
+                let writer = &mut next.writers[w];
+                if let Some(at) = writer.started.iter().position(|f| *f == file) {
+                    writer.started.remove(at);
+                }
+                insert_sorted(&mut next.dropped, [file.0]);
+            }
+            Action::AbortStored(i) => {
+                s.store.get(i)?;
+                next.store.remove(i);
+                next.upload_aborted = true;
             }
             Action::Commit(w) => self.send(s, &mut next, w, CommitKind::Append)?,
             Action::Compact(w) => self.send(s, &mut next, w, CommitKind::Compact)?,
@@ -1607,6 +1653,8 @@ impl Model for Protocol {
         match action {
             Action::StartUpload(w) => format!("writer {w} starts uploading a file to a fresh key"),
             Action::FinishUpload(i) => format!("upload {i} lands in the store"),
+            Action::AbortUpload(i) => format!("an abort fails in-flight upload {i}"),
+            Action::AbortStored(i) => format!("an abort removes stored file {i}"),
             Action::Commit(w) => format!("writer {w} sends AddFiles naming its uploads"),
             Action::Compact(w) => format!("writer {w} sends a compaction (ReplaceFiles)"),
             Action::CompactCarry(w) => {
@@ -1682,6 +1730,7 @@ impl Model for Protocol {
                 ("accepted", s.accepted),
                 ("fenced commit refused", s.fenced_refused),
                 ("fenced upload landed", s.fenced_landed),
+                ("upload aborted", s.upload_aborted),
                 ("delete landed after takeover", s.landed_after_takeover),
                 ("orphan reclaimed", s.reclaimed),
                 ("orphan retired", s.orphan_retired),
@@ -1934,6 +1983,9 @@ impl Model for Protocol {
                     let w = before.puts.get(i).map_or(0, |(w, _)| *w);
                     Event::on(lane_store, label).to(w)
                 }
+                Action::AbortUpload(_) | Action::AbortStored(_) => Event::on(lane_readers, label)
+                    .to(lane_store)
+                    .tone(Tone::Gone),
                 Action::Commit(w)
                 | Action::Compact(w)
                 | Action::CompactCarry(w)
@@ -2211,6 +2263,12 @@ impl Model for Protocol {
             | "remote reader past T - S finds a file deleted" => remote,
             _ => true,
         });
+        if self.has(ModeFlag::AbortUploads) {
+            properties.push(Property::sometimes(
+                "in-flight upload aborted",
+                |_, s: &State| s.upload_aborted,
+            ));
+        }
         properties
     }
 }
@@ -2380,6 +2438,8 @@ fn parse(text: &str) -> Option<Action> {
     Some(match (name, arguments.as_slice()) {
         ("StartUpload", &[w]) => Action::StartUpload(w),
         ("FinishUpload", &[i]) => Action::FinishUpload(i),
+        ("AbortUpload", &[i]) => Action::AbortUpload(i),
+        ("AbortStored", &[i]) => Action::AbortStored(i),
         ("Commit", &[w]) => Action::Commit(w),
         ("Compact", &[w]) => Action::Compact(w),
         ("CompactCarry", &[w]) => Action::CompactCarry(w),
@@ -2433,8 +2493,11 @@ pub fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<Step>> 
         let pending = |w: usize| state.writers[w].pending.as_ref().map(|(p, _)| p.attempt);
         let op = match action {
             // Only the `staged-carry` runs choose a carry ahead of the commit,
-            // and none of their traces is replayed against the code.
-            Action::StageCarry(_) => return None,
+            // and none of their traces is replayed against the code. The
+            // replay sends single PUTs; it has no multipart upload to abort.
+            Action::StageCarry(_) | Action::AbortUpload(_) | Action::AbortStored(_) => {
+                return None;
+            }
             Action::StartUpload(w) => Op::PutSent {
                 writer: w,
                 key: next.writers[w].started.last()?.0,

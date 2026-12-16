@@ -554,10 +554,10 @@ pub fn model_error(error: Error) -> llms::chat::Error {
     }
 }
 
-/// Get or create the refreshing token provider of a service principal that authenticates with
-/// workload identity federation. Components that name the same service principal and identity
-/// source share one provider, so its logs name the workspace. `component` names what the token
-/// authenticates in the load line, such as `model 'llm' (databricks)`.
+/// The refreshing token provider of a service principal that authenticates with workload identity
+/// federation. Components that name the same service principal and identity source share one
+/// provider, so its logs name the workspace. `component` names what the token authenticates in the
+/// load line, such as `model 'llm' (databricks)`.
 ///
 /// # Errors
 ///
@@ -567,7 +567,6 @@ pub async fn get_workload_identity_token_provider(
     component: &str,
     endpoint: &str,
     identity: WorkloadIdentity<'_>,
-    token_provider_registry: &Arc<TokenProviderRegistry>,
 ) -> Result<Arc<dyn TokenProvider>, Error> {
     let WorkloadIdentity {
         client_id,
@@ -580,25 +579,19 @@ pub async fn get_workload_identity_token_provider(
         }
     })?;
 
-    let (source, source_key) = match identity_token {
-        IdentityToken::File(path) => (
-            SubjectTokenSource::File(PathBuf::from(path)),
-            format!("file_{path}"),
-        ),
+    let source = match identity_token {
+        IdentityToken::File(path) => SubjectTokenSource::File(PathBuf::from(path)),
         IdentityToken::GitHubActions { audience } => {
             // Databricks accepts the workspace's token endpoint as the audience by default.
             let audience = audience.unwrap_or(token_url.as_str());
-            (
-                SubjectTokenSource::github_actions_from_env(audience).map_err(|_| {
-                    Error::InvalidWorkloadIdentity {
-                        parameter: "databricks_oidc_token_filepath",
-                        message: "Workload identity federation has no identity token: set `databricks_oidc_token_filepath` to the file the platform keeps it in, such as a Kubernetes projected service account token, or run in a GitHub Actions job with `permissions: id-token: write`".to_string(),
-                    }
-                })?,
-                format!("audience_{audience}"),
-            )
+            SubjectTokenSource::github_actions_from_env(audience).map_err(|_| {
+                Error::InvalidWorkloadIdentity {
+                    parameter: "databricks_oidc_token_filepath",
+                    message: "Workload identity federation has no identity token: set `databricks_oidc_token_filepath` to the file the platform keeps it in, such as a Kubernetes projected service account token, or run in a GitHub Actions job with `permissions: id-token: write`".to_string(),
+                }
+            })?
         }
-        IdentityToken::Cloud { audience } => (
+        IdentityToken::Cloud { audience } => {
             llms::workload_identity::cloud_identity(component, audience)
                 .await
                 .map_err(|tried| Error::NoIdentityToken {
@@ -606,25 +599,18 @@ pub async fn get_workload_identity_token_provider(
                         "databricks_oidc_token_filepath",
                         &tried,
                     ),
-                })?,
-            format!("cloud_{audience}"),
-        ),
+                })?
+        }
     };
     let origin = source.describe();
 
-    let provider = token_provider_registry
-        .get_or_create_provider(
-            format!("databricks_oidc_{endpoint}_{client_id}_{source_key}"),
-            || {
-                WorkloadIdentityTokenProvider::try_new(
-                    format!("Databricks workspace '{endpoint}'"),
-                    source,
-                    Exchange::databricks(token_url, client_id),
-                )
-            },
-        )
-        .await
-        .map_err(|source| Error::WorkloadIdentityExchange { source })?;
+    let provider = WorkloadIdentityTokenProvider::shared(
+        format!("Databricks workspace '{endpoint}'"),
+        source,
+        Exchange::databricks(token_url, client_id),
+    )
+    .await
+    .map_err(|source| Error::WorkloadIdentityExchange { source })?;
     tracing::info!(
         "Authenticated {component} as a Databricks service principal, with the identity token from {origin}."
     );
@@ -935,13 +921,7 @@ pub async fn get_token_provider(
             get_u2m_token_provider(endpoint, client_id, &token_provider_registry).await?
         }
         AuthCredentials::WorkloadIdentity(identity) => {
-            get_workload_identity_token_provider(
-                component,
-                endpoint,
-                identity,
-                &token_provider_registry,
-            )
-            .await?
+            get_workload_identity_token_provider(component, endpoint, identity).await?
         }
     })
 }
@@ -1752,7 +1732,6 @@ mod tests {
             path.to_string_lossy().into_owned()
         };
         let (first, second) = (file("first"), file("second"));
-        let registry = Arc::new(TokenProviderRegistry::new());
 
         for path in [&first, &first, &second] {
             let provider = get_workload_identity_token_provider(
@@ -1762,7 +1741,6 @@ mod tests {
                     client_id: "client-1",
                     identity_token: IdentityToken::File(path),
                 },
-                &registry,
             )
             .await
             .expect("the first exchange");
@@ -1794,7 +1772,6 @@ mod tests {
                 client_id: "client-1",
                 identity_token: IdentityToken::File("/nonexistent"),
             },
-            &Arc::new(TokenProviderRegistry::new()),
         )
         .await
         .expect_err("an insecure endpoint is refused");
