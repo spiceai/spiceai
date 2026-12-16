@@ -111,20 +111,20 @@ class UnlistedMerges(unittest.TestCase):
 
 
 class CheckSte(unittest.TestCase):
-    def test_a_fork_is_reported_wherever_a_reader_sees_it(self) -> None:
+    def test_a_fork_is_reported_in_authored_text_but_not_in_a_table(self) -> None:
         text = (
             "# Spice v9\n\n"
             "Spice updates the Arrow fork.\n\n"  # 3
             "## What's New in v9\n\n"
             "### Spice Arrow Fork\n\n"  # 7
             "Spice began forking Arrow.\n\n"  # 9
-            "| Arrow (Spice fork) | v1 | v2 |\n\n"  # 11
+            "| Arrow (Spice fork) | v1 | v2 |\n\n"  # 11, allowed in a table
             "```\ngit fork\n```\n\n"
             "- **Spice Arrow fork**: Arrow reads more files.\n\n"  # 17
             "### Arrow fork\nProjects now load faster.\n\n"  # 19
             "## What's Changed\n\n### Changelog\n\n- pin the fork by [@a](https://github.com/a)\n"
         )
-        self.assertEqual(findings(text, "internal-detail"), [3, 7, 9, 11, 17, 19])
+        self.assertEqual(findings(text, "internal-detail"), [3, 7, 9, 17, 19])
 
     def test_a_project_fork_is_a_product_feature(self) -> None:
         for sentence in ("You can now fork projects.", "The portal lists your project forks.", "You can fork a project.", "You can now fork a\nproject."):

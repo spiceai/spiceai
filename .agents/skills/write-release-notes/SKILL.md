@@ -272,17 +272,17 @@ Use the thematic order below to group the remaining subsections and to break tie
 ## Dependencies
 
 - **DataFusion.** The `### DataFusion <version>` subsection opens `## What's New`. It lists the query bugs that the upgrade fixes, as bug fixes, and points to any breaking change that the upgrade causes.
-- **Other major upstream upgrades.** An upgrade of ADBC, Arrow, Iceberg, DuckDB, Vortex, Ballista, or a similar library that users build on gets its own `### <Name> <version>` subsection. Summarize the upstream changes between the two versions from the upstream release notes and changelog at the release tags (`gh release view <tag> -R <owner>/<repo>`). Include only what reaches Spice users, and say where each change applies:
+- **Other major upstream projects.** An upgrade of ADBC, Arrow, Iceberg (`iceberg-rust`), DuckDB, Vortex, Ballista, or a similar library that users build on gets its own `### <Name> <version>` subsection. Summarize the upstream changes between the two versions from the upstream release notes and changelog at the release tags (`gh release view <tag> -R <owner>/<repo>`). Include only what reaches Spice users, and say where each change applies:
   - the part that ships in the runtime, such as the ADBC driver manager;
   - the part that users install separately, such as ADBC drivers, which this upgrade does not change.
 
   When Spice already had an upstream fix before the upgrade, say that the behavior does not change. Link the upstream release.
-- **Fork changes.** Spice pins forks of DataFusion, Arrow, duckdb-rs, and others. A fork is an internal detail: do not mention a fork, a pin, a revision, or a backport in the authored prose or in the version table. The improvements that a moved pin brings in are not internal, and a PR title such as "bump the pin" hides them. Pull each one through as its own ranked change:
+- **Fork changes.** Spice pins forks of DataFusion, Arrow, duckdb-rs, and others. A fork is an internal detail in the authored prose: do not mention a fork, a pin, a revision, or a backport there. The version table may name the fork and its revision, because it records exactly what shipped. The improvements that a moved pin brings in are not internal, and a PR title such as "bump the pin" hides them. Pull each one through as its own ranked change:
   1. Run `python3 .agents/skills/write-release-notes/scripts/dependency_changes.py <prev-ref> <release-ref>`. It prints each git revision that moved, with the command that lists the commits in between. An open PR that the notes list can move a pin again, so read its diff too. If the status is `diverged`, the new revision lacks some commits of the old one, so also compare the patch lists in `docs/dev/fork_patches.md` at both refs.
   2. For each commit, read the fork PR, the upstream PR, and the upstream issue. The upstream text usually has the widest trigger, the affected versions, and the cost. The Spice PR usually has only the case that Spice hit.
-  3. Describe the symptom and the trigger in the user's terms, in the section for the area, such as `### SQL Query Bug Fixes`. Link the upstream issue (`apache/datafusion#26454`), not the fork PR.
+  3. Describe the symptom and the trigger in the user's terms. Link the upstream issue (`apache/datafusion#26454`), not the fork PR.
 
-  A pin that moves with no version change gets no DataFusion subsection and no row in the version table. `check_ste.py` reports a fork mention in authored prose as an error. Changelog titles stay verbatim.
+  A major project can have its own subsection when its pin moves with no version change, if the move brings in enough user-visible changes to fill one. Name the subsection after the project (`### DataFusion`, `### Vortex`), and write about the project, not about the fork. One or two fixes go in the section for their area instead, such as `### SQL Query Bug Fixes`. `check_ste.py` reports a fork mention in authored prose, headings, and labels as an error, and it skips tables. Changelog titles stay verbatim.
 - **Security advisories.** List each advisory ID (RUSTSEC, GHSA, CVE), linked to its advisory page, grouped by area, with a few words on the class of issue. Take the class from the description on the advisory page, not from its title or from the PR: one `zip` advisory about names that differ inside the destination directory was first drafted under "writes outside the target directory". Order the areas by reach. The count in the opening equals the number of IDs listed. Verify every advisory link.
 - **The version table.** `### Dependency Updates` is always a table, and it is the last subsection of `## What's New`:
 
@@ -295,7 +295,7 @@ Use the thematic order below to group the remaining subsections and to break tie
   | `zip` 3                | v3.0.0  | Removed |
   ```
 
-  When the DataFusion version changes, it is the first row. Use the product name for a major dependency and the backticked crate name for a crate. Read every version from the previous tag and from the release ref, never from a PR title. A crates.io dependency's version comes from `Cargo.lock`. The script from [Fork changes](#dependencies) lists every crate whose locked versions changed:
+  When DataFusion has a row, it is the first row. A fork whose revision moved with no version change can have a row too, which names the fork and both revisions. Use the product name for a major dependency and the backticked crate name for a crate. Read every version from the previous tag and from the release ref, never from a PR title. A crates.io dependency's version comes from `Cargo.lock`. The script from [Fork changes](#dependencies) lists every crate whose locked versions changed:
 
   ```bash
   python3 .agents/skills/write-release-notes/scripts/dependency_changes.py <prev-ref> origin/release/2.4

@@ -219,8 +219,7 @@ def prose_lines(lines: list[str], structure: bool = False) -> list[tuple[int, st
     The list flag bounds a block: a run of bullets is already the structure the
     paragraph-length rule asks for, so bullets must neither be counted together
     as one long paragraph nor joined into one long sentence. `structure`
-    yields what this leaves out of the authored sections instead: the headings,
-    table rows, and bold labels.
+    yields the headings and bold labels of the authored sections instead.
     """
     out: list[tuple[int, str, bool]] = []
     in_code = False
@@ -249,8 +248,6 @@ def prose_lines(lines: list[str], structure: bool = False) -> list[tuple[int, st
         if in_mechanical:
             continue
         if line.strip().startswith("|"):  # table row
-            if structure:
-                out.append((idx, strip_markdown(line), True))
             continue
         if line.strip().startswith("<!--"):
             continue
@@ -506,7 +503,8 @@ def check_file(path: str) -> Report:
                 )
             )
 
-    # Headings, labels, and table cells are not sentences, but a reader sees them.
+    # Headings and labels are not sentences, but they are authored text. Tables
+    # are left out: the version table may name a fork and its revision.
     structure = [(line_no, text) for line_no, text, _ in prose_lines(lines, structure=True)]
     for line_no, text in sorted(sentences + structure):
         if FORK_RE.search(PROJECT_FORK_RE.sub("", text)):
