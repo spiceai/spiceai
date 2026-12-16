@@ -553,7 +553,8 @@ pub(crate) struct DeleteScanTable {
     /// The snapshot's committed files; `None` lists the directory.
     committed_files: Option<Arc<[PartitionedFile]>>,
     /// The snapshot the committed files are of, and each file's path in its
-    /// manifest by the file's location; `None` lists the directory.
+    /// manifest by the file's location; `None` lists the directory, or reads
+    /// the committed files for a delete that takes none out.
     committed_manifest: Option<Arc<CommittedManifest>>,
 }
 
@@ -640,7 +641,7 @@ impl DeleteScanTable {
     }
 
     /// The snapshot whose committed files this reads, with each file's manifest
-    /// path; `None` when it lists a directory.
+    /// path; `None` when it lists a directory or reads them without the paths.
     pub(crate) fn committed_manifest(&self) -> Option<&Arc<CommittedManifest>> {
         self.committed_manifest.as_ref()
     }

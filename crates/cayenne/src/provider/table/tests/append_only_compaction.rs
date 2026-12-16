@@ -1674,23 +1674,21 @@ async fn a_small_file_pass_aborts_when_a_delete_removes_a_placed_file_it_listed(
 }
 
 /// A retention pass that lands while a small-file pass encodes, on a table in
-/// the object-native location: it takes the file whose rows have all expired
-/// out of the snapshot and writes a vector for the file it expires in part.
-/// Neither that pass nor the next one fails, and the table serves every live
-/// row once and no expired row, also after a restart.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() {
-    let placed = PlacedFourFiles::new("flat_retention_during_small_file_pass").await;
+/// the object-native location, and expires every id below `below`: it takes
+/// each file whose rows have all expired out of the snapshot, and writes a
+/// vector for a file it expires in part. Neither that pass nor the next one
+/// fails, and the table serves every live row once and no expired row, also
+/// after a restart.
+async fn retention_during_a_small_file_pass(name: &'static str, below: i64) {
+    let placed = PlacedFourFiles::new(name).await;
     let provider = &placed.provider;
     let cfg = provider.context.compaction_picker_config();
     provider
         .new_files_since_last_compaction
         .store(cfg.trigger_files, Ordering::Release);
 
-    // During the encode: retention expires every id below 150.
     let mut retention = provider.clone_for_write();
-    retention.retention_filters =
-        vec![datafusion_expr::col("id").lt(datafusion_expr::lit(150_i64))];
+    retention.retention_filters = vec![datafusion_expr::col("id").lt(datafusion_expr::lit(below))];
     *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             assert_eq!(
@@ -1698,7 +1696,7 @@ async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() 
                     .apply_retention_filters()
                     .await
                     .expect("the retention pass"),
-                RetentionPass::Deleted(150)
+                RetentionPass::Deleted(u64::try_from(below).expect("a count"))
             );
         })
     }));
@@ -1713,7 +1711,7 @@ async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() 
         provider.test_pre_rewrite_commit_hook.lock().is_none(),
         "retention ran inside the small-file pass"
     );
-    let expected: Vec<i64> = (150..400).collect();
+    let expected: Vec<i64> = (below..400).collect();
     assert_eq!(scan_sorted_ids(provider).await, expected);
     let listed = list_current(provider).await;
     assert!(
@@ -1734,6 +1732,19 @@ async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() 
     .expect("the next small-file pass runs without an error");
     assert_eq!(scan_sorted_ids(provider).await, expected);
     assert_eq!(scan_sorted_ids(&placed.reopen().await).await, expected);
+}
+
+/// Every expired row is in the first file, so retention writes no vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_that_only_removes_a_file_during_a_small_file_pass_serves_every_live_row_once()
+ {
+    retention_during_a_small_file_pass("flat_retention_removes_during_small_file_pass", 100).await;
+}
+
+/// Retention also expires half of the second file, which gets a vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() {
+    retention_during_a_small_file_pass("flat_retention_during_small_file_pass", 150).await;
 }
 
 /// A flush writes the inline rows of the generation it read, never an older

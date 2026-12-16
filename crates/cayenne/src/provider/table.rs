@@ -30636,8 +30636,8 @@ impl CayenneTableProvider {
     ///   this pass's snapshot once it commits;
     /// - a position delete or a replacement that landed during the encode aborts the pass
     ///   (the position deletes must be the ones the encode applied, `positions_at_capture`),
-    ///   and so does a listed file that is gone, which a file-unlinking retention delete
-    ///   removes: the encode read the rows it held;
+    ///   and so does a listed file that is gone, which a file-unlinking retention delete or
+    ///   a delete that leaves no row in it removes: the encode read the rows it held;
     /// - every file the source snapshot holds that `files` does not — an append, or an
     ///   inline flush, which publishes a file without moving `current_dir_generation` — is
     ///   carried into the new snapshot, so the pass publishes the source snapshot's whole
@@ -41220,7 +41220,8 @@ impl CayenneTableProvider {
     /// marks the outcome unknown before the caller releases the fences, so a
     /// scan waiting on them is refused instead of listing the commit unpublished.
     ///
-    /// A commit that reports an error is not acknowledged, and the table is
+    /// A commit that reports an error is not acknowledged, and, unless the
+    /// table was reloaded and so refused it before sending it, the table is
     /// marked before the fences are released, so it refuses work until it
     /// reloads from what committed. The commit may have landed, and the
     /// catalog may have replaced its state with another writer's that already
@@ -41237,6 +41238,11 @@ impl CayenneTableProvider {
     ) -> Result<CommitOutcomeGuard<'a>> {
         let outcome = CommitOutcomeGuard::arm(self);
         if let Err(error) = commit.await {
+            if matches!(error, crate::catalog::CatalogError::TableReloaded { .. }) {
+                // Refused before anything was sent: this table was replaced.
+                outcome.disarm();
+                return Err(error.into());
+            }
             tracing::debug!(
                 table = self.table_metadata.table_name.as_str(),
                 %error,
@@ -61028,7 +61034,7 @@ impl CayenneTableProvider {
                     min_delete_seq: Some(max_delete_seq_at_creation),
                     insert_records: InsertRecordHandling::Ignore,
                     table: self
-                        .delete_scan_table(listing, &snapshot_id, committed_files, false)
+                        .delete_scan_table(listing, &snapshot_id, committed_files)
                         .await?,
                     tombstones_at_capture: Some(tombstones_at_capture.clone()),
                 });
@@ -61104,13 +61110,13 @@ impl CayenneTableProvider {
 
     /// How a delete reads `snapshot_id`, the snapshot `listing` reads: from the
     /// files its committed state names when `committed_files`, else by listing
-    /// it. `manifest_paths` as in [`DeleteScanTable::committed`].
+    /// it. Neither caller takes files out of the snapshot, so neither keeps
+    /// their manifest paths.
     async fn delete_scan_table(
         &self,
         listing: Arc<ListingTable>,
         snapshot_id: &str,
         committed_files: bool,
-        manifest_paths: bool,
     ) -> datafusion_common::Result<DeleteScanTable> {
         if committed_files {
             DeleteScanTable::committed(
@@ -61118,7 +61124,7 @@ impl CayenneTableProvider {
                 snapshot_id,
                 self.catalog.as_ref(),
                 &self.table_metadata.table_id,
-                manifest_paths,
+                false,
             )
             .await
         } else {
@@ -61219,7 +61225,6 @@ impl CayenneTableProvider {
                 listing_table,
                 &snapshot_id,
                 self.data_in_object_native_location(),
-                self.catalog.keeps_retirement_record(),
             )
             .await?,
         ];
