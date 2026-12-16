@@ -19,13 +19,10 @@ sources:
   src: { kind: postgres, shared: true }
   state: { kind: files, shared: true }
 
-# A writer lease lasts 10 seconds rather than 30, so a joining instance gets
-# its share of the writing within the run. Every instance on one location must
-# agree on it.
 variants:
-  a: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
-  b: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
-  c: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+  a: {}
+  b: {}
+  c: {}
 
 spicepod:
   version: v1
@@ -193,7 +190,7 @@ steps:
   - start: {}
     only: c
   - assert-log: { contains: ["Dataset '[a-z_]+' \\(cayenne\\) is now written by this instance"] }
-    eventually: 90s
+    eventually: 150s
     only: c
   - source-exec:
       src: "DELETE FROM orders WHERE o_id % 17 = 0"
@@ -222,5 +219,6 @@ steps:
     only: c
   - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
     only: b
-  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
+  # C kept what it took over, so the answers above came from two writers.
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view", "is now written by another instance"] }
     only: c

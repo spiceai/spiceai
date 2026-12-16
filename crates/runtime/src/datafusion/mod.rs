@@ -265,7 +265,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Failed to read the state of {component} '{name}' from the shared state location, so this instance cannot serve its acceleration. Check that `runtime.state.location` is reachable from this instance. Cause: {source}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "Failed to read the state of {component} '{name}' from the shared state location. Check that `runtime.state.location` is reachable from this instance. Cause: {source}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
     ))]
     SharedInitialLoadRecord {
         component: &'static str,
