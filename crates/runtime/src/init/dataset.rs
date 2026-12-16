@@ -364,7 +364,6 @@ impl Runtime {
         };
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
-        // Nothing loads before startup, so no load of a rejected definition's predecessor runs.
         self.refuse_invalid_datasets(&app, &valid_datasets).await;
         // An apply can finish before startup reaches this lock. Only skip
         // registered or queued datasets that such an apply took over: an
@@ -1077,17 +1076,13 @@ impl Runtime {
     /// invalid, or its name is not one a dataset can take), and tell the
     /// accelerator engines it will not open, unless a table for it is still
     /// registered, as one a Spicepod edit made invalid keeps serving. Datasets
-    /// an engine writes together with it then stop waiting for it. Returns the
-    /// rejected datasets whose names parse, for an apply to stop any load of
-    /// the definitions they replace.
-    async fn refuse_invalid_datasets(
-        &self,
-        app: &App,
-        valid: &[Arc<Dataset>],
-    ) -> Vec<TableReference> {
+    /// an engine writes together with it then stop waiting for it. A load of
+    /// the definition a rejected one replaces that is still running goes on, as
+    /// it may yet register a table that keeps serving; the rejected definition
+    /// holds back no OpenTelemetry export meanwhile ([`Self::refuses`]).
+    async fn refuse_invalid_datasets(&self, app: &App, valid: &[Arc<Dataset>]) {
         let opening: HashSet<&TableReference> = valid.iter().map(|ds| &ds.name).collect();
         let mut rejected = HashSet::new();
-        let mut rejected_names = Vec::new();
         for spicepod_ds in &app.datasets {
             let name = Dataset::parse_table_reference(&spicepod_ds.name).ok();
             if name.as_ref().is_some_and(|name| opening.contains(name)) {
@@ -1103,10 +1098,8 @@ impl Runtime {
                     .dataset_will_not_open(&name)
                     .await;
             }
-            rejected_names.push(name);
         }
         self.dataset_loads.reject_definitions(rejected);
-        rejected_names
     }
 
     async fn load_dataset_with_retry(
@@ -3118,7 +3111,7 @@ impl Runtime {
         let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
         let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
-        let rejected_datasets = self.refuse_invalid_datasets(new_app, &valid_datasets).await;
+        self.refuse_invalid_datasets(new_app, &valid_datasets).await;
 
         // Only the datasets this diff loads or updates are initialized: `mode: file_create`
         // deletes the acceleration state on init, and an unchanged dataset keeps serving from
@@ -3144,9 +3137,7 @@ impl Runtime {
         // retrying, and its first successful attempt would register that
         // configuration over the one the Spicepod now declares (#1458). Stop it
         // before anything below initializes the new configuration's accelerator
-        // or registers it. That includes a configuration replaced by one this diff
-        // rejects: the rejected one never loads, and a table the replaced one
-        // registered before keeps serving. A dataset whose load was still retrying never
+        // or registers it. A dataset whose load was still retrying never
         // registered, so its new configuration is loaded below like an added
         // dataset's, retrying until its source answers, rather than updated once.
         //
@@ -3172,7 +3163,6 @@ impl Runtime {
             .iter()
             .map(|ds| ds.name.clone())
             .chain(removed_datasets.iter().cloned())
-            .chain(rejected_datasets)
         {
             if self.dataset_loads.supersede(&name).await {
                 still_loading.insert(name.clone());
