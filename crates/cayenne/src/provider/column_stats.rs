@@ -647,6 +647,78 @@ impl ColumnStatsAccumulator {
         (min_value, max_value)
     }
 
+    /// The statistics of the rows of data files written for `schema`, rebuilt
+    /// from each file's recorded footer statistics and the rows' serialized
+    /// NDV sketches (`ndv_sketches`, as [`crate::hll::NdvSketches::serialize`]
+    /// writes them; `None` when no column has one): what an accumulator that
+    /// saw the rows written would hold. Only the statistics an accumulator
+    /// keeps are taken from the footers (min, max, null and NaN counts); a
+    /// footer's sums and sizes are left out.
+    ///
+    /// `None` when a file's statistics were recorded for another schema, or
+    /// do not decode against `schema`, or the sketches do not decode.
+    pub(crate) fn from_recorded_files<'a>(
+        schema: &arrow_schema::Schema,
+        files: impl IntoIterator<Item = &'a crate::metadata::RecordedFileStatistics>,
+        ndv_sketches: Option<&[u8]>,
+    ) -> Option<Self> {
+        use vortex::array::stats::StatsSet;
+        use vortex::expr::stats::Stat;
+
+        let identity = crate::stats::schema_identity(schema)?;
+        let mut accumulator = Self::new(schema).ok()?;
+        let mut rows = 0_i64;
+        {
+            let state = accumulator.state.get_mut().ok()?;
+            for file in files {
+                if file.schema != identity {
+                    return None;
+                }
+                let footer = crate::stats::deserialize_file_statistics(&file.blob, schema).ok()?;
+                let columns = crate::stats::column_stats_sets(&footer, schema);
+                for (idx, (footer_stats, _)) in columns.into_iter().enumerate() {
+                    let (Some(column), Some(seeded), Some(dtype)) = (
+                        state.columns.get_mut(idx),
+                        state.seeded.get_mut(idx),
+                        accumulator.dtypes.get(idx),
+                    ) else {
+                        return None;
+                    };
+                    let mut kept = StatsSet::default();
+                    for (stat, value) in footer_stats.iter() {
+                        if matches!(
+                            stat,
+                            Stat::Min | Stat::Max | Stat::NullCount | Stat::NaNCount
+                        ) {
+                            kept.set(*stat, value.clone());
+                        }
+                    }
+                    if *seeded {
+                        let existing = std::mem::take(column);
+                        *column = existing.merge_unordered(&kept, dtype);
+                    } else {
+                        *column = kept;
+                        *seeded = true;
+                    }
+                }
+                rows = rows.saturating_add(file.rows);
+            }
+            if let Some(bytes) = ndv_sketches {
+                let sketches = crate::hll::NdvSketches::deserialize(bytes)?;
+                for (idx, slot) in state.ndv.iter_mut().enumerate() {
+                    if let (Some(hll), Some(sketch)) = (
+                        slot.as_mut(),
+                        u32::try_from(idx).ok().and_then(|idx| sketches.get(idx)),
+                    ) {
+                        hll.merge(sketch);
+                    }
+                }
+            }
+        }
+        *accumulator.row_count.get_mut() = rows;
+        Some(accumulator)
+    }
+
     /// Get the total accumulated row count.
     pub(crate) fn row_count(&self) -> i64 {
         self.row_count.load(std::sync::atomic::Ordering::Relaxed)
