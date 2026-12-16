@@ -3362,6 +3362,9 @@ pub struct CayenneTableProvider {
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
     /// serve a short list. A hit skips object-store LIST and per-file
     /// footer/catalog fetches; the query still prunes with its own predicate.
+    /// A miss rebuilds it taking the statistics of every file it still lists
+    /// from the listing it replaces, while that listing's
+    /// [`CachedSnapshotListing::statistics_generation`] is current.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
     /// Triggered seq-prefix bakes skipped in a row because another table's bake
     /// held the process-wide bake slot (see
@@ -56825,11 +56828,14 @@ impl CayenneTableProvider {
                 && cached.statistics_generation == statistics_generation
                 && cached.statistics_schema == request.file_statistics_schema
         });
-        let previous_files: HashMap<&object_store::path::Path, &PartitionedFile> = previous
-            .iter()
-            .flat_map(|cached| cached.files.iter())
-            .map(|file| (&file.object_meta.location, file))
-            .collect();
+        let previous_files: HashMap<&object_store::path::Path, &PartitionedFile> =
+            previous.as_ref().map_or_else(HashMap::new, |cached| {
+                cached
+                    .files
+                    .iter()
+                    .map(|file| (&file.object_meta.location, file))
+                    .collect()
+            });
 
         let file_list: futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>> =
             if let Some(captured) = request.captured_files {
