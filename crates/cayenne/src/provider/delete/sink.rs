@@ -174,6 +174,11 @@ pub(crate) struct PreparedDeletionPublish {
     delete_files: Vec<DeleteFile>,
     publish: PreparedDeletionCache,
     deleted_count: u64,
+    /// Whether this delete's key vectors name every key its filter names: the
+    /// keys came from the filter itself (a `pk IN (...)` list), not from the rows
+    /// a scan of the data files found. Such vectors hide the table's inline rows
+    /// of those keys too, which a scan-built delete never sees.
+    names_every_filter_key: bool,
     cleanup_armed: bool,
     /// Set once the catalog commit that names the files is asked for, until
     /// [`Self::mark_catalog_committed`]: dropped meanwhile, the publish cannot
@@ -259,6 +264,16 @@ enum PreparedDeletionCache {
     },
 }
 
+/// The keys a key-list delete removes from the inline rows, and the sequence
+/// that hides them: an inline row with this key and a sequence at or below
+/// `delete_sequence` is deleted.
+#[derive(Debug)]
+pub(crate) struct InlineRemoval {
+    pub(crate) delete_sequence: i64,
+    pub(crate) int64_pk: Vec<i64>,
+    pub(crate) row_keys: Vec<Box<[u8]>>,
+}
+
 impl PreparedDeletionPublish {
     pub(crate) fn delete_files(&self) -> &[DeleteFile] {
         &self.delete_files
@@ -281,15 +296,17 @@ impl PreparedDeletionPublish {
     /// The keys this delete tombstones; none for a position delete.
     pub(crate) fn tombstoned_keys(&self) -> crate::provider::table::UnpublishedKeyDeletes {
         match &self.publish {
-            PreparedDeletionCache::Int64 { pks, .. } => {
+            PreparedDeletionCache::Int64 { pks, sequence } => {
                 crate::provider::table::UnpublishedKeyDeletes {
                     pk_i64: pks.clone(),
+                    delete_sequence: *sequence,
                     ..Default::default()
                 }
             }
-            PreparedDeletionCache::RowKeys { keys, .. } => {
+            PreparedDeletionCache::RowKeys { keys, sequence } => {
                 crate::provider::table::UnpublishedKeyDeletes {
                     row_keys: keys.clone(),
+                    delete_sequence: *sequence,
                     ..Default::default()
                 }
             }
@@ -306,7 +323,37 @@ impl PreparedDeletionPublish {
     #[must_use]
     pub(crate) fn with_sentinel_count(mut self) -> Self {
         self.deleted_count = 0;
+        self.names_every_filter_key = true;
         self
+    }
+
+    /// The removal this delete makes from the inline rows, when its key vectors
+    /// name every key its filter names (see `names_every_filter_key`): the delete
+    /// sequence, and the keys as Int64 primary keys or as row keys. `None` for a
+    /// delete built from a scan of the data files, or a position delete.
+    pub(crate) fn inline_removal(&self) -> Option<InlineRemoval> {
+        if !self.names_every_filter_key {
+            return None;
+        }
+        match &self.publish {
+            PreparedDeletionCache::Int64 {
+                pks,
+                sequence: Some(sequence),
+            } => Some(InlineRemoval {
+                delete_sequence: *sequence,
+                int64_pk: pks.iter().copied().collect(),
+                row_keys: Vec::new(),
+            }),
+            PreparedDeletionCache::RowKeys {
+                keys,
+                sequence: Some(sequence),
+            } => Some(InlineRemoval {
+                delete_sequence: *sequence,
+                int64_pk: Vec::new(),
+                row_keys: keys.iter().cloned().collect(),
+            }),
+            _ => None,
+        }
     }
 
     fn cleanup_paths(&self) -> Vec<std::path::PathBuf> {
@@ -452,7 +499,11 @@ fn cleanup_uncommitted_delete_paths_blocking(paths: Vec<std::path::PathBuf>) {
         for path in paths {
             // Object-store files are removed through the store, never as a local
             // path; without a runtime they are left for the sweep.
-            if crate::is_object_store_path(&path.to_string_lossy()) {
+            // An inline vector has no file.
+            let name = path.to_string_lossy();
+            if crate::is_object_store_path(&name)
+                || super::vector_io::is_inline_deletion_path(&name)
+            {
                 continue;
             }
             match std::fs::remove_file(path) {
@@ -1734,6 +1785,7 @@ impl CayenneDeletionSink {
             delete_files,
             publish,
             deleted_count,
+            names_every_filter_key: false,
             cleanup_armed: true,
             commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),

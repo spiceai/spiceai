@@ -1261,6 +1261,8 @@ impl Domain {
         let deletions = table
             .delete_files
             .values()
+            // An inline vector has no object to cache.
+            .filter(|dv| dv.inline.is_none())
             .map(|dv| super::CommittedFile {
                 key: table.delete_file_key(dv),
                 size: size(dv.size),

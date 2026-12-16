@@ -1186,6 +1186,7 @@ impl CayenneDeletionSink {
                     message: e.to_string(),
                 },
             )?,
+            names_every_filter_key: false,
             cleanup_armed: true,
             commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),

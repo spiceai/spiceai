@@ -751,6 +751,7 @@ async fn test_delete_file_replacement_same_path_impl(fixture: TestFixture) -> Te
         deletion_type: DeletionType::KeyBased,
         sequence_number: 1,
         reinsert_sequence: None,
+        inline: None,
     };
     let id = fixture.catalog.add_delete_file(file.clone()).await?;
     fixture
@@ -801,6 +802,7 @@ async fn test_publication_without_reinsert_sequence_impl(fixture: TestFixture) -
         deletion_type: DeletionType::KeyBased,
         sequence_number: 1,
         reinsert_sequence: None,
+        inline: None,
     }];
     let insert_pk_bytes = vec![vec![1]];
     let publication = CatalogPublication {

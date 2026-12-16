@@ -321,6 +321,7 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
             deletion_type: crate::metadata::DeletionType::PositionBased,
             sequence_number: 0,
             reinsert_sequence: None,
+            inline: None,
         })
         .await
         .expect("record a delete the cache lacks");

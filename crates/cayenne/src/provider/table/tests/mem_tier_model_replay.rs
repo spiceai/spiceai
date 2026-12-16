@@ -373,6 +373,28 @@ impl Disk {
         inline_rows.sort_unstable();
         let mut delete_entries = Vec::new();
         for file in deletes {
+            // A vector carried inline in the record holds its keys there, each
+            // at the vector's sequence.
+            if let Some(deletes) = &file.inline {
+                assert_eq!(
+                    deletes.encoding,
+                    crate::metadata::InlineDeletesEncoding::SortedKeys,
+                    "a key vector"
+                );
+                crate::provider::delete::inline_deletes::decode_sorted_keys(
+                    &deletes.payload,
+                    file.delete_count,
+                    |key| {
+                        delete_entries.push((
+                            decode_key(key),
+                            normalize(file.sequence_number),
+                            normalize(file.reinsert_sequence.unwrap_or(0)),
+                        ));
+                    },
+                )
+                .expect("inline vector keys");
+                continue;
+            }
             let reader = arrow_ipc::reader::FileReader::try_new(
                 // A data path in a local location is a `file://` URL.
                 std::fs::File::open(

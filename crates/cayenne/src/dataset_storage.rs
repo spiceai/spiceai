@@ -295,6 +295,9 @@ pub struct DatasetStorage {
     /// dataset in the location: its deletion-vector writes hold their files there
     /// until a commit names them (see [`crate::provider::uncommitted_files`]).
     writer_record: Option<Arc<crate::provider::uncommitted_files::UncommittedFiles>>,
+    /// Whether a small deletion vector may be carried in the metastore record
+    /// instead of an object; see [`Self::inline_deletion_vectors`].
+    inline_deletion_vectors: bool,
 }
 
 impl DatasetStorage {
@@ -358,7 +361,24 @@ impl DatasetStorage {
             dataset,
             table_path,
             writer_record: None,
+            inline_deletion_vectors: true,
         })
+    }
+
+    /// Whether small deletion vectors may be carried inline (the default); tests
+    /// that exercise deletion-vector objects turn it off.
+    #[must_use]
+    pub(crate) fn with_inline_deletion_vectors(mut self, inline: bool) -> Self {
+        self.inline_deletion_vectors = inline;
+        self
+    }
+
+    /// Whether a small deletion vector of this dataset is carried in its
+    /// metastore commit record instead of an object: for a dataset in the
+    /// object-native location, whose metastore records inline vectors.
+    #[must_use]
+    pub(crate) fn inline_deletion_vectors(&self) -> bool {
+        self.in_location && self.inline_deletion_vectors
     }
 
     /// Gives the dataset's deletion-vector writes the table's record of

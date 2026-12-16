@@ -189,7 +189,7 @@ pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWrite
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
+    IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath, LookupIndexSnapshotHold,
     PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};

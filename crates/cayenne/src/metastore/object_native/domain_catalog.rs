@@ -699,7 +699,7 @@ impl MetadataCatalog for Domain {
                 data.sequence_number,
             ));
         }
-        batch.push(actions::add_delete_files(table_id, delete_files));
+        batch.extend(actions::add_delete_files(table_id, delete_files));
         // After the clear, which removes the replaced rows' record.
         batch.extend(statistics);
         inner.commit(batch).await

@@ -643,6 +643,7 @@ async fn seed_orphan_delete_files(
                 deletion_type: DeletionType::KeyBased,
                 sequence_number: sequence,
                 reinsert_sequence: None,
+                inline: None,
             })
             .await?;
         paths.push(path);

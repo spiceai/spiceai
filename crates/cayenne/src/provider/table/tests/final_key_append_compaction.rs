@@ -299,6 +299,41 @@ async fn table_and_catalog_in(
     Arc<HeldUploads>,
     Arc<ObjectNativeCatalog>,
 ) {
+    table_and_catalog_with_deletion_vectors_in(
+        name,
+        primary_key,
+        vortex_config,
+        bucket,
+        catalog_store,
+        catalog_config,
+        on_conflict,
+        holds,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`table_and_catalog_in`], with the table's deletion vectors as
+/// `deletion_vectors` says.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one part of the table a test builds"
+)]
+async fn table_and_catalog_with_deletion_vectors_in(
+    name: &str,
+    primary_key: Vec<String>,
+    vortex_config: VortexConfig,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+    catalog_config: NativeCatalogConfig,
+    on_conflict: Option<OnConflict>,
+    holds: fn(&ObjectStorePath) -> bool,
+    deletion_vectors: InlineDeletionVectors,
+) -> (
+    CayenneTableProvider,
+    Arc<HeldUploads>,
+    Arc<ObjectNativeCatalog>,
+) {
     let uploads = Arc::new(HeldUploads {
         inner: bucket,
         holds,
@@ -328,6 +363,7 @@ async fn table_and_catalog_in(
             url: url::Url::parse(&data_url).expect("data url"),
             store: Arc::clone(&uploads) as Arc<dyn ObjectStore>,
         })
+        .with_inline_deletion_vectors(deletion_vectors)
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
@@ -3102,12 +3138,13 @@ async fn write_into_the_mem_tier(
 /// 100..150 and adds ids 200..250: its next checkpoint writes delete vectors,
 /// nets 50 superseded rows out of its row count, and writes a snapshot. Its
 /// catalog holds back the uploads `holds` names while `uploads.armed` is set.
+/// Its delete vectors are objects, so an upload of one can be held.
 async fn table_whose_next_checkpoint_writes_delete_vectors(
     name: &str,
     holds: fn(&ObjectStorePath) -> bool,
 ) -> (CayenneTableProvider, Arc<HeldUploads>) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let (provider, uploads, _) = table_and_catalog_in(
+    let (provider, uploads, _) = table_and_catalog_with_deletion_vectors_in(
         name,
         vec!["id".to_string()],
         VortexConfig {
@@ -3125,6 +3162,7 @@ async fn table_whose_next_checkpoint_writes_delete_vectors(
         // In-memory deletes need an upserting table.
         Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
         holds,
+        InlineDeletionVectors::Never,
     )
     .await;
     hold_off_scheduled_compaction(&provider);
