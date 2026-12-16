@@ -3103,10 +3103,12 @@ async fn run_benchmark(
 
     // 3b. Search probes (write a row with a unique token, poll each search endpoint until SQL
     // sees it and `text_search` finds it). One starts every interval whatever the earlier ones
-    // wait for, so a slow index does not thin out the samples. The end of the soak stops new
-    // probes, and the ones started run to their deadline, so the slowest are not left out; only
-    // SIGTERM/SIGINT drops them.
+    // wait for, so a slow index does not thin out the samples. A probe counts in the phase it
+    // starts in, and a soak probe starts only when its deadline falls inside the soak, so every
+    // soak probe runs to its end under soak load; only SIGTERM/SIGINT drops a started probe.
+    let search_probe_soak_end: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     if !search_probe_endpoints.is_empty() {
+        let soak_end = Arc::clone(&search_probe_soak_end);
         let ch = channels[0][0].clone();
         let sql_client = sql_client.clone();
         let cfg_clone = Arc::new(cfg.clone());
@@ -3131,6 +3133,14 @@ async fn run_benchmark(
                     break;
                 }
                 while probes.try_join_next().is_some() {}
+                let phase = metrics.phase();
+                let timeout =
+                    Duration::from_secs(cfg_clone.args.search_probe_timeout_seconds.max(1));
+                let ends_after_soak =
+                    (*lock_unpoisoned(&soak_end)).is_some_and(|end| Instant::now() + timeout > end);
+                if phase == "soak" && ends_after_soak {
+                    continue;
+                }
                 let ch = ch.clone();
                 let sql_client = sql_client.clone();
                 let cfg = Arc::clone(&cfg_clone);
@@ -3155,7 +3165,7 @@ async fn run_benchmark(
                     if run_cancel.is_cancelled() {
                         return;
                     }
-                    metrics.record_search_probe(metrics.phase(), outcomes.as_deref());
+                    metrics.record_search_probe(phase, outcomes.as_deref());
                 });
             }
             while probes.join_next().await.is_some() {}
@@ -3325,6 +3335,8 @@ async fn run_benchmark(
         set_offered_rate(soak_rate);
         soak_cpu_start = process_cpu_seconds();
         let (soak_win, soak_start) = begin_phase(Duration::from_secs(cfg.args.soak_seconds));
+        *lock_unpoisoned(&search_probe_soak_end) =
+            Some(soak_start + Duration::from_secs(cfg.args.soak_seconds));
         soak_start_offset_seconds = Some(round2(
             soak_start
                 .saturating_duration_since(run_start)
@@ -4629,47 +4641,73 @@ async fn run_search_probe(
     let polls = search_endpoints(&cfg.args).into_iter().map(|endpoint| {
         let (sql, search) = (&sql, &search);
         async move {
-            let mut outcome = SearchProbeOutcome::default();
-            let mut wait = SEARCH_PROBE_POLL;
-            while outcome.sql_ms.is_none() || outcome.search_ms.is_none() {
-                for (query, seen) in [(sql, &mut outcome.sql_ms), (search, &mut outcome.search_ms)]
-                {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if seen.is_some() || left.is_zero() {
-                        continue;
-                    }
-                    let res = count_rows_within(
-                        sql_client,
-                        &endpoint,
-                        &cfg.read_key,
-                        query,
-                        SEARCH_PROBE_QUERY_TIMEOUT.min(left),
-                    )
-                    .await;
-                    // An answer after the deadline is a miss, however it reads.
-                    let answered = Instant::now();
-                    match res {
-                        Ok(n) if n >= 1 && answered <= deadline => {
-                            *seen = Some((answered - acked).as_secs_f64() * 1000.0);
-                        }
-                        Err(_) if answered < deadline => outcome.errors += 1,
-                        _ => {}
-                    }
-                }
-                if outcome.sql_ms.is_some() && outcome.search_ms.is_some() {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline || !cancel.sleep(wait.min(deadline - now)).await {
-                    break;
-                }
-                wait = (wait * 3 / 2).min(SEARCH_PROBE_POLL_MAX);
+            // Independent, so a slow answer to one never keeps the other from asking.
+            let poll = |query| {
+                poll_until_found(
+                    sql_client,
+                    &endpoint,
+                    &cfg.read_key,
+                    query,
+                    acked,
+                    deadline,
+                    cancel,
+                )
+            };
+            let ((sql_ms, sql_errors), (search_ms, search_errors)) =
+                tokio::join!(poll(sql), poll(search));
+            SearchProbeOutcome {
+                sql_ms,
+                search_ms,
+                errors: sql_errors + search_errors,
             }
-            outcome
         }
     });
     let outcomes = futures::future::join_all(polls).await;
     (!cancel.is_cancelled()).then_some(outcomes)
+}
+
+/// Asks `endpoint` with the `count(*) AS n` query `sql` until it counts a row or `deadline`
+/// passes: every 250 ms at first, growing to every second. Returns the milliseconds from
+/// `acked` until it counted one, `None` when it did not by the deadline, and the queries that
+/// failed before it. An answer after the deadline is a miss, however it reads.
+async fn poll_until_found(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    sql: &str,
+    acked: Instant,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> (Option<f64>, u64) {
+    let mut errors = 0;
+    let mut wait = SEARCH_PROBE_POLL;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (None, errors);
+        }
+        let res = count_rows_within(
+            client,
+            endpoint,
+            read_key,
+            sql,
+            SEARCH_PROBE_QUERY_TIMEOUT.min(left),
+        )
+        .await;
+        let answered = Instant::now();
+        match res {
+            Ok(n) if n >= 1 && answered <= deadline => {
+                return (Some((answered - acked).as_secs_f64() * 1000.0), errors);
+            }
+            Err(_) if answered < deadline => errors += 1,
+            _ => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !cancel.sleep(wait.min(left)).await {
+            return (None, errors);
+        }
+        wait = (wait * 3 / 2).min(SEARCH_PROBE_POLL_MAX);
+    }
 }
 
 /// Whether the run writes search probes, whose rows carry the current time.
@@ -5608,6 +5646,8 @@ mod tests {
         index_lag: Arc<Mutex<Option<Duration>>>,
         /// How long a search probe's `text_search` takes to answer.
         search_delay: Arc<Mutex<Duration>>,
+        /// How long a search probe's SQL takes to answer.
+        probe_sql_delay: Arc<Mutex<Duration>>,
         manifest: Bytes,
         chunk: Bytes,
         metrics_reqs: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
@@ -5718,6 +5758,8 @@ mod tests {
                     .zip(lag)
                     .is_some_and(|(at, lag)| at.elapsed() >= lag)
             } else {
+                let delay = *lock_unpoisoned(&st.probe_sql_delay);
+                tokio::time::sleep(delay).await;
                 written.is_some()
             };
             return (StatusCode::OK, format!("[{{\"n\":{}}}]", u8::from(found)));
@@ -5864,6 +5906,7 @@ mod tests {
         records: Arc<AtomicU64>,
         index_lag: Arc<Mutex<Option<Duration>>>,
         search_delay: Arc<Mutex<Duration>>,
+        probe_sql_delay: Arc<Mutex<Duration>>,
         reject_search_probes: Arc<AtomicBool>,
         lost_rows: Arc<AtomicU64>,
         lost_for_counts: Arc<AtomicU64>,
@@ -5881,6 +5924,7 @@ mod tests {
         let search_markers: SearchMarkers = Arc::new(Mutex::new(HashMap::new()));
         let index_lag = Arc::new(Mutex::new(None));
         let search_delay = Arc::new(Mutex::new(Duration::ZERO));
+        let probe_sql_delay = Arc::new(Mutex::new(Duration::ZERO));
         let reject_search_probes = Arc::new(AtomicBool::new(false));
         let records = Arc::new(AtomicU64::new(0));
         let seen_scopes = Arc::new(Mutex::new(HashSet::new()));
@@ -5925,6 +5969,7 @@ mod tests {
             search_markers,
             index_lag: Arc::clone(&index_lag),
             search_delay: Arc::clone(&search_delay),
+            probe_sql_delay: Arc::clone(&probe_sql_delay),
             manifest,
             chunk,
             metrics_reqs: Arc::clone(&metrics_reqs),
@@ -5980,6 +6025,7 @@ mod tests {
             records,
             index_lag,
             search_delay,
+            probe_sql_delay,
             reject_search_probes,
             lost_rows,
             lost_for_counts,
@@ -6229,16 +6275,41 @@ mod tests {
         Ok(())
     }
 
-    /// Probes still waiting when the soak ends run to their deadline and count, so a timeout
-    /// longer than the soak still reports every miss.
+    /// A soak probe starts only when its deadline falls inside the soak, so none runs on after
+    /// the load stops: with a 5 s timeout and a 3 s soak, the soak has no probes.
     #[tokio::test]
-    async fn search_probes_waiting_at_the_end_of_the_soak_still_count() -> Result<()> {
+    async fn soak_search_probes_end_inside_the_soak() -> Result<()> {
         let (headline, _srv) = run_search_scenario(None, 5, |_| {}).await?;
+        assert_eq!(headline.search_probes.len(), 2);
         for p in &headline.search_probes {
-            // Probes start every second from the start of the 1 s ramp, so at least the two
-            // started in the 3 s soak are its own; each waits 5 s, past the soak's end.
+            assert_eq!(p.probes, 0, "{p:?}");
+        }
+        Ok(())
+    }
+
+    /// Probes started in the soak are counted even when they end after the load stops being
+    /// measured: a never-indexed table still reports every soak probe as missed.
+    #[tokio::test]
+    async fn soak_search_probes_count_even_when_they_end_at_the_soak_end() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(None, 1, |_| {}).await?;
+        for p in &headline.search_probes {
             assert!(p.probes >= 2, "{p:?}");
             assert_eq!((p.found, p.missed), (0, p.probes), "{p:?}");
+        }
+        Ok(())
+    }
+
+    /// SQL answering slowly never keeps `text_search` from being asked.
+    #[tokio::test]
+    async fn slow_probe_sql_does_not_hide_text_search() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(Some(Duration::ZERO), 1, |srv| {
+            *lock_unpoisoned(&srv.probe_sql_delay) = Duration::from_millis(1500);
+        })
+        .await?;
+        for p in &headline.search_probes {
+            assert!(p.probes > 0, "{p:?}");
+            assert_eq!((p.found, p.missed), (p.probes, 0), "{p:?}");
+            assert_eq!(p.sql_missed, p.probes, "{p:?}");
         }
         Ok(())
     }
