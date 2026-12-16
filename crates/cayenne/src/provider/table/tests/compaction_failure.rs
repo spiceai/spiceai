@@ -377,6 +377,123 @@ async fn retention_during_a_small_file_pass_leaves_the_next_pass_a_subset_rewrit
     assert_eq!(scan_sorted_ids(&reopened).await, rows, "after a reopen");
 }
 
+/// A table with no primary key whose deletes land during every encode, as a time-based
+/// retention check run after each write does under steady ingest. The first
+/// small-file pass loses to its delete. The next defers deletes from before it
+/// captures its files, so its delete waits for it to end, and it commits a subset
+/// rewrite. An append during either encode does not wait. Every delete and append
+/// holds, also after a reopen.
+#[tokio::test]
+async fn a_delete_during_every_encode_leaves_the_retry_to_commit() {
+    use datafusion_expr::{col, lit};
+
+    const NAME: &str = "delete_during_every_encode";
+    let (provider, _temp_dir, _ctx) = five_files_and_a_delete(NAME).await;
+    let mut committed = Vec::new();
+    for (first, end, appended) in [(10_i64, 20_i64, 1000_i64), (20, 30, 1010)] {
+        let appender = provider.clone_for_write();
+        let deleter = provider.clone_for_write();
+        let waiting: Arc<ParkingMutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let slot = Arc::clone(&waiting);
+        *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    insert_batch(&appender, id_value_rows(&id_value_schema(), appended, 10)),
+                )
+                .await
+                .expect("the append does not wait for the pass");
+                let mut delete = tokio::spawn(async move {
+                    let ctx = SessionContext::new();
+                    let plan = deleter
+                        .delete_from(
+                            &ctx.state(),
+                            vec![col("id").gt_eq(lit(first)).and(col("id").lt(lit(end)))],
+                        )
+                        .await
+                        .expect("filtered delete plan");
+                    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                        .await
+                        .expect("filtered delete executed");
+                });
+                // The delete lands at once unless the pass defers deletes.
+                if tokio::time::timeout(Duration::from_millis(500), &mut delete)
+                    .await
+                    .is_err()
+                {
+                    *slot.lock() = Some(delete);
+                }
+            })
+        }));
+        committed.push(
+            provider
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("the pass runs"),
+        );
+        let delete = waiting.lock().take();
+        if let Some(delete) = delete {
+            delete.await.expect("the delete lands once the pass ends");
+        }
+    }
+    assert_eq!(
+        committed,
+        [false, true],
+        "the pass that loses to a delete is followed by one that commits"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset,
+        "the retry rewrites the files it picks, not the whole table"
+    );
+    let rows: Vec<i64> = (30..400).chain(1000..1020).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    let ctx = SessionContext::new();
+    let reopened =
+        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
+            .open(NAME)
+            .await
+            .expect("reopen the table from its catalog");
+    assert_eq!(scan_sorted_ids(&reopened).await, rows, "after a reopen");
+}
+
+/// The retention check defers its delete while a small-file pass retries a subset
+/// rewrite that lost to a delete, and deletes once that pass ends.
+#[tokio::test]
+async fn retention_defers_its_delete_while_a_retry_runs() {
+    use crate::provider::maintenance::RetentionPass;
+
+    const NAME: &str = "retention_defers_to_a_retry";
+    let (mut provider, _temp_dir, _ctx) = five_files_and_a_delete(NAME).await;
+    provider.retention_filters = vec![datafusion_expr::col("id").lt(datafusion_expr::lit(30_i64))];
+    let deferring = provider.delete_deferral().start(NAME);
+    assert_eq!(
+        provider
+            .apply_retention_filters()
+            .await
+            .expect("the retention check runs"),
+        RetentionPass::DeferredTransient,
+        "the check defers while the pass runs"
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..400).collect::<Vec<i64>>()
+    );
+    drop(deferring);
+    assert_eq!(
+        provider
+            .apply_retention_filters()
+            .await
+            .expect("the retention check runs"),
+        RetentionPass::Deleted(20),
+        "the check deletes once the pass ends"
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (30..400).collect::<Vec<i64>>()
+    );
+}
+
 /// The tiered pass whose subset rewrite fails returns the failure and leaves the
 /// table as it was.
 #[tokio::test]

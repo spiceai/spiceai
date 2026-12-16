@@ -423,7 +423,7 @@ impl Drop for PreparedDeletionPublish {
         {
             tracing::debug!(
                 table_id = %commit.table_id,
-                "A delete was cancelled before its commit returned, so the table reloads from its catalog"
+                "A delete's commit was cancelled before it returned, or could not be read back, so the table reloads from its catalog"
             );
             outcome_unknown.store(true, Ordering::Release);
         }

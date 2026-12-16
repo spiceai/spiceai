@@ -492,10 +492,20 @@ impl DeletionSink for FileBasedDeletionSink {
         _context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         // Acquire write lock to prevent racing with concurrent inserts or catalog refreshes.
-        let _write_guard = if crate::provider::write_lock_held::is_held() {
-            None
-        } else {
-            Some(self.write_lock.lock().await)
+        let _write_guard = loop {
+            let guard = if crate::provider::write_lock_held::is_held() {
+                None
+            } else {
+                Some(self.write_lock.lock().await)
+            };
+            // A small-file pass that must not lose to a delete defers this one,
+            // which waits with the lock released, so appends run meanwhile.
+            if guard.is_some() && self.provider.delete_deferral().is_active() {
+                drop(guard);
+                self.provider.delete_deferral().ended().await;
+                continue;
+            }
+            break guard;
         };
         self.provider.ensure_publication_outcome_known()?;
         // The delete runs until this drops (`crate::provider::hand_over`).

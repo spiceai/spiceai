@@ -4365,6 +4365,15 @@ pub struct CayenneTableProvider {
     /// one at once, so a merge that cannot shrink its tier does not repeat back
     /// to back.
     subset_pass_shrank: Arc<AtomicBool>,
+    /// Set when a subset rewrite of a table with no primary key lost to a delete
+    /// that landed during its encode. The next small-file pass, and only that one,
+    /// takes it and defers deletes from before it captures its files until it ends
+    /// ([`Self::delete_deferral`]), so a table that deletes more often than one encode
+    /// takes still compacts. Appends run as usual. Shared across writer clones.
+    subset_retry_defers_deletes: Arc<AtomicBool>,
+    /// Deletes wait while the pass `subset_retry_defers_deletes` admits runs. Shared
+    /// across writer clones.
+    delete_deferral: Arc<super::compaction::DeleteDeferral>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -17001,6 +17010,8 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::new(AtomicU64::new(0)),
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             subset_pass_shrank: Arc::new(AtomicBool::new(false)),
+            subset_retry_defers_deletes: Arc::new(AtomicBool::new(false)),
+            delete_deferral: Arc::default(),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -19967,6 +19978,8 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::clone(&self.small_file_pass_declined_at),
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             subset_pass_shrank: Arc::clone(&self.subset_pass_shrank),
+            subset_retry_defers_deletes: Arc::clone(&self.subset_retry_defers_deletes),
+            delete_deferral: Arc::clone(&self.delete_deferral),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -29306,6 +29319,12 @@ impl CayenneTableProvider {
             .await
     }
 
+    /// Deletes wait while a small-file pass retries a subset rewrite that lost to a
+    /// delete ([`super::compaction::DeleteDeferral`]).
+    pub(crate) fn delete_deferral(&self) -> &super::compaction::DeleteDeferral {
+        &self.delete_deferral
+    }
+
     /// Whether the small-file pass sits out a pause after running out of memory now.
     fn small_file_pass_paused(&self) -> bool {
         let Some((_, left)) = self.compaction_backoff.current_pause() else {
@@ -29361,6 +29380,24 @@ impl CayenneTableProvider {
     ) -> Result<bool> {
         let table_name = self.table_metadata.table_name.as_str();
         let cfg = self.context.compaction_picker_config();
+
+        // The pass after a subset rewrite lost to a delete defers deletes until it
+        // ends (`subset_retry_defers_deletes`), so no delete lands during its encode.
+        // Appends run as usual: its commit carries the files they publish.
+        let _deferring = if position_guards.is_none()
+            && self.pk_deletion_strategy.is_position_based()
+            && self
+                .subset_retry_defers_deletes
+                .swap(false, Ordering::AcqRel)
+        {
+            let deferring = self.delete_deferral.start(table_name);
+            // A delete holds `write_lock` from its scan through its publish, so one
+            // that took it before the deferral began ends before this pass lists.
+            drop(self.write_lock_arc().lock_owned().await);
+            Some(deferring)
+        } else {
+            None
+        };
 
         // Pick over the CURRENT snapshot's files only (not the protected set):
         // this trigger is about current-dir small-file accumulation. If no tier
@@ -29864,7 +29901,8 @@ impl CayenneTableProvider {
     /// picks: a primary-key table that records them, or holds any. A table with no
     /// primary key holds only position deletes scoped to a file, which a pick that
     /// takes in every file they name retires; a subset rewrite that loses to a delete
-    /// landing during its encode leaves the next pass to pick again. A table that
+    /// landing during its encode leaves the next pass to pick again, deferring deletes
+    /// while it runs (`subset_retry_defers_deletes`). A table that
     /// deletes more often than one subset encode takes therefore compacts only between
     /// deletes.
     fn subset_rewrite_closed_by_position_deletes(&self) -> bool {
@@ -30753,6 +30791,11 @@ impl CayenneTableProvider {
         // Only a table with no primary key takes this arm, and position deletes are
         // the only deletes it holds. After either race the next pass picks again from
         // the snapshot and deletes then current.
+        if !positions_unchanged {
+            // The next small-file pass defers deletes until it ends.
+            self.subset_retry_defers_deletes
+                .store(true, Ordering::Release);
+        }
         if !positions_unchanged || self.get_current_snapshot_id() != source_snapshot_id {
             tracing::debug!(
                 target: "cayenne::compaction",
@@ -42320,6 +42363,17 @@ impl CayenneTableProvider {
             }
         };
         let write_guard = self.write_lock.lock().await;
+        // A small-file pass that must not lose to a delete defers this one: it runs
+        // again on a later pass, as for a write in flight.
+        if self.delete_deferral.is_active() {
+            drop(write_guard);
+            maintenance_metrics::track_maintenance(
+                table_name,
+                MaintenanceOp::Retention,
+                MaintenanceOutcome::DeclinedWriteInFlight,
+            );
+            return Ok(RetentionPass::DeferredTransient);
+        }
         self.checkpoint_mem_tier_for_delete()
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;

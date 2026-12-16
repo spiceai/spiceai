@@ -566,9 +566,8 @@ impl CompactionBackoff {
 
     /// A failure pauses the pass for as long as the pass ran, up to the longest
     /// pause, so a pass that holds writers off while it fails leaves them as long to
-    /// catch up. Its
-    /// quiet spell is measured from when it started, so a pass that ran past the
-    /// longest pause still counts as the next consecutive failure.
+    /// catch up. Its quiet spell is measured from when it started, so a pass that ran
+    /// past the longest pause still counts as the next consecutive failure.
     fn record_at<E>(&self, outcome: &Result<bool, E>, started: Instant, now: Instant) {
         let mut pause = self.pause.lock();
         match outcome {
@@ -600,6 +599,67 @@ impl CompactionBackoff {
         if let Some((until, _)) = self.pause.lock().as_mut() {
             *until = Instant::now();
         }
+    }
+}
+
+/// Deletes that wait while one small-file pass runs: the pass after a subset rewrite
+/// that lost to a delete landing during its encode. A delete checks
+/// [`Self::is_active`] holding `write_lock`; while it is, the delete releases the lock
+/// and waits ([`Self::ended`]), or, for retention, runs again on a later pass.
+/// Appends do not wait.
+#[derive(Debug, Default)]
+pub(crate) struct DeleteDeferral {
+    active: AtomicBool,
+    ended: Notify,
+}
+
+impl DeleteDeferral {
+    /// Whether a pass defers deletes now.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Defer deletes to the pass of `table` until the returned guard drops.
+    pub(crate) fn start<'a>(&'a self, table: &'a str) -> DeferringDeletes<'a> {
+        self.active.store(true, Ordering::Release);
+        DeferringDeletes {
+            deferral: self,
+            table,
+            started: Instant::now(),
+        }
+    }
+
+    /// Wait until no pass defers deletes.
+    pub(crate) async fn ended(&self) {
+        loop {
+            let notified = self.ended.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_active() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Deletes wait until this drops ([`DeleteDeferral::start`]).
+pub(crate) struct DeferringDeletes<'a> {
+    deferral: &'a DeleteDeferral,
+    table: &'a str,
+    started: Instant,
+}
+
+impl Drop for DeferringDeletes<'_> {
+    fn drop(&mut self) {
+        self.deferral.active.store(false, Ordering::Release);
+        self.deferral.ended.notify_waiters();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table,
+            deferred_ms = self.started.elapsed().as_millis(),
+            "Deletes deferred while a small-file pass retried a subset rewrite lost to a delete"
+        );
     }
 }
 

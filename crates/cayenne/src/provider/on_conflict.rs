@@ -702,16 +702,26 @@ impl DeletionSink for InlineAwareDeletionSink {
         let position_based = self.table.pk_deletion_strategy.is_position_based();
         // A key delete of an upserting table is ordered after the appends staged
         // before it (`key_tombstones_wait_for_staged_appends`).
-        let _write_guard = if super::write_lock_held::is_held() {
-            None
-        } else if self.table.key_tombstones_wait_for_staged_appends() {
-            Some(
-                self.table
-                    .lock_write_after_staged_appends("the delete or update")
-                    .await?,
-            )
-        } else {
-            Some(self.table.write_lock_arc().lock_owned().await)
+        let _write_guard = loop {
+            let guard = if super::write_lock_held::is_held() {
+                None
+            } else if self.table.key_tombstones_wait_for_staged_appends() {
+                Some(
+                    self.table
+                        .lock_write_after_staged_appends("the delete or update")
+                        .await?,
+                )
+            } else {
+                Some(self.table.write_lock_arc().lock_owned().await)
+            };
+            // A small-file pass that must not lose to a delete defers this one,
+            // which waits with the lock released, so appends run meanwhile.
+            if guard.is_some() && self.table.delete_deferral().is_active() {
+                drop(guard);
+                self.table.delete_deferral().ended().await;
+                continue;
+            }
+            break guard;
         };
         self.table.ensure_publication_outcome_known()?;
         // The delete runs until this drops (`super::hand_over`).
@@ -817,12 +827,10 @@ impl DeletionSink for InlineAwareDeletionSink {
                         return Err(Box::new(error));
                     }
                     // The delete drops with its commit in flight, so its files are
-                    // kept and the table reloads.
-                    Err(read_error) => {
-                        self.table
-                            .release_replaced_inlined_entries(&awaiting_publish);
-                        return Err(Box::new(read_error));
-                    }
+                    // kept and the table reloads. The entries the rewrite replaces
+                    // stay held, as an append keeps its tombstone after an unknown
+                    // outcome: the rewrite may have landed.
+                    Err(read_error) => return Err(Box::new(read_error)),
                 }
             }
             if let Some(prepared) = &mut prepared_file_delete {
