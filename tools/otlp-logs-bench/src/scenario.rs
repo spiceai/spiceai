@@ -3093,9 +3093,7 @@ async fn run_benchmark(
             frame_mib,
             cfg.args.max_ingest_p99_ms,
         ),
-        soak_gate.achieved_mib < soak_gate.offered_mib * cfg.args.min_achieved_ratio
-            && soak_gate.ingest_error_ratio() <= cfg.args.max_ingest_error_ratio
-            && soak_ingest_p99.is_some_and(|p| p <= cfg.args.max_ingest_p99_ms),
+        fell_short_with_healthy_exports(&cfg.args, &soak_gate, soak_ingest_p99),
         generator_cpu_cores,
         generator_cpu_available_cores,
     );
@@ -3510,6 +3508,18 @@ fn latency_breaches(
 
 /// Share of its cores at or above which the generator's own CPU limits the offered rate.
 const GENERATOR_CPU_BOUND_SHARE: f64 = 0.9;
+
+/// The soak fell short of `--min-achieved-ratio` of its offered rate while its Exports stayed
+/// within the error-ratio and ingest P99 limits.
+fn fell_short_with_healthy_exports(
+    args: &ScenarioArgs,
+    gate: &WindowGateInput,
+    ingest_p99: Option<f64>,
+) -> bool {
+    gate.achieved_mib < gate.offered_mib * args.min_achieved_ratio
+        && gate.ingest_error_ratio() <= args.max_ingest_error_ratio
+        && ingest_p99.is_some_and(|p| p <= args.max_ingest_p99_ms)
+}
 
 /// Whether `workers` are fewer than `offered_mib` needs when each Export of `frame_mib` takes
 /// `latency_budget_ms`: the pool hit `MAX_INGEST_WORKERS` before it could size for the rate.
@@ -4926,8 +4936,11 @@ mod tests {
         records: Arc<AtomicU64>,
         /// Written records that `count(*)` leaves out, as if the table lost them.
         lost_rows: Arc<AtomicU64>,
-        /// While set, the row count answers HTTP 500.
-        count_fails: Arc<AtomicBool>,
+        /// When above 0, `lost_rows` are hidden only from the first this many row counts.
+        lost_for_counts: Arc<AtomicU64>,
+        /// Row counts so far, and the call numbers (from 1) that answer HTTP 500.
+        count_calls: Arc<AtomicU64>,
+        failing_counts: Arc<Mutex<HashSet<u64>>>,
     }
 
     fn build_test_chunk() -> Result<(Bytes, Bytes, String)> {
@@ -5009,16 +5022,20 @@ mod tests {
         }
         lock_unpoisoned(&st.seen_queries).push(body.clone());
         if body.starts_with("SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '") {
-            if st.count_fails.load(Ordering::SeqCst) {
+            let call = st.count_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if lock_unpoisoned(&st.failing_counts).contains(&call) {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "count failed".to_string(),
                 );
             }
-            let n = st
-                .records
-                .load(Ordering::SeqCst)
-                .saturating_sub(st.lost_rows.load(Ordering::SeqCst));
+            let hide_for = st.lost_for_counts.load(Ordering::SeqCst);
+            let lost = if hide_for == 0 || call <= hide_for {
+                st.lost_rows.load(Ordering::SeqCst)
+            } else {
+                0
+            };
+            let n = st.records.load(Ordering::SeqCst).saturating_sub(lost);
             return (StatusCode::OK, format!("[{{\"n\":{n}}}]"));
         }
         let tenant = extract_scope_name_literal(&body);
@@ -5145,7 +5162,9 @@ mod tests {
         seen_queries: Arc<Mutex<Vec<String>>>,
         records: Arc<AtomicU64>,
         lost_rows: Arc<AtomicU64>,
-        count_fails: Arc<AtomicBool>,
+        lost_for_counts: Arc<AtomicU64>,
+        count_calls: Arc<AtomicU64>,
+        failing_counts: Arc<Mutex<HashSet<u64>>>,
         grpc_handle: tokio::task::JoinHandle<()>,
         http_handle: tokio::task::JoinHandle<()>,
     }
@@ -5161,7 +5180,9 @@ mod tests {
         let seen_queries = Arc::new(Mutex::new(Vec::new()));
         let metrics_reqs = Arc::new(Mutex::new(Vec::new()));
         let lost_rows = Arc::new(AtomicU64::new(0));
-        let count_fails = Arc::new(AtomicBool::new(false));
+        let lost_for_counts = Arc::new(AtomicU64::new(0));
+        let count_calls = Arc::new(AtomicU64::new(0));
+        let failing_counts = Arc::new(Mutex::new(HashSet::new()));
         let (manifest, chunk, rel) = build_test_chunk()?;
 
         let grpc_lis = TcpListener::bind("127.0.0.1:0").await?;
@@ -5199,7 +5220,9 @@ mod tests {
             seen_queries: Arc::clone(&seen_queries),
             records: Arc::clone(&records),
             lost_rows: Arc::clone(&lost_rows),
-            count_fails: Arc::clone(&count_fails),
+            lost_for_counts: Arc::clone(&lost_for_counts),
+            count_calls: Arc::clone(&count_calls),
+            failing_counts: Arc::clone(&failing_counts),
         };
         let manifest_route = "/log-corpus/manifest/chunks.jsonl";
         let expected_rel = rel;
@@ -5243,7 +5266,9 @@ mod tests {
             seen_queries,
             records,
             lost_rows,
-            count_fails,
+            lost_for_counts,
+            count_calls,
+            failing_counts,
             grpc_handle,
             http_handle,
         })
@@ -5464,13 +5489,9 @@ mod tests {
     #[tokio::test]
     async fn scenario_e2e_verify_rows_counts_again_until_late_rows_are_visible() -> Result<()> {
         let srv = start_mock_servers(false, 0).await?;
-        // Ten acknowledged rows stay invisible until 6 s after the start, after the run ends.
+        // Count 1 runs before the run; count 2, the first after it, misses ten rows.
         srv.lost_rows.store(10, Ordering::SeqCst);
-        let lost_rows = Arc::clone(&srv.lost_rows);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            lost_rows.store(0, Ordering::SeqCst);
-        });
+        srv.lost_for_counts.store(2, Ordering::SeqCst);
         let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
         cfg.args.verify_rows = true;
         cfg.args.verify_rows_wait_seconds = 15;
@@ -5482,6 +5503,7 @@ mod tests {
 
         let rc = headline.row_check.context("row_check")?;
         assert!(rc.exact, "{rc:?}");
+        assert_eq!(srv.count_calls.load(Ordering::SeqCst), 3);
         assert!(
             !headline.soak_breach_reason.contains("row check"),
             "{}",
@@ -5497,22 +5519,14 @@ mod tests {
         ledger
     }
 
-    #[tokio::test]
-    async fn final_row_check_counts_again_until_the_deadline() -> Result<()> {
-        let srv = start_mock_servers(false, 0).await?;
-        srv.records.store(100, Ordering::SeqCst);
-        srv.lost_rows.store(100, Ordering::SeqCst);
-        let lost_rows = Arc::clone(&srv.lost_rows);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            lost_rows.store(0, Ordering::SeqCst);
-        });
+    /// Runs `final_row_check` against `srv` for a ledger of 100 acknowledged rows and a 2 s wait,
+    /// shorter than the 5 s poll, and returns the check and how long it took.
+    async fn check_100_rows(srv: &MockServers) -> (RowCheck, Duration) {
         let sql = row_count_sql(
             &base_scenario_config(String::new(), String::new(), 1, 1).args,
             0,
         );
         let started = Instant::now();
-        // A 2 s wait is shorter than the 5 s poll: the check must still count again at the end.
         let rc = final_row_check(
             &reqwest::Client::new(),
             &srv.http_ep,
@@ -5523,10 +5537,25 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
+        (rc, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn final_row_check_counts_again_at_the_deadline() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        // The first count misses every row; the second sees them all.
+        srv.records.store(100, Ordering::SeqCst);
+        srv.lost_rows.store(100, Ordering::SeqCst);
+        srv.lost_for_counts.store(1, Ordering::SeqCst);
+        let (rc, took) = check_100_rows(&srv).await;
         srv.grpc_handle.abort();
         srv.http_handle.abort();
         assert!(rc.exact, "{rc:?}");
-        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(srv.count_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            took >= Duration::from_millis(1900) && took < Duration::from_secs(4),
+            "the second count comes at the 2 s deadline, not earlier or a poll later: {took:?}"
+        );
         Ok(())
     }
 
@@ -5534,25 +5563,8 @@ mod tests {
     async fn final_row_check_keeps_a_trailing_count_error() -> Result<()> {
         let srv = start_mock_servers(false, 0).await?;
         srv.records.store(90, Ordering::SeqCst);
-        let count_fails = Arc::clone(&srv.count_fails);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            count_fails.store(true, Ordering::SeqCst);
-        });
-        let sql = row_count_sql(
-            &base_scenario_config(String::new(), String::new(), 1, 1).args,
-            0,
-        );
-        let rc = final_row_check(
-            &reqwest::Client::new(),
-            &srv.http_ep,
-            "test-read-key",
-            &sql,
-            0,
-            &ledger_with(100),
-            Duration::from_secs(2),
-        )
-        .await;
+        lock_unpoisoned(&srv.failing_counts).insert(2);
+        let (rc, _) = check_100_rows(&srv).await;
         srv.grpc_handle.abort();
         srv.http_handle.abort();
         assert_eq!(rc.table_rows_after, Some(90));
@@ -5563,6 +5575,19 @@ mod tests {
             "{:?}",
             rc.breach()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_row_check_forgets_an_error_a_later_count_answers() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        srv.records.store(100, Ordering::SeqCst);
+        lock_unpoisoned(&srv.failing_counts).insert(1);
+        let (rc, _) = check_100_rows(&srv).await;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        assert!(rc.exact, "{rc:?}");
+        assert_eq!(rc.count_error, "");
         Ok(())
     }
 
@@ -5651,6 +5676,48 @@ mod tests {
                 "generator-bound: the generator used 1.4 of 1.5 cores, so the rate is not a valid server result"
             ),
             "a fractional CPU limit can still be reached"
+        );
+    }
+
+    #[test]
+    fn generator_bound_on_workers_needs_them_busy() {
+        assert_eq!(
+            generator_bound_reason(0.9, 1026, true, true, Some(1.0), 16.0),
+            None,
+            "workers with idle time did not limit the rate"
+        );
+    }
+
+    #[test]
+    fn soak_falls_short_with_healthy_exports_only_below_its_rate_with_good_exports() {
+        let args = production_gate_args();
+        // 100 MiB/s offered for 60 s: 6000 MiB if the soak keeps up.
+        let mib = 1024 * 1024;
+        let gate = |ok, ok_ms, failed, sent_mib: u64| {
+            let win = replay_soak(ok, ok_ms, failed, 1500.0, sent_mib * mib, 0, 0, (0, 0, 0));
+            win.gate_input(&win.scalars(), 100.0, 60.0)
+        };
+        let p99 = |ms| Some(ms);
+        assert!(fell_short_with_healthy_exports(
+            &args,
+            &gate(1000, 500.0, 0, 3000),
+            p99(500.0)
+        ));
+        assert!(
+            !fell_short_with_healthy_exports(&args, &gate(1000, 500.0, 0, 6000), p99(500.0)),
+            "kept up with the offered rate"
+        );
+        assert!(
+            !fell_short_with_healthy_exports(&args, &gate(1000, 500.0, 1000, 3000), p99(1500.0)),
+            "half the Exports failed"
+        );
+        assert!(
+            !fell_short_with_healthy_exports(&args, &gate(1000, 3000.0, 0, 3000), p99(3000.0)),
+            "Exports over the P99 limit"
+        );
+        assert!(
+            !fell_short_with_healthy_exports(&args, &gate(0, 0.0, 0, 0), None),
+            "no Export completed"
         );
     }
 
