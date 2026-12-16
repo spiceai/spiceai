@@ -1,0 +1,583 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! The orphan sweep aborts the multipart uploads a write that stopped
+//! mid-upload left under a dataset's directory (`cayenne::provider::orphan_sweep`):
+//! once the store dates one older than the floor, and only on the instance that
+//! writes the dataset. A write of this process still in flight keeps its
+//! upload whatever its age, and the rows are unchanged.
+//!
+//! The dataset is in an object-native test fixture whose store follows
+//! `CAYENNE_TEST_DATA_STORE`: `rustfs` (S3 `ListMultipartUploads` and
+//! `AbortMultipartUpload`) and `local-location` (a local directory's hidden
+//! staging files) list and abort uploads; an in-memory store's uploads end with
+//! the process, and the sweep says it cannot list them. Each test sets the floor
+//! to zero instead of waiting an hour, so an upload counts as old once the
+//! dataset's head is dated after it.
+
+use std::fmt::{self, Display, Formatter};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::Int64Array;
+use async_trait::async_trait;
+use bytes::Bytes;
+use cayenne::metadata::{CreateTableOptions, VortexConfig};
+use cayenne::metastore::object_native::ObjectNativeCatalog;
+use cayenne::provider::orphan_sweep::OrphanSweep;
+use cayenne::{CayenneTableProvider, MetadataCatalog};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::TableProvider;
+use datafusion::prelude::SessionContext;
+use futures::stream::BoxStream;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    UploadPart,
+};
+use object_store_occ::UnfinishedUploads;
+
+use crate::common;
+
+/// Holds the completion of every data-file upload while armed, so a write's
+/// upload stays unfinished, as it does between its parts and its commit.
+#[derive(Debug)]
+struct HoldingStore {
+    inner: Arc<dyn ObjectStore>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    /// Uploads waiting to complete.
+    waiting: tokio::sync::watch::Sender<usize>,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+impl HoldingStore {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            waiting: tokio::sync::watch::channel(0).0,
+            released: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    fn arm(&self) {
+        self.released.send_replace(false);
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn wait_held(&self) {
+        let mut waiting = self.waiting.subscribe();
+        tokio::time::timeout(Duration::from_secs(60), waiting.wait_for(|n| *n > 0))
+            .await
+            .expect("a data-file upload reaches its completion within 60s")
+            .expect("watch");
+    }
+
+    fn release(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.released.send_replace(true);
+    }
+}
+
+impl Display for HoldingStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "HoldingStore({})", self.inner)
+    }
+}
+
+#[derive(Debug)]
+struct HeldUpload {
+    inner: Box<dyn MultipartUpload>,
+    hold: bool,
+    waiting: tokio::sync::watch::Sender<usize>,
+    released: tokio::sync::watch::Receiver<bool>,
+}
+
+#[async_trait]
+impl MultipartUpload for HeldUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.inner.put_part(data)
+    }
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        if self.hold {
+            self.waiting.send_modify(|n| *n += 1);
+            let _ = self.released.wait_for(|released| *released).await;
+            self.waiting.send_modify(|n| *n -= 1);
+        }
+        self.inner.complete().await
+    }
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.inner.abort().await
+    }
+}
+
+#[async_trait]
+impl ObjectStore for HoldingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        let inner = self.inner.put_multipart_opts(location, opts).await?;
+        Ok(Box::new(HeldUpload {
+            inner,
+            hold: self.armed.load(std::sync::atomic::Ordering::SeqCst)
+                && location.as_ref().ends_with(".vortex"),
+            waiting: self.waiting.clone(),
+            released: self.released.subscribe(),
+        }))
+    }
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+fn schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]))
+}
+
+fn vortex_config() -> VortexConfig {
+    VortexConfig {
+        // Every write becomes a data file, never rows inlined into the metastore.
+        inline_max_rows: 0,
+        inline_max_bytes: 0,
+        compaction_trigger_files: 1_000,
+        compaction_background_interval_ms: 0,
+        // One writer, so a large write is one large file rather than a small
+        // file per shard.
+        write_concurrency: Some(1),
+        ..VortexConfig::default()
+    }
+}
+
+/// The rows an overwrite needs for its data file to go up as a multipart
+/// upload: in a local directory every file does; in S3 only a file larger than
+/// one 16 MiB part does, so the write there carries about 64 MB of values that
+/// do not compress.
+fn rows_for_a_multipart_file() -> i64 {
+    match std::env::var("CAYENNE_TEST_DATA_STORE").as_deref() {
+        Ok("rustfs") => 4_000_000,
+        _ => 1_000,
+    }
+}
+
+/// `first..=last`, with `v` a seeded pseudo-random value of `id`, so the file's
+/// size is close to its raw size.
+fn batch(first: i64, last: i64) -> arrow::record_batch::RecordBatch {
+    let ids: Vec<i64> = (first..=last).collect();
+    let values: Vec<i64> = ids.iter().map(|id| value(*id)).collect();
+    arrow::record_batch::RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// `SplitMix64` of `id`.
+fn value(id: i64) -> i64 {
+    let mut z = u64::from_ne_bytes(id.to_ne_bytes()).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    i64::from_ne_bytes((z ^ (z >> 31)).to_ne_bytes())
+}
+
+/// `(count, sum of v)` of `first..=last`, wrapping like a SQL sum of `i64`s
+/// would overflow: the test compares counts and wrapping sums from both sides.
+fn expected(ranges: &[(i64, i64)]) -> (i64, i64) {
+    ranges
+        .iter()
+        .fold((0, 0_i64), |(count, sum), (first, last)| {
+            (
+                count + (last - first + 1),
+                (*first..=*last).fold(sum, |sum, id| sum.wrapping_add(value(id))),
+            )
+        })
+}
+
+struct Rig {
+    label: String,
+    raw: Arc<dyn ObjectStore>,
+    holding: Arc<HoldingStore>,
+    fixture: common::TestFixture,
+}
+
+struct Table {
+    name: String,
+    provider: Arc<CayenneTableProvider>,
+    ctx: SessionContext,
+    /// `<data path>/<table id>`, the directory the sweep reclaims under.
+    dir: Path,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let kind = std::env::var("CAYENNE_TEST_DATA_STORE").unwrap_or_default();
+        let mut holding = None;
+        let (fixture, raw) = common::TestFixture::object_native_through(|store| {
+            let wrapper = Arc::new(HoldingStore::new(store));
+            holding = Some(Arc::clone(&wrapper));
+            wrapper
+        })
+        .await
+        .expect("object-native fixture");
+        Self {
+            label: if kind.is_empty() {
+                "memory".to_string()
+            } else {
+                kind
+            },
+            raw,
+            holding: holding.expect("the fixture wraps its store"),
+            fixture,
+        }
+    }
+
+    fn native(&self) -> &ObjectNativeCatalog {
+        self.fixture
+            .catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native fixture's catalog")
+    }
+
+    /// The location's lister, as the catalog has it; `None` for a store that
+    /// cannot list uploads.
+    fn uploads(&self) -> Option<Arc<dyn UnfinishedUploads>> {
+        self.native().unfinished_uploads().cloned()
+    }
+
+    async fn create(&self, name: &str) -> Table {
+        let ctx = SessionContext::new();
+        let provider = Arc::new(
+            self.fixture
+                .data_store
+                .create(
+                    Arc::clone(&self.fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: schema(),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: self.fixture.data_store.base_path(name),
+                        partition_column: None,
+                        vortex_config: vortex_config(),
+                    },
+                )
+                .await
+                .expect("create the table"),
+        );
+        ctx.register_table(name, Arc::clone(&provider) as Arc<dyn TableProvider>)
+            .expect("register");
+        let stored = self.native().get_table(name).await.expect("stored table");
+        let data = Path::from_url_path(url::Url::parse(&stored.path).expect("data url").path())
+            .expect("data prefix");
+        Table {
+            name: name.to_string(),
+            provider,
+            ctx,
+            dir: data.join(stored.table_id.as_str()),
+        }
+    }
+
+    /// Leaves an upload of a data-file key in `table`'s directory as a writer
+    /// killed mid-upload does: begun, one part sent, neither completed nor
+    /// aborted, and no destructor run.
+    async fn leave_unfinished(&self, table: &Table) -> String {
+        let file = format!("{}_p000_00000.vortex", uuid::Uuid::now_v7().simple());
+        let mut upload = self
+            .raw
+            .put_multipart(&table.dir.clone().join(file.as_str()))
+            .await
+            .expect("begin an upload");
+        upload
+            .put_part(PutPayload::from(vec![7_u8; 5 * 1024 * 1024]))
+            .await
+            .expect("send a part");
+        std::mem::forget(upload);
+        file
+    }
+
+    async fn unfinished(&self, table: &Table) -> Vec<String> {
+        let uploads = self.uploads().expect("a lister");
+        let mut files: Vec<String> = uploads
+            .list(&table.dir)
+            .await
+            .expect("list unfinished uploads")
+            .into_iter()
+            .filter_map(|upload| {
+                upload
+                    .location
+                    .as_ref()
+                    .strip_prefix(&format!("{}/", table.dir))
+                    .map(str::to_string)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+}
+
+impl Table {
+    async fn insert(&self, first: i64, last: i64) -> datafusion::error::Result<u64> {
+        common::insert_batch(&self.provider, batch(first, last)).await
+    }
+
+    /// Replace the table's rows with `first..=last`, as a full refresh does: a
+    /// large write goes up as large files, where an append's are small.
+    async fn overwrite(&self, first: i64, last: i64) -> datafusion::error::Result<u64> {
+        common::write_batches(
+            &self.provider,
+            vec![batch(first, last)],
+            datafusion::logical_expr::dml::InsertOp::Overwrite,
+        )
+        .await
+    }
+
+    async fn count_and_sum(&self) -> (i64, i64) {
+        let batches = self
+            .ctx
+            .sql(&format!("SELECT count(*), sum(v) FROM {}", self.name))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute");
+        let column = |index: usize| {
+            batches[0]
+                .column(index)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an i64 column")
+                .value(0)
+        };
+        (column(0), column(1))
+    }
+
+    async fn sweep(&self) -> OrphanSweep {
+        self.provider
+            .sweep_orphan_files_now()
+            .await
+            .expect("the orphan sweep")
+    }
+}
+
+/// An upload a stopped writer left is kept while it is younger than the floor,
+/// and aborted once it is older; the rows are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_a_stopped_writer_left_is_aborted_once_older_than_the_floor() {
+    let rig = Rig::new().await;
+    let table = rig.create("orders").await;
+    table.insert(1, 1_000).await.expect("first write");
+    if rig.uploads().is_none() {
+        // An in-memory store's uploads end with the process.
+        assert_eq!(rig.label, "memory");
+        let swept = table.sweep().await;
+        assert_eq!(
+            swept.uploads_skipped.as_deref(),
+            Some("the location's store cannot list unfinished uploads"),
+            "{swept:?}"
+        );
+        return;
+    }
+    let left = rig.leave_unfinished(&table).await;
+    assert_eq!(
+        rig.unfinished(&table).await,
+        vec![left.clone()],
+        "{}",
+        rig.label
+    );
+
+    // Younger than the head (dated by the last commit, before the upload).
+    table.provider.set_orphan_age_floor(Duration::ZERO);
+    let kept = table.sweep().await;
+    assert_eq!(
+        (kept.aborted_uploads.clone(), kept.uploads_kept_young),
+        (Vec::<String>::new(), 1),
+        "{}: an upload begun after the head is young: {kept:?}",
+        rig.label
+    );
+    // A store may date its head to the second.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    table.insert(1_001, 2_000).await.expect("second write");
+
+    // Older than the head now, but not than an hour.
+    table.provider.set_orphan_age_floor(Duration::from_hours(1));
+    let kept = table.sweep().await;
+    assert_eq!(
+        (kept.aborted_uploads.clone(), kept.uploads_kept_young),
+        (Vec::<String>::new(), 1),
+        "{}: an upload younger than the floor is kept: {kept:?}",
+        rig.label
+    );
+    assert_eq!(rig.unfinished(&table).await, vec![left.clone()]);
+
+    table.provider.set_orphan_age_floor(Duration::ZERO);
+    let swept = table.sweep().await;
+    assert_eq!(
+        (swept.aborted_uploads.clone(), swept.uploads_skipped.clone()),
+        (vec![left], None),
+        "{}: {swept:?}",
+        rig.label
+    );
+    assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
+    assert_eq!(table.count_and_sum().await, expected(&[(1, 2_000)]));
+    // Nothing is left to abort.
+    let again = table.sweep().await;
+    assert!(again.aborted_uploads.is_empty(), "{again:?}");
+}
+
+/// A write of this process whose upload is still unfinished keeps it, even
+/// once the dataset's head is dated after it, and then commits its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_in_flight_keeps_its_unfinished_upload_whatever_its_age() {
+    let rig = Rig::new().await;
+    if rig.uploads().is_none() {
+        eprintln!(
+            "{}: the store cannot list uploads; the first test covers it",
+            rig.label
+        );
+        return;
+    }
+    let table = Arc::new(rig.create("orders").await);
+    table.insert(1, 1_000).await.expect("first write");
+    table.provider.set_orphan_age_floor(Duration::ZERO);
+    // An object no commit names, older than the head once the second write
+    // commits: the first sweep retires it, and its commit dates the head after
+    // the held upload began.
+    let orphan = table
+        .dir
+        .clone()
+        .join(format!("{}_p000_00000.vortex", uuid::Uuid::now_v7().simple()).as_str());
+    rig.raw
+        .put(&orphan, PutPayload::from_static(b"orphan"))
+        .await
+        .expect("plant an orphan");
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    table.insert(1_001, 2_000).await.expect("second write");
+
+    rig.holding.arm();
+    let rows = rows_for_a_multipart_file();
+    let writer = {
+        let table = Arc::clone(&table);
+        tokio::spawn(async move { table.overwrite(10_001, 10_000 + rows).await })
+    };
+    rig.holding.wait_held().await;
+    let in_flight = rig.unfinished(&table).await;
+    assert!(
+        !in_flight.is_empty(),
+        "{}: the held write's upload is unfinished",
+        rig.label
+    );
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let first = table.sweep().await;
+    assert!(
+        first
+            .retired
+            .iter()
+            .any(|key| orphan.as_ref().ends_with(key.as_str())),
+        "{}: the first sweep retires the orphan, moving the head: {first:?}",
+        rig.label
+    );
+    let second = table.sweep().await;
+    assert_eq!(
+        (second.aborted_uploads.clone(), second.uploads_kept_young),
+        (Vec::<String>::new(), 0),
+        "{}: the held upload is older than the head and not aborted: {second:?}",
+        rig.label
+    );
+    assert_eq!(
+        second.uploads_kept_in_flight,
+        in_flight.len(),
+        "{}: kept because this process holds it: {second:?}",
+        rig.label
+    );
+    assert_eq!(rig.unfinished(&table).await, in_flight);
+
+    rig.holding.release();
+    writer
+        .await
+        .expect("join the writer")
+        .expect("the held write commits");
+    assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
+    assert_eq!(
+        table.count_and_sum().await,
+        expected(&[(10_001, 10_000 + rows)])
+    );
+}

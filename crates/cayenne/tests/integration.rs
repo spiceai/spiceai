@@ -176,6 +176,7 @@ mod stats_edge_cases_test;
 mod string_bounds_statistics_test;
 mod timestamp_unit_roundtrip_test;
 mod uncommitted_file_adoption_test;
+mod unfinished_upload_sweep_test;
 mod update_test;
 mod upsert_with_pending_deletions_test;
 mod vortex_compressible_test;

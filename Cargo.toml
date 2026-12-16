@@ -438,6 +438,8 @@ rand = "0.10.1"
 rdkafka = { version = "0.39.0" }
 regex = "1.12.3"
 regex-syntax = "0.8.10"
+# The version `object_store` uses, for the S3 responses it does not parse.
+quick-xml = { version = "0.39", features = ["serialize"] }
 reqwest = { version = "0.13", features = ["json", "query", "rustls", "gzip", "brotli", "zstd", "deflate"] }
 reqsign-core = "3.0.0"
 rmcp = { version = "3.10.0", default-features = false }

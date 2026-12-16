@@ -61,6 +61,17 @@ impl Domain {
         }
     }
 
+    /// The generation this process took the log over at and commits under,
+    /// while it writes the log: unlike [`Self::writer_generation`], not the
+    /// last head read, which may carry a later writer's generation.
+    pub(super) async fn own_generation(&self) -> Option<u64> {
+        let inner = self.inner.take().await;
+        match &inner.head {
+            Head::Writer(writer) if inner.stop.is_none() => Some(writer.generation()),
+            _ => None,
+        }
+    }
+
     /// Take the log over as its writer at `generation`, its unit's lease
     /// generation, from the committed state. Its data writes stay closed: the
     /// unit opens them once every member is taken over. Returns whether this
