@@ -1,4 +1,5 @@
 name: object-native-view-takeover
+duration: 46s
 tags: []
 description: >
   Two instances share one local-directory state location and one Postgres
@@ -7,8 +8,10 @@ description: >
   instance that does not write it serves the writer's commits and runs no
   refresh of its own; when the writer is killed, the other takes the view over,
   keeps answering queries on it through the takeover, and refreshes it, so rows
-  deleted at the source leave the view without a restart. The restarted first
-  instance then serves the new writer's view.
+  deleted at the source leave the view without a restart. A view that reads
+  the accelerated view follows it, and a `file_create` view is loaded again by
+  the new writer. The restarted first instance then serves the new writer's
+  views.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -34,6 +37,15 @@ spicepod:
     - name: open_orders
       sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O'
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_check_interval: 2s }
+    # Reads the accelerated view, so it sees whatever table the view's name
+    # serves after the takeover.
+    - name: open_orders_summary
+      sql: SELECT count(*) AS n, sum(o_total) AS total FROM open_orders
+    # `file_create` drops the stored acceleration when the instance that writes
+    # it starts; the new writer drops and loads it again when it takes over.
+    - name: even_orders
+      sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0
+      acceleration: { enabled: true, engine: cayenne, mode: file_create, refresh_check_interval: 2s }
 
 defaults:
   run-variants: side-by-side
@@ -91,6 +103,14 @@ steps:
     oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
     eventually: 120s
     only: b
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
+    eventually: 120s
+    only: b
   - stop-background: { id: takeover-reads }
     only: b
   # A second change after the takeover: B keeps refreshing the view.
@@ -99,6 +119,14 @@ steps:
     only: b
   - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
     oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
     eventually: 60s
     only: b
   - assert-log: { lacks: ["accepts no change from this table"] }
@@ -112,6 +140,14 @@ steps:
     only: b
   - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
     oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: a
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: a
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
     eventually: 60s
     only: a
   - assert-log: { lacks: ["accepts no change from this table"] }
