@@ -193,12 +193,7 @@ impl TaskHistoryExporter {
     fn error_message(events: &[opentelemetry::trace::Event]) -> Option<Arc<str>> {
         events
             .iter()
-            .find(|event| {
-                event
-                    .attributes
-                    .iter()
-                    .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "ERROR")
-            })
+            .find(|event| is_error_event(event))
             .map(|event| Self::truncate_context_payload(event.name.clone().into()))
     }
 
@@ -605,6 +600,14 @@ impl SpanExporter for TaskHistoryExporter {
     }
 }
 
+/// Whether `event` reports an error: its name is the error's message.
+fn is_error_event(event: &opentelemetry::trace::Event) -> bool {
+    event
+        .attributes
+        .iter()
+        .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "ERROR")
+}
+
 /// The span and event attributes that hold what a task was given or produced: the `input` and
 /// `captured_output` that fill the columns of the same names, and the [`SENSITIVE_LABELS`] the
 /// `task_history` table leaves out.
@@ -634,6 +637,19 @@ impl<E: SpanExporter> ContextShapedSpanExporter<E> {
     }
 
     fn shape(captured_context: &TaskHistoryCapturedContext, span: &mut SpanData) {
+        // An error's message is cut as the table cuts it, whatever `captured_context` is: the
+        // message can quote a value the task computed.
+        for event in span
+            .events
+            .events
+            .iter_mut()
+            .filter(|event| is_error_event(event))
+        {
+            let message = TaskHistoryExporter::truncate_context_payload(event.name.as_ref().into());
+            if message.as_ref() != event.name.as_ref() {
+                event.name = message.as_ref().to_owned().into();
+            }
+        }
         if matches!(captured_context, TaskHistoryCapturedContext::Full) {
             return;
         }
@@ -1003,6 +1019,41 @@ mod tests {
             !format!("{span:?}").contains("secret-value"),
             "no content may survive in {span:?}"
         );
+    }
+
+    /// An error's message is cut to the length the table cuts it to, under every setting.
+    #[tokio::test]
+    async fn an_exported_error_message_is_cut_as_the_table_cuts_it() {
+        let long = "x".repeat(2 * TRUNCATED_TASK_HISTORY_CONTEXT_CHARS);
+        for captured_context in [
+            TaskHistoryCapturedContext::Redacted,
+            TaskHistoryCapturedContext::Truncated,
+            TaskHistoryCapturedContext::Full,
+        ] {
+            let mut with_error = span("ai", "input", "");
+            with_error.events.events.push(Event::new(
+                long.clone(),
+                SystemTime::UNIX_EPOCH,
+                vec![KeyValue::new("level", "ERROR")],
+                0,
+            ));
+            with_error.events.events.push(Event::new(
+                "short message",
+                SystemTime::UNIX_EPOCH,
+                vec![KeyValue::new("level", "INFO")],
+                0,
+            ));
+
+            let exported = exported(captured_context.clone(), with_error).await;
+
+            let cut = &exported.events.events[1].name;
+            assert!(
+                cut.ends_with(TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX),
+                "{captured_context:?}: {cut}"
+            );
+            assert!(cut.len() < long.len());
+            assert_eq!(exported.events.events[2].name, "short message");
+        }
     }
 
     /// SQL text is outside `captured_context`, as in the `task_history` table.
