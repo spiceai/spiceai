@@ -43,6 +43,7 @@ use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -50,7 +51,7 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UploadPart,
 };
-use object_store_occ::UnfinishedUploads;
+use object_store_occ::{UnfinishedUpload, UnfinishedUploads};
 
 use crate::common;
 
@@ -67,6 +68,12 @@ struct HoldingStore {
     /// Uploads waiting to complete.
     waiting: tokio::sync::watch::Sender<usize>,
     released: tokio::sync::watch::Sender<bool>,
+    /// Whether aborts of multipart uploads are held, until
+    /// [`Self::release_aborts`].
+    hold_aborts: Arc<std::sync::atomic::AtomicBool>,
+    /// Aborts waiting to reach the store.
+    aborting: tokio::sync::watch::Sender<usize>,
+    aborts_released: tokio::sync::watch::Sender<bool>,
 }
 
 impl HoldingStore {
@@ -78,7 +85,35 @@ impl HoldingStore {
             held_puts: parking_lot::Mutex::new(Vec::new()),
             waiting: tokio::sync::watch::channel(0).0,
             released: tokio::sync::watch::channel(false).0,
+            hold_aborts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            aborting: tokio::sync::watch::channel(0).0,
+            aborts_released: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// Holds every abort of a multipart upload, before it reaches the store,
+    /// until [`Self::release_aborts`].
+    fn hold_aborts(&self) {
+        self.aborts_released.send_replace(false);
+        self.hold_aborts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn wait_aborting(&self, aborts: usize) {
+        let mut aborting = self.aborting.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            aborting.wait_for(|n| *n >= aborts),
+        )
+        .await
+        .expect("the held aborts reach the store within 60s")
+        .expect("watch");
+    }
+
+    fn release_aborts(&self) {
+        self.hold_aborts
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.aborts_released.send_replace(true);
     }
 
     fn arm(&self) {
@@ -126,6 +161,9 @@ struct HeldUpload {
     hold: bool,
     waiting: tokio::sync::watch::Sender<usize>,
     released: tokio::sync::watch::Receiver<bool>,
+    hold_aborts: Arc<std::sync::atomic::AtomicBool>,
+    aborting: tokio::sync::watch::Sender<usize>,
+    aborts_released: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait]
@@ -142,6 +180,11 @@ impl MultipartUpload for HeldUpload {
         self.inner.complete().await
     }
     async fn abort(&mut self) -> object_store::Result<()> {
+        if self.hold_aborts.load(std::sync::atomic::Ordering::SeqCst) {
+            self.aborting.send_modify(|n| *n += 1);
+            let _ = self.aborts_released.wait_for(|released| *released).await;
+            self.aborting.send_modify(|n| *n -= 1);
+        }
         self.inner.abort().await
     }
 }
@@ -182,6 +225,9 @@ impl ObjectStore for HoldingStore {
                 && location.as_ref().ends_with(".vortex"),
             waiting: self.waiting.clone(),
             released: self.released.subscribe(),
+            hold_aborts: Arc::clone(&self.hold_aborts),
+            aborting: self.aborting.clone(),
+            aborts_released: self.aborts_released.subscribe(),
         }))
     }
     async fn get_opts(
@@ -232,6 +278,31 @@ impl ObjectStore for HoldingStore {
         options: RenameOptions,
     ) -> object_store::Result<()> {
         self.inner.rename_opts(from, to, options).await
+    }
+}
+
+/// The location's unfinished uploads, recording each upload as its listing
+/// yields it and each abort as it is sent, in order.
+#[derive(Debug)]
+struct RecordingUploads {
+    inner: Arc<dyn UnfinishedUploads>,
+    events: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl UnfinishedUploads for RecordingUploads {
+    fn list(&self, prefix: &Path) -> BoxStream<'static, object_store::Result<UnfinishedUpload>> {
+        let events = Arc::clone(&self.events);
+        futures::StreamExt::boxed(self.inner.list(prefix).inspect_ok(move |upload| {
+            events.lock().push(format!("listed {}", upload.location));
+        }))
+    }
+
+    async fn abort(&self, upload: &UnfinishedUpload) -> object_store::Result<()> {
+        self.events
+            .lock()
+            .push(format!("aborted {}", upload.location));
+        self.inner.abort(upload).await
     }
 }
 
@@ -307,6 +378,8 @@ struct Rig {
     label: String,
     raw: Arc<dyn ObjectStore>,
     holding: Arc<HoldingStore>,
+    /// What the location's unfinished uploads were asked, in order.
+    upload_events: Arc<parking_lot::Mutex<Vec<String>>>,
     fixture: common::TestFixture,
 }
 
@@ -322,11 +395,20 @@ impl Rig {
     async fn new() -> Self {
         let kind = std::env::var("CAYENNE_TEST_DATA_STORE").unwrap_or_default();
         let mut holding = None;
-        let (fixture, raw) = common::TestFixture::object_native_through(|store| {
-            let wrapper = Arc::new(HoldingStore::new(store));
-            holding = Some(Arc::clone(&wrapper));
-            wrapper
-        })
+        let upload_events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (fixture, raw) = common::TestFixture::object_native_through_uploads(
+            |store| {
+                let wrapper = Arc::new(HoldingStore::new(store));
+                holding = Some(Arc::clone(&wrapper));
+                wrapper
+            },
+            |uploads| {
+                Arc::new(RecordingUploads {
+                    inner: uploads,
+                    events: Arc::clone(&upload_events),
+                })
+            },
+        )
         .await
         .expect("object-native fixture");
         Self {
@@ -337,6 +419,7 @@ impl Rig {
             },
             raw,
             holding: holding.expect("the fixture wraps its store"),
+            upload_events,
             fixture,
         }
     }
@@ -423,6 +506,7 @@ impl Rig {
         let uploads = self.uploads().expect("a lister");
         let mut files: Vec<String> = uploads
             .list(&table.dir)
+            .try_collect::<Vec<_>>()
             .await
             .expect("list unfinished uploads")
             .into_iter()
@@ -730,4 +814,202 @@ async fn a_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_its_age
         .await
         .expect("the held PUT wrote the index run");
     assert_eq!(table.count_and_sum().await, expected(&[(1, 2_000)]));
+}
+
+/// A store lists unfinished uploads a page (S3) or a directory (a local
+/// directory) at a time, and asks for the next only once the uploads it listed
+/// are taken: an upload aborted after the listing began, past the page or
+/// directory it holds, is never listed. So a sweep of a large backlog holds
+/// one page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_asks_for_the_next_page_only_once_the_last_ones_uploads_are_taken() {
+    let rig = Rig::new().await;
+    let Some(uploads) = rig.uploads() else {
+        eprintln!(
+            "{}: the store cannot list uploads; the first test covers it",
+            rig.label
+        );
+        return;
+    };
+    let table = rig.create("orders").await;
+    // Five uploads, each in a directory of its own: the fixture's S3 lister
+    // takes two a page, and a local directory lists one directory at a time.
+    let mut planted = Vec::new();
+    for directory in 0..5 {
+        let location = table
+            .dir
+            .clone()
+            .join(format!("d{directory}").as_str())
+            .join("a.vortex");
+        rig.leave_unfinished_at(&location).await;
+        planted.push(location.to_string());
+    }
+
+    let mut listing = uploads.list(&table.dir);
+    let first = listing
+        .try_next()
+        .await
+        .expect("list")
+        .expect("an upload")
+        .location
+        .to_string();
+    let everything: Vec<UnfinishedUpload> = uploads
+        .list(&table.dir)
+        .try_collect()
+        .await
+        .expect("list");
+    let mut listed: Vec<String> = everything
+        .iter()
+        .map(|upload| upload.location.to_string())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, planted, "{}", rig.label);
+    for upload in &everything {
+        uploads.abort(upload).await.expect("abort");
+    }
+    let rest: Vec<String> = listing
+        .map_ok(|upload| upload.location.to_string())
+        .try_collect()
+        .await
+        .expect("list the rest");
+    match rig.label.as_str() {
+        // The first page held the first two keys; the second, read after the
+        // aborts, is empty.
+        "rustfs" => assert_eq!(
+            (first, rest),
+            (planted[0].clone(), vec![planted[1].clone()]),
+            "{}",
+            rig.label
+        ),
+        // The first upload's directory held only it; the others, read after
+        // the aborts, are empty.
+        _ => assert_eq!(
+            (planted.contains(&first), rest),
+            (true, Vec::<String>::new()),
+            "{}: first {first}",
+            rig.label
+        ),
+    }
+}
+
+/// The sweep aborts each unfinished upload as the store lists it, before it
+/// takes the next, rather than listing them all first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_aborts_each_upload_before_it_takes_the_next_from_the_listing() {
+    let rig = Rig::new().await;
+    if rig.uploads().is_none() {
+        eprintln!(
+            "{}: the store cannot list uploads; the first test covers it",
+            rig.label
+        );
+        return;
+    }
+    let table = rig.create("orders").await;
+    table.insert(1, 1_000).await.expect("first write");
+    let mut left = Vec::new();
+    for _ in 0..5 {
+        left.push(rig.leave_unfinished(&table).await);
+    }
+    left.sort();
+    // A store may date its head to the second; the second write dates the
+    // head after the uploads.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    table.insert(1_001, 2_000).await.expect("second write");
+    table.provider.set_orphan_age_floor(Duration::ZERO);
+
+    rig.upload_events.lock().clear();
+    let swept = table.sweep().await;
+    let mut aborted = swept.aborted_uploads.clone();
+    aborted.sort();
+    assert_eq!(
+        (aborted, swept.uploads_skipped.clone()),
+        (left, None),
+        "{}: {swept:?}",
+        rig.label
+    );
+    let interleaved: Vec<String> = swept
+        .aborted_uploads
+        .iter()
+        .flat_map(|file| {
+            let key = table.dir.clone().join(file.as_str());
+            [format!("listed {key}"), format!("aborted {key}")]
+        })
+        .collect();
+    assert_eq!(
+        rig.upload_events.lock().clone(),
+        interleaved,
+        "{}",
+        rig.label
+    );
+    assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
+    assert_eq!(table.count_and_sum().await, expected(&[(1, 2_000)]));
+}
+
+/// A write that stops mid-upload, as a refresh a graceful shutdown cancels
+/// does, aborts the uploads it began, and the shutdown's wait for open uploads
+/// ends only once those aborts have: until then the uploads are open, and
+/// still listed. The rows are the last committed write's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_writes_uploads_are_aborted_and_the_shutdown_wait_ends_with_the_aborts() {
+    common::require_process_per_test("it counts the multipart uploads open in the process");
+    let rig = Rig::new().await;
+    if rig.uploads().is_none() {
+        // An in-memory store's uploads end with the process, and its writes
+        // are held only where a data file goes up as a multipart upload.
+        eprintln!(
+            "{}: the store cannot list uploads; the first test covers it",
+            rig.label
+        );
+        return;
+    }
+    let table = Arc::new(rig.create("orders").await);
+    table.insert(1, 1_000).await.expect("first write");
+    assert_eq!(
+        cayenne::dataset_storage::wait_for_open_uploads(Duration::ZERO).await,
+        0,
+        "{}: no upload is open between writes",
+        rig.label
+    );
+
+    rig.holding.arm();
+    let rows = rows_for_a_multipart_file();
+    let writer = {
+        let table = Arc::clone(&table);
+        tokio::spawn(async move { table.overwrite(10_001, 10_000 + rows).await })
+    };
+    rig.holding.wait_held().await;
+    assert_eq!(
+        cayenne::dataset_storage::wait_for_open_uploads(Duration::ZERO).await,
+        1,
+        "{}: the write's upload is open while it waits to complete",
+        rig.label
+    );
+    let in_flight = rig.unfinished(&table).await;
+    assert_eq!(in_flight.len(), 1, "{}", rig.label);
+
+    rig.holding.hold_aborts();
+    writer.abort();
+    let stopped = writer.await.expect_err("the write is stopped");
+    assert!(stopped.is_cancelled(), "{stopped}");
+    rig.holding.wait_aborting(1).await;
+    // The abort is sent and held: the upload is still open, so the wait runs
+    // out with it open.
+    assert_eq!(
+        cayenne::dataset_storage::wait_for_open_uploads(Duration::from_millis(300)).await,
+        1,
+        "{}: the wait does not end before the abort",
+        rig.label
+    );
+    assert_eq!(rig.unfinished(&table).await, in_flight, "{}", rig.label);
+
+    rig.holding.release_aborts();
+    assert_eq!(
+        cayenne::dataset_storage::wait_for_open_uploads(Duration::from_secs(30)).await,
+        0,
+        "{}: the wait ends once the abort has",
+        rig.label
+    );
+    assert!(rig.unfinished(&table).await.is_empty(), "{}", rig.label);
+    rig.holding.release();
+    assert_eq!(table.count_and_sum().await, expected(&[(1, 1_000)]));
 }

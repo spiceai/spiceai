@@ -1625,7 +1625,23 @@ the cascade is not required).
   and the sweep may abort what it left once that is older than the floor. Only
   the instance that writes the table aborts: its write gate must be open before
   each abort, and before its first, one read of the dataset's head must still
-  show this instance's lease generation.
+  show this instance's lease generation. The sweep takes the uploads as the
+  store lists them, a page of `ListMultipartUploads` or one local directory at
+  a time, and aborts each before it lists the next page, so it holds one page
+  however large the backlog. A directory bucket's page continues by key alone;
+  a truncated page with no key marker, or one that repeats the last, stops the
+  pass with an error rather than skipping the rest.
+- **A stopped write aborts its own uploads.** An upload handle dropped before it
+  completed or was aborted (a write that failed, or a refresh a graceful
+  shutdown cancelled) aborts the upload from a task, and the upload stays
+  open in the writer's record until that abort ends. A graceful shutdown waits,
+  after the runtime has stopped its writes and before the catalogs close, for
+  every upload of this process to end, for at most 10 seconds; it aborts
+  nothing itself, so a write still running keeps its uploads. An upload still
+  open at the bound, or left by a process that was killed, is the sweep's,
+  once it is older than the floor. This is an abort by the uploading process
+  of an upload whose completion it never saw, which the model's abort by any
+  process at any time already covers (`data-files-retire-abort-uploads`).
 - **An abort needs no fence.** An abort can only make an upload fail to
   complete: an upload that has completed is an object, which an abort leaves
   whole (S3 answers `NoSuchUpload`, and the local abort removes only the

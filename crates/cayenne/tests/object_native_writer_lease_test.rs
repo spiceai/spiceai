@@ -53,18 +53,21 @@ struct RecordedUploads {
 
 #[async_trait::async_trait]
 impl object_store_occ::UnfinishedUploads for RecordedUploads {
-    async fn list(
+    fn list(
         &self,
         prefix: &Path,
-    ) -> object_store::Result<Vec<object_store_occ::UnfinishedUpload>> {
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store_occ::UnfinishedUpload>>
+    {
         self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self
+        let listed: Vec<_> = self
             .listed
             .lock()
             .iter()
             .filter(|upload| upload.location.prefix_matches(prefix))
             .cloned()
-            .collect())
+            .map(Ok)
+            .collect();
+        futures::StreamExt::boxed(futures::stream::iter(listed))
     }
 
     async fn abort(&self, upload: &object_store_occ::UnfinishedUpload) -> object_store::Result<()> {

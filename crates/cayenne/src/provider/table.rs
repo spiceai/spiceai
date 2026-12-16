@@ -31565,18 +31565,10 @@ impl CayenneTableProvider {
             report.uploads_skipped = Some("this instance does not write the table".to_string());
             return;
         }
-        let listed = match uploads.list(table_prefix).await {
-            Ok(listed) => listed,
-            Err(error) => {
-                super::orphan_sweep::warn_unfinished_uploads_failed(
-                    self.table_name(),
-                    "list",
-                    &error,
-                );
-                report.uploads_skipped = Some(error.to_string());
-                return;
-            }
-        };
+        // Taken one at a time as the store lists them, a page at a time, and
+        // each aborted before the next page is listed: the sweep holds one
+        // page, however many uploads are left.
+        let mut listed = uploads.list(table_prefix);
         // Whether the stored head still carries this instance's generation,
         // read once before the first abort. An abort needs no fence: it can
         // only make an upload fail. This check spares the new writer's
@@ -31584,11 +31576,23 @@ impl CayenneTableProvider {
         // taken the table over, as one whose clock stood still while its
         // lease lapsed.
         let mut head_is_own: Option<bool> = None;
-        for upload in listed {
+        while let Some(upload) = listed.next().await {
+            let upload = match upload {
+                Ok(upload) => upload,
+                Err(error) => {
+                    super::orphan_sweep::warn_unfinished_uploads_failed(
+                        self.table_name(),
+                        "list",
+                        &error,
+                    );
+                    report.uploads_skipped = Some(error.to_string());
+                    return;
+                }
+            };
             let Some(relative) = crate::object_relative(table_prefix, &upload.location) else {
                 continue;
             };
-            // Read now, after the listing: an upload open at the listing and
+            // Read now, after the store listed it: an upload open then and
             // closed since has completed or aborted, and an abort of it changes
             // nothing.
             let held = self.uncommitted_files.holds_open_upload(&upload.location)
