@@ -1,7 +1,6 @@
-# Known failing: a PostgreSQL CDC dataset with a mixed-case primary key column
-# and maintained aggregates refuses every query on it once a change that
-# updates or deletes a row has applied: "No field named id. Did you mean
-# '"Id"'?".
+# Guards PostgreSQL CDC datasets with a mixed-case primary key column and
+# maintained aggregates: queries must keep working after a change that updates
+# or deletes a row.
 name: postgres-cdc-mixed-case-key-aggregates
 duration: 60s
 description: >

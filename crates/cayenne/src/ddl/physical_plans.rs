@@ -763,6 +763,12 @@ fn validate_no_duplicate_target_keys(
     Ok(seen)
 }
 
+/// A column reference that keeps `name` verbatim. `col` parses its argument as
+/// an SQL identifier and folds mixed-case names to lower case.
+fn unqualified_column(name: &str) -> datafusion::prelude::Expr {
+    datafusion::prelude::Expr::Column(datafusion_common::Column::new_unqualified(name))
+}
+
 /// Build a deletion filter from matched key column values.
 ///
 /// For single-column keys, builds `key_col IN (val1, val2, ...)`.
@@ -796,7 +802,7 @@ fn build_delete_filter(
                     .to_string(),
             ));
         }
-        return Ok(col(key_col).in_list(values, false));
+        return Ok(unqualified_column(key_col).in_list(values, false));
     }
 
     // Composite keys: build OR-of-ANDs for exact tuple matching.
@@ -824,7 +830,7 @@ fn build_delete_filter(
             // Build AND of all key column equalities for this row.
             let mut row_and: Option<datafusion::prelude::Expr> = None;
             for (key_col, indices) in &col_indices {
-                let eq_expr = col(key_col.as_str()).eq(lit(ScalarValue::try_from_array(
+                let eq_expr = unqualified_column(key_col).eq(lit(ScalarValue::try_from_array(
                     batch.column(indices[batch_idx]),
                     row_idx,
                 )?));

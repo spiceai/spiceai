@@ -30,9 +30,16 @@ use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
+use datafusion::common::Column;
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, lit};
 use snafu::prelude::*;
+
+/// A column reference that keeps `name` verbatim. `col` parses its argument as
+/// an SQL identifier and folds mixed-case names to lower case.
+fn unqualified_column(name: &str) -> Expr {
+    Expr::Column(Column::new_unqualified(name))
+}
 
 /// Build `pk_col IN (v1, v2, ...)` from a list of `ScalarValue` literals.
 ///
@@ -43,7 +50,7 @@ pub fn build_pk_in_list(pk_name: &str, values: Vec<ScalarValue>) -> Option<Expr>
         return None;
     }
     let literals: Vec<Expr> = values.into_iter().map(|v| Expr::Literal(v, None)).collect();
-    Some(col(pk_name).in_list(literals, false))
+    Some(unqualified_column(pk_name).in_list(literals, false))
 }
 
 /// Build a balanced OR tree of AND-equality conjunctions for composite PKs.
@@ -62,7 +69,9 @@ pub fn build_composite_pk_filter(rows: &[Vec<(&str, ScalarValue)>]) -> Option<Ex
     for row in rows {
         let eq_exprs: Vec<Expr> = row
             .iter()
-            .map(|(col_name, val)| col(*col_name).eq(Expr::Literal(val.clone(), None)))
+            .map(|(col_name, val)| {
+                unqualified_column(col_name).eq(Expr::Literal(val.clone(), None))
+            })
             .collect();
         // Return None if any row produces no equalities (empty row).
         row_conditions.push(balanced_binary(eq_exprs, Expr::and)?);
@@ -211,7 +220,7 @@ pub fn build_pk_in_list_from_batch(
         .map(|&row| pk_value_at_row(data, row, primary_key))
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(col(primary_key).in_list(values, false))
+    Ok(unqualified_column(primary_key).in_list(values, false))
 }
 
 /// Builds equality expressions for composite primary key deletes at a given row.
@@ -226,7 +235,7 @@ pub fn get_delete_where_expr_from_batch(
 
     for primary_key in primary_keys {
         let expr_val = pk_value_at_row(data, row, &primary_key)?;
-        delete_where_exprs.push(col(primary_key).eq(expr_val));
+        delete_where_exprs.push(unqualified_column(primary_key).eq(expr_val));
     }
 
     Ok(delete_where_exprs)
@@ -240,6 +249,22 @@ mod tests {
     };
     use arrow::datatypes::{Field, Schema, TimeUnit};
     use std::sync::Arc;
+
+    #[test]
+    fn mixed_case_key_names_are_not_folded() {
+        let expr = build_pk_in_list("Id", vec![ScalarValue::Int64(Some(1))]).expect("filter");
+        assert_eq!(
+            expr.column_refs().iter().next().map(|c| c.name.as_str()),
+            Some("Id")
+        );
+
+        let rows = vec![vec![("Id", ScalarValue::Int64(Some(1)))]];
+        let expr = build_composite_pk_filter(&rows).expect("filter");
+        assert_eq!(
+            expr.column_refs().iter().next().map(|c| c.name.as_str()),
+            Some("Id")
+        );
+    }
 
     fn make_int64_batch(values: &[i64]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));

@@ -1,9 +1,7 @@
-# Known failing: a PostgreSQL CDC dataset with file CDC durability (the only
-# durability of object-native Cayenne) whose primary key column has a
-# mixed-case name cannot apply an update that changes the key or a delete:
-# "Error writing change for <dataset>: Schema error: No field named id. Did
-# you mean '"Id"'?". The change stream detaches, the shared slot's WAL stays
-# pinned, and the dataset stops following the source.
+# Guards PostgreSQL CDC datasets with file CDC durability (the only durability
+# of object-native Cayenne) whose primary key column has a mixed-case name:
+# an update that changes the key and a delete must apply, and the change stream
+# must stay attached so the dataset keeps following the source.
 name: postgres-cdc-mixed-case-key-delete
 duration: 120s
 description: >
