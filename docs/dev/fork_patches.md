@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `03d68c6e7e0c39636cdaddf378f677d10dffa303` | `ben/55-keep-ordered-scan-file-order` (TEMPORARY: spiceai/datafusion#335) |
+| [datafusion](#datafusion) | `2c4a88a987b46a623832cbb11565ad5d99dbda36` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -290,8 +290,8 @@ subquery above its input in `PushDownFilter`, lies between #326 and #332 on the 
 it, so the pin carries no change to `PushDownFilter`. On top of #333, #335 backports the core of
 apache/datafusion#26434, which keeps a file scan that advertises an output ordering from sharing
 files between partitions or pruning by its limit after `LimitPushdown` clears its `preserve_order`;
-it changes no manifest. The pin is #335's head commit
-(`03d68c6e7e0c39636cdaddf378f677d10dffa303`).
+it changes no manifest. The pin is #335's merge commit
+(`2c4a88a987b46a623832cbb11565ad5d99dbda36`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
