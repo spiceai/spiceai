@@ -339,27 +339,31 @@ impl S3UnfinishedUploads {
     ) -> object_store::Result<(Vec<UnfinishedUpload>, S3Listing)> {
         const OPERATION: &str = "ListMultipartUploads";
         let bucket_url = self.bucket_url().await?;
-        let mut url = format!(
-            "{bucket_url}/?uploads&prefix={}",
-            utf8_percent_encode(prefix, QUERY)
-        );
-        if let Some(uploads) = self.page_size {
-            url.push_str(&format!("&max-uploads={uploads}"));
-        }
-        let last = match listing {
-            S3Listing::Start => None,
-            S3Listing::After(key, upload_id) => {
-                url.push_str(&format!("&key-marker={}", utf8_percent_encode(key, QUERY)));
-                if !upload_id.is_empty() {
-                    url.push_str(&format!(
-                        "&upload-id-marker={}",
-                        utf8_percent_encode(upload_id, QUERY)
-                    ));
-                }
-                Some((key, upload_id))
-            }
+        let page_size = self
+            .page_size
+            .map(|uploads| format!("&max-uploads={uploads}"))
+            .unwrap_or_default();
+        let (markers, last) = match listing {
+            S3Listing::Start => (String::new(), None),
+            // A directory bucket continues by key alone.
+            S3Listing::After(key, upload_id) if upload_id.is_empty() => (
+                format!("&key-marker={}", utf8_percent_encode(key, QUERY)),
+                Some((key, upload_id)),
+            ),
+            S3Listing::After(key, upload_id) => (
+                format!(
+                    "&key-marker={}&upload-id-marker={}",
+                    utf8_percent_encode(key, QUERY),
+                    utf8_percent_encode(upload_id, QUERY)
+                ),
+                Some((key, upload_id)),
+            ),
             S3Listing::Done => return Ok((Vec::new(), S3Listing::Done)),
         };
+        let url = format!(
+            "{bucket_url}/?uploads&prefix={}{page_size}{markers}",
+            utf8_percent_encode(prefix, QUERY)
+        );
         let (status, body) = self.send(OPERATION, http::Method::GET, &url).await?;
         if !status.is_success() {
             return Err(status_error(OPERATION, status, &body));

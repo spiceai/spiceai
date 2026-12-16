@@ -110,7 +110,9 @@ async fn an_upload_a_stopped_writer_left_is_listed_under_its_directory_and_its_a
             key(&root, "t/c.vortex").to_string()
         ]
     );
-    let found = all(&uploads, &table).await.expect("list unfinished uploads");
+    let found = all(&uploads, &table)
+        .await
+        .expect("list unfinished uploads");
     assert_eq!(locations(&found), vec![left.to_string()]);
     assert_eq!(found[0].upload_id, "1");
     let staging = root.join("t/a.vortex#1");
@@ -290,12 +292,15 @@ async fn uploads_list_under_the_root_and_under_any_directory_name() {
     leave_unfinished(&store, &top, &[1_u8; 64]).await;
     leave_unfinished(&store, &nested, &[2_u8; 64]).await;
 
-    let everything = all(&uploads, &Path::default()).await.expect("list the root");
+    let everything = all(&uploads, &Path::default())
+        .await
+        .expect("list the root");
     assert_eq!(
         locations(&everything),
         vec!["a.vortex".to_string(), "t#1/b.vortex".to_string()]
     );
-    let under = all(&uploads, &Path::parse("t#1").expect("prefix")).await
+    let under = all(&uploads, &Path::parse("t#1").expect("prefix"))
+        .await
         .expect("list t#1");
     assert_eq!(locations(&under), vec!["t#1/b.vortex".to_string()]);
 }
@@ -319,11 +324,7 @@ async fn a_local_listing_reads_the_next_directory_only_once_the_last_ones_upload
     }
 
     let mut listing = uploads.list(&table);
-    let first = listing
-        .try_next()
-        .await
-        .expect("list")
-        .expect("an upload");
+    let first = listing.try_next().await.expect("list").expect("an upload");
     assert!(planted.contains(&first.location.to_string()), "{first:?}");
     // Every upload is aborted, from a listing of its own, before the first
     // listing goes on.

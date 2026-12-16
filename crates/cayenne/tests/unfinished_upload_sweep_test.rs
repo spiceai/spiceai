@@ -101,13 +101,10 @@ impl HoldingStore {
 
     async fn wait_aborting(&self, aborts: usize) {
         let mut aborting = self.aborting.subscribe();
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            aborting.wait_for(|n| *n >= aborts),
-        )
-        .await
-        .expect("the held aborts reach the store within 60s")
-        .expect("watch");
+        tokio::time::timeout(Duration::from_secs(60), aborting.wait_for(|n| *n >= aborts))
+            .await
+            .expect("the held aborts reach the store within 60s")
+            .expect("watch");
     }
 
     fn release_aborts(&self) {
@@ -477,7 +474,7 @@ impl Rig {
             provider,
             ctx,
             dir: data.join(stored.table_id.as_str()),
-            data_url: stored.path.clone(),
+            data_url: stored.path,
         }
     }
 
@@ -872,11 +869,8 @@ async fn a_listing_asks_for_the_next_page_only_once_the_last_ones_uploads_are_ta
         .expect("an upload")
         .location
         .to_string();
-    let everything: Vec<UnfinishedUpload> = uploads
-        .list(&table.dir)
-        .try_collect()
-        .await
-        .expect("list");
+    let everything: Vec<UnfinishedUpload> =
+        uploads.list(&table.dir).try_collect().await.expect("list");
     let mut listed: Vec<String> = everything
         .iter()
         .map(|upload| upload.location.to_string())

@@ -777,10 +777,12 @@ impl GatedUpload {
 
     fn inner(&mut self) -> Result<&mut Box<dyn MultipartUpload>, ObjectStoreError> {
         let dataset = &self.dataset;
-        self.inner.as_mut().ok_or_else(|| ObjectStoreError::Generic {
-            store: "cayenne",
-            source: format!("the upload of a file of dataset '{dataset}' has ended").into(),
-        })
+        self.inner
+            .as_mut()
+            .ok_or_else(|| ObjectStoreError::Generic {
+                store: "cayenne",
+                source: format!("the upload of a file of dataset '{dataset}' has ended").into(),
+            })
     }
 }
 
