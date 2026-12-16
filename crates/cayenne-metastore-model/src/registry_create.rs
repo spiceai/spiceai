@@ -201,6 +201,75 @@ impl Model for Protocol {
             ),
         ]
     }
+    fn as_svg(&self, path: stateright::Path<State, Action>) -> Option<String> {
+        use crate::explorer::{Event, Timeline, Tone, state_and_trace, steps};
+        let state = path.last_state().clone();
+        let folder = |f: u8| format!("folder {f}");
+        let mut boxes = vec![(
+            "REGISTRY".to_string(),
+            vec![
+                state
+                    .registered
+                    .map_or_else(|| "dataset not registered".to_string(), folder),
+                format!("written by instance {}", state.writer),
+                format!("moved {} times", state.moves),
+            ],
+            if state.registered.is_some() {
+                Tone::Live
+            } else {
+                Tone::Gone
+            },
+        )];
+        for i in 0..INSTANCES {
+            let mut lines = vec![format!("{:?}", state.status[i])];
+            if let Some(p) = state.proposal[i] {
+                lines.push(format!("creates in {}", folder(p)));
+            }
+            if state.spanned_move[i] {
+                lines.push("its create spanned a registry move".to_string());
+            }
+            if let Some(f) = state.serves[i] {
+                lines.push(format!("serves {}", folder(f)));
+            }
+            let stray = state.serves[i].is_some() && state.serves[i] != state.registered;
+            boxes.push((
+                format!("INSTANCE {i}"),
+                lines,
+                if stray || state.status[i] == Status::Failed {
+                    Tone::Bad
+                } else if state.status[i] == Status::Absent {
+                    Tone::Gone
+                } else {
+                    Tone::Actor
+                },
+            ));
+        }
+        let lanes = vec![
+            "instance 0".to_string(),
+            "instance 1".to_string(),
+            "registry".to_string(),
+        ];
+        let mut events = vec![];
+        for (before, action, after) in steps(path) {
+            let label = self.format_action(&action);
+            let event =
+                match action {
+                    Action::Look(i) => Event::on(i, label).tone(Tone::Staged),
+                    Action::CreateLog(i) => Event::on(i, label).tone(Tone::Live),
+                    Action::Register(i) => Event::on(i, label).to(INSTANCES).tone(
+                        if after.status[i] == Status::Failed {
+                            Tone::Gone
+                        } else {
+                            Tone::Live
+                        },
+                    ),
+                    Action::Handoff => Event::on(INSTANCES, label).tone(Tone::Staged),
+                    Action::Retry(i) => Event::on(i, label).tone(Tone::Actor),
+                };
+            events.push(event.breaking(&crate::explorer::broken(self, &before, &after)));
+        }
+        Some(state_and_trace(&boxes, &Timeline { lanes, events }))
+    }
     fn format_action(&self, action: &Action) -> String {
         match action {
             Action::Look(i) => format!("instance {i} looks the dataset up"),
