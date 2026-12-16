@@ -40,8 +40,13 @@ use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt;
 use util::stream_utils::{
-    SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan, stream_plan,
+    MERGE_RUN_WORKING_BYTES, SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan,
+    stream_plan,
 };
+
+/// What `sort_plan` leaves free for each partition it sorts: a batch for its scan
+/// and one for its merge.
+const HEADROOM: usize = 2 * MERGE_RUN_WORKING_BYTES;
 
 type Row = (Option<i64>, String);
 
@@ -259,15 +264,15 @@ fn bounded_context(pool_bytes: usize, reservation: usize) -> Arc<TaskContext> {
 }
 
 #[test]
-fn sort_width_is_what_half_the_pool_gives_each_sort() {
+fn sort_width_is_what_the_free_pool_gives_each_sort() {
     let reservation = 1024 * 1024;
-    let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
+    let slot = reservation + SORT_PARTITION_WORKING_BYTES + HEADROOM;
     for (pool, width) in [
-        (4 * per_sort + 1, 2),
-        (2 * per_sort, 1),
+        (2 * slot + 1, 2),
+        (2 * slot - 1, 1),
         // A pool too small for even one sort still sorts, serially.
-        (per_sort / 3, 1),
-        (40 * per_sort, 20),
+        (slot / 3, 1),
+        (20 * slot, 20),
     ] {
         assert_eq!(
             max_sort_partitions(&bounded_context(pool, reservation)),
@@ -285,12 +290,12 @@ fn sort_width_is_what_half_the_pool_gives_each_sort() {
 async fn memory_already_held_counts_against_the_sort_width() {
     use datafusion::execution::memory_pool::MemoryConsumer;
     let reservation = 1024 * 1024;
-    let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
+    let slot = reservation + SORT_PARTITION_WORKING_BYTES + HEADROOM;
     let parts = partitions();
-    let ctx = bounded_context(2 * parts.len() * per_sort, reservation);
+    let ctx = bounded_context(parts.len() * slot, reservation);
     assert_eq!(max_sort_partitions(&ctx), parts.len());
     let held = MemoryConsumer::new("concurrent rewrite").register(ctx.memory_pool());
-    held.try_grow((2 * parts.len() - 2) * per_sort)
+    held.try_grow((parts.len() - 1) * slot)
         .expect("room to hold");
     assert_eq!(max_sort_partitions(&ctx), 1);
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
@@ -329,7 +334,7 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
 }
 
 /// In a pool with room for every sort, each partition's sort reserves its share
-/// of half the free pool, which holds what sorting its rows in memory is charged,
+/// of the free pool, which holds what sorting its rows in memory is charged,
 /// so it never needs to spill: with spilling disabled, a sort that ran past its
 /// reservation would fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -363,15 +368,17 @@ async fn a_roomy_pool_sorts_every_partition_in_memory() {
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
 
-/// Planning a sort per partition reserves for each its share of half of what the
-/// pool has free, however small its input or whether its size is known (a stream
-/// reports none). Dropping the plan returns it.
+/// Planning a sort per partition reserves for each its share of what the pool
+/// has free, less a headroom per partition for the scan and the merge, however
+/// small its input or whether its size is known (a stream reports none).
+/// Dropping the plan returns it.
 #[test]
-fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
+fn each_partition_sort_reserves_its_share_of_the_free_pool() {
     let reservation = 1024 * 1024;
     let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
     let parts = partitions();
-    let ctx = bounded_context(4 * parts.len() * per_sort, reservation);
+    let pool = 4 * parts.len() * per_sort;
+    let ctx = bounded_context(pool, reservation);
 
     let small = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     assert!(
@@ -381,8 +388,8 @@ fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
     );
     assert_eq!(
         ctx.memory_pool().reserved(),
-        parts.len() * (2 * per_sort),
-        "a small input reserves each sort's share of half the free pool"
+        parts.len() * ((pool - parts.len() * HEADROOM) / parts.len()),
+        "a small input reserves each sort's share of the free pool"
     );
     drop(small);
     assert_eq!(
@@ -402,8 +409,8 @@ fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
     let unsized_plan = sort_plan(unsized_input, &["k".to_string()], &ctx).expect("plan builds");
     assert_eq!(
         ctx.memory_pool().reserved(),
-        2 * (parts.len() * per_sort),
-        "an input of unknown size reserves each sort's share of half the free pool"
+        2 * ((pool - 2 * HEADROOM) / 2),
+        "an input of unknown size reserves each sort's share of the free pool"
     );
     drop(unsized_plan);
 }
@@ -481,15 +488,15 @@ async fn a_pool_refusing_the_sorts_floor_still_sorts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tight_pool_sorts_all_partitions_as_one() {
     let reservation = 1024 * 1024;
-    let pool_bytes = 4 * (reservation + SORT_PARTITION_WORKING_BYTES) + 1;
+    let pool_bytes = 2 * (reservation + SORT_PARTITION_WORKING_BYTES + HEADROOM) + 1;
     let ctx = bounded_context(pool_bytes, reservation);
     assert_eq!(max_sort_partitions(&ctx), 2);
     let parts = partitions();
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     assert_eq!(
         ctx.memory_pool().reserved(),
-        pool_bytes / 2,
-        "the one sort reserves half of what the pool has free"
+        pool_bytes - parts.len() * HEADROOM,
+        "the one sort reserves what the pool has free, less a headroom per partition"
     );
     let text = plan_text(&plan);
     assert!(
