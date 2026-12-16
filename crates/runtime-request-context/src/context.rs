@@ -598,14 +598,17 @@ impl RequestContextBuilder {
             UserAgentCollection::Disabled => UserAgent::Absent,
         };
         self.cache_control = CacheControl::from_headers(headers);
-        self.client_supplied_cache_key = match self.cache_control {
-            CacheControl::Cache(CacheKeyType::ClientSupplied)
-            | CacheControl::Revalidate(CacheKeyType::ClientSupplied) => headers
-                .get("Spice-Cache-Key")
-                .and_then(|h| h.to_str().ok())
-                .map(str::to_string),
-            _ => None,
-        };
+        // Every directive carries the key type, so a directive such as
+        // `only-if-cached` keeps the client key just as a plain request does.
+        self.client_supplied_cache_key =
+            if self.cache_control.cache_key_type() == Some(CacheKeyType::ClientSupplied) {
+                headers
+                    .get("Spice-Cache-Key")
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_string)
+            } else {
+                None
+            };
 
         self.authorization_header = headers
             .get(http::header::AUTHORIZATION)
@@ -1114,6 +1117,40 @@ mod tests {
             CacheControl::Cache(CacheKeyType::Default)
         );
         assert_eq!(ctx_bad_user_key.client_supplied_cache_key, None);
+    }
+
+    #[test]
+    fn test_client_supplied_cache_key_kept_with_directives() {
+        use std::time::Duration;
+
+        let cases = [
+            (
+                "only-if-cached",
+                CacheControl::OnlyIfCached(CacheKeyType::ClientSupplied),
+            ),
+            (
+                "min-fresh=1",
+                CacheControl::MinFresh(CacheKeyType::ClientSupplied, Duration::from_secs(1)),
+            ),
+            (
+                "max-stale=3",
+                CacheControl::MaxStale(CacheKeyType::ClientSupplied, Some(Duration::from_secs(3))),
+            ),
+        ];
+        for (directive, expected) in cases {
+            let mut headers = HeaderMap::new();
+            headers.append("cache-control", HeaderValue::from_static(directive));
+            headers.append("Spice-Cache-Key", HeaderValue::from_static("foo"));
+            let ctx = RequestContextBuilder::new(Protocol::Http)
+                .from_headers(&headers)
+                .build();
+            assert_eq!(ctx.cache_control, expected, "{directive}");
+            assert_eq!(
+                ctx.client_supplied_cache_key,
+                Some(String::from("foo")),
+                "{directive}"
+            );
+        }
     }
 
     #[test]

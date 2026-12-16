@@ -1,9 +1,7 @@
-# Known failing: a request that has both `Spice-Cache-Key` and `Cache-Control:
-# only-if-cached`, `min-fresh` or `max-stale=N` ignores its client key. It reads
-# the entry that a request with no key made (a plain entry is served to it),
-# and cannot read the entry its own key made (`only-if-cached` is a 504, and
-# `min-fresh` is a miss). `RequestContextBuilder::from_headers` keeps the
-# client key only for a plain request and for `no-cache`.
+# Guards that a request with `Spice-Cache-Key` and a `Cache-Control` directive
+# (`only-if-cached`, `min-fresh=N`, `max-stale=N`) uses its client key: it
+# reads only the entries that its own key made, never the entry of a request
+# with no key or with another key.
 name: results-cache-client-key-directives
 duration: 20s
 description: >
