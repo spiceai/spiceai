@@ -2917,6 +2917,9 @@ struct CachedSnapshotListing {
     /// Captured file set these statistics enrich, when built for a scan view.
     /// A query may reuse the enrichment only for that same immutable file set.
     source_files: Option<Arc<Vec<PartitionedFile>>>,
+    /// The tag index of `files` for a table with a partition key, built by the
+    /// first scan that prunes by the key.
+    tagged: std::sync::OnceLock<super::partition_key::TaggedListing>,
 }
 
 impl ScanViewCache {
@@ -31277,7 +31280,9 @@ impl CayenneTableProvider {
             Ok(report) if report.skipped.is_some() => None,
             // Retiring returns no space itself: the retirement sweep deletes the
             // objects later and counts them under this operation.
-            Ok(report) if !report.retired.is_empty() => Some(MaintenanceOutcome::Applied),
+            Ok(report) if !report.retired.is_empty() || !report.aborted_uploads.is_empty() => {
+                Some(MaintenanceOutcome::Applied)
+            }
             Ok(_) => Some(MaintenanceOutcome::NoOp),
             Err(_) => Some(MaintenanceOutcome::Failed),
         };
@@ -31477,6 +31482,18 @@ impl CayenneTableProvider {
         report.retired_index_runs = self
             .retire_unregistered_index_runs(native, &table_id, &table_prefix, &objects)
             .await?;
+        // After the held keys are read: an upload they miss either began after
+        // `store_now`, and is young, or has completed or been aborted, and an
+        // abort of it changes nothing.
+        self.abort_unfinished_uploads(
+            native,
+            &table_prefix,
+            store_now,
+            floor,
+            &held_keys,
+            &mut report,
+        )
+        .await;
         if doomed.is_empty() {
             return Ok(report);
         }
@@ -31522,6 +31539,122 @@ impl CayenneTableProvider {
         }
         report.retired = retired;
         Ok(report)
+    }
+
+    /// Abort the unfinished multipart uploads under the table's directory that
+    /// the store dates older than `floor` against `store_now` and that no write
+    /// of this process holds (`held_keys`), when the location's store can list
+    /// them and this instance writes the table (see [`super::orphan_sweep`]). A
+    /// failure is recorded in the report and logged, and never fails the sweep.
+    async fn abort_unfinished_uploads(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        table_prefix: &ObjectStorePath,
+        store_now: chrono::DateTime<chrono::Utc>,
+        floor: std::time::Duration,
+        held_keys: &HashSet<String>,
+        report: &mut super::orphan_sweep::OrphanSweep,
+    ) {
+        use super::orphan_sweep::{Placement, older_than_floor, placement};
+
+        let Some(uploads) = native.unfinished_uploads() else {
+            report.uploads_skipped =
+                Some("the location's store cannot list unfinished uploads".to_string());
+            return;
+        };
+        // A replica never aborts, so it does not list either: no request, and
+        // no warning about permissions it does not need.
+        if !self.table_writes.allows() {
+            report.uploads_skipped = Some("this instance does not write the table".to_string());
+            return;
+        }
+        let listed = match uploads.list(table_prefix).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                super::orphan_sweep::warn_unfinished_uploads_failed(
+                    self.table_name(),
+                    "list",
+                    &error,
+                );
+                report.uploads_skipped = Some(error.to_string());
+                return;
+            }
+        };
+        // Whether the stored head still carries this instance's generation,
+        // read once before the first abort. An abort needs no fence: it can
+        // only make an upload fail. This check spares the new writer's
+        // in-flight uploads from an instance that does not know another has
+        // taken the table over, as one whose clock stood still while its
+        // lease lapsed.
+        let mut head_is_own: Option<bool> = None;
+        for upload in listed {
+            let Some(relative) = crate::object_relative(table_prefix, &upload.location) else {
+                continue;
+            };
+            // Read now, after the listing: an upload open at the listing and
+            // closed since has completed or aborted, and an abort of it changes
+            // nothing.
+            let held = self.uncommitted_files.holds_open_upload(&upload.location)
+                || match placement(relative) {
+                    Placement::Flat { file }
+                    | Placement::Deletion { file }
+                    | Placement::Staging { file, .. } => held_keys.contains(file),
+                    Placement::Other => false,
+                };
+            if held {
+                report.uploads_kept_in_flight += 1;
+                continue;
+            }
+            if !older_than_floor(upload.initiated, store_now, floor) {
+                report.uploads_kept_young += 1;
+                continue;
+            }
+            // Checked before every abort: the lease can lapse during the pass,
+            // and an instance that does not write the table never aborts.
+            if !self.table_writes.allows() {
+                report.uploads_skipped = Some("this instance does not write the table".to_string());
+                return;
+            }
+            if head_is_own.is_none() {
+                match native
+                    .head_at_own_generation(&self.table_metadata.table_id)
+                    .await
+                {
+                    Ok(Some(own)) => head_is_own = Some(own),
+                    Ok(None) => {
+                        report.uploads_skipped =
+                            Some("this instance does not write the table".to_string());
+                        return;
+                    }
+                    Err(error) => {
+                        report.uploads_skipped = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
+            if head_is_own != Some(true) {
+                report.uploads_skipped =
+                    Some("another instance has taken the table over".to_string());
+                return;
+            }
+            if let Err(error) = uploads.abort(&upload).await {
+                super::orphan_sweep::warn_unfinished_uploads_failed(
+                    self.table_name(),
+                    "abort",
+                    &error,
+                );
+                report.uploads_skipped = Some(error.to_string());
+                return;
+            }
+            report.aborted_uploads.push(relative.to_string());
+        }
+        if !report.aborted_uploads.is_empty() {
+            tracing::debug!(
+                table = self.table_name(),
+                aborted = report.aborted_uploads.len(),
+                "The orphan sweep aborted multipart uploads that writes which stopped mid-upload left unfinished"
+            );
+        }
     }
 
     /// Retire the lookup-index run files under the table's directory that no
@@ -56333,6 +56466,25 @@ impl CayenneTableProvider {
             .collect()
     }
 
+    /// The positions of the files of `files` whose partition keys `filter`
+    /// allows, and the number it excludes. Uses the tag index of the cached
+    /// listing when `files` is that listing, building it on first use.
+    fn files_with_allowed_keys(
+        &self,
+        files: &Arc<Vec<PartitionedFile>>,
+        filter: &super::partition_key::TagFilter,
+    ) -> (Vec<usize>, usize) {
+        if let Some(cached) = self.cached_snapshot_listing.load_full()
+            && Arc::ptr_eq(&cached.files, files)
+        {
+            return cached
+                .tagged
+                .get_or_init(|| super::partition_key::TaggedListing::new(files))
+                .candidates(filter);
+        }
+        super::partition_key::TaggedListing::new(files).candidates(filter)
+    }
+
     async fn list_files_for_snapshot_scan(
         &self,
         request: &SnapshotScanListingRequest<'_>,
@@ -56377,23 +56529,27 @@ impl CayenneTableProvider {
             .partition_key
             .as_ref()
             .and_then(|key| key.tag_filter(request.data_filters));
-        let mut kept = Vec::new();
-        for part_file in unpruned.iter() {
-            if let Some(tag_filter) = tag_filter.as_ref()
-                && part_file
-                    .extensions
-                    .get::<super::partition_key::FilePartitionTags>()
-                    .is_some_and(|tags| tag_filter.excludes(&tags.0))
-            {
-                // Not counted by `track_scan_files`, whose counters measure the
-                // footer-statistics pruning of the files the key leaves.
+        // A file the key excludes is skipped without being visited, so the
+        // listing's other keys cost a scan nothing. Not counted by
+        // `track_scan_files`, whose counters measure the footer-statistics
+        // pruning of the files the key leaves.
+        let candidates = tag_filter.as_ref().map(|tag_filter| {
+            let (candidates, excluded) = self.files_with_allowed_keys(&unpruned, tag_filter);
+            if excluded > 0 {
                 tracing::debug!(
                     table = %table_name,
-                    file = %part_file.object_meta.location,
-                    "Pruned Vortex file at listing time via its partition key"
+                    excluded,
+                    "Pruned Vortex files at listing time via their partition key"
                 );
-                continue;
             }
+            candidates
+        });
+        let visited: Box<dyn Iterator<Item = &PartitionedFile>> = match &candidates {
+            Some(candidates) => Box::new(candidates.iter().map(|&position| &unpruned[position])),
+            None => Box::new(unpruned.iter()),
+        };
+        let mut kept = Vec::new();
+        for part_file in visited {
             let prune = if let Some((col_idx, value)) = pk_eq {
                 super::file_pruning::should_prune_i64_eq(part_file, col_idx, value)
             } else if let Some(ref predicate) = listing_pruning_predicate {
@@ -56700,6 +56856,7 @@ impl CayenneTableProvider {
                             source_files: request
                                 .captured_files
                                 .map(|captured| Arc::clone(&captured.files)),
+                            tagged: std::sync::OnceLock::new(),
                         })));
                 }
                 current = true;
