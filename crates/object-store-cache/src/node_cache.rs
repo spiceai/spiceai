@@ -441,7 +441,7 @@ pub struct NodeCacheStats {
     /// the disk and costs no store request.
     pub warm_read_bytes: u64,
     /// Bytes reads of cacheable paths returned from the object store: fetched
-    /// by the read, taken from another read's fetch in flight, read directly,
+    /// by the read, taken from another read's fetch before it is on disk, read directly,
     /// or passed to the store (a bypass). HEAD requests add nothing. Both
     /// counts take a streamed body a chunk at a time as it reaches each one,
     /// so a body dropped early can count up to one chunk more than was read;
@@ -1437,8 +1437,8 @@ pub(crate) struct Served {
     pub parts: Vec<Bytes>,
     pub fetched_meta: Option<Arc<StoredMeta>>,
     pub version: Pin,
-    /// Bytes of `parts` read from resident blocks; the rest came from the
-    /// object store or a committed upload's queue.
+    /// Bytes of `parts` read from resident blocks or a committed upload's
+    /// queued copy; the rest came from the object store.
     pub warm: u64,
 }
 
@@ -2154,7 +2154,7 @@ impl NodeCache {
 
     /// Counts the `parts` of a read as they are returned: `warm` of their
     /// bytes from resident blocks or a committed upload's queued copy, the
-    /// rest from the object store or another read's fetch in flight. A range
+    /// rest from the object store, directly or through another read's fetch. A range
     /// read's parts are counted when it returns, a streamed body's one chunk
     /// (up to 8 MiB) at a time as the body reaches it, so a body dropped early
     /// can count up to one chunk more than its caller read.

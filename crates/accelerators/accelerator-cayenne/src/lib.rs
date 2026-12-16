@@ -750,7 +750,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_read_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes reads of Cayenne data were served, by tier: hot is every Vortex segment cache hit in the process since it started, in whole segment buffers; warm and cold are the bytes reads of data files asked for from the local disk (including a committed upload's blocks still queued for it) and from the object store, footers included. Bytes taken from another read's download in flight count as cold.",
+        description: "Cumulative bytes reads of Cayenne data were served, by tier: hot is every Vortex segment cache hit in the process since it started, in whole segment buffers; warm and cold are the bytes reads of data files asked for from the local disk (including a committed upload's blocks still queued for it) and from the object store, footers included. Bytes taken from another read's download before they reach the local disk count as cold.",
         unit: "By",
         series: &[
             (|r| r.hot_read_bytes, &[HOT]),

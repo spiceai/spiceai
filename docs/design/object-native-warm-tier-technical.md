@@ -381,11 +381,11 @@ were served, by tier:
   deletion vector asked for that came from resident blocks or from a
   committed upload's queued blocks, which are on their way to the disk and
   cost no store request (`warm`), or from the store (`cold`, including bytes
-  taken from another read's fetch in flight and reads passed to the store). Footers count here too. A range read
-  is counted when it returns, a streamed body one chunk (up to 8 MiB) at a
-  time as it reaches each chunk, so a body dropped early can count up to one
-  chunk more than was read; a body passed to the store is counted as each of
-  its pieces is read.
+  taken from another read's fetch before its blocks are on disk, and reads
+  passed to the store). Footers count here too. A range read is counted when
+  it returns, a streamed body one chunk (up to 8 MiB) at a time as it reaches
+  each chunk, so a body dropped early can count up to one chunk more than was
+  read; a body passed to the store is counted as each of its pieces is read.
 - `hot` counts every Vortex segment cache hit in the process since it
   started, in whole segment buffers, so it is not `0` when the series first
   appears. The segment cache is one per process: `hot` includes hits on
