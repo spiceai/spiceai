@@ -112,10 +112,10 @@ steps:
     only: a
   - sleep: 60s
     only: a
-  # The path under test ran: a change the writer was storing hit the outage.
-  # Either the write failed, or its commit's outcome was unknown, so the
-  # dataset paused until it could read its state back.
-  - assert-log: { contains: ["Error writing change for orders|Dataset 'orders' \\(cayenne\\) could not confirm whether its last change was saved"] }
+  # The path under test ran: the outage disrupted the writer's CDC stream.
+  # Either a change write failed, or the writer lost its lease, left the
+  # replication slot, and later resumed from its last commit.
+  - assert-log: { contains: ["Error writing change for orders|Dataset 'orders' stopped consuming PostgreSQL replication slot"] }
     only: a
   - source-exec: { lake: proxy-enable }
     only: a
