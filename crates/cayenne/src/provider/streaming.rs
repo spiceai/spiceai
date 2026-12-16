@@ -399,11 +399,11 @@ struct BoundedSortState {
 pub(crate) fn bounded_sort_stream(
     table_name: &str,
     stream: DFStream,
-    sort_columns: Vec<String>,
+    sort_columns: &[String],
     task_ctx: &Arc<TaskContext>,
     run_size_bytes: usize,
 ) -> DFStream {
-    let Some(ordering) = util::stream_utils::build_lex_ordering(&stream.schema(), &sort_columns)
+    let Some(ordering) = util::stream_utils::build_lex_ordering(&stream.schema(), sort_columns)
     else {
         return stream;
     };
@@ -768,7 +768,7 @@ mod tests {
         let sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             batch_bytes * 2,
         );
@@ -800,7 +800,7 @@ mod tests {
         let sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             usize::MAX,
         );
@@ -824,7 +824,7 @@ mod tests {
         let sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             1024,
         );
@@ -841,7 +841,7 @@ mod tests {
             id_batch_of(&schema, &[2, 0, 1]),
         ];
         let input = source_stream(&schema, batches);
-        let sorted = bounded_sort_stream("test_table", input, Vec::new(), &test_task_ctx(), 1);
+        let sorted = bounded_sort_stream("test_table", input, &[], &test_task_ctx(), 1);
         let got = drain_ids(sorted).await;
         assert_eq!(got, vec![5, 3, 4, 2, 0, 1], "passthrough preserves order");
     }
@@ -865,7 +865,7 @@ mod tests {
         let mut sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             usize::MAX,
         );
