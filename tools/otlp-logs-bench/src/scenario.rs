@@ -3173,11 +3173,9 @@ async fn run_benchmark(
                     Duration::from_secs(cfg_clone.args.search_probe_timeout_seconds.max(1));
                 // A soak probe's timeout must end inside the soak; it is checked again once the
                 // write is acknowledged, which the timeout runs from.
-                let end_by = if phase == "soak" {
-                    *lock_unpoisoned(&soak_end)
-                } else {
-                    None
-                };
+                // A soak without a known end admits nothing.
+                let end_by = (phase == "soak")
+                    .then(|| (*lock_unpoisoned(&soak_end)).unwrap_or_else(Instant::now));
                 if end_by.is_some_and(|end| Instant::now() + timeout > end) {
                     metrics
                         .search_probes_not_started
@@ -3370,6 +3368,10 @@ async fn run_benchmark(
     // in ramp).
     let mut soak_cpu_start = None;
     if !cancelled {
+        // Set before the phase, so a probe that sees the soak also sees its end. The soak starts
+        // just after this, so this end is never later than the soak's own.
+        *lock_unpoisoned(&search_probe_soak_end) =
+            Some(Instant::now() + Duration::from_secs(cfg.args.soak_seconds));
         metrics.set_phase("soak");
         let soak_rate = fixed_soak.unwrap_or(last_passing_rate);
         pool.grow_to(workers_for_rate(soak_rate), &mut worker_tasks);
@@ -3378,8 +3380,6 @@ async fn run_benchmark(
         set_offered_rate(soak_rate);
         soak_cpu_start = process_cpu_seconds();
         let (soak_win, soak_start) = begin_phase(Duration::from_secs(cfg.args.soak_seconds));
-        *lock_unpoisoned(&search_probe_soak_end) =
-            Some(soak_start + Duration::from_secs(cfg.args.soak_seconds));
         soak_start_offset_seconds = Some(round2(
             soak_start
                 .saturating_duration_since(run_start)
