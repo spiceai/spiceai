@@ -43,9 +43,9 @@ limitations under the License.
 //! a group therefore starts just before that group's callers are back, takes
 //! only the appends that queued while the group was written, and the callers
 //! settle into two groups that alternate, each append waiting for two writes.
-//! So a write tells the queue how many appends it stored, how long it took and
-//! how long they had queued ([`AppendQueue::written`]), and the queue times how
-//! long callers then take to queue their next appends. While they are back
+//! So a write tells the queue how many appends it stored and how long it took
+//! ([`AppendQueue::written`]), and the queue times how long callers then take
+//! to queue their next appends. While they are back
 //! within half of what a write usually takes, the write that next takes the
 //! turn may wait for them ([`AppendQueue::fill_deadline`]): for as many appends
 //! as were answered and were already queued, for twice the time callers have
@@ -54,10 +54,14 @@ limitations under the License.
 //! Whether that wait is worth taking is measured, not assumed: callers that
 //! come back one after another, or a write that costs more the more it holds,
 //! can make the wait cost what it saves. The queue writes in trials of
-//! [`TRIAL_WRITES`] writes, with the wait or without it, and measures how long
-//! an append takes from queueing to answer in each. It keeps the wait only
-//! while appends are answered sooner with it, and tries the other way again
-//! after a number of trials that doubles each time the same way wins.
+//! [`TRIAL_WRITES`] writes, with the wait or without it, and measures how many
+//! appends each stores in the time it takes. It counts appends stored and not
+//! how long an append queues, because the wait also changes what the queue
+//! cannot see: callers answered together come back together, and may take
+//! longer to. It keeps the wait only while more appends are stored with it,
+//! and tries the other way again after a number of trials that grows each time
+//! the same way wins; a trial of the other way that is clearly behind ends
+//! early.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -160,13 +164,25 @@ const TRIAL_WRITES: u32 = 16;
 /// the ones the other way of writing left.
 const TRIAL_SETTLING_WRITES: u32 = 2;
 
-/// How much sooner appends must be answered with the wait than without it for
-/// the wait to be kept: one part in this many. Without it nothing waits, so a
-/// tie keeps that.
+/// How much less time a trial with the wait must take for each append it
+/// stores than one without it, for the wait to be kept: one part in this many.
+/// Without it nothing waits, so a tie keeps that.
 const WAIT_MUST_GAIN: u32 = 20;
 
+/// The difference between the two ways that settles a comparison: one part in
+/// this many of the time the slower way takes for each append. The way that
+/// wins by this much is held four times as long as before, where a narrower
+/// win holds it twice as long; and a trial of the way that is not kept ends
+/// once it is this far behind ([`TRIAL_EARLY_WRITES`]).
+const CLEARLY_BEHIND: u32 = 10;
+
+/// The measured writes after which a trial of the way that is not kept ends
+/// if it is clearly behind ([`CLEARLY_BEHIND`]): a way that stores fewer
+/// appends costs every write of its trial.
+const TRIAL_EARLY_WRITES: u32 = 3;
+
 /// The most trials the queue writes the way that won before it tries the other
-/// way again. The number doubles, up to this, each time the same way wins.
+/// way again. The number grows, up to this, each time the same way wins.
 const MAX_TRIALS_HELD: u32 = 64;
 
 /// Nearly all of the `answered` appends of a write: seven in eight, rounded up.
@@ -322,16 +338,17 @@ struct Fill {
     kept: Way,
     /// The writes of the current trial so far.
     trial_writes: u32,
-    /// The appends the measured writes of the current trial answered, and the
-    /// time they took in all from queueing to answer.
+    /// The appends the measured writes of the current trial stored, and when
+    /// the last write before them returned: the trial is timed from there, so
+    /// its time holds each measured write and the wait before it.
     trial_appends: u32,
-    trial_time: Duration,
-    /// How long an append took from queueing to answer in the last trial of
-    /// each way.
+    trial_since: Option<tokio::time::Instant>,
+    /// The time the last trial of each way took for each append it stored.
     plain_time: Option<Duration>,
     waiting_time: Option<Duration>,
-    /// The trials left of the kept way before the other is tried, and how
-    /// many comparisons in a row the kept way has won.
+    /// The trials left of the kept way before the other is tried, and what
+    /// the kept way's wins in a row have earned it: the number of trials it
+    /// is held doubles with each ([`Self::count_write`]).
     held: u32,
     wins: u32,
 }
@@ -360,35 +377,50 @@ impl Fill {
         times[kept / 2]
     }
 
-    /// Count a write in the current trial: `appends` appends that took `time`
-    /// in all from queueing to answer. At the end of a trial, choose the way
-    /// the next one writes; `may_wait` says whether callers are back soon
-    /// enough for the wait to be tried.
+    /// Count a write that returned at `now` and stored `appends` appends in the
+    /// current trial. At the end of a trial, choose the way the next one
+    /// writes; `may_wait` says whether callers are back soon enough for the
+    /// wait to be tried.
     ///
     /// The queue writes the kept way for `held` trials, then tries the other
-    /// for one. The wait wins that comparison only if appends were answered
-    /// sooner with it by one part in [`WAIT_MUST_GAIN`]. A way that wins again
-    /// is held for twice as many trials, up to [`MAX_TRIALS_HELD`].
-    fn count_write(&mut self, appends: usize, time: Duration, may_wait: bool) {
+    /// for one. The wait wins that comparison only if its trial took less time
+    /// for each append it stored, by one part in [`WAIT_MUST_GAIN`]. A way that
+    /// wins again is held for twice as many trials, or four times as many when
+    /// it won clearly ([`CLEARLY_BEHIND`]), up to [`MAX_TRIALS_HELD`]. A trial
+    /// of the other way ends once it is clearly behind, after
+    /// [`TRIAL_EARLY_WRITES`] measured writes.
+    fn count_write(&mut self, appends: usize, now: tokio::time::Instant, may_wait: bool) {
         self.trial_writes += 1;
-        if self.trial_writes > TRIAL_SETTLING_WRITES {
-            self.trial_appends = self
-                .trial_appends
-                .saturating_add(u32::try_from(appends).unwrap_or(u32::MAX));
-            self.trial_time = self.trial_time.saturating_add(time);
-        }
-        if self.trial_writes < TRIAL_WRITES {
+        if self.trial_writes <= TRIAL_SETTLING_WRITES {
+            self.trial_since = Some(now);
             return;
         }
-        let answered_in = (self.trial_appends > 0).then(|| self.trial_time / self.trial_appends);
+        self.trial_appends = self
+            .trial_appends
+            .saturating_add(u32::try_from(appends).unwrap_or(u32::MAX));
+        let took = self
+            .trial_since
+            .filter(|_| self.trial_appends > 0)
+            .map(|since| now.saturating_duration_since(since) / self.trial_appends);
+        let trying = self.way != self.kept;
+        let kept_time = match self.kept {
+            Way::Plain => self.plain_time,
+            Way::Waiting => self.waiting_time,
+        };
+        let behind = trying
+            && self.trial_writes >= TRIAL_SETTLING_WRITES + TRIAL_EARLY_WRITES
+            && matches!((took, kept_time), (Some(took), Some(kept)) if clearly_behind(took, kept));
+        if self.trial_writes < TRIAL_WRITES && !behind {
+            return;
+        }
         self.trial_writes = 0;
         self.trial_appends = 0;
-        self.trial_time = Duration::ZERO;
+        self.trial_since = None;
         match self.way {
-            Way::Plain => self.plain_time = answered_in,
-            Way::Waiting => self.waiting_time = answered_in,
+            Way::Plain => self.plain_time = took,
+            Way::Waiting => self.waiting_time = took,
         }
-        if self.way == self.kept {
+        if !trying {
             self.held = self.held.saturating_sub(1);
             if self.held == 0 {
                 // Try the other way, if it can be tried now.
@@ -401,9 +433,12 @@ impl Fill {
             return;
         }
         // A trial of the other way is over: compare the two.
-        let waiting_wins = match (self.waiting_time, self.plain_time) {
-            (Some(waiting), Some(plain)) => waiting <= plain.saturating_sub(plain / WAIT_MUST_GAIN),
-            _ => false,
+        let (waiting_wins, clearly) = match (self.waiting_time, self.plain_time) {
+            (Some(waiting), Some(plain)) => (
+                waiting <= plain.saturating_sub(plain / WAIT_MUST_GAIN),
+                clearly_behind(waiting, plain) || clearly_behind(plain, waiting),
+            ),
+            _ => (false, false),
         };
         let winner = if waiting_wins {
             Way::Waiting
@@ -411,7 +446,7 @@ impl Fill {
             Way::Plain
         };
         if winner == self.kept {
-            self.wins = self.wins.saturating_add(1);
+            self.wins = self.wins.saturating_add(if clearly { 2 } else { 1 });
         } else {
             self.kept = winner;
             self.wins = 0;
@@ -422,6 +457,13 @@ impl Fill {
             .min(MAX_TRIALS_HELD);
         self.way = winner;
     }
+}
+
+/// Whether a way that takes `time` for each append it stores is clearly behind
+/// one that takes `other`: slower by more than one part in [`CLEARLY_BEHIND`]
+/// of its own time.
+fn clearly_behind(time: Duration, other: Duration) -> bool {
+    other < time.saturating_sub(time / CLEARLY_BEHIND)
 }
 
 /// A write that held the turn, as the queue watches its callers come back.
@@ -457,8 +499,6 @@ struct Pending {
 
 struct PendingAppend {
     id: u64,
-    /// When the append took its place in the queue.
-    queued_at: tokio::time::Instant,
     /// The name the append's caller wrote to, for its follow-up work.
     table_reference: TableReference,
     provider: Arc<dyn TableProvider>,
@@ -608,8 +648,6 @@ pub(crate) struct AppendGroup {
     /// The members' holds on the dataset's provider, to release once the group's
     /// write returns, as an append written alone releases its own.
     pub(crate) rebind_guards: Vec<OwnedRwLockReadGuard<()>>,
-    /// How long the members had queued, in all, when the group was claimed.
-    pub(crate) queued: Duration,
     pub(crate) completion: GroupCompletion,
 }
 
@@ -658,8 +696,7 @@ impl AppendQueue {
     }
 
     /// Tell the queue that the write holding the turn stored `appends` appends
-    /// in `took`, which had queued for `queued` in all before it started,
-    /// before their callers are told and the turn is released. The queue then
+    /// in `took`, before their callers are told and the turn is released. The queue then
     /// watches those callers come back ([`Self::came_back`]), and the write
     /// that next takes the turn may wait for its group to fill
     /// ([`Self::fill_deadline`]): for the appends this write answered, whose
@@ -673,7 +710,7 @@ impl AppendQueue {
     /// with none queued (a single caller is a group by itself), while half a
     /// usual write is under what a timer resolves ([`FILL_WAIT_MIN`]), and
     /// before any caller has been timed.
-    pub(crate) fn written(&self, appends: usize, took: Duration, queued: Duration) {
+    pub(crate) fn written(&self, appends: usize, took: Duration) {
         let (waiting, first_new) = {
             let pending = self.pending.lock();
             (pending.appends.len(), pending.next_id)
@@ -691,9 +728,7 @@ impl AppendQueue {
         let back_in_time = fill
             .return_time
             .filter(|back| longest >= FILL_WAIT_MIN && *back <= longest);
-        let answered_in =
-            queued.saturating_add(took.saturating_mul(u32::try_from(appends).unwrap_or(u32::MAX)));
-        fill.count_write(appends, answered_in, back_in_time.is_some());
+        fill.count_write(appends, now, back_in_time.is_some());
         let wait = back_in_time
             .filter(|_| fill.way == Way::Waiting && appends.saturating_add(waiting) >= 2)
             .map(|back| back.saturating_mul(2).clamp(FILL_WAIT_MIN, longest));
@@ -799,7 +834,6 @@ impl AppendQueue {
             pending.next_id = pending.next_id.wrapping_add(1);
             pending.appends.push_back(PendingAppend {
                 id,
-                queued_at: tokio::time::Instant::now(),
                 table_reference,
                 provider,
                 schema,
@@ -968,10 +1002,7 @@ impl AppendQueue {
         let mut members = Vec::with_capacity(taken.len());
         let mut outcomes = Vec::with_capacity(taken.len());
         let mut rebind_guards = Vec::with_capacity(taken.len());
-        let claimed_at = tokio::time::Instant::now();
-        let mut queued = Duration::ZERO;
         for append in taken {
-            queued = queued.saturating_add(claimed_at.saturating_duration_since(append.queued_at));
             // A member that stopped waiting is written anyway: it was claimed.
             let _ = append.claimed.send(());
             rows += append.rows;
@@ -990,7 +1021,6 @@ impl AppendQueue {
             rows,
             members,
             rebind_guards,
-            queued,
             completion: GroupCompletion { outcomes },
         })
     }
@@ -2639,42 +2669,31 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
-    /// Tell `queue` of a write of two appends that took `took` after each had
-    /// queued for `queued`, and bring its two callers back `back_after` later.
-    /// Returns the wait the queue asked for after the write.
+    /// Tell `queue` of a write of two appends that took `took`, bring its two
+    /// callers back `back_after` later, and move the clock to `cycle` after the
+    /// write returned, when the next one does. Returns the wait the queue asked
+    /// for after the write.
     async fn write_then_callers_back(
         queue: &Arc<AppendQueue>,
         table: &Arc<dyn TableProvider>,
         took: Duration,
-        queued: Duration,
+        cycle: Duration,
         back_after: Duration,
     ) -> Option<Duration> {
         let now = tokio::time::Instant::now();
-        queue.written(2, took, 2 * queued);
+        queue.written(2, took);
         let wait = queue.fill_deadline().map(|deadline| deadline - now);
         tokio::time::advance(back_after).await;
         for _ in 0..2 {
             drop(enqueue_unkeyed(queue, table, 1).await);
         }
+        tokio::time::advance(cycle.saturating_sub(back_after)).await;
         wait
     }
 
-    /// Write one trial of such writes.
-    async fn write_a_trial(
-        queue: &Arc<AppendQueue>,
-        table: &Arc<dyn TableProvider>,
-        took: Duration,
-        queued: Duration,
-        back_after: Duration,
-    ) {
-        for _ in 0..super::TRIAL_WRITES {
-            write_then_callers_back(queue, table, took, queued, back_after).await;
-        }
-    }
-
     /// A queue that has written its first trial, without the wait: writes of
-    /// two appends that took `took` after queueing for as long, whose callers
-    /// were back `back_after` later. Its next trial tries the wait, if callers
+    /// two appends that took `took`, one after another, whose callers were back
+    /// `back_after` after each. Its next trial tries the wait, if callers
     /// were back soon enough for one.
     async fn queue_after_a_trial(
         back_after: Duration,
@@ -2708,7 +2727,7 @@ mod tests {
             queued.push(enqueue_unkeyed(&queue, &table, 1).await);
         }
         let now = tokio::time::Instant::now();
-        queue.written(4, 20 * MS, Duration::ZERO);
+        queue.written(4, 20 * MS);
         assert_eq!(
             queue.fill_deadline(),
             Some(now + 4 * MS),
@@ -2747,7 +2766,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_single_caller_is_never_kept_waiting() {
         let (queue, _table) = queue_after_a_trial(MS, 20 * MS).await;
-        queue.written(1, 20 * MS, Duration::ZERO);
+        queue.written(1, 20 * MS);
         assert_eq!(queue.fill_deadline(), None);
         assert!(matches!(queue.try_take_turn(), Some(FreeTurn::Idle(_))));
     }
@@ -2757,7 +2776,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_append_queues_while_the_last_writes_callers_are_due_back() {
         let (queue, _table) = queue_after_a_trial(MS, 20 * MS).await;
-        queue.written(8, 20 * MS, Duration::ZERO);
+        queue.written(8, 20 * MS);
         assert!(
             matches!(queue.try_take_turn(), Some(FreeTurn::Behind(_))),
             "the first caller back waits for the others"
@@ -2823,11 +2842,11 @@ mod tests {
         ] {
             let (queue, _table) = queue_after_a_trial(back_after, took).await;
             let now = tokio::time::Instant::now();
-            queue.written(2, took, Duration::ZERO);
+            queue.written(2, took);
             assert_eq!(queue.fill_deadline(), wait.map(|wait| now + wait), "{why}");
         }
         let (queue, _table) = queue_after_a_trial(MS, 20 * MS).await;
-        queue.written(2, 20 * MS, Duration::ZERO);
+        queue.written(2, 20 * MS);
         queue.write_failed();
         assert_eq!(
             queue.fill_deadline(),
@@ -2888,7 +2907,7 @@ mod tests {
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
         for write in 1..=48 {
-            queue.written(8, 20 * MS, Duration::ZERO);
+            queue.written(8, 20 * MS);
             assert_eq!(
                 queue.fill_deadline(),
                 None,
@@ -2914,7 +2933,7 @@ mod tests {
         for _ in 0..3 {
             queued.push(enqueue_unkeyed(&queue, &table, 8_192).await);
         }
-        queue.written(4, 20 * MS, Duration::ZERO);
+        queue.written(4, 20 * MS);
         assert!(queue.fill_deadline().is_some(), "24,576 rows queued");
         queued.push(enqueue_unkeyed(&queue, &table, 8_192).await);
         assert_eq!(
@@ -2932,7 +2951,7 @@ mod tests {
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
         for write in 1..=48 {
-            queue.written(4, 20 * MS, Duration::ZERO);
+            queue.written(4, 20 * MS);
             assert_eq!(
                 queue.fill_deadline(),
                 None,
@@ -2945,56 +2964,84 @@ mod tests {
         }
     }
 
-    /// Write `trials` trials of writes that take 20 ms and whose callers are
-    /// back 2 ms later, in which an append queues for `queued_waiting` in a
-    /// trial that waits and for `queued_plain` in one that does not. Returns
-    /// the way each trial wrote, `W` with the wait and `P` without.
-    async fn ways_of_trials(
-        trials: usize,
-        queued_plain: Duration,
-        queued_waiting: Duration,
+    /// Write `writes` writes of two appends that take 20 ms and whose callers
+    /// are back 2 ms later. A write returns `cycle_plain` after the one before
+    /// it in a trial without the wait and `cycle_waiting` in a trial with it,
+    /// so a trial takes half of that for each append it stores. Returns the
+    /// way of each run of writes, `W` with the wait and `P` without, and how
+    /// many writes the run had.
+    async fn ways_of_writes(
+        writes: usize,
+        cycle_plain: Duration,
+        cycle_waiting: Duration,
     ) -> String {
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
-        let mut ways = String::new();
-        for _ in 0..trials {
+        let mut runs: Vec<(char, usize)> = Vec::new();
+        for _ in 0..writes {
             let waits = queue.waits();
-            ways.push(if waits { 'W' } else { 'P' });
-            let queued = if waits { queued_waiting } else { queued_plain };
-            write_a_trial(&queue, &table, 20 * MS, queued, 2 * MS).await;
+            let way = if waits { 'W' } else { 'P' };
+            match runs.last_mut() {
+                Some((last, count)) if *last == way => *count += 1,
+                _ => runs.push((way, 1)),
+            }
+            let cycle = if waits { cycle_waiting } else { cycle_plain };
+            write_then_callers_back(&queue, &table, 20 * MS, cycle, 2 * MS).await;
         }
-        ways
+        runs.iter()
+            .map(|(way, count)| format!("{way}{count}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
-    /// The wait is kept while appends are answered sooner with it. They take
-    /// 40 ms from queueing to answer without it and 20 ms with it: after its
-    /// first trial the queue tries the wait and keeps it, and it tries writing
-    /// without it again after one trial, then two, then four.
+    /// The wait is kept while more appends are stored with it. A trial takes
+    /// 20 ms for each append without it and 10 ms with it: after its first
+    /// trial the queue tries the wait and keeps it. A trial without the wait
+    /// is then clearly behind, so it ends after its fifth write, and the wait
+    /// is held for four times as many trials each time: 4, 16, then 64.
     #[tokio::test(start_paused = true)]
-    async fn the_wait_is_kept_while_appends_are_answered_sooner_with_it() {
+    async fn the_wait_is_kept_while_more_appends_are_stored_with_it() {
         assert_eq!(
-            ways_of_trials(13, 20 * MS, Duration::ZERO).await,
-            "PWWPWWPWWWWPW"
+            ways_of_writes(1500, 40 * MS, 20 * MS).await,
+            "P16 W32 P5 W64 P5 W256 P5 W1024 P5 W88"
         );
     }
 
-    /// The wait is dropped when appends are answered no sooner with it, and
-    /// tried again after two trials, then four, then eight.
+    /// The wait is dropped when no more appends are stored with it, and tried
+    /// again after two trials, then four, then eight.
     #[tokio::test(start_paused = true)]
-    async fn the_wait_is_dropped_when_appends_are_answered_no_sooner_with_it() {
+    async fn the_wait_is_dropped_when_no_more_appends_are_stored_with_it() {
         assert_eq!(
-            ways_of_trials(19, 20 * MS, 20 * MS).await,
-            "PWPPWPPPPWPPPPPPPPW"
+            ways_of_writes(304, 40 * MS, 40 * MS).await,
+            "P16 W16 P32 W16 P64 W16 P128 W16"
         );
-        // Sooner by less than one part in twenty is not sooner.
+        // Less time for each append by less than one part in twenty is not less.
         assert_eq!(
-            ways_of_trials(5, 20 * MS, Duration::from_micros(18_100)).await,
-            "PWPPW"
+            ways_of_writes(80, 40 * MS, Duration::from_micros(38_200)).await,
+            "P16 W16 P32 W16"
         );
         assert_eq!(
-            ways_of_trials(5, 20 * MS, 18 * MS).await,
-            "PWWPW",
-            "38 ms against 40 ms is one part in twenty"
+            ways_of_writes(144, 40 * MS, 38 * MS).await,
+            "P16 W32 P16 W32 P16 W32",
+            "19 ms against 20 ms for each append is one part in twenty: the wait is kept, \
+             and a trial without it, not clearly behind, runs all its writes"
+        );
+    }
+
+    /// A trial of the wait that stores clearly fewer appends ends after its
+    /// fifth write, and the wait is tried again after four trials, then
+    /// sixteen, then sixty-four: 24 ms for each append with it against 20 ms.
+    #[tokio::test(start_paused = true)]
+    async fn a_trial_of_the_wait_that_is_clearly_behind_ends_early() {
+        assert_eq!(
+            ways_of_writes(1380, 40 * MS, 48 * MS).await,
+            "P16 W5 P64 W5 P256 W5 P1024 W5"
+        );
+        // Behind by less than one part in ten of its own time is not clearly
+        // behind: the trial runs all its writes, and the hold only doubles.
+        assert_eq!(
+            ways_of_writes(80, 40 * MS, 44 * MS).await,
+            "P16 W16 P32 W16"
         );
     }
 
@@ -3022,7 +3069,7 @@ mod tests {
                         Some(FreeTurn::Idle(turn)) => {
                             tokio::time::sleep(write_takes).await;
                             writes.lock().push(1);
-                            queue.written(1, write_takes, Duration::ZERO);
+                            queue.written(1, write_takes);
                             drop(turn);
                         }
                         turn => {
@@ -3036,7 +3083,7 @@ mod tests {
                                         tokio::time::sleep(write_takes).await;
                                         let appends = group.members.len();
                                         writes.lock().push(appends);
-                                        queue.written(appends, write_takes, group.queued);
+                                        queue.written(appends, write_takes);
                                         group.completion.complete(&Ok(()));
                                         drop(turn);
                                     });

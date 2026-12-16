@@ -3675,7 +3675,7 @@ impl DataFusion {
                 // An append that queued behind this one is written with this
                 // caller's next one, if it is back in time.
                 if result.is_ok() {
-                    queue.written(1, started.elapsed(), std::time::Duration::ZERO);
+                    queue.written(1, started.elapsed());
                 } else {
                     queue.write_failed();
                 }
@@ -3755,7 +3755,6 @@ impl DataFusion {
             rows,
             members,
             rebind_guards,
-            queued,
             completion,
         } = group;
         tokio::spawn(async move {
@@ -3803,7 +3802,7 @@ impl DataFusion {
             );
             // Before the members are told: their next appends find the wait.
             if result.is_ok() {
-                queue.written(appends, started.elapsed(), queued);
+                queue.written(appends, started.elapsed());
             } else {
                 queue.write_failed();
             }
