@@ -152,6 +152,25 @@ pub(crate) fn registers_from_acceleration(
             .is_some_and(SinkConnector::has_known_schema)
 }
 
+/// What the connector a dataset of `spec` loads with stores ([`SinkConnector::stores`]): the
+/// signal of `from: otlp:<signal>`, or metrics for a `sink` that sets the deprecated
+/// `otlp_metrics: all`. A table is built only once its connector has loaded, and the connector
+/// decides what it stores from these same settings, so this is what a table built for `spec`
+/// stores.
+pub(crate) fn stores_of(spec: &DatasetSpec) -> Option<LoadedStore> {
+    match crate::otlp_datasets::signal_of_from(&spec.from) {
+        Some(signal) => signal.ok().map(|signal| LoadedStore {
+            signal,
+            kind: StoreKind::Otlp,
+        }),
+        None => (spec.source() == SINK_DATACONNECTOR && sets_deprecated_metrics_param(spec))
+            .then_some(LoadedStore {
+                signal: OtlpSignal::Metrics,
+                kind: StoreKind::DeprecatedSink,
+            }),
+    }
+}
+
 /// Whether a `sink` dataset sets the deprecated `otlp_metrics: all`, which `from: otlp:metrics`
 /// replaces.
 fn sets_deprecated_metrics_param(spec: &DatasetSpec) -> bool {
@@ -268,10 +287,9 @@ impl DataConnectorFactory for SinkConnectorFactory {
             // Reading the checkpoint needs the accelerator engine registry and the secrets, so
             // the spec is rebound to the runtime handles from the connector context; without a
             // context (connector unit tests) there is no accelerator to inherit from.
-            let mut stores_metrics = false;
             if let ConnectorComponent::Dataset(spec) = &params.component {
                 let sets_retired_logs_param = spec.params.contains_key(RETIRED_LOGS_PARAM);
-                stores_metrics = sets_deprecated_metrics_param(spec);
+                let stores_metrics = sets_deprecated_metrics_param(spec);
                 let refusal = if stores_metrics {
                     // The released `otlp_metrics: all` keeps storing metrics, with a warning,
                     // unless the dataset cannot keep them, as `from: otlp:metrics` could not.
@@ -312,11 +330,8 @@ impl DataConnectorFactory for SinkConnectorFactory {
                 Some(schema) => SinkConnector::with_known_schema(schema),
                 None => SinkConnector::new(placeholder_schema()),
             };
-            if stores_metrics {
-                connector = connector.storing(LoadedStore {
-                    signal: OtlpSignal::Metrics,
-                    kind: StoreKind::DeprecatedSink,
-                });
+            if let ConnectorComponent::Dataset(spec) = &params.component {
+                connector = connector.storing(stores_of(spec));
             }
 
             Ok(Arc::new(connector) as Arc<dyn DataConnector>)
@@ -483,6 +498,62 @@ mod tests {
             Field::new("time_unix_nano", DataType::UInt64, true),
             Field::new("value", DataType::Float64, true),
         ]))
+    }
+
+    /// A table records what it stores from its definition ([`stores_of`]), which must be what
+    /// the connector loaded for that definition stores: the signal `from: otlp:<signal>` names,
+    /// metrics for a `sink` with the deprecated `otlp_metrics: all`, and nothing otherwise.
+    #[test]
+    fn a_definition_stores_what_its_connector_stores() {
+        let otlp = |signal: OtlpSignal| {
+            let spec = DatasetSpec::new(
+                format!("otlp:{}", signal.name()),
+                datafusion::common::TableReference::bare("d"),
+            );
+            (
+                spec,
+                Some(LoadedStore {
+                    signal,
+                    kind: StoreKind::Otlp,
+                }),
+            )
+        };
+        let mut metrics_sink =
+            DatasetSpec::new("sink", datafusion::common::TableReference::bare("d"));
+        metrics_sink.params.insert(
+            crate::opentelemetry_store::OTLP_METRICS_PARAM.to_string(),
+            "all".to_string(),
+        );
+        let cases = [
+            otlp(OtlpSignal::Logs),
+            otlp(OtlpSignal::Metrics),
+            otlp(OtlpSignal::Traces),
+            (
+                metrics_sink,
+                Some(LoadedStore {
+                    signal: OtlpSignal::Metrics,
+                    kind: StoreKind::DeprecatedSink,
+                }),
+            ),
+            (
+                DatasetSpec::new("sink", datafusion::common::TableReference::bare("d")),
+                None,
+            ),
+            (
+                DatasetSpec::new("otlp:spans", datafusion::common::TableReference::bare("d")),
+                None,
+            ),
+            (
+                DatasetSpec::new(
+                    "file:otlp.parquet",
+                    datafusion::common::TableReference::bare("d"),
+                ),
+                None,
+            ),
+        ];
+        for (spec, expected) in cases {
+            assert_eq!(stores_of(&spec), expected, "{}", spec.from);
+        }
     }
 
     #[test]

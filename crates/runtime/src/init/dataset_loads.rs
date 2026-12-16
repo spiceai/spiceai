@@ -61,6 +61,9 @@ pub(crate) struct DatasetLoads {
     before_startup: parking_lot::Mutex<Option<HashSet<ResolvedTableReference>>>,
     /// Datasets whose configuration was refused ([`DatasetLoads::refuse`]).
     refused: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+    /// The spicepod names of the datasets whose definition was rejected before any load
+    /// ([`DatasetLoads::reject_definitions`]).
+    rejected: parking_lot::Mutex<HashSet<String>>,
 }
 
 impl Default for DatasetLoads {
@@ -69,6 +72,7 @@ impl Default for DatasetLoads {
             loads: parking_lot::Mutex::new(HashMap::new()),
             before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
             refused: parking_lot::Mutex::new(HashSet::new()),
+            rejected: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 }
@@ -159,6 +163,29 @@ impl DatasetLoads {
         self.refused
             .lock()
             .contains(&resolve_table_reference(name.clone()))
+    }
+
+    /// Whether `name` was refused and no load of it is running, so nothing will register a
+    /// table for it until its configuration changes. A refusal while a load runs is not
+    /// trusted: it may come from the configuration that load replaces (a deferred dataset
+    /// whose first query fails after an edit), and the load decides the configuration's
+    /// outcome itself.
+    pub(crate) fn refuses(&self, name: &TableReference) -> bool {
+        !self.is_active(name) && self.is_refused(name)
+    }
+
+    /// Records `names`, the spicepod names of the datasets the app being applied defines but
+    /// that are rejected before any load (an invalid setting, a name the runtime does not
+    /// take), in place of the previous app's. Such a definition never loads, whatever an
+    /// earlier definition's load does, until the spicepod changes it.
+    pub(crate) fn reject_definitions(&self, names: HashSet<String>) {
+        *self.rejected.lock() = names;
+    }
+
+    /// Whether the dataset the spicepod names `name` has a definition that was rejected
+    /// before any load ([`Self::reject_definitions`]).
+    pub(crate) fn rejects(&self, name: &str) -> bool {
+        self.rejected.lock().contains(name)
     }
 
     /// Whether a load has already been queued, including one still retrying.
@@ -277,6 +304,48 @@ mod tests {
             !loads.is_refused(&spans),
             "another attempt to load the dataset clears the refusal"
         );
+    }
+
+    /// A refusal is trusted only once no load of the dataset runs: one recorded while a load
+    /// runs may come from the configuration that load replaces, and that load decides.
+    #[test]
+    fn a_refusal_is_trusted_only_while_no_load_runs() {
+        let loads = Arc::new(DatasetLoads::default());
+        let spans = name("spans");
+        let load = loads.begin(&spans);
+        loads.refuse(&spans);
+        assert!(loads.is_refused(&spans));
+        assert!(
+            !loads.refuses(&spans),
+            "a refusal recorded while a load runs is not trusted"
+        );
+        drop(load);
+        assert!(
+            loads.refuses(&spans),
+            "once no load runs, the refusal stands"
+        );
+        assert!(!loads.refuses(&name("logs")));
+    }
+
+    /// A rejected definition is named as the spicepod names it, so one whose name is not a
+    /// dataset name is rejected too, and each app's rejections replace the previous app's.
+    #[test]
+    fn an_app_s_rejected_definitions_replace_the_previous_app_s() {
+        let loads = DatasetLoads::default();
+        assert!(!loads.rejects("spans"), "nothing is rejected at first");
+        loads.reject_definitions(HashSet::from([
+            "spans".to_string(),
+            "spice.public.qualified".to_string(),
+        ]));
+        assert!(loads.rejects("spans"));
+        assert!(loads.rejects("spice.public.qualified"));
+        assert!(!loads.rejects("logs"));
+        loads.reject_definitions(HashSet::from(["logs".to_string()]));
+        assert!(
+            !loads.rejects("spans"),
+            "a definition the next app accepts is no longer rejected"
+        );
+        assert!(loads.rejects("logs"));
     }
 
     #[tokio::test]

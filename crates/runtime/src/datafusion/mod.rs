@@ -3378,6 +3378,19 @@ impl DataFusion {
         table_reference: TableReference,
         schema: SchemaRef,
     ) -> Result<()> {
+        self.ensure_sink_dataset_storing(table_reference, schema, None)
+            .await
+    }
+
+    /// [`Self::ensure_sink_dataset`] for a write of `signal`'s records: a parked sink that
+    /// does not store `signal` is refused as [`Error::TableReplaced`] and stays parked, so
+    /// the schema of a write it would refuse never becomes its own.
+    pub(crate) async fn ensure_sink_dataset_storing(
+        &self,
+        table_reference: TableReference,
+        schema: SchemaRef,
+        signal: Option<crate::otlp_datasets::OtlpSignal>,
+    ) -> Result<()> {
         let resolved = resolve_table_reference(table_reference.clone());
         if !self
             .pending_sink_tables
@@ -3390,7 +3403,7 @@ impl DataFusion {
         }
         let permit = self.generation_lock(&table_reference).await?;
         let _permit = self
-            .ensure_sink_dataset_with_generation(table_reference, schema, permit)
+            .ensure_sink_dataset_with_generation(table_reference, schema, permit, signal)
             .await?;
         Ok(())
     }
@@ -3415,11 +3428,14 @@ impl DataFusion {
         slot.as_ref().map(|pending| pending.stores)
     }
 
+    /// With `signal`, a parked sink that does not store it is refused before anything is
+    /// registered ([`Self::ensure_sink_dataset_storing`]).
     async fn ensure_sink_dataset_with_generation(
         &self,
         table_reference: TableReference,
         schema: SchemaRef,
         permit: GenerationPermit,
+        signal: Option<crate::otlp_datasets::OtlpSignal>,
     ) -> Result<GenerationPermit> {
         let resolved = resolve_table_reference(table_reference);
         // Generation ownership precedes entry ownership. Release both registry
@@ -3445,6 +3461,15 @@ impl DataFusion {
                 pending_registration.stores,
             )
         };
+        // Under the generation permit, so the registration read here is the one registered.
+        if let Some(signal) = signal {
+            ensure!(
+                stores.is_some_and(|store| store.signal == signal),
+                TableReplacedSnafu {
+                    table_name: dataset.name.to_string(),
+                }
+            );
+        }
 
         let sink_connector =
             Arc::new(SinkConnector::new(schema).storing(stores)) as Arc<dyn DataConnector>;
@@ -3520,20 +3545,33 @@ impl DataFusion {
         table_reference: &TableReference,
         data_update: DataUpdate,
     ) -> Result<()> {
-        self.write_data_into(table_reference, data_update, |_| true)
+        self.write_data_checked(table_reference, data_update, None)
             .await
     }
 
-    /// [`Self::write_data`], refused as [`Error::TableReplaced`] unless `accepts` the table
-    /// provider the rows would be inserted into. It is checked on that provider, under the
-    /// hold that keeps a schema evolution from swapping it, so a caller that chose the
-    /// table for what its provider was never writes into a replacement that is something
-    /// else.
-    pub(crate) async fn write_data_into(
+    /// [`Self::write_data`] of `signal`'s records, refused as [`Error::TableReplaced`] unless
+    /// the table the rows would go into stores `signal` ([`connector_store`]). A caller that
+    /// chose the table because it stored the signal then never writes into a replacement that
+    /// stores another signal, or none: the table is checked under the hold that keeps a schema
+    /// evolution from swapping it, and a parked sink before it is registered.
+    ///
+    /// [`connector_store`]: crate::otlp_datasets::connector_store
+    pub(crate) async fn write_data_storing(
         &self,
         table_reference: &TableReference,
         data_update: DataUpdate,
-        accepts: impl FnOnce(&Arc<dyn TableProvider>) -> bool + Send,
+        signal: crate::otlp_datasets::OtlpSignal,
+    ) -> Result<()> {
+        self.write_data_checked(table_reference, data_update, Some(signal))
+            .await
+    }
+
+    /// [`Self::write_data`], or with `signal` [`Self::write_data_storing`].
+    async fn write_data_checked(
+        &self,
+        table_reference: &TableReference,
+        data_update: DataUpdate,
+        signal: Option<crate::otlp_datasets::OtlpSignal>,
     ) -> Result<()> {
         if !self.is_writable(table_reference) && !self.is_path_catalog_writable(table_reference) {
             TableNotWritableSnafu {
@@ -3542,8 +3580,12 @@ impl DataFusion {
             .fail()?;
         }
 
-        self.ensure_sink_dataset(table_reference.clone(), Arc::clone(&data_update.schema))
-            .await?;
+        self.ensure_sink_dataset_storing(
+            table_reference.clone(),
+            Arc::clone(&data_update.schema),
+            signal,
+        )
+        .await?;
 
         // Hold the lock (shared) from the provider lookup until the insert finishes. A write
         // that completes through a provider being replaced by a schema evolution succeeds,
@@ -3552,12 +3594,15 @@ impl DataFusion {
         let rebind_guard = rebind_lock.read_owned().await;
 
         let table_provider = self.get_table_provider(table_reference).await?;
-        ensure!(
-            accepts(&table_provider),
-            TableReplacedSnafu {
-                table_name: table_reference.to_string(),
-            }
-        );
+        if let Some(signal) = signal {
+            ensure!(
+                crate::otlp_datasets::connector_store(&table_provider)
+                    .is_some_and(|store| store.signal == signal),
+                TableReplacedSnafu {
+                    table_name: table_reference.to_string(),
+                }
+            );
+        }
 
         let DataUpdate {
             schema: update_schema,
@@ -5463,6 +5508,11 @@ impl DataFusion {
         if runtime_acceleration::acceleration::is_sink_connector(dataset.source()) {
             accelerated_table_builder.source_reads_no_rows();
         }
+        // Recorded on the table, so what it stores is known whatever state its federated
+        // source is in, such as deferred on a schema change (`crate::otlp_datasets::connector_store`).
+        if let Some(store) = crate::dataconnector::sink::stores_of(dataset) {
+            accelerated_table_builder.source_contract(Arc::new(store));
+        }
         match select_accelerated_write_mode(
             dataset.source(),
             dataset.access().allows_write(),
@@ -6414,6 +6464,7 @@ impl DataFusion {
                         dataset.name.clone(),
                         checkpoint_schema,
                         permit,
+                        None,
                     )
                     .await?;
                 self.get_table_provider(&dataset.name).await?
@@ -10245,11 +10296,11 @@ mod tests {
         assert!(!buffer.push(&streaming_broadcast_test_batch(1000)));
     }
 
-    /// A caller that chose a table for what its provider is (an OpenTelemetry store of one
-    /// signal) must not have its rows inserted into a provider that replaced it since: the
-    /// check runs on the provider the rows would go to.
+    /// A write of one OpenTelemetry signal's records goes only into a table shown to store
+    /// that signal: one that is not (a replacement storing another signal or none) is
+    /// refused before any row is inserted, while a write that names no signal is not checked.
     #[tokio::test]
-    async fn a_write_into_a_replaced_table_is_refused_before_any_row_is_inserted() {
+    async fn a_write_of_a_signal_into_a_table_that_does_not_store_it_inserts_no_row() {
         let runtime = RuntimeBuilder::new().build().await;
         let df = DataFusion::builder(
             status::RuntimeStatus::new(),
@@ -10259,25 +10310,17 @@ mod tests {
         .build();
         let table = TableReference::full(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA, "stored");
         let schema = streaming_broadcast_test_batch(1).schema();
-        let mem_table = || -> Arc<dyn TableProvider> {
-            Arc::new(
-                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
-                    .expect("mem table should be created"),
-            )
-        };
-        let chosen = mem_table();
         df.ctx
-            .register_table(table.clone(), Arc::clone(&chosen))
+            .register_table(
+                table.clone(),
+                Arc::new(
+                    MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                        .expect("mem table should be created"),
+                ),
+            )
             .expect("table should be registered");
         df.mark_dataset_writable(&table)
             .expect("table should be marked writable");
-        let replacement = mem_table();
-        df.ctx
-            .deregister_table(table.clone())
-            .expect("table should be deregistered");
-        df.ctx
-            .register_table(table.clone(), Arc::clone(&replacement))
-            .expect("replacement should be registered");
         let update = |value| DataUpdate {
             schema: Arc::clone(&schema),
             data: vec![streaming_broadcast_test_batch(value)],
@@ -10298,21 +10341,68 @@ mod tests {
                 .value(0)
         };
 
-        let refused = df
-            .write_data_into(&table, update(1), |provider| Arc::ptr_eq(provider, &chosen))
-            .await;
-        assert!(
-            matches!(refused, Err(Error::TableReplaced { ref table_name }) if table_name == "spice.public.stored"),
-            "a write into a provider the caller did not choose must be refused, got {refused:?}"
-        );
+        for signal in crate::otlp_datasets::OtlpSignal::ALL {
+            let refused = df.write_data_storing(&table, update(1), signal).await;
+            assert!(
+                matches!(refused, Err(Error::TableReplaced { ref table_name }) if table_name == "spice.public.stored"),
+                "a {signal:?} write into a table that stores no signal must be refused, got {refused:?}"
+            );
+        }
         assert_eq!(count().await, 0, "a refused write inserts no row");
 
-        df.write_data_into(&table, update(2), |provider| {
-            Arc::ptr_eq(provider, &replacement)
-        })
-        .await
-        .expect("a write into the provider the caller chose succeeds");
-        assert_eq!(count().await, 1, "an accepted write inserts its row");
+        df.write_data(&table, update(2))
+            .await
+            .expect("a write that names no signal is not checked");
+        assert_eq!(count().await, 1);
+    }
+
+    /// A parked `sink` takes the schema of its first write. A write of a signal it does not
+    /// store is refused before it registers the sink, so the sink stays parked for the write
+    /// it does take, instead of keeping the refused write's columns.
+    #[tokio::test]
+    async fn a_parked_sink_is_not_registered_by_a_write_of_a_signal_it_does_not_store() {
+        let runtime = Arc::new(RuntimeBuilder::new().build().await);
+        let df = DataFusion::builder(
+            status::RuntimeStatus::new(),
+            runtime.accelerator_engine_registry(),
+            Handle::current(),
+        )
+        .build();
+        let spec = spicepod::component::dataset::Dataset::new("sink", "parked");
+        let app = app::AppBuilder::new("parked_sink")
+            .with_dataset(spec.clone())
+            .build();
+        let dataset = crate::component::dataset::builder::DatasetBuilder::try_from(spec)
+            .expect("valid dataset builder")
+            .with_app(Arc::new(app))
+            .with_runtime(Arc::clone(&runtime))
+            .build()
+            .expect("valid runtime dataset");
+        let table = dataset.name.clone();
+        df.pending_sink_tables.write().await.insert(
+            table.clone(),
+            Arc::new(Mutex::new(Some(PendingSinkRegistration {
+                dataset: Arc::new(dataset),
+                secrets: runtime.secrets(),
+                stores: None,
+            }))),
+        );
+        let schema = streaming_broadcast_test_batch(1).schema();
+
+        for signal in crate::otlp_datasets::OtlpSignal::ALL {
+            let refused = df
+                .ensure_sink_dataset_storing(table.clone(), Arc::clone(&schema), Some(signal))
+                .await;
+            assert!(
+                matches!(refused, Err(Error::TableReplaced { ref table_name }) if table_name == "parked"),
+                "a {signal:?} write must not register a sink that stores no signal, got {refused:?}"
+            );
+            assert_eq!(
+                df.parked_sink_store(&table).await,
+                Some(None),
+                "the sink stays parked after a refused {signal:?} write"
+            );
+        }
     }
 
     #[tokio::test]

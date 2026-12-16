@@ -914,9 +914,9 @@ impl StoreTarget {
 ///
 /// A dataset whose configuration was refused, by its connector ([`otlp_store_columns`], and
 /// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) or by
-/// its load ([`Runtime::refuses`]), never loads until the spicepod changes, and its load
-/// error explains why, so it is not waited for: that would hold back every export of its
-/// signal ([`readiness`]).
+/// the runtime ([`Runtime::refuses`]: rejected before any load, or refused by a load that is
+/// no longer running), never loads until the spicepod changes, and its error explains why, so
+/// it is not waited for: that would hold back every export of its signal ([`readiness`]).
 pub(crate) async fn store_targets(
     runtime: Option<&Weak<Runtime>>,
     signal: OtlpSignal,
@@ -973,7 +973,7 @@ pub(crate) async fn store_targets(
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
             continue;
         }
-        if runtime.refuses(&table) {
+        if runtime.refuses(&dataset.name) {
             continue;
         }
         // No table that stores the signal serves it yet: it is loading, or a table its
@@ -1010,22 +1010,16 @@ async fn live_store(
     }
 }
 
-/// The signal `provider` stores, read from the connector its acceleration reads from, under
-/// the layers its columns add (full-text search, embeddings).
+/// The signal `provider` stores: what the connector of the definition its acceleration was
+/// built for stores ([`crate::dataconnector::sink::stores_of`]), recorded on that acceleration
+/// when it was built, under the layers its columns add (full-text search).
 ///
-/// `None` for a table that is not accelerated, since every store is, and for one whose
-/// connector is not one that stores a signal or has not resolved: such a table is not shown
-/// to store the signal, so no export is stored in it.
+/// `None` for a table that is not accelerated, since every store is, and for one built for a
+/// definition whose connector stores no signal: such a table is not shown to store the signal,
+/// so no export is stored in it.
 pub(crate) fn connector_store(provider: &Arc<dyn TableProvider>) -> Option<LoadedStore> {
     crate::datafusion::accelerated_table_of(provider, |accelerated| {
-        accelerated
-            .get_federated_table_ref()
-            .try_table_provider_sync_ref()
-            .and_then(|source| {
-                spice_table::peel_to(source, spice_table::LayerWalk::Source)
-                    .downcast_ref::<crate::dataconnector::sink::SinkConnector>()
-                    .and_then(crate::dataconnector::sink::SinkConnector::stores)
-            })
+        accelerated.source_contract::<LoadedStore>().copied()
     })
     .flatten()
 }
@@ -1175,19 +1169,16 @@ impl SignalStore {
             // still store the signal when the rows are inserted: an edit that replaced it with
             // one that stores another since the export was routed refuses the write, and the
             // retry is routed by what the dataset stores now.
-            let signal = self.signal;
             let written = match df.as_ref() {
                 Some(df) => df
-                    .write_data_into(
+                    .write_data_storing(
                         table,
                         runtime_query_engine::query_engine::DataUpdate {
                             schema: target.schema(),
                             data: projected,
                             update_type: UpdateType::Append,
                         },
-                        |provider| {
-                            connector_store(provider).is_some_and(|store| store.signal == signal)
-                        },
+                        self.signal,
                     )
                     .await
                     .map_err(|e| e.to_string()),

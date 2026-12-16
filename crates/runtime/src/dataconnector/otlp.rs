@@ -163,6 +163,11 @@ mod tests {
                 }),
                 "{from}"
             );
+            assert_eq!(
+                crate::dataconnector::sink::stores_of(&spec(&from, Some(cayenne()), &[])),
+                connector.stores(),
+                "a table built for {from} records what its connector stores"
+            );
         }
     }
 

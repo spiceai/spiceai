@@ -432,7 +432,11 @@ impl Service {
                 // which instance that is.
                 if let Some(df) = df.as_ref()
                     && df
-                        .ensure_sink_dataset(table.clone(), batch.schema())
+                        .ensure_sink_dataset_storing(
+                            table.clone(),
+                            batch.schema(),
+                            Some(OtlpSignal::Metrics),
+                        )
                         .await
                         .is_ok()
                     && let Some(writer) =
@@ -453,11 +457,29 @@ impl Service {
                     }
                     continue;
                 }
-                if let Err(e) = self
-                    .datafusion
-                    .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
-                    .await
-                {
+                // The table must still store metrics when the rows are inserted: an edit that
+                // replaced it with one that stores something else since the export was routed
+                // refuses the write, and the retry is routed by what the dataset stores now.
+                let written = match df.as_ref() {
+                    Some(df) => df
+                        .write_data_storing(
+                            table,
+                            runtime_query_engine::query_engine::DataUpdate {
+                                schema: batch.schema(),
+                                data: vec![batch],
+                                update_type: UpdateType::Append,
+                            },
+                            OtlpSignal::Metrics,
+                        )
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => self
+                        .datafusion
+                        .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
+                        .await
+                        .map_err(|e| e.to_string()),
+                };
+                if let Err(e) = written {
                     tracing::warn!(
                         "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
                         This export falls back to per-metric datasets, so metrics without a writable \

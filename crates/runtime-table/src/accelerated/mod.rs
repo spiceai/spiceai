@@ -444,6 +444,9 @@ pub struct AcceleratedTable {
     last_updated_at: Arc<AtomicI64>,
     /// Sender for batched cache writes. Only used in caching refresh mode.
     batch_write_tx: Option<caching::CacheWriteSender>,
+    /// What the connector this table was built from holds, as the runtime describes it
+    /// ([`Builder::source_contract`]).
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     cluster_role: Option<ClusterRole>,
     /// Schema exposed to user-facing query planning when it differs from the
     /// underlying accelerator's storage schema. Currently set only in caching
@@ -871,6 +874,7 @@ pub struct Builder {
     node_local: bool,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
@@ -944,7 +948,17 @@ impl Builder {
             node_local: false,
             append_grouping: None,
             concurrent_direct_writes: false,
+            source_contract: None,
         }
+    }
+
+    /// Records what the connector the table is built from holds, in the runtime's own
+    /// terms, for the runtime to read back from the table ([`AcceleratedTable::source_contract`]).
+    /// It belongs to the table, so it holds whatever state the table's federated source is
+    /// in, including one a schema change left unresolved.
+    pub fn source_contract(&mut self, contract: Arc<dyn std::any::Any + Send + Sync>) -> &mut Self {
+        self.source_contract = Some(contract);
+        self
     }
 
     /// Override the schema reported by the resulting [`AcceleratedTable`] to
@@ -2015,6 +2029,7 @@ impl Builder {
             node_local: self.node_local,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
+            source_contract: self.source_contract,
         };
         if let Some(prepared_child) = prepared_child {
             let rows = prepared_child.publish().map_err(|source| {
@@ -2343,6 +2358,13 @@ impl AcceleratedTable {
     #[must_use]
     pub fn get_federated_table_ref(&self) -> &Arc<FederatedTable> {
         &self.federated
+    }
+
+    /// What the connector this table was built from holds ([`Builder::source_contract`]), when
+    /// the runtime recorded one of type `T`.
+    #[must_use]
+    pub fn source_contract<T: 'static>(&self) -> Option<&T> {
+        self.source_contract.as_deref()?.downcast_ref()
     }
 
     /// How a scan of this table must be served, given how far the initial

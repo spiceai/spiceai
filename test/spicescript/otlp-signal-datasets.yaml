@@ -20,14 +20,17 @@ description: >
   primary key names a column the dataset does not keep, and when the
   acceleration refuses their configuration: an unknown time column, full-text
   search without a primary key, an index on a list column. Those are not
-  stores, so the datasets that loaded keep storing every export, and one whose
-  `columns:` gained a column its table does not take keeps storing in the
-  columns it has. A store that fails in the acceleration for another reason
+  stores, nor is a dataset whose name no dataset can take, so the datasets
+  that loaded keep storing every export, and one whose `columns:` gained a
+  column its table does not take keeps storing in the columns it has, also
+  when its writes stay in the acceleration (`write_mode: acceleration`). A store that fails in the acceleration for another reason
   holds its signal's exports back, refused as retryable, until it loads. An
   edit the connector refuses keeps the dataset's table serving, and storing
   the signal it stored, even when the edit names another one, which does not
   wait for it. A deprecated metrics store whose table its first export
-  created stores the next export too.
+  created stores the next export too. An edit that makes a dataset invalid
+  while the load of the definition it replaces still retries stops that load,
+  so the invalid definition holds back no export.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -52,6 +55,13 @@ spicepod:
       time_format: timestamptz
       columns: [{ name: span_name }, { name: timestamp }, { name: duration_ns }, { name: trace_id }]
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    # Its writes stay in the acceleration, so its table keeps the source the load
+    # resolved, which a restart that adds a column the table does not take leaves
+    # unresolved.
+    - &spans_kept
+      <<: *spans
+      name: otel_spans_kept
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, write_mode: acceleration }
     - &metrics
       from: otlp:metrics
       name: otel_metrics
@@ -171,6 +181,7 @@ steps:
             # under the default `on_schema_change: block`: it keeps its columns and
             # stores the next export in them.
             - { <<: *spans, columns: [{ name: span_name }, { name: timestamp }, { name: duration_ns }, { name: trace_id }, { name: span_kind }] }
+            - { <<: *spans_kept, columns: [{ name: span_name }, { name: timestamp }, { name: duration_ns }, { name: trace_id }, { name: span_kind }] }
             - *metrics
             - *legacy
             - { from: 'otlp:spans', name: bad_signal, access: read_write, acceleration: { enabled: true, engine: cayenne } }
@@ -190,6 +201,8 @@ steps:
             - { from: 'otlp:traces', name: traces_bad_time, access: read_write, time_column: start_time, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             - { from: 'otlp:traces', name: traces_search_no_key, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: timestamp }, { name: span_name, full_text_search: { enabled: true } }], acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             - { from: 'otlp:metrics', name: metrics_list_index, access: read_write, time_column: time_unix_nano, time_format: unix_nanos, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)', indexes: { explicit_bounds: enabled } } }
+            # Its name is not one a dataset can take, so it cannot load either.
+            - { from: 'otlp:traces', name: spice.public.traces_qualified, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
             # Its definition does not build, so it cannot load until it changes either.
             - { from: 'otlp:traces', name: traces_bad_interval, access: read_write, check_availability_interval: soon, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
   - assert-status:
@@ -290,6 +303,9 @@ steps:
       body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8ad8","name":"retry","startTimeUnixNano":"1700000002000000000","endTimeUnixNano":"1700000002000000500"}]}]}]}'
     expect: { status: 200 }
   - query: SELECT span_name, duration_ns, trace_id FROM otel_spans WHERE span_name = 'retry'
+    expect: { rows: [[retry, '500', 4bf92f3577b34da6a3ce929d0e0e4736]] }
+    eventually: 30s
+  - query: SELECT span_name, duration_ns, trace_id FROM otel_spans_kept WHERE span_name = 'retry'
     expect: { rows: [[retry, '500', 4bf92f3577b34da6a3ce929d0e0e4736]] }
     eventually: 30s
   - query: SELECT count(*) FROM otel_traces
@@ -566,3 +582,37 @@ steps:
     eventually: 30s
   - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM otel_metrics WHERE CAST(time_unix_nano AS BIGINT) >= 1763500010000000000 ORDER BY t
     expect: { rows: [['3', '1763500010000000000'], ['4', '1763500011000000000']] }
+
+  # An edit that makes a dataset invalid while the load of the definition it
+  # replaces is still retrying stops that load: the invalid definition never
+  # loads, so it holds back no export of the signal it names.
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - *traces
+            - from: postgres:public.unreachable
+              name: retrying
+              params: { pg_host: 127.0.0.1, pg_port: '1', pg_db: none, pg_user: none, pg_pass: none, pg_sslmode: disable }
+  - assert-status: { dataset: retrying, status: Error }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *traces
+          - { from: 'otlp:traces', name: retrying, access: read_write, check_availability_interval: soon, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+          - { from: 'otlp:logs', name: fifth_edit, acceleration: { enabled: true, engine: cayenne } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"fifth_edit"' }
+    eventually: 30s
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8ae1","name":"after_invalid_edit","startTimeUnixNano":"1700000009000000000","endTimeUnixNano":"1700000009000000500"}]}]}]}'
+    expect: { status: 200 }
+    eventually: 15s
+  - query: SELECT span_name FROM otel_traces WHERE span_name = 'after_invalid_edit'
+    expect: { rows: [[after_invalid_edit]] }
+    eventually: 30s
