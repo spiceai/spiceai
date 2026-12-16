@@ -263,6 +263,17 @@ pub fn destructive_refresh_message(signal: OtlpSignal, refresh_mode: RefreshMode
     )
 }
 
+/// The error for a signal dataset with `acceleration.mode: file_update`, which recreates the
+/// acceleration from its source when the dataset's columns change, and the connector's
+/// source holds no records.
+#[must_use]
+pub fn rebuilding_mode_message(signal: OtlpSignal) -> String {
+    format!(
+        "OpenTelemetry {name} arrive only by export, and `acceleration.mode: file_update` would delete the stored {name} when the dataset's columns change. Set `acceleration.mode: file`. See: {OTLP_DOCS}",
+        name = signal.name()
+    )
+}
+
 /// W4, for a `sink` dataset that sets the deprecated `params.otlp_metrics: all`.
 #[must_use]
 pub fn deprecated_metrics_param_message(dataset: &str) -> String {
@@ -288,7 +299,7 @@ pub fn no_store_message(signal: OtlpSignal) -> String {
 pub fn not_writable_message(signal: OtlpSignal, table: &TableReference) -> String {
     let name = signal.name();
     format!(
-        "OpenTelemetry {name} store dataset {table} is not writable. Set `access: read_write` on it to store {name}."
+        "Dataset '{table}' has no write access, so it stores no OpenTelemetry {name}. Set `access: read_write` on it to store them. See: {OTLP_DOCS}"
     )
 }
 
@@ -300,6 +311,94 @@ pub fn not_ready_message(signal: OtlpSignal, table: &TableReference) -> String {
         "The OpenTelemetry {} dataset '{table}' is not loaded yet, so this export was not stored; retry the export",
         signal.name()
     )
+}
+
+/// What an export is told when every dataset of its signal failed to load. `UNAVAILABLE`
+/// is retryable, so exporters keep the export while the dataset is fixed.
+#[must_use]
+pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
+    format!(
+        "The OpenTelemetry {} dataset '{table}' failed to load, so this export was not stored. Fix the dataset, whose status names the cause, and retry the export. See: {OTLP_DOCS}",
+        signal.name()
+    )
+}
+
+/// The warning for a signal dataset that failed to load while others of the signal did.
+#[must_use]
+pub fn skipped_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
+    format!(
+        "Dataset '{table}' failed to load, so OpenTelemetry {} exports are stored only in the signal's other datasets until it loads. Its status names the cause. See: {OTLP_DOCS}",
+        signal.name()
+    )
+}
+
+/// Whether a signal's store datasets can take an export now.
+#[derive(Debug)]
+pub(crate) enum Readiness {
+    /// Every dataset that loaded, and those that failed to load, which miss the export.
+    Ready {
+        targets: Vec<StoreTarget>,
+        failed: Vec<TableReference>,
+    },
+    /// This dataset is still loading, so the export waits for it: stored now, it would miss
+    /// a dataset that will hold the signal's records once it has loaded.
+    Loading(TableReference),
+    /// Every dataset failed to load: `first`, then the `others`.
+    Failed {
+        first: TableReference,
+        others: Vec<TableReference>,
+    },
+}
+
+/// Sorts `targets` by whether each can store an export: writable once it has loaded, failed
+/// when its load ended in an error, and otherwise still loading (at startup, during a
+/// reload, or before a retried load).
+///
+/// A dataset that failed to load needs its configuration or source fixed, so the export
+/// goes on without it rather than waiting with every other dataset of the signal.
+pub(crate) fn readiness(
+    targets: Vec<StoreTarget>,
+    is_writable: impl Fn(&TableReference) -> bool,
+    failed_to_load: impl Fn(&TableReference) -> bool,
+) -> Readiness {
+    let mut ready = Vec::with_capacity(targets.len());
+    let mut failed = Vec::new();
+    for target in targets {
+        if is_writable(&target.table) {
+            ready.push(target);
+        } else if failed_to_load(&target.table) {
+            failed.push(target.table);
+        } else {
+            return Readiness::Loading(target.table);
+        }
+    }
+    if ready.is_empty() {
+        let mut failed = failed.into_iter();
+        if let Some(first) = failed.next() {
+            return Readiness::Failed {
+                first,
+                others: failed.collect(),
+            };
+        }
+        return Readiness::Ready {
+            targets: ready,
+            failed: Vec::new(),
+        };
+    }
+    Readiness::Ready {
+        targets: ready,
+        failed,
+    }
+}
+
+/// Whether the runtime reports that `table`'s load ended in an error.
+pub(crate) fn load_failed(runtime: Option<&Weak<Runtime>>, table: &TableReference) -> bool {
+    runtime.and_then(Weak::upgrade).is_some_and(|runtime| {
+        matches!(
+            runtime.status().get_dataset_status(table),
+            Some(runtime_api_types::v1::status::ComponentStatus::Error(_))
+        )
+    })
 }
 
 /// A dataset that stores every record of a signal.
@@ -358,8 +457,9 @@ impl StoreTarget {
 }
 
 /// Whether the `otlp` connector loads a spicepod dataset's acceleration: enabled, with an
-/// engine that is Cayenne (E6), and a `refresh_mode` that keeps the stored records
-/// ([`keeps_stored_records`]). It refuses any other dataset, which then never loads.
+/// engine that is Cayenne (E6), a `refresh_mode` that keeps the stored records
+/// ([`keeps_stored_records`]), and a `mode` other than `file_update`. It refuses any other
+/// dataset, which then never loads.
 fn keeps_stored_records_spicepod(dataset: &SpicepodDataset) -> bool {
     dataset.acceleration.as_ref().is_some_and(|acceleration| {
         acceleration.enabled
@@ -370,6 +470,7 @@ fn keeps_stored_records_spicepod(dataset: &SpicepodDataset) -> bool {
                 )
             })
             && keeps_stored_records(acceleration.refresh_mode.clone().map(RefreshMode::from))
+            && acceleration.mode != spicepod::acceleration::Mode::FileUpdate
     })
 }
 
@@ -459,12 +560,14 @@ impl SignalStore {
         }
     }
 
-    /// The datasets an export is stored in, once every one of them has loaded.
+    /// The datasets an export is stored in: every one that loaded, once none is still
+    /// loading ([`readiness`]). One whose load failed is skipped, with a warning.
     ///
     /// # Errors
     ///
     /// `UNIMPLEMENTED` when no dataset stores the signal, which exporters do not retry, and
-    /// `UNAVAILABLE` while one of them has not loaded, which they do.
+    /// `UNAVAILABLE`, which they do, while one of them is still loading or when every one
+    /// failed to load.
     pub(crate) async fn ready_targets(&self) -> Result<Vec<StoreTarget>, Status> {
         let targets = match &self.targets_override {
             Some(targets) => targets.clone(),
@@ -475,24 +578,33 @@ impl SignalStore {
             warn_once!(self.once_tracer, "{}", message);
             return Err(Status::unimplemented(message));
         }
-        // A dataset is writable once it has loaded. Until then — at startup, or while it
-        // fails to load, which its own load error explains — the export is refused as
-        // retryable rather than stored in only some of the signal's datasets, or dropped.
-        if let Some(target) = targets
-            .iter()
-            .find(|target| !self.datafusion.is_writable(&target.table))
-        {
-            tracing::debug!(
-                "OpenTelemetry export refused: {} dataset '{}' is not loaded yet",
-                self.signal.name(),
-                target.table
-            );
-            return Err(Status::unavailable(not_ready_message(
+        match readiness(
+            targets,
+            |table| self.datafusion.is_writable(table),
+            |table| load_failed(self.runtime.as_ref(), table),
+        ) {
+            Readiness::Ready { targets, failed } => {
+                for table in &failed {
+                    warn_once!(
+                        self.once_tracer,
+                        "{}",
+                        skipped_failed_message(self.signal, table)
+                    );
+                }
+                Ok(targets)
+            }
+            Readiness::Loading(table) => {
+                tracing::debug!(
+                    "OpenTelemetry export refused: {} dataset '{table}' is not loaded yet",
+                    self.signal.name()
+                );
+                Err(Status::unavailable(not_ready_message(self.signal, &table)))
+            }
+            Readiness::Failed { first, .. } => Err(Status::unavailable(load_failed_message(
                 self.signal,
-                &target.table,
-            )));
+                &first,
+            ))),
         }
-        Ok(targets)
     }
 
     /// Stores `batches`, one export's `records` in the full store schema, in every target.
@@ -649,6 +761,69 @@ mod tests {
         }
     }
 
+    /// A dataset still loading holds every export of its signal back, since it will store
+    /// them once loaded; one whose load failed does not, so the others keep storing, unless
+    /// every one failed.
+    #[test]
+    fn an_export_waits_for_a_loading_dataset_but_not_a_failed_one() {
+        let targets = |names: &[&str]| -> Vec<StoreTarget> {
+            names
+                .iter()
+                .map(|name| {
+                    StoreTarget::all_columns(OtlpSignal::Traces, TableReference::bare(*name))
+                })
+                .collect()
+        };
+        let in_list = |names: &'static [&'static str]| {
+            move |table: &TableReference| names.contains(&table.table())
+        };
+        let tables = |targets: &[StoreTarget]| -> Vec<String> {
+            targets
+                .iter()
+                .map(|target| target.table.to_string())
+                .collect()
+        };
+
+        match readiness(targets(&["a", "b"]), in_list(&["a", "b"]), in_list(&[])) {
+            Readiness::Ready { targets, failed } => {
+                assert_eq!(tables(&targets), ["a", "b"]);
+                assert!(failed.is_empty());
+            }
+            other => panic!("every dataset loaded: {other:?}"),
+        }
+        match readiness(targets(&["a", "b", "c"]), in_list(&["a"]), in_list(&["b"])) {
+            Readiness::Loading(table) => assert_eq!(table.to_string(), "c"),
+            other => panic!("'c' is still loading: {other:?}"),
+        }
+        match readiness(
+            targets(&["a", "b", "c"]),
+            in_list(&["a", "c"]),
+            in_list(&["b"]),
+        ) {
+            Readiness::Ready { targets, failed } => {
+                assert_eq!(tables(&targets), ["a", "c"]);
+                assert_eq!(failed, [TableReference::bare("b")]);
+            }
+            other => panic!("'b' failed and the others loaded: {other:?}"),
+        }
+        match readiness(targets(&["a", "b"]), in_list(&[]), in_list(&["a", "b"])) {
+            Readiness::Failed { first, others } => {
+                assert_eq!(first.to_string(), "a");
+                assert_eq!(others, [TableReference::bare("b")]);
+            }
+            other => panic!("every dataset failed: {other:?}"),
+        }
+        // A writable dataset stores the export whatever its status says, such as an error
+        // from a refresh after it loaded.
+        match readiness(targets(&["a"]), in_list(&["a"]), in_list(&["a"])) {
+            Readiness::Ready { targets, failed } => {
+                assert_eq!(tables(&targets), ["a"]);
+                assert!(failed.is_empty());
+            }
+            other => panic!("'a' is writable: {other:?}"),
+        }
+    }
+
     /// A dataset the connector refuses for its acceleration (E6, or a refresh mode that would
     /// delete its records) never loads, so it must not count as a store; the rule matches the
     /// connector's, where an unset engine is Cayenne and a removed engine is refused.
@@ -682,6 +857,14 @@ mod tests {
         assert!(with(refresh(spicepod::acceleration::RefreshMode::Append)));
         assert!(!with(refresh(spicepod::acceleration::RefreshMode::Full)));
         assert!(!with(refresh(spicepod::acceleration::RefreshMode::Caching)));
+        assert!(!with(Some(spicepod::acceleration::Acceleration {
+            mode: spicepod::acceleration::Mode::FileUpdate,
+            ..spicepod::acceleration::Acceleration::default()
+        })));
+        assert!(with(Some(spicepod::acceleration::Acceleration {
+            mode: spicepod::acceleration::Mode::File,
+            ..spicepod::acceleration::Acceleration::default()
+        })));
     }
 
     #[test]
@@ -827,7 +1010,7 @@ mod tests {
         // The metrics wording is the released one.
         assert_eq!(
             not_writable_message(OtlpSignal::Metrics, &TableReference::bare("m")),
-            "OpenTelemetry metrics store dataset m is not writable. Set `access: read_write` on it to store metrics."
+            "Dataset 'm' has no write access, so it stores no OpenTelemetry metrics. Set `access: read_write` on it to store them. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
     }
 }

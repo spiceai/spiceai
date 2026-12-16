@@ -1640,6 +1640,10 @@ mod tests {
             )
             .route(LOGS_PATH, axum::routing::post(|| async { StatusCode::OK }))
             .route(
+                TRACES_PATH,
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .route(
                 "/v1/other",
                 axum::routing::post(|| async { StatusCode::OK }),
             )
@@ -1828,5 +1832,146 @@ mod tests {
         let status = RpcStatus::decode(body.as_ref()).expect("google.rpc.Status");
         assert_eq!(status.code, i32::from(tonic::Code::Unauthenticated));
         assert_eq!(status.message, "Missing or invalid API key");
+    }
+
+    /// A span in OTLP/JSON as the specification writes it: ids in hex, 64-bit integers as
+    /// decimal strings, and enums as their integer values
+    /// (https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
+    fn traces_json_body() -> &'static str {
+        r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},
+            "scopeSpans":[{"scope":{"name":"app.tracer","version":"1.4"},"spans":[{
+            "traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174",
+            "parentSpanId":"0102030405060708","traceState":"vendor=a","flags":257,"name":"GET /cart",
+            "kind":2,"startTimeUnixNano":"1700000000000000001","endTimeUnixNano":"1700000000250000001",
+            "attributes":[{"key":"http.status_code","value":{"intValue":"200"}}],"droppedAttributesCount":1,
+            "events":[{"timeUnixNano":"1700000000100000000","name":"cache.miss",
+                "attributes":[{"key":"key","value":{"stringValue":"cart:42"}}],"droppedAttributesCount":2}],
+            "droppedEventsCount":3,
+            "links":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"b7ad6b7169203331",
+                "traceState":"vendor=b","attributes":[],"droppedAttributesCount":4,"flags":1}],
+            "droppedLinksCount":5,"status":{"message":"upstream timeout","code":2}}]}]}]}"#
+    }
+
+    #[test]
+    fn traces_json_body_decodes_every_field_including_hex_ids_and_string_int64s() {
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value::Value};
+        use opentelemetry_proto::tonic::trace::v1::{span::SpanKind, status::StatusCode};
+        let request =
+            TracesIngestService::decode_json(traces_json_body().as_bytes()).expect("decodes");
+        let resource_spans = &request.resource_spans[0];
+        assert_eq!(
+            resource_spans
+                .resource
+                .as_ref()
+                .expect("resource")
+                .attributes[0]
+                .key,
+            "service.name"
+        );
+        let scope_spans = &resource_spans.scope_spans[0];
+        assert_eq!(
+            scope_spans.scope.as_ref().expect("scope").name,
+            "app.tracer"
+        );
+        let span = &scope_spans.spans[0];
+        assert_eq!(
+            span.trace_id,
+            vec![
+                0x5b, 0x8e, 0xff, 0xf7, 0x98, 0x03, 0x81, 0x03, 0xd2, 0x69, 0xb6, 0x33, 0x81, 0x3f,
+                0xc6, 0x0c
+            ]
+        );
+        assert_eq!(
+            span.span_id,
+            vec![0xee, 0xe1, 0x9b, 0x7e, 0xc3, 0xc1, 0xb1, 0x74]
+        );
+        assert_eq!(span.parent_span_id, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(span.trace_state, "vendor=a");
+        assert_eq!(span.flags, 257);
+        assert_eq!(span.name, "GET /cart");
+        assert_eq!(span.kind, SpanKind::Server as i32);
+        assert_eq!(span.start_time_unix_nano, 1_700_000_000_000_000_001);
+        assert_eq!(span.end_time_unix_nano, 1_700_000_000_250_000_001);
+        assert_eq!(
+            span.attributes[0].value,
+            Some(AnyValue {
+                value: Some(Value::IntValue(200)),
+            })
+        );
+        assert_eq!(span.dropped_attributes_count, 1);
+        let event = &span.events[0];
+        assert_eq!(event.time_unix_nano, 1_700_000_000_100_000_000);
+        assert_eq!(event.name, "cache.miss");
+        assert_eq!(event.attributes[0].key, "key");
+        assert_eq!(event.dropped_attributes_count, 2);
+        assert_eq!(span.dropped_events_count, 3);
+        let link = &span.links[0];
+        assert_eq!(
+            link.trace_id,
+            vec![
+                0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80,
+                0x31, 0x9c
+            ]
+        );
+        assert_eq!(
+            link.span_id,
+            vec![0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31]
+        );
+        assert_eq!(link.trace_state, "vendor=b");
+        assert_eq!(link.dropped_attributes_count, 4);
+        assert_eq!(link.flags, 1);
+        assert_eq!(span.dropped_links_count, 5);
+        let status = span.status.as_ref().expect("status");
+        assert_eq!(status.message, "upstream timeout");
+        assert_eq!(status.code, StatusCode::Error as i32);
+    }
+
+    #[test]
+    fn traces_protobuf_and_json_decode_to_the_same_request() {
+        let from_json =
+            TracesIngestService::decode_json(traces_json_body().as_bytes()).expect("json");
+        let protobuf = from_json.encode_to_vec();
+        let from_protobuf =
+            decode::<TracesIngestService>(Encoding::Protobuf, &protobuf).expect("protobuf");
+        assert_eq!(from_json, from_protobuf);
+    }
+
+    #[test]
+    fn traces_json_partial_success_uses_the_otlp_json_mapping() {
+        let json = TracesIngestService::response_json(&ExportTraceServiceResponse {
+            partial_success: Some(
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess {
+                    rejected_spans: 3,
+                    error_message: "rejected".to_string(),
+                },
+            ),
+        });
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "partialSuccess": { "rejectedSpans": "3", "errorMessage": "rejected" }
+            })
+        );
+        assert_eq!(
+            TracesIngestService::response_json(&ExportTraceServiceResponse::default()),
+            serde_json::json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn traces_layer_errors_are_rpc_status_in_the_request_encoding() {
+        let response = send(rejecting_router(), TRACES_PATH, JSON_CONTENT_TYPE).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            HeaderValue::from_static(JSON_CONTENT_TYPE)
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
+            serde_json::json!({ "code": 16, "message": "Missing or invalid API key" })
+        );
     }
 }

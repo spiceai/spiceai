@@ -5406,6 +5406,10 @@ impl DataFusion {
                 .await;
         }
 
+        // Its rows arrive only by write, so a refresh must never replace them.
+        if runtime_acceleration::acceleration::is_sink_connector(dataset.source()) {
+            accelerated_table_builder.source_reads_no_rows();
+        }
         match select_accelerated_write_mode(
             dataset.source(),
             dataset.access().allows_write(),

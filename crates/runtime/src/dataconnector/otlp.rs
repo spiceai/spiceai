@@ -35,10 +35,14 @@ use super::{
     ConnectorComponent, ConnectorContext, ConnectorParams, DataConnector, DataConnectorError,
     DataConnectorFactory, ParameterSpec, sink::SinkConnector,
 };
-use crate::component::dataset::{DatasetSpec, acceleration::Engine};
+use crate::component::dataset::{
+    DatasetSpec,
+    acceleration::{Engine, Mode},
+};
 use crate::otlp_datasets::{
     OTLP_CONNECTOR, acceleration_required_message, destructive_refresh_message,
-    keeps_stored_records, signal_of_from, store_projection, unknown_signal_message,
+    keeps_stored_records, rebuilding_mode_message, signal_of_from, store_projection,
+    unknown_signal_message,
 };
 
 /// Connector name for `from: otlp:<signal>`.
@@ -57,8 +61,9 @@ impl OtlpConnectorFactory {
 
 /// The connector a dataset of `spec` reads, or why it cannot load: E4 for a `from` that names
 /// no signal, E6 for a dataset Cayenne does not accelerate, a `refresh_mode` that would replace
-/// the stored records with the empty source, and E5 for `columns:` that drop a required column
-/// or name one the store does not have.
+/// the stored records with the empty source or a `mode: file_update` that would recreate them
+/// from it, and E5 for `columns:` that drop a required column or name one the store does not
+/// have.
 fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
     let Some(Ok(signal)) = signal_of_from(&spec.from) else {
         return Err(unknown_signal_message(&spec.from));
@@ -75,6 +80,9 @@ fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
         .filter(|mode| !keeps_stored_records(Some(*mode)))
     {
         return Err(destructive_refresh_message(signal, refresh_mode));
+    }
+    if acceleration.mode == Mode::FileUpdate {
+        return Err(rebuilding_mode_message(signal));
     }
     let schema = signal.store_schema();
     let schema = match store_projection(
@@ -230,6 +238,27 @@ mod tests {
                 Some(format!(
                     "OpenTelemetry traces arrive only by export, and `acceleration.refresh_mode: {name}` would replace the stored traces with none. Set `acceleration.refresh_mode: append`. See: https://spiceai.org/docs/components/data-connectors/otlp"
                 ))
+            );
+        }
+    }
+
+    /// `file_update` recreates the acceleration from the source when the columns change,
+    /// which for this connector deletes every stored record.
+    #[test]
+    fn file_update_mode_fails() {
+        let acceleration = Some(Acceleration {
+            mode: Mode::FileUpdate,
+            ..cayenne()
+        });
+        assert_eq!(
+            connector_for(&spec("otlp:logs", acceleration, &[])).err(),
+            Some("OpenTelemetry logs arrive only by export, and `acceleration.mode: file_update` would delete the stored logs when the dataset's columns change. Set `acceleration.mode: file`. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+        );
+        for mode in [Mode::Memory, Mode::File, Mode::FileCreate] {
+            let acceleration = Some(Acceleration { mode, ..cayenne() });
+            assert!(
+                connector_for(&spec("otlp:logs", acceleration, &[])).is_ok(),
+                "{mode:?}"
             );
         }
     }

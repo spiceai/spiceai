@@ -413,6 +413,9 @@ pub struct AcceleratedTable {
     disable_federation: bool,
     /// Controls where writes (INSERT INTO) are directed.
     write_mode: WriteMode,
+    /// The source reads no rows: every row arrives by a write (`sink`, `otlp`), so a
+    /// refresh that replaces the table's rows with the source's would delete them all.
+    source_reads_no_rows: bool,
     synchronized_with: Option<SynchronizedTable>,
     /// Child accelerators that should receive cached data when this parent stores new cache entries (caching mode only)
     synchronized_children: caching::SynchronizedChildren,
@@ -806,6 +809,7 @@ pub struct Builder {
     append_stream: Option<ChangesStream>,
     disable_federation: bool,
     write_to_accelerator_only: bool,
+    source_reads_no_rows: bool,
     dual_write: bool,
     write_back: bool,
     /// Connector-owned durable write-back delivery, when the source provides it.
@@ -893,6 +897,7 @@ impl Builder {
             synchronize_with: None,
             disable_federation: false,
             write_to_accelerator_only: false,
+            source_reads_no_rows: false,
             dual_write: false,
             write_back: false,
             write_back_deliverer: None,
@@ -1055,6 +1060,14 @@ impl Builder {
     /// This is used for a source that discards writes (`sink`).
     pub fn write_to_accelerator_only(&mut self) -> &mut Self {
         self.write_to_accelerator_only = true;
+        self
+    }
+
+    /// Marks the source as reading no rows: every row of the table arrives by a write
+    /// (`sink`, `otlp`). An on-demand refresh that would replace the table's rows with
+    /// the source's is then refused ([`AcceleratedTable::validate_refresh_overrides`]).
+    pub fn source_reads_no_rows(&mut self) -> &mut Self {
+        self.source_reads_no_rows = true;
         self
     }
 
@@ -1974,6 +1987,7 @@ impl Builder {
             refresher,
             disable_federation: self.disable_federation,
             write_mode,
+            source_reads_no_rows: self.source_reads_no_rows,
             synchronized_with: self.synchronize_with,
             synchronized_children: Arc::new(RwLock::new(Vec::new())),
             cache_children_closed: Arc::new(AtomicBool::new(false)),
@@ -2226,14 +2240,20 @@ impl AcceleratedTable {
     }
 
     /// Checks one-off refresh overrides against this dataset: the mode must be one an
-    /// on-demand refresh can run, and a `refresh_sql` must parse and select the
-    /// dataset's `time_column`, as the spicepod's `refresh_sql` must at startup.
+    /// on-demand refresh can run, and one that keeps the written rows of a table whose
+    /// source reads none, and a `refresh_sql` must parse and select the dataset's
+    /// `time_column`, as the spicepod's `refresh_sql` must at startup.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidRefreshOverrides`] describing the first problem found.
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
         let refresh = self.refresh_params.read().await.clone();
+        if self.source_reads_no_rows {
+            overrides
+                .validate_keeps_written_rows(&self.dataset_name, &refresh)
+                .context(InvalidRefreshOverridesSnafu)?;
+        }
         let has_primary_key = self.accelerator.constraints().is_some_and(|constraints| {
             !get_primary_keys_from_constraints(constraints, &self.accelerator.schema()).is_empty()
         });
