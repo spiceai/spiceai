@@ -45,7 +45,7 @@ limitations under the License.
 //! In another time zone, truncation follows local time, which repeats an hour
 //! when clocks go back, so a later instant can truncate to an earlier key.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -56,7 +56,6 @@ use datafusion::logical_expr::{BinaryExpr, ExprSchemable, Operator, expr::InList
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
-use datafusion_datasource::PartitionedFile;
 use runtime_table_partition::creator::filename::encode_key;
 use runtime_table_partition::expression::PartitionedBy;
 
@@ -343,50 +342,6 @@ pub(crate) fn resolve_stored_partition_key(
 /// a scan lists so the scan can skip it ([`TagFilter::excludes`]).
 #[derive(Debug, Clone)]
 pub(crate) struct FilePartitionTags(pub(crate) Arc<[String]>);
-
-/// A listing's files grouped by the tags their manifest entries record, so a
-/// scan tests each distinct key once and visits only the files of the keys its
-/// filters allow.
-#[derive(Debug, Default)]
-pub(crate) struct TaggedListing {
-    /// The positions in the listing of the files of each tag set.
-    groups: HashMap<Arc<[String]>, Vec<usize>>,
-    /// The positions of the files without tags, which every scan visits.
-    untagged: Vec<usize>,
-}
-
-impl TaggedListing {
-    pub(crate) fn new(files: &[PartitionedFile]) -> Self {
-        let mut index = Self::default();
-        for (position, file) in files.iter().enumerate() {
-            match file.extensions.get::<FilePartitionTags>() {
-                Some(tags) => index
-                    .groups
-                    .entry(Arc::clone(&tags.0))
-                    .or_default()
-                    .push(position),
-                None => index.untagged.push(position),
-            }
-        }
-        index
-    }
-
-    /// The positions, in listing order, of the files whose tags `filter` does
-    /// not exclude, and the number of files it excludes.
-    pub(crate) fn candidates(&self, filter: &TagFilter) -> (Vec<usize>, usize) {
-        let mut positions = self.untagged.clone();
-        let mut excluded = 0;
-        for (tags, files) in &self.groups {
-            if filter.excludes(tags) {
-                excluded += files.len();
-            } else {
-                positions.extend_from_slice(files);
-            }
-        }
-        positions.sort_unstable();
-        (positions, excluded)
-    }
-}
 
 /// The partition keys a scan's filters allow, per field.
 #[derive(Debug, Clone)]
@@ -1230,47 +1185,6 @@ mod tests {
             ),
             [true, true],
             "date_trunc depends on its arguments alone"
-        );
-    }
-
-    /// A file at `name` whose manifest entry records `tags`, if any.
-    fn tagged_file(name: &str, tags: Option<&[&str]>) -> PartitionedFile {
-        let mut file = PartitionedFile::new(name.to_string(), 1);
-        if let Some(tags) = tags {
-            file.extensions.insert(FilePartitionTags(
-                tags.iter().map(ToString::to_string).collect(),
-            ));
-        }
-        file
-    }
-
-    /// The index visits, in listing order, the untagged files and the files of
-    /// the keys a filter allows, and counts the files of the other keys.
-    #[test]
-    fn an_index_visits_the_files_of_the_keys_a_filter_allows() {
-        let key = tenant_hour_trunc(Some("UTC"));
-        let [h3, h4, h5] = [3, 4, 5].map(|hour| hour_tags(Some(hour)));
-        let file = |name: &str, tags: &[String]| {
-            tagged_file(
-                name,
-                Some(&tags.iter().map(String::as_str).collect::<Vec<_>>()),
-            )
-        };
-        let files = [
-            file("a", &h3),
-            file("b", &h4),
-            file("c", &h3),
-            file("d", &h4),
-            file("e", &h5),
-            tagged_file("f", None),
-        ];
-        let filter = key
-            .tag_filter(&[col("ts").gt_eq(at(4, 0))])
-            .expect("a range");
-        assert_eq!(
-            TaggedListing::new(&files).candidates(&filter),
-            (vec![1, 3, 4, 5], 2),
-            "hours 4 and 5 and the untagged file; hour 3's two files excluded"
         );
     }
 
