@@ -306,3 +306,114 @@ async fn a_protected_snapshot_published_during_a_full_rewrite_keeps_its_rows() {
         "rows after a reopen from the store"
     );
 }
+
+/// A delete on a table with no primary key that leaves no row in one file and
+/// some rows in another takes the first file out of the manifest and writes a
+/// vector for the second, in one commit. A scan that lists the snapshot after
+/// that commit and before its publish sees all of the delete or none of it,
+/// never the removed file gone while the other file's deleted rows remain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_file_removing_delete_commit_and_its_publish_sees_all_or_none_of_it() {
+    const NAME: &str = "removal_window";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = Placed::open_catalog(&bucket).await;
+    catalog.init().await.expect("init the catalog");
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(NAME)
+    );
+    let ctx = SessionContext::new();
+    let provider = Placed::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 0,
+                compaction_trigger_files: 1_000,
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the placed table");
+    for k in 0..2 {
+        let ids: Vec<i64> = (k * ROWS_PER_WRITE + 1..=(k + 1) * ROWS_PER_WRITE).collect();
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(
+            &provider,
+            RecordBatch::try_new(
+                schema(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )
+            .expect("batch"),
+        )
+        .await;
+    }
+    let total = 2 * ROWS_PER_WRITE;
+    let cut = ROWS_PER_WRITE + ROWS_PER_WRITE / 2;
+    let before = expected_after(2);
+    let after = (total - cut, (cut + 1..=total).map(|id| id * 10).sum());
+
+    // The scan runs on its own task: it either answers in the window or waits
+    // for the publish.
+    let seen: Arc<ParkingMutex<Option<(i64, i64)>>> = Arc::default();
+    let scan: Arc<ParkingMutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+    {
+        let reader = provider.clone_for_write();
+        let seen = Arc::clone(&seen);
+        let slot = Arc::clone(&scan);
+        *provider.test_after_delete_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let task = tokio::spawn(async move {
+                    let answer = count_and_sum(&reader).await;
+                    *seen.lock() = Some(answer);
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                *slot.lock() = Some(task);
+            })
+        }));
+    }
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("id").lt_eq(datafusion_expr::lit(cut))],
+        )
+        .await
+        .expect("delete plan");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("delete");
+    let task = scan
+        .lock()
+        .take()
+        .expect("precondition: the delete committed and ran the hook");
+    task.await.expect("the scan in the window");
+    let in_window = (*seen.lock()).expect("the scan answered");
+    assert!(
+        in_window == before || in_window == after,
+        "a scan between the delete's commit and its publish saw {in_window:?}, neither {before:?} nor {after:?}"
+    );
+    assert_eq!(count_and_sum(&provider).await, after);
+
+    provider.quiesce().await;
+    let reopen_ctx = SessionContext::new();
+    let reopened = Placed::builder(
+        &bucket,
+        &data_url,
+        Arc::new(Placed::open_catalog(&bucket).await),
+        &reopen_ctx,
+    )
+    .open(NAME)
+    .await
+    .expect("reopen the placed table");
+    assert_eq!(count_and_sum(&reopened).await, after, "rows after a reopen");
+}

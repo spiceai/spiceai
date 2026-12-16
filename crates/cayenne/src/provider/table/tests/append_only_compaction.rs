@@ -1511,6 +1511,134 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
     );
 }
 
+/// On a table in the object-native location, a delete that takes a file out of
+/// the current snapshot after a small-file pass listed it, and before the pass
+/// reads it, makes the pass abort, not fail: no error, and no fall back to
+/// rewriting the whole table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_aborts_when_a_delete_removes_a_placed_file_it_listed() {
+    use crate::metadata::ObjectStoreConfig;
+    use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+    use object_store::memory::InMemory;
+
+    const NAME: &str = "flat_delete_removes_listed_file";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open_catalog = || async {
+        let catalog = ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&bucket),
+            ObjectStorePath::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init the catalog");
+        catalog
+    };
+    let catalog = open_catalog().await;
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(NAME)
+    );
+    let store_config = || ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&bucket),
+    };
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(store_config())
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: four_file_count_trigger(),
+        })
+        .await
+        .expect("create the placed table");
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for i in 0..4 {
+        insert_batch(&provider, id_value_rows(&schema, i * 100, 100)).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' post-write maintenance");
+    let snapshot_before = provider.get_current_snapshot_id();
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+
+    // After the pass lists the four files: a delete of every row of the first.
+    let racer = provider.clone_for_write();
+    let racer_ctx = ctx.clone();
+    *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let plan = racer
+                .delete_from(
+                    &racer_ctx.state(),
+                    vec![datafusion_expr::col("id").lt(datafusion_expr::lit(100_i64))],
+                )
+                .await
+                .expect("delete plan");
+            datafusion::physical_plan::collect(plan, racer_ctx.task_ctx())
+                .await
+                .expect("delete executed");
+            assert!(
+                !racer.has_rows_hidden_from_file_statistics(),
+                "precondition: the delete removed the file rather than hiding its rows"
+            );
+        })
+    }));
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass aborts without an error"),
+        "the pass that listed the removed file aborts"
+    );
+    assert!(
+        provider.test_after_small_file_list_hook.lock().is_none(),
+        "the race ran inside the pass"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::None,
+        "the pass neither merged nor fell back to rewriting the table"
+    );
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        snapshot_before,
+        "the pass published nothing"
+    );
+    assert_eq!(
+        list_current(&provider).await.files.len(),
+        3,
+        "the delete took the emptied file out of the snapshot"
+    );
+    let expected: Vec<i64> = (100..400).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    // Hand the post-write task back, so the quiesce finds it idle.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+    provider.quiesce().await;
+    let reopen_ctx = SessionContext::new();
+    let reopened =
+        CayenneTableProviderBuilder::new(Arc::new(open_catalog().await), reopen_ctx.runtime_env())
+            .with_object_store(store_config())
+            .open(NAME)
+            .await
+            .expect("reopen the placed table");
+    assert_eq!(scan_sorted_ids(&reopened).await, expected);
+}
+
 /// A flush writes the inline rows of the generation it read, never an older
 /// generation another reader stored into the shared inline cache meanwhile. Readers
 /// populate that cache concurrently and the last store wins, so a scan that began

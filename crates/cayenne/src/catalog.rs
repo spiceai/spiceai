@@ -1781,7 +1781,7 @@ pub trait MetadataCatalog: Send + Sync {
     /// snapshot whole, in the same commit; their earlier vectors must be among
     /// `replaced_delete_file_ids`. The commit fails, changing nothing, with
     /// [`CatalogError::SnapshotReplaced`] once the snapshot is no longer current
-    /// and with [`CatalogError::SnapshotFilesChanged`] when it no longer names
+    /// and with [`CatalogError::InvalidOperationCausedBy`] when it does not name
     /// one of the files. Only a catalog that keeps the retirement record
     /// ([`Self::keeps_retirement_record`]) removes files; any other refuses a
     /// non-empty `removed_files`.

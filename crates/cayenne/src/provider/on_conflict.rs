@@ -771,6 +771,13 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .as_ref()
                 .map(|prepared| prepared.removed_data_files().clone())
                 .unwrap_or_default();
+            // Held from before the commit through the publish when the delete takes
+            // data files out of the snapshot (see `lock_delete_publish`).
+            let removal_fences = if removed_files.is_empty() {
+                None
+            } else {
+                Some(self.table.lock_delete_publish().await)
+            };
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -809,6 +816,8 @@ impl DeletionSink for InlineAwareDeletionSink {
             if let Some(prepared) = &mut prepared_file_delete {
                 prepared.mark_catalog_committed();
             }
+            #[cfg(test)]
+            self.table.run_test_after_delete_commit_hook().await;
             if crate::catalog::commit_left_to_scope_owner() {
                 // Buffered: the scope's owner commits the record, then runs this
                 // publish, so no reader sees the delete before it is durable.
@@ -832,15 +841,14 @@ impl DeletionSink for InlineAwareDeletionSink {
                         table.remove_dropped_deletion_vector_files(replaced_vectors);
                     })
                     .await;
-            } else if prepared_file_delete
-                .as_ref()
-                .is_some_and(super::delete::PreparedDeletionPublish::removes_data_files)
-            {
-                // Taking files out of the snapshot changes what every new scan
-                // reads, so it is published under the fences a scan captures by.
-                self.table
-                    .publish_delete(prepared_file_delete, &inline_rewrite, &awaiting_publish)
-                    .await;
+            } else if let Some(fences) = removal_fences {
+                self.table.publish_delete_under_fences(
+                    &fences,
+                    prepared_file_delete,
+                    &inline_rewrite,
+                    &awaiting_publish,
+                );
+                drop(fences);
                 file_sink.remove_replaced_deletion_vector_files(replaced_vectors);
             } else {
                 if let Some(prepared) = prepared_file_delete {

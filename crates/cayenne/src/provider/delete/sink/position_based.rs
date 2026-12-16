@@ -111,12 +111,15 @@ impl CayenneDeletionSink {
     /// The current snapshot's manifest when a delete of `main`, the table's main
     /// scan source, may take files out of it whole: the table has no primary key,
     /// its catalog keeps the record that holds a removed file until no reader can
-    /// still use it, `main` reads the snapshot's committed files, and the sink
-    /// has the table, whose scans the removal is published to.
+    /// still use it, `main` reads the snapshot's committed files, the sink has
+    /// the table, whose scans the removal is published to, and the delete
+    /// commits its own change, so it can publish the removal under the fences it
+    /// took before that commit.
     fn removable_manifest(&self, main: &DeleteScanTable) -> Option<Arc<CommittedManifest>> {
         (self.pk_deletion_strategy.is_position_based()
             && self.catalog.keeps_retirement_record()
-            && self.owner.is_some())
+            && self.owner.is_some()
+            && !crate::catalog::commits_deferred())
         .then(|| main.committed_manifest().map(Arc::clone))
         .flatten()
     }
@@ -1078,6 +1081,14 @@ impl CayenneDeletionSink {
         };
         let delete_files = prepared.delete_files().to_vec();
         let removed_files = prepared.removed_data_files().clone();
+        // Held from before the commit through the publish when the delete takes
+        // data files out of the snapshot (see `lock_delete_publish`).
+        let removal = match &self.owner {
+            Some(table) if !removed_files.is_empty() => {
+                Some((table, table.lock_delete_publish().await))
+            }
+            _ => None,
+        };
         prepared.catalog_commit_started(
             &self.catalog,
             &self.table_metadata.table_id,
@@ -1106,17 +1117,14 @@ impl CayenneDeletionSink {
         committed?;
         prepared.mark_catalog_committed();
         let deleted = prepared.deleted_count();
-        match &self.owner {
-            Some(table) if prepared.removes_data_files() => {
-                table
-                    .publish_delete(
-                        Some(prepared),
-                        &crate::provider::on_conflict::InlinedDataRewrite::default(),
-                        &crate::provider::table::HeldInlinedEntries::default(),
-                    )
-                    .await;
-            }
-            _ => prepared.publish()?,
+        match removal {
+            Some((table, fences)) => table.publish_delete_under_fences(
+                &fences,
+                Some(prepared),
+                &crate::provider::on_conflict::InlinedDataRewrite::default(),
+                &crate::provider::table::HeldInlinedEntries::default(),
+            ),
+            None => prepared.publish()?,
         }
         self.remove_replaced_deletion_vector_files(replaced);
         Ok(deleted)

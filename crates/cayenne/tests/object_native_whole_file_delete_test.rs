@@ -205,7 +205,7 @@ async fn delete(ctx: &SessionContext, predicate: &str) -> u64 {
 async fn create(
     fixture: &TestFixture,
     ctx: &SessionContext,
-    partition_column: Option<&str>,
+    options: CreateTableOptions,
     retention: Option<datafusion::logical_expr::Expr>,
 ) -> Arc<CayenneTableProvider> {
     let catalog = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
@@ -215,7 +215,7 @@ async fn create(
             .create_with(
                 catalog,
                 ctx.runtime_env(),
-                options(fixture, partition_column),
+                options,
                 |builder| match retention {
                     Some(filter) => builder.with_retention_filters(vec![filter]),
                     None => builder,
@@ -252,7 +252,7 @@ async fn deletes_take_emptied_files_out(
     partition_column: Option<&'static str>,
 ) -> TestResult {
     let ctx = SessionContext::new();
-    let table = create(&fixture, &ctx, partition_column, None).await;
+    let table = create(&fixture, &ctx, options(&fixture, partition_column), None).await;
     let expired = insert(&table, rows(1..=100, 1, |_| 10)).await;
     let half = insert(&table, rows(101..=200, 2, |id| id)).await;
     let fresh = insert(&table, rows(201..=300, 3, |_| 1_000)).await;
@@ -303,6 +303,68 @@ async fn deletes_take_emptied_files_out(
     Ok(())
 }
 
+/// One delete that empties a file, leaves rows in another and matches rows
+/// held inline takes the first file out, writes a vector for the second and
+/// rewrites the inline rows, in one commit. The rows are exact, and after a
+/// reopen.
+#[test]
+fn a_delete_takes_a_file_out_and_rewrites_inline_rows_together() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| async move {
+        let ctx = SessionContext::new();
+        let mut inlined = options(&fixture, None);
+        inlined.vortex_config.inline_max_rows = 10;
+        inlined.vortex_config.inline_max_bytes = 1 << 20;
+        let table = create(&fixture, &ctx, inlined, None).await;
+        let expired = insert(&table, rows(1..=100, 1, |_| 10)).await;
+        let half = insert(&table, rows(101..=200, 2, |id| id)).await;
+        assert_eq!(
+            (expired.len(), half.len()),
+            (1, 1),
+            "each insert is one file"
+        );
+        assert_eq!(
+            insert(
+                &table,
+                rows(301..=304, 4, |id| if id <= 302 { 10 } else { 1_000 })
+            )
+            .await,
+            BTreeSet::new(),
+            "the small write is held inline"
+        );
+
+        assert_eq!(delete(&ctx, "ts < 150").await, 151, "deleted rows");
+        assert_eq!(
+            current_files(&table).await,
+            half,
+            "the expired file left the snapshot"
+        );
+        assert_eq!(
+            vectors(&table).await,
+            half.iter().map(|file| (file.clone(), 49)).collect(),
+            "only the half-expired file has a vector"
+        );
+        let expected: Vec<i64> = (150..=200).chain(303..=304).collect();
+        assert_eq!(ids(&ctx).await, expected);
+
+        drop(table);
+        let ctx = SessionContext::new();
+        let table = Arc::new(
+            fixture
+                .data_store
+                .open(
+                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    TABLE,
+                )
+                .await?,
+        );
+        ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+        assert_eq!(current_files(&table).await, half, "files after the reopen");
+        assert_eq!(ids(&ctx).await, expected);
+        Ok(())
+    })
+}
+
 /// The table's `retention_sql` deletes through the same sink: a write whose
 /// rows have all expired leaves no file and no vector.
 #[test]
@@ -312,7 +374,7 @@ fn retention_takes_an_expired_file_out() -> Result<(), String> {
         let table = create(
             &fixture,
             &ctx,
-            Some("bucket"),
+            options(&fixture, Some("bucket")),
             Some(col("ts").lt(lit(150_i64))),
         )
         .await;
@@ -339,7 +401,7 @@ fn retention_takes_an_expired_file_out() -> Result<(), String> {
 fn a_scan_planned_before_the_delete_reads_the_removed_file() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| async move {
         let ctx = SessionContext::new();
-        let table = create(&fixture, &ctx, None, None).await;
+        let table = create(&fixture, &ctx, options(&fixture, None), None).await;
         insert(&table, rows(1..=100, 1, |_| 10)).await;
         let fresh = insert(&table, rows(201..=300, 3, |_| 1_000)).await;
 
