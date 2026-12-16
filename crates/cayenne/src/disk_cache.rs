@@ -503,9 +503,9 @@ async fn report_errors(installed: Arc<Installed>) {
 /// range the warm tier held failed its checksum.
 const UNVERIFIED_RANGE: &str = "a byte range in the warm tier did not verify";
 
-/// The WARN for `count` cache errors in the last report period. An error can
-/// come from a read, a fill or an eviction; only a read that hits one goes to
-/// the object store.
+/// The WARN for `count` warm tier errors in the last report period. An error
+/// can come from reading, storing or removing blocks; only a failed read goes
+/// to the object store.
 fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
     let cause = cause.unwrap_or(UNVERIFIED_RANGE);
     let errors = if count == 1 { "error" } else { "errors" };

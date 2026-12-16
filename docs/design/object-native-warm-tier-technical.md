@@ -42,7 +42,7 @@ authoritative copy; memory and local disk hold copies of the parts read, so
 losing either loses no data, only the speed of those reads until the parts are
 read again.
 
-| Where | Holds | Size | After a restart | Point lookups, data 5.7× the segment cache |
+| Where | Holds | Size | After a restart | Point lookups, data 5.7× what memory holds |
 |---|---|---|---|---|
 | **Memory (hot):** footer cache and segment cache | Decoded Vortex footers and column segments | Segment cache 1/64 of memory, 256 MiB–2 GiB by default | Empty | 4,509 q/s with all data in memory |
 | **Local disk (warm):** the warm tier | Raw 1 MiB blocks of data files and deletion vectors | GiB to TB, automatic ([sizing](#sizing)) | Kept | 3,908 q/s, P99 6.4 ms |
