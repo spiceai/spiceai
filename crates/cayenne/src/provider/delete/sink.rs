@@ -583,11 +583,15 @@ impl DeleteScanTable {
     /// A partitioned table keeps the listing, as its scans do: the committed
     /// state does not record partition values, which the listing derives from
     /// each path.
+    ///
+    /// `manifest_paths` keeps each file's manifest path for a delete that may
+    /// take files out of the snapshot ([`Self::committed_manifest`]).
     pub(crate) async fn committed(
         listing: Arc<ListingTable>,
         snapshot_id: &str,
         catalog: &dyn MetadataCatalog,
         table_id: &str,
+        manifest_paths: bool,
     ) -> datafusion_common::Result<Self> {
         if !listing.options().table_partition_cols.is_empty() {
             return Ok(Self::listed(listing));
@@ -607,29 +611,31 @@ impl DeleteScanTable {
             .get_snapshot_files(table_id, snapshot_id)
             .await
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))?;
-        let paths = manifest
-            .iter()
-            .map(|file| {
-                (
-                    super::super::table::CayenneTableProvider::manifest_file_location(
-                        prefix,
-                        &file.file_path,
-                    )
-                    .to_string(),
-                    file.file_path.clone(),
-                )
+        let committed_manifest = manifest_paths.then(|| {
+            Arc::new(CommittedManifest {
+                snapshot_id: snapshot_id.to_string(),
+                paths: manifest
+                    .iter()
+                    .map(|file| {
+                        (
+                            super::super::table::CayenneTableProvider::manifest_file_location(
+                                prefix,
+                                &file.file_path,
+                            )
+                            .to_string(),
+                            file.file_path.clone(),
+                        )
+                    })
+                    .collect(),
             })
-            .collect();
+        });
         let files = super::super::table::CayenneTableProvider::manifest_files_as_partitioned_files(
             prefix, manifest,
         );
         Ok(Self {
             listing,
             committed_files: Some(files.into()),
-            committed_manifest: Some(Arc::new(CommittedManifest {
-                snapshot_id: snapshot_id.to_string(),
-                paths,
-            })),
+            committed_manifest,
         })
     }
 
@@ -1091,6 +1097,8 @@ impl CayenneDeletionSink {
                 &snapshot_id,
                 self.catalog.as_ref(),
                 &self.table_metadata.table_id,
+                self.pk_deletion_strategy.is_position_based()
+                    && self.catalog.keeps_retirement_record(),
             )
             .await?
         } else {

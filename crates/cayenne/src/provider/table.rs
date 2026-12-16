@@ -29991,7 +29991,7 @@ impl CayenneTableProvider {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
-                "Aborting subset small-file rewrite: a file it picked was removed before it was read"
+                "Aborting subset small-file rewrite: the snapshot no longer names a file it listed"
             );
             return Ok(false);
         };
@@ -61028,7 +61028,7 @@ impl CayenneTableProvider {
                     min_delete_seq: Some(max_delete_seq_at_creation),
                     insert_records: InsertRecordHandling::Ignore,
                     table: self
-                        .delete_scan_table(listing, &snapshot_id, committed_files)
+                        .delete_scan_table(listing, &snapshot_id, committed_files, false)
                         .await?,
                     tombstones_at_capture: Some(tombstones_at_capture.clone()),
                 });
@@ -61104,12 +61104,13 @@ impl CayenneTableProvider {
 
     /// How a delete reads `snapshot_id`, the snapshot `listing` reads: from the
     /// files its committed state names when `committed_files`, else by listing
-    /// it.
+    /// it. `manifest_paths` as in [`DeleteScanTable::committed`].
     async fn delete_scan_table(
         &self,
         listing: Arc<ListingTable>,
         snapshot_id: &str,
         committed_files: bool,
+        manifest_paths: bool,
     ) -> datafusion_common::Result<DeleteScanTable> {
         if committed_files {
             DeleteScanTable::committed(
@@ -61117,6 +61118,7 @@ impl CayenneTableProvider {
                 snapshot_id,
                 self.catalog.as_ref(),
                 &self.table_metadata.table_id,
+                manifest_paths,
             )
             .await
         } else {
@@ -61217,6 +61219,7 @@ impl CayenneTableProvider {
                 listing_table,
                 &snapshot_id,
                 self.data_in_object_native_location(),
+                self.catalog.keeps_retirement_record(),
             )
             .await?,
         ];

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -370,18 +370,45 @@ fn a_delete_takes_a_file_out_and_rewrites_inline_rows_together() -> Result<(), S
 #[test]
 fn retention_takes_an_expired_file_out() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| async move {
+        let expired = || col("ts").lt(lit(150_i64));
         let ctx = SessionContext::new();
         let table = create(
             &fixture,
             &ctx,
             options(&fixture, Some("bucket")),
-            Some(col("ts").lt(lit(150_i64))),
+            Some(expired()),
         )
         .await;
         assert_eq!(
             insert(&table, rows(1..=100, 1, |_| 10)).await,
             BTreeSet::new(),
             "the expired write left the snapshot"
+        );
+        assert_eq!(
+            ids(&ctx).await,
+            Vec::<i64>::new(),
+            "a snapshot with no file"
+        );
+
+        // Reopen from the catalog alone, with no file in the snapshot.
+        drop(table);
+        let ctx = SessionContext::new();
+        let table = Arc::new(
+            fixture
+                .data_store
+                .open_with(
+                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    TABLE,
+                    |builder| builder.with_retention_filters(vec![expired()]),
+                )
+                .await?,
+        );
+        ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+        assert_eq!(
+            ids(&ctx).await,
+            Vec::<i64>::new(),
+            "a reopened snapshot with no file"
         );
         let half = insert(&table, rows(101..=200, 2, |id| id)).await;
         assert_eq!(half.len(), 1, "the half-expired write stays");
