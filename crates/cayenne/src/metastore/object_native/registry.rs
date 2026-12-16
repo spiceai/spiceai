@@ -1043,7 +1043,12 @@ impl ObjectNativeCatalog {
             }
         }
         domain
-            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, full_text_run, groups)
+            .add_new_snapshot_files_and_advance_counters(
+                &first.table_id,
+                files,
+                full_text_run,
+                groups,
+            )
             .await
     }
 
