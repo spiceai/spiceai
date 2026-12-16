@@ -141,6 +141,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     // the inline cap and take the staged file path, which already folds NDV, so
     // this is a no-op here.) `num_rows` is unaffected by the fold timing.
     table.checkpoint_inlined_data().await?;
+    // The flush leaves its rows' sketches to the maintenance pass.
+    table.flush_pending_maintenance().await?;
 
     let stats = table
         .optimizer_table_statistics()
@@ -181,6 +183,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     table.flush_pending_maintenance().await?;
     // Spill the inline upsert so its (unchanged id set, new vals) reaches NDV.
     table.checkpoint_inlined_data().await?;
+    // The flush leaves its rows' sketches to the maintenance pass.
+    table.flush_pending_maintenance().await?;
 
     assert_eq!(
         count_star(&ctx, "inc_stats").await,
@@ -214,6 +218,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     table.flush_pending_maintenance().await?;
     // Spill the 1000 brand-new inline ids so they are sketched into NDV.
     table.checkpoint_inlined_data().await?;
+    // The flush leaves its rows' sketches to the maintenance pass.
+    table.flush_pending_maintenance().await?;
 
     assert_eq!(
         count_star(&ctx, "inc_stats").await,

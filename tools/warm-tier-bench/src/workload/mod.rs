@@ -293,6 +293,27 @@ pub fn object_bytes(seed: u64, range: Range<u64>) -> Bytes {
     Bytes::from(out).slice(skip..skip + len)
 }
 
+/// Reads above this size are checked on the blocking pool: generating the
+/// expected bytes takes about 0.6 ms per MiB, so 64 KiB is about 40 µs.
+const INLINE_CHECK_MAX: usize = 64 * 1024;
+
+/// Whether `got` is the bytes of `range` of the object with `seed`. Large
+/// reads are checked on the blocking pool, so the check holds no worker of
+/// the runtime under test; `None` when that check panicked (counted).
+async fn bytes_match(got: Bytes, seed: u64, range: Range<u64>) -> Option<bool> {
+    if got.len() <= INLINE_CHECK_MAX {
+        return Some(got == object_bytes(seed, range));
+    }
+    let r = tokio::task::spawn_blocking(move || got == object_bytes(seed, range)).await;
+    match r {
+        Ok(same) => Some(same),
+        Err(e) => {
+            note_join::<()>(Err(e));
+            None
+        }
+    }
+}
+
 /// An object's seed: its path's hash.
 pub fn seed_of(path: &Path) -> u64 {
     fnv(path.as_ref())
@@ -527,8 +548,14 @@ impl Phase {
             .lock()
             .push(u64::try_from(late.as_micros()).unwrap_or(u64::MAX));
         widen(&mut class.window.lock().due, due);
+        InFlight(self.busy(), c)
+    }
+
+    /// Keeps the phase from counting as drained until the guard drops, without
+    /// counting a request.
+    pub fn busy(self: &Arc<Self>) -> Busy {
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        InFlight(Arc::clone(self), c)
+        Busy(Arc::clone(self))
     }
 
     async fn drained(&self, limit: Duration) -> bool {
@@ -545,18 +572,26 @@ impl Phase {
     }
 }
 
-pub struct InFlight(Arc<Phase>, C);
+pub struct Busy(Arc<Phase>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if self.0.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+pub struct InFlight(Busy, C);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0
+            (self.0)
+                .0
                 .class(self.1)
                 .panicked
                 .fetch_add(1, Ordering::Relaxed);
-        }
-        if self.0.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.idle.notify_waiters();
         }
     }
 }
@@ -611,7 +646,7 @@ struct Counters {
 static PANICKED_TASKS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a request task's panic.
-pub fn note_join(r: std::result::Result<(), tokio::task::JoinError>) {
+pub fn note_join<T>(r: std::result::Result<T, tokio::task::JoinError>) {
     if let Err(e) = r {
         PANICKED_TASKS.fetch_add(1, Ordering::Relaxed);
         eprintln!("a request task failed: {e}");
@@ -932,6 +967,7 @@ impl Env {
                     "fresh_age".into(),
                     json!({
                         "n": ages.len(),
+                        "min_ms": ages.first(),
                         "p50_ms": ages.get(ages.len() / 2),
                         "p99_ms": pct(&ages, 0.99),
                         "max_ms": ages.last(),
@@ -1038,8 +1074,9 @@ impl Env {
     }
 
     /// Reads `range` of `path` as class `c`, recording into `ph` from
-    /// `scheduled`, and checks the bytes. With the `refetch` canary every
-    /// 1,000th lookup reads the store past the cache.
+    /// `scheduled`, and checks the bytes (reads above 64 KiB on the blocking
+    /// pool, after the latency is recorded and before the request ends). With
+    /// the `refetch` canary every 1,000th lookup reads the store past the cache.
     pub async fn read(
         &self,
         ph: &Arc<Phase>,
@@ -1064,13 +1101,16 @@ impl Env {
             Ok(Ok(got)) => {
                 class.done(scheduled);
                 class.bytes.fetch_add(got.len() as u64, Ordering::Relaxed);
-                if got == object_bytes(seed_of(path), range) {
-                    self.check
-                        .verified_bytes
-                        .fetch_add(got.len() as u64, Ordering::Relaxed);
-                } else {
-                    self.check.wrong_reads.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("wrong bytes read from {path}");
+                let len = got.len() as u64;
+                match bytes_match(got, seed_of(path), range).await {
+                    Some(true) => {
+                        self.check.verified_bytes.fetch_add(len, Ordering::Relaxed);
+                    }
+                    Some(false) => {
+                        self.check.wrong_reads.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("wrong bytes read from {path}");
+                    }
+                    None => {}
                 }
             }
             Ok(Err(e)) => {
@@ -1304,7 +1344,10 @@ pub fn ticks(
 }
 
 /// Reads `runs` (`(path, range)`) as class `c`, `in_flight` at a time, each
-/// timed from when it is sent.
+/// timed from when it is sent. Each read is its own task, so checking one
+/// read's bytes does not delay its siblings and add to their latency. The phase
+/// counts as busy throughout, including between one read's end and the next
+/// one's start.
 pub async fn reads_in_flight(
     env: &Arc<Env>,
     ph: &Arc<Phase>,
@@ -1312,11 +1355,15 @@ pub async fn reads_in_flight(
     runs: Vec<(Path, Range<u64>)>,
     in_flight: usize,
 ) {
+    let _busy = ph.busy();
     futures::stream::iter(runs)
         .for_each_concurrent(in_flight, |(p, r)| {
             let env = Arc::clone(env);
             let ph = Arc::clone(ph);
-            async move { env.read(&ph, c, &p, r, Instant::now()).await }
+            let sent = Instant::now();
+            async move {
+                note_join(tokio::spawn(async move { env.read(&ph, c, &p, r, sent).await }).await);
+            }
         })
         .await;
 }
@@ -1367,6 +1414,72 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         c: Common,
+    }
+
+    /// A read whose bytes differ counts one wrong read, and a correct one its
+    /// bytes as verified, below and above the size checked on the blocking pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reads_are_checked_below_and_above_the_blocking_size() {
+        let c = Cli::try_parse_from(["t", "--store", "mem", "--profile", "none", "--arm", "none"])
+            .expect("arguments")
+            .c;
+        let env = Env::open(c, "test", 64, None).await.expect("env");
+        let ph = Arc::new(Phase::default());
+        let small = INLINE_CHECK_MAX as u64;
+        let large = INLINE_CHECK_MAX as u64 * 4;
+        let mut verified = 0;
+        for (name, size) in [("small", small), ("large", large)] {
+            let good = Path::from(format!("t/{name}-good"));
+            let bad = Path::from(format!("t/{name}-bad"));
+            let content = object_bytes(seed_of(&good), 0..size);
+            env.raw
+                .put(&good, PutPayload::from_bytes(content))
+                .await
+                .expect("put good");
+            // The right bytes with one flipped.
+            let mut wrong = object_bytes(seed_of(&bad), 0..size).to_vec();
+            wrong[1] ^= 1;
+            env.raw
+                .put(&bad, PutPayload::from_bytes(Bytes::from(wrong)))
+                .await
+                .expect("put bad");
+            env.read(&ph, C::Lookup, &good, 0..size, Instant::now())
+                .await;
+            verified += size;
+            assert_eq!(env.check.verified_bytes.load(Ordering::Relaxed), verified);
+            let before = env.check.wrong_reads.load(Ordering::Relaxed);
+            env.read(&ph, C::Lookup, &bad, 0..size, Instant::now())
+                .await;
+            assert_eq!(
+                env.check.wrong_reads.load(Ordering::Relaxed),
+                before + 1,
+                "{name}"
+            );
+            assert_eq!(
+                env.check.verified_bytes.load(Ordering::Relaxed),
+                verified,
+                "{name}"
+            );
+        }
+        assert_eq!(env.check.wrong_reads.load(Ordering::Relaxed), 2);
+    }
+
+    /// A phase held busy is not drained, whatever requests it counts, and is
+    /// drained once the hold and every request guard dropped.
+    #[tokio::test]
+    async fn a_busy_phase_is_not_drained() {
+        let ph = Arc::new(Phase::default());
+        let limit = Duration::from_millis(20);
+        let busy = ph.busy();
+        let request = ph.begin(C::Scan, Instant::now());
+        drop(request);
+        assert!(!ph.drained(limit).await, "drained while held busy");
+        assert_eq!(ph.class(C::Scan).scheduled.load(Ordering::Relaxed), 1);
+        drop(busy);
+        assert!(
+            ph.drained(limit).await,
+            "not drained after the hold dropped"
+        );
     }
 
     /// The write-path knobs reach the cache's tuning, and their absence

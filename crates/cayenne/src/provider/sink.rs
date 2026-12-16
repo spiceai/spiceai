@@ -167,19 +167,24 @@ impl DataSink for CayenneDataSink {
             .table
             .admit_write()
             .map_err(datafusion_common::DataFusionError::from)?;
+        let mut committed = false;
         match permit
-            .within(self.write_all_admitted(data, context))
+            .within(self.write_all_admitted(data, context, &mut committed))
             .await?
         {
             AdmittedWrite::Written(rows) => {
-                // A write that returns has been acknowledged to its caller, so
-                // every metastore change it made must be committed first.
-                crate::catalog::commit_at_acknowledgement_for(
-                    self.table.catalog().as_ref(),
-                    self.table.table_id(),
-                )
-                .await
-                .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+                if !committed {
+                    // A write that returns has been acknowledged to its caller,
+                    // so every metastore change it made must be committed first.
+                    crate::catalog::commit_at_acknowledgement_for(
+                        self.table.catalog().as_ref(),
+                        self.table.table_id(),
+                    )
+                    .await
+                    .map_err(|source| {
+                        datafusion_common::DataFusionError::External(Box::new(source))
+                    })?;
+                }
                 drop(permit);
                 Ok(rows)
             }
@@ -191,6 +196,15 @@ impl DataSink for CayenneDataSink {
             }
         }
     }
+}
+
+/// Whether the insert running in `context` must be written as one write, all of
+/// its rows committed or none ([`datafusion_dml::InsertAsOneWrite`]).
+fn inserts_as_one_write(context: &TaskContext) -> bool {
+    context
+        .session_config()
+        .get_extension::<datafusion_dml::InsertAsOneWrite>()
+        .is_some()
 }
 
 /// What [`CayenneDataSink::write_all_admitted`] did with the input.
@@ -206,12 +220,15 @@ enum AdmittedWrite {
 }
 
 impl CayenneDataSink {
-    /// The body of [`DataSink::write_all`], run within its admission. Commits
-    /// nothing at acknowledgement: the caller does, still admitted.
+    /// The body of [`DataSink::write_all`], run within its admission. Sets
+    /// `committed` when the write committed its own changes
+    /// ([`Self::write_all_append_grouped`]); otherwise the caller commits them
+    /// at acknowledgement, still admitted.
     async fn write_all_admitted(
         &self,
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
+        committed: &mut bool,
     ) -> DFResult<AdmittedWrite> {
         // Normalize incoming batches to the table schema (e.g. CDC nullability mismatches)
         // causing Vortex assertion failures. An error from the input stream is the source
@@ -411,13 +428,15 @@ impl CayenneDataSink {
             Err(versioned_append_refused(self.table.table_name()))
         } else if let Some(interval) = self.context.stream_publish_interval()
             && self.table.key_resolver()?.is_none()
+            && !inserts_as_one_write(context)
             && !self.is_unkeyed_load_into_empty_table().await
         {
             // A keyed conflict-policy write is one statement: validation must
             // finish before any part is visible. An unkeyed load into an empty
             // table is written as one append too (see
-            // `is_unkeyed_load_into_empty_table`). Other streams may publish in
-            // segments to bound latency.
+            // `is_unkeyed_load_into_empty_table`), as are rows their caller
+            // holds and acknowledges together (`InsertAsOneWrite`). Other
+            // streams may publish in segments to bound latency.
             // Append path with bounded publish latency: cut the input stream
             // into age/size-bounded segments and run a complete
             // prepare→stage→publish write per segment, so rows on a long-lived
@@ -427,6 +446,11 @@ impl CayenneDataSink {
                 stream: normalized,
                 interval,
             })
+        } else if !crate::catalog::commits_deferred() && !super::write_lock_held::is_held() {
+            *committed = true;
+            self.write_all_append_grouped(normalized, context)
+                .await
+                .map(AdmittedWrite::Written)
         } else {
             // Append path: `write_all_append` uses the existing-staging helpers
             // that assume the caller already holds the write lock. When
@@ -443,6 +467,75 @@ impl CayenneDataSink {
 }
 
 impl CayenneDataSink {
+    /// The append path, committing in a group with other writes when it goes
+    /// inline: the inline write buffers its catalog change under the write
+    /// lock, and this waits for the commit that carries it only after the
+    /// lock is released, so writes to one table share commits instead of each
+    /// committing alone under the lock. Its rows become visible only once that
+    /// commit lands. A write that does not go inline commits under the lock,
+    /// as before.
+    async fn write_all_append_grouped(
+        &self,
+        data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+    ) -> DFResult<u64> {
+        // The commit and publish below run in a task of their own, which holds
+        // this permit until it ends (`super::hand_over`). Taken within the
+        // caller's write, before anything is buffered.
+        let permit = self
+            .table
+            .admit_write()
+            .map_err(datafusion_common::DataFusionError::from)?;
+        let grouped = Arc::new(crate::catalog::GroupedInline::default());
+        let rows = crate::catalog::with_grouped_inline(Arc::clone(&grouped), async {
+            let write_guard =
+                super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
+            self.write_all_append(data, context, write_guard).await
+        })
+        .await;
+        let Some(after_commit) = grouped.take() else {
+            // Nothing went inline: the write committed as it went, and only
+            // its acknowledgement commit is left.
+            let rows = rows?;
+            crate::catalog::commit_at_acknowledgement_for(
+                self.table.catalog().as_ref(),
+                self.table.table_id(),
+            )
+            .await
+            .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+            return Ok(rows);
+        };
+        self.table.seal_unpublished(after_commit.scope());
+        // A write that failed part way commits what it already handed to the
+        // catalog too, as it would have outside the group, so nothing applied
+        // there is left unpublished. A caller dropped while the commit or the
+        // publish is in flight drops only this handle: the task still publishes
+        // what the commit makes durable, as the overwrite path's does.
+        let catalog = Arc::clone(self.table.catalog());
+        let table_id = self.table.table_id().to_string();
+        let committed = tokio::spawn(async move {
+            let _permit = permit;
+            let committed = after_commit
+                .commit_pending_for(catalog.as_ref(), &table_id)
+                .await;
+            if committed.is_ok() {
+                after_commit.run().await;
+            }
+            committed
+        })
+        .await
+        .map_err(|source| {
+            datafusion_common::DataFusionError::from(super::Error::TaskPanicked {
+                table: self.table.table_name().to_string(),
+                source,
+            })
+        })?;
+        let rows = rows.map_err(datafusion_common::DataFusionError::from)?;
+        committed
+            .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+        Ok(rows)
+    }
+
     /// Resolve the transaction active on this write's request
     /// context, if any.
     ///
@@ -1133,6 +1226,280 @@ mod tests {
             3,
             "the published segment stays visible"
         );
+    }
+
+    /// An insert of rows its caller holds and acknowledges together is never
+    /// published in parts: rows that waited past the publish interval are not
+    /// visible while it runs, and an error at its end leaves none stored, so a
+    /// caller that sends them again stores each once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_insert_as_one_write_publishes_no_part_when_it_fails() {
+        const INTERVAL_MS: u64 = 100;
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            stream_publish_interval_ms: INTERVAL_MS,
+            ..VortexConfig::default()
+        };
+        // Two tables written the same way, but for the marker: the unmarked
+        // one shows when a part of a write past its publish interval is
+        // published, and the marked one must have published none by then.
+        let mut tables = Vec::with_capacity(2);
+        for name in ["one_write", "in_parts"] {
+            let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
+            let provider =
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(Arc::clone(&context))
+                    .create(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: format!("{data_dir}/{name}"),
+                        partition_column: None,
+                        vortex_config: vortex_config.clone(),
+                    })
+                    .await
+                    .expect("table created");
+            // A stored row, so an unmarked append takes the segmented path.
+            append_rows(
+                &provider,
+                &context,
+                &schema,
+                &ctx,
+                vec![int64_batch(&schema, vec![100])],
+            )
+            .await
+            .expect("seed");
+            tables.push((provider, context));
+        }
+
+        // Each input sends its rows, then waits until the test lets it fail.
+        // The unmarked one sends its rows only once the marked sink has taken
+        // its own, so the marked sink has held its rows at least as long when
+        // the unmarked one publishes.
+        let fail = Arc::new(tokio::sync::Semaphore::new(0));
+        let marked_took_its_rows = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut writes = Vec::with_capacity(2);
+        for ((provider, context), marked) in tables.iter().zip([true, false]) {
+            let stream_schema = Arc::clone(&schema);
+            let release = Arc::clone(&fail);
+            let marked_took = Arc::clone(&marked_took_its_rows);
+            let batches = futures::stream::unfold(0_i64, move |i| {
+                let schema = Arc::clone(&stream_schema);
+                let release = Arc::clone(&release);
+                let marked_took = Arc::clone(&marked_took);
+                async move {
+                    match i {
+                        0 => {
+                            if !marked {
+                                marked_took.acquire().await.expect("open").forget();
+                            }
+                            Some((Ok(int64_batch(&schema, vec![1, 2])), 1))
+                        }
+                        1 => {
+                            // Asked for more: the sink has taken the rows.
+                            if marked {
+                                marked_took.add_permits(1);
+                            }
+                            release.acquire().await.expect("open").forget();
+                            Some((
+                                Err(DataFusionError::Execution("connection closed".to_string())),
+                                2,
+                            ))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            let stream = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), batches));
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                InsertOp::Append,
+                Arc::clone(&schema),
+                Arc::clone(context),
+            );
+            let mut config = ctx.copied_config();
+            if marked {
+                config = config.with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+            }
+            let task_ctx = Arc::new(
+                datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
+            );
+            writes.push(tokio::spawn(async move {
+                sink.write_all(stream, &task_ctx).await
+            }));
+        }
+        let (one_write, in_parts) = (&tables[0].0, &tables[1].0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while visible_rows(&ctx, in_parts).await < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "premise: the unmarked insert published its rows past its publish interval"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            visible_rows(&ctx, one_write).await,
+            1,
+            "no part of the marked insert is visible while it runs, past its publish interval"
+        );
+        fail.add_permits(writes.len());
+        for write in writes {
+            write.await.expect("join").expect_err("the input failed");
+        }
+        assert_eq!(
+            visible_rows(&ctx, one_write).await,
+            1,
+            "the failed insert stored none of its rows"
+        );
+        assert_eq!(
+            visible_rows(&ctx, in_parts).await,
+            3,
+            "premise: the unmarked insert's published part stays"
+        );
+    }
+
+    /// The `.vortex` files under `dir`, at any depth.
+    fn data_files_under(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .map(|path| {
+                if path.is_dir() {
+                    data_files_under(&path)
+                } else {
+                    usize::from(path.extension().is_some_and(|ext| ext == "vortex"))
+                }
+            })
+            .sum()
+    }
+
+    /// A plain append whose rows pass the inline admission cap is written as
+    /// data files, planned from the size its insert states
+    /// ([`datafusion_dml::InsertSizeBytes`]): as many files, encoded side by
+    /// side, as that size fills, up to the table's write concurrency. The same
+    /// rows with no stated size are planned from the few the admission buffer
+    /// held when its cap tripped, and go to one file on one encoder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_append_is_planned_from_the_size_its_insert_states() {
+        const BATCHES: i64 = 8;
+        const ROWS_EACH: i64 = 10_000;
+        const WRITE_CONCURRENCY: usize = 2;
+        // No encode budget is installed, so a write encodes on every shard it
+        // plans, and the files it leaves count them.
+        let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
+            .lock()
+            .await;
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            write_concurrency: Some(WRITE_CONCURRENCY),
+            // Two of the eight batches pass the cap, so each append below is
+            // written as data files, with 20,000 of its 80,000 rows buffered.
+            inline_max_rows: 15_000,
+            // No compaction pass merges the files before they are counted.
+            compaction_trigger_files: 1_000,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        for (name, states_its_size, files) in
+            [("stated", true, WRITE_CONCURRENCY), ("unstated", false, 1)]
+        {
+            let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
+            let provider =
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(Arc::clone(&context))
+                    .create(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: format!("{data_dir}/{name}"),
+                        partition_column: None,
+                        vortex_config: vortex_config.clone(),
+                    })
+                    .await
+                    .expect("table created");
+            // A stored row, kept inline: the append below is not a first load.
+            append_rows(
+                &provider,
+                &context,
+                &schema,
+                &ctx,
+                vec![int64_batch(&schema, vec![-1])],
+            )
+            .await
+            .expect("seed");
+            let table_dir = std::path::PathBuf::from(format!("{data_dir}/{name}"));
+            assert_eq!(
+                data_files_under(&table_dir),
+                0,
+                "{name}: premise: the seed row is stored inline"
+            );
+
+            let mut config = ctx
+                .copied_config()
+                .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+            if states_its_size {
+                // Four target files: past the write concurrency whatever the
+                // size of one encode shard, which is at most a target file.
+                let bytes = 4 * context.target_file_size_bytes() as u64;
+                config = config.with_extension(Arc::new(datafusion_dml::InsertSizeBytes(bytes)));
+            }
+            let task_ctx = Arc::new(
+                datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
+            );
+            let batches: Vec<datafusion::error::Result<RecordBatch>> = (0..BATCHES)
+                .map(|batch| {
+                    Ok(int64_batch(
+                        &schema,
+                        (batch * ROWS_EACH..(batch + 1) * ROWS_EACH).collect(),
+                    ))
+                })
+                .collect();
+            let stream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter(batches),
+            ));
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                InsertOp::Append,
+                Arc::clone(&schema),
+                Arc::clone(&context),
+            );
+            let rows = sink.write_all(stream, &task_ctx).await.expect("append");
+            assert_eq!(rows, 80_000, "{name}: the append reports every row");
+            assert_eq!(
+                data_files_under(&table_dir),
+                files,
+                "{name}: the data files the append wrote"
+            );
+            assert_eq!(
+                visible_rows(&ctx, &provider).await,
+                80_001,
+                "{name}: the seed row and every appended row are stored once"
+            );
+        }
     }
 
     async fn assert_segment_visibility(keyed: bool) {
