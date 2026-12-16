@@ -56805,26 +56805,36 @@ impl CayenneTableProvider {
                 .meta_fetch_concurrency,
         );
 
+        // The statistics the previous listing carries. An append adds files
+        // without changing a listed one, and a compaction of a flat table names
+        // the files it does not merge under their keys. So this listing takes
+        // the statistics of every file the previous one still lists from it,
+        // not from `scan_file_statistics`: an in-order pass over more files than
+        // that LRU holds evicts each entry before the next pass reads it. A file
+        // matches as a cache entry does, by its object metadata and the
+        // statistics schema, and only while no clear of the cache has happened
+        // since that listing was built, so a statistic reused here is one the
+        // cache served, or would still serve had it kept it.
+        //
+        // The previous listing is loaded before the position deletes are
+        // compared: when this scan's are still the live ones after the load, that
+        // listing holds no statistics adjusted for a later delete. A subset
+        // capture lists a few files, which cost less to look up than a map of
+        // the whole listing.
+        let statistics_generation = self.scan_file_statistics_flights.generation();
+        let previous = self.cached_snapshot_listing.load_full();
         let publishes_statistics = request.captured_files.is_none_or(|captured| {
             Arc::ptr_eq(
                 &captured.positions,
                 &self.pk_deletion_strategy.position_cache().load(),
             )
         });
-        // The statistics the previous listing carries. An append adds files
-        // without changing a listed one, and a compaction of a flat table names
-        // the files it does not merge under their keys, so the listing either
-        // forces takes the statistics of every file it still lists from there
-        // instead of from `scan_file_statistics`: an in-order pass over more
-        // files than that LRU holds evicts each entry before the next pass reads
-        // it. A file matches as a cache entry does, by its object metadata and
-        // the statistics schema, and only while no clear of the cache has
-        // happened since that listing was built, so a statistic reused here is
-        // one the cache served, or would still serve had it kept it.
-        let statistics_generation = self.scan_file_statistics_flights.generation();
-        let previous = self.cached_snapshot_listing.load_full().filter(|cached| {
+        let previous = previous.filter(|cached| {
             collect_stats
                 && publishes_statistics
+                && request
+                    .captured_files
+                    .is_none_or(|captured| captured.whole_snapshot)
                 && cached.statistics_generation == statistics_generation
                 && cached.statistics_schema == request.file_statistics_schema
         });

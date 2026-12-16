@@ -18,9 +18,11 @@ limitations under the License.
 //!
 //! A scan that collects statistics takes each file's from the table's previous
 //! cached listing when that listing still lists the file unchanged, else from
-//! the provider's in-memory cache, else from its persisted
-//! `cayenne_snapshot_file_statistics` row, else from the Vortex footer — and a
-//! footer read then rewrites the row.
+//! the provider's in-memory cache, else from what is stored for the file — the
+//! statistics its writer recorded with it in the table's manifest, or, for a
+//! table whose files carry none, its persisted
+//! `cayenne_snapshot_file_statistics` row — else from the Vortex footer. A
+//! footer read rewrites the persisted row of a table that keeps one.
 //! Scans of one table that miss together — a self-join or a CTE read twice in
 //! one plan, or two concurrent queries — would each read every footer and
 //! upsert every row. [`ScanFileStatisticsFlights`] runs one collection per file
