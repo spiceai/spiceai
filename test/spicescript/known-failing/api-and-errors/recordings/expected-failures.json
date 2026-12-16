@@ -85,24 +85,6 @@
       "group": "api-and-errors"
     }
   ],
-  "http-request-body-limit": [
-    {
-      "run": "http-request-body-limit",
-      "who": "default",
-      "key": "source-exec: {\"poster\":\"cat > /tmp/post.py <<'PY'\\nimport gzip, http.client, json, sys\\nhost, port, key = sys.argv[1], int(sys.argv[2]), sys.argv[3]\\ndef post(path, ctype, body, encoding=None):\\n conn = http.client.HTTPConnection(host, port, timeout=60)\\n headers = {'content-type': ctype, 'x-api-key': key}\\n if encoding:\\n headers['content-encoding'] = encoding\\n conn.request('POST', path, body=body, headers=headers)\\n r = conn.getresponse()\\n return r.status, r.read()[:200].decode(errors='replace')\\ndef logs(n):\\n recs = [{'timeUnixNano': str(1900000000000000000 + i), 'body': {'stringValue': 'record-%d' % i}} for i in range(n)]\\n return json.dumps({'resourceLogs': [{'scopeLogs': [{'logRecords': recs}]}]}).encode()\\ndef metrics(n):\\n pts = [{'timeUnixNano': str(1900000000000000000 + i), 'asInt': str(i)} for i in range(n)]\\n return json.dumps({'resourceMetrics': [{'scopeMetrics': [{'metrics': [{'name': 'big', 'gauge': {'dataPoints': pts}}]}]}]}).encode()\\nMiB = 1048576\\ncases = [\\n ('logs just under 2 MiB', '/v1/logs', 'application/json', logs(19000), None),\\n ('logs 3 MiB', '/v1/logs', 'application/json', logs(30000), None),\\n ('logs 3 MiB, gzip', '/v1/logs', 'application/json', gzip.compress(logs(30000)), 'gzip'),\\n ('metrics 3 MiB', '/v1/metrics', 'application/json', metrics(45000), None),\\n ('sql 3 MiB', '/v1/sql', 'text/plain', (\\\"SELECT length('\\\" + 'x' * (3 * MiB) + \\\"') AS n\\\").encode(), None),\\n]\\nbad = 0\\nfor name, path, ctype, body, enc in cases:\\n status, text = post(path, ctype, body, enc)\\n print('%-24s %8.2f MiB status %s %s' % (name, len(body) / MiB, status, text if status != 200 else ''), file=sys.stderr)\\n if status != 200:\\n bad += 1\\nsys.exit(1 if bad else 0)\\nPY\\npython3 /tmp/post.py ${instance.host_from_container} ${instance.http_port} ${instance.api_key}\\n\"}",
-      "kind": "other",
-      "signature": "`sh -c cat > <path> <<'PY'",
-      "group": "api-and-errors"
-    },
-    {
-      "run": "http-request-body-limit",
-      "who": "default",
-      "key": "query: SELECT count(*) AS n FROM otel_logs",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"79000\\\"\", actual: \"\\\"49000\\\"\" }",
-      "group": "api-and-errors"
-    }
-  ],
   "refresh-api-changes": [
     {
       "run": "refresh-api-changes",

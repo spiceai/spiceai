@@ -1,11 +1,7 @@
-# Known failing: an authenticated HTTP request body over 2 MiB is refused with
-# `413 Failed to buffer the request body: length limit exceeded`, though the
-# router sets a 128 MiB limit for authenticated endpoints (a comment on
-# `DEFAULT_REQUEST_BODY_LIMIT` says it is there for SQL inserts and LLM
-# requests, and the OTLP/HTTP receivers are said to share it). axum's own
-# default of 2 MiB on its body extractors applies first, since nothing raises
-# it with `DefaultBodyLimit`. An OTLP exporter that sends 2.5 MiB of
-# uncompressed logs gets a 413, which OTLP exporters do not retry.
+# Guards the request body limit of authenticated HTTP endpoints: a body over
+# 2 MiB (axum's default extractor limit) must be accepted up to the 128 MiB
+# the router sets. An OTLP exporter that sends 2.5 MiB of uncompressed logs
+# must not get a 413, because OTLP exporters do not retry it.
 name: http-request-body-limit
 duration: 40s
 description: >

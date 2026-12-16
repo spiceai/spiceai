@@ -76,7 +76,7 @@ use telemetry::timing::RecordedDuration;
 use axum::{
     Extension,
     body::Body,
-    extract::MatchedPath,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::{Method, Request},
     middleware::{self, Next},
     response::IntoResponse,
@@ -666,9 +666,12 @@ pub(crate) fn routes(
         .layer(Extension(config));
 
     // Apply request body size limit to prevent DoS attacks via unbounded request payloads
-    // This must be applied as a route layer before auth
-    authenticated_router =
-        authenticated_router.route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
+    // This must be applied as a route layer before auth.
+    // axum's extractors (`Bytes`, `String`, `Json`) enforce their own 2 MiB `DefaultBodyLimit`
+    // unless it is set, so both limits are set to the same value.
+    authenticated_router = authenticated_router
+        .route_layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT))
+        .route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
 
     // Inside authentication and the client certificate gate below, so a request
     // either of them refuses never initializes a component from its headers.
