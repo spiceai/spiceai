@@ -1,6 +1,6 @@
-# Known failing: a MySQL CDC dataset keyed on a `binary(n)` column mishandles
-# a key whose last byte is 0x00: a change that names the row by that key (even
-# an update of a non-key column) adds a second row instead of changing it.
+# Guards a MySQL CDC dataset keyed on a `binary(n)` column: a key whose last
+# byte is 0x00 keeps its full width, so a change that names the row by that key
+# (even an update of a non-key column) changes the row instead of adding one.
 name: mysql-cdc-binary-key-trailing-zero
 duration: 60s
 description: >
