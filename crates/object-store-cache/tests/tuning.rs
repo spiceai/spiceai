@@ -101,15 +101,18 @@ async fn slab_size_override_sets_the_slab_size() {
 }
 
 /// `NodeCacheConfig::file_bytes` sets the size of new slab files: 12 one-MiB
-/// blocks in 3-entry files make four files, none longer than the setting; a
-/// reopen with another size (and with none) serves every old block with no
-/// GET, and the files on disk keep their size.
+/// blocks in 3-entry files make four files, none longer than the setting. A
+/// reopen with twice the size serves every old block with no GET and writes
+/// a new object's 6 blocks into files longer than the old size; a reopen with
+/// none serves both objects with no GET. Old files keep their length.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_size_sets_new_files_and_old_files_keep_theirs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(TestStore::default());
     let want = data(1, 12 * MIB);
+    let more = data(2, 6 * MIB);
     put(&store, "t/a.vortex", &want).await;
+    put(&store, "t/b.vortex", &more).await;
     let file = 3 * entry_len(MIB);
     let open_with_size = |file_bytes: Option<u64>| {
         open_retrying(
@@ -123,6 +126,12 @@ async fn file_size_sets_new_files_and_old_files_keep_theirs() {
             Tuning::default(),
         )
     };
+    let files = || -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+        slab_files(&blocks_dir(dir.path()), "dat")
+            .into_iter()
+            .collect()
+    };
+
     let cache = open_with_size(Some(file)).await;
     let cached = wrap(&cache, &store);
     read_blocks(&cached, "t/a.vortex", &want).await;
@@ -130,39 +139,60 @@ async fn file_size_sets_new_files_and_old_files_keep_theirs() {
     assert_eq!(cache.stats().entries, 12);
     cache.close().await.expect("close");
     drop((cached, cache));
-    let lens: Vec<u64> = slab_files(&blocks_dir(dir.path()), "dat")
-        .iter()
-        .map(|(_, len)| *len)
-        .collect();
-    assert_eq!(lens.len(), 4, "four 3-entry files");
+    let first = files();
+    assert_eq!(first.len(), 4, "four 3-entry files: {first:?}");
     assert!(
-        lens.iter().all(|len| *len <= file),
-        "{lens:?} within {file}"
+        first.values().all(|len| *len <= file),
+        "{first:?} within {file}"
     );
 
-    for other in [Some(2 * file), None] {
-        let cache = open_with_size(other).await;
-        let before = store.gets();
-        let cached = wrap(&cache, &store);
-        read_blocks(&cached, "t/a.vortex", &want).await;
-        assert_eq!(store.gets(), before, "reopened with {other:?}: no GETs");
-        cache.close().await.expect("close");
-        drop((cached, cache));
-        let reopened: Vec<u64> = slab_files(&blocks_dir(dir.path()), "dat")
-            .iter()
-            .map(|(_, len)| *len)
-            .collect();
-        assert_eq!(reopened, lens, "files on disk keep their size");
+    let cache = open_with_size(Some(2 * file)).await;
+    let cached = wrap(&cache, &store);
+    let before = store.gets();
+    read_blocks(&cached, "t/a.vortex", &want).await;
+    assert_eq!(store.gets(), before, "old blocks served with no GET");
+    read_blocks(&cached, "t/b.vortex", &more).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 18);
+    cache.close().await.expect("close");
+    drop((cached, cache));
+    let second = files();
+    let new: Vec<u64> = second
+        .iter()
+        .filter(|(path, _)| !first.contains_key(*path))
+        .map(|(_, len)| *len)
+        .collect();
+    assert_eq!(new, vec![2 * file], "one 6-entry file of the new size");
+    for (path, len) in &first {
+        assert_eq!(second.get(path), Some(len), "{path:?} keeps its length");
     }
+
+    let cache = open_with_size(None).await;
+    let cached = wrap(&cache, &store);
+    let before = store.gets();
+    read_blocks(&cached, "t/a.vortex", &want).await;
+    read_blocks(&cached, "t/b.vortex", &more).await;
+    assert_eq!(store.gets(), before, "every block served with no GET");
+    cache.close().await.expect("close");
+    drop((cached, cache));
+    assert_eq!(files(), second, "files on disk keep their length");
 }
 
 /// A file size over an eighth of the budget, not a multiple of 4 KiB, or too
-/// small for one entry is refused; an eighth is accepted.
+/// small for one entry is refused; an eighth and exactly one entry are
+/// accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_size_is_validated() {
     let budget = 64 * MIB;
     let mut seen = Vec::new();
-    for file in [budget / 8 + 4096, budget / 8 + 1, 4096, budget / 8] {
+    for file in [
+        budget / 8 + 4096,
+        budget / 8 + 1,
+        4096,
+        4 * MIB + 1,
+        budget / 8,
+        entry_len(MIB),
+    ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = NodeCacheConfig {
             dir: dir.path().to_path_buf(),
@@ -180,7 +210,7 @@ async fn file_size_is_validated() {
             cache.close().await.expect("close");
         }
     }
-    assert_eq!(seen, vec![true, true, true, false]);
+    assert_eq!(seen, vec![true, true, true, true, false, false]);
 }
 
 /// An upload through the wrapper is copied into the cache by default and not
