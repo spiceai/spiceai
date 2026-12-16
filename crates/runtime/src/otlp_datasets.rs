@@ -133,6 +133,14 @@ pub fn signal_of_from(from: &str) -> Option<Result<OtlpSignal, ()>> {
 
 /// Whether the spicepod dataset's params set `name` to `all` (case ignored), as the sink's
 /// `otlp_metrics` param is checked.
+/// Whether a spicepod dataset sets the param `name`, to any value.
+fn param_is_set(dataset: &SpicepodDataset, name: &str) -> bool {
+    dataset
+        .params
+        .as_ref()
+        .is_some_and(|params| params.data.contains_key(name))
+}
+
 fn param_is_all(dataset: &SpicepodDataset, name: &str) -> bool {
     dataset
         .params
@@ -308,17 +316,19 @@ pub fn refresh_sql_message(signal: OtlpSignal) -> String {
 /// The acceleration settings that decide whether a dataset keeps the records exported to it.
 /// They are read alike from a spicepod dataset, to find a signal's stores, and from the
 /// dataset the connector loads, so the two cannot disagree.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreAcceleration {
     /// The engine; `None` for an engine the runtime does not have, such as a removed one.
     pub engine: Option<Engine>,
     pub refresh_mode: Option<RefreshMode>,
     /// `mode: file_update`.
     pub file_update: bool,
-    /// Sets `primary_key`.
-    pub primary_key: bool,
     /// Sets `refresh_sql`.
     pub refresh_sql: bool,
+    /// The columns `primary_key` names; empty when it sets none.
+    pub primary_key: Vec<String>,
+    /// The columns the `indexes` name.
+    pub indexed: Vec<String>,
 }
 
 impl StoreAcceleration {
@@ -331,28 +341,58 @@ impl StoreAcceleration {
                 engine: Some(acceleration.engine),
                 refresh_mode: acceleration.refresh_mode,
                 file_update: acceleration.mode == Mode::FileUpdate,
-                primary_key: acceleration.primary_key.is_some(),
                 refresh_sql: acceleration.refresh_sql.is_some(),
+                primary_key: acceleration
+                    .primary_key
+                    .iter()
+                    .flat_map(|key| key.iter().map(str::to_string))
+                    .collect(),
+                indexed: acceleration
+                    .indexes
+                    .keys()
+                    .flat_map(|key| key.iter().map(str::to_string))
+                    .collect(),
             })
     }
 
-    /// A spicepod dataset's acceleration, where an unset engine is Cayenne and a removed one
-    /// is not; `None` when it has none enabled.
-    fn of_spicepod(dataset: &SpicepodDataset) -> Option<Self> {
-        dataset
+    /// A spicepod dataset's acceleration, read as the runtime reads it: an unset engine is the
+    /// default one, a removed one is none, and column references are parsed alike. `None`
+    /// when it has none enabled.
+    ///
+    /// # Errors
+    ///
+    /// When a `primary_key` or index does not parse, which fails the dataset's load.
+    fn of_spicepod(
+        dataset: &SpicepodDataset,
+    ) -> Result<Option<Self>, util::column_reference::Error> {
+        let Some(acceleration) = dataset
             .acceleration
             .as_ref()
             .filter(|acceleration| acceleration.enabled)
-            .map(|acceleration| Self {
-                engine: match acceleration.engine.as_deref() {
-                    None => Some(Engine::default()),
-                    Some(engine) => Engine::try_from(engine).ok(),
-                },
-                refresh_mode: acceleration.refresh_mode.clone().map(RefreshMode::from),
-                file_update: acceleration.mode == spicepod::acceleration::Mode::FileUpdate,
-                primary_key: acceleration.primary_key.is_some(),
-                refresh_sql: acceleration.refresh_sql.is_some(),
-            })
+        else {
+            return Ok(None);
+        };
+        let primary_key = acceleration
+            .primary_key
+            .as_deref()
+            .map(util::column_reference::parse)
+            .transpose()?
+            .unwrap_or_default();
+        let mut indexed = Vec::new();
+        for key in acceleration.indexes.keys() {
+            indexed.extend(util::column_reference::parse(key)?);
+        }
+        Ok(Some(Self {
+            engine: match acceleration.engine.as_deref() {
+                None => Some(Engine::default()),
+                Some(engine) => Engine::try_from(engine).ok(),
+            },
+            refresh_mode: acceleration.refresh_mode.clone().map(RefreshMode::from),
+            file_update: acceleration.mode == spicepod::acceleration::Mode::FileUpdate,
+            refresh_sql: acceleration.refresh_sql.is_some(),
+            primary_key,
+            indexed,
+        }))
     }
 }
 
@@ -376,24 +416,67 @@ pub fn keeps_exports_error(
     }
     if acceleration.refresh_mode == Some(RefreshMode::Append)
         && time_column.is_none()
-        && !acceleration.primary_key
+        && acceleration.primary_key.is_empty()
     {
         return Some(unordered_append_message(signal));
     }
     None
 }
 
+/// E5, for a `primary_key` or index column the dataset does not keep: one of the store columns
+/// of `projection`, or of every store column when it is `None`. The acceleration refuses such a
+/// key, and no restart changes that.
+fn unkept_key_column(
+    signal: OtlpSignal,
+    acceleration: &StoreAcceleration,
+    projection: Option<&[usize]>,
+) -> Option<String> {
+    let schema = signal.store_schema();
+    let kept = |name: &str| {
+        schema
+            .index_of(name)
+            .is_ok_and(|index| projection.is_none_or(|kept| kept.contains(&index)))
+    };
+    let (setting, column) = acceleration
+        .primary_key
+        .iter()
+        .map(|column| ("acceleration.primary_key", column))
+        .chain(
+            acceleration
+                .indexed
+                .iter()
+                .map(|column| ("acceleration.indexes", column)),
+        )
+        .find(|(_, column)| !kept(column))?;
+    let columns = match projection {
+        Some(kept) => kept
+            .iter()
+            .map(|index| format!("'{}'", schema.field(*index).name()))
+            .collect::<Vec<_>>(),
+        None => schema
+            .fields()
+            .iter()
+            .map(|field| format!("'{}'", field.name()))
+            .collect(),
+    }
+    .join(", ");
+    Some(format!(
+        "`{setting}` names '{column}', which must be one of the dataset's columns: {columns}. See: {OTLP_DOCS}"
+    ))
+}
+
 /// The store columns a `from: otlp:<signal>` dataset keeps ([`store_projection`]), or why the
 /// connector refuses it: E6 for an acceleration other than Cayenne's, then
-/// [`keeps_exports_error`], E10 for `refresh_sql` and E5 for its `columns:`. A refused
-/// dataset never loads until its configuration changes, so [`store_targets`] leaves it out.
+/// [`keeps_exports_error`], E10 for `refresh_sql`, and E5 for its `columns:` and for a key
+/// column it does not keep. A refused dataset never loads until its configuration changes, so
+/// [`store_targets`] leaves it out.
 ///
 /// # Errors
 ///
 /// The message of the first rule the dataset breaks.
 pub fn otlp_store_columns<'a>(
     signal: OtlpSignal,
-    acceleration: Option<StoreAcceleration>,
+    acceleration: Option<&StoreAcceleration>,
     columns: impl IntoIterator<Item = &'a str>,
     time_column: Option<&str>,
 ) -> Result<Option<Vec<usize>>, String> {
@@ -402,13 +485,35 @@ pub fn otlp_store_columns<'a>(
     else {
         return Err(acceleration_required_message(signal));
     };
-    if let Some(message) = keeps_exports_error(signal, &acceleration, time_column) {
+    if let Some(message) = keeps_exports_error(signal, acceleration, time_column) {
         return Err(message);
     }
     if acceleration.refresh_sql {
         return Err(refresh_sql_message(signal));
     }
-    store_projection(signal, columns, time_column)
+    let projection = store_projection(signal, columns, time_column)?;
+    match unkept_key_column(signal, acceleration, projection.as_deref()) {
+        Some(message) => Err(message),
+        None => Ok(projection),
+    }
+}
+
+/// Why the `sink` connector refuses a dataset that sets the deprecated `otlp_metrics: all`, so
+/// that it stores no metrics: the retired `otlp_logs` (E4), an acceleration that would lose the
+/// metrics or cannot run ([`keeps_exports_error`]), or a key column the metrics store does not
+/// have (E5). `None` when it loads.
+#[must_use]
+pub fn legacy_metrics_store_error(
+    sets_retired_logs_param: bool,
+    acceleration: Option<&StoreAcceleration>,
+    time_column: Option<&str>,
+) -> Option<String> {
+    if sets_retired_logs_param {
+        return Some(retired_logs_param_message());
+    }
+    let acceleration = acceleration?;
+    keeps_exports_error(OtlpSignal::Metrics, acceleration, time_column)
+        .or_else(|| unkept_key_column(OtlpSignal::Metrics, acceleration, None))
 }
 
 /// W4, for a `sink` dataset that sets the deprecated `params.otlp_metrics: all`.
@@ -722,14 +827,20 @@ impl StoreTarget {
 
 /// The datasets of `runtime`'s app that store `signal` and set `access: read_write`. A
 /// dataset that does not set it stores nothing, which is logged once per process through
-/// `once_tracer`. A dataset its connector refuses ([`otlp_store_columns`], and
-/// [`keeps_exports_error`] for the deprecated `sink` with `otlp_metrics: all`) never loads
-/// until the spicepod changes, and its load error explains why, so it is left out here rather
-/// than holding back every export of its signal ([`readiness`]).
+/// `once_tracer`.
+///
+/// A dataset its connector refuses ([`otlp_store_columns`], and
+/// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) never
+/// loads until the spicepod changes, and its load error explains why, so it is left out here
+/// rather than holding back every export of its signal ([`readiness`]). The exception is a
+/// dataset whose table is writable (`is_writable`): an edit the connector refused left the
+/// table it replaced serving, and that table stores exports in the columns it holds
+/// ([`with_table_columns`]).
 pub(crate) async fn store_targets(
     runtime: Option<&Weak<Runtime>>,
     signal: OtlpSignal,
     once_tracer: &OnceTracer,
+    is_writable: impl Fn(&TableReference) -> bool,
 ) -> Vec<StoreTarget> {
     let Some(runtime) = runtime.and_then(Weak::upgrade) else {
         return Vec::new();
@@ -745,31 +856,34 @@ pub(crate) async fn store_targets(
             continue;
         }
         let otlp = signal_of_from(&dataset.from).is_some();
-        let acceleration = StoreAcceleration::of_spicepod(dataset);
+        let table = TableReference::from(dataset.name.as_str());
         let time_column = dataset.time_column.as_deref();
         // Only `from: otlp:<signal>` keeps the columns `columns:` lists. A `sink` dataset with
         // the deprecated `otlp_metrics: all` takes every column, as it did before `columns:`
         // selected any: its `columns:` may only describe them, and its table already holds
         // them all.
-        let projection = if otlp {
-            let Ok(projection) = otlp_store_columns(
+        let checked = match StoreAcceleration::of_spicepod(dataset) {
+            Err(_) => None,
+            Ok(acceleration) if otlp => otlp_store_columns(
                 signal,
-                acceleration,
+                acceleration.as_ref(),
                 dataset.columns.iter().map(|column| column.name.as_str()),
                 time_column,
-            ) else {
-                continue;
-            };
-            projection
-        } else {
-            if acceleration.is_some_and(|acceleration| {
-                keeps_exports_error(signal, &acceleration, time_column).is_some()
-            }) {
-                continue;
-            }
-            None
+            )
+            .ok(),
+            Ok(acceleration) => legacy_metrics_store_error(
+                param_is_set(dataset, RETIRED_LOGS_PARAM),
+                acceleration.as_ref(),
+                time_column,
+            )
+            .is_none()
+            .then_some(None),
         };
-        let table = TableReference::from(dataset.name.as_str());
+        let projection = match checked {
+            Some(projection) => projection,
+            None if is_writable(&table) => None,
+            None => continue,
+        };
         if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
             continue;
@@ -821,7 +935,15 @@ impl SignalStore {
     pub(crate) async fn ready_targets(&self) -> Result<Vec<StoreTarget>, Status> {
         let targets = match &self.targets_override {
             Some(targets) => targets.clone(),
-            None => store_targets(self.runtime.as_ref(), self.signal, &self.once_tracer).await,
+            None => {
+                store_targets(
+                    self.runtime.as_ref(),
+                    self.signal,
+                    &self.once_tracer,
+                    |table| self.datafusion.is_writable(table),
+                )
+                .await
+            }
         };
         if targets.is_empty() {
             let message = no_store_message(self.signal);
@@ -1122,15 +1244,21 @@ mod tests {
         use spicepod::acceleration::{
             Acceleration as Spec, Mode as SpecMode, RefreshMode as SpecRefresh,
         };
+        let check_columns =
+            |acceleration: Option<Spec>, columns: &[&str], time_column: Option<&str>| {
+                let mut dataset = spicepod_dataset("otlp:traces", &[]);
+                dataset.acceleration = acceleration;
+                otlp_store_columns(
+                    OtlpSignal::Traces,
+                    StoreAcceleration::of_spicepod(&dataset)
+                        .expect("column references parse")
+                        .as_ref(),
+                    columns.iter().copied(),
+                    time_column,
+                )
+            };
         let check = |acceleration: Option<Spec>, time_column: Option<&str>| {
-            let mut dataset = spicepod_dataset("otlp:traces", &[]);
-            dataset.acceleration = acceleration;
-            otlp_store_columns(
-                OtlpSignal::Traces,
-                StoreAcceleration::of_spicepod(&dataset),
-                [],
-                time_column,
-            )
+            check_columns(acceleration, &[], time_column)
         };
         let loads = |acceleration: Option<Spec>| check(acceleration, None).is_ok();
         let engine = |engine: Option<&str>, enabled: bool| {
@@ -1188,25 +1316,107 @@ mod tests {
             ),
             Err(refresh_sql_message(OtlpSignal::Traces))
         );
+
+        // A key or index column must be one the dataset keeps, or the acceleration refuses it.
+        let keyed = |primary_key: &str, index: Option<&str>| {
+            let mut indexes = std::collections::HashMap::new();
+            if let Some(index) = index {
+                indexes.insert(
+                    index.to_string(),
+                    spicepod::acceleration::IndexType::Enabled,
+                );
+            }
+            Some(Spec {
+                primary_key: Some(primary_key.to_string()),
+                indexes,
+                ..Spec::default()
+            })
+        };
+        check(keyed("(trace_id, span_id)", Some("span_name")), None).expect("store columns");
+        assert_eq!(
+            check(keyed("no_such_column", None), None),
+            Err(format!(
+                "`acceleration.primary_key` names 'no_such_column', which must be one of the dataset's columns: {}. See: https://spiceai.org/docs/components/data-connectors/otlp",
+                OtlpSignal::Traces
+                    .store_schema()
+                    .fields()
+                    .iter()
+                    .map(|field| format!("'{}'", field.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        );
+        assert_eq!(
+            check_columns(keyed("span_id", None), &["timestamp", "trace_id"], None),
+            Err("`acceleration.primary_key` names 'span_id', which must be one of the dataset's columns: 'timestamp', 'trace_id'. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string()),
+            "a column `columns:` leaves out"
+        );
+        assert_eq!(
+            check_columns(
+                keyed("trace_id", Some("Span_Name")),
+                &["timestamp", "trace_id"],
+                None
+            ),
+            Err("`acceleration.indexes` names 'Span_Name', which must be one of the dataset's columns: 'timestamp', 'trace_id'. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string()),
+        );
+        // A key that does not parse fails the dataset's load, as the runtime reads it.
+        let mut dataset = spicepod_dataset("otlp:traces", &[]);
+        dataset.acceleration = keyed("(trace_id", None);
+        assert_eq!(
+            StoreAcceleration::of_spicepod(&dataset)
+                .expect_err("an unclosed parenthesis does not parse"),
+            util::column_reference::Error::UnclosedParenthesis {
+                column_ref: "(trace_id".to_string()
+            }
+        );
     }
 
     /// A deprecated `sink` metrics store keeps its acceleration's other settings, but one that
-    /// would delete what it stored, or cannot load, is refused like `from: otlp:metrics`.
+    /// would delete what it stored, or cannot load, is refused like `from: otlp:metrics`, and
+    /// so is one that also sets the retired `otlp_logs`.
     #[test]
     fn a_deprecated_metrics_store_keeps_what_it_stores() {
         let keeps = |refresh_mode: Option<RefreshMode>, file_update: bool, primary_key: bool| {
-            keeps_exports_error(
-                OtlpSignal::Metrics,
-                &StoreAcceleration {
-                    engine: None,
+            legacy_metrics_store_error(
+                false,
+                Some(&StoreAcceleration {
                     refresh_mode,
                     file_update,
-                    primary_key,
-                    refresh_sql: false,
-                },
+                    primary_key: if primary_key {
+                        vec!["time_unix_nano".to_string(), "series_hash".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..StoreAcceleration::default()
+                }),
                 None,
             )
         };
+        assert_eq!(legacy_metrics_store_error(false, None, None), None);
+        assert_eq!(
+            legacy_metrics_store_error(true, None, None),
+            Some(retired_logs_param_message())
+        );
+        assert_eq!(
+            legacy_metrics_store_error(
+                false,
+                Some(&StoreAcceleration {
+                    primary_key: vec!["no_such_column".to_string()],
+                    ..StoreAcceleration::default()
+                }),
+                None
+            ),
+            Some(format!(
+                "`acceleration.primary_key` names 'no_such_column', which must be one of the dataset's columns: {}. See: https://spiceai.org/docs/components/data-connectors/otlp",
+                OtlpSignal::Metrics
+                    .store_schema()
+                    .fields()
+                    .iter()
+                    .map(|field| format!("'{}'", field.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        );
         assert_eq!(keeps(None, false, false), None);
         assert_eq!(keeps(Some(RefreshMode::Append), false, true), None);
         assert_eq!(

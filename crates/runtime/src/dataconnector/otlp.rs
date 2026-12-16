@@ -63,7 +63,7 @@ fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
     };
     let projection = otlp_store_columns(
         signal,
-        StoreAcceleration::of_dataset(spec.acceleration.as_ref()),
+        StoreAcceleration::of_dataset(spec.acceleration.as_ref()).as_ref(),
         spec.columns.iter().map(|column| column.name.as_str()),
         spec.time_column.as_deref(),
     )?;
@@ -282,6 +282,32 @@ mod tests {
             connector_for(&spec("otlp:logs", acceleration, &[])).err(),
             Some("OpenTelemetry logs arrive only by export, so `acceleration.refresh_sql` selects none of them. Remove it, and list the columns to keep in `columns:`. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
         );
+    }
+
+    /// The acceleration refuses a key on a column the table does not have, and a restart does
+    /// not change that, so the connector refuses it first.
+    #[test]
+    fn a_primary_key_must_name_a_kept_column() {
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+        let acceleration = Some(Acceleration {
+            primary_key: Some(ColumnReference::new(vec!["span_id".to_string()])),
+            ..cayenne()
+        });
+        assert_eq!(
+            connector_for(&spec(
+                "otlp:traces",
+                acceleration.clone(),
+                &["timestamp", "trace_id"]
+            ))
+            .err(),
+            Some("`acceleration.primary_key` names 'span_id', which must be one of the dataset's columns: 'timestamp', 'trace_id'. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+        );
+        connector_for(&spec(
+            "otlp:traces",
+            acceleration,
+            &["timestamp", "trace_id", "span_id"],
+        ))
+        .expect("a kept column");
     }
 
     #[test]

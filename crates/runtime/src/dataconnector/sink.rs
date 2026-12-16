@@ -46,8 +46,8 @@ use super::{
     ParameterSpec,
 };
 use crate::otlp_datasets::{
-    OtlpSignal, RETIRED_LOGS_PARAM, StoreAcceleration, deprecated_metrics_param_message,
-    keeps_exports_error, retired_logs_param_message,
+    RETIRED_LOGS_PARAM, StoreAcceleration, deprecated_metrics_param_message,
+    legacy_metrics_store_error, retired_logs_param_message,
 };
 
 /// The schema a `sink` source advertises when it has no acceleration to inherit from.
@@ -252,39 +252,33 @@ impl DataConnectorFactory for SinkConnectorFactory {
             // the spec is rebound to the runtime handles from the connector context; without a
             // context (connector unit tests) there is no accelerator to inherit from.
             if let ConnectorComponent::Dataset(spec) = &params.component {
-                // `from: otlp:logs` replaced the unreleased `otlp_logs` param before any
-                // release, so a dataset that still sets it fails rather than storing nothing.
-                if spec.params.contains_key(RETIRED_LOGS_PARAM) {
+                let sets_retired_logs_param = spec.params.contains_key(RETIRED_LOGS_PARAM);
+                let refusal = if sets_deprecated_metrics_param(spec) {
+                    // The released `otlp_metrics: all` keeps storing metrics, with a warning,
+                    // unless the dataset cannot keep them, as `from: otlp:metrics` could not.
+                    if !sets_retired_logs_param {
+                        tracing::warn!(
+                            "{}",
+                            deprecated_metrics_param_message(&spec.name.to_string())
+                        );
+                    }
+                    legacy_metrics_store_error(
+                        sets_retired_logs_param,
+                        StoreAcceleration::of_dataset(spec.acceleration.as_ref()).as_ref(),
+                        spec.time_column.as_deref(),
+                    )
+                } else {
+                    // `from: otlp:logs` replaced the unreleased `otlp_logs` param before any
+                    // release, so a dataset that still sets it fails rather than storing nothing.
+                    sets_retired_logs_param.then(retired_logs_param_message)
+                };
+                if let Some(message) = refusal {
                     return Err(DataConnectorError::InvalidConfigurationNoSource {
                         dataconnector: SINK_DATACONNECTOR.to_string(),
                         connector_component: params.component.clone(),
-                        message: retired_logs_param_message(),
+                        message,
                     }
                     .into());
-                }
-                // The released `otlp_metrics: all` keeps storing metrics, with a warning, unless
-                // its acceleration would delete them or cannot load, as for `otlp:metrics`.
-                if sets_deprecated_metrics_param(spec) {
-                    tracing::warn!(
-                        "{}",
-                        deprecated_metrics_param_message(&spec.name.to_string())
-                    );
-                    if let Some(message) = StoreAcceleration::of_dataset(spec.acceleration.as_ref())
-                        .and_then(|acceleration| {
-                            keeps_exports_error(
-                                OtlpSignal::Metrics,
-                                &acceleration,
-                                spec.time_column.as_deref(),
-                            )
-                        })
-                    {
-                        return Err(DataConnectorError::InvalidConfigurationNoSource {
-                            dataconnector: SINK_DATACONNECTOR.to_string(),
-                            connector_component: params.component.clone(),
-                            message,
-                        }
-                        .into());
-                    }
                 }
             }
 

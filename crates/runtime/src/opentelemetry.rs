@@ -360,6 +360,7 @@ impl Service {
                 self.runtime.as_ref(),
                 OtlpSignal::Metrics,
                 &self.once_tracer,
+                |table| self.datafusion.is_writable(table),
             )
             .await
         };

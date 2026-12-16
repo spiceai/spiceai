@@ -1,5 +1,5 @@
 name: otlp-signal-datasets
-duration: 159s
+duration: 11s
 tags: []
 description: >
   `from: otlp:traces` stores OpenTelemetry spans posted to `/v1/traces` as
@@ -16,11 +16,16 @@ description: >
   names a column the store does not have, `refresh_mode: full` or
   `mode: file_update` would replace the stored records with that empty source
   (also for the deprecated `sink` metrics store), an `append` refresh has
-  neither a time column nor a primary key, or `refresh_sql` is set. Those are
-  not stores, so the datasets that loaded keep storing every export, and one
-  whose `columns:` gained a column its table does not take keeps storing in
-  the columns it has. A store that fails in the acceleration holds its
-  signal's exports back, refused as retryable, until it loads.
+  neither a time column nor a primary key, `refresh_sql` is set, or the
+  primary key names a column the dataset does not keep. Those are not stores,
+  so the datasets that loaded keep storing every export, and one whose
+  `columns:` gained a column its table does not take keeps storing in the
+  columns it has. A store that fails in the acceleration holds its signal's
+  exports back, refused as retryable, until it loads. An edit the connector
+  refuses keeps the dataset's table serving, and storing.
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
 
 spicepod:
   version: v1
@@ -173,6 +178,8 @@ steps:
             - { from: 'otlp:metrics', name: metrics_no_key, access: read_write, acceleration: { enabled: true, engine: cayenne, refresh_mode: append } }
             - { from: 'otlp:logs', name: logs_refresh_sql, access: read_write, acceleration: { enabled: true, engine: cayenne, refresh_sql: 'SELECT body FROM logs_refresh_sql' } }
             - { from: 'sink:legacy_full', name: legacy_full, access: read_write, params: { otlp_metrics: all }, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: '(time_unix_nano, series_hash)' } }
+            - { from: 'sink:legacy_retired', name: legacy_retired, access: read_write, params: { otlp_metrics: all, otlp_logs: all }, acceleration: { enabled: true, engine: cayenne, mode: file } }
+            - { from: 'otlp:traces', name: traces_bad_key, access: read_write, acceleration: { enabled: true, engine: cayenne, primary_key: no_such_column } }
   - assert-status:
       dataset: bad_signal
       status: Error
@@ -217,6 +224,16 @@ steps:
       dataset: logs_refresh_sql
       status: Error
       message-contains: 'OpenTelemetry logs arrive only by export, so `acceleration.refresh_sql` selects none of them. Remove it, and list the columns to keep in `columns:`. See: https://spiceai.org/docs/components/data-connectors/otlp'
+    eventually: 30s
+  - assert-status:
+      dataset: legacy_retired
+      status: Error
+      message-contains: 'Cannot setup the dataset legacy_retired (sink) with an invalid configuration. `params.otlp_logs` is now `from: otlp:logs`.'
+    eventually: 30s
+  - assert-status:
+      dataset: traces_bad_key
+      status: Error
+      message-contains: "`acceleration.primary_key` names 'no_such_column', which must be one of the dataset's columns: 'timestamp', 'end_timestamp', 'duration_ns',"
     eventually: 30s
   - assert-status:
       dataset: legacy_full
@@ -272,11 +289,12 @@ steps:
             - *spans
             - *metrics
             - *legacy
-            - { from: 'otlp:traces', name: traces_bad_key, access: read_write, acceleration: { enabled: true, engine: cayenne, primary_key: no_such_column } }
+            # Its data directory cannot be created, which no configuration check sees.
+            - { from: 'otlp:traces', name: traces_broken, access: read_write, acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_file_path: /dev/null/traces, cayenne_metadata_dir: .spice/data/metadata } } }
   - assert-status:
-      dataset: traces_bad_key
+      dataset: traces_broken
       status: Error
-      message-contains: "Primary key column 'no_such_column' was not found in the schema"
+      message-contains: "Could not resolve the acceleration data directory '/dev/null/traces/traces_broken/'"
     eventually: 30s
   - query: SELECT count(*) FROM otel_traces
     expect: { rows: [['4']] }
@@ -288,13 +306,13 @@ steps:
       body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8ad9","name":"held","startTimeUnixNano":"1700000003000000000","endTimeUnixNano":"1700000003000000500"}]}]}]}'
     expect:
       status: 503
-      body-contains: "The OpenTelemetry traces dataset 'traces_bad_key' failed to load, so this export was not stored. Fix the dataset, whose status names the cause, and retry the export. See: https://spiceai.org/docs/components/data-connectors/otlp"
+      body-contains: "The OpenTelemetry traces dataset 'traces_broken' failed to load, so this export was not stored. Fix the dataset, whose status names the cause, and retry the export. See: https://spiceai.org/docs/components/data-connectors/otlp"
   - query: SELECT count(*) FROM otel_traces
     expect: { rows: [['4']] }
     consistently: 3s
   - assert-log:
       contains:
-        - "Dataset 'traces_bad_key' failed to load, so OpenTelemetry traces exports are refused until it loads, and none of the signal's datasets misses one\\. Its status names the cause\\. See: https://spiceai\\.org/docs/components/data-connectors/otlp"
+        - "Dataset 'traces_broken' failed to load, so OpenTelemetry traces exports are refused until it loads, and none of the signal's datasets misses one\\. Its status names the cause\\. See: https://spiceai\\.org/docs/components/data-connectors/otlp"
   # Metrics have no failed store, so they are stored.
   - http:
       path: /v1/metrics
@@ -305,6 +323,34 @@ steps:
   - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM otel_metrics ORDER BY t
     expect: { rows: [['7', '1763500000000000000'], ['9', '1763500002000000000'], ['5', '1763500003000000000']] }
     eventually: 30s
+
+  # An edit the connector refuses leaves the dataset's table serving, so it
+  # keeps storing exports rather than missing them while the edit is fixed.
+  - restart:
+      patch:
+        spicepod:
+          datasets: [*traces, *spans, *metrics, *legacy]
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *traces
+          - { <<: *spans, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_sql: 'SELECT * FROM otel_spans' } }
+          - *metrics
+          - *legacy
+  - assert-log:
+      contains: ["Cannot setup the dataset otel_spans \\(otlp\\) with an invalid configuration\\. OpenTelemetry traces arrive only by export, so `acceleration\\.refresh_sql` selects none of them"]
+    eventually: 30s
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8ada","name":"after_edit","startTimeUnixNano":"1700000004000000000","endTimeUnixNano":"1700000004000000500"}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT span_name, duration_ns FROM otel_spans WHERE span_name = 'after_edit'
+    expect: { rows: [[after_edit, '500']] }
+    eventually: 30s
+  - query: SELECT count(*) FROM otel_traces
+    expect: { rows: [['5']] }
 
   # Moving the deprecated dataset to `from: otlp:metrics`, with the same name
   # and acceleration, keeps the rows it stored, and it stores the next export.
