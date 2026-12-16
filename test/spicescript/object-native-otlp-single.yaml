@@ -27,9 +27,16 @@ spicepod:
     params: { cayenne_vnext: '${matrix.vnext}' }
     caching: { sql_results: { enabled: true, item_ttl: 3600s } }
   datasets:
-    - from: sink:otel_logs
+    - from: otlp:logs
       name: otel_logs
-      params: { otlp_logs: all }
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
 
 steps:
   - start: {}

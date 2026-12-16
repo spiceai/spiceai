@@ -1002,11 +1002,11 @@ pub(crate) enum AcceleratedWriteMode {
 /// Decide where an accelerated dataset's writes should go, given its source connector,
 /// access mode, and configured write mode.
 ///
-/// The `sink` connector is special: it discards writes and disables refresh, so its
-/// accelerator is never fed by a refresh cycle. Routing sink writes through the default
-/// `WriteThrough` path sends every row to the discarding sink and leaves the accelerated
-/// table stuck "loading initial data" forever — so accelerated `sink:` datasets must write
-/// directly to the accelerator instead.
+/// The `sink` and `otlp` connectors are special: they discard writes and disable refresh,
+/// so their accelerator is never fed by a refresh cycle. Routing their writes through the
+/// default `WriteThrough` path sends every row to the discarding sink and leaves the
+/// accelerated table stuck "loading initial data" forever — so their accelerated datasets
+/// must write directly to the accelerator instead.
 pub(crate) fn select_accelerated_write_mode(
     source: &str,
     allows_write: bool,
@@ -1016,7 +1016,7 @@ pub(crate) fn select_accelerated_write_mode(
         return AcceleratedWriteMode::WriteThrough;
     }
 
-    if source == SINK_DATACONNECTOR {
+    if runtime_acceleration::acceleration::is_sink_connector(source) {
         return AcceleratedWriteMode::AcceleratorOnly;
     }
 
@@ -9994,15 +9994,17 @@ mod tests {
         // accelerated `sink:` dataset must write directly to the accelerator — otherwise the
         // default WriteThrough path sends data to the discarding sink and the table never
         // completes its initial load (stuck "Acceleration not ready; loading initial data").
-        for configured in [
-            spicepod::acceleration::WriteMode::WriteThrough,
-            spicepod::acceleration::WriteMode::WriteBack,
-        ] {
-            assert_eq!(
-                select_accelerated_write_mode(SINK_DATACONNECTOR, true, configured),
-                AcceleratedWriteMode::AcceleratorOnly,
-                "accelerated sink dataset (configured={configured:?}) must write accelerator-only"
-            );
+        for source in [SINK_DATACONNECTOR, "otlp"] {
+            for configured in [
+                spicepod::acceleration::WriteMode::WriteThrough,
+                spicepod::acceleration::WriteMode::WriteBack,
+            ] {
+                assert_eq!(
+                    select_accelerated_write_mode(source, true, configured),
+                    AcceleratedWriteMode::AcceleratorOnly,
+                    "accelerated {source} dataset (configured={configured:?}) must write accelerator-only"
+                );
+            }
         }
     }
 

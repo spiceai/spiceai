@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP receiver shared by OTLP/HTTP (`POST /v1/metrics` (#15060) and `POST /v1/logs`, routed by
-//! the `runtime-http` crate) and the OTLP gRPC services on the Flight port.
+//! OTLP receiver shared by OTLP/HTTP (`POST /v1/metrics` (#15060), `POST /v1/logs` and
+//! `POST /v1/traces`, routed by the `runtime-http` crate) and the OTLP gRPC services on the
+//! Flight port.
 //!
 //! Accepts `application/x-protobuf` and `application/json` bodies, optionally
 //! `Content-Encoding: gzip`, and hands the decoded export to the same handler as the gRPC
@@ -40,17 +41,28 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
     metrics_service_server::MetricsService,
 };
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse, trace_service_server::TraceService,
+};
 use prost::Message;
 use prost::bytes::Buf;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::opentelemetry::Service as MetricsIngestService;
 use crate::opentelemetry_logs::LogsIngestService;
+use crate::opentelemetry_traces::TracesIngestService;
 
 /// The OTLP/HTTP metrics route.
 pub const METRICS_PATH: &str = "/v1/metrics";
 /// The OTLP/HTTP logs route.
 pub const LOGS_PATH: &str = "/v1/logs";
+/// The OTLP/HTTP traces route.
+pub const TRACES_PATH: &str = "/v1/traces";
+
+/// Whether `path` is one of the OTLP/HTTP routes.
+fn is_otlp_path(path: &str) -> bool {
+    path == METRICS_PATH || path == LOGS_PATH || path == TRACES_PATH
+}
 
 /// An OTLP signal the HTTP receiver accepts, implemented by the service that ingests it.
 pub trait Signal: Send + Sync + 'static {
@@ -160,6 +172,41 @@ impl Signal for LogsIngestService {
     }
 }
 
+impl Signal for TracesIngestService {
+    type Request = ExportTraceServiceRequest;
+    type Response = ExportTraceServiceResponse;
+    const NAME: &'static str = "traces";
+    const GRPC_SERVICE: &'static str =
+        opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::SERVICE_NAME;
+    const GRPC_EXPORT_PATH: &'static str =
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+
+    fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
+        decode_json_as::<
+            opentelemetry_proto_json::tonic::collector::trace::v1::ExportTraceServiceRequest,
+            _,
+        >(body)
+    }
+
+    fn response_json(response: &Self::Response) -> serde_json::Value {
+        match &response.partial_success {
+            Some(partial) => serde_json::json!({
+                "partialSuccess": {
+                    "rejectedSpans": partial.rejected_spans.to_string(),
+                    "errorMessage": partial.error_message,
+                }
+            }),
+            None => serde_json::json!({}),
+        }
+    }
+
+    async fn export(&self, request: Self::Request) -> Result<Self::Response, tonic::Status> {
+        TraceService::export(self, tonic::Request::new(request))
+            .await
+            .map(tonic::Response::into_inner)
+    }
+}
+
 const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 const JSON_CONTENT_TYPE: &str = "application/json";
 
@@ -257,7 +304,6 @@ const MAX_LAYER_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// including 401 and 403. Other routes, successes, responses the handler already encoded, and
 /// requests with an unsupported Content-Type pass through unchanged.
 pub async fn encode_layer_errors(req: Request<Body>, next: Next) -> Response {
-    let is_otlp_path = |path: &str| path == METRICS_PATH || path == LOGS_PATH;
     let is_otlp = req.extensions().get::<MatchedPath>().map_or_else(
         || is_otlp_path(req.uri().path()),
         |path| is_otlp_path(path.as_str()),

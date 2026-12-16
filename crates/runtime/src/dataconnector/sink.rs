@@ -45,7 +45,9 @@ use super::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorError, DataConnectorFactory,
     ParameterSpec,
 };
-use crate::opentelemetry_logs::{LOGS_STORE_SCHEMA, OTLP_LOGS_PARAM, is_otlp_logs_store_param};
+use crate::otlp_datasets::{
+    RETIRED_LOGS_PARAM, deprecated_metrics_param_message, retired_logs_param_message,
+};
 
 /// The schema a `sink` source advertises when it has no acceleration to inherit from.
 ///
@@ -149,24 +151,12 @@ pub(crate) fn registers_from_acceleration(
             .is_some_and(SinkConnector::has_known_schema)
 }
 
-/// Whether a dataset's spec routes OTLP logs to it (`otlp_logs: all`).
-fn is_otlp_logs_dataset(spec: &DatasetSpec) -> bool {
+/// Whether a `sink` dataset sets the deprecated `otlp_metrics: all`, which `from: otlp:metrics`
+/// replaces.
+fn sets_deprecated_metrics_param(spec: &DatasetSpec) -> bool {
     spec.params
-        .get(OTLP_LOGS_PARAM)
-        .is_some_and(|value| is_otlp_logs_store_param(value))
-}
-
-/// The configuration error for an `otlp_logs: all` dataset that Cayenne does not accelerate,
-/// or `None` when it does. The logs store is built for Cayenne's append path, and a sink with
-/// no acceleration would discard every record.
-fn otlp_logs_acceleration_error(spec: &DatasetSpec) -> Option<String> {
-    let cayenne = spec
-        .acceleration
-        .as_ref()
-        .is_some_and(|acceleration| acceleration.enabled && acceleration.engine == Engine::Cayenne);
-    (!cayenne).then(|| {
-        "An OpenTelemetry logs dataset (`otlp_logs: all`) is stored by Cayenne. Set `acceleration.enabled: true` and `acceleration.engine: cayenne`. See: https://spiceai.org/docs/features/observability".to_string()
-    })
+        .get(crate::opentelemetry_store::OTLP_METRICS_PARAM)
+        .is_some_and(|value| crate::opentelemetry_store::is_otlp_metrics_store_param(value))
 }
 
 /// Connector name for the [`SinkConnector`], as it appears in a dataset's `from: sink:...`.
@@ -196,10 +186,11 @@ impl SinkConnector {
     }
 
     /// A connector advertising a schema known before the first write: the one the dataset's
-    /// acceleration has checkpointed, or a fixed schema, as opposed to one whose schema came
-    /// from a write or from [`placeholder_schema`].
+    /// acceleration has checkpointed, or a fixed schema such as an OpenTelemetry signal's
+    /// store (the `otlp` connector), as opposed to one whose schema came from a write or from
+    /// [`placeholder_schema`].
     #[must_use]
-    fn with_known_schema(schema: SchemaRef) -> Self {
+    pub(crate) fn with_known_schema(schema: SchemaRef) -> Self {
         Self {
             schema_known: true,
             ..Self::new(schema)
@@ -259,22 +250,24 @@ impl DataConnectorFactory for SinkConnectorFactory {
             // Reading the checkpoint needs the accelerator engine registry and the secrets, so
             // the spec is rebound to the runtime handles from the connector context; without a
             // context (connector unit tests) there is no accelerator to inherit from.
-            // An OTLP logs dataset has a fixed schema, so it is registered when it loads, and
-            // is queryable before its first export, instead of waiting for a write.
-            if let ConnectorComponent::Dataset(spec) = &params.component
-                && is_otlp_logs_dataset(spec)
-            {
-                if let Some(message) = otlp_logs_acceleration_error(spec) {
+            if let ConnectorComponent::Dataset(spec) = &params.component {
+                // `from: otlp:logs` replaced the unreleased `otlp_logs` param before any
+                // release, so a dataset that still sets it fails rather than storing nothing.
+                if spec.params.contains_key(RETIRED_LOGS_PARAM) {
                     return Err(DataConnectorError::InvalidConfigurationNoSource {
                         dataconnector: SINK_DATACONNECTOR.to_string(),
                         connector_component: params.component.clone(),
-                        message,
+                        message: retired_logs_param_message(),
                     }
                     .into());
                 }
-                return Ok(Arc::new(SinkConnector::with_known_schema(Arc::clone(
-                    &LOGS_STORE_SCHEMA,
-                ))) as Arc<dyn DataConnector>);
+                // The released `otlp_metrics: all` keeps storing metrics, with a warning.
+                if sets_deprecated_metrics_param(spec) {
+                    tracing::warn!(
+                        "{}",
+                        deprecated_metrics_param_message(&spec.name.to_string())
+                    );
+                }
             }
 
             let checkpoint_schema = match &params.component {
@@ -305,18 +298,16 @@ impl DataConnectorFactory for SinkConnectorFactory {
 const PARAMETERS: &[ParameterSpec] = &[
     // Read by the OTLP metrics service from the dataset's params. Listing it here keeps
     // parameter processing from warning that it is unsupported, and rejects any other value
-    // when the dataset is built.
+    // when the dataset is built. Its deprecation warning (W4) names the dataset, so it is
+    // logged by the factory rather than by parameter processing.
     ParameterSpec::runtime(crate::opentelemetry_store::OTLP_METRICS_PARAM)
         .one_of_ignore_ascii_case(&[crate::opentelemetry_store::OTLP_METRICS_PARAM_ALL])
         .description(
-            "Set to `all` to store every metric received on `/v1/metrics` in this dataset.",
+            "Deprecated: use `from: otlp:metrics`. Set to `all` to store every metric received on `/v1/metrics` in this dataset.",
         ),
-    // Read by the OTLP logs service from the dataset's params, as `otlp_metrics` is.
-    ParameterSpec::runtime(OTLP_LOGS_PARAM)
-        .one_of_ignore_ascii_case(&[crate::opentelemetry_logs::OTLP_LOGS_PARAM_ALL])
-        .description(
-            "Set to `all` to store every log record received on `/v1/logs` in this dataset. Requires Cayenne acceleration.",
-        ),
+    // Replaced by `from: otlp:logs` before any release. Retired, so parameter processing drops
+    // it without its "not supported" warning, and the factory fails the load naming the fix.
+    ParameterSpec::runtime(RETIRED_LOGS_PARAM).moved_to("from: otlp:logs"),
 ];
 
 #[async_trait]

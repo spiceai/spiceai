@@ -63,9 +63,9 @@ use tonic::async_trait;
 
 use crate::Runtime;
 use crate::opentelemetry_store::{
-    MAX_STORE_BATCH_ROWS, MAX_STORE_BATCH_STRING_BYTES, MAX_STORE_EXPORT_STRING_BYTES,
-    OTLP_METRICS_PARAM, StoreExport, is_otlp_metrics_store_param,
+    MAX_STORE_BATCH_ROWS, MAX_STORE_BATCH_STRING_BYTES, MAX_STORE_EXPORT_STRING_BYTES, StoreExport,
 };
+use crate::otlp_datasets::{OtlpSignal, StoreTarget};
 use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use util::tracers::OnceTracer;
 use util::warn_once;
@@ -159,9 +159,9 @@ pub struct Service {
     /// and metrics with new dimensions are rejected as before.
     runtime: Option<Weak<Runtime>>,
     once_tracer: OnceTracer,
-    /// Metrics store tables to use instead of the `otlp_metrics: all` datasets of the
+    /// Metrics store datasets to use instead of the `from: otlp:metrics` datasets of the
     /// runtime's app. Only tests set this, since they drive the service without a runtime.
-    store_tables_override: Option<Vec<TableReference>>,
+    store_tables_override: Option<Vec<StoreTarget>>,
 }
 
 /// Names of columns present in `incoming` but absent from `existing` (by name). New metric
@@ -194,8 +194,13 @@ impl MetricsService for Service {
         // succeeds every data point is stored, so a metric without its own dataset is not
         // rejected, and its per-metric dataset, if any, still receives it below.
         let store_outcome = self.write_to_metrics_store(&request).await;
-        if let StoreOutcome::Rejected(message) = &store_outcome {
-            return Err(Status::invalid_argument(message.clone()));
+        match &store_outcome {
+            StoreOutcome::Rejected(message) => {
+                return Err(Status::invalid_argument(message.clone()));
+            }
+            // Before any write, per-metric ones included, so the retry stores each point once.
+            StoreOutcome::NotReady(message) => return Err(Status::unavailable(message.clone())),
+            StoreOutcome::NotConfigured | StoreOutcome::Stored | StoreOutcome::Failed => {}
         }
         let stored_in_metrics_store = store_outcome == StoreOutcome::Stored;
         let resource_metrics = request.resource_metrics;
@@ -303,6 +308,9 @@ enum StoreOutcome {
     Failed,
     /// The export is too large to store, so it is rejected without being retried.
     Rejected(String),
+    /// A store dataset has not loaded yet, so nothing was written and the export is refused
+    /// as retryable, with this message.
+    NotReady(String),
 }
 
 /// A metric's batch was valid for its table but the write failed. The export is retryable if
@@ -331,52 +339,52 @@ enum MetricWriteOutcome {
 const MAX_METRIC_WRITE_ATTEMPTS: usize = 5;
 
 impl Service {
-    /// Tables that hold every metric of an export: writable datasets with the
-    /// `otlp_metrics: all` param.
-    async fn metrics_store_tables(&self) -> Vec<TableReference> {
-        let candidates = if let Some(tables) = &self.store_tables_override {
+    /// Datasets that hold every metric of an export: the `from: otlp:metrics` datasets with
+    /// `access: read_write`, and `from: sink` ones with the deprecated `otlp_metrics: all`
+    /// param ([`crate::otlp_datasets::store_targets`], which warns once about any dataset
+    /// without write access).
+    ///
+    /// # Errors
+    ///
+    /// The not-ready message when one of them has not loaded yet. Until it has, an export is
+    /// refused as retryable rather than acknowledged while missing from that dataset; logs
+    /// and traces are refused the same way.
+    async fn metrics_store_tables(&self) -> Result<Vec<StoreTarget>, String> {
+        let targets = if let Some(tables) = &self.store_tables_override {
             tables.clone()
         } else {
-            let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade) else {
-                return Vec::new();
-            };
-            let app = runtime.app();
-            let app = app.read().await;
-            let Some(app) = app.as_ref() else {
-                return Vec::new();
-            };
-            app.datasets
-                .iter()
-                .filter(|dataset| {
-                    dataset
-                        .params
-                        .as_ref()
-                        .and_then(|params| params.data.get(OTLP_METRICS_PARAM))
-                        .is_some_and(|value| is_otlp_metrics_store_param(&value.as_string()))
-                })
-                .map(|dataset| TableReference::from(dataset.name.as_str()))
-                .collect()
+            crate::otlp_datasets::store_targets(
+                self.runtime.as_ref(),
+                OtlpSignal::Metrics,
+                &self.once_tracer,
+            )
+            .await
         };
-        candidates
-            .into_iter()
-            .filter(|table| {
-                let writable = self.datafusion.is_writable(table);
-                if !writable {
-                    warn_once!(
-                        self.once_tracer,
-                        "OpenTelemetry metrics store dataset {} is not writable. Set `access: read_write` on it to store metrics.",
-                        table
-                    );
-                }
-                writable
-            })
-            .collect()
+        // A dataset with write access is writable from the moment it loads, a `sink` one
+        // before its first write too.
+        if let Some(target) = targets
+            .iter()
+            .find(|target| !self.datafusion.is_writable(&target.table))
+        {
+            tracing::debug!(
+                "OpenTelemetry export refused: metrics store dataset '{}' is not loaded yet",
+                target.table
+            );
+            return Err(crate::otlp_datasets::not_ready_message(
+                OtlpSignal::Metrics,
+                &target.table,
+            ));
+        }
+        Ok(targets)
     }
 
     /// Writes every data point of the export to each metrics store table, in batches of
     /// bounded size.
     async fn write_to_metrics_store(&self, request: &ExportMetricsServiceRequest) -> StoreOutcome {
-        let tables = self.metrics_store_tables().await;
+        let tables = match self.metrics_store_tables().await {
+            Ok(tables) => tables,
+            Err(message) => return StoreOutcome::NotReady(message),
+        };
         if tables.is_empty() {
             return StoreOutcome::NotConfigured;
         }
@@ -412,7 +420,17 @@ impl Service {
                     return StoreOutcome::Failed;
                 }
             };
-            for table in &tables {
+            for target in &tables {
+                let table = &target.table;
+                let batch = match target.project(std::slice::from_ref(&batch)) {
+                    Ok(mut projected) if projected.len() == 1 => projected.remove(0),
+                    Ok(_) | Err(_) => {
+                        tracing::error!(
+                            "Failed to select the columns of metrics store dataset '{table}' from an OpenTelemetry metrics store batch"
+                        );
+                        return StoreOutcome::Failed;
+                    }
+                };
                 // This instance takes no write to a dataset another instance writes, so
                 // the rows go to that instance. Building the dataset here first tells
                 // which instance that is.
@@ -441,12 +459,7 @@ impl Service {
                 }
                 if let Err(e) = self
                     .datafusion
-                    .write_data(
-                        table,
-                        batch.schema(),
-                        vec![batch.clone()],
-                        UpdateType::Append,
-                    )
+                    .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
                     .await
                 {
                     tracing::warn!(
@@ -3419,8 +3432,12 @@ mod tests {
 
     fn store_service(engine: &Arc<FakeQueryEngine>, tables: &[&str]) -> Service {
         let mut service = build_metrics_service(Arc::clone(engine) as Arc<dyn QueryEngine>, None);
-        service.store_tables_override =
-            Some(tables.iter().map(|t| TableReference::from(*t)).collect());
+        service.store_tables_override = Some(
+            tables
+                .iter()
+                .map(|t| StoreTarget::all_columns(OtlpSignal::Metrics, TableReference::from(*t)))
+                .collect(),
+        );
         service
     }
 
@@ -3558,9 +3575,11 @@ mod tests {
         );
     }
 
-    /// A store dataset that is not writable is ignored, so per-metric routing decides.
+    /// A store dataset with write access that has not loaded yet refuses the export as
+    /// retryable before anything is written, per-metric datasets included, rather than
+    /// acknowledging points the store never receives.
     #[tokio::test]
-    async fn unwritable_metrics_store_falls_back_to_per_metric_routing() {
+    async fn an_export_waits_for_every_metrics_store_dataset_to_load() {
         let engine = Arc::new(FakeQueryEngine::unregistered().writable_only(&["svc_requests"]));
         let service = store_service(&engine, &["otel_metrics"]);
 
@@ -3568,20 +3587,17 @@ mod tests {
             otlp_metric("svc_requests", Some(gauge(1.0))),
             otlp_metric("gc_pause_seconds", Some(summary(2))),
         ]);
-        let response = local_operator()
+        let status = local_operator()
             .scope(service.export(Request::new(request)))
             .await
-            .expect("export succeeds")
-            .into_inner();
+            .expect_err("the store dataset has not loaded");
 
-        assert_eq!(engine.tables_written(), vec!["svc_requests".to_string()]);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(
-            response
-                .partial_success
-                .expect("summary points rejected")
-                .rejected_data_points,
-            2
+            status.message(),
+            "The OpenTelemetry metrics dataset 'otel_metrics' is not loaded yet, so this export was not stored; retry the export"
         );
+        assert!(engine.tables_written().is_empty(), "nothing was written");
     }
 
     /// A failed store write falls back to per-metric routing and its rejection accounting.
