@@ -157,7 +157,6 @@ use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
 use datafusion::execution::context::SessionContext;
 use futures::future::BoxFuture;
-use tokio::sync::Mutex;
 
 pub use batch::{
     CdcRows, ChangeBatch, ChangeWrite, Rows, RowsWrite, ScopeKind, ScopedInput, ScopedRows,
@@ -347,7 +346,7 @@ pub struct ChangeSinkContext {
     pub table: Arc<dyn TableProvider>,
     /// Serializes sink writes with other writers of the same accelerated
     /// table. The runtime passes the table's shared write mutex.
-    pub write_lock: Arc<Mutex<()>>,
+    pub write_lock: Arc<crate::write_lock::AcceleratorWriteLock>,
 }
 
 impl ChangeSinkContext {
@@ -356,7 +355,7 @@ impl ChangeSinkContext {
         Self {
             dataset_name,
             table,
-            write_lock: Arc::new(Mutex::new(())),
+            write_lock: Arc::new(crate::write_lock::AcceleratorWriteLock::new()),
         }
     }
 }
