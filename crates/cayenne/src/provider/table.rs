@@ -1998,6 +1998,16 @@ pub(crate) struct SeqAllocator {
     writes: crate::catalog::DataWriteGate,
 }
 
+impl SeqAllocator {
+    /// Hand out only sequences above `sequence`, a value durable in the
+    /// catalog, as opening the table there does. The rest of the current block
+    /// is never handed out, so the next reservation refills.
+    fn skip_past(&mut self, sequence: i64) {
+        self.persisted_hi = self.persisted_hi.max(sequence);
+        self.next = self.next.max(sequence.saturating_add(1));
+    }
+}
+
 /// Reserve `count` (>= 1) consecutive sequence numbers from a shared in-memory
 /// allocator (lever B2), refilling from the metastore only when the in-memory
 /// block is exhausted. Returns the FIRST of the contiguous reserved block (the
@@ -44101,12 +44111,9 @@ impl CayenneTableProvider {
         // `sequence` is the top of the last block a writer reserved, not the
         // last sequence it published. Seed this table's allocator past it, as
         // opening the table does, so a write it makes once its writer lease is
-        // renewed publishes above the watermark set below.
-        {
-            let mut allocator = self.seq_allocator.lock().await;
-            allocator.persisted_hi = allocator.persisted_hi.max(sequence);
-            allocator.next = allocator.next.max(sequence.saturating_add(1));
-        }
+        // renewed publishes above the watermark set below. This waits only for
+        // a block refill already committing.
+        self.seq_allocator.lock().await.skip_past(sequence);
         // Drop the materialized inline view first: invalidating also zeroes the
         // counters, which are then set to what the catalog holds, and the
         // structural bump publishes them to the next scan.

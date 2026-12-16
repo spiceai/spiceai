@@ -836,7 +836,7 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
 
 /// A query while a late renewal holds A's writes back reads the dataset head
 /// as a replica's would. Once the renewal lands, the rows A inlines are served
-/// as before.
+/// and flushed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inline_writes_after_a_late_renewal_are_served() {
     let lease = Duration::from_secs(3);
@@ -844,7 +844,10 @@ async fn inline_writes_after_a_late_renewal_are_served() {
     let a = Instance::start(&objects, "a", lease).await;
     a.create_with(VortexConfig::default()).await;
     a.insert(1, 100).await.expect("A writes");
-    assert_eq!(a.count_and_sum().await, expected(1..=100));
+    let provider = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
 
     a.requests
         .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
@@ -852,22 +855,33 @@ async fn inline_writes_after_a_late_renewal_are_served() {
         .await
         .expect("a renewal reads the lease");
     tokio::time::sleep(lease).await;
-    a.insert(101, 200)
+    let refused = a
+        .insert(101, 200)
         .await
         .expect_err("past its lease's deadline, A sends no write");
+    assert!(table.refused_until_renewal(&refused), "{refused}");
     assert_eq!(a.count_and_sum().await, expected(1..=100));
 
     a.requests.open_reads();
     let deadline = Instant::now() + lease;
-    loop {
-        match a.insert(101, 200).await {
-            Ok(()) => break,
-            Err(error) => {
-                assert!(Instant::now() < deadline, "A never wrote again: {error}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
+    while let Err(error) = table.ensure_writes_allowed() {
+        assert!(Instant::now() < deadline, "A never wrote again: {error}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    a.insert(101, 200).await.expect("A writes again");
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+
+    assert_eq!(
+        table.checkpoint_inlined_data().await.expect("flush"),
+        200,
+        "the flush takes every inlined row"
+    );
+    let inlined = a
+        .catalog
+        .get_inlined_data_stats(table.table_id())
+        .await
+        .expect("inline stats");
+    assert_eq!(inlined.record_count, 0);
     assert_eq!(a.count_and_sum().await, expected(1..=200));
 }
 
