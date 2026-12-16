@@ -17,5 +17,11 @@ limitations under the License.
 //! `llama-cpp`'s integration tests. None needs the network or a model; they run in
 //! `make nextest`.
 
+#![expect(
+    clippy::expect_used,
+    reason = "set-up and helpers outside `#[test]` functions fail fast with `expect`"
+)]
+
 mod gguf_corruption;
 mod grammar;
+mod special;

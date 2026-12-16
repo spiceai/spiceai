@@ -3603,6 +3603,21 @@ fn additional_runs() -> Vec<Run> {
             2,
             "committed files exist",
         ),
+        // Aborting unfinished multipart uploads. Any process aborts any
+        // in-flight upload, lease or not, alongside the lease holder's orphan
+        // sweep; the control lets an abort remove an upload that completed.
+        (
+            "data-files-retire-abort-uploads",
+            "data-files-intent-retire-lean-orphan-commits-abort-uploads",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-abort-removes-object",
+            "data-files-intent-retire-lean-orphan-commits-abort-uploads-abort-removes-object",
+            2,
+            "committed files exist",
+        ),
         (
             "data-files-retire-prepared",
             "data-files-intent-retire-prepared",

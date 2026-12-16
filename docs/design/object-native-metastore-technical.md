@@ -385,8 +385,10 @@ The holder of a slot's unit also holds each member's own `leases/writer.json`,
 all or none, so instances that disagree on the grouping never both write one
 dataset: the one that finds a member's own lease held elsewhere releases its own
 and writes none of the unit (model: `write-units-grouping`).
-An instance asks for a unit by writing `<lease>-request.json` beside it, and the
-holder hands it over at a commit boundary, naming the requester in the lease.
+An instance asks for a unit by writing `<lease>-request.json` beside it, naming
+the holder it asks; only that holder answers, so a unit that moved since the
+requester read its holder stays put. The holder hands it over at a commit
+boundary, naming the requester in the lease.
 Every older writer's CAS is conditioned on an earlier version and fails; on
 re-reading the head, the generation tells it to stop. Nothing about ownership is
 checked at replay, and the old writer's unacknowledged buffer is discarded.
@@ -1213,7 +1215,8 @@ write, the object-native placement did not show the file. The same test counted
   `object_store` client does not expose it. With every write at its final key,
   no write needs a rename.
 - **Uploads that never commit** are orphans for the
-  [orphan sweep](#data-files-retirement-and-orphans).
+  [orphan sweep](#data-files-retirement-and-orphans), and so are multipart
+  uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
 
@@ -1653,10 +1656,46 @@ the cascade is not required).
   with the record and the lease alone (`data-files-intent`; with a fenced writer
   that keeps sweeping from its stale view, `data-files-retire`, and the control
   `data-files-retire-orphan-deletes-directly`), and the floor is a backstop.
-- **Unfinished multipart uploads are not aborted.** A listing does not show
-  them, they cost storage, and S3 Express directory buckets have no lifecycle
-  rule that would remove them
-  ([#16688](https://github.com/spiceai/spiceai/issues/16688)).
+- **Unfinished multipart uploads are aborted.** A write that stops between
+  starting a multipart upload and completing it (a crash, a kill, a lost
+  connection) leaves the upload's parts in the store. A listing of objects does
+  not show them, yet they cost storage until the upload is aborted
+  ([#16688](https://github.com/spiceai/spiceai/issues/16688)). After its
+  listing of objects, the sweep lists the dataset's unfinished uploads (on S3,
+  `ListMultipartUploads` under the table's prefix; in a local directory, the
+  `<key>#<n>` staging files with `n` ≥ 1, never the `#0` lock) and aborts each
+  that is older than the floor, measured from its start date on the store's
+  clock (in a local directory, the staging file's last write) to the head's
+  `LastModified`. It keeps an upload that a write of this process holds open:
+  every multipart upload is registered in the writer's record before its first
+  request and leaves it when its handle drops, completed or not, so a write
+  slower than the floor keeps its uploads. A single PUT is registered too,
+  while its caller awaits it, because a local directory stages it the same way
+  as a multipart upload, under a `<key>#<n>` name the listing returns. A
+  caller that drops a PUT or an upload's handle unfinished gives the write up,
+  and the sweep may abort what it left once that is older than the floor. Only
+  the instance that writes the table aborts: its write gate must be open before
+  each abort, and before its first, one read of the dataset's head must still
+  show this instance's lease generation.
+- **An abort needs no fence.** An abort can only make an upload fail to
+  complete: an upload that has completed is an object, which an abort leaves
+  whole (S3 answers `NoSuchUpload`, and the local abort removes only the
+  staging file). A commit names a file only after its upload completed, so no
+  abort can remove a committed file; the worst case is a write that fails and
+  retries. The model checks this with an abort by any process at any time,
+  lease or not (`data-files-retire-abort-uploads`; the control
+  `data-files-retire-abort-removes-object` lets an abort remove an upload that
+  completed). The checks only keep an instance from failing writes: the
+  writer's record keeps its own, and the gate and the head read keep it off
+  the uploads of an instance that has taken the table over, including when
+  its own clock stood still while its lease lapsed. A takeover that publishes
+  between the head read and an abort can still fail one of the new writer's
+  writes, which retries.
+- **Failures.** A store that cannot list or abort uploads (missing
+  `s3:ListBucketMultipartUploads` or `s3:AbortMultipartUpload`) gets one
+  warning per table naming the permissions, or a bucket lifecycle rule as the
+  alternative, and the rest of the sweep still runs. Memory mode has no
+  uploads.
 - **When it runs.** Once when the table opens, then at most once every 15
   minutes per table, after a commit or on the maintenance tick. It does not run
   while the table's state cannot be read, while a commit's outcome is unknown,

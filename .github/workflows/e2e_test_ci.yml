@@ -1752,77 +1752,66 @@ jobs:
 
           echo "All E2E Test CI jobs succeeded"
 
-  # Preserve the ruleset's required context while the connector cases run in
-  # the shared scenario shards. No separate Rust archive or driver setup job.
-  embedded-connector-gate:
-    environment: secret-free
-    name: ADBC Integration Tests
-    runs-on: spiceai-dev-runners
-    permissions: {}
-    if: ${{ always() && github.event_name != 'pull_request' }}
-    timeout-minutes: 5
-    needs: [e2e-gate, check_changes, test_spicescript]
-    steps:
-      - name: Require the embedded connector scenarios
+      # The step above accepts `skipped`, which is right for jobs that only run on
+      # some events, but a skipped `test_spicescript` must not pass when the change
+      # needed it: the scenario shards carry the embedded connector coverage (ADBC,
+      # DuckDB, JSON). The shards are skipped by the condition on `build_spicescript`:
+      # no relevant changes, or a push whose commit a merge-queue run already tested.
+      # A relevant change outside that push case needs a success, and an unreadable
+      # `check_changes` fails closed.
+      - name: Require the spicescript shards when the change needs them
         shell: bash
         env:
-          E2E: ${{ needs.e2e-gate.result }}
           CHANGES_JOB: ${{ needs.check_changes.result }}
           RELEVANT: ${{ needs.check_changes.outputs.relevant_changes }}
           QUEUE_PASSED: ${{ needs.check_changes.outputs.merge_queue_passed }}
           SHARDS: ${{ needs.test_spicescript.result }}
-          EVENT: ${{ github.event_name }}
         run: |
           set -eu
-          gate() {
-            local e2e="$1" changes="$2" relevant="$3" queued="$4" shards="$5" event="$6"
-            [[ "$e2e" == success && "$changes" == success ]] || return 1
-            case "$relevant:$queued:$shards:$event" in
-              true:false:success:merge_group|true:false:success:push|true:false:success:workflow_dispatch|true:true:success:push) return 0 ;;
-              false:false:skipped:merge_group|false:false:skipped:push|false:true:skipped:push) return 0 ;;
-              true:true:skipped:push) return 0 ;;
+          shards_ok() {
+            local changes="$1" relevant="$2" queued="$3" shards="$4"
+            [[ "$changes" == success ]] || return 1
+            case "$relevant:$queued" in
+              true:false) [[ "$shards" == success ]] ;;
+              true:true) [[ "$shards" == success || "$shards" == skipped ]] ;;
+              # Shards that ran for a change marked irrelevant mean the two
+              # conditions disagree; fail rather than guess which one is wrong.
+              false:false|false:true) [[ "$shards" == skipped ]] ;;
               *) return 1 ;;
             esac
           }
 
-          # Exercise the actual gate before trusting it. Relevant merge groups
-          # require executed shards; only the existing docs-only and already
-          # tested push exemptions admit skipped shards. Unknown/missing states fail.
-          while IFS='|' read -r expected e2e changes relevant queued shards event; do
-            if gate "$e2e" "$changes" "$relevant" "$queued" "$shards" "$event"; then actual=0; else actual=1; fi
+          # Check the rule against known answers before trusting it with this run.
+          while IFS='|' read -r expected changes relevant queued shards; do
+            if shards_ok "$changes" "$relevant" "$queued" "$shards"; then actual=0; else actual=1; fi
             if [[ "$actual" != "$expected" ]]; then
-              echo "::error::Connector gate self-test failed for $e2e:$changes:$relevant:$queued:$shards:$event"
+              echo "::error::Spicescript shard rule self-test failed for changes=$changes relevant=$relevant queue_passed=$queued shards=$shards"
               exit 1
             fi
           done <<'CASES'
-          0|success|success|true|false|success|merge_group
-          0|success|success|true|false|success|workflow_dispatch
-          0|success|success|true|false|success|push
-          0|success|success|false|false|skipped|merge_group
-          0|success|success|false|false|skipped|push
-          0|success|success|false|true|skipped|push
-          0|success|success|true|true|skipped|push
-          0|success|success|true|true|success|push
-          1|success|success|true|false|skipped|merge_group
-          1|success|success|true|false|failure|merge_group
-          1|success|success|true|false|cancelled|merge_group
-          1|success|success|true|true|skipped|merge_group
-          1|failure|success|true|false|success|merge_group
-          1|skipped|success|true|false|success|merge_group
-          1|success|failure|true|false|success|merge_group
-          1|success|skipped|true|false|success|merge_group
-          1|success|success||false|success|merge_group
-          1|success|success|true||skipped|merge_group
-          1|success|success|true|false||merge_group
-          1|success|success|true|false|unknown|merge_group
-          1|success|success|false|false|skipped|workflow_dispatch
-          1|success|success|true|false|success|
-          1|success|success|true|false|success|unknown
-          1|success|success|false|false|skipped|unknown
+          0|success|true|false|success
+          0|success|true|true|success
+          0|success|true|true|skipped
+          0|success|false|false|skipped
+          0|success|false|true|skipped
+          1|success|true|false|skipped
+          1|success|true|false|failure
+          1|success|true|false|cancelled
+          1|success|true|false|
+          1|success|true|false|unknown
+          1|success|true|true|failure
+          1|success|false|false|failure
+          1|success|false|false|success
+          1|success|false|true|success
+          1|success||false|success
+          1|success|true||success
+          1|failure|true|false|success
+          1|skipped|true|false|success
+          1||true|false|success
           CASES
 
-          if ! gate "$E2E" "$CHANGES_JOB" "$RELEVANT" "$QUEUE_PASSED" "$SHARDS" "$EVENT"; then
-            echo "::error::Embedded connector coverage did not run successfully: E2E=$E2E changes=$CHANGES_JOB relevant=$RELEVANT queue_passed=$QUEUE_PASSED shards=$SHARDS event=$EVENT"
+          if ! shards_ok "$CHANGES_JOB" "$RELEVANT" "$QUEUE_PASSED" "$SHARDS"; then
+            echo "::error::The spicescript scenario shards' result does not match what this change requires (check_changes=$CHANGES_JOB relevant=$RELEVANT queue_passed=$QUEUE_PASSED shards=$SHARDS). A relevant change needs the shards to succeed; open the test_spicescript job for failing scripts, or check_changes if its outputs are empty."
             exit 1
           fi
-          echo "Embedded connector coverage satisfied the required check"
+          echo "Spicescript scenario shards satisfied"
