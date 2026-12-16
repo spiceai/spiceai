@@ -1419,6 +1419,8 @@ struct AccelerationSetup {
     refresh_mode: RefreshMode,
     constraint_columns: Vec<String>,
     resolved_time: ResolvedTimeColumns,
+    /// The OpenTelemetry signal the table stores, recorded on it when it is built.
+    stores: Option<crate::otlp_datasets::LoadedStore>,
 }
 
 fn refresh_with_resolved_time(mut refresh: Refresh, time: &ResolvedTimeColumns) -> Refresh {
@@ -1441,6 +1443,9 @@ struct SchemaRebind {
     checkpoint: Arc<dyn DatasetCheckpointer>,
     plan: WideningPlan,
     guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// What the table being replaced stores: the rebound table goes on storing it until a
+    /// load of the dataset's definition replaces the table.
+    stores: Option<crate::otlp_datasets::LoadedStore>,
 }
 
 pub enum Table {
@@ -4422,9 +4427,14 @@ impl DataFusion {
         rebind: Option<SchemaRebind>,
     ) -> Result<PreparedAcceleratedTable> {
         let bootstrap_lease = bootstrap.borrow(&dataset.name)?;
-        let setup = self
+        let mut setup = self
             .acceleration_setup(&dataset, &source, federated_read_table)
             .await?;
+        // A rebind continues the table it replaces, so the new table stores what that one
+        // did, even when the Spicepod already holds an edit that is not loaded yet.
+        if let Some(rebind) = &rebind {
+            setup.stores = rebind.stores;
+        }
         let (bootstrap_status, mut permit) = if let Some(lease) = bootstrap_lease {
             if permit.is_some() {
                 return Err(Error::UnableToDrainChanges {
@@ -4685,6 +4695,7 @@ impl DataFusion {
             refresh_mode,
             constraint_columns,
             resolved_time,
+            stores: crate::dataconnector::sink::stores_of(dataset),
         })
     }
 
@@ -4706,6 +4717,7 @@ impl DataFusion {
             refresh_mode,
             constraint_columns,
             resolved_time,
+            stores,
         } = setup;
         // Retention and later builders read `dataset.time_column`; keep them on the
         // resolved names so a legacy `last_modified` alias is visible everywhere.
@@ -5510,7 +5522,7 @@ impl DataFusion {
         }
         // Recorded on the table, so what it stores is known whatever state its federated
         // source is in, such as deferred on a schema change (`crate::otlp_datasets::connector_store`).
-        if let Some(store) = crate::dataconnector::sink::stores_of(dataset) {
+        if let Some(store) = stores {
             accelerated_table_builder.source_contract(Arc::new(store));
         }
         match select_accelerated_write_mode(
@@ -6587,6 +6599,7 @@ impl DataFusion {
                             checkpoint: cp,
                             plan: plan.clone(),
                             guard,
+                            stores,
                         }),
                     )
                     .await
