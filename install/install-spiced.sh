@@ -189,8 +189,9 @@ verifyFetch() {
             set -- "$@" -H "Authorization: Bearer $GITHUB_TOKEN"
         fi
         vf_status=$("$@" -w '%{http_code}' "$vf_url" -o "$vf_out") || return
-        # Some curl releases, such as 8.14.1, exit 0 after an HTTP error that --retry does not
-        # retry, such as a 404, so the status of the last response decides.
+        # Some curl releases, such as 8.14.1, exit 0 after a failure that --retry does not
+        # retry, such as a 404 or a refused connection, so the status of the last response
+        # decides: 000 when there was none.
         case "$vf_status" in
             *2[0-9][0-9]) ;;
             *)

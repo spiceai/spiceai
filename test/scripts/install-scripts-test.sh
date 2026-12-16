@@ -958,9 +958,9 @@ STUB
     chmod +x "$stubs/$client"
 }
 
-# Makes the curl stub in directory $1 exit 0 after an HTTP error whenever --retry is set, as
-# curl 8.14.1 does for an error it does not retry, such as a 404. An installer that trusts curl's
-# exit code then reads a file that was never written.
+# Makes the curl stub in directory $1 exit 0 after an HTTP error (22) or a refused connection (7)
+# whenever --retry is set, as curl 8.14.1 does for a failure it does not retry, such as a 404. An
+# installer that trusts curl's exit code then reads a file that was never written.
 mask_curl_http_errors_under_retry() {
     local stubs="$1"
     mv "$stubs/curl" "$stubs/curl-unmasked"
@@ -969,7 +969,7 @@ mask_curl_http_errors_under_retry() {
 "$stubs/curl-unmasked" "\$@"
 rc=\$?
 case " \$* " in
-    *" --retry "*) [ "\$rc" -eq 22 ] && exit 0 ;;
+    *" --retry "*) { [ "\$rc" -eq 22 ] || [ "\$rc" -eq 7 ]; } && exit 0 ;;
 esac
 exit "\$rc"
 STUB
@@ -1385,6 +1385,20 @@ test_verify_fetch_fails_a_404_when_curl_exits_zero() {
     verify_fetch_case vf-missing-exit-zero 404 ""
     PATH="$stubs:$PATH" check_verify_fetch curl vf-missing-exit-zero fail 1 &&
         [[ ! -e "$TEST_TMP_DIR/vf-missing-exit-zero.out" ]]
+}
+
+# Nor must a refused connection, after which curl reports status 000.
+test_verify_fetch_fails_a_refused_connection_when_curl_exits_zero() {
+    local stubs="$TEST_TMP_DIR/vf-refused.stubs" port rc out="$TEST_TMP_DIR/vf-refused.out"
+    rm -rf "$stubs" "$out"
+    mkdir -p "$stubs"
+    printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v curl)" > "$stubs/curl"
+    chmod +x "$stubs/curl"
+    mask_curl_http_errors_under_retry "$stubs"
+    # A port that was free a moment ago: nothing listens on it.
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    rc=$(PATH="$stubs:$PATH" run_verify_fetch curl "http://127.0.0.1:$port/x" "$out")
+    [[ "$rc" != 0 && ! -e "$out" ]] || { echo "exit $rc"; return 1; }
 }
 
 # GitHub answers an exhausted API rate limit with a 403 or a 429. Retrying a 403 a second later
@@ -2638,6 +2652,7 @@ run_all_tests() {
     run_test "install-spiced.sh: rejects a checksum mismatch" test_install_spiced_sh_rejects_a_checksum_mismatch
     run_test "install-spiced.sh: falls back to the GitHub asset digest" test_install_spiced_sh_falls_back_to_the_github_digest
     run_test "verifyFetch fails a 404 when curl exits 0" test_verify_fetch_fails_a_404_when_curl_exits_zero
+    run_test "verifyFetch fails a refused connection when curl exits 0" test_verify_fetch_fails_a_refused_connection_when_curl_exits_zero
     for installer in install.sh install-spiced.sh; do
         run_test "$installer: falls back to the GitHub digest when curl exits 0 after a 404" "test_falls_back_to_the_github_digest_when_curl_exits_zero $installer"
         run_test "$installer: stops on a rate-limited lookup when curl exits 0" "test_stops_on_a_rate_limited_lookup_when_curl_exits_zero $installer"
