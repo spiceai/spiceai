@@ -276,6 +276,11 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = 3600)]
     pub soak_seconds: u64,
 
+    /// Raw MiB/s the soak offers, whatever the ramp found. `0` soaks at the highest ramp step that
+    /// passed.
+    #[arg(long, env = "SCENARIO_SOAK_MIB", default_value_t = 0.0)]
+    pub soak_mib: f64,
+
     /// Comma-separated adaptive ramp target rates in raw MiB/s.
     #[arg(
         long,
@@ -337,8 +342,8 @@ pub struct ScenarioArgs {
 
     /// Count `otel_logs` rows before the first Export and after the last, and fail the soak
     /// unless the table gained every row the run's Exports acknowledged; rows beyond those are
-    /// reported as `extra_rows`. Exports in flight when the run stops finish first. Use it only
-    /// when nothing else writes to or deletes from `otel_logs` during the run.
+    /// reported as `extra_rows`. Exports in flight when the run stops finish first. Other writers'
+    /// rows must be left out with `--verify-rows-where`.
     #[arg(long, env = "SCENARIO_VERIFY_ROWS", default_value_t = false)]
     pub verify_rows: bool,
 
@@ -346,6 +351,13 @@ pub struct ScenarioArgs {
     /// become queryable.
     #[arg(long, default_value_t = 60)]
     pub verify_rows_wait_seconds: u64,
+
+    /// With `--verify-rows`, an SQL predicate both counts add, to leave out rows other writers
+    /// send to `otel_logs` (for example `scope_name LIKE 'tenant-%'`). The counts always skip
+    /// rows older than this run's earliest ingest timestamp, so retention of older rows does not
+    /// change them.
+    #[arg(long, env = "SCENARIO_VERIFY_ROWS_WHERE", default_value = "")]
+    pub verify_rows_where: String,
 
     /// Output path for `headline.json`.
     #[arg(long, env = "HEADLINE_PATH", default_value = "/results/headline.json")]
@@ -549,6 +561,14 @@ struct Headline {
     /// upper bound on what the generator sent. Below the 1024-worker limit, workers are sized for
     /// Exports that take `--max-ingest-p99-ms`, so this means Exports took longer than that.
     generator_saturated: bool,
+    /// Mean Exports in flight over the soak.
+    ingest_in_flight_mean: f64,
+    /// CPU cores this process used over the soak, against the cores it may use.
+    generator_cpu_cores: Option<f64>,
+    generator_cpu_available_cores: f64,
+    /// The generator, not the server, limited the soak (saturated workers or CPU), so the soak
+    /// rate is not a valid server result; the soak fails.
+    generator_bound: bool,
     query_requests: u64,
     query_offered: u64,
     query_dropped: u64,
@@ -610,6 +630,8 @@ struct RowCheck {
     extra_rows: Option<i128>,
     #[serde(skip_serializing_if = "String::is_empty")]
     count_error: String,
+    /// The count both sides ran, so a harness can count again, for example after a restart.
+    count_sql: String,
 }
 
 impl RowCheck {
@@ -747,6 +769,9 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
         headline.cross_tenant_leaks,
         headline.soak_passed
     );
+    if headline.generator_bound {
+        eprintln!("GENERATOR-BOUND: the soak rate is not a valid server result");
+    }
     if !headline.soak_passed {
         eprintln!("SOAK BREACH: {}", headline.soak_breach_reason);
     }
@@ -2440,10 +2465,16 @@ async fn run_benchmark(
     let otel_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
+    let row_count_sql = row_count_sql(&cfg.args, chrono::Utc::now().timestamp());
     let row_verify = if cfg.args.verify_rows {
-        let before = count_table_rows(&sql_client, &cfg.args.http_endpoint, &cfg.read_key)
-            .await
-            .context("--verify-rows: counting otel_logs before the run")?;
+        let before = count_table_rows(
+            &sql_client,
+            &cfg.args.http_endpoint,
+            &cfg.read_key,
+            &row_count_sql,
+        )
+        .await
+        .context("--verify-rows: counting otel_logs before the run")?;
         Some((before, Arc::new(RowLedger::default())))
     } else {
         None
@@ -2878,11 +2909,21 @@ async fn run_benchmark(
         }
     }
 
-    // Phase 2: Sustained soak at the discovered ceiling (skipped if cancelled in ramp).
+    // Phase 2: Sustained soak at `--soak-mib`, or at the discovered ceiling (skipped if cancelled
+    // in ramp).
+    let mut soak_cpu_start = None;
     if !cancelled {
         metrics.set_phase("soak");
-        current_offered_bits.store(last_passing_rate.to_bits(), Ordering::Relaxed);
-        set_offered_rate(last_passing_rate);
+        let soak_rate = if cfg.args.soak_mib > 0.0 {
+            cfg.args.soak_mib
+        } else {
+            last_passing_rate
+        };
+        pool.grow_to(workers_for_rate(soak_rate), &mut worker_tasks);
+        worker_count.store(pool.workers, Ordering::Relaxed);
+        current_offered_bits.store(soak_rate.to_bits(), Ordering::Relaxed);
+        set_offered_rate(soak_rate);
+        soak_cpu_start = process_cpu_seconds();
         let (soak_win, soak_start) = begin_phase(Duration::from_secs(cfg.args.soak_seconds));
         soak_start_offset_seconds = Some(round2(
             soak_start
@@ -2890,8 +2931,8 @@ async fn run_benchmark(
                 .as_secs_f64(),
         ));
         eprintln!(
-            "[soak] holding {last_passing_rate:.1} MiB/s raw for {}s",
-            cfg.args.soak_seconds
+            "[soak] holding {soak_rate:.1} MiB/s raw for {}s with {} ingest workers",
+            cfg.args.soak_seconds, pool.workers
         );
         let soak_completed = cancel
             .sleep(Duration::from_secs(cfg.args.soak_seconds))
@@ -2903,8 +2944,9 @@ async fn run_benchmark(
             eprintln!("[soak] cancelled after {final_dur_sec:.1}s; flushing partial metrics");
         }
         final_win = Some(soak_win);
-        final_offered = last_passing_rate;
+        final_offered = soak_rate;
     }
+    let soak_cpu_end = process_cpu_seconds();
 
     work_cancel.cancel();
     while worker_tasks.join_next().await.is_some() {}
@@ -2916,6 +2958,7 @@ async fn run_benchmark(
                 &sql_client,
                 &cfg.args.http_endpoint,
                 &cfg.read_key,
+                &row_count_sql,
                 *before,
                 ledger,
                 Duration::from_secs(cfg.args.verify_rows_wait_seconds),
@@ -2997,10 +3040,27 @@ async fn run_benchmark(
         soak_breaches.push(format!("run cancelled during the {cancelled_phase}"));
     }
     soak_breaches.extend(load_gate_breaches(&cfg.args, &soak_gate));
+    soak_breaches.extend(latency_breaches(
+        &cfg.args,
+        soak_win.ingest_hist.percentile(0.99),
+        soak_win.query_hist.percentile(0.99),
+        soak_win.freshness_hist.percentile(0.99),
+    ));
     // A leak fails the ramp step it happens in, so the soak can run clean after one.
     soak_breaches.extend(cross_tenant_breach(metrics.total_cross_tenant_leaks()));
     soak_breaches.extend(row_check.as_ref().and_then(RowCheck::breach));
     let soak_utilization = worker_utilization(s.ingest_busy_ms, pool.workers, soak_dur_sec);
+    let generator_cpu_cores = soak_cpu_start
+        .zip(soak_cpu_end)
+        .map(|(start, end)| round2((end - start).max(0.0) / soak_dur_sec));
+    #[expect(clippy::cast_precision_loss, reason = "core counts fit in f64")]
+    let generator_cpu_available_cores = cpu_budget::cpu_budget().cores() as f64;
+    let generator_bound = generator_bound_reason(
+        soak_utilization,
+        generator_cpu_cores,
+        generator_cpu_available_cores,
+    );
+    soak_breaches.extend(generator_bound.clone());
     #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
     let soak_rows_per_sec = round2(s.rows as f64 / soak_dur_sec);
     #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
@@ -3053,7 +3113,11 @@ async fn run_benchmark(
         },
         ingest_workers: pool.workers,
         ingest_worker_utilization: soak_utilization,
+        ingest_in_flight_mean: round2(s.ingest_busy_ms / (soak_dur_sec * 1000.0)),
         generator_saturated: soak_utilization >= GENERATOR_SATURATED_UTILIZATION,
+        generator_cpu_cores,
+        generator_cpu_available_cores,
+        generator_bound: generator_bound.is_some(),
         query_requests: s.query_ok + s.query_err,
         query_offered: s.query_offered,
         query_dropped: s.query_dropped,
@@ -3375,6 +3439,64 @@ fn load_gate_breaches(args: &ScenarioArgs, w: &WindowGateInput) -> Vec<String> {
     reasons
 }
 
+/// Breaches of the ingest, query and freshness P99 limits that ramp steps and the soak share.
+fn latency_breaches(
+    args: &ScenarioArgs,
+    ingest_p99: Option<f64>,
+    query_p99: Option<f64>,
+    freshness_p99: Option<f64>,
+) -> Vec<String> {
+    [
+        ("ingest", ingest_p99, args.max_ingest_p99_ms),
+        ("query", query_p99, args.max_query_p99_ms),
+        ("freshness", freshness_p99, args.max_freshness_p99_ms),
+    ]
+    .into_iter()
+    .filter_map(|(name, p99, max)| {
+        p99.filter(|p| *p > max)
+            .map(|p| format!("{name} p99 {p:.1} ms > {max:.0} ms"))
+    })
+    .collect()
+}
+
+/// Share of its cores at or above which the generator's own CPU limits the offered rate.
+const GENERATOR_CPU_BOUND_SHARE: f64 = 0.9;
+
+/// Why the generator, not the server, limited the soak: its workers were inside Exports nearly
+/// all the time, or it used nearly all the cores it may use.
+fn generator_bound_reason(
+    utilization: f64,
+    cpu_cores: Option<f64>,
+    available_cores: f64,
+) -> Option<String> {
+    if utilization >= GENERATOR_SATURATED_UTILIZATION {
+        return Some(format!(
+            "generator-bound: ingest workers were inside Exports {:.0}% of the soak, so the rate is not a valid server result",
+            utilization * 100.0
+        ));
+    }
+    cpu_cores
+        .filter(|cores| *cores >= available_cores * GENERATOR_CPU_BOUND_SHARE)
+        .map(|cores| {
+            format!(
+                "generator-bound: the generator used {cores:.1} of {available_cores:.0} cores, so the rate is not a valid server result"
+            )
+        })
+}
+
+/// CPU seconds this process has used, from `/proc/self/stat`; `None` off Linux.
+fn process_cpu_seconds() -> Option<f64> {
+    /// Clock ticks per second of `/proc` times (`USER_HZ`), 100 on Linux.
+    const USER_HZ: f64 = 100.0;
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Fields after the parenthesised command name; utime and stime are fields 14 and 15.
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace().skip(11);
+    let utime: f64 = fields.next()?.parse().ok()?;
+    let stime: f64 = fields.next()?.parse().ok()?;
+    Some((utime + stime) / USER_HZ)
+}
+
 fn cross_tenant_breach(leaks: u64) -> Option<String> {
     (leaks > 0).then(|| format!("cross-tenant leaks detected: {leaks}"))
 }
@@ -3397,30 +3519,7 @@ fn evaluate_step_sla(
     let f_p99 = win.freshness_hist.percentile(0.99);
 
     let mut reasons = load_gate_breaches(&cfg.args, &gate);
-    if let Some(p) = in_p99
-        && p > cfg.args.max_ingest_p99_ms
-    {
-        reasons.push(format!(
-            "ingest p99 {p:.1} ms > {:.0} ms",
-            cfg.args.max_ingest_p99_ms
-        ));
-    }
-    if let Some(p) = q_p99
-        && p > cfg.args.max_query_p99_ms
-    {
-        reasons.push(format!(
-            "query p99 {p:.1} ms > {:.0} ms",
-            cfg.args.max_query_p99_ms
-        ));
-    }
-    if let Some(p) = f_p99
-        && p > cfg.args.max_freshness_p99_ms
-    {
-        reasons.push(format!(
-            "freshness p99 {p:.1} ms > {:.0} ms",
-            cfg.args.max_freshness_p99_ms
-        ));
-    }
+    reasons.extend(latency_breaches(&cfg.args, in_p99, q_p99, f_p99));
     reasons.extend(cross_tenant_breach(s.cross_tenant_leaks));
     let utilization = worker_utilization(s.ingest_busy_ms, workers, dur_sec);
 
@@ -3726,15 +3825,40 @@ async fn run_freshness_probe(
     (start.elapsed().as_secs_f64() * 1000.0, false)
 }
 
-/// Rows in `otel_logs`.
-async fn count_table_rows(client: &reqwest::Client, endpoint: &str, read_key: &str) -> Result<u64> {
+/// `count(*)` of `otel_logs` rows that `--verify-rows` compares: rows stamped at or after this
+/// run's earliest ingest timestamp (`now_secs` shifted and backfilled as ingest does, less an
+/// hour), and matching `--verify-rows-where` when set.
+fn row_count_sql(args: &ScenarioArgs, now_secs: i64) -> String {
+    let earliest = now_secs + args.ingest_time_shift_hours * 3600
+        - i64::try_from(args.backfill_hours.max(1)).unwrap_or(i64::MAX / 3600) * 3600
+        - 3600;
+    let since = chrono::DateTime::from_timestamp(earliest, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let extra = args.verify_rows_where.trim();
+    if extra.is_empty() {
+        format!("SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '{since}'")
+    } else {
+        format!(
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '{since}' AND ({extra})"
+        )
+    }
+}
+
+/// Runs a `count(*) AS n` query.
+async fn count_table_rows(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    sql: &str,
+) -> Result<u64> {
     let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
     let mut req = client
         .post(url)
         .timeout(ROW_COUNT_TIMEOUT)
         .header("Content-Type", "text/plain")
         .header("Cache-Control", "no-cache")
-        .body("SELECT count(*) AS n FROM otel_logs");
+        .body(sql.to_string());
     if !read_key.is_empty() {
         req = req.header("X-API-Key", read_key);
     }
@@ -3759,6 +3883,7 @@ async fn final_row_check(
     client: &reqwest::Client,
     endpoint: &str,
     read_key: &str,
+    sql: &str,
     before: u64,
     ledger: &RowLedger,
     wait: Duration,
@@ -3769,7 +3894,7 @@ async fn final_row_check(
     let mut after = None;
     let mut count_error = String::new();
     loop {
-        match count_table_rows(client, endpoint, read_key).await {
+        match count_table_rows(client, endpoint, read_key, sql).await {
             Ok(n) => {
                 after = Some(n);
                 if n >= expected {
@@ -3794,6 +3919,7 @@ async fn final_row_check(
         exact: after == Some(expected),
         extra_rows: None,
         count_error,
+        count_sql: sql.to_string(),
     };
     check.extra_rows = check
         .rows_added()
@@ -4794,7 +4920,7 @@ mod tests {
             return (StatusCode::BAD_REQUEST, "missing no-cache".to_string());
         }
         lock_unpoisoned(&st.seen_queries).push(body.clone());
-        if body == "SELECT count(*) AS n FROM otel_logs" {
+        if body.starts_with("SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '") {
             let n = st
                 .records
                 .load(Ordering::SeqCst)
@@ -5054,6 +5180,7 @@ mod tests {
             grpc_conns: 1,
             ramp_step_seconds,
             soak_seconds,
+            soak_mib: 0.0,
             ramp_steps_mib: "0.2".to_string(),
             query_qps: 5.0,
             max_query_in_flight: 4,
@@ -5069,6 +5196,7 @@ mod tests {
             max_freshness_p99_ms: 5000.0,
             verify_rows: false,
             verify_rows_wait_seconds: 60,
+            verify_rows_where: String::new(),
             headline_path: PathBuf::new(),
             summary_path: PathBuf::new(),
             timeseries_path: None,
@@ -5208,6 +5336,88 @@ mod tests {
             headline.soak_breach_reason
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_soak_offers_soak_mib_whatever_the_ramp_found() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
+        cfg.args.soak_mib = 0.4;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        assert!((headline.ramp_steps[0].offered_mib_per_sec - 0.2).abs() < f64::EPSILON);
+        assert!((headline.soak_offered_mib_per_sec - 0.4).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn soak_and_ramp_steps_share_the_latency_limits() {
+        let mut args = production_gate_args();
+        args.max_query_p99_ms = 5000.0;
+        args.max_freshness_p99_ms = 10000.0;
+        assert_eq!(
+            latency_breaches(&args, Some(1999.0), Some(4999.0), Some(9999.0)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latency_breaches(&args, None, None, None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latency_breaches(&args, Some(2500.0), Some(4000.0), Some(12000.0)),
+            vec![
+                "ingest p99 2500.0 ms > 2000 ms".to_string(),
+                "freshness p99 12000.0 ms > 10000 ms".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn generator_bound_when_workers_or_cpu_saturate() {
+        assert_eq!(generator_bound_reason(0.5, Some(3.0), 16.0), None);
+        assert_eq!(generator_bound_reason(0.5, None, 16.0), None);
+        assert_eq!(
+            generator_bound_reason(0.97, Some(1.0), 16.0).as_deref(),
+            Some(
+                "generator-bound: ingest workers were inside Exports 97% of the soak, so the rate is not a valid server result"
+            )
+        );
+        assert_eq!(
+            generator_bound_reason(0.5, Some(15.0), 16.0).as_deref(),
+            Some(
+                "generator-bound: the generator used 15.0 of 16 cores, so the rate is not a valid server result"
+            )
+        );
+    }
+
+    #[test]
+    fn process_cpu_seconds_reads_this_process() {
+        if cfg!(target_os = "linux") {
+            let spent = process_cpu_seconds();
+            assert!(spent.is_some_and(|s| s >= 0.0), "{spent:?}");
+        }
+    }
+
+    #[test]
+    fn row_count_covers_this_runs_timestamps_and_the_where_predicate() {
+        let mut args = base_scenario_config(String::new(), String::new(), 60, 3600).args;
+        // 2026-12-16T12:00:00Z, two backfill hours, shifted one hour back: rows from 09:00 on, less
+        // an hour.
+        args.backfill_hours = 2;
+        args.ingest_time_shift_hours = -1;
+        assert_eq!(
+            row_count_sql(&args, 1_797_422_400),
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-16T08:00:00Z'"
+        );
+        args.verify_rows_where = " scope_name LIKE 'tenant-%' ".to_string();
+        assert_eq!(
+            row_count_sql(&args, 1_797_422_400),
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-16T08:00:00Z' AND (scope_name LIKE 'tenant-%')"
+        );
     }
 
     #[test]
