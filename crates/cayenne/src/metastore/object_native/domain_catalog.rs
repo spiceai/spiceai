@@ -52,11 +52,11 @@ impl MetadataCatalog for Domain {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.inner.take().await.flush().await
+        self.group_flush(None).await
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.inner.take().await.flush_table(table_id).await
+        self.group_flush(Some(table_id)).await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
@@ -1364,8 +1364,13 @@ impl MetadataCatalog for Domain {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
-        if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
+        if updated_data.is_empty()
+            && deleted_inlined_ids.is_empty()
+            && data.is_empty()
+            && delete_files.is_empty()
+        {
             return Ok(None);
         }
         let mut batch = rewrite_inline(table_id, &updated_data, &deleted_inlined_ids, false)?;
@@ -1385,7 +1390,9 @@ impl MetadataCatalog for Domain {
                 assigned_sequence,
             ));
         }
-        self.inner.take().await.commit(batch).await?;
+        let mut inner = self.inner.take().await;
+        batch.extend(inner.conflict_batch(delete_files, table_id, &[], None, None)?);
+        inner.commit(batch).await?;
         Ok((!data.is_empty()).then_some(assigned_sequence))
     }
     async fn clear_inlined_deletes(&self, table_id: &str) -> CatalogResult<()> {
@@ -1586,24 +1593,10 @@ impl MetadataCatalog for Domain {
         if files.is_empty() {
             return Ok(());
         }
-        let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
-        for file in files {
-            match groups.iter_mut().find(|(table, snapshot, _)| {
-                *table == file.table_id && *snapshot == file.snapshot_id
-            }) {
-                Some((_, _, rows)) => rows.push(file.clone()),
-                None => groups.push((&file.table_id, &file.snapshot_id, vec![file.clone()])),
-            }
-        }
         self.inner
             .take()
             .await
-            .commit(
-                groups
-                    .iter()
-                    .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, true))
-                    .collect(),
-            )
+            .commit(super::domain::snapshot_file_actions(files))
             .await
     }
     async fn publish_protected_with_full_text_run(
