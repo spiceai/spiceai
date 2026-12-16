@@ -3,7 +3,7 @@ additionalLabels: {}
 
 image:
   repository: spiceai/spiceai
-  tag: 2.4.4
+  tag: 2.4.5-unstable
 replicaCount: 1
 
 # The role spiced runs as (`spiced --role`):
