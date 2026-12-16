@@ -29,7 +29,7 @@ limitations under the License.
 //! coordinator reading the outcome it reports to its client by
 //! [`confirmed_outcome`], which must be the model's and the first recorded
 //! decision. `Forget(1)` is another process removing the
-//! records by [`remove_if_finished`], from storage alone; the prototype must
+//! records by [`remove_if_finished`], from storage alone; the catalog must
 //! remove exactly when the model does. `Forget(0)` is the coordinator removing
 //! them, which `commit_across` does only after every `Prepare` it sent has
 //! returned: the replay refuses it while the model's coordinator has one in
@@ -658,7 +658,7 @@ async fn positive(text: &str) {
 
 /// Each witness that breaks `property` in the model: every guarantee holds on
 /// both backends. Where the model's step that breaks it is a record or a
-/// decision, the prototype refuses it, which shows as a divergence.
+/// decision, the catalog refuses it, which shows as a divergence.
 async fn negative(text: &str, property: &str, refuses: bool) {
     let mut checked = 0;
     for trace in traces(text) {

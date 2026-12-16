@@ -1,0 +1,66 @@
+name: reload-edit-while-source-down
+duration: 310s
+description: >
+  Known failing. An edit to a watched spicepod that reloads an accelerated
+  dataset in full (a new `acceleration.mode`, or a new source table) while
+  its PostgreSQL source is down fails, and the dataset keeps answering with
+  its previous definition in Error. Once the source is back, the dataset
+  must load the new definition and become Ready, without a restart. It
+  stays in Error with the connection error and keeps its previous
+  definition: the failed edit is never retried.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  change: [mode, table]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: reload-edit-while-source-down
+  datasets:
+    - from: postgres:public.t
+      name: d
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+
+defaults:
+  expect: { oracle: src }
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 100) i;
+        CREATE TABLE t2 (id int PRIMARY KEY, v text);
+        INSERT INTO t2 SELECT i, 'w' || i FROM generate_series(1, 40) i;
+  - start: {}
+  - query: SELECT id, v FROM d
+    oracle-sql: SELECT id, v FROM t
+
+  - stop-source: src
+  - edit-spicepod:
+      datasets:
+        d: { acceleration: { mode: memory } }
+    when: { change: mode }
+  - edit-spicepod:
+      datasets:
+        d: { from: 'postgres:public.t2' }
+    when: { change: table }
+  - assert-status: { dataset: d, status: Error }
+    eventually: 60s
+
+  # The source is back: the edit must take effect without a restart.
+  - start-source: src
+  - assert-status: { dataset: d, status: Ready }
+    eventually: 120s
+  - query: SELECT id, v FROM d
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { change: mode }
+  - query: SELECT id, v FROM d
+    oracle-sql: SELECT id, v FROM t2
+    eventually: 60s
+    when: { change: table }

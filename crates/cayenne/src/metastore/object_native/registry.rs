@@ -178,6 +178,9 @@ pub struct CacheableFiles {
     pub data: Vec<CommittedFile>,
     /// Every deletion vector.
     pub deletions: Vec<CommittedFile>,
+    /// The keys of data files recorded for a snapshot no scan reads yet, such
+    /// as a compaction's output before the table switches to it.
+    pub unpublished: Vec<String>,
     /// The keys of files that left the live set and are not deleted yet.
     pub retired: Vec<String>,
 }
@@ -947,6 +950,18 @@ impl ObjectNativeCatalog {
             .await
     }
 
+    /// The counter `name` kept under `key` by [`Self::advance_sidecar_counters`],
+    /// read by its name alone, whatever else `key` keeps; `None` when none was
+    /// kept, or for the empty name.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        self.for_key_followed(key)
+            .await?
+            .sidecar_counter(key, name)
+            .await
+    }
+
     /// Move each named counter under `key` up to its given value, keeping the
     /// larger of the stored and given values, in one commit (or in the enclosing
     /// deferred record). Names must not be empty: the empty name is the value of
@@ -960,6 +975,73 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         self.for_key(key)
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
+            .await
+    }
+
+    /// Remove the counters `names` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], in one commit (or in the enclosing
+    /// deferred record); a name with no counter is skipped.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn clear_sidecar_counters(&self, key: &str, names: &[String]) -> CatalogResult<()> {
+        self.for_key(key).clear_sidecar_counters(key, names).await
+    }
+
+    /// Record `files`, all of one table and none of them named by it yet, in
+    /// their snapshots' manifests and advance the counters under `key` as
+    /// [`Self::advance_sidecar_counters`] does, in one commit: neither commits
+    /// without the other. `key` must name the files' dataset
+    /// (`<store>/<dataset>`), so both are in its log.
+    ///
+    /// Returns the path of a file the table already names, in any snapshot's
+    /// manifest or retired, when there is one; nothing commits then.
+    /// # Errors
+    /// Returns an error when the files are of several tables or of none, `key`
+    /// names another dataset, a counter name is empty, or the commit is not
+    /// accepted.
+    pub async fn add_new_snapshot_files_and_advance_counters(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        key: &str,
+        counters: &[(String, i64)],
+    ) -> CatalogResult<Option<String>> {
+        self.add_new_snapshot_files_and_advance_counters_under(files, &[(key, counters)])
+            .await
+    }
+
+    /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
+    /// under several keys, `(key, counters)`, each of which must name the
+    /// files' dataset: the files and every counter commit together, or none.
+    /// # Errors
+    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
+    pub async fn add_new_snapshot_files_and_advance_counters_under(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        groups: &[(&str, &[(String, i64)])],
+    ) -> CatalogResult<Option<String>> {
+        let Some(first) = files.first() else {
+            return Err(invalid(format!(
+                "the counters under '{}' must commit with a table's files, and none were given",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        };
+        if files.iter().any(|file| file.table_id != first.table_id) {
+            return Err(invalid(format!(
+                "the counters under '{}' commit with the files of one table, and these are of several",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        }
+        let domain = self.for_table(&first.table_id);
+        for (key, _) in groups {
+            if !Arc::ptr_eq(&domain, &self.for_key(key)) {
+                return Err(invalid(format!(
+                    "the counters under '{key}' are not kept in the log of table '{}', so they cannot commit with its files",
+                    first.table_id
+                )));
+            }
+        }
+        domain
+            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, groups)
             .await
     }
 
@@ -1234,6 +1316,24 @@ impl ObjectNativeCatalog {
     pub async fn cacheable_files(&self, table_id: &str) -> CatalogResult<Option<CacheableFiles>> {
         self.for_table(table_id).cacheable_files(table_id).await
     }
+    /// The keys of `table_id`'s retired files that are not deleted yet, on the
+    /// writer or a replica, for releasing what the caches hold of them; never
+    /// a license to delete one. `None` when [`Self::cacheable_files`] is, or
+    /// when the dataset's log is no longer at `revision`, the revision the
+    /// caller's table has loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_files_to_release(
+        &self,
+        table_id: &str,
+        revision: u64,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        self.for_table(table_id)
+            .retired_files_to_release(table_id, revision)
+            .await
+    }
     /// Open the logs of datasets the registry names that this catalog has not
     /// opened yet: datasets another instance created since this one opened.
     async fn open_new_dataset_logs(&self) -> CatalogResult<()> {
@@ -1362,6 +1462,24 @@ impl ObjectNativeCatalog {
             .is_some_and(|domain| domain.inner.reading_back.lock().is_some())
     }
 
+    /// Table membership for accelerator initialization, which retries pending
+    /// recovery itself. Other datasets' logs do not participate in this lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog read error, including pending recovery when the table's
+    /// committed state cannot yet be read.
+    #[doc(hidden)]
+    pub async fn contains_table_for_initialization(&self, name: &str) -> CatalogResult<bool> {
+        Ok(self
+            .for_name(name)
+            .read_for_initialization()
+            .await?
+            .list_table_names()
+            .iter()
+            .any(|table| table == name))
+    }
+
     /// Follow requests to reopen dataset `name` from what committed while this
     /// instance's role is unchanged: the value rises with each request
     /// ([`Self::reopen_table_once_readable`]). `None` when no log holds the
@@ -1382,6 +1500,12 @@ impl ObjectNativeCatalog {
     /// view with one built from the state. Waits for the log to read its state
     /// back first, so the reopened table sees the outcome.
     ///
+    /// Every change of the table that is buffered or in flight settles first,
+    /// committed or failed: a write cancelled while its commit was in flight
+    /// leaves that commit running, and it can still land. A table reopened
+    /// before it lands would not hold its rows, and a source replaying the
+    /// rows it never acknowledged would then store them twice.
+    ///
     /// # Errors
     ///
     /// Returns the read's error while the log still cannot serve reads, and
@@ -1391,6 +1515,15 @@ impl ObjectNativeCatalog {
         table_id: &str,
     ) -> crate::catalog::CatalogResult<()> {
         let domain = self.for_table(table_id);
+        // Its outcome does not matter here: a change that failed will never
+        // commit, and a log stopped by an unknown outcome is read back below.
+        if let Err(error) = domain.group_flush(Some(table_id)).await {
+            tracing::debug!(
+                table_id,
+                %error,
+                "a table's pending changes settled without committing before it was reopened"
+            );
+        }
         domain.read().await?;
         domain
             .reopens

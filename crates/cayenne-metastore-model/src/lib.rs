@@ -5,6 +5,7 @@ use stateright::{Checker, Expectation, Model};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 mod action_compatibility;
+mod checkpoint_pages;
 mod commits;
 mod concurrent;
 mod core;
@@ -14,19 +15,25 @@ mod dataset_lifecycle;
 mod definitions;
 mod explorer;
 mod floors;
+mod group_commit;
 mod index_runs;
 mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
 mod object_names;
 mod position_deletes;
+mod publisher;
+mod publisher_conflicts;
+mod publisher_retirement;
 mod read_programs;
 mod reads;
 mod replicas;
 mod retention;
 mod schema;
 mod seq_order;
+mod snapshot_deltas;
 mod source_positions;
+mod staged_files;
 mod standby;
 mod state_rules;
 mod transactions;
@@ -89,7 +96,16 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 14] = [
+const RULE_NOT_REQUIRED: [&str; 17] = [
+    // The sweep observes every replaced snapshot in one pass, and a snapshot
+    // that resolves through S was replaced before S, so it is due no later
+    // than S: the cascade never fires. The state keeps it so that a forget
+    // record cannot leave a delta naming a forgotten snapshot.
+    "snapshot-deltas-no-cascade",
+    "snapshot-deltas-no-cascade-revival",
+    // The watermark and the holds alone keep inline rows correct; readers
+    // take the committed state for catalog state they do not cover.
+    "group-commit-buffered-reads-4-exhaust",
     "transactions-txn-no-owner-resolve-1-exhaust",
     "dataset-byte-window-metadata-prefix-no-sealed-floor-without-readers",
     "dataset-query-expiry-no-delete-selection",
@@ -125,7 +141,7 @@ const CURRENT_DEFECTS: [&str; 2] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 54] = [
+const REPLAYED_AGAINST_CODE: [&str; 55] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -143,6 +159,7 @@ const REPLAYED_AGAINST_CODE: [&str; 54] = [
     "data-files-retire-remote-ignores-retention",
     "data-files-retire-sweep-uncommitted",
     "data-files-retire-whole-snapshot",
+    "mem-tier-cancel-no-flush",
     "mem-tier-current-3-exhaust",
     "mem-tier-no-capture-reservation",
     "mem-tier-no-one-call",
@@ -255,6 +272,14 @@ pub fn runs() -> Vec<Run> {
             bound: 3,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "mem-tier-cancel-no-flush",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-cancel-no-flush",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
         },
         Run {
             name: "mem-tier-no-one-call",
@@ -724,6 +749,30 @@ pub fn runs() -> Vec<Run> {
             failure: "no stale-generation commit accepted",
         },
         Run {
+            name: "standby-restart",
+            family: "standby",
+            mode: "standby-restart",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-restart-dup",
+            family: "standby",
+            mode: "standby-restart-dup",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-restart-dup-no-generation",
+            family: "standby",
+            mode: "standby-restart-dup-no-generation",
+            bound: 0,
+            seed: None,
+            failure: "no stale-generation commit accepted",
+        },
+        Run {
             name: "standby-early-acquire",
             family: "standby",
             mode: "standby-early",
@@ -945,6 +994,54 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "I2 acknowledged logical write exactly once",
+        },
+        Run {
+            name: "checkpoint-pages",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "checkpoint-pages-reuse-found-present",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-reuse-found-present",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-reuse-older-floor",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-reuse-older-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-collect-ignores-floor",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-collect-ignores-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-collect-ignores-listing",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-collect-ignores-listing",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-collect-trusts-recreated",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-collect-trusts-recreated",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
         },
         Run {
             name: "unknown-action-refusal",
@@ -1955,6 +2052,230 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "publisher-design-2-exhaust",
+            family: "publisher",
+            mode: "design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "publisher-no-dedup-2-exhaust",
+            family: "publisher",
+            mode: "no-dedup",
+            bound: 2,
+            seed: None,
+            failure: "a batch is committed at most once",
+        },
+        Run {
+            name: "publisher-no-dedup-read-2-exhaust",
+            family: "publisher",
+            mode: "no-dedup-read",
+            bound: 2,
+            seed: None,
+            failure: "a batch is committed at most once",
+        },
+        Run {
+            name: "publisher-stamp-at-staging-2-exhaust",
+            family: "publisher",
+            mode: "stamp-at-staging",
+            bound: 2,
+            seed: None,
+            failure: "sequence numbers rise in commit order",
+        },
+        Run {
+            name: "publisher-ack-before-accept-2-exhaust",
+            family: "publisher",
+            mode: "ack-before-accept",
+            bound: 2,
+            seed: None,
+            failure: "an acknowledged batch is committed",
+        },
+        Run {
+            name: "publisher-position-apart-2-exhaust",
+            family: "publisher",
+            mode: "position-apart",
+            bound: 2,
+            seed: None,
+            failure: "a slice's position never passes its committed rows",
+        },
+        Run {
+            name: "publisher-conflicts-design-1-exhaust",
+            family: "publisher-conflicts",
+            mode: "design",
+            bound: 1,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "publisher-conflicts-no-check-1-exhaust",
+            family: "publisher-conflicts",
+            mode: "no-check",
+            bound: 1,
+            seed: None,
+            failure: "a committed batch read the values current at its commit",
+        },
+        Run {
+            name: "publisher-conflicts-no-buffered-check-1-exhaust",
+            family: "publisher-conflicts",
+            mode: "no-buffered-check",
+            bound: 1,
+            seed: None,
+            failure: "a committed batch read the values current at its commit",
+        },
+        Run {
+            name: "publisher-conflicts-incomplete-footprint-1-exhaust",
+            family: "publisher-conflicts",
+            mode: "incomplete-footprint",
+            bound: 1,
+            seed: None,
+            failure: "a committed batch read the values current at its commit",
+        },
+        Run {
+            name: "publisher-conflicts-shared-key-slices-1-exhaust",
+            family: "publisher-conflicts",
+            mode: "shared-key-slices",
+            bound: 1,
+            seed: None,
+            failure: "the source's last change of a key is the one that holds",
+        },
+        Run {
+            name: "publisher-retirement-design-3-exhaust",
+            family: "publisher-retirement",
+            mode: "design",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "publisher-retirement-delay-equals-deadline-3-exhaust",
+            family: "publisher-retirement",
+            mode: "delay-equals-deadline",
+            bound: 3,
+            seed: None,
+            failure: "every batch has an answer by its resend deadline",
+        },
+        Run {
+            name: "publisher-retirement-expire-without-mark-3-exhaust",
+            family: "publisher-retirement",
+            mode: "expire-without-mark",
+            bound: 3,
+            seed: None,
+            failure: "a batch is committed at most once",
+        },
+        Run {
+            name: "publisher-retirement-mark-apart-3-exhaust",
+            family: "publisher-retirement",
+            mode: "mark-apart",
+            bound: 3,
+            seed: None,
+            failure: "a batch is committed at most once",
+        },
+        Run {
+            name: "publisher-retirement-deadline-after-retirement-3-exhaust",
+            family: "publisher-retirement",
+            mode: "deadline-after-retirement",
+            bound: 3,
+            seed: None,
+            failure: "an expired batch is never committed",
+        },
+        Run {
+            name: "publisher-retirement-no-roll-3-exhaust",
+            family: "publisher-retirement",
+            mode: "no-roll",
+            bound: 3,
+            seed: None,
+            failure: "every batch has an answer by its resend deadline",
+        },
+        Run {
+            name: "publisher-retirement-any-stamp-2-exhaust",
+            family: "publisher-retirement",
+            mode: "any-stamp",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "publisher-retirement-stamp-at-arrival-3-exhaust",
+            family: "publisher-retirement",
+            mode: "stamp-at-arrival",
+            bound: 3,
+            seed: None,
+            failure: "a batch is committed at most once",
+        },
+        Run {
+            name: "publisher-retirement-counter-overwrites-3-exhaust",
+            family: "publisher-retirement",
+            mode: "counter-overwrites",
+            bound: 3,
+            seed: None,
+            failure: "a batch is committed at most once",
+        },
+        Run {
+            name: "publisher-retirement-stale-floor-3-exhaust",
+            family: "publisher-retirement",
+            mode: "stale-floor",
+            bound: 3,
+            seed: None,
+            failure: "only a batch staged no later than a retired slice's last batch, give or take the stamp's lag, is expired",
+        },
+        Run {
+            name: "staged-files-design-2-exhaust",
+            family: "staged-files",
+            mode: "design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "staged-files-no-retired-check-2-exhaust",
+            family: "staged-files",
+            mode: "no-retired-check",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-files-retire-stale-view-2-exhaust",
+            family: "staged-files",
+            mode: "retire-stale-view",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-files-unfenced-sweep-2-exhaust",
+            family: "staged-files",
+            mode: "unfenced-sweep",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "group-commit-ordered-4-exhaust",
+            family: "group-commit",
+            mode: "ordered",
+            bound: 4,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "group-commit-unordered-3-exhaust",
+            family: "group-commit",
+            mode: "unordered",
+            bound: 3,
+            seed: None,
+            failure: "a reader sees the key exactly once",
+        },
+        Run {
+            name: "group-commit-buffered-reads-4-exhaust",
+            family: "group-commit",
+            mode: "buffered-reads",
+            bound: 4,
+            seed: None,
+            failure: "",
+        },
+        Run {
             name: "unknown-outcome-wait-2-exhaust",
             family: "unknown-outcome",
             mode: "wait",
@@ -1977,6 +2298,95 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "unknown commit never lands after the log resumes",
+        },
+        // A replaced snapshot kept as a delta from its successor (#17333).
+        Run {
+            name: "snapshot-deltas",
+            family: "snapshot-deltas",
+            mode: "snapshot-deltas",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-revival",
+            family: "snapshot-deltas",
+            mode: "revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-forget-at-departure",
+            family: "snapshot-deltas",
+            mode: "forget-at-departure",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-forget-ignores-retention",
+            family: "snapshot-deltas",
+            mode: "forget-ignores-retention",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade",
+            family: "snapshot-deltas",
+            mode: "no-cascade",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade-revival",
+            family: "snapshot-deltas",
+            mode: "no-cascade-revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-drops-ranges",
+            family: "snapshot-deltas",
+            mode: "drops-ranges",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-drops-changed",
+            family: "snapshot-deltas",
+            mode: "drops-changed",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-rebase",
+            family: "snapshot-deltas",
+            mode: "no-rebase",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-carry-no-version-check",
+            family: "snapshot-deltas",
+            mode: "carry-no-version-check",
+            bound: 0,
+            seed: None,
+            failure: "a live file's range covers its commit sequences",
+        },
+        Run {
+            name: "snapshot-deltas-timer-by-id",
+            family: "snapshot-deltas",
+            mode: "timer-by-id",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
         },
         Run {
             name: "concurrent-floor-aligned-6-exhaust",
@@ -2987,7 +3397,7 @@ fn additional_runs() -> Vec<Run> {
             "eventual atomicity at quiescence",
         ),
         // The same fast path run by one exclusive writer per source partition:
-        // an optional capability that no milestone requires.
+        // an optional capability that is not planned.
         (
             "intent-roll-forward-partitioned-1-exhaust",
             "intent-partitioned",
@@ -3811,11 +4221,16 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                     | "full rewrite committed"
                     | "full rewrite interleaves apply"
                     | "full rewrite retains later protected snapshot"
+                    | "cancel during a full rewrite"
             ))
         || (run.family == "mem-tier"
             && run.failure.is_empty()
             && run.mode.contains("deep")
             && matches!(name, "second crash" | "second full rewrite committed"))
+        || (run.family == "mem-tier"
+            && run.failure.is_empty()
+            && !run.mode.contains("sqlite")
+            && name == "cancel after staging")
         || intent_required
         || added_required
         || standby_required
@@ -4081,6 +4496,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
+        "checkpoint-pages" => v.visit(checkpoint_pages::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
             v.visit(retention::deadline::Protocol::new(r.mode), r, None)
         }
@@ -4102,7 +4518,19 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
+        "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
+        "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
+        "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
+        "publisher-conflicts" => {
+            v.visit(publisher_conflicts::Protocol::new(r.mode, r.bound), r, None)
+        }
+        "publisher-retirement" => v.visit(
+            publisher_retirement::Protocol::new(r.mode, r.bound),
+            r,
+            None,
+        ),
         "concurrent" => v.visit(concurrent::Protocol::new(r.mode, r.bound), r, None),
         "state-rules" => v.visit(state_rules::Protocol::new(r.mode, r.bound), r, None),
         "mem-tier" => v.visit(mem_tier::Protocol::new(r.mode, r.bound), r, None),
@@ -4438,8 +4866,14 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 8] = [
+    const TEXT_ONLY: [&str; 14] = [
         "action-compatibility",
+        "checkpoint-pages",
+        "group-commit",
+        "publisher",
+        "publisher-conflicts",
+        "publisher-retirement",
+        "staged-files",
         "index-runs",
         "position-deletes",
         "predicate-progress",
@@ -4545,7 +4979,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 32, "{:?}", render.families);
+        assert_eq!(render.families.len(), 39, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

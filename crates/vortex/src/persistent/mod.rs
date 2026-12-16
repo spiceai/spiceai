@@ -4,26 +4,32 @@
 //! Persistent implementation of a Vortex table provider.
 mod access_plan;
 mod cache;
+mod conjunct_evaluator;
 mod write_observer;
+pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;
 mod deferred_projection;
+mod encode_lease;
 mod format;
 mod key_blocks;
 pub mod metrics;
 mod opener;
+mod proven_true;
 #[cfg(test)]
 mod pushdown_differential;
 mod reader;
 mod segment_cache;
 mod sink;
+mod sorted_file;
 mod source;
 mod stream;
 mod upload;
 
 pub use access_plan::{
-    VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
-    include_by_index,
+    VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
+    VortexRuntimeAccessPlanProvider, exclude_by_index, include_by_index,
 };
+pub use encode_lease::EncodeLease;
 pub use format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 pub use format::ProjectionPushdown;
 pub use format::ScanConcurrency;
@@ -36,10 +42,14 @@ pub use format::column_stats;
 pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
+pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
 pub use segment_cache::{
-    install_process_segment_cache, process_segment_cache_capacity_bytes,
-    register_segment_cache_metrics,
+    cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,
+    register_segment_cache_metrics, segment_cache_hit_bytes,
 };
+pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;
+pub use sink::PartitionEncoders;
+pub use sorted_file::{SortedColumn, SortedFileOrder};
 pub use source::VortexSource;
 pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
@@ -1552,6 +1562,355 @@ mod tests {
             "a null element leaves a text list selecting its other three"
         );
 
+        Ok(())
+    }
+
+    /// A write in a sorted order records the order in its files' footers only for rows in that
+    /// order. Rows out of order, within a batch or across two, fail the write, and none of its
+    /// files is left behind to be read as sorted.
+    #[tokio::test]
+    async fn a_sorted_write_attests_only_rows_in_order() -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::dataframe::DataFrameWriteOptions;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use futures::TryStreamExt;
+        use object_store::path::Path;
+
+        use crate::{SortedColumn, SortedFileOrder, VortexFormat};
+
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let order = SortedFileOrder::new(vec![SortedColumn {
+            name: "id".to_string(),
+            options: SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        }])
+        .expect("an order over one column");
+        let format =
+            Arc::new(VortexFormat::new(VortexSession::default()).with_sorted_files(order.clone()));
+
+        let cases: [(&str, Vec<Vec<i64>>, bool); 3] = [
+            ("in_order", vec![vec![1, 2, 2], vec![3, 5]], true),
+            ("within_a_batch", vec![vec![1, 3, 2, 5]], false),
+            ("across_batches", vec![vec![1, 2], vec![0, 3]], false),
+        ];
+        for (name, batches, in_order) in cases {
+            let config =
+                ListingTableConfig::new(ListingTableUrl::parse(format!("file:///{name}/"))?)
+                    .with_listing_options(ListingOptions::new(Arc::clone(&format)
+                        as Arc<dyn datafusion::datasource::file_format::FileFormat>))
+                    .with_schema(Arc::clone(&schema));
+            ctx.session
+                .register_table(name, Arc::new(ListingTable::try_new(config)?))?;
+            let batches = batches
+                .into_iter()
+                .map(|ids| {
+                    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let written = ctx
+                .session
+                .read_batches(batches)?
+                .write_table(name, DataFrameWriteOptions::new())
+                .await;
+            let files: Vec<_> = ctx
+                .store
+                .list(Some(&Path::from(name)))
+                .try_collect()
+                .await?;
+            if in_order {
+                written?;
+                assert!(!files.is_empty(), "{name}: the write left no file");
+                assert!(
+                    format
+                        .files_attest_sorted(&ctx.session.state(), &ctx.store, files, &order)
+                        .await?,
+                    "{name}: rows in order are attested"
+                );
+            } else {
+                let error = written.expect_err("rows out of order fail the write");
+                assert!(
+                    error.to_string().contains("Failed to write a sorted file"),
+                    "{name}: {error}"
+                );
+                assert!(files.is_empty(), "{name}: the failed write left {files:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Guard for spiceai/vortex#111 (`WeakArraySlot` in `FlatReader` and `DictReader`):
+    /// a long-lived `LayoutReader` must release segment buffers once active chunk reads drop.
+    #[tokio::test]
+    async fn layout_reader_releases_flat_and_dict_segments_after_reads_drop() -> anyhow::Result<()>
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use futures::FutureExt;
+        use vortex::array::MaskFuture;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::array::buffer::BufferHandle;
+        use vortex::buffer::{ByteBuffer, ByteBufferMut};
+        use vortex::dtype::{DType, Nullability};
+        use vortex::expr::{eq, get_item, lit, root};
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+
+        struct TrackedOwner {
+            buf: ByteBuffer,
+            live: Arc<AtomicUsize>,
+        }
+
+        impl AsRef<[u8]> for TrackedOwner {
+            fn as_ref(&self) -> &[u8] {
+                self.buf.as_slice()
+            }
+        }
+
+        impl Drop for TrackedOwner {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct TrackedSegmentSource {
+            inner: Arc<dyn SegmentSource>,
+            requests: Arc<AtomicUsize>,
+            live: Arc<AtomicUsize>,
+        }
+
+        impl SegmentSource for TrackedSegmentSource {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                let live = Arc::clone(&self.live);
+                let fut = self.inner.request(id);
+                async move {
+                    let handle = fut.await?;
+                    let host = handle.to_host().await;
+                    let alignment = host.alignment();
+                    let owned = ByteBuffer::copy_from_aligned(host.as_slice(), alignment);
+                    live.fetch_add(1, Ordering::SeqCst);
+                    let tracked = ByteBuffer::from_bytes_aligned(
+                        Bytes::from_owner(TrackedOwner { buf: owned, live }),
+                        alignment,
+                    );
+                    Ok(BufferHandle::new_host(tracked))
+                }
+                .boxed()
+            }
+        }
+
+        let session = VortexSession::default();
+        let row_count = 16_384usize;
+        let templates = [
+            "service=api level=info msg=request_completed",
+            "service=api level=warn msg=slow_upstream",
+            "service=api level=error msg=timeout",
+            "service=ingest level=info msg=batch_flushed",
+        ];
+        let ids = PrimitiveArray::from_iter(
+            (0..row_count as u64).map(|i| i.wrapping_mul(2_654_435_761) ^ 0x55aa),
+        )
+        .into_array();
+        let bodies = VarBinArray::from_iter(
+            (0..row_count).map(|i| Some(templates[i % templates.len()])),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let table = StructArray::try_new(
+            ["id", "body"].into(),
+            vec![ids, bodies],
+            row_count,
+            Validity::NonNullable,
+        )?;
+
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let base_file = session.open_options().open_buffer(bytes.freeze())?;
+        assert!(
+            base_file
+                .footer()
+                .layout()
+                .depth_first_traversal()
+                .any(|node| node.is_ok_and(|l| l.encoding_id().as_ref() == "vortex.dict")),
+            "expected writer to produce a DictLayout for repetitive body strings"
+        );
+        let tracked_source: Arc<dyn SegmentSource> = Arc::new(TrackedSegmentSource {
+            inner: base_file.segment_source(),
+            requests: Arc::clone(&requests),
+            live: Arc::clone(&live),
+        });
+        let file = base_file.with_segment_source(tracked_source);
+        let layout_reader = file.layout_reader()?;
+
+        let proj = root().bind(layout_reader.dtype())?;
+        let pred = eq(
+            get_item("body", root()),
+            lit("service=api level=error msg=timeout"),
+        )
+        .bind(layout_reader.dtype())?;
+
+        // Read both Flat (`id`) and Dict (`body`) columns via projection and filter, then drop
+        // all returned outputs while `layout_reader` stays alive.
+        let mask = layout_reader
+            .filter_evaluation(
+                &(0..row_count as u64),
+                &pred,
+                MaskFuture::new_true(row_count),
+            )?
+            .await?;
+        assert_eq!(mask.true_count(), row_count / templates.len());
+        let projected = layout_reader
+            .projection_evaluation(&(0..row_count as u64), &proj, MaskFuture::ready(mask))?
+            .await?;
+        assert_eq!(projected.len(), row_count / templates.len());
+        assert!(
+            live.load(Ordering::SeqCst) > 0,
+            "active projected arrays must hold tracked segment buffers before drop"
+        );
+        drop(projected);
+
+        assert!(
+            requests.load(Ordering::SeqCst) > 0,
+            "tracked segment source must have served segment reads"
+        );
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "LayoutReader retained segment buffers after active chunk reads dropped"
+        );
+        drop(layout_reader);
+        Ok(())
+    }
+
+    /// Guard for spiceai/vortex#111 (`SharedDictTakeKernel` registered in `VortexSession::default`):
+    /// sparse `Utf8` `Dict` execution over `Shared`-wrapped compressed dictionary values must
+    /// delegate to the source encoding's take kernel without populating `Shared`'s cache.
+    #[test]
+    fn sparse_dict_over_shared_values_avoids_full_dictionary_materialization() -> anyhow::Result<()>
+    {
+        use datafusion::arrow::array::{Array as _, StringArray, StringViewArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use vortex::array::arrays::{DictArray, PrimitiveArray};
+        use vortex::array::{AnyCanonical, ArrayRef, Canonical, VortexSessionExecute};
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::compressor::BtrBlocksCompressor;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::layout::arrays::shared::{Shared, SharedArrayExt, SharedArraySlotsExt};
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw = VarBinArray::from_iter(
+            (0..2048).map(|i| {
+                Some(format!(
+                    "service=api level=info request_id=req-{i:06} msg=ok"
+                ))
+            }),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let compressed = BtrBlocksCompressor::from_session(&session).compress(&raw, &mut ctx)?;
+        assert!(
+            !compressed.is::<AnyCanonical>(),
+            "expected compressed non-canonical string array (OnPair/FSST), got {}",
+            compressed.encoding_id()
+        );
+
+        let shared = Shared::new(compressed);
+        let sparse_codes =
+            PrimitiveArray::from_option_iter([Some(3u32), None, Some(1024), Some(2047)])
+                .into_array();
+        let sparse_dict =
+            DictArray::try_new(sparse_codes, shared.clone().into_array())?.into_array();
+
+        // Direct canonical execution must leave `Shared` unmaterialized.
+        let canonical = sparse_dict.clone().execute::<Canonical>(&mut ctx)?;
+        assert_eq!(canonical.len(), 4);
+        assert!(
+            ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "sparse Dict::execute materialized Shared dictionary values"
+        );
+
+        // Arrow conversion to `Utf8View` must leave `Shared` unmaterialized.
+        let arrow = session
+            .arrow()
+            .execute_arrow(sparse_dict.clone(), None, &mut ctx)?;
+        let arrow_strings = arrow
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .ok_or_else(|| anyhow::anyhow!("Utf8 executes to StringViewArray"))?;
+        assert_eq!(arrow_strings.len(), 4);
+        assert_eq!(
+            arrow_strings.value(0),
+            "service=api level=info request_id=req-000003 msg=ok"
+        );
+        assert!(arrow_strings.is_null(1));
+        assert_eq!(
+            arrow_strings.value(2),
+            "service=api level=info request_id=req-001024 msg=ok"
+        );
+        assert_eq!(
+            arrow_strings.value(3),
+            "service=api level=info request_id=req-002047 msg=ok"
+        );
+        assert!(
+            ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "sparse Arrow Utf8View execution materialized Shared dictionary values"
+        );
+
+        // Arrow conversion to `Utf8` (via `Dict::append_to_builder`, matching `VortexOpener`)
+        // must also leave `Shared` unmaterialized.
+        let utf8_field = Field::new("body", DataType::Utf8, true);
+        let arrow_utf8 = session
+            .arrow()
+            .execute_arrow(sparse_dict, Some(&utf8_field), &mut ctx)?;
+        let utf8_strings = arrow_utf8
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| anyhow::anyhow!("Utf8 field executes to StringArray"))?;
+        assert_eq!(utf8_strings.len(), 4);
+        assert_eq!(
+            utf8_strings.value(0),
+            "service=api level=info request_id=req-000003 msg=ok"
+        );
+        assert!(utf8_strings.is_null(1));
+        assert_eq!(
+            utf8_strings.value(2),
+            "service=api level=info request_id=req-001024 msg=ok"
+        );
+        assert_eq!(
+            utf8_strings.value(3),
+            "service=api level=info request_id=req-002047 msg=ok"
+        );
+        assert!(
+            ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "sparse Arrow Utf8 execution (Dict::append_to_builder) materialized Shared dictionary values"
+        );
+
+        // A dense selection must materialize `Shared` once, confirming the check above detects it.
+        let dense_codes = PrimitiveArray::from_iter(0u32..2048).into_array();
+        let dense_dict = DictArray::try_new(dense_codes, shared.clone().into_array())?.into_array();
+        let _ = dense_dict.execute::<Canonical>(&mut ctx)?;
+        assert!(
+            !ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "dense Dict execution must populate Shared cache"
+        );
         Ok(())
     }
 }

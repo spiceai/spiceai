@@ -85,6 +85,16 @@
       "group": "api-and-errors"
     }
   ],
+  "ready-allow-unhealthy-all-failed": [
+    {
+      "run": "ready-allow-unhealthy-all-failed",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\",\"query\":{\"allow_unhealthy\":\"true\"}}",
+      "kind": "status",
+      "signature": "status 200, expected 503",
+      "group": "api-and-errors"
+    }
+  ],
   "refresh-api-changes": [
     {
       "run": "refresh-api-changes",
