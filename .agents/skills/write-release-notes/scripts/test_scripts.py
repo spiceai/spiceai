@@ -75,6 +75,8 @@ class DependencyChanges(unittest.TestCase):
         lines = "\n".join(dependency_changes.report(old, new))
         self.assertIn(f"compare/{A}...{C}", lines)
         self.assertIn(f"compare/{B}...{C}", lines)
+        converged = lock(("x", "1.0.0", repo + B), ("x", "2.0.0", repo + B))
+        self.assertIn(f"compare/{A}...{B}", "\n".join(dependency_changes.report(old, converged)))
 
     def test_a_source_outside_github_is_reported(self) -> None:
         for url in ("https://gitlab.com/org/repo.git", "ssh://git@github.com/org/repo"):

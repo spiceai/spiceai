@@ -105,7 +105,7 @@ def report(old: tuple[Versions, Revisions], new: tuple[Versions, Revisions]) -> 
         # Start from every old revision, also one that stays: with several, only
         # the history tells which one the new revision follows.
         for start in sorted(before):
-            for end in sorted(after - before):
+            for end in sorted((after - before or after) - {start}):
                 lines.append(
                     f"    gh api --paginate 'repos/{slug}/compare/{start}...{end}?per_page=100' --jq "
                     "'\"\\(.status), \\(.total_commits) commits\", (.commits[].commit.message | split(\"\\n\")[0])'"
