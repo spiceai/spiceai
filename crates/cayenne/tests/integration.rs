@@ -62,6 +62,7 @@ mod data_file_lifecycle_test;
 mod data_inlining_test;
 mod datafusion_dictionary_group_by_backport_test;
 mod datafusion_dynamic_filter_backports_test;
+mod datafusion_ordered_scan_backport_test;
 mod datafusion_tdigest_radix_sort_test;
 mod datalake_merge_protected_snapshot_test;
 mod deletion_mode_harness;
