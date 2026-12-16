@@ -110,6 +110,35 @@ pub use snapshots::SnapshotCreationConfig;
 /// view's even before its plan is built.
 pub const VIEW_FEDERATED_SOURCE: &str = "view";
 
+/// The kind of component an acceleration serves, which decides where its status is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComponentKind {
+    Dataset,
+    View,
+}
+
+impl ComponentKind {
+    fn of_source(federated_source: &str) -> Self {
+        if federated_source == VIEW_FEDERATED_SOURCE {
+            Self::View
+        } else {
+            Self::Dataset
+        }
+    }
+
+    fn update_status(
+        self,
+        runtime_status: &status::RuntimeStatus,
+        name: &TableReference,
+        component_status: status::ComponentStatus,
+    ) {
+        match self {
+            Self::Dataset => runtime_status.update_dataset(name, component_status),
+            Self::View => runtime_status.update_view(name, component_status),
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(
@@ -615,7 +644,7 @@ async fn wait_for_writer_load(
     refresher: Arc<refresh::Refresher>,
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
-    is_view: bool,
+    kind: ComponentKind,
 ) {
     while !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
@@ -633,11 +662,7 @@ async fn wait_for_writer_load(
     refresher.prepare_replica_indexes();
     let mark_ready = || {
         refresher.set_initial_load_completed(true);
-        if is_view {
-            runtime_status.update_view(&dataset_name, status::ComponentStatus::Ready);
-        } else {
-            runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
-        }
+        kind.update_status(&runtime_status, &dataset_name, status::ComponentStatus::Ready);
     };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
@@ -1583,7 +1608,7 @@ impl Builder {
                 .last_updated_at()
                 .map_or(AtomicI64::new(0), AtomicI64::new),
         );
-        let is_view = self.federated_source == VIEW_FEDERATED_SOURCE;
+        let kind = ComponentKind::of_source(&self.federated_source);
         let mut refresher = refresh::Refresher::new(
             Arc::clone(&self.runtime_status),
             self.dataset_name.clone(),
@@ -1775,7 +1800,7 @@ impl Builder {
                     Arc::clone(&refresher),
                     Arc::clone(&self.runtime_status),
                     self.dataset_name.clone(),
-                    is_view,
+                    kind,
                 )));
             }
             Some(SharedAcceleration::Writer { initial_load, .. }) => {

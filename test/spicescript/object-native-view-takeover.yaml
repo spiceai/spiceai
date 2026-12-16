@@ -11,15 +11,21 @@ description: >
   deleted at the source leave the view without a restart. A view that reads
   the accelerated view follows it, and a `file_create` view is loaded again by
   the new writer. The restarted first instance then serves the new writer's
-  views.
+  views. A third instance then joins the restarted one and takes over its
+  share of the writing, so the dataset and a view are written by different
+  live instances, and both instances' views follow the source.
 
 sources:
   src: { kind: postgres, shared: true }
   state: { kind: files, shared: true }
 
+# A writer lease lasts 10 seconds rather than 30, so a joining instance gets
+# its share of the writing within the run. Every instance on one location must
+# agree on it.
 variants:
-  a: {}
-  b: {}
+  a: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+  b: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+  c: { env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
 
 spicepod:
   version: v1
@@ -180,3 +186,41 @@ steps:
     only: b
   - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
     only: b
+
+  # C joins and asks for its share. The three tables then have two live
+  # writers, so the dataset and at least one view are written by different
+  # instances, and a writer changes while both keep running.
+  - start: {}
+    only: c
+  - assert-log: { contains: ["Dataset '[a-z_]+' \\(cayenne\\) is now written by this instance"] }
+    eventually: 90s
+    only: c
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 17 = 0"
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT n FROM even_orders_summary
+    oracle-sql: SELECT count(*) AS n FROM orders WHERE o_id % 2 = 0 AND o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: c
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: c
+  - query: SELECT n FROM even_orders_summary
+    oracle-sql: SELECT count(*) AS n FROM orders WHERE o_id % 2 = 0 AND o_status = 'O'
+    eventually: 60s
+    only: c
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
+    only: b
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
+    only: c
