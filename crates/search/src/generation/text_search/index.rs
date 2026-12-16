@@ -3377,8 +3377,8 @@ mod tests {
                 .expect("a tokenizer-only difference must not reject the persisted index"),
         );
     }
-  
-      /// A full-text index keyed on a nullable `Utf8` column `k`, searching `content`.
+
+    /// A full-text index keyed on a nullable `Utf8` column `k`, searching `content`.
     fn null_key_index() -> FullTextDatabaseIndex {
         null_key_index_fed_by_a_stream(false)
     }
@@ -3892,7 +3892,7 @@ mod tests {
 
         assert_eq!(search_keys(&index, "apple").await, vec![Some(long_key)]);
         assert_eq!(search_keys(&index, "pear").await, vec![None]);
-  }
+    }
 
     /// Primary keys are fast fields, so `text_match` reads ids without stored documents.
     #[tokio::test]
