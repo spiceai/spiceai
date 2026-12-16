@@ -89,6 +89,14 @@ pub(super) struct StateLease<'a> {
     inner: Option<Inner>,
 }
 impl StateSlot {
+    /// Whether the log is reading its state back, after a commit whose outcome
+    /// it does not know or another instance's takeover: a read or commit
+    /// through it waits for that, up to
+    /// [`super::NativeCatalogConfig::read_back_wait`]. Waits for nothing.
+    pub(super) fn reads_state_back(&self) -> bool {
+        self.reading_back.lock().is_some()
+    }
+
     /// The state. Inside a deferred scope a caller only buffers, which a
     /// commit in flight allows; any other caller may need the head writer,
     /// and waits until the commit in flight returns it.

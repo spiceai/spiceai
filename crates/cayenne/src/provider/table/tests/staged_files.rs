@@ -150,7 +150,15 @@ impl Fixture {
                 vortex_config: VortexConfig {
                     inline_max_rows: 0,
                     inline_max_bytes: 0,
-                    compaction_background_interval_ms: 3_600_000,
+                    // A background pass runs only in a test that asks for
+                    // one by setting its own interval.
+                    compaction_background_interval_ms: if config.compaction_background_interval_ms
+                        == VortexConfig::default().compaction_background_interval_ms
+                    {
+                        3_600_000
+                    } else {
+                        config.compaction_background_interval_ms
+                    },
                     ..config
                 },
             })
@@ -1609,6 +1617,86 @@ async fn a_batch_without_sketches_leaves_its_files_for_the_next_open_to_sketch()
     // A re-sketch measures only the unsketched files, so the table no longer
     // claims its count exact.
     assert!(!exact, "the re-sketched count is not claimed exact");
+}
+
+/// The writer's periodic background pass sketches the files of a batch that
+/// arrived without sketches, with no further write and no reopen: the files
+/// leave the unsketched set, and the table's statistics are those of local
+/// inserts of the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_background_pass_sketches_a_batch_that_arrived_without_sketches() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        "staged_backfill_pass",
+        &ctx,
+        VortexConfig {
+            compaction_background_interval_ms: 50,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    insert_batch(
+        &fixture.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let mut batch = StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+        .expect("decode the replica's batch");
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    let catalog = Arc::clone(fixture.provider.catalog());
+    let table_id = fixture.provider.table_id().to_string();
+    let unsketched = || {
+        let catalog = Arc::clone(&catalog);
+        let table_id = table_id.clone();
+        async move {
+            let mut files = catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        }
+    };
+
+    // Background compaction, as the accelerator starts it for every table.
+    let periodic = Arc::new(fixture.provider.clone_for_write());
+    assert!(
+        periodic.spawn_background_compaction(Arc::new(tokio::sync::Semaphore::new(1))),
+        "background compaction"
+    );
+    fixture.commit(batch).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut left = unsketched().await;
+    while left.iter().any(|file| files.contains(file)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the background pass sketches the batch's files within 30 s; still unsketched: {left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        left = unsketched().await;
+    }
+    assert_eq!(left, Vec::<String>::new(), "no file is left unsketched");
+
+    // Oracle: the same rows inserted locally into a table of its own.
+    let local = Fixture::new("staged_backfill_pass_oracle", &ctx).await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+    )
+    .await;
+    assert_eq!(
+        table_statistics(&fixture.provider).await,
+        table_statistics(&local.provider).await,
+        "the statistics are those of local inserts of the same rows"
+    );
 }
 
 /// A decoded batch whose files lack their recorded statistics, or carry them

@@ -1301,18 +1301,39 @@ hint (`statistics_to_inexact`).
 - **Publishing NDV sketches.** A record republishes the published sketches
   until some column's estimate moves by 10%, or the oldest unpublished write is
   ten minutes old; the writer carries the merged sketches in memory meanwhile,
-  and publishes them when it quiesces. HyperLogLog merges are idempotent
+  and publishes them when it quiesces, unless another statistics record is
+  being written or the dataset's log is reading its state back as it
+  quiesces: the quiesce does not wait for either, and the next open sketches
+  the files. HyperLogLog merges are idempotent
   unions, so a skipped or repeated merge changes nothing. The files a write
   adds stay unsketched until the record that publishes their sketches names
   them, so a writer that stops without publishing loses nothing for good: the
   writer that opens the table next reads its unsketched files, sketches them
-  again and publishes the result. An inline flush's file is a write's: the
+  again and publishes the result. A re-sketch adds the files' sketches and
+  widens the bounds, and leaves the row and null counts as they are: the
+  record that left the files unsketched already counted their rows, and a
+  writer that stopped before any record left the count marked not exact (see
+  below). An inline flush's file is a write's: the
   record that adds the flushed rows' sketches to the published ones names it.
   A batch staged on any instance and committed by the table's publisher is a
   write too: the record that publishes the batch's sketches names its files.
   A batch that arrives without sketches, on a table that sketches a column,
-  leaves its files for the next open to sketch, since its sender may have
-  failed to serialize them.
+  leaves its files unsketched, since its sender may have failed to serialize
+  them.
+  The writer does not wait for a write or an open to converge: each background
+  wake (the compaction interval, 30 s by default) publishes sketches carried
+  for ten minutes, then sketches the unsketched files whose rows a record it
+  wrote counts and no carried sketch holds (a staged batch that arrived
+  without sketches), so the statistics reach a steady state with no further
+  write or restart. It sketches no file whose count it does not know: a
+  write's files whose record has not landed are named only by that record,
+  and naming them sooner would leave a short count exact for the next open
+  to trust; files left by an earlier instance are the next open's, which
+  distrusts the count first. A wake skips this while a write's statistics
+  are queued, while another record is being written, or while the log reads
+  its state back, and stops reading files once the table quiesces; the next
+  wake tries again. A table whose compaction interval is 0 has no
+  background wake, and converges only on its next write or open.
   A compaction marks none of its own files; a subset compaction records no
   statistics. A full compaction replaces the
   statistics: it sketches every row it rewrites, plus the rows of any write

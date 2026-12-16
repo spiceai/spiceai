@@ -518,6 +518,14 @@ impl ObjectNativeCatalog {
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
     }
 
+    /// Whether the log of the dataset that holds `table_id` is reading its
+    /// state back, so that a read or commit for the table would wait for that
+    /// first. Sends nothing to the store and waits for nothing.
+    #[must_use]
+    pub(crate) fn reads_state_back(&self, table_id: &str) -> bool {
+        self.for_table(table_id).inner.reads_state_back()
+    }
+
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {
         self.routes
             .read()

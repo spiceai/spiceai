@@ -227,6 +227,35 @@ struct BakeOutput<'a> {
     input_ids: &'a [String],
 }
 
+/// Which pass sketches a table's unsketched files: the open, which waits for
+/// the statistics record it writes, or the writer's background wake, which
+/// sketches only files a record it wrote counts, and leaves them to the next
+/// wake rather than wait for another statistics record or a log reading its
+/// state back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResketchPass {
+    Open,
+    Background,
+}
+
+/// The keys of `unsketched`, the table's unsketched files, that a background
+/// pass may sketch: those in `counted`, the files a statistics record this
+/// instance wrote counts. Prunes from `counted` the keys that are no longer
+/// unsketched, but only among `counted_before`, the keys it held before
+/// `unsketched` was read: a key added since may be missing from `unsketched`
+/// only because the read came first, and dropping it would leave its file
+/// unsketched until the next open.
+fn select_counted_unsketched(
+    counted: &mut std::collections::HashSet<String>,
+    counted_before: &std::collections::HashSet<String>,
+    mut unsketched: Vec<String>,
+) -> Vec<String> {
+    let listed: std::collections::HashSet<&String> = unsketched.iter().collect();
+    counted.retain(|key| !counted_before.contains(key) || listed.contains(key));
+    unsketched.retain(|key| counted.contains(key));
+    unsketched
+}
+
 /// Whether a seq-prefix bake waits for the process-wide bake slot or skips when
 /// another table's bake holds it (see `compaction::bake_budget`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3452,6 +3481,12 @@ pub struct CayenneTableProvider {
     /// may report an exact count and every later `DELETE` retries the durable write.
     /// Cleared by the write that finally lands.
     row_count_taint_pending: Arc<AtomicBool>,
+    /// Keys of unsketched data files whose rows a statistics record this
+    /// instance wrote counts, which the background pass may sketch without
+    /// changing a count ([`Self::backfill_ndv_statistics`]). Kept in memory
+    /// only: the open after a restart sketches whatever is still unsketched,
+    /// and distrusts the count first.
+    counted_unsketched_files: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// Optional retention filters that should be applied immediately after writes.
     retention_filters: Vec<Expr>,
     /// Optional builder to construct time-based retention filter.
@@ -16893,6 +16928,7 @@ impl CayenneTableProvider {
             opened_at: chrono::Utc::now(),
             scan_statistics_persistence: Arc::new(PendingWork::default()),
             row_count_taint_pending: Arc::new(AtomicBool::new(false)),
+            counted_unsketched_files: Arc::default(),
             retention_filters,
             time_retention_filter_builder,
             partition_key,
@@ -19780,6 +19816,7 @@ impl CayenneTableProvider {
             opened_at: self.opened_at,
             scan_statistics_persistence: Arc::clone(&self.scan_statistics_persistence),
             row_count_taint_pending: Arc::clone(&self.row_count_taint_pending),
+            counted_unsketched_files: Arc::clone(&self.counted_unsketched_files),
             context: Arc::clone(&self.context),
             retention_filters: self.retention_filters.clone(),
             time_retention_filter_builder: self.time_retention_filter_builder.clone(),
@@ -31863,20 +31900,49 @@ impl CayenneTableProvider {
         });
     }
 
-    /// Read the table's unsketched files and persist their statistics with
-    /// the count unchanged (an estimate when the table has no statistics
-    /// record), then publish their sketches, naming the files.
+    /// Read the table's unsketched files and add their sketches and bounds to
+    /// the statistics record, whose count and column counts already hold
+    /// their rows (or, with no record, record their statistics with an
+    /// estimated count), then publish their sketches, naming the files.
     /// Returns how many files it read.
     pub(crate) async fn sketch_unsketched_files(&self) -> Result<usize> {
+        self.sketch_unsketched_files_except(&std::collections::HashSet::new(), ResketchPass::Open)
+            .await
+    }
+
+    /// [`Self::sketch_unsketched_files`], leaving out `covered`: files whose
+    /// rows sketches this table carries already hold, which the record that
+    /// publishes those names.
+    async fn sketch_unsketched_files_except(
+        &self,
+        covered: &std::collections::HashSet<String>,
+        pass: ResketchPass,
+    ) -> Result<usize> {
         // An overwrite or full rewrite that records its count while this
         // reads replaces the record these rows would merge onto; see the
         // check below.
         let counted_floor = self.post_write_maintenance.counted_below_epoch();
-        let keys = self
+        // Taken before the read, so that pruning below drops only keys the
+        // read could have seen.
+        let counted_before = (pass == ResketchPass::Background)
+            .then(|| self.counted_unsketched_files.lock().clone());
+        let mut keys = self
             .catalog
             .unsketched_files(&self.table_metadata.table_id)
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // A background pass sketches only files a record this instance wrote
+        // counts. A file whose write committed and whose record has not
+        // landed yet is not counted, and naming it sketched would leave a
+        // short count exact for the next open to trust.
+        if let Some(counted_before) = counted_before {
+            keys = select_counted_unsketched(
+                &mut self.counted_unsketched_files.lock(),
+                &counted_before,
+                keys,
+            );
+        }
+        keys.retain(|key| !covered.contains(key));
         if keys.is_empty() {
             return Ok(0);
         }
@@ -31899,6 +31965,10 @@ impl CayenneTableProvider {
         // unsketched, for the next open to try again.
         let mut sketched = Vec::with_capacity(keys.len());
         for key in keys {
+            // A quiesce waits for this pass; the files left stay unsketched.
+            if pass == ResketchPass::Background && self.is_maintenance_closed() {
+                return Ok(0);
+            }
             match self
                 .sketch_file(&ctx, &format!("{snapshot_dir_url}{key}"), &accumulator)
                 .await
@@ -31908,7 +31978,7 @@ impl CayenneTableProvider {
                     table = self.table_name(),
                     file = key.as_str(),
                     %error,
-                    "Could not read an unsketched file; the next open tries it again"
+                    "Could not read an unsketched file; the next open or background pass tries it again"
                 ),
             }
         }
@@ -31920,7 +31990,21 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_unsketched_persist_hook().await;
         {
-            let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+            let _stats_persistence_guard = match pass {
+                ResketchPass::Open => self.table_statistics_persistence_lock.lock().await,
+                // A background pass does not wait for another record, nor for
+                // a log already reading its state back; the next wake tries
+                // again.
+                ResketchPass::Background => {
+                    let Ok(guard) = self.table_statistics_persistence_lock.try_lock() else {
+                        return Ok(0);
+                    };
+                    if self.statistics_record_would_wait() {
+                        return Ok(0);
+                    }
+                    guard
+                }
+            };
             // A record written since the read began by an overwrite (which
             // replaced these rows) or a full rewrite (which sketched every
             // live row) must not take them, even one whose epoch started
@@ -31930,12 +32014,19 @@ impl CayenneTableProvider {
             if self.post_write_maintenance.counted_below_epoch() != counted_floor {
                 return Ok(0);
             }
-            // The record that exists keeps its count, which the open marked
-            // not exact (see `schedule_unsketched_files_sketch`); with none,
-            // the count this records measured only these files, so it is an
-            // estimate, never exact.
+            // The record that exists already counts these rows, in its row
+            // count and its column counts: the write that added them, or the
+            // publisher that committed them, recorded those, and only their
+            // sketches were left out. A writer that stopped before recording
+            // them left its files' rows out of both, and the open marked the
+            // count not exact (see `schedule_unsketched_files_sketch`). With no
+            // record, the count this records measured only these files, so it
+            // is an estimate, never exact; a background pass leaves that to
+            // the write whose record is still to come, or to the next open.
             let count = if self.load_persisted_table_statistics().await.is_some() {
-                RowCountUpdate::Unchanged
+                RowCountUpdate::AlreadyCounted
+            } else if pass == ResketchPass::Background {
+                return Ok(0);
             } else {
                 RowCountUpdate::Estimate(accumulator.row_count())
             };
@@ -31944,7 +32035,10 @@ impl CayenneTableProvider {
         }
         // Below the publish threshold the persist carries them in memory
         // again, where the next stop would lose them as the last one did.
-        self.publish_carried_ndv().await;
+        match pass {
+            ResketchPass::Open => self.publish_carried_ndv().await,
+            ResketchPass::Background => self.publish_carried_ndv_unless_busy().await,
+        }
         Ok(files)
     }
 
@@ -32131,7 +32225,7 @@ impl CayenneTableProvider {
         }
         // The drain persisted every queued write's statistics; the NDV
         // sketches those left below the publish threshold are only in memory.
-        self.publish_carried_ndv().await;
+        self.publish_carried_ndv_unless_busy().await;
         if !already_closed {
             tracing::debug!(
                 target: "cayenne::compaction",
@@ -45977,7 +46071,9 @@ impl CayenneTableProvider {
             ),
             RowCountUpdate::Set(n) => (n.max(0), true),
             RowCountUpdate::Estimate(n) => (n.max(0), false),
-            RowCountUpdate::Unchanged => (prev_num_rows, prev_num_rows_exact),
+            RowCountUpdate::Unchanged | RowCountUpdate::AlreadyCounted => {
+                (prev_num_rows, prev_num_rows_exact)
+            }
         }
     }
 
@@ -46080,6 +46176,9 @@ impl CayenneTableProvider {
             ));
         }
         self.table_stats_recorded(stats);
+        self.counted_unsketched_files
+            .lock()
+            .extend(accumulator.counted_unsketched_files());
         true
     }
 
@@ -46161,6 +46260,13 @@ impl CayenneTableProvider {
         let prev_num_rows_exact = existing_stats.as_ref().is_none_or(|e| e.num_rows_exact)
             && !self.row_count_taint_pending.load(Ordering::Acquire);
         let statistics_blob = match &existing_stats {
+            // Rows the record already counts: adding their column counts
+            // again would count their nulls twice.
+            Some(existing) if matches!(num_rows_update, RowCountUpdate::AlreadyCounted) => {
+                accumulator
+                    .widened_bounds_blob(&existing.statistics_blob)
+                    .unwrap_or_else(|| existing.statistics_blob.clone())
+            }
             Some(existing) => accumulator
                 .merged_file_statistics_blob(&existing.statistics_blob)
                 .unwrap_or_else(|| {
@@ -46304,6 +46410,89 @@ impl CayenneTableProvider {
     /// the record cannot be written.
     pub(crate) async fn publish_carried_ndv(&self) {
         let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+        self.publish_carried_ndv_locked().await;
+    }
+
+    /// Bring the table's distinct-value statistics to a steady state without a
+    /// write or a reopen, from the writer's periodic background wake: publish
+    /// the sketches carried since `now - NDV_PUBLISH_MAX_AGE` or earlier,
+    /// which otherwise wait for the next write's record, and sketch the
+    /// unsketched files whose rows a record this instance wrote counts and no
+    /// carried sketch holds (a staged batch that arrived without sketches).
+    /// Files whose count it does not know are left to the next open. Skips
+    /// while a write's statistics are queued, another statistics record is
+    /// being written, or the log reads its state back: the next wake tries
+    /// again.
+    pub(crate) async fn backfill_ndv_statistics(&self, now: std::time::Instant) {
+        if !self.data_in_object_native_location()
+            || self
+                .post_write_maintenance
+                .scheduled
+                .load(Ordering::Acquire)
+            || self.statistics_record_would_wait()
+        {
+            return;
+        }
+        let aged = self
+            .table_statistics
+            .read()
+            .carried_ndv
+            .as_ref()
+            .is_some_and(|carried| {
+                now.saturating_duration_since(carried.since) >= crate::hll::NDV_PUBLISH_MAX_AGE
+            });
+        if aged {
+            self.publish_carried_ndv_unless_busy().await;
+        }
+        let covered: std::collections::HashSet<String> = self
+            .table_statistics
+            .read()
+            .carried_ndv
+            .as_ref()
+            .map(|carried| carried.files.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Err(error) = self
+            .sketch_unsketched_files_except(&covered, ResketchPass::Background)
+            .await
+        {
+            tracing::debug!(
+                table = self.table_name(),
+                %error,
+                "Could not sketch the files whose distinct counts were not saved; the next background pass retries"
+            );
+        }
+    }
+
+    /// Whether writing a statistics record now would first wait: the dataset's
+    /// log is reading its state back after a commit whose outcome it does not
+    /// know, which lasts up to
+    /// [`crate::metastore::object_native::READ_BACK_WAIT`] when the store fails.
+    fn statistics_record_would_wait(&self) -> bool {
+        self.catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            .is_some_and(|catalog| catalog.reads_state_back(self.table_id()))
+    }
+
+    /// [`Self::publish_carried_ndv`], unless it would wait: while another
+    /// statistics record is being written, or while the dataset's log reads its
+    /// state back after a commit whose outcome it does not know. Either can
+    /// last [`crate::metastore::object_native::READ_BACK_WAIT`] when the store
+    /// fails, and a quiescing instance does not wait for it. The sketches then
+    /// stay carried, and the files they cover stay unsketched for the next
+    /// writer to sketch.
+    async fn publish_carried_ndv_unless_busy(&self) {
+        let Ok(_stats_persistence_guard) = self.table_statistics_persistence_lock.try_lock() else {
+            return;
+        };
+        if self.statistics_record_would_wait() {
+            return;
+        }
+        self.publish_carried_ndv_locked().await;
+    }
+
+    /// [`Self::publish_carried_ndv`], under `table_statistics_persistence_lock`.
+    async fn publish_carried_ndv_locked(&self) {
         let Some(carried) = self.table_statistics.read().carried_ndv.clone() else {
             return;
         };
@@ -62414,6 +62603,22 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // loop can drive it too — see `Self::sample_footprint` for why both
         // callers exist.
         CayenneTableProvider::sample_footprint(self).await;
+    }
+
+    async fn backfill_statistics(&self) {
+        if self.is_maintenance_closed() {
+            return;
+        }
+        // Marked before the admission re-check, as a compaction trigger is.
+        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
+        if !self.maintenance_still_admitted()
+            || !self.table_writes.allows()
+            || self.ensure_publication_outcome_known().is_err()
+        {
+            return;
+        }
+        self.backfill_ndv_statistics(std::time::Instant::now())
+            .await;
     }
 
     fn background_interval_hint(&self) -> Option<std::time::Duration> {

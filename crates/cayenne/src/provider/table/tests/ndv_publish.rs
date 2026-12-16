@@ -418,6 +418,40 @@ async fn carried_sketches_survive_a_cache_reset() {
     );
 }
 
+/// A writer that receives no further write publishes the sketches it carries
+/// from its background pass once they are `NDV_PUBLISH_MAX_AGE` old, as the
+/// next write's record would: the table converges while idle. Younger, they
+/// stay carried.
+#[tokio::test]
+async fn an_idle_writers_background_pass_publishes_its_aged_sketches() {
+    let (provider, catalog, schema, baseline) =
+        table_with_carried_sketches("ndv_carry_idle_publish").await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let carried_at = std::time::Instant::now();
+
+    provider.backfill_ndv_statistics(carried_at).await;
+    assert_eq!(
+        recorded_ndv(&catalog, &table_id).await,
+        baseline,
+        "sketches younger than the age stay carried"
+    );
+
+    provider
+        .backfill_ndv_statistics(carried_at + crate::hll::NDV_PUBLISH_MAX_AGE)
+        .await;
+    let mut expected = NdvSketches::deserialize(&baseline).expect("reads");
+    expected.merge(&accumulator_of(&schema, 10_000, 600).to_ndv_sketches());
+    assert_eq!(
+        NdvSketches::deserialize(&recorded_ndv(&catalog, &table_id).await).expect("reads"),
+        expected,
+        "the aged sketches are published without a write"
+    );
+    assert!(
+        provider.table_statistics.read().carried_ndv.is_none(),
+        "nothing is carried once they are published"
+    );
+}
+
 /// Quiescing a table, as a graceful shutdown does, publishes the sketches it
 /// carries, so a restart does not lose them.
 #[tokio::test]
@@ -811,5 +845,356 @@ async fn an_unreadable_record_on_reload_keeps_a_distrusted_count_distrusted() {
         !served_exact(&provider),
         "the distrusted count is not served exact: {:?}",
         provider.optimizer_table_statistics().map(|s| s.num_rows)
+    );
+}
+
+/// An append-only table in the object-native location whose `value` column
+/// is nullable, writing every row to a data file.
+async fn nullable_value_table(name: &str, ctx: &SessionContext) -> CayenneTableProvider {
+    use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let bucket: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let catalog = ObjectNativeCatalog::open_or_create_at(
+        Arc::clone(&bucket),
+        object_store::path::Path::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+    )
+    .await
+    .expect("open the object-native catalog");
+    catalog.init().await.expect("init the catalog");
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    ctx.runtime_env().register_object_store(
+        &url::Url::parse("s3://bucket").expect("bucket url"),
+        Arc::clone(&bucket),
+    );
+    let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(crate::metadata::ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: bucket,
+        })
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("value", DataType::Int64, true),
+            ])),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the object-native table");
+    assert!(provider.data_in_object_native_location());
+    provider
+}
+
+/// Ids `start..start + rows`, each with `value` `id * 10`, or NULL where
+/// `id` is a multiple of 4.
+fn ids_with_nulls(schema: SchemaRef, start: i64, rows: i64) -> RecordBatch {
+    use arrow::array::Int64Array;
+    let ids: Vec<i64> = (start..start + rows).collect();
+    let values: Vec<Option<i64>> = ids
+        .iter()
+        .map(|id| (id % 4 != 0).then_some(id * 10))
+        .collect();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("id/value batch is valid")
+}
+
+/// Stage [`ids_with_nulls`]`(start, rows)` on `provider`, drop the batch's
+/// sketches as a sender that could not serialize them would, commit it, and
+/// record its statistics.
+async fn commit_staged_without_sketches(provider: &CayenneTableProvider, start: i64, rows: i64) {
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    let schema = provider.table_schema();
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        Arc::clone(&schema),
+        futures::stream::iter(vec![Ok(ids_with_nulls(Arc::clone(&schema), start, rows))]),
+    ));
+    let mut batch = provider
+        .stage_append_files(
+            stream,
+            crate::provider::StagedBatchId {
+                slice: format!("nulls-{start}"),
+                number: 1,
+            },
+        )
+        .await
+        .expect("stage the batch");
+    batch.ndv_sketches = None;
+    let rows = batch.rows;
+    assert_eq!(
+        provider
+            .commit_staged_files(batch)
+            .await
+            .expect("commit the batch"),
+        crate::provider::StagedCommit::Committed { rows },
+        "the batch commits"
+    );
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("record the batch's statistics");
+}
+
+/// The row count and the `value` column's null count the table's statistics
+/// record holds.
+async fn recorded_rows_and_value_nulls(provider: &CayenneTableProvider) -> (i64, Option<usize>) {
+    let record = provider
+        .catalog
+        .get_table_statistics(&provider.table_metadata.table_id)
+        .await
+        .expect("statistics record reads")
+        .expect("the table has a statistics record");
+    let schema = provider.table_schema();
+    let columns = crate::stats::file_statistics_to_df(
+        &crate::stats::deserialize_file_statistics(&record.statistics_blob, &schema)
+            .expect("the statistics blob reads"),
+        &schema,
+        record.num_rows,
+    )
+    .column_statistics;
+    (record.num_rows, columns[1].null_count.get_value().copied())
+}
+
+/// Sketching a table's unsketched files adds their rows' sketches, not their
+/// rows' counts: the write that added the files already recorded those. The
+/// open sketches the files of a write whose sketches were carried, and the
+/// background pass the files of a staged batch that arrived without
+/// sketches; after either, the record counts each row once, and each null
+/// once.
+#[tokio::test]
+async fn sketching_unsketched_files_counts_their_nulls_once() {
+    // 10_600 rows, one in four of them NULL in `value`.
+    const ROWS: i64 = 10_600;
+    const NULLS: usize = 2_650;
+    for pass in [ResketchPass::Open, ResketchPass::Background] {
+        let ctx = SessionContext::new();
+        let provider = nullable_value_table(&format!("ndv_nulls_once_{pass:?}"), &ctx).await;
+        let table_id = provider.table_metadata.table_id.clone();
+        let schema = provider.table_schema();
+        insert_batch(&provider, ids_with_nulls(Arc::clone(&schema), 0, 10_000)).await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("persist the first write's statistics");
+        match pass {
+            // A 6% move: carried, so its files stay unsketched.
+            ResketchPass::Open => {
+                insert_batch(&provider, ids_with_nulls(Arc::clone(&schema), 10_000, 600)).await;
+                provider
+                    .flush_pending_maintenance()
+                    .await
+                    .expect("persist the second write's statistics");
+            }
+            ResketchPass::Background => {
+                commit_staged_without_sketches(&provider, 10_000, 600).await;
+            }
+        }
+        let unsketched = provider
+            .catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files");
+        assert!(
+            !unsketched.is_empty(),
+            "{pass:?}: precondition: the second write's files are unsketched"
+        );
+        assert_eq!(
+            recorded_rows_and_value_nulls(&provider).await,
+            (ROWS, Some(NULLS)),
+            "{pass:?}: precondition: the writes recorded every row and null"
+        );
+
+        match pass {
+            ResketchPass::Open => {
+                assert_eq!(
+                    provider
+                        .sketch_unsketched_files()
+                        .await
+                        .expect("the sketch runs"),
+                    unsketched.len(),
+                    "the open sketches every unsketched file"
+                );
+            }
+            ResketchPass::Background => {
+                provider
+                    .backfill_ndv_statistics(std::time::Instant::now())
+                    .await;
+            }
+        }
+
+        assert_eq!(
+            provider
+                .catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files"),
+            Vec::<String>::new(),
+            "{pass:?}: every file is sketched"
+        );
+        assert_eq!(
+            recorded_rows_and_value_nulls(&provider).await,
+            (ROWS, Some(NULLS)),
+            "{pass:?}: the record counts each row and each null once"
+        );
+        let expected = accumulator_of_nullable(&schema, 0, ROWS).to_ndv_sketches();
+        assert_eq!(
+            NdvSketches::deserialize(&recorded_ndv(&provider.catalog, &table_id).await)
+                .expect("reads"),
+            expected,
+            "{pass:?}: the published sketches hold every row"
+        );
+    }
+}
+
+/// Statistics of [`ids_with_nulls`]`(schema, start, rows)`.
+fn accumulator_of_nullable(schema: &SchemaRef, start: i64, rows: i64) -> ColumnStatsAccumulator {
+    let accumulator = ColumnStatsAccumulator::new(schema).expect("supported schema");
+    accumulator.update(&ids_with_nulls(Arc::clone(schema), start, rows));
+    accumulator
+}
+
+/// The background pass waits for no statistics record another task is
+/// writing: it leaves the files unsketched and returns, and a later pass,
+/// with the record written, sketches them.
+#[tokio::test]
+async fn the_background_pass_does_not_wait_for_another_statistics_record() {
+    let ctx = SessionContext::new();
+    let provider = nullable_value_table("ndv_backfill_busy", &ctx).await;
+    let catalog = Arc::clone(&provider.catalog);
+    let table_id = provider.table_metadata.table_id.clone();
+    let schema = provider.table_schema();
+    insert_batch(&provider, ids_with_nulls(Arc::clone(&schema), 0, 10_000)).await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("persist the first write's statistics");
+    commit_staged_without_sketches(&provider, 10_000, 100).await;
+    let unsketched = catalog
+        .unsketched_files(&table_id)
+        .await
+        .expect("read the unsketched files");
+    assert!(!unsketched.is_empty(), "precondition: files are unsketched");
+
+    {
+        let _other_record = provider.table_statistics_persistence_lock.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.backfill_ndv_statistics(std::time::Instant::now()),
+        )
+        .await
+        .expect("the background pass returns while another record is written");
+        assert_eq!(
+            catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files"),
+            unsketched,
+            "the busy pass leaves the files for the next one"
+        );
+    }
+
+    provider
+        .backfill_ndv_statistics(std::time::Instant::now())
+        .await;
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        Vec::<String>::new(),
+        "the next pass sketches them"
+    );
+}
+
+/// The background pass sketches only files a statistics record this instance
+/// wrote counts: unsketched files whose count it does not know (here a
+/// write's files whose carried sketches were dropped) stay unsketched for the
+/// next open, which distrusts the count before it sketches them.
+#[tokio::test]
+async fn the_background_pass_leaves_files_no_record_it_wrote_counts() {
+    let ctx = SessionContext::new();
+    let provider = nullable_value_table("ndv_backfill_uncounted", &ctx).await;
+    let catalog = Arc::clone(&provider.catalog);
+    let table_id = provider.table_metadata.table_id.clone();
+    let schema = provider.table_schema();
+    insert_batch(&provider, ids_with_nulls(Arc::clone(&schema), 0, 10_000)).await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("persist the first write's statistics");
+    // A 1% move: carried, so its files stay unsketched.
+    insert_batch(&provider, ids_with_nulls(Arc::clone(&schema), 10_000, 100)).await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("persist the second write's statistics");
+    provider.drop_carried_ndv();
+    let unsketched = catalog
+        .unsketched_files(&table_id)
+        .await
+        .expect("read the unsketched files");
+    assert!(!unsketched.is_empty(), "precondition: files are unsketched");
+
+    provider
+        .backfill_ndv_statistics(std::time::Instant::now())
+        .await;
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        unsketched,
+        "the files stay unsketched"
+    );
+}
+
+/// A background pass selects the unsketched files a record this instance
+/// wrote counts, and prunes only keys it knew before reading the unsketched
+/// files: a key recorded while the read ran is kept for the next pass, even
+/// though the read did not list it.
+#[test]
+fn the_background_selection_keeps_a_key_recorded_after_its_read() {
+    let set = |keys: &[&str]| -> std::collections::HashSet<String> {
+        keys.iter().map(ToString::to_string).collect()
+    };
+    // Before the read: "sketched" (since named by a record) and "pending".
+    let counted_before = set(&["sketched", "pending"]);
+    // While the read ran, a record counted "late".
+    let mut counted = set(&["sketched", "pending", "late"]);
+    // The read lists "pending" and "uncounted" (a file no record of this
+    // instance counts); "late" committed after it.
+    let selected = select_counted_unsketched(
+        &mut counted,
+        &counted_before,
+        vec!["pending".to_string(), "uncounted".to_string()],
+    );
+    assert_eq!(
+        selected,
+        vec!["pending".to_string()],
+        "only counted files are selected"
+    );
+    assert_eq!(
+        counted,
+        set(&["pending", "late"]),
+        "the named file is pruned; the file recorded after the read is kept"
     );
 }

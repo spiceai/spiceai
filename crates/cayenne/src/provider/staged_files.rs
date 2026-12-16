@@ -2391,6 +2391,8 @@ impl CayenneTableProvider {
         // its files stay unsketched and the next open sketches them again.
         if ndv_sketches.is_some() || !stats.tracks_ndv() {
             stats.record_sketched_files(files.iter().map(|file| file.name.clone()));
+        } else {
+            stats.record_counted_unsketched_files(files.iter().map(|file| file.name.clone()));
         }
         let uncommitted = self.uncommitted_files();
         if staged_here {
