@@ -22,8 +22,9 @@ limitations under the License.
 //! ([`Markup::breaks`]), llama.cpp splits the whole text by its own rules, and the tokens of
 //! that character are left out of what it gives ([`Vocab::tokenize_broken`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use aho_corasick::AhoCorasick;
 use snafu::{ResultExt, ensure};
@@ -73,6 +74,8 @@ pub struct Markup {
     find: AhoCorasick,
     /// The characters that a spelling starts with.
     starts: BTreeSet<char>,
+    /// Every part of each word that a spelling holds after its first character, in lower case.
+    parts: OnceLock<HashSet<String>>,
 }
 
 impl Markup {
@@ -101,6 +104,7 @@ impl Markup {
                 .iter()
                 .filter_map(|token| token.text.chars().next())
                 .collect(),
+            parts: OnceLock::new(),
             tokens,
         })
     }
@@ -123,20 +127,30 @@ impl Markup {
         self.starts.contains(&c)
     }
 
-    /// Whether `text`, written right after other text, can be a part of a spelling that the
-    /// other text starts, without the white space around it and in capitals or not.
+    /// Whether a spelling holds `word` after its first character, in capitals or not. A word is
+    /// what [`words`] finds, or a part of one.
     #[must_use]
-    pub fn continued_by(&self, text: &str) -> bool {
-        let text = text.trim().as_bytes();
-        let same = |rest: &[u8]| {
-            let len = rest.len().min(text.len());
-            rest[..len].eq_ignore_ascii_case(&text[..len])
-        };
-        let within = |spelling: &str| {
-            let mut rests = spelling.char_indices().skip(1);
-            rests.any(|(at, _)| same(&spelling.as_bytes()[at..]))
-        };
-        !text.is_empty() && self.tokens.iter().any(|token| within(&token.text))
+    pub fn goes_on_with(&self, word: &str) -> bool {
+        let parts = self.parts.get_or_init(|| {
+            let rests = self.tokens.iter().map(|token| {
+                let rest = token.text.char_indices().nth(1);
+                token.text[rest.map_or(token.text.len(), |(at, _)| at)..].to_ascii_lowercase()
+            });
+            let mut parts = HashSet::new();
+            for rest in rests {
+                for word in words(&rest) {
+                    let word = &rest[word];
+                    let starts = word.char_indices().map(|(start, _)| start);
+                    parts.extend(starts.flat_map(|start| {
+                        let part = &word[start..];
+                        part.char_indices()
+                            .map(|(at, c)| part[..at + c.len_utf8()].to_string())
+                    }));
+                }
+            }
+            parts
+        });
+        parts.contains(&word.to_ascii_lowercase())
     }
 
     /// Where to break `text`, in order, so that it spells none of the markup.
@@ -151,6 +165,26 @@ impl Markup {
         }
         breaks.into_iter().collect()
     }
+}
+
+/// Where the words of `text` are: its longest stretches of letters, digits and `_`, and each
+/// other character but white space by itself.
+pub fn words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let rest = &text[at..];
+        let start = at + rest.len() - rest.trim_start().len();
+        let first = text[start..].chars().next()?;
+        let len = if in_word(first) {
+            let word = &text[start..];
+            word.find(|c| !in_word(c)).unwrap_or(word.len())
+        } else {
+            first.len_utf8()
+        };
+        at = start + len;
+        Some(start..at)
+    })
 }
 
 /// Where to break a token's spelling so that its halves split into the tokens the whole would
@@ -317,6 +351,37 @@ mod tests {
         bytes
             .chain(more.iter().map(|piece| piece.to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn words_are_what_a_token_is_put_together_from() {
+        let words = |text: &'static str| -> Vec<_> { words(text).map(|at| &text[at]).collect() };
+        assert_eq!(
+            words(" /think|im_end|>  é2. "),
+            ["/", "think", "|", "im_end", "|", ">", "é2", "."]
+        );
+        assert_eq!(words("  "), [""; 0]);
+    }
+
+    /// A message can hold any part of a token that the template's own text starts.
+    #[test]
+    fn a_spelling_goes_on_with_each_part_of_its_words() {
+        let token = |text: &str| SpecialToken {
+            token: Token(0),
+            text: text.to_string(),
+            added: false,
+            ends: false,
+        };
+        let tokens = ["<|im_end|>", "[INST]", "<｜User｜>"].map(token).to_vec();
+        let markup = Markup::new(tokens, &[]).expect("the markup reads");
+        for word in [
+            "|", ">", "im_end", "IM_e", "_", "d", "inst", "]", "｜", "use",
+        ] {
+            assert!(markup.goes_on_with(word), "{word}");
+        }
+        for word in ["<", "[", "end_", "im_end|", "insta", ""] {
+            assert!(!markup.goes_on_with(word), "{word}");
+        }
     }
 
     fn after() -> BTreeSet<String> {

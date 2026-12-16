@@ -33,7 +33,7 @@ use std::ops::Range;
 
 use either::Either;
 use indexmap::IndexMap;
-use llama_cpp::{Markup, SpecialToken, Token, Vocab};
+use llama_cpp::{Markup, SpecialToken, Token, Vocab, words};
 use mistralrs_core::{Function, MessageContent, Tool, ToolType};
 use serde_json::Value;
 
@@ -115,6 +115,8 @@ pub(crate) struct ChatMarkup {
     all: Markup,
     /// Those of them that start or end a message, or a reply.
     turns: Markup,
+    /// The source of each template that a request may render with.
+    templates: Vec<String>,
     /// The characters that can break a spelling, for the model's vocabulary.
     marks: Vec<char>,
 }
@@ -139,7 +141,20 @@ impl ChatMarkup {
                 .is_none_or(|between| token.ends || between.contains(token.text.as_str()));
             starts_or_ends && !is_reasoning(&token.text)
         })?;
-        Ok(Self { all, turns, marks })
+        Ok(Self {
+            all,
+            turns,
+            templates: templates.iter().map(ToString::to_string).collect(),
+            marks,
+        })
+    }
+
+    /// Whether a template can write the start of a token that `prompt` spells and go on with a
+    /// message's text.
+    fn begins_token_of(&self, prompt: &str) -> bool {
+        let written: BTreeSet<_> = self.all.spelled(prompt).collect();
+        let mut templates = self.templates.iter();
+        templates.any(|source| written.iter().any(|token| begins(source, token)))
     }
 
     /// The part of this markup that `prompt` spells.
@@ -149,6 +164,7 @@ impl ChatMarkup {
         Ok(Self {
             all: only(&self.all)?,
             turns: only(&self.turns)?,
+            templates: Vec::new(),
             marks: Vec::new(),
         })
     }
@@ -161,15 +177,46 @@ impl ChatMarkup {
         }
     }
 
-    /// Where `text` starts a token that a reply may write.
-    fn own_of_reply(&self, text: &str) -> BTreeSet<usize> {
+    /// Where a place in `text` is inside a token that a reply may write.
+    fn inside_own_of_reply(&self, text: &str) -> BTreeSet<usize> {
         let turns: BTreeSet<_> = self.turns.find(text).map(|found| found.start).collect();
-        let all = self.all.find(text).map(|found| found.start);
-        let reasoning = REASONING.iter().flat_map(|tag| text.match_indices(tag));
-        all.chain(reasoning.map(|(at, _)| at))
-            .filter(|at| !turns.contains(at))
+        let tags = REASONING.iter().flat_map(|tag| text.match_indices(tag));
+        let tags = tags.map(|(at, tag)| at..at + tag.len());
+        self.all
+            .find(text)
+            .chain(tags)
+            .filter(|found| !turns.contains(&found.start))
+            .flat_map(|found| found.start + 1..found.end)
             .collect()
     }
+}
+
+/// Whether the template `source` has the start of `token` where its own text can go on with a
+/// value: at the end of a string, as in `'<' ~ name`, or of the text it writes, as in
+/// `<{{ name }}>`, or before a place that `format` fills.
+///
+/// Such a place need not be one that writes the token, as `messages[0]['role']` is none for
+/// Mistral's `[INST]`. A start that a template takes out of a longer string is not seen.
+fn begins(source: &str, token: &str) -> bool {
+    let formats = source.contains("format(");
+    let Some(first) = token.chars().next() else {
+        return false;
+    };
+    source.match_indices(first).any(|(at, _)| {
+        let source = &source[at..];
+        let same = source
+            .chars()
+            .zip(token.chars())
+            .take_while(|(a, b)| a == b);
+        let len: usize = same.map(|(c, _)| c.len_utf8()).sum();
+        let rest = &source[len..];
+        let ends = rest.starts_with(['\'', '"', '\\'])
+            || ["{{", "{%", "{#"]
+                .iter()
+                .any(|tag| rest.trim_start().starts_with(tag))
+            || (formats && rest.starts_with(['{', '%']));
+        len < token.len() && ends
+    })
 }
 
 /// A short chat to render, to see what a template writes.
@@ -307,8 +354,8 @@ impl Chats {
     }
 
     /// The tokens of `markup` that start and end the messages of every role, or `None` when the
-    /// template refuses a chat that would show them. Those of a call are not among them: a reply
-    /// may write a call as its text.
+    /// template refuses a chat that would show them. Those of a call are not among them, as a
+    /// reply may write a call as its text, nor is one that only ever starts the next reply.
     fn between_messages<'m>(&'m self, markup: &'m Markup) -> Option<BTreeSet<&'m str>> {
         let spelled = |chat: &'m Option<String>| Some(markup.spelled(chat.as_deref()?));
         // What a message adds to a chat: the template can also name a call's tokens before it,
@@ -322,11 +369,11 @@ impl Chats {
             Some(new.collect::<BTreeSet<_>>())
         };
         let mut between = BTreeSet::new();
-        let mut shows_call = false;
+        let mut shows_all = false;
         for chats in &self.by_tools {
             let of_reply = added(&chats.asked, &chats.replied)?;
             let called = added(&chats.asked, &chats.called);
-            shows_call |= called.is_some();
+            shows_all |= called.is_some() && chats.answered.is_some();
             let of_call: BTreeSet<_> = called
                 .iter()
                 .flat_map(|called| called.difference(&of_reply).copied())
@@ -335,15 +382,11 @@ impl Chats {
             let written = chats.into_iter().filter_map(spelled).flatten();
             between.extend(written.filter(|token| !of_call.contains(token)));
         }
-        shows_call.then_some(between)
+        shows_all.then_some(between)
     }
 }
 
 const LOOK_FOR_PART: &str = "Look in the request's tools and messages for a part of a special token, such as a parameter named like one, and rename or remove it.";
-
-/// How often a conversation is rendered at most to find which of its texts are a part of a token.
-/// Two renders tell, unless the template looks for some of them.
-const MOST_RENDERS: usize = 64;
 
 /// The prompt `template` renders from a conversation, in which no token of `markup` that a
 /// message or a tool spells is that token.
@@ -358,81 +401,67 @@ pub(crate) fn render(
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
 ) -> Result<Prompt, String> {
-    let mut kept: BTreeSet<_> = places(&mut messages, &mut tools, |texts, kind| {
-        in_each(texts, markup.of(kind).breaks(&whole(texts)))
-    })
-    .into_iter()
-    .collect();
-    let broken = |kept: &BTreeSet<Place>, tried: &[Place]| {
+    let spelled = places(&mut messages, &mut tools, |texts, kind| {
+        let breaks = markup.of(kind).breaks(&whole(texts));
+        in_each(texts, breaks.into_iter().map(|at| (at, Side::Before)))
+    });
+    let broken = |kept: &BTreeSet<Place>, tried: &BTreeSet<Place>| {
         broken(&messages, &tools, (kept, tried), markup, &template)
     };
-    let mut found = broken(&kept, &[])?;
+    let found = broken(&spelled, &BTreeSet::new())?.prompt;
 
     // The template's own text and a message's can spell a token between them, as `<`, a
     // parameter's name and `>` do, and so can what a template leaves of a message, as one takes
     // out a `/think` its user types. The prompt then holds that token. So the conversation is
-    // rendered again with a break in each text that could be a part of one. As long as that
-    // changes nothing else, the breaks show where those texts are in the prompt.
-    let written = markup.written_in(found.prompt.markup());
+    // rendered again with each text broken that could be a part of a token in the prompt. When
+    // that has the same tokens, no message added one.
+    let written = markup.written_in(found.markup());
     let written = written.map_err(|e| e.to_string())?;
-    let mut parts = places(&mut messages.clone(), &mut tools.clone(), |texts, kind| {
-        part_of_tokens(texts, kind, markup, written.of(kind))
-    });
-    parts.retain(|place| !kept.contains(place));
-    if parts.is_empty() {
-        return Ok(found.prompt);
+    let parts = |part: Part| {
+        places(&mut messages.clone(), &mut tools.clone(), |texts, kind| {
+            parts_of_tokens(texts, kind, part, markup, written.of(kind))
+        })
+    };
+    let (mut starts, rests) = (parts(Part::Start), parts(Part::Rest));
+    if starts.is_subset(&spelled) && rests.is_subset(&spelled) {
+        return Ok(found);
     }
-    let tokens = markup.all.spelled(found.prompt.markup());
-    let tokens: BTreeSet<_> = tokens.map(str::to_string).collect();
-
-    // It does change more when the template looks for one of the texts, as Llama 3.1's does for a
-    // tool named `python`, which could go on with `<|` in `<|python_tag|>`. The breaks are then
-    // tried in halves, until that text is alone. It is left whole, unless the prompt it gives
-    // when it is broken shows it in a token.
-    let refused = |e: String| {
+    starts.extend(&spelled);
+    let tokens = |prompt: &Prompt| -> Vec<String> {
+        let spelled = markup.all.spelled(prompt.markup());
+        spelled.map(str::to_string).collect()
+    };
+    let own = tokens(&found);
+    let same = |broken: &Result<Broken, String>| {
+        broken
+            .as_ref()
+            .is_ok_and(|broken| tokens(&broken.prompt) == own)
+    };
+    let mut strict = broken(&starts, &rests);
+    if same(&strict) {
+        return Ok(found);
+    }
+    // A template also looks for a text, as Llama 3.1's does for a tool named `python`, which
+    // could go on with `<|` in `<|python_tag|>`. The text is left whole when the template has no
+    // start of a token for it to go on with.
+    let goes_on = strict.as_ref().is_ok_and(|strict| strict.parts_token)
+        || markup.begins_token_of(found.markup());
+    if !goes_on {
+        strict = broken(&starts, &BTreeSet::new());
+        if same(&strict) {
+            return Ok(found);
+        }
+    }
+    let strict = strict.map_err(|e| {
         format!(
             "the text of a message or a tool could be a part of a special token, and the model's chat template does not render it marked as text. {LOOK_FOR_PART} The template's error: {e}"
         )
-    };
-    let mut renders = 0;
-    let mut tries = vec![parts.clone()];
-    while let Some(mut tried) = tries.pop() {
-        renders += 1;
-        if renders == MOST_RENDERS {
-            // A text that is broken for no reason is still read as that text.
-            kept.extend(&parts);
-            found = broken(&kept, &[]).map_err(refused)?;
-            break;
-        }
-        match (broken(&kept, &tried), tried.len()) {
-            (Err(e), 1) => return Err(refused(e)),
-            (Ok(marked), len) if len == 1 || marked.text == found.text => {
-                if !marked.parts_token {
-                    continue;
-                }
-                kept.extend(tried);
-                if marked.text != found.text {
-                    // What the other breaks showed was of another prompt.
-                    let left = parts.iter().filter(|place| !kept.contains(place));
-                    tries = vec![left.copied().collect()];
-                    tries.retain(|left| !left.is_empty());
-                }
-                found = marked;
-            }
-            (_, len) => {
-                let half = tried.split_off(len / 2);
-                tries.extend([half, tried]);
-            }
-        }
-    }
-    let prompt = found.prompt;
-    let decided = markup
-        .all
-        .spelled(prompt.markup())
-        .find(|token| !tokens.contains(*token))
-        .map(str::to_string);
-    match decided {
-        None => Ok(prompt),
+    })?;
+    match tokens(&strict.prompt)
+        .iter()
+        .find(|token| !own.contains(token))
+    {
+        None => Ok(strict.prompt),
         Some(token) => Err(format!(
             "the text of a message or a tool decides whether the model's chat template writes the special token '{token}', so Spice cannot tell whose it is. {LOOK_FOR_PART}"
         )),
@@ -443,12 +472,12 @@ pub(crate) fn render(
 /// bytes from its start.
 type Place = (usize, usize);
 
-/// The places that `find` gives for each text of the conversation, in order.
+/// The places that `find` gives for each text of the conversation.
 fn places(
     messages: &mut Messages,
     tools: &mut [Tool],
     find: impl Fn(&[&mut String], Kind) -> Vec<Vec<usize>>,
-) -> Vec<Place> {
+) -> BTreeSet<Place> {
     let mut found = Vec::new();
     each_text(messages, tools, &mut |texts, kind| {
         found.extend(find(texts, kind));
@@ -461,8 +490,6 @@ fn places(
 /// A conversation rendered with its texts broken at some places.
 struct Broken {
     prompt: Prompt,
-    /// The prompt without the breaks.
-    text: String,
     /// Whether a break that is only tried is inside what would be a token without it.
     parts_token: bool,
 }
@@ -472,24 +499,22 @@ struct Broken {
 fn broken(
     messages: &Messages,
     tools: &[Tool],
-    (kept, tried): (&BTreeSet<Place>, &[Place]),
+    (kept, tried): (&BTreeSet<Place>, &BTreeSet<Place>),
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
 ) -> Result<Broken, String> {
     let (mut messages, mut tools) = (messages.clone(), tools.to_vec());
     if kept.is_empty() && tried.is_empty() {
-        let text = template(messages, tools)?;
         return Ok(Broken {
-            prompt: text.clone().into(),
-            text,
+            prompt: template(messages, tools)?.into(),
             parts_token: false,
         });
     }
     let marks = unused(&markup.marks, &mut messages, &mut tools).ok_or(
         "a message or a tool spells a special token, and Spice needs two characters that the request does not hold to read it as text. Remove the characters from U+40000 to U+BFFFF from the request.",
     )?;
-    let mut breaks: BTreeMap<_, _> = kept.iter().map(|place| (*place, marks.kept)).collect();
-    breaks.extend(tried.iter().map(|place| (*place, marks.tried)));
+    let mut breaks: BTreeMap<_, _> = tried.iter().map(|place| (*place, marks.tried)).collect();
+    breaks.extend(kept.iter().map(|place| (*place, marks.kept)));
     let mut text = 0;
     each_text(&mut messages, &mut tools, &mut |texts, _| {
         for broken in texts {
@@ -505,7 +530,6 @@ fn broken(
     let parts_token = marks.tried_parts_token(&written, &markup.all);
     let written = written.replace(marks.tried, &marks.kept.to_string());
     Ok(Broken {
-        text: written.replace(marks.kept, ""),
         prompt: Prompt::new(written, marks.kept),
         parts_token,
     })
@@ -732,69 +756,101 @@ fn whole(texts: &[&mut String]) -> String {
     texts.iter().map(|text| text.as_str()).collect()
 }
 
-/// Where to break the texts of one message so that they spell no markup, and no part of them can
-/// be a part of a token that is `written` in the prompt: after each character such a token starts
-/// with, and before a text that could go on with one.
-fn part_of_tokens(
+/// Which part of a token a text could be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Its start, or all of it.
+    Start,
+    /// What comes after a start that is written before the text.
+    Rest,
+}
+
+/// Where to break the texts of one message so that they are no such `part` of a token `written`
+/// in the prompt, whatever a template takes out of them: after each character that one starts
+/// with, or before each word that one holds after it.
+fn parts_of_tokens(
     texts: &[&mut String],
     kind: Kind,
+    part: Part,
     markup: &ChatMarkup,
     written: &Markup,
 ) -> Vec<Vec<usize>> {
     let whole = whole(texts);
-    let mut inside: BTreeSet<_> = markup.of(kind).breaks(&whole).into_iter().collect();
     let strings = (kind == Kind::Json).then(|| json_strings(&whole)).flatten();
-    if let Some(strings) = &strings {
-        // A break outside its strings would make it no JSON.
-        inside.extend(strings.iter().filter_map(|string| {
-            let read = Unescaped::read(&whole[string.clone()], true);
-            let goes_on = written.continued_by(&read.text);
-            goes_on.then(|| string.start + read.written(after_space(&read.text)))
-        }));
-    }
-    let own = match kind {
-        Kind::Text | Kind::Json => BTreeSet::new(),
-        Kind::Reply => markup.own_of_reply(&whole),
-    };
-    let read = Unescaped::read(&whole, kind == Kind::Json);
-    let starts = read
-        .text
-        .char_indices()
-        .filter(|(at, c)| written.starts_with(*c) && !own.contains(at))
-        .map(|(at, c)| read.written(at + c.len_utf8()));
-    inside.extend(starts.filter(|at| {
+    // A break outside its strings would make it no JSON, and the quotes are none of its text.
+    let in_string = |(at, side): &(usize, Side)| {
         strings.as_ref().is_none_or(|strings| {
             let next = strings.partition_point(|string| string.end < *at);
-            strings.get(next).is_some_and(|string| string.start < *at)
+            strings.get(next).is_some_and(|string| match side {
+                Side::Before => string.start < *at,
+                Side::After => string.contains(at),
+            })
         })
-    }));
-    let mut breaks = in_each(texts, inside);
-    if strings.is_none() {
-        for (text, breaks) in texts.iter().zip(&mut breaks) {
-            if written.continued_by(text) {
-                breaks.push(after_space(text));
-                breaks.sort_unstable();
-                breaks.dedup();
+    };
+    let own = match kind {
+        Kind::Text | Kind::Json => BTreeSet::new(),
+        Kind::Reply => markup.inside_own_of_reply(&whole),
+    };
+    let read = Unescaped::read(&whole, kind == Kind::Json);
+    let mut places = BTreeSet::new();
+    match part {
+        Part::Start => {
+            let starts = read.text.char_indices();
+            let starts = starts.filter(|(_, c)| written.starts_with(*c));
+            places.extend(starts.map(|(at, c)| (read.written(at + c.len_utf8()), Side::Before)));
+        }
+        Part::Rest => {
+            // A word can go on from one text into the next, of which a template may write one.
+            let mut end = 0;
+            let ends: BTreeSet<_> = texts
+                .iter()
+                .map(|text| {
+                    end += text.len();
+                    end
+                })
+                .collect();
+            for word in words(&read.text) {
+                let inside = word.start + 1..word.end;
+                let cuts = inside.filter(|at| {
+                    ends.len() > 1
+                        && read.text.is_char_boundary(*at)
+                        && ends.contains(&read.written(*at))
+                });
+                let cuts: Vec<_> = cuts.collect();
+                let starts = [word.start].into_iter().chain(cuts.iter().copied());
+                let ends = cuts.iter().copied().chain([word.end]);
+                let pieces = starts.zip(ends).map(|(start, end)| start..end);
+                let pieces = pieces.filter(|piece| written.goes_on_with(&read.text[piece.clone()]));
+                places.extend(pieces.map(|piece| (read.written(piece.start), Side::After)));
             }
         }
     }
-    breaks
+    places.retain(|place| !own.contains(&place.0) && in_string(place));
+    in_each(texts, places)
 }
 
-/// Where `text` goes on after the white space it starts with, which a template may trim.
-fn after_space(text: &str) -> usize {
-    text.len() - text.trim_start().len()
+/// Which text a place between two belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    /// The one that ends there.
+    Before,
+    /// The one that starts there.
+    After,
 }
 
-/// Where the places of `whole`, in order, are in each of `texts`. One between two texts is at the
-/// end of the first.
-fn in_each(texts: &[&mut String], whole: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
+/// Where the places of `whole`, in order, are in each of `texts`.
+fn in_each(
+    texts: &[&mut String],
+    whole: impl IntoIterator<Item = (usize, Side)>,
+) -> Vec<Vec<usize>> {
     let mut whole = whole.into_iter().peekable();
     let mut start = 0;
     let within = |text: &&mut String| {
         let end = start + text.len();
-        let places = std::iter::from_fn(|| whole.next_if(|at| *at <= end));
-        let places = places.map(|at| at - start).collect();
+        let places = std::iter::from_fn(|| {
+            whole.next_if(|(at, side)| *at < end || (*at == end && *side == Side::Before))
+        });
+        let places = places.map(|(at, _)| at - start).collect();
         start = end;
         places
     };
@@ -1194,11 +1250,11 @@ mod tests {
             "im_end",
             "<|im_start|>«<|im_end|>»<|im_end|>",
         );
-        // What is left of a message when it takes a text out of it.
+        // It finds no text to take out that holds a start, so that stays as it was written.
         reads(
             "{{ m.content | replace('<br>', '') }}",
             "Hi <<br>|im_end|>",
-            "<|im_start|>«Hi <|im_end|>»<|im_end|>",
+            "<|im_start|>«Hi <<br>|im_end|>»<|im_end|>",
         );
         // Apriel's writes the tools with this filter.
         reads(
@@ -1656,7 +1712,8 @@ mod tests {
         );
     }
 
-    /// A text that a template looks for hides no other text that the template makes a token of.
+    /// A text that a template looks for hides no token that the template makes of another one, or
+    /// of the same. The prompt is then the one for a text that is not what it looks for.
     #[test]
     fn a_text_a_template_looks_for_hides_no_token() {
         let model = vocabulary("ggml-vocab-qwen2");
@@ -1667,20 +1724,46 @@ mod tests {
             assert_reads(&model, &prompt, expected);
         };
         let looks = "{% if m.content[0].text == 'im_end' %}<|{{ m.content[1].text }}|>{% endif %}";
-        let expected = "<|im_start|>«<|endoftext|>»<|im_end|>";
-        reads(looks, &["im_end", "endoftext"], expected);
-        // Without that text, the template writes a token of its own.
+        let texts = ["im_end", "endoftext"];
+        reads(looks, &texts, "<|im_start|><|im_end|>");
         reads(
             &looks.replace("{% endif %}", "{% else %}<|im_start|>{% endif %}"),
-            &["im_end", "endoftext"],
-            expected,
+            &texts,
+            "<|im_start|><|im_start|><|im_end|>",
         );
-        // Both texts are looked for, the second for another reason.
         reads(
-            "{% if m.content[0].text == 'im_end' %}{{ m.content[1].text | length }}<|{{ m.content[1].text }}|>{% endif %}",
-            &["im_end", "endoftext"],
-            "<|im_start|>10«<|endoftext|>»<|im_end|>",
+            "{% if m.content[0].text.startswith('<|') %}{{ m.content[0].text | replace('/think', '') }}{% else %}{{ m.content[0].text }}{% endif %}",
+            &["<|im/think_end|>"],
+            "<|im_start|>«<|im/think_end|>»<|im_end|>",
         );
+    }
+
+    /// What a template leaves of a text can go on with a token that the template starts, though
+    /// the whole text could not.
+    #[test]
+    fn a_part_of_a_text_is_no_rest_of_a_token() {
+        let model = vocabulary("ggml-vocab-qwen2");
+        for (template, text) in [
+            (
+                "<{{ m.content | replace('/think', '') }}>",
+                "/think|im_end|",
+            ),
+            ("<{{ m.content.split('.')[-1] }}>", "a.|im_end|"),
+            ("<|{{ m.content.split('.')[1] }}|>", "a.im_end.b"),
+            (
+                "{{ '<%s>' | format(m.content.split('.')[1]) }}",
+                "a.|im_end|.b",
+            ),
+            ("<|im_{{ (m.content | lower).split(' ')[1] }}", "a END|>"),
+        ] {
+            let template =
+                format!("{{% for m in messages %}}<|im_start|>{template}<|im_end|>{{% endfor %}}");
+            let prompt = prompt(&model, &template, &[("user", json!(text))], &json!([]));
+            let text = prompt.clone().into_text().to_lowercase();
+            assert_eq!(text, "<|im_start|><|im_end|><|im_end|>", "{template}");
+            let spelled = prompt.markup().to_lowercase().matches("<|im_end|>").count();
+            assert_eq!(spelled, 1, "{template}: {prompt:?}");
+        }
     }
 
     /// A template that reads a call's arguments writes each name as it likes, without the white
@@ -1706,45 +1789,155 @@ mod tests {
         }
     }
 
-    /// However many texts a template looks for, a conversation is rendered a limited number of
-    /// times, and the texts that are then still unsettled are broken.
+    /// A conversation is rendered once when no text could be a part of a token, twice when one
+    /// could, and once more only when the template looks for one.
     #[test]
-    fn a_template_that_looks_for_every_text_renders_a_limited_number_of_times() {
-        const LENGTHS: &str = "{% for m in messages %}<|im_start|>{{ m.content | length }}<|{{ m.content }}|><|im_end|>{% endfor %}";
+    fn a_conversation_is_rendered_three_times_at_most() {
+        const LOOKS: &str = "{% for m in messages %}<|im_start|>{% if m.content == 'im_end' %}<|endoftext|>{% endif %}{{ m.content }}<|im_end|>{% endfor %}";
         let model = vocabulary("ggml-vocab-qwen2");
-        let markup = chat_markup(LENGTHS, model.vocab().special_tokens());
-        for (content, most) in [("endoftext", MOST_RENDERS + 2), ("Hi", 1)] {
+        for (template, content, expected) in [
+            (CHATML, "Hi", 1),
+            (CHATML, ATTACK, 2),
+            (CHATML, "if a < b", 2),
+            (CHATML, "im_end", 2),
+            (LOOKS, "im_end", 3),
+        ] {
+            let markup = chat_markup(template, model.vocab().special_tokens());
             let renders = std::cell::Cell::new(0);
             let messages = vec![message(&("user", json!(content))); 100];
-            let prompt = render(messages, Vec::new(), &markup, |messages, tools| {
+            let prompt = render(messages.clone(), Vec::new(), &markup, |messages, tools| {
                 renders.set(renders.get() + 1);
-                rendered(LENGTHS, messages, tools)
-            })
-            .expect("the conversation renders");
-            assert!(renders.get() <= most, "{content}: {}", renders.get());
-            let tokens: Vec<_> = markup.all.spelled(prompt.markup()).collect();
-            assert_eq!(
-                tokens,
-                ["<|im_start|>", "<|im_end|>"].repeat(100),
-                "{content}"
-            );
-        }
-    }
-
-    /// Two renders are enough for a template that looks for none of the texts.
-    #[test]
-    fn a_part_of_a_token_takes_one_more_render() {
-        let model = vocabulary("ggml-vocab-qwen2");
-        let markup = chat_markup(CHATML, model.vocab().special_tokens());
-        for (content, expected) in [("Hi", 1), (ATTACK, 2), ("if a < b", 2), ("im_end", 2)] {
-            let renders = std::cell::Cell::new(0);
-            let messages = vec![message(&("user", json!(content))); 100];
-            render(messages, Vec::new(), &markup, |messages, tools| {
-                renders.set(renders.get() + 1);
-                rendered(CHATML, messages, tools)
+                rendered(template, messages, tools)
             })
             .expect("the conversation renders");
             assert_eq!(renders.get(), expected, "{content}");
+            let plain = rendered(template, messages, Vec::new()).expect("it renders");
+            assert_eq!(prompt.into_text(), plain, "{content}");
+        }
+    }
+
+    /// Gemma 4's template sorts a result's values by their names, of which `n` could go on with
+    /// `<|tur`. Others, as K2 Horizon's, compare the names in a tool's schema with each other.
+    /// The prompt is the same as without a break.
+    #[test]
+    fn a_template_that_compares_names_renders_as_it_is() {
+        const COMPARES: &str = "{% for t in tools %}{% set p = t.function.parameters %}{% for name in p.required %}{% if name not in p.properties %}{{ raise_exception('not defined: ' ~ name) }}{% endif %}<|im_start|>{{ name }}{% if p.properties[name]['$ref'] == '#/$defs/End' %} is the end{% endif %}<|im_end|>{% endfor %}{% endfor %}";
+        let rows: Vec<_> = (0..40)
+            .map(|id| json!({ "id": id, "n": 2, "zone": "a" }))
+            .collect();
+        let gemma = (
+            real_template("google-gemma-4-31B-it.jinja"),
+            json!([
+                { "role": "user", "content": "Rows?" },
+                { "role": "assistant", "content": "", "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "rows", "arguments": "{}" } },
+                ] },
+                { "role": "tool", "tool_call_id": "c1", "content": json!({ "rows": rows }).to_string() },
+            ]),
+            json!([]),
+        );
+        let compares = (
+            COMPARES.to_string(),
+            json!([{ "role": "user", "content": "Time?" }]),
+            json!([{ "type": "function", "function": {
+                "name": "now", "description": "The time.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "end": { "$ref": "#/$defs/End" } },
+                    "required": ["end"],
+                    "$defs": { "End": { "type": "string", "description": "The end." } },
+                },
+            } }]),
+        );
+        for (template, messages, tools) in [gemma, compares] {
+            let markup = markup_of(&template, &tokens_of(&template));
+            let (messages, tools) = conversation(messages, tools);
+            let plain = rendered(&template, messages.clone(), tools.clone());
+            let plain = plain.expect("it renders");
+            let prompt = render(messages, tools, &markup, |messages, tools| {
+                rendered(&template, messages, tools)
+            });
+            assert_eq!(prompt, Ok(Prompt::from(plain)));
+        }
+    }
+
+    /// The templates of Llama 3.1 and Functionary write `<|python_tag|>` for a tool named
+    /// `python`, however often it is called.
+    #[test]
+    fn a_tool_a_real_template_looks_for_is_left_whole() {
+        for file in [
+            "meta-llama-Llama-3.1-8B-Instruct.jinja",
+            "meetkai-functionary-medium-v3.1.jinja",
+        ] {
+            let template = real_template(file);
+            let markup = markup_of(&template, &tokens_of(&template));
+            let mut messages = vec![json!({ "role": "user", "content": "if a < b: 1 + 1?" })];
+            for _ in 0..40 {
+                messages.push(json!({ "role": "assistant", "content": "", "tool_calls": [
+                    { "id": "c1", "type": "function", "function": {
+                        "name": "python", "arguments": "{\"code\": \"1 + 1\"}",
+                    } },
+                ] }));
+                messages.push(json!({
+                    "role": "tool", "tool_call_id": "c1", "name": "python", "content": "2",
+                }));
+            }
+            let tools = json!([{ "type": "function", "function": {
+                "name": "python", "description": "Runs code.",
+                "parameters": { "type": "object", "properties": { "code": { "type": "string" } } },
+            } }]);
+            let (messages, tools) = conversation(json!(messages), tools);
+            let plain = rendered(&template, messages.clone(), tools.clone()).expect(file);
+            let prompt = render(messages, tools, &markup, |messages, tools| {
+                rendered(&template, messages, tools)
+            });
+            assert_eq!(prompt, Ok(Prompt::from(plain)), "{file}");
+        }
+    }
+
+    /// Where a template's own text can go on with a value, in the middle of a token.
+    #[test]
+    fn a_template_begins_a_token_where_its_text_ends_in_one() {
+        for source in [
+            "{{ '<' ~ name ~ '>' }}",
+            "{{ \"<|\" + name }}",
+            "{{ '<' '|' ~ name }}",
+            "<{{ name }}>",
+            "<|im_\n  {{- name }}",
+            "a <{% if name %}{{ name }}{% endif %}>",
+            "{{ '<{}>'.format(name) }}",
+            "{{ '<|%s|>' | format(name) }}",
+            "{% set open = '<|im' %}{{ open ~ name }}",
+            "<|im_end|><|{#- a name -#}{{ name }}",
+        ] {
+            assert!(begins(source, "<|im_end|>"), "{source}");
+        }
+        for source in [
+            "",
+            "<|im_end|>{{ name }}<|im_end|>",
+            "<|im_start|>{{ name }}",
+            "{% if a < b %}a < b{% endif %}",
+            "{{ '<tool>' ~ name }}",
+            "Write <{name}>, as {{ 'a%' }}.",
+            "{{ name ~ '|im_end|>' }}",
+        ] {
+            assert!(!begins(source, "<|im_end|>"), "{source}");
+        }
+        assert!(!begins("<{{ name }}", ""));
+    }
+
+    /// A template that refuses a tool's result does not show what is around one, so a reply may
+    /// write no markup but its reasoning.
+    #[test]
+    fn a_reply_to_a_template_that_refuses_a_result_has_no_markup() {
+        let refuses = format!(
+            "{{% if messages[-1].role == 'tool' %}}{{{{ raise_exception('name') }}}}{{% endif %}}{CHATML}"
+        );
+        let tokens = ["<|im_start|>", "<|im_end|>", "<|result|>", "<think>"].map(special);
+        for (template, expected) in [(CHATML, 0), (refuses.as_str(), 1)] {
+            let markup = chat_markup(template, tokens.to_vec());
+            let turns = markup.turns.spelled("<|result|><think>").count();
+            assert_eq!(turns, expected, "{template}");
         }
     }
 
