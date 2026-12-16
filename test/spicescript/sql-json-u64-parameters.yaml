@@ -1,8 +1,6 @@
-# Known failing: a JSON parameter above the largest signed 64-bit integer
-# (9223372036854775807) is bound as a Float64, so 18446744073709551615 and
-# 18446744073709551614 are the same value and a comparison with an unsigned
-# 64-bit column matches the wrong rows. JSON numbers that fit an unsigned 64-bit
-# integer should keep their value.
+# A `/v1/sql` JSON parameter above the largest signed 64-bit integer binds as
+# UInt64 and keeps its exact value, so adjacent values differ and a comparison
+# with an unsigned 64-bit column selects only the matching row.
 name: sql-json-u64-parameters
 duration: 8s
 description: >

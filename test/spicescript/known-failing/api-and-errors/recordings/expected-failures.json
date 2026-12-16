@@ -146,47 +146,5 @@
       "signature": "status 500, expected 400",
       "group": "api-and-errors"
     }
-  ],
-  "sql-json-u64-parameters": [
-    {
-      "run": "sql-json-u64-parameters",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT $1 AS v, arrow_typeof($1) AS t\\\", \\\"parameters\\\": [9223372036854775808]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
-      "kind": "other",
-      "signature": "body does not match /\"v\":9223372036854775808/: [{\"t\":\"Float64\",\"v\":9.<id>+18}]; body does not match /\"t\":\"UInt64\"/: [{\"t\":\"Float64\",\"v\":9.<id>+18}]",
-      "group": "api-and-errors"
-    },
-    {
-      "run": "sql-json-u64-parameters",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT $1 AS v, arrow_typeof($1) AS t\\\", \\\"parameters\\\": [18446744073709551615]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
-      "kind": "other",
-      "signature": "body does not match /\"v\":18446744073709551615/: [{\"t\":\"Float64\",\"v\":1.<id>+19}]; body does not match /\"t\":\"UInt64\"/: [{\"t\":\"Float64\",\"v\":1.<id>+19}]",
-      "group": "api-and-errors"
-    },
-    {
-      "run": "sql-json-u64-parameters",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT $1 = $2 AS same\\\", \\\"parameters\\\": [18446744073709551615, 18446744073709551614]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
-      "kind": "other",
-      "signature": "body lacks '\"same\":false': [{\"same\":true}]",
-      "group": "api-and-errors"
-    },
-    {
-      "run": "sql-json-u64-parameters",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT label FROM hashes WHERE h = $1\\\", \\\"parameters\\\": [18446744073709551614]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
-      "kind": "other",
-      "signature": "json '': length 2, expected 1 (1 of 1 values fail); json '/0/label': expected \"max-1\", got \"max\" (1 of 1 values fail); the body was:",
-      "group": "api-and-errors"
-    },
-    {
-      "run": "sql-json-u64-parameters",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT label FROM hashes WHERE h = $1\\\", \\\"parameters\\\": [18446744073709551615]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
-      "kind": "other",
-      "signature": "json '': length 2, expected 1 (1 of 1 values fail); the body was:",
-      "group": "api-and-errors"
-    }
   ]
 }
