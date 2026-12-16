@@ -543,8 +543,9 @@ message RrfVectorSearchQuery {
 // acceleration's location, sent to the instance that publishes (writes) the
 // dataset for it to commit, in the `PublisherService.Publish` RPC.
 message PublishRequest {
-    // The wire format of this request and its reply; this build writes and
-    // reads 1.
+    // The wire format of this request: 1, or 2 for a request that sets
+    // `signal`, which a publisher that reads only 1 refuses before committing
+    // anything. Replies are format 1.
     uint32 format = 1;
     // The dataset the change is for.
     string dataset = 2;
@@ -573,8 +574,8 @@ message PublishRequest {
     // `metrics` or `traces`), or empty for any other rows. The publisher
     // refuses the change unless the dataset stores that signal, so records
     // sent just before a Spicepod edit changed what the dataset stores are not
-    // committed into it, and their exporter retries them. A publisher that
-    // does not know the field commits the change without the check.
+    // committed into it, and their exporter retries them. A request that sets
+    // it is format 2.
     string signal = 6;
 }
 

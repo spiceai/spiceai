@@ -941,12 +941,29 @@ pub(crate) async fn store_targets(
     // Two spicepod names can name one table (`events` and `spice.public.events`); it is a
     // target once, or each export would be stored in it twice.
     let mut tables = HashSet::new();
-    for dataset in &app.datasets {
+    // The definitions that load come first, so each claims its table under its own name before
+    // a rejected one that names the same table. Each group keeps the spicepod's order.
+    let mut datasets: Vec<_> = app
+        .datasets
+        .iter()
+        .map(|dataset| (dataset, runtime.rejects(&dataset.name)))
+        .collect();
+    datasets.sort_by_key(|(_, rejected)| *rejected);
+    for (dataset, rejected) in datasets {
+        // A name no dataset can take never named a loaded table, whichever table it resolves to.
+        if crate::component::dataset::Dataset::parse_table_reference(&dataset.name).is_err() {
+            continue;
+        }
         let table = TableReference::from(dataset.name.as_str());
         let resolved = crate::datafusion::resolve_table_reference(table.clone());
         if tables.contains(&resolved) {
             continue;
         }
+        // A rejected definition never loads, but a load of the definition it replaced may still
+        // run and register a table that stores the signal. Read before the table is looked up:
+        // a load registers its table before it ends, so one seen running here has registered
+        // the table the lookup finds, or has not registered it yet.
+        let predecessor_loads = rejected && runtime.may_register_store(&dataset.name, signal);
         if let Some(store) = live_store(engine, &datafusion, &table).await
             && store.signal == signal
         {
@@ -954,11 +971,10 @@ pub(crate) async fn store_targets(
             targets.push(StoreTarget::of_store(store, table));
             continue;
         }
-        // A rejected definition never loads. A load of the definition it replaced may still run,
-        // and register a table that stores the signal: the export waits for it, or that table
-        // would miss an acknowledged export.
-        if runtime.rejects(&dataset.name) {
-            if runtime.may_register_store(&dataset.name, signal) {
+        // The export waits for that load, or the table it registers would miss an acknowledged
+        // export.
+        if rejected {
+            if predecessor_loads {
                 tables.insert(resolved);
                 targets.push(StoreTarget::waiting(signal, table));
             }

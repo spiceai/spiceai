@@ -11,13 +11,19 @@ description: >
   staged batches, and each export is written directly. Either way, with
   results cached for an hour, the same query asked before and after the
   exports reads exactly the acknowledged records, each once, and so does the
-  instance after a restart.
+  instance after a restart. An edit that adds another name for the dataset
+  ahead of it (`spice.public.otel_logs`, which no dataset can take) changes
+  nothing: each later export is stored once, through the stager the dataset
+  already had.
 
 matrix:
   vnext: [enabled, disabled]
 
 variants:
   spiced: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
 
 spicepod:
   version: v1
@@ -27,7 +33,8 @@ spicepod:
     params: { cayenne_vnext: '${matrix.vnext}' }
     caching: { sql_results: { enabled: true, item_ttl: 3600s } }
   datasets:
-    - from: otlp:logs
+    - &logs
+      from: otlp:logs
       name: otel_logs
       access: read_write
       time_column: timestamp
@@ -59,3 +66,20 @@ steps:
   - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
     expect: { rows: [['210', '210']] }
     eventually: 60s
+  # Staged after the restart, so the dataset has a stager in this process.
+  - background: { id: after_restart, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: after_restart
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['220', '220']] }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { <<: *logs, name: spice.public.otel_logs }
+          - *logs
+  - assert-log: { contains: "Unexpected 'spice' in 'spice.public.otel_logs'" }
+    eventually: 30s
+  - background: { id: after_alias, otlp-logs: { exports: 5, records: 10 }, concurrency: 5 }
+  - stop-background: after_alias
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['270', '270']] }
+    eventually: 30s

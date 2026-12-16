@@ -88,9 +88,12 @@ struct Entry {
     /// Loads holding a [`DatasetLoad`] for this dataset; the entry is removed
     /// when the last one ends.
     active: usize,
-    /// How many of those loads would register a table that stores each
-    /// OpenTelemetry signal.
-    storing: HashMap<OtlpSignal, usize>,
+    /// The OpenTelemetry signal each of those loads would register a table
+    /// storing, by load, with the token that load was superseded through: a
+    /// superseded load registers nothing, even before it is dropped.
+    storing: HashMap<u64, (OtlpSignal, CancellationToken)>,
+    /// The id of the next load of this dataset.
+    next_load: u64,
 }
 
 /// One running load of a dataset, from [`DatasetLoads::begin`] until it is
@@ -98,8 +101,8 @@ struct Entry {
 pub(crate) struct DatasetLoad {
     loads: Arc<DatasetLoads>,
     name: ResolvedTableReference,
-    /// The OpenTelemetry signal the table this load registers stores, if any.
-    stores: Option<OtlpSignal>,
+    /// This load's id among the dataset's loads ([`Entry::storing`]).
+    id: u64,
     attempt_lock: Arc<Mutex<()>>,
     token: CancellationToken,
     /// An apply kept the previous dataset's registration until this load can
@@ -124,18 +127,21 @@ impl DatasetLoads {
             token: CancellationToken::new(),
             active: 0,
             storing: HashMap::new(),
+            next_load: 0,
         });
         if entry.token.is_cancelled() {
             entry.token = CancellationToken::new();
         }
         entry.active += 1;
+        let id = entry.next_load;
+        entry.next_load += 1;
         if let Some(signal) = stores {
-            *entry.storing.entry(signal).or_default() += 1;
+            entry.storing.insert(id, (signal, entry.token.clone()));
         }
         DatasetLoad {
             loads: Arc::clone(self),
             name,
-            stores,
+            id,
             attempt_lock: Arc::clone(&entry.attempt_lock),
             token: entry.token.clone(),
             retains_registration: false,
@@ -215,7 +221,10 @@ impl DatasetLoads {
             .lock()
             .get(&resolve_table_reference(name.clone()))
             .is_some_and(|entry| {
-                !entry.token.is_cancelled() && entry.storing.get(&signal).is_some_and(|n| *n > 0)
+                entry
+                    .storing
+                    .values()
+                    .any(|(stores, token)| *stores == signal && !token.is_cancelled())
             })
     }
 
@@ -278,11 +287,7 @@ impl Drop for DatasetLoad {
         let mut loads = self.loads.loads.lock();
         if let Some(entry) = loads.get_mut(&self.name) {
             entry.active = entry.active.saturating_sub(1);
-            if let Some(signal) = self.stores
-                && let Some(n) = entry.storing.get_mut(&signal)
-            {
-                *n = n.saturating_sub(1);
-            }
+            entry.storing.remove(&self.id);
             if entry.active == 0 {
                 loads.remove(&self.name);
             }
@@ -412,7 +417,16 @@ mod tests {
             !loads.may_register_store(&spans, OtlpSignal::Traces),
             "a superseded load registers nothing, even before it is dropped"
         );
+        let logs = loads.begin(&spans, Some(OtlpSignal::Logs));
+        assert!(loads.may_register_store(&spans, OtlpSignal::Logs));
+        assert!(
+            !loads.may_register_store(&spans, OtlpSignal::Traces),
+            "a load that begins after a superseded one does not revive its signal"
+        );
         drop(load);
+        assert!(loads.may_register_store(&spans, OtlpSignal::Logs));
+        drop(logs);
+        assert!(!loads.is_active(&spans));
     }
 
     /// A rejected definition is named as the spicepod names it, so one whose name is not a

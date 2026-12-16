@@ -89,6 +89,12 @@ const RPC: &str = "Publish";
 /// reads.
 const FORMAT: u32 = 1;
 
+/// The format of a request whose batch holds one OpenTelemetry signal's
+/// records (`PublishRequest.signal`), which the publisher commits only while
+/// the dataset stores that signal. A publisher that reads only [`FORMAT`]
+/// refuses it before committing anything, rather than commit it unchecked.
+const SIGNAL_FORMAT: u32 = 2;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a send waits for the publisher's answer once the batch is sent:
@@ -240,6 +246,19 @@ fn replaced_reason(dataset: &str, signal: OtlpSignal) -> String {
 /// The status refusing a request that names a signal this instance does not
 /// know, which it cannot check its dataset against.
 fn request_signal(request: &PublishRequest) -> std::result::Result<Option<OtlpSignal>, Status> {
+    // Only a format 2 request holds a signal's records, and it always names the signal.
+    if (request.format == SIGNAL_FORMAT) == request.signal.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "{RPC} request for dataset '{}' is format {} but {} OpenTelemetry signal; finish upgrading every instance",
+            request.dataset,
+            request.format,
+            if request.signal.is_empty() {
+                "names no"
+            } else {
+                "names an"
+            }
+        )));
+    }
     if request.signal.is_empty() {
         return Ok(None);
     }
@@ -334,9 +353,9 @@ pub(crate) async fn handle_commit(
     queue: &tokio::sync::Semaphore,
     request: PublishRequest,
 ) -> std::result::Result<PublishReply, Status> {
-    if request.format != FORMAT {
+    if request.format != FORMAT && request.format != SIGNAL_FORMAT {
         return Err(Status::invalid_argument(format!(
-            "{RPC} request format {} is not supported by this instance, which reads format {FORMAT}; finish upgrading every instance",
+            "{RPC} request format {} is not supported by this instance, which reads formats {FORMAT} and {SIGNAL_FORMAT}; finish upgrading every instance",
             request.format
         )));
     }
@@ -916,14 +935,7 @@ async fn send_change_to(
     let mut client = PublisherServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    let request = PublishRequest {
-        format: FORMAT,
-        dataset: dataset.to_string(),
-        change: Some(change),
-        signal: signal
-            .map(|signal| signal.name().to_string())
-            .unwrap_or_default(),
-    };
+    let request = publish_request(dataset, change, signal);
     // From here on the batch may reach the publisher.
     let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
         Ok(Ok(reply)) => reply.into_inner(),
@@ -935,6 +947,23 @@ async fn send_change_to(
         }
     };
     classify_reply(reply, dataset, id)
+}
+
+/// The request that sends `change` of `dataset`, holding `signal`'s records if any, in the
+/// format that tells a publisher to check the signal ([`SIGNAL_FORMAT`]) when there is one.
+fn publish_request(dataset: &str, change: Change, signal: Option<OtlpSignal>) -> PublishRequest {
+    PublishRequest {
+        format: if signal.is_some() {
+            SIGNAL_FORMAT
+        } else {
+            FORMAT
+        },
+        dataset: dataset.to_string(),
+        change: Some(change),
+        signal: signal
+            .map(|signal| signal.name().to_string())
+            .unwrap_or_default(),
+    }
 }
 
 /// The outcome a publisher's reply states.
@@ -1374,6 +1403,48 @@ pub(crate) mod tests {
         PublishReply {
             format: FORMAT,
             outcome,
+        }
+    }
+
+    /// A batch of a signal's records goes in format 2, which a publisher that reads only
+    /// format 1 refuses before committing anything, rather than commit it unchecked; the
+    /// publisher reads back the signal it was sent, and refuses a request whose format and
+    /// signal disagree.
+    #[test]
+    fn a_batch_of_a_signal_is_sent_in_the_format_that_checks_it() {
+        let change = || Change::InlineRows(vec![1, 2, 3]);
+        let plain = publish_request("d", change(), None);
+        assert_eq!((plain.format, plain.signal.as_str()), (1, ""));
+        assert_eq!(
+            request_signal(&plain).expect("a plain request is read"),
+            None
+        );
+        for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+            let request = publish_request("d", change(), Some(signal));
+            assert_eq!(
+                (request.format, request.signal.as_str()),
+                (2, signal.name())
+            );
+            assert_eq!(
+                request_signal(&request).expect("a signal's request is read"),
+                Some(signal)
+            );
+        }
+        let unnamed = PublishRequest {
+            signal: String::new(),
+            ..publish_request("d", change(), Some(OtlpSignal::Traces))
+        };
+        let named_in_format_1 = PublishRequest {
+            format: FORMAT,
+            ..publish_request("d", change(), Some(OtlpSignal::Traces))
+        };
+        let unknown = PublishRequest {
+            signal: "spans".to_string(),
+            ..publish_request("d", change(), Some(OtlpSignal::Traces))
+        };
+        for request in [unnamed, named_in_format_1, unknown] {
+            let status = request_signal(&request).expect_err("the request is refused");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
         }
     }
 

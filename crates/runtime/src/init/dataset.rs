@@ -294,8 +294,14 @@ impl DatasetLoadSummary {
     }
 }
 
-/// The OpenTelemetry signal the table a load of `dataset` registers stores, if any.
-fn stored_signal(dataset: &Dataset) -> Option<crate::otlp_datasets::OtlpSignal> {
+/// The OpenTelemetry signal the table a load of `dataset` registers stores, if any: a table
+/// that takes no writes stores none.
+fn stored_signal(
+    dataset: &crate::component::dataset::DatasetSpec,
+) -> Option<crate::otlp_datasets::OtlpSignal> {
+    if !dataset.access().allows_write() {
+        return None;
+    }
     crate::dataconnector::sink::stores_of(dataset).map(|store| store.signal)
 }
 
@@ -4519,6 +4525,47 @@ enum ReloadCause {
 
 #[cfg(test)]
 mod tests {
+    /// A load holds an export back only while it may register a table that stores the
+    /// export's signal; a table that takes no writes stores none.
+    #[test]
+    fn a_load_stores_a_signal_only_into_a_table_that_takes_writes() {
+        use crate::component::dataset::DatasetSpec;
+        use crate::otlp_datasets::OtlpSignal;
+        use runtime_component::access::AccessMode;
+        let spec = |from: &str, access: AccessMode| {
+            let mut spec = DatasetSpec::new(from, datafusion::common::TableReference::bare("d"));
+            spec.access = access;
+            spec
+        };
+        let cases = [
+            (
+                "otlp:traces",
+                AccessMode::ReadWrite,
+                Some(OtlpSignal::Traces),
+            ),
+            (
+                "otlp:logs",
+                AccessMode::ReadWriteCreate,
+                Some(OtlpSignal::Logs),
+            ),
+            (
+                "otlp:metrics",
+                AccessMode::ReadWrite,
+                Some(OtlpSignal::Metrics),
+            ),
+            ("otlp:traces", AccessMode::Read, None),
+            ("sink", AccessMode::ReadWrite, None),
+            ("postgres:orders", AccessMode::ReadWrite, None),
+        ];
+        for (from, access, expected) in cases {
+            assert_eq!(
+                super::stored_signal(&spec(from, access)),
+                expected,
+                "{from} with {access:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_waits_for_source_message_names_the_dataset_and_its_configuration() {
         assert_eq!(

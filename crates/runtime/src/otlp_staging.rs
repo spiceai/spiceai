@@ -86,7 +86,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
-use datafusion::common::TableReference;
+use datafusion::common::{ResolvedTableReference, TableReference};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -185,10 +185,15 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
-/// The stagers of this process, by dataset and signal. Each lives as long as
-/// the process.
-static STAGERS: LazyLock<parking_lot::Mutex<HashMap<(String, OtlpSignal), Arc<Stager>>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+/// The stagers of this process, by the table they stage for and signal. Each
+/// lives as long as the process.
+///
+/// Keyed by the resolved table, not by how a Spicepod spells it: the slice
+/// names of two stagers of one table and signal would repeat each other's,
+/// and the publisher would take a new batch for one it already committed.
+static STAGERS: LazyLock<
+    parking_lot::Mutex<HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>>,
+> = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 /// Reads the test settings now, so they are logged at startup.
 pub(crate) fn check_settings() {
@@ -338,8 +343,12 @@ impl Stager {
 /// waiting, as retryable. The lanes name their slices by signal, so two
 /// stagers of one dataset never share a slice.
 fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager> {
+    let key = (
+        crate::datafusion::resolve_table_reference(TableReference::from(dataset)),
+        signal,
+    );
     let mut stagers = STAGERS.lock();
-    if let Some(stager) = stagers.get(&(dataset.to_string(), signal)) {
+    if let Some(stager) = stagers.get(&key) {
         return Arc::clone(stager);
     }
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
@@ -358,7 +367,7 @@ fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager
             Arc::clone(&stager),
         ));
     }
-    stagers.insert((dataset.to_string(), signal), Arc::clone(&stager));
+    stagers.insert(key, Arc::clone(&stager));
     stager
 }
 
