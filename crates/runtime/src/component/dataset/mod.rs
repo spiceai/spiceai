@@ -235,6 +235,10 @@ impl AccelerationSource for Dataset {
         self.time_column.as_deref()
     }
 
+    fn unix_timestamp_scale(&self) -> Option<u128> {
+        self.time_format.and_then(TimeFormat::unix_timestamp_scale)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

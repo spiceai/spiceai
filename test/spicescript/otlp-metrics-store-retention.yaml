@@ -1,12 +1,7 @@
-# Known failing: an `otlp_metrics: all` dataset cannot have a retention period.
-# Its time column, `time_unix_nano`, is a UInt64 (the column the documented
-# config names as `time_column`), and time-based retention refuses that type
-# ("Unsupported data type 'UInt64' for time-based retention on column
-# 'time_unix_nano'. Expected Timestamp, Date, or string"). The dataset loads and
-# reports Ready, and then every export is a 503 ("Failed to write to the
-# OpenTelemetry metrics store; retry the export"), for ever: the exporter retries
-# and nothing is stored. The logs store, whose `timestamp` is a timestamp, has
-# retention.
+# An `otlp_metrics: all` dataset can have a retention period. Its time column,
+# `time_unix_nano`, is a UInt64 of unix nanoseconds (`time_format: unix_nanos`),
+# so retention must compare the raw integer with a nanosecond cutoff. Exports
+# are accepted (200) and points older than the period are evicted.
 name: otlp-metrics-store-retention
 duration: 20s
 description: >

@@ -66,23 +66,5 @@
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"4\\\"\", actual: \"\\\"0\\\"\" }",
       "group": "otlp"
     }
-  ],
-  "otlp-metrics-store-retention": [
-    {
-      "run": "otlp-metrics-store-retention",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"old\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000000\\\",\\\"asInt\\\":\\\"1\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
-      "kind": "status",
-      "signature": "status 503, expected 200",
-      "group": "otlp"
-    },
-    {
-      "run": "otlp-metrics-store-retention",
-      "who": "default",
-      "key": "query: SELECT count(*) AS n FROM otel_metrics",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.otel_metrics' not found: table 'spice.public.otel_metrics' not found",
-      "group": "otlp"
-    }
   ]
 }
