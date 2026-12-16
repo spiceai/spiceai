@@ -29,19 +29,14 @@ use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion::physical_plan::memory::MemoryStream;
-use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt;
-use util::stream_utils::{
-    SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan, stream_plan,
-};
+use util::stream_utils::{SORT_PARTITION_WORKING_BYTES, max_sort_partitions, sort_plan};
 
 type Row = (Option<i64>, String);
 
@@ -299,7 +294,6 @@ async fn memory_already_held_counts_against_the_sort_width() {
         "with most of the pool held elsewhere, the partitions sort as one:\n{}",
         plan_text(&plan)
     );
-    drop(plan);
     drop(held);
     assert_eq!(
         max_sort_partitions(&ctx),
@@ -320,157 +314,8 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     let text = plan_text(&plan);
     assert!(
-        text.contains("SortPreservingMergeExec")
-            && text.contains("ReservedSortExec")
-            && !text.contains("CoalescePartitionsExec"),
-        "every partition fits, so each is sorted in its own reserved memory and they are merged:\n{text}"
-    );
-    assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
-}
-
-/// In a pool with room for every sort, each partition's sort reserves its share
-/// of half the free pool, which holds what sorting its rows in memory is charged,
-/// so it never needs to spill: with spilling disabled, a sort that ran past its
-/// reservation would fail.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_roomy_pool_sorts_every_partition_in_memory() {
-    let reservation = 1024 * 1024;
-    let mut config = SessionConfig::new();
-    config.options_mut().execution.sort_spill_reservation_bytes = reservation;
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024 * 1024)))
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
-        .build_arc()
-        .expect("runtime");
-    let ctx = Arc::new(
-        TaskContext::default()
-            .with_session_config(config)
-            .with_runtime(runtime),
-    );
-    // Many small batches a partition, so a sort holding only its rows' size
-    // runs out of room long before its last batch.
-    let parts: Vec<Vec<Row>> = (0..4)
-        .map(|p| rows(&scrambled(200_000, 11 + p), &format!("part{p}")))
-        .collect();
-    let plan = sort_plan(source(&parts, 2_000), &["k".to_string()], &ctx).expect("plan builds");
-    let text = plan_text(&plan);
-    assert!(
-        text.contains("ReservedSortExec") && !text.contains("CoalescePartitionsExec"),
-        "a sort per partition:\n{text}"
-    );
-    assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
-}
-
-/// Planning a sort per partition reserves for each its share of half of what the
-/// pool has free, however small its input or whether its size is known (a stream
-/// reports none). Dropping the plan returns it.
-#[test]
-fn each_partition_sort_reserves_its_share_of_half_the_free_pool() {
-    let reservation = 1024 * 1024;
-    let per_sort = reservation + SORT_PARTITION_WORKING_BYTES;
-    let parts = partitions();
-    let ctx = bounded_context(4 * parts.len() * per_sort, reservation);
-
-    let small = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
-    assert!(
-        plan_text(&small).contains("ReservedSortExec"),
-        "a sort per partition:\n{}",
-        plan_text(&small)
-    );
-    assert_eq!(
-        ctx.memory_pool().reserved(),
-        parts.len() * (2 * per_sort),
-        "a small input reserves each sort's share of half the free pool"
-    );
-    drop(small);
-    assert_eq!(
-        ctx.memory_pool().reserved(),
-        0,
-        "dropping the plan returns it"
-    );
-
-    let streams = (0..2)
-        .map(|_| {
-            stream_plan(Box::pin(
-                MemoryStream::try_new(Vec::new(), schema(), None).expect("memory stream"),
-            ))
-        })
-        .collect();
-    let unsized_input = UnionExec::try_new(streams).expect("union");
-    let unsized_plan = sort_plan(unsized_input, &["k".to_string()], &ctx).expect("plan builds");
-    assert_eq!(
-        ctx.memory_pool().reserved(),
-        2 * (parts.len() * per_sort),
-        "an input of unknown size reserves each sort's share of half the free pool"
-    );
-    drop(unsized_plan);
-}
-
-/// A pool that refuses every spillable reservation (as a pool capping what may
-/// spill does once that share is taken) still sorts the partitions as one: the
-/// sort's floor is refused, and it sorts with none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pool_refusing_the_sorts_floor_still_sorts() {
-    use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
-
-    #[derive(Debug)]
-    struct NoSpillPool(GreedyMemoryPool);
-    impl MemoryPool for NoSpillPool {
-        fn name(&self) -> &'static str {
-            "no_spill"
-        }
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            self.0.grow(reservation, additional);
-        }
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            self.0.shrink(reservation, shrink);
-        }
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> datafusion::error::Result<()> {
-            if reservation.consumer().can_spill() && additional > 0 {
-                return Err(datafusion::error::DataFusionError::ResourcesExhausted(
-                    "no spillable memory left".to_string(),
-                ));
-            }
-            self.0.try_grow(reservation, additional)
-        }
-        fn reserved(&self) -> usize {
-            self.0.reserved()
-        }
-        fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
-            self.0.memory_limit()
-        }
-    }
-    impl std::fmt::Display for NoSpillPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "no-spill({})", self.0)
-        }
-    }
-
-    let mut config = SessionConfig::new();
-    config.options_mut().execution.sort_spill_reservation_bytes = 1024 * 1024;
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(NoSpillPool(GreedyMemoryPool::new(
-            64 * 1024 * 1024,
-        ))))
-        .build_arc()
-        .expect("runtime");
-    let ctx = Arc::new(
-        TaskContext::default()
-            .with_session_config(config)
-            .with_runtime(runtime),
-    );
-    let parts = partitions();
-    let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
-    assert!(
-        plan_text(&plan).contains("CoalescePartitionsExec"),
-        "too small a pool for a sort per partition:\n{}",
-        plan_text(&plan)
+        text.contains("SortPreservingMergeExec") && !text.contains("CoalescePartitionsExec"),
+        "every partition fits, so each is sorted and they are merged:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
@@ -481,23 +326,19 @@ async fn a_pool_refusing_the_sorts_floor_still_sorts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tight_pool_sorts_all_partitions_as_one() {
     let reservation = 1024 * 1024;
-    let pool_bytes = 4 * (reservation + SORT_PARTITION_WORKING_BYTES) + 1;
-    let ctx = bounded_context(pool_bytes, reservation);
+    let ctx = bounded_context(
+        4 * (reservation + SORT_PARTITION_WORKING_BYTES) + 1,
+        reservation,
+    );
     assert_eq!(max_sort_partitions(&ctx), 2);
     let parts = partitions();
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
-    assert_eq!(
-        ctx.memory_pool().reserved(),
-        pool_bytes / 2,
-        "the one sort reserves half of what the pool has free"
-    );
     let text = plan_text(&plan);
     assert!(
-        text.contains("ReservedSortExec")
-            && text.contains("CoalescePartitionsExec")
+        text.contains("CoalescePartitionsExec")
             && !text.contains("SortPreservingMergeExec")
             && !text.contains("RepartitionExec"),
-        "five partitions do not fit two sorts, so they are sorted as one, in reserved memory:\n{text}"
+        "five partitions do not fit two sorts, so they are sorted as one:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
 }
