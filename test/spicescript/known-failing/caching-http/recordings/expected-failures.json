@@ -88,24 +88,6 @@
       "group": "caching-http"
     }
   ],
-  "search-no-cache-metrics": [
-    {
-      "run": "search-no-cache-metrics",
-      "who": "default",
-      "key": "wait-metric: {\"increased-at-most\":0,\"name\":\"search_results_cache_hits\",\"since\":\"before\"}",
-      "kind": "other",
-      "signature": "search_results_cache_hits rose by 3 since `mark-metrics: before` (from 1 to 4), more than 0",
-      "group": "caching-http"
-    },
-    {
-      "run": "search-no-cache-metrics",
-      "who": "default",
-      "key": "wait-metric: {\"increased-at-most\":0,\"name\":\"search_results_cache_requests\",\"since\":\"before\"}",
-      "kind": "other",
-      "signature": "search_results_cache_requests rose by 3 since `mark-metrics: before` (from 2 to 5), more than 0",
-      "group": "caching-http"
-    }
-  ],
   "search-only-if-cached": [
     {
       "run": "search-only-if-cached",

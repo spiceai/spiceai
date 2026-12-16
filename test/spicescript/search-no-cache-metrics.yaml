@@ -1,7 +1,7 @@
-# Known failing: a `/v1/search` request with `Cache-Control: no-cache` skips the
-# cache lookup and runs the search, but `search_results_cache_hits` and
-# `search_results_cache_requests` count it as a hit. The SQL results cache does
-# not count a bypass at all, so a SQL hit ratio is not inflated by `no-cache`.
+# A `/v1/search` request with `Cache-Control: no-cache` skips the search results
+# cache and is not counted in `search_results_cache_hits` or
+# `search_results_cache_requests`, as a SQL `no-cache` query is not counted in
+# the SQL results cache's counters.
 name: search-no-cache-metrics
 duration: 15s
 description: >
