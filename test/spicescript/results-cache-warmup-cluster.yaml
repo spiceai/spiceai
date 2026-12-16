@@ -1,8 +1,6 @@
-# Known failing: on a cluster scheduler, SQL results-cache warmup replays every
-# recorded query shape after a restart and all of them fail ("dropped 10 stored
-# query plans that failed to replay", "stored 0 results"), with no reason in the
-# log. The shapes are dropped from the catalog too, so the next restart has none
-# to replay. The same script on one node warms every id.
+# Results-cache warmup on a cluster scheduler: after a restart it waits for an
+# executor to connect, then replays every recorded query shape and stores one
+# result per id. The shape stays in the catalog and no replay fails.
 name: results-cache-warmup-cluster
 duration: 40s
 description: >
