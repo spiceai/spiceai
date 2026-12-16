@@ -335,7 +335,7 @@ fn dataset(stem: &str, data_dir: &Path, acceleration: Option<&AccelerationOption
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some(acceleration.engine.clone()),
-            mode: acceleration.mode.clone(),
+            mode: Some(acceleration.mode.clone()),
             ..Acceleration::default()
         });
     }

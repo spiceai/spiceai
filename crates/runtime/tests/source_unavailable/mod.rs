@@ -638,7 +638,7 @@ async fn a_dataset_changed_while_its_source_is_down_loads_once_the_source_is_rea
         dataset.acceleration = Some(spicepod::acceleration::Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_check_interval: Some(refresh_check_interval.to_string()),
             ..Default::default()
         });
@@ -698,7 +698,7 @@ async fn a_refresh_cron_removed_during_the_initial_load_stays_removed() -> Resul
         dataset.acceleration = Some(spicepod::acceleration::Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_cron: refresh_cron.map(str::to_string),
             ..Default::default()
         });
@@ -808,7 +808,7 @@ mod served_from_acceleration {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             refresh_check_interval: Some("1s".to_string()),
             params: Some(cayenne_params(data_dir)),
@@ -1235,7 +1235,7 @@ mod served_from_acceleration {
         view.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_check_interval: Some("1s".to_string()),
             params: Some(cayenne_params(data_dir)),
             ..Default::default()
@@ -1431,7 +1431,7 @@ mod served_from_acceleration {
             orders.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 ..Default::default()
             });
             AppBuilder::new("source_unavailable")
@@ -2149,7 +2149,7 @@ mod served_from_acceleration {
         child.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_mode: Some(RefreshMode::Full),
             refresh_check_interval: child_interval.map(str::to_string),
             refresh_jitter_enabled: false,
@@ -2281,7 +2281,7 @@ mod served_from_acceleration {
                 dataset.acceleration = Some(Acceleration {
                     enabled: true,
                     engine: Some("cayenne".to_string()),
-                    mode: spicepod::acceleration::Mode::Memory,
+                    mode: Some(spicepod::acceleration::Mode::Memory),
                     refresh_check_interval: Some("1h".to_string()),
                     ..Acceleration::default()
                 });

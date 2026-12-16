@@ -159,7 +159,7 @@ impl AccelerationOptions {
             AccelerationOptions::CayenneVnext => Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 ..Default::default()
             },
             AccelerationOptions::Cayenne | AccelerationOptions::CayenneWithZeroResults => {
@@ -167,7 +167,7 @@ impl AccelerationOptions {
                 Acceleration {
                     enabled: true,
                     engine: Some("cayenne".to_string()),
-                    mode: Mode::File,
+                    mode: Some(Mode::File),
                     // `CayenneWithZeroResults` opts the warm tier into falling through to the
                     // external vector engine index when it returns no results, and refreshes zero
                     // rows so the warm tier stays empty and every search takes that fallback path.
@@ -965,7 +965,7 @@ async fn search_writes_each_primary_key_in_key_column_order() -> Result<(), anyh
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
         ..Acceleration::default()
     });
@@ -1123,7 +1123,7 @@ async fn search_writes_data_and_matches_in_column_order() -> Result<(), anyhow::
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
         ..Acceleration::default()
     });
@@ -1236,7 +1236,7 @@ async fn search_writes_a_null_primary_key_component_as_null() -> Result<(), anyh
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
         ..Acceleration::default()
     });

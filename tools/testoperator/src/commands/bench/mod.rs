@@ -48,8 +48,10 @@ pub(crate) fn emit_acceleration_size_if_applicable(
     // determine if any dataset has acceleration enabled with a file mode engine
     if !app.datasets.iter().any(|ds| {
         ds.acceleration.as_ref().is_some_and(|accel| {
-            matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-                && accel.enabled
+            matches!(
+                accel.mode(),
+                Mode::File | Mode::FileCreate | Mode::FileUpdate
+            ) && accel.enabled
                 && accel.engine_name() == "cayenne"
         })
     }) {

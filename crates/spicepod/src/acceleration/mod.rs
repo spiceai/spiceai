@@ -502,8 +502,12 @@ pub struct Acceleration {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    #[serde(default)]
-    pub mode: Mode,
+    /// Where the acceleration keeps its data. Unset is `memory`, except on a dataset that
+    /// stores OpenTelemetry logs (`otlp_logs: all`), where unset is `file`: that dataset has
+    /// no source to reload from, so the acceleration is the only copy of its records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Mode"))]
+    pub mode: Option<Mode>,
 
     #[serde(default)]
     pub refresh_on_startup: RefreshOnStartup,
@@ -739,8 +743,11 @@ impl Acceleration {
             return Vec::new();
         }
 
+        // `mode: memory` written out is what an unset `mode` resolves to, so it is compared as
+        // set on both sides: only another mode is a setting the block discards.
         let disabled_default = Self {
             enabled: false,
+            mode: Some(Mode::Memory),
             ..Self::default()
         };
         let (Ok(serde_json::Value::Object(configured)), Ok(serde_json::Value::Object(unset))) = (
@@ -761,6 +768,13 @@ impl Acceleration {
             .collect();
         ignored.sort();
         ignored
+    }
+
+    /// The mode this block resolves to on its own: the one it sets, else `memory`. A component
+    /// with another default for an unset `mode` fills `mode` in before anything reads this.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode.clone().unwrap_or_default()
     }
 
     /// Whether this block sets an `acceleration.snapshots*` setting other than
@@ -785,7 +799,7 @@ impl Default for Acceleration {
     fn default() -> Self {
         Self {
             enabled: true,
-            mode: Mode::Memory,
+            mode: None,
             refresh_on_startup: RefreshOnStartup::default(),
             engine: None,
             refresh_mode: None,
@@ -1192,28 +1206,28 @@ mod tests {
     fn test_deserialize_mode_memory() {
         let yaml = "mode: memory";
         let accel: Acceleration = yaml::from_str(yaml).expect("should parse");
-        assert_eq!(accel.mode, Mode::Memory);
+        assert_eq!(accel.mode, Some(Mode::Memory));
     }
 
     #[test]
     fn test_deserialize_mode_file() {
         let yaml = "mode: file";
         let accel: Acceleration = yaml::from_str(yaml).expect("should parse");
-        assert_eq!(accel.mode, Mode::File);
+        assert_eq!(accel.mode, Some(Mode::File));
     }
 
     #[test]
     fn test_deserialize_mode_file_create() {
         let yaml = "mode: file_create";
         let accel: Acceleration = yaml::from_str(yaml).expect("should parse");
-        assert_eq!(accel.mode, Mode::FileCreate);
+        assert_eq!(accel.mode, Some(Mode::FileCreate));
     }
 
     #[test]
     fn test_deserialize_mode_file_update() {
         let yaml = "mode: file_update";
         let accel: Acceleration = yaml::from_str(yaml).expect("should parse");
-        assert_eq!(accel.mode, Mode::FileUpdate);
+        assert_eq!(accel.mode, Some(Mode::FileUpdate));
     }
 
     #[test]
@@ -1223,7 +1237,7 @@ mod tests {
             let yaml = format!("mode: {s}");
             let accel: Acceleration =
                 yaml::from_str(&yaml).unwrap_or_else(|_| panic!("should parse mode '{s}'"));
-            assert_eq!(accel.mode, mode, "round-trip failed for mode '{s}'");
+            assert_eq!(accel.mode, Some(mode), "round-trip failed for mode '{s}'");
         }
     }
 

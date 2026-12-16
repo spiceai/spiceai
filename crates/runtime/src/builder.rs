@@ -1313,8 +1313,10 @@ fn compacts_into_carved_pool(
 ) -> bool {
     use spicepod::acceleration::Mode;
 
-    matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-        && profile.needs_compaction
+    matches!(
+        accel.mode(),
+        Mode::File | Mode::FileCreate | Mode::FileUpdate
+    ) && profile.needs_compaction
 }
 
 /// How many enabled Cayenne accelerations can compact into the carved pool, for the
@@ -2158,7 +2160,7 @@ mod test {
         spicepod::acceleration::Acceleration {
             enabled,
             engine: Some(engine.to_string()),
-            mode: spicepod::acceleration::Mode::File,
+            mode: Some(spicepod::acceleration::Mode::File),
             ..spicepod::acceleration::Acceleration::default()
         }
     }
@@ -2330,7 +2332,7 @@ mod test {
         // yet it holds its whole dataset in the in-memory tier, which is precisely the
         // case that most needs the host RAM left for it.
         let memory_cdc = workload(vec![spicepod::acceleration::Acceleration {
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             ..accel_with(RefreshMode::Changes, None)
         }]);
         assert!(
@@ -2537,7 +2539,7 @@ mod test {
             dataset.acceleration = Some(Acceleration {
                 enabled,
                 engine: Some(engine.to_string()),
-                mode,
+                mode: Some(mode),
                 refresh_mode,
                 refresh_check_interval: refresh_check_interval.map(ToString::to_string),
                 ..Acceleration::default()
@@ -2550,7 +2552,7 @@ mod test {
             view.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
                 ..Acceleration::default()
             });
@@ -2839,7 +2841,7 @@ mod test {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
                 refresh_mode: Some(RefreshMode::Changes),
-                mode,
+                mode: Some(mode),
                 params: (!params.is_empty()).then(|| {
                     spicepod::param::Params::from_string_map(
                         params

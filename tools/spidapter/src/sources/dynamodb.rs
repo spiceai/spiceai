@@ -403,7 +403,7 @@ pub(crate) fn generate_dynamodb_spicepod(
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some(acceleration_engine.to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Changes),
             params: super::cayenne_acceleration_params(acceleration_engine),
             ..Acceleration::default()

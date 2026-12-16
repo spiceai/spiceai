@@ -4629,7 +4629,7 @@ mod tests {
         spicepod::acceleration::Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::File,
+            mode: Some(spicepod::acceleration::Mode::File),
             write_mode: spicepod::acceleration::WriteMode::WriteBack,
             refresh_mode: Some(spicepod::acceleration::RefreshMode::Changes),
             // Declared, single-column: durable write-back has nothing to key a
@@ -4789,7 +4789,7 @@ mod tests {
         ] {
             let named = mode.to_string();
             let acceleration = spicepod::acceleration::Acceleration {
-                mode,
+                mode: Some(mode),
                 ..durable_write_back_acceleration()
             };
             assert!(
@@ -4857,7 +4857,7 @@ mod tests {
 
         let acceleration = spicepod::acceleration::Acceleration {
             retention_period: Some("1d".to_string()),
-            mode: spicepod::acceleration::Mode::FileCreate,
+            mode: Some(spicepod::acceleration::Mode::FileCreate),
             primary_key: Some("(id, region)".to_string()),
             write_mode: spicepod::acceleration::WriteMode::default(),
             ..durable_write_back_acceleration()
@@ -4942,7 +4942,7 @@ mod tests {
         let acceleration = spicepod::acceleration::Acceleration {
             enabled: false,
             retention_period: Some("1d".to_string()),
-            mode: spicepod::acceleration::Mode::FileCreate,
+            mode: Some(spicepod::acceleration::Mode::FileCreate),
             primary_key: Some("(id, region)".to_string()),
             ..durable_write_back_acceleration()
         };
@@ -6939,7 +6939,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         dataset_with_acceleration(
             runtime,
             spicepod::acceleration::Acceleration {
-                mode,
+                mode: Some(mode),
                 ..durable_write_back_acceleration()
             },
         )

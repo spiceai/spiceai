@@ -201,7 +201,7 @@ pub async fn shared_change_consumer(
                 Engine::try_from(acceleration.engine_name()),
                 Ok(Engine::Cayenne)
             )
-            && !matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
+            && !matches!(acceleration.mode(), spicepod_acceleration::Mode::Memory)
     });
     if !in_object_native_metastore
         || dataset.from.split_once(':').map(|(connector, _)| connector) != Some("postgres")
@@ -1189,7 +1189,7 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
 
         Ok(Acceleration {
             enabled: acceleration.enabled,
-            mode: Mode::from(acceleration.mode),
+            mode: Mode::from(acceleration.mode.unwrap_or_default()),
             engine,
             refresh_mode: acceleration.refresh_mode.map(RefreshMode::from),
             refresh_on_startup: RefreshOnStartup::from(acceleration.refresh_on_startup),
