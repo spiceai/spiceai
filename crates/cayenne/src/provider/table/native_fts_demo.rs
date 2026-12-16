@@ -288,9 +288,22 @@ async fn read_file(
         .open_object_store(store, path.clone())
         .await
         .map_err(external)?;
+    // Read only the table's columns: a refresh's files also carry trailing
+    // columns the table schema does not name, such as each row's arrival.
+    let schema = table.table_schema();
+    let projection = vortex::expr::pack(
+        schema.fields().iter().map(|field| {
+            (
+                field.name().clone(),
+                vortex::expr::get_item(field.name().as_str(), vortex::expr::root()),
+            )
+        }),
+        vortex::dtype::Nullability::NonNullable,
+    );
     let stream = file
         .scan()
         .map_err(external)?
+        .with_projection(projection.bind(file.dtype()).map_err(external)?)
         .into_array_stream()
         .map_err(external)?;
     futures::pin_mut!(stream);
