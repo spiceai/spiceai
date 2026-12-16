@@ -14,15 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The node's disk cache of the data files Cayenne keeps in an object-store
-//! location, which users see as the warm tier: one cache per process, shared
-//! by every table whose data is there.
+//! The node's warm tier for the data files Cayenne keeps in an object-store
+//! location: local-disk copies of those files' blocks, one [`NodeCache`] per
+//! process, shared by every table whose data is there. The location keeps
+//! every byte, so losing the warm tier loses no data.
 //!
-//! The runtime registers how to open the cache, or that the warm tier holds
-//! nothing; the first object-native catalog opens it, and concurrent catalogs
-//! wait for that same attempt. The
+//! The runtime registers how to open the warm tier, or that it holds nothing;
+//! the first object-native catalog opens it, and concurrent catalogs wait for
+//! that same attempt. The
 //! accelerator wraps the location's data store with it, and each table keeps
-//! what the cache holds of it in step with its committed state (see
+//! what the warm tier holds of it in step with its committed state (see
 //! `CayenneTableProvider::reconcile_disk_cache`).
 
 use std::fmt;
@@ -509,7 +510,7 @@ fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
     let cause = cause.unwrap_or(UNVERIFIED_RANGE);
     let errors = if count == 1 { "error" } else { "errors" };
     format!(
-        "The Cayenne warm tier at '{dir}' had {count} {errors} in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' had {count} {errors} in the last minute (reading, storing or removing blocks), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -530,7 +531,7 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
         String::new()
     };
     Some(format!(
-        "The Cayenne warm tier at '{dir}' had {errors} {errors_word} (read, fill or evict) and {timeouts} {reads_word} that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' had {errors} {errors_word} (reading, storing or removing blocks) and {timeouts} {reads_word} that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
     ))
 }
 
@@ -538,7 +539,7 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
 /// an eviction could not be made durable.
 fn turned_off_warning(location: &str, dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' serves nothing until restart because a removal could not be saved, so reads of that location that miss memory go to the object store. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' serves nothing until restart because a removal could not be saved, so reads of that location's data not in memory go to the object store. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -890,11 +891,11 @@ mod tests {
     fn errors_warning_names_the_dir_the_count_and_the_cause() {
         assert_eq!(
             errors_warning("/data/warm", 3, Some("Failed to read warm tier file x")),
-            "The Cayenne warm tier at '/data/warm' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' had 3 errors in the last minute (reading, storing or removing blocks), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
             errors_warning("/data/warm", 1, None),
-            "The Cayenne warm tier at '/data/warm' had 1 error in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: a byte range in the warm tier did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' had 1 error in the last minute (reading, storing or removing blocks), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: a byte range in the warm tier did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -915,13 +916,13 @@ mod tests {
         assert_eq!(
             minute_warning(dir, 0, 5, None).as_deref(),
             Some(
-                "The Cayenne warm tier at '/data/warm' had 0 errors (read, fill or evict) and 5 block reads that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier at '/data/warm' had 0 errors (reading, storing or removing blocks) and 5 block reads that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(
             minute_warning(dir, 1, 1, Some("Failed to read warm tier file x")).as_deref(),
             Some(
-                "The Cayenne warm tier at '/data/warm' had 1 error (read, fill or evict) and 1 block read that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier at '/data/warm' had 1 error (reading, storing or removing blocks) and 1 block read that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
     }
@@ -934,7 +935,7 @@ mod tests {
                 "/srv/.spice/data/warm",
                 "Failed to write tombstone: No space left on device (os error 28)"
             ),
-            "The Cayenne warm tier for 's3://bucket/state/' serves nothing until restart because a removal could not be saved, so reads of that location that miss memory go to the object store. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier for 's3://bucket/state/' serves nothing until restart because a removal could not be saved, so reads of that location's data not in memory go to the object store. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }

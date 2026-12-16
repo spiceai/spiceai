@@ -125,7 +125,7 @@ steps:
   - &zero-log
     assert-log:
       contains:
-        - "INFO .*The Cayenne warm tier for 's3://[^']+' holds nothing: `runtime\\.params\\.cayenne_warm_tier_mb` is 0, so every read of Cayenne data that misses memory goes to the object store\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
+        - "INFO .*The Cayenne warm tier for 's3://[^']+' holds nothing: `runtime\\.params\\.cayenne_warm_tier_mb` is 0, so every read of Cayenne data not in memory goes to the object store\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
       lacks: ['The Cayenne warm tier for .* holds up to', 'WARN .*The Cayenne warm tier']
     only: zero-size
   - &zero-capacity
