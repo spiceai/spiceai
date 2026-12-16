@@ -797,11 +797,8 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .await
             {
                 // A commit that records deletion vectors may land with its
-                // response lost; outside a deferred scope, which only buffers it,
-                // it is read back.
-                let landed = if delete_file_paths.is_empty()
-                    || crate::catalog::commit_left_to_scope_owner()
-                {
+                // response lost, so it is read back.
+                let landed = if delete_file_paths.is_empty() {
                     Ok(false)
                 } else {
                     file_sink

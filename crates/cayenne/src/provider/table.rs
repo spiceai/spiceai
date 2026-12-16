@@ -29471,9 +29471,8 @@ impl CayenneTableProvider {
                     return Ok(true);
                 }
                 Ok(false) => {
-                    // Subset aborted (e.g. concurrent append); fall through to
-                    // full rewrite on the next trigger rather than forcing one
-                    // now while the fence is hot.
+                    // Subset aborted (a concurrent delete or replacement, say); the
+                    // next trigger picks again.
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::SubsetCurrent,
@@ -30369,40 +30368,37 @@ impl CayenneTableProvider {
         // The vector rows the commit retires, read with writers held, so they are the
         // rows it clears; their files are removed once it lands.
         let retired_vectors = if retires_position_deletes {
-            let source_names: std::collections::HashSet<&str> =
-                read_files.iter().map(|path| file_name_of(path)).collect();
             match self
                 .catalog
                 .get_table_delete_files(&self.table_metadata.table_id)
                 .await
             {
                 // The commit clears every delete-file row the catalog holds, so each
-                // must be a position delete of a file this pass rewrote, or of one the
-                // source snapshot no longer holds, which hides no row. Whether the
+                // must be a position delete of a file this pass rewrote. Whether the
                 // scan applied a row's positions rests on the in-memory vectors
                 // holding every recorded vector: a failed load fails the table's load,
-                // and a delete that cannot learn whether its commit landed marks the
-                // table to reload. This check refuses only a row for a file the pass
-                // keeps.
+                // and a delete reads back a commit that reported an error, or marks
+                // the table to reload when it cannot. This check only refuses a row for
+                // a file the pass did not rewrite.
                 Ok(rows)
                     if rows.iter().all(|row| {
-                        row.source_data_file_path.as_deref().is_some_and(|source| {
-                            let name = file_name_of(source);
-                            picked_names.contains(name) || !source_names.contains(name)
-                        })
+                        row.source_data_file_path
+                            .as_deref()
+                            .is_some_and(|source| picked_names.contains(file_name_of(source)))
                     }) =>
                 {
                     rows
                 }
+                // The pick takes in every file the in-memory vectors name, so only a
+                // row they lack names a file it keeps: the table's view of its deletes
+                // differs from its catalog's, and clearing that row would drop a delete
+                // the scan did not apply.
                 Ok(_) => {
-                    tracing::debug!(
+                    tracing::warn!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
-                        "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
+                        "Aborting subset small-file rewrite: the catalog holds a delete this table does not hold in memory. Restart to reload the table's deletes."
                     );
-                    // The pick takes in every file the in-memory vectors name, so only
-                    // a row they lack names a file it keeps; clearing that row would
-                    // drop a delete the scan did not apply.
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
                     return Ok(false);

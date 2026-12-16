@@ -1069,11 +1069,11 @@ impl CayenneDeletionSink {
     }
 
     /// Whether the delete-file rows naming `delete_file_paths` landed although their
-    /// commit reported `error`. A commit to a table in the object-native location
-    /// may land with its response lost; the table then reads its state back in
-    /// the background, and this waits for that and reads the rows, as a failed
-    /// write does ([`crate::provider::append_commit::resolve_failed_commit`]).
-    /// A commit elsewhere that reported an error did not land.
+    /// commit reported `error`, read back as a failed write's commit is
+    /// ([`crate::provider::append_commit::resolve_failed_commit`]). A table in the
+    /// object-native location reads its state back in the background after a commit
+    /// whose response was lost, and this waits for that. A commit a deferred scope
+    /// only buffered has not run, so it did not land.
     ///
     /// # Errors
     ///
@@ -1083,16 +1083,22 @@ impl CayenneDeletionSink {
         delete_file_paths: &[String],
         error: &crate::catalog::CatalogError,
     ) -> crate::provider::Result<bool> {
-        if !crate::metastore_layout::is_object_native_data_path(&self.table_metadata.path) {
+        if crate::catalog::commit_left_to_scope_owner() {
             return Ok(false);
         }
         let table = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
-        match crate::provider::append_commit::once_readable(|| {
-            self.catalog.get_table_delete_files(table_id)
-        })
-        .await
-        {
+        let object_native =
+            crate::metastore_layout::is_object_native_data_path(&self.table_metadata.path);
+        let read_back = if object_native {
+            crate::provider::append_commit::once_readable(|| {
+                self.catalog.get_table_delete_files(table_id)
+            })
+            .await
+        } else {
+            self.catalog.get_table_delete_files(table_id).await
+        };
+        match read_back {
             Ok(rows) => {
                 // The catalog assigns a row its id when it commits it, so the
                 // rows are matched by the files they name.
@@ -1111,7 +1117,7 @@ impl CayenneDeletionSink {
                 "a delete",
                 error,
                 &read_error,
-                true,
+                object_native,
             )),
         }
     }

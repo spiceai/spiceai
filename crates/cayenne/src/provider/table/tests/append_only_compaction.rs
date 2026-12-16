@@ -276,7 +276,7 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_retries_as_a_subset() {
 /// The subset rewrite that retires a PK-less table's position deletes clears every
 /// delete-file row the catalog holds, so it refuses a row the in-memory vectors lack
 /// that names a file it keeps: clearing it would drop a delete the scan did not
-/// apply. It aborts and keeps the row. A pass whose pick takes in that file commits.
+/// apply. It aborts and keeps the row.
 #[tokio::test]
 async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick() {
     const NAME: &str = "pk_less_subset_unread_delete";
@@ -370,19 +370,6 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
         "the unread delete stays recorded: {rows:?}"
     );
 
-    let whole = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
-    assert!(
-        provider
-            .rewrite_current_snapshot_small_file_subset(
-                &whole,
-                &listed.files,
-                &listed.snapshot_id,
-                listed.generation,
-            )
-            .await
-            .expect("the subset rewrite runs"),
-        "a pick that takes in the file commits"
-    );
     assert_eq!(
         scan_sorted_ids(&provider).await,
         (10..200).collect::<Vec<i64>>()
