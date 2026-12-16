@@ -1,7 +1,6 @@
-# Known failing: Cache-Control directive names are matched in lower case only.
-# RFC 9111 section 5.2 says they are compared case-insensitively, so
-# `No-Cache` and `NO-CACHE` are `no-cache`; Spice serves them from the cache
-# as if no directive were sent.
+# Guards that Cache-Control directive names are matched without regard to
+# case (RFC 9111 section 5.2): `No-Cache` and `NO-CACHE` are `no-cache`,
+# `Only-If-Cached` is `only-if-cached`, and `MIN-FRESH` is `min-fresh`.
 name: results-cache-directive-case
 duration: 15s
 description: >
