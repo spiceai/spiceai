@@ -530,6 +530,20 @@ impl ObjectNativeCatalog {
         self.for_table(table_id).inner.reads_state_back()
     }
 
+    /// The blob keys of `table_id` (`blobs/<id>`) a write of this process
+    /// holds: each uploaded without the log's state, held from before its PUT
+    /// until the commit that names it. Sends nothing to the store and waits
+    /// for nothing.
+    #[must_use]
+    pub(crate) fn held_blob_keys(&self, table_id: &str) -> HashSet<String> {
+        self.for_table(table_id)
+            .inner
+            .held_blobs
+            .held(table_id)
+            .into_iter()
+            .collect()
+    }
+
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {
         self.routes
             .read()

@@ -1710,7 +1710,11 @@ the cascade is not required).
   slower than the floor keeps its uploads. A single PUT is registered too,
   while its caller awaits it, because a local directory stages it the same way
   as a multipart upload, under a `<key>#<n>` name the listing returns. A
-  caller that drops a PUT or an upload's handle unfinished gives the write up,
+  metastore blob's PUT is not registered there: one made without the log's
+  state is held from before its PUT until the commit that names it, and the
+  sweep keeps the upload of a held key, read after the committed keys; one made
+  under the state has finished before the sweep can read the committed keys,
+  or begins after them and is younger than the floor. A caller that drops a PUT or an upload's handle unfinished gives the write up,
   and the sweep may abort what it left once that is older than the floor. Only
   the instance that writes the table aborts: its write gate must be open before
   each abort, and before its first, one read of the dataset's head must still

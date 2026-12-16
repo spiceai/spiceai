@@ -175,7 +175,8 @@ impl ObjectStore for HoldingStore {
             || (self
                 .hold_blob_puts
                 .load(std::sync::atomic::Ordering::SeqCst)
-                && location.as_ref().contains("/blobs/"));
+                && location.as_ref().contains("/blobs/")
+                && !location.as_ref().contains("/objects/blobs/"));
         if held {
             self.held_puts.lock().push(location.clone());
             self.waiting.send_modify(|n| *n += 1);
@@ -751,9 +752,10 @@ async fn a_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_its_age
 }
 
 /// An upload a stopped writer left under the table's blob directory is aborted
-/// once older than the floor, as a data file's is: a blob goes up in one PUT,
-/// so no blob write of this process holds an unfinished upload. The blobs the
-/// table's state names, and its rows, are unchanged.
+/// once older than the floor, as a data file's is: no write of this process
+/// holds its key. So is one left at a key the state names, which only a PUT
+/// that completed can have, as a local directory's staging file its PUT left
+/// behind. The blobs the table's state names, and its rows, are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unfinished_blob_upload_is_aborted_and_the_named_blobs_are_kept() {
     let rig = Rig::new().await;
@@ -786,13 +788,22 @@ async fn an_unfinished_blob_upload_is_aborted_and_the_named_blobs_are_kept() {
     );
 
     let id = uuid::Uuid::now_v7().to_string();
-    let left = format!("blobs/{id}");
+    let fresh = format!("blobs/{id}");
     rig.leave_unfinished_at(&blob_dir.clone().join(id.as_str()))
         .await;
+    let committed = Path::from(named[0].as_str());
+    let beside_committed = committed
+        .as_ref()
+        .strip_prefix(&format!("{}/", table.dir))
+        .expect("a blob is under the table's directory")
+        .to_string();
+    rig.leave_unfinished_at(&committed).await;
+    let mut left = vec![fresh, beside_committed];
+    left.sort();
     let unfinished = rig.unfinished(&table).await;
-    assert!(
-        unfinished.contains(&left),
-        "{}: the blob upload lists as unfinished: {unfinished:?}",
+    assert_eq!(
+        unfinished, left,
+        "{}: both blob uploads list as unfinished",
         rig.label
     );
     // A store may date its head to the second: the next write dates it after
@@ -803,13 +814,15 @@ async fn an_unfinished_blob_upload_is_aborted_and_the_named_blobs_are_kept() {
 
     table.provider.set_orphan_age_floor(Duration::ZERO);
     let swept = table.sweep().await;
+    let mut aborted = swept.aborted_uploads.clone();
+    aborted.sort();
     assert_eq!(
         (
-            swept.aborted_uploads.clone(),
+            aborted,
             swept.uploads_kept_in_flight,
             swept.uploads_skipped.clone()
         ),
-        (vec![left], 0, None),
+        (left, 0, None),
         "{}: {swept:?}",
         rig.label
     );
@@ -900,5 +913,13 @@ async fn a_blob_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_it
         .await
         .expect("join the writer")
         .expect("the held write finishes");
+    // The statistics publish runs after the insert returns: wait for its PUT.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while rig.raw.head(&key).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the held PUT writes the blob within 60s");
     assert_eq!(table.count_and_sum().await, expected(&[(1, 20_000)]));
 }
