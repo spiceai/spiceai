@@ -406,10 +406,11 @@ pub(crate) fn render(
         in_each(texts, breaks.into_iter().map(|at| (at, Side::Before)))
     });
     let marks = unused(&markup.marks, &messages, &mut tools);
-    let broken = |kept: &BTreeSet<Place>, tried: &BTreeSet<Place>| {
-        broken(&messages, &tools, (kept, tried), marks, markup, &template)
+    let broken = |kept: &BTreeSet<Place>, tried: &BTreeSet<Place>, put: Put| {
+        let breaks = Breaks { kept, tried, put };
+        broken(&messages, &tools, breaks, marks, markup, &template)
     };
-    let found = broken(&spelled, &BTreeSet::new())?.prompt;
+    let found = broken(&spelled, &BTreeSet::new(), Put::Between)?.prompt;
 
     // The template's own text and a message's can spell a token between them, as `<`, a
     // parameter's name and `>` do, and so can what a template leaves of a message, as one takes
@@ -439,8 +440,13 @@ pub(crate) fn render(
             .as_ref()
             .is_ok_and(|broken| tokens(&broken.prompt) == own)
     };
-    let mut strict = broken(&starts, &rests);
+    let mut strict = broken(&starts, &rests, Put::Between);
     if same(&strict) {
+        return Ok(found);
+    }
+    // A template may refuse a text for its length, as Mistral's refuse a call's id. One with
+    // marks in place of characters is no prompt, but its tokens compare as well.
+    if strict.is_err() && same(&broken(&starts, &rests, Put::Over)) {
         return Ok(found);
     }
     // A template also looks for a text, as Llama 3.1's does for a tool named `python`, which
@@ -449,7 +455,7 @@ pub(crate) fn render(
     let goes_on = strict.as_ref().is_ok_and(|strict| strict.parts_token)
         || markup.begins_token_of(found.markup());
     if !goes_on {
-        strict = broken(&starts, &BTreeSet::new());
+        strict = broken(&starts, &BTreeSet::new(), Put::Between);
         if same(&strict) {
             return Ok(found);
         }
@@ -489,6 +495,24 @@ fn places(
     found.collect()
 }
 
+/// Where to break the texts of a conversation, and how.
+#[derive(Debug, Clone, Copy)]
+struct Breaks<'a> {
+    kept: &'a BTreeSet<Place>,
+    tried: &'a BTreeSet<Place>,
+    put: Put,
+}
+
+/// Where the mark of a break goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Put {
+    /// Between two characters.
+    Between,
+    /// In place of the character after the break, or the one before it at the end, so that the
+    /// text is as long as it was. One that may be JSON has its mark between all the same.
+    Over,
+}
+
 /// A conversation rendered with its texts broken at some places.
 struct Broken {
     prompt: Prompt,
@@ -496,12 +520,11 @@ struct Broken {
     parts_token: bool,
 }
 
-/// The conversation as `template` renders it with its texts broken at the places `kept` and
-/// `tried`.
+/// The conversation as `template` renders it with its texts broken.
 fn broken(
     messages: &Messages,
     tools: &[Tool],
-    (kept, tried): (&BTreeSet<Place>, &BTreeSet<Place>),
+    Breaks { kept, tried, put }: Breaks,
     marks: Option<Marks>,
     markup: &ChatMarkup,
     template: impl Fn(Messages, Vec<Tool>) -> Result<String, String>,
@@ -519,10 +542,15 @@ fn broken(
     let mut breaks: BTreeMap<_, _> = tried.iter().map(|place| (*place, marks.tried)).collect();
     breaks.extend(kept.iter().map(|place| (*place, marks.kept)));
     let mut text = 0;
-    each_text(&mut messages, &mut tools, &mut |texts, _| {
+    each_text(&mut messages, &mut tools, &mut |texts, kind| {
+        let put = if kind == Kind::Json {
+            Put::Between
+        } else {
+            put
+        };
         for broken in texts {
             let breaks = breaks.range((text, 0)..(text + 1, 0));
-            insert(broken, breaks.map(|((_, at), mark)| (*at, *mark)));
+            insert(broken, breaks.map(|((_, at), mark)| (*at, *mark)), put);
             text += 1;
         }
     });
@@ -773,8 +801,9 @@ enum Part {
 }
 
 /// Where to break the texts of one message so that they are no such `part` of a token `written`
-/// in the prompt, whatever a template takes out of them: after each character that one starts
-/// with, or before each word that one holds after it.
+/// in the prompt, also when a template takes words out of them: after each character that one
+/// starts with, or before each word that one holds after it. A word that a template cuts into is
+/// not seen, as `param_tool_call` is not when it takes out `param_`.
 fn parts_of_tokens(
     texts: &[&mut String],
     kind: Kind,
@@ -865,13 +894,20 @@ fn in_each(
 }
 
 /// Puts a mark into `text` at each of `breaks`, in order.
-fn insert(text: &mut String, breaks: impl Iterator<Item = (usize, char)>) {
+fn insert(text: &mut String, breaks: impl Iterator<Item = (usize, char)>, put: Put) {
     let mut broken = String::with_capacity(text.len());
     let mut from = 0;
     for (at, mark) in breaks {
         broken.push_str(&text[from..at]);
-        broken.push(mark);
         from = at;
+        if put == Put::Over {
+            match text[at..].chars().next() {
+                Some(after) => from += after.len_utf8(),
+                // A mark that is there already took the place of the last character.
+                None => _ = broken.pop(),
+            }
+        }
+        broken.push(mark);
     }
     if from > 0 || !broken.is_empty() {
         broken.push_str(&text[from..]);
@@ -2067,18 +2103,59 @@ mod tests {
         assert!(prompt.into_text().contains(&result));
     }
 
-    /// Mistral's template writes a `[` before a value, as its `[AVAILABLE_TOOLS]` starts, and
-    /// refuses an id that is not nine characters long, as this one is not once it is marked.
+    /// Mistral's templates refuse a call whose id is not nine characters long, as no id is with a
+    /// mark in it. Each of these could be a part of a token such as `[TOOL_CALLS]`.
     #[test]
-    fn a_template_that_refuses_a_part_of_a_token_says_what_to_change() {
-        let (plain, prompt) = both(
+    fn an_id_of_the_length_a_template_asks_for_is_taken() {
+        for template in [
             "mistralai-Mistral-Nemo-Instruct-2407.jinja",
-            &[],
-            called("AVAILABLE", "now", "1"),
-            tools("now"),
+            "Mistral-Small-3.2-24B-Instruct-2506.jinja",
+        ] {
+            for id in ["call-0001", "0001-call", "AVAILABLE", "c[0[[é-[["] {
+                let (plain, prompt) = both(template, &[], called(id, "now", "1"), tools("now"));
+                assert!(plain.contains(id), "{plain}");
+                assert_eq!(prompt, Ok(Prompt::from(plain)), "{template}, {id}");
+            }
+        }
+    }
+
+    /// So does one that takes a call's arguments only as an object, which they are no longer
+    /// with a mark in place of one of their quotes.
+    #[test]
+    fn arguments_stay_json_beside_an_id_of_a_length() {
+        const LONG: &str = "{% for m in messages %}<|im_start|>{% for call in m.tool_calls %}{% if call.id | length != 9 %}{{ raise_exception('It must have length 9!') }}{% endif %}{% if call.function.arguments is not mapping %}{{ raise_exception('It must be an object!') }}{% endif %}{{ call.id }}<|{{ call.function.arguments.x }}{% endfor %}<|im_end|>{% endfor %}";
+        let tokens = ["<|im_start|>", "<|im_end|>"].map(String::from);
+        let markup = markup_of(LONG, &tokens);
+        let (messages, tools) = conversation(
+            json!([{ "role": "assistant", "content": "", "tool_calls": [
+                { "id": "im-000001", "type": "function", "function": {
+                    "name": "now", "arguments": "{\"x\": \"a <\"}",
+                } },
+            ] }]),
+            json!([]),
         );
-        assert!(plain.contains("\"AVAILABLE\""), "{plain}");
-        let refused = prompt.expect_err("the template refuses the marked id");
+        let prompt = render(messages, tools, &markup, |messages, tools| {
+            rendered(LONG, messages, tools)
+        });
+        let plain = "<|im_start|>im-000001<|a <<|im_end|>".to_string();
+        assert_eq!(prompt, Ok(Prompt::from(plain)));
+    }
+
+    /// A template that refuses a text with a mark in it, and writes the text into a token.
+    #[test]
+    fn a_text_a_template_refuses_marked_is_still_no_token() {
+        const LONG: &str = "{% for m in messages %}{% if m.content | length != 9 %}{{ raise_exception('It must have length 9!') }}{% endif %}<|im_start|><{{ m.content }}><|im_end|>{% endfor %}";
+        let tokens = ["<|im_start|>", "<|im_end|>", "<tool_call>"].map(String::from);
+        let markup = markup_of(LONG, &tokens);
+        let read = |text: &str| {
+            let messages = vec![message(&("user", json!(text)))];
+            render(messages, Vec::new(), &markup, |messages, tools| {
+                rendered(LONG, messages, tools)
+            })
+        };
+        let plain = |text: &str| Prompt::from(format!("<|im_start|><{text}><|im_end|>"));
+        assert_eq!(read("call-0001"), Ok(plain("call-0001")));
+        let refused = read("tool_call").expect_err("the message writes the token");
         for part in [
             "could be a part of a special token",
             LOOK_FOR_PART,
