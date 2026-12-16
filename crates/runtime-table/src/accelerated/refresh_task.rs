@@ -263,7 +263,7 @@ pub struct RefreshTaskBuilder {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag that `AcceleratedTable::scan` checks to decide whether the
@@ -306,7 +306,7 @@ impl RefreshTaskBuilder {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -650,7 +650,7 @@ pub struct RefreshTask {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag set to `true` just before status transitions to `Ready`.
@@ -796,7 +796,7 @@ impl RefreshTask {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> RefreshTaskBuilder {
         RefreshTaskBuilder::new(
             runtime_status,
@@ -4686,7 +4686,6 @@ mod tests {
     use spice_table::IndexLayer;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::Mutex;
     use util::fibonacci_backoff::FibonacciBackoffBuilder;
     use util::{RetryError, retry};
 
@@ -5363,7 +5362,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5462,7 +5461,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5503,7 +5502,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5862,7 +5861,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5926,7 +5925,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_data_update_publisher(Some(DataUpdatePublisher::new(
             broadcaster.clone(),
@@ -6091,7 +6090,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_data_update_publisher(Some(DataUpdatePublisher::new(
             broadcaster.clone(),
@@ -6193,7 +6192,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         task.run(refresh).await.expect("the refresh runs");
@@ -6829,7 +6828,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6948,7 +6947,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7338,7 +7337,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7419,7 +7418,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -7493,7 +7492,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         let refresh = Refresh::new(RefreshMode::Append)
@@ -7575,7 +7574,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7683,7 +7682,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7769,7 +7768,7 @@ mod tests {
             None,
             Arc::new(accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7846,7 +7845,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
