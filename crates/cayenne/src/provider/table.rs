@@ -1987,7 +1987,9 @@ pub(crate) const SEQ_RESERVE_BLOCK: i64 = 1024;
 /// The refill durably bumps `persisted_hi` (an fsynced `UPDATE … RETURNING`)
 /// BEFORE advancing `next` past the newly reserved range, so a crash/restart
 /// reseeds from a DB high-water that is `>=` every value ever handed out and
-/// therefore never reissues one. See `reserve_sequences_local`.
+/// therefore never reissues one. See `reserve_sequences_local`. A follow of
+/// the dataset head also moves both past the catalog's sequence
+/// ([`Self::skip_past`]).
 pub(crate) struct SeqAllocator {
     /// Next sequence number to hand out.
     next: i64,
@@ -1999,9 +2001,8 @@ pub(crate) struct SeqAllocator {
 }
 
 impl SeqAllocator {
-    /// Hand out only sequences above `sequence`, a value durable in the
-    /// catalog, as opening the table there does. The rest of the current block
-    /// is never handed out, so the next reservation refills.
+    /// Hand out only sequences above `sequence`, the catalog's sequence for
+    /// the table, as opening the table there does.
     fn skip_past(&mut self, sequence: i64) {
         self.persisted_hi = self.persisted_hi.max(sequence);
         self.next = self.next.max(sequence.saturating_add(1));
