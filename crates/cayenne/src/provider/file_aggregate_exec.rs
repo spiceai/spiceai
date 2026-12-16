@@ -155,9 +155,10 @@ pub(crate) struct CayenneFileAggregateExec {
     /// under; `None` when the plan can no longer be keyed (a rewrite replaced
     /// its child), so every run executes the aggregate directly.
     admission: Option<Admission>,
-    /// Whether this execution consults the cache, decided once by the first
-    /// partition to start, without waiting on anything.
-    consult: Arc<OnceLock<bool>>,
+    /// The shape key this execution's files are cached under when it consults
+    /// the cache, decided once by the first partition to start, without
+    /// waiting on anything.
+    consult: Arc<OnceLock<Option<Arc<ShapeKey>>>>,
     /// How a consulting execution runs, decided by the first partition to
     /// start.
     run: Arc<OnceCell<Run>>,
@@ -195,8 +196,9 @@ impl Admission {
         })
     }
 
-    /// Whether this run consults the cache (see [`FileAggregateCache::consult`]).
-    fn consult(&self) -> bool {
+    /// The key this run's files are cached under when it consults the cache
+    /// (see [`FileAggregateCache::consult`]).
+    fn consult(&self) -> Option<Arc<ShapeKey>> {
         self.cache.consult(&self.shape, &self.ranges, |unprovable| {
             vortex_scan(&self.scan).is_some_and(|(config, _)| {
                 config
@@ -316,14 +318,10 @@ impl ExecutionPlan for CayenneFileAggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let consult = *self
-            .consult
-            .get_or_init(|| self.admission.as_ref().is_some_and(Admission::consult));
         let Some(shape) = self
-            .admission
-            .as_ref()
-            .filter(|_| consult)
-            .map(|admission| Arc::clone(&admission.shape))
+            .consult
+            .get_or_init(|| self.admission.as_ref().and_then(Admission::consult))
+            .clone()
         else {
             return self.input.execute(partition, context);
         };

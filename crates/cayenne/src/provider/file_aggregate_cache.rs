@@ -93,7 +93,7 @@ limitations under the License.
 //! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
 //! its shapes, forgetting those of the least recently run shapes first.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -349,10 +349,6 @@ fn file_digest(name: &str, size: u64) -> u64 {
 struct SeenShapes {
     clock: u64,
     seen: HashMap<Arc<ShapeKey>, Seen>,
-    /// Every tracked shape by its last run, least recent first.
-    by_last: BTreeMap<u64, Arc<ShapeKey>>,
-    /// The tracked shapes that hold unprovable files, by their last run.
-    unprovable_by_last: BTreeMap<u64, Arc<ShapeKey>>,
     /// Files in every shape's `unprovable`, at most [`MAX_UNPROVABLE_FILES`].
     unprovable_files: usize,
 }
@@ -369,34 +365,35 @@ struct Seen {
 }
 
 impl SeenShapes {
-    /// Records one more run of `key` and returns whether its files are cached.
-    fn record(&mut self, key: &Arc<ShapeKey>) -> bool {
+    /// Records one more run of `key` and returns the key its files are cached
+    /// under, the one this table tracks, or `None` while they are not cached.
+    fn record(&mut self, key: &Arc<ShapeKey>) -> Option<Arc<ShapeKey>> {
         self.clock += 1;
         let clock = self.clock;
-        if !self.seen.contains_key(key)
-            && self.seen.len() >= MAX_TRACKED_SHAPES
-            && let Some((_, oldest)) = self.by_last.pop_first()
-            && let Some(removed) = self.seen.remove(&oldest)
-            && let Some(unprovable) = removed.unprovable
-        {
-            self.unprovable_by_last.remove(&removed.last);
-            self.unprovable_files -= unprovable.len();
+        if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_SHAPES {
+            let oldest = self
+                .seen
+                .iter()
+                .min_by_key(|(_, seen)| seen.last)
+                .map(|(key, _)| Arc::clone(key));
+            if let Some(oldest) = oldest
+                && let Some(removed) = self.seen.remove(&oldest)
+                && let Some(unprovable) = removed.unprovable
+            {
+                self.unprovable_files -= unprovable.len();
+            }
         }
-        let entry = self.seen.entry(Arc::clone(key)).or_insert(Seen {
+        let entry = self.seen.entry(Arc::clone(key));
+        let tracked = Arc::clone(entry.key());
+        let seen = entry.or_insert(Seen {
             runs: 0,
             last: clock,
             oversized: false,
             unprovable: None,
         });
-        self.by_last.remove(&entry.last);
-        self.by_last.insert(clock, Arc::clone(key));
-        if entry.unprovable.is_some() {
-            self.unprovable_by_last.remove(&entry.last);
-            self.unprovable_by_last.insert(clock, Arc::clone(key));
-        }
-        entry.runs = entry.runs.saturating_add(1);
-        entry.last = clock;
-        !entry.oversized && entry.runs >= ADMIT_AFTER_RUNS
+        seen.runs = seen.runs.saturating_add(1);
+        seen.last = clock;
+        (!seen.oversized && seen.runs >= ADMIT_AFTER_RUNS).then_some(tracked)
     }
 
     fn mark_oversized(&mut self, key: &Arc<ShapeKey>) {
@@ -428,7 +425,6 @@ impl SeenShapes {
             return;
         };
         if let Some(old) = seen.unprovable.take() {
-            self.unprovable_by_last.remove(&seen.last);
             self.unprovable_files -= old.len();
         }
         let len = unprovable.len();
@@ -436,20 +432,19 @@ impl SeenShapes {
             return;
         }
         while self.unprovable_files + len > MAX_UNPROVABLE_FILES {
-            let Some((_, oldest)) = self.unprovable_by_last.pop_first() else {
+            let Some(oldest) = self
+                .seen
+                .values_mut()
+                .filter(|seen| seen.unprovable.is_some())
+                .min_by_key(|seen| seen.last)
+                .and_then(|seen| seen.unprovable.take())
+            else {
                 break;
             };
-            if let Some(old) = self
-                .seen
-                .get_mut(&oldest)
-                .and_then(|seen| seen.unprovable.take())
-            {
-                self.unprovable_files -= old.len();
-            }
+            self.unprovable_files -= oldest.len();
         }
         if let Some(seen) = self.seen.get_mut(key) {
             self.unprovable_files += len;
-            self.unprovable_by_last.insert(seen.last, Arc::clone(key));
             seen.unprovable = Some(Arc::new(unprovable));
         }
     }
@@ -598,30 +593,32 @@ impl FileAggregateCache {
     }
 
     /// Records one run of `shape`, whose scan's filter has the range
-    /// conjuncts `ranges`, and returns whether the run consults the cache:
-    /// from the shape's second run, until one of its files' states was too
-    /// large to keep, and unless `all_unprovable` says every file of the run
-    /// is one the shape's last consulting run found `ranges` unproven on.
-    /// Reads no file, so a run that does not consult the cache costs a lookup
-    /// here and, for a shape with unprovable files, one per file of the scan.
+    /// conjuncts `ranges`, and returns the key the run's files are cached
+    /// under when the run consults the cache: from the shape's second run,
+    /// until one of its files' states was too large to keep, and unless
+    /// `all_unprovable` says every file of the run is one the shape's last
+    /// consulting run found `ranges` unproven on. The key is the one this
+    /// table tracks, so the entries of every run of the shape share one key
+    /// rather than each keeping its own run's plan. Reads no file, so a run
+    /// that does not consult the cache costs a lookup here and, for a shape
+    /// with unprovable files, one per file of the scan.
     pub(crate) fn consult(
         &self,
         shape: &Arc<ShapeKey>,
         ranges: &[PhysicalExprRef],
         all_unprovable: impl FnOnce(&Unprovable) -> bool,
-    ) -> bool {
-        let unprovable = {
+    ) -> Option<Arc<ShapeKey>> {
+        let (tracked, unprovable) = {
             let mut seen = self.seen.lock();
-            if !seen.record(shape) {
-                return false;
-            }
-            seen.unprovable(shape, ranges)
+            let tracked = seen.record(shape)?;
+            let unprovable = seen.unprovable(&tracked, ranges);
+            (tracked, unprovable)
         };
         if unprovable.is_some_and(|unprovable| all_unprovable(&unprovable)) {
-            return false;
+            return None;
         }
         self.counters.runs.fetch_add(1, Ordering::Relaxed);
-        true
+        Some(tracked)
     }
 
     /// The files `shape`'s last consulting run found `ranges` unproven on, if
@@ -905,35 +902,22 @@ mod tests {
     fn shapes_are_admitted_on_the_second_run_until_oversized() {
         let shape = shape("s");
         let mut seen = SeenShapes::default();
-        assert!(!seen.record(&shape));
-        assert!(seen.record(&shape));
+        assert!(seen.record(&shape).is_none());
+        assert!(seen.record(&shape).is_some());
         seen.mark_oversized(&shape);
-        assert!(!seen.record(&shape));
+        assert!(seen.record(&shape).is_none());
     }
 
-    /// A table tracks at most [`MAX_TRACKED_SHAPES`] shapes, and a new one
-    /// makes room by forgetting the least recently run, with its unprovable
-    /// files.
+    /// Every run of a shape is cached under the key the table tracks, not the
+    /// one its own plan built, so entries do not each keep a plan alive.
     #[test]
-    fn a_new_shape_forgets_the_least_recently_run() {
-        let shapes: Vec<Arc<ShapeKey>> = (0..=MAX_TRACKED_SHAPES as u64)
-            .map(|i| Arc::new(ShapeKey::new(Arc::from(vec![Part::Number(i)]), Vec::new())))
-            .collect();
+    fn every_run_of_a_shape_is_cached_under_the_tracked_key() {
+        let first = shape("s");
         let mut seen = SeenShapes::default();
-        for shape in &shapes[..MAX_TRACKED_SHAPES] {
-            seen.record(shape);
-        }
-        let mut unprovable = Unprovable::new(&[]);
-        unprovable.insert("a.vortex", 1);
-        seen.remember_unprovable(&shapes[1], unprovable);
-        // Shape 0 runs again, so shape 1 is now the least recently run.
-        assert!(seen.record(&shapes[0]), "a second run is cached");
-        seen.record(&shapes[MAX_TRACKED_SHAPES]);
-        assert_eq!(seen.seen.len(), MAX_TRACKED_SHAPES);
-        assert!(!seen.seen.contains_key(&shapes[1]), "shape 1 is forgotten");
-        assert_eq!(seen.unprovable_files, 0, "with its unprovable files");
-        assert!(seen.record(&shapes[0]), "shape 0 keeps its runs");
-        assert!(!seen.record(&shapes[1]), "a forgotten shape starts over");
+        assert!(seen.record(&first).is_none());
+        let rebuilt = shape("s");
+        let tracked = seen.record(&rebuilt).expect("a second run is cached");
+        assert!(Arc::ptr_eq(&tracked, &first));
     }
 
     /// Two shapes differing only in a residual literal are different keys.

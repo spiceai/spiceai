@@ -149,6 +149,11 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
                 keys.remove(key);
                 if keys.is_empty() {
                     files.remove(key.file());
+                    // A table that once held many files would otherwise keep
+                    // that index's capacity for as long as it holds one.
+                    if files.capacity() > 4 * files.len().max(16) {
+                        files.shrink_to(2 * files.len());
+                    }
                 }
             }
             if files.is_empty() {
@@ -289,6 +294,20 @@ mod tests {
             "an entry larger than the budget is not kept"
         );
         assert_eq!(store.bytes(), 300);
+    }
+
+    /// A table's file index gives its capacity back as its files go, so a
+    /// table whose entries once covered many files does not keep that index.
+    #[test]
+    fn a_table_file_index_shrinks_as_its_files_go() {
+        let mut store = Store::new(usize::MAX);
+        for file in 0..10_000 {
+            assert!(store.insert(key(1, &file.to_string(), 0), file, 1));
+        }
+        for file in 1..10_000 {
+            store.remove(&key(1, &file.to_string(), 0));
+        }
+        assert!(store.files[&1].capacity() < 64);
     }
 
     #[test]

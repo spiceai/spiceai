@@ -1128,13 +1128,14 @@ fn install_segment_cache(configured_mb: Option<usize>, cayenne_configured: bool)
 }
 
 /// Bytes the process-wide Cayenne scan caches (predicate positions and per-file
-/// aggregate states) may hold together: 1/40 of `total_memory`, clamped to
-/// [128 MiB, 2 GiB]. The floor is the 64 MiB each cache held before the runtime
-/// sized them; the ceiling is the segment cache's. Like the segment cache, the
-/// budget is counted in `estimate_cayenne_reservation_bytes`.
+/// aggregate states) may hold together: 1/40 of `total_memory` (1.2 GiB on a
+/// 48 GiB host), clamped to [192 MiB, 2 GiB]. At the floor the per-file
+/// aggregate cache, which takes a third, still holds 64 MiB; the ceiling is the
+/// segment cache's. Like the segment cache, the budget is counted in
+/// `estimate_cayenne_reservation_bytes`.
 fn scan_cache_budget_bytes(total_memory: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
-    const FLOOR_MIB: u64 = 128;
+    const FLOOR_MIB: u64 = 192;
     const CEIL_MIB: u64 = 2048;
     const HOST_FRACTION: u64 = 40;
 
@@ -1559,6 +1560,9 @@ pub(crate) fn cayenne_write_profile(
 ///   per-acceleration fold, at whatever capacity was installed — so adding a table
 ///   divides that pool rather than reserving another cache. Its presence in this
 ///   estimate is gated on the pod having something to read through it at all.
+/// * The **scan caches** (predicate positions and per-file aggregate states) are
+///   process-wide too, and counted once beside the segment cache at
+///   [`scan_cache_budget_bytes`], under the same gate.
 /// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
 ///   table on the in-memory CDC tier (the small-write profile) populates, so they
 ///   are counted only for those.
@@ -2090,13 +2094,13 @@ mod test {
         );
     }
 
-    /// Small hosts keep the 128 MiB the two scan caches held before the runtime
-    /// sized them, and large hosts stop at the segment cache's 2 GiB ceiling.
+    /// Small hosts hold 192 MiB of scan caches, 64 MiB of it per-file aggregate
+    /// states, and large hosts stop at the segment cache's 2 GiB ceiling.
     #[test]
     fn scan_cache_budget_is_clamped() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        assert_eq!(scan_cache_budget_bytes(2 * GIB), 128 * MIB);
+        assert_eq!(scan_cache_budget_bytes(2 * GIB), 192 * MIB);
         assert_eq!(scan_cache_budget_bytes(48 * GIB), 48 * GIB / 40 / MIB * MIB);
         assert_eq!(scan_cache_budget_bytes(1024 * GIB), 2 * GIB);
     }

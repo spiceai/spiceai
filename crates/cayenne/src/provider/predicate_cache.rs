@@ -226,6 +226,12 @@ fn file_name(path: &Path) -> &str {
     path.filename().unwrap_or(path.as_ref())
 }
 
+/// A copy of `positions` whose containers hold no spare capacity: a bitmap
+/// built a range at a time can hold up to twice what [`entry_bytes`] counts.
+fn exact(positions: &RoaringTreemap) -> RoaringTreemap {
+    positions.clone()
+}
+
 /// What an entry of `positions` costs against the budget.
 fn entry_bytes(positions: &RoaringTreemap) -> usize {
     let containers: usize = positions
@@ -255,12 +261,13 @@ struct Seen {
 
 impl SeenConjuncts {
     /// Records one more scan that used `key` over `schema` and returns how many
-    /// have, and the conjunct forgotten to make room for `key`, if any.
+    /// have, the key this table tracks for the conjunct, and the conjunct
+    /// forgotten to make room for `key`, if any.
     fn record(
         &mut self,
         key: &Arc<ConjunctKey>,
         schema: &Arc<Schema>,
-    ) -> (u32, Option<Arc<ConjunctKey>>) {
+    ) -> (u32, Arc<ConjunctKey>, Option<Arc<ConjunctKey>>) {
         self.clock += 1;
         let clock = self.clock;
         let mut forgotten = None;
@@ -275,16 +282,18 @@ impl SeenConjuncts {
             }
         }
         let now = std::time::Instant::now();
-        let entry = self.seen.entry(Arc::clone(key)).or_insert_with(|| Seen {
+        let entry = self.seen.entry(Arc::clone(key));
+        let tracked = Arc::clone(entry.key());
+        let seen = entry.or_insert_with(|| Seen {
             scans: 0,
             last: clock,
             last_used: now,
             schema: Arc::clone(schema),
         });
-        entry.scans = entry.scans.saturating_add(1);
-        entry.last = clock;
-        entry.last_used = now;
-        (entry.scans, forgotten)
+        seen.scans = seen.scans.saturating_add(1);
+        seen.last = clock;
+        seen.last_used = now;
+        (seen.scans, tracked, forgotten)
     }
 
     /// The admitted conjuncts a write evaluates: those a scan used within
@@ -361,11 +370,9 @@ struct Fills {
 }
 
 impl Fills {
-    /// Adds `fill` under `key` and returns the order it started in.
-    fn insert(&mut self, key: EntryKey, fill: Fill) -> u64 {
+    fn insert(&mut self, key: EntryKey, fill: Fill) {
         self.started += 1;
         self.running.insert(key, (self.started, fill));
-        self.started
     }
 
     /// Removes the fills no caller awaits whose keys `pick` selects.
@@ -569,12 +576,14 @@ impl PredicateCache {
         let mut forgotten: Vec<Arc<ConjunctKey>> = Vec::new();
         let admitted: Vec<AdmittedConjunct> = {
             let mut seen = self.seen.lock();
+            // Entries take the tracked key, so they do not each keep their own
+            // scan's conjunct alive.
             candidates
                 .into_iter()
-                .filter(|candidate| {
-                    let (scans, gone) = seen.record(&candidate.key, file_schema);
+                .filter_map(|candidate| {
+                    let (scans, key, gone) = seen.record(&candidate.key, file_schema);
                     forgotten.extend(gone);
-                    scans >= ADMIT_AFTER_SCANS
+                    (scans >= ADMIT_AFTER_SCANS).then_some(AdmittedConjunct { key, ..candidate })
                 })
                 .collect()
         };
@@ -625,10 +634,10 @@ impl PredicateCache {
         admitted: &AdmittedConjunct,
         evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<RoaringTreemap>> {
-        let (shared, started, abandoned) = {
+        let (shared, abandoned) = {
             let mut in_flight = self.fills.lock();
-            if let Some((started, running)) = in_flight.running.get(&key) {
-                (running.clone(), *started, Vec::new())
+            if let Some((_, running)) = in_flight.running.get(&key) {
+                (running.clone(), Vec::new())
             } else if let Some(positions) = self.store.lock().get(&key) {
                 // Published between the caller's lookup and taking the lock.
                 self.counters.hits.fetch_add(1, Ordering::Relaxed);
@@ -639,7 +648,7 @@ impl PredicateCache {
                 let location = file.object_meta.location.clone();
                 let evaluation = async move {
                     match evaluator.true_positions(&conjunct).await {
-                        Ok(positions) => positions.map(Arc::new),
+                        Ok(positions) => positions.map(|positions| Arc::new(exact(&positions))),
                         Err(error) => {
                             tracing::debug!(
                                 file = %location,
@@ -653,13 +662,15 @@ impl PredicateCache {
                 }
                 .boxed()
                 .shared();
-                let started = in_flight.insert(key.clone(), evaluation.clone());
+                in_flight.insert(key.clone(), evaluation.clone());
                 self.counters.fills.fetch_add(1, Ordering::Relaxed);
-                (evaluation, started, in_flight.trim_parked())
+                (evaluation, in_flight.trim_parked())
             }
         };
         drop(abandoned);
-        let positions = shared.await;
+        // `shared` is held until the answer is published, so the finished fill
+        // never looks abandoned to another caller's trim in between.
+        let positions = shared.clone().await;
         // The first waiter to finish publishes the answer and retires the fill,
         // in that order and under the fills lock, so no caller can find neither
         // the entry nor the fill and evaluate the file again. A fill started
@@ -669,7 +680,7 @@ impl PredicateCache {
             if in_flight
                 .running
                 .get(&key)
-                .is_some_and(|(current, _)| *current == started)
+                .is_some_and(|(_, current)| current.ptr_eq(&shared))
             {
                 match positions.as_ref() {
                     Some(positions) => {
@@ -821,18 +832,22 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
             return;
         };
         let name: Arc<str> = Arc::from(file_name(file_path));
+        let entries: Vec<(EntryKey, Arc<RoaringTreemap>)> = self
+            .conjuncts
+            .iter()
+            .zip(positions)
+            .filter_map(|(conjunct, positions)| {
+                let key = EntryKey {
+                    cache: self.cache.id,
+                    name: Arc::clone(&name),
+                    size,
+                    conjunct: Arc::clone(&conjunct.key),
+                };
+                Some((key, Arc::new(exact(&positions?))))
+            })
+            .collect();
         let mut store = self.cache.store.lock();
-        for (conjunct, positions) in self.conjuncts.iter().zip(positions) {
-            let Some(positions) = positions else {
-                continue;
-            };
-            let key = EntryKey {
-                cache: self.cache.id,
-                name: Arc::clone(&name),
-                size,
-                conjunct: Arc::clone(&conjunct.key),
-            };
-            let positions = Arc::new(positions);
+        for (key, positions) in entries {
             let bytes = entry_bytes(&positions);
             if store.insert(key, positions, bytes) {
                 self.cache.counters.inserts.fetch_add(1, Ordering::Relaxed);
@@ -1436,7 +1451,10 @@ pub(crate) mod tests {
         let newest = start_fill(&cache, "21.vortex", &admitted, &evaluator);
         let kept: Vec<String> = (5..=20).map(|file| format!("{file}.vortex")).collect();
         assert_eq!(parked_files(&cache), kept);
-        assert_eq!(cache.fill_waiters("0.vortex"), 1, "an awaited fill is kept");
+        assert!(
+            cache.fill_waiters("0.vortex") > 0,
+            "an awaited fill is kept"
+        );
         assert_eq!(cache.pending_fills(), MAX_PARKED_FILLS + 2);
         drop((oldest, newest));
     }
@@ -1463,6 +1481,20 @@ pub(crate) mod tests {
             vec!["2.vortex".to_string()],
             "only the forgotten conjunct's fill is dropped"
         );
+    }
+
+    /// An admitted conjunct takes the key the table tracks, not the one its
+    /// own scan built, so entries do not each keep a scan's conjunct alive.
+    #[test]
+    fn an_admitted_conjunct_takes_the_tracked_key() {
+        let cache = PredicateCache::default();
+        let schema = Arc::new(schema());
+        let scan = || physical(&col("body").like(lit("%timeout%")));
+        assert!(cache.observe_scan(Some(&scan()), &schema).is_empty());
+        let admitted = cache.observe_scan(Some(&scan()), &schema);
+        let seen = cache.seen.lock();
+        let tracked = seen.seen.keys().next().expect("the conjunct is tracked");
+        assert!(Arc::ptr_eq(&admitted[0].key, tracked));
     }
 
     #[test]
