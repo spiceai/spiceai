@@ -1028,6 +1028,8 @@ impl CayenneDeletionSink {
             Vec::new()
         };
         let delete_files = prepared.delete_files().to_vec();
+        let delete_file_paths: Vec<String> =
+            delete_files.iter().map(|file| file.path.clone()).collect();
         prepared.catalog_commit_started(
             &self.catalog,
             &self.table_metadata.table_id,
@@ -1049,15 +1051,69 @@ impl CayenneDeletionSink {
                 )
                 .await
         };
-        if committed.is_err() {
+        // A read-back that fails returns with the commit still in flight, so
+        // dropping `prepared` keeps its files and marks the table to reload.
+        if let Err(error) = committed
+            && !self
+                .delete_commit_landed(&delete_file_paths, &error)
+                .await?
+        {
             prepared.catalog_commit_returned_error();
+            return Err(error.into());
         }
-        committed?;
         prepared.mark_catalog_committed();
         let deleted = prepared.deleted_count();
         prepared.publish()?;
         self.remove_replaced_deletion_vector_files(replaced);
         Ok(deleted)
+    }
+
+    /// Whether the delete-file rows naming `delete_file_paths` landed although their
+    /// commit reported `error`. A commit to a table in the object-native location
+    /// may land with its response lost; the table then reads its state back in
+    /// the background, and this waits for that and reads the rows, as a failed
+    /// write does ([`crate::provider::append_commit::resolve_failed_commit`]).
+    /// A commit elsewhere that reported an error did not land.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IncompleteWrite`] when the rows cannot be read back.
+    pub(crate) async fn delete_commit_landed(
+        &self,
+        delete_file_paths: &[String],
+        error: &crate::catalog::CatalogError,
+    ) -> crate::provider::Result<bool> {
+        if !crate::metastore_layout::is_object_native_data_path(&self.table_metadata.path) {
+            return Ok(false);
+        }
+        let table = self.table_metadata.table_name.as_str();
+        let table_id = self.table_metadata.table_id.as_str();
+        match crate::provider::append_commit::once_readable(|| {
+            self.catalog.get_table_delete_files(table_id)
+        })
+        .await
+        {
+            Ok(rows) => {
+                // The catalog assigns a row its id when it commits it, so the
+                // rows are matched by the files they name.
+                let landed = delete_file_paths
+                    .iter()
+                    .all(|path| rows.iter().any(|row| &row.path == path));
+                if landed {
+                    tracing::warn!(
+                        "Dataset '{table}': the metastore reported that a delete failed to commit, but it did commit, so it is published. Cause: {error}"
+                    );
+                }
+                Ok(landed)
+            }
+            Err(read_error) => Err(crate::provider::table::unresolved_commit_error(
+                table.to_string(),
+                "a delete",
+                error,
+                &read_error,
+                true,
+            )),
+        }
     }
 
     /// Write one deletion vector per data file in `row_ids`, holding the

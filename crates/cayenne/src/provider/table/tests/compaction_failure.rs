@@ -377,6 +377,64 @@ async fn retention_during_a_small_file_pass_leaves_the_next_pass_a_subset_rewrit
     assert_eq!(scan_sorted_ids(&reopened).await, rows, "after a reopen");
 }
 
+/// A recorded delete that names a file the table no longer holds hides no row,
+/// and the in-memory vectors lack it: a delete whose commit landed unseen, of a
+/// file a later pass rewrote. The small-file pass that retires the table's
+/// position deletes clears it with them and commits a subset rewrite, rather than
+/// abort on it pass after pass.
+#[tokio::test]
+async fn a_recorded_delete_of_a_file_the_table_no_longer_holds_leaves_the_pass_a_subset_rewrite() {
+    const NAME: &str = "recorded_delete_of_a_gone_file";
+    let (provider, _temp_dir, _ctx) = five_files_and_a_delete(NAME).await;
+    provider
+        .catalog
+        .add_delete_file(crate::metadata::DeleteFile {
+            delete_file_id: uuid::Uuid::now_v7().to_string(),
+            table_id: provider.table_metadata.table_id.clone(),
+            source_data_file_path: Some("a-rewritten-file.vortex".to_string()),
+            path: "never-loaded.arrow".to_string(),
+            path_is_relative: true,
+            format: "arrow_ipc".to_string(),
+            delete_count: 1,
+            file_size_bytes: 0,
+            deletion_type: crate::metadata::DeletionType::PositionBased,
+            sequence_number: 0,
+            reinsert_sequence: None,
+        })
+        .await
+        .expect("record a delete of a file the table no longer holds");
+
+    assert!(
+        provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass runs"),
+        "the pass commits"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&provider.table_metadata.table_id)
+        .await
+        .expect("delete files listed");
+    assert!(
+        recorded.is_empty(),
+        "the commit clears it with the deletes it retires: {recorded:?}"
+    );
+    let rows: Vec<i64> = (10..400).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    let ctx = SessionContext::new();
+    let reopened =
+        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
+            .open(NAME)
+            .await
+            .expect("reopen the table from its catalog");
+    assert_eq!(scan_sorted_ids(&reopened).await, rows, "after a reopen");
+}
+
 /// The tiered pass whose subset rewrite fails returns the failure and leaves the
 /// table as it was.
 #[tokio::test]

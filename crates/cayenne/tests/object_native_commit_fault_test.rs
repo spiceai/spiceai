@@ -2887,6 +2887,123 @@ mod data_path {
         );
     }
 
+    /// Whether a head write's newest record adds delete files, as a delete's
+    /// commit does.
+    fn adds_delete_files(payload: &object_store::PutPayload) -> bool {
+        use prost::Message;
+        let head = object_store_occ::headlog::Head::decode(payload.as_ref().concat().as_slice())
+            .expect("a head");
+        head.window.last().is_some_and(|newest| {
+            record_actions(&newest.encoded).iter().any(|action| {
+                matches!(
+                    action.kind,
+                    Some(cayenne_metastore_actions::Kind::AddDeleteFiles(_))
+                )
+            })
+        })
+    }
+
+    async fn delete(
+        ctx: &SessionContext,
+        name: &str,
+        first: i64,
+        last: i64,
+    ) -> datafusion::error::Result<()> {
+        ctx.sql(&format!(
+            "DELETE FROM {name} WHERE id BETWEEN {first} AND {last}"
+        ))
+        .await?
+        .collect()
+        .await
+        .map(|_| ())
+    }
+
+    /// A delete of a table with no primary key whose commit has an unknown
+    /// outcome (landed or not) serves its durable outcome once the dataset reads
+    /// its state back: one that landed succeeds and hides its rows, one that did
+    /// not fails and hides none. The table's in-memory deletes then match its
+    /// catalog, so the small-file pass that retires them with a later delete
+    /// commits, and a restart serves the same rows.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_keyless_delete_whose_commit_has_an_unknown_outcome_serves_its_durable_outcome(
+        #[values(true, false)] landed: bool,
+    ) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let placed =
+            place_with_config(&store, &shared, "logs", true, None, false, compactable()).await;
+        // Held, so the five files stay small until the pass below.
+        let held = placed.table.hold_compaction().await;
+        for i in 0..5 {
+            insert(&placed.ctx, "logs", i * 100 + 1, (i + 1) * 100)
+                .await
+                .expect("append");
+        }
+        let fired = lose_a_commit(
+            &faults,
+            &dataset_head(&native, "logs"),
+            landed,
+            adds_delete_files,
+        );
+        let lost = {
+            let ctx = placed.ctx.clone();
+            tokio::spawn(async move { delete(&ctx, "logs", 1, 50).await })
+        };
+        eventually("the delete's commit loses its outcome", || async {
+            fired.load(std::sync::atomic::Ordering::SeqCst) || lost.is_finished()
+        })
+        .await;
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the delete commits to the dataset's head"
+        );
+        eventually("the dataset reads its state back", || async {
+            reading_back(native.as_ref(), "logs") || lost.is_finished()
+        })
+        .await;
+        faults.clear_rules();
+        let outcome = lost.await.expect("join the delete");
+        assert_eq!(
+            outcome.is_ok(),
+            landed,
+            "the delete reports its durable outcome: {outcome:?}"
+        );
+        let first_live = if landed { 51 } else { 1 };
+        eventually("the dataset takes a delete again", || async {
+            delete(&placed.ctx, "logs", 491, 500).await.is_ok()
+        })
+        .await;
+        let expected = 490 - (first_live - 1);
+        assert_eq!(count(&placed.ctx, "logs").await.expect("count"), expected);
+        drop(held);
+        // Retried while the writes' maintenance is in flight.
+        eventually("a small-file pass commits", || async {
+            placed
+                .table
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("the pass runs")
+        })
+        .await;
+        assert_eq!(
+            count(&placed.ctx, "logs").await.expect("count"),
+            expected,
+            "after the pass"
+        );
+        let data_url = placed.data_url.clone();
+        drop((placed, shared, native));
+        let reopened: Arc<dyn MetadataCatalog> = Arc::new(catalog(&store).await);
+        let placed = place(&store, &reopened, "logs", false, Some(data_url)).await;
+        assert_eq!(
+            count(&placed.ctx, "logs").await.expect("count"),
+            expected,
+            "after a restart"
+        );
+    }
+
     /// A transaction across datasets whose `Resolve` on one dataset fails with
     /// its outcome unknown: the dataset reopens its log in the background and
     /// resolves the transaction there from its decision, as an open does, so it

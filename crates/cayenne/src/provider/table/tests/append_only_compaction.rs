@@ -274,9 +274,9 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_retries_as_a_subset() {
 }
 
 /// The subset rewrite that retires a PK-less table's position deletes clears every
-/// delete-file row the catalog holds, so it commits only when each names a file it
-/// rewrote. A row naming a file outside the pick aborts it and keeps the row; the
-/// next pass picks again.
+/// delete-file row the catalog holds, so it refuses a row the in-memory vectors lack
+/// that names a file it keeps: clearing it would drop a delete the scan did not
+/// apply. It aborts and keeps the row. A pass whose pick takes in that file commits.
 #[tokio::test]
 async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick() {
     const NAME: &str = "pk_less_subset_unread_delete";
@@ -303,12 +303,28 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
     datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .expect("filtered delete executed");
+
+    let listed = list_current(&provider).await;
+    let named: std::collections::HashSet<String> = provider
+        .pk_deletion_strategy()
+        .position_cache()
+        .load()
+        .keys()
+        .map(|location| file_name_of(location).to_string())
+        .collect();
+    let kept = listed
+        .files
+        .iter()
+        .position(|(path, _)| !named.contains(file_name_of(path)))
+        .expect("fixture: a file no delete names");
+    let mut others = listed.files.clone();
+    let (kept_path, _) = others.remove(kept);
     provider
         .catalog
         .add_delete_file(crate::metadata::DeleteFile {
             delete_file_id: uuid::Uuid::now_v7().to_string(),
             table_id: provider.table_metadata.table_id.clone(),
-            source_data_file_path: Some("not-a-current-file.vortex".to_string()),
+            source_data_file_path: Some(file_name_of(&kept_path).to_string()),
             path: "never-loaded.arrow".to_string(),
             path_is_relative: true,
             format: "arrow_ipc".to_string(),
@@ -321,8 +337,11 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
         .await
         .expect("record a delete the cache lacks");
 
-    let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    assert!(
+        !candidate.paths.contains(&kept_path.as_str()),
+        "fixture: the pick keeps the file the recorded delete names"
+    );
     assert!(
         provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
         "fixture: the in-memory vectors all name picked files"
@@ -347,12 +366,22 @@ async fn pk_less_subset_rewrite_keeps_a_catalog_delete_of_a_file_it_did_not_pick
         .expect("delete files listed");
     assert!(
         rows.iter()
-            .any(|row| row.source_data_file_path.as_deref() == Some("not-a-current-file.vortex")),
+            .any(|row| row.source_data_file_path.as_deref() == Some(file_name_of(&kept_path))),
         "the unread delete stays recorded: {rows:?}"
     );
+
+    let whole = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
     assert!(
-        provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
-        "the next pass picks again, never the full rewrite"
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &whole,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "a pick that takes in the file commits"
     );
     assert_eq!(
         scan_sorted_ids(&provider).await,

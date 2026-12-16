@@ -767,6 +767,8 @@ impl DeletionSink for InlineAwareDeletionSink {
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
+            let delete_file_paths: Vec<String> =
+                delete_files.iter().map(|file| file.path.clone()).collect();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -794,12 +796,36 @@ impl DeletionSink for InlineAwareDeletionSink {
                 )
                 .await
             {
-                if let Some(prepared) = &mut prepared_file_delete {
-                    prepared.catalog_commit_returned_error();
+                // A commit that records deletion vectors may land with its
+                // response lost; outside a deferred scope, which only buffers it,
+                // it is read back.
+                let landed = if delete_file_paths.is_empty()
+                    || crate::catalog::commit_left_to_scope_owner()
+                {
+                    Ok(false)
+                } else {
+                    file_sink
+                        .delete_commit_landed(&delete_file_paths, &error)
+                        .await
+                };
+                match landed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(prepared) = &mut prepared_file_delete {
+                            prepared.catalog_commit_returned_error();
+                        }
+                        self.table
+                            .release_replaced_inlined_entries(&awaiting_publish);
+                        return Err(Box::new(error));
+                    }
+                    // The delete drops with its commit in flight, so its files are
+                    // kept and the table reloads.
+                    Err(read_error) => {
+                        self.table
+                            .release_replaced_inlined_entries(&awaiting_publish);
+                        return Err(Box::new(read_error));
+                    }
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
-                return Err(Box::new(error));
             }
             if let Some(prepared) = &mut prepared_file_delete {
                 prepared.mark_catalog_committed();

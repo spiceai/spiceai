@@ -29844,8 +29844,7 @@ impl CayenneTableProvider {
     /// picks: a primary-key table that records them, or holds any. A table with no
     /// primary key holds only position deletes scoped to a file, which a pick that
     /// takes in every file they name retires; a subset rewrite that loses to a delete
-    /// landing during its encode leaves the next pass to pick again, never to rewrite
-    /// the table whole.
+    /// landing during its encode leaves the next pass to pick again.
     fn subset_rewrite_closed_by_position_deletes(&self) -> bool {
         self.should_capture_positions()
             || (!self.pk_deletion_strategy.is_position_based()
@@ -30370,22 +30369,27 @@ impl CayenneTableProvider {
         // The vector rows the commit retires, read with writers held, so they are the
         // rows it clears; their files are removed once it lands.
         let retired_vectors = if retires_position_deletes {
+            let source_names: std::collections::HashSet<&str> =
+                read_files.iter().map(|path| file_name_of(path)).collect();
             match self
                 .catalog
                 .get_table_delete_files(&self.table_metadata.table_id)
                 .await
             {
                 // The commit clears every delete-file row the catalog holds, so each
-                // must be a position delete of a file this pass rewrote. Whether the
+                // must be a position delete of a file this pass rewrote, or of one the
+                // source snapshot no longer holds, which hides no row. Whether the
                 // scan applied a row's positions rests on the in-memory vectors
-                // holding every recorded vector, which a failed load does not leave
-                // (it fails the table's load); this check only refuses a row for a
-                // file the pass did not rewrite.
+                // holding every recorded vector: a failed load fails the table's load,
+                // and a delete that cannot learn whether its commit landed marks the
+                // table to reload. This check refuses only a row for a file the pass
+                // keeps.
                 Ok(rows)
                     if rows.iter().all(|row| {
-                        row.source_data_file_path
-                            .as_deref()
-                            .is_some_and(|source| picked_names.contains(file_name_of(source)))
+                        row.source_data_file_path.as_deref().is_some_and(|source| {
+                            let name = file_name_of(source);
+                            picked_names.contains(name) || !source_names.contains(name)
+                        })
                     }) =>
                 {
                     rows
@@ -30396,7 +30400,9 @@ impl CayenneTableProvider {
                         table = self.table_metadata.table_name.as_str(),
                         "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
                     );
-                    // The next pass picks again, taking in the file this delete names.
+                    // The pick takes in every file the in-memory vectors name, so only
+                    // a row they lack names a file it keeps; clearing that row would
+                    // drop a delete the scan did not apply.
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
                     return Ok(false);
