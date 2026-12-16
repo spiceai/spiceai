@@ -2429,6 +2429,448 @@ async fn lease_and_head_generation(
     (record.generation, head)
 }
 
+/// The writer lease object of the location's dataset registry.
+fn registry_lease() -> Path {
+    Path::from(crate::common::LOCATION_CATALOG)
+        .join("leases")
+        .join("writer.json")
+}
+
+/// regression test for #17336: in a rolling update that adds a dataset, the
+/// instance that writes the registry still runs the previous Spicepod and never
+/// loads the dataset. The new instance takes the registry over and creates the
+/// dataset itself, rather than wait for the old instance, which never creates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_instance_creates_a_dataset_the_registry_writer_does_not_load() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let b = Instance::start(&objects, "b", LEASE).await;
+    tokio::time::timeout(LEASE * 4, b.open_or_create())
+        .await
+        .expect("B loads the dataset within the wait")
+        .expect("B creates the dataset");
+    b.insert(1, 100)
+        .await
+        .expect("B writes the dataset it created");
+    assert_eq!(b.count_and_sum().await, expected(1..=100));
+    // A, which runs the previous Spicepod, does not load the dataset; an
+    // instance started next serves B's copy, which B writes.
+    let c = Instance::start(&objects, "c", LEASE).await;
+    c.open_table(&b.data_url).await;
+    assert_eq!(c.count_and_sum().await, expected(1..=100));
+    assert_eq!(c.named_writer().as_deref(), Some("b"));
+    drop(a);
+}
+
+/// Instances started together with one Spicepod: while the registry's writer
+/// keeps registering the Spicepod's datasets, an instance waiting for one of
+/// them does not ask for the registry, which would interrupt the writer's
+/// creates; it opens the copy the writer creates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_waits_without_asking_while_the_registry_writer_creates_datasets() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    let b = Arc::new(Instance::start(&objects, "b", LEASE).await);
+    // B finds the dataset missing and waits for it, following the registry,
+    // before A registers anything.
+    let before = registry_reads(&b);
+    let b_loads = tokio::spawn({
+        let b = Arc::clone(&b);
+        async move { b.open_or_create().await }
+    });
+    wait_for(LEASE / 4, "B follows the registry", || {
+        registry_reads(&b) > before
+    })
+    .await;
+    assert!(!b_loads.is_finished(), "B waits for the dataset");
+    // A creates other datasets first, one at a time, for longer than B waits
+    // before asking when the registry stays the same.
+    let a_loads = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move {
+            for n in 0..12 {
+                create_other(&a, &format!("filler_{n}"))
+                    .await
+                    .expect("A creates a dataset");
+                tokio::time::sleep(LEASE / 6).await;
+            }
+            a.open_or_create().await
+        }
+    });
+    tokio::time::timeout(LEASE * 20, b_loads)
+        .await
+        .expect("B loads the dataset")
+        .expect("B's task")
+        .expect("B opens the dataset");
+    tokio::time::timeout(LEASE * 20, a_loads)
+        .await
+        .expect("A loads its datasets")
+        .expect("A's task")
+        .expect("A creates the dataset");
+    let request = registry_lease()
+        .parts()
+        .collect::<Vec<_>>()
+        .split_last()
+        .map(|(_, folder)| Path::from_iter(folder.iter().cloned()).join("writer-request.json"))
+        .expect("the lease has a folder");
+    let asked: Vec<String> = b
+        .requests
+        .log()
+        .into_iter()
+        .filter(|applied| applied.op == Op::Put && applied.path == request)
+        .map(|applied| applied.path.to_string())
+        .collect();
+    assert_eq!(asked, Vec::<String>::new(), "B never asks for the registry");
+    assert_eq!(
+        b.native.dataset_log(TABLE),
+        a.native.dataset_log(TABLE),
+        "B serves the copy A created"
+    );
+}
+
+/// A create on the registry's writer that is still in flight when the
+/// registry moves to another instance, which registers the dataset, and back
+/// again, opens the copy the other instance registered: it never replaces that
+/// copy's folder in the registry with the one it created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_resumed_after_the_registry_moved_away_and_back_opens_the_registered_copy() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    // A's create stops at the creation of its new dataset log's head.
+    let datasets = a.native.datasets_prefix().to_string();
+    a.requests.arm(
+        Op::Create,
+        move |path| path.as_ref().starts_with(&datasets) && path.as_ref().ends_with("/head"),
+        Fault::Hold,
+    );
+    let a_create = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.open_or_create().await }
+    });
+    let held = tokio::time::timeout(Duration::from_secs(30), a.requests.wait_held(None))
+        .await
+        .expect("A's create reaches its log's head");
+    a.requests.clear_rules();
+
+    // B asks for the registry, creates the dataset in its own folder, writes
+    // it, and hands every lease back.
+    let b = Instance::start(&objects, "b", LEASE).await;
+    tokio::time::timeout(LEASE * 4, b.open_or_create())
+        .await
+        .expect("B loads the dataset within the wait")
+        .expect("B creates the dataset");
+    b.insert(1, 100).await.expect("B writes");
+    let b_log = b.native.dataset_log(TABLE).expect("B's log");
+    b.native.release_writer_leases().await;
+
+    // A writes the registry again before its create resumes.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let bytes = objects
+            .get(&registry_lease())
+            .await
+            .expect("registry lease")
+            .bytes()
+            .await
+            .expect("read lease");
+        let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease");
+        let registry_generation = object_store_occ::headlog::head_generation(
+            objects.as_ref(),
+            &Path::from(crate::common::LOCATION_CATALOG),
+        )
+        .await
+        .expect("read the registry head")
+        .expect("a registry head");
+        if record.holder_identity == "a" && record.generation == registry_generation {
+            break;
+        }
+        assert!(Instant::now() < deadline, "A takes the registry back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    a.requests
+        .deliver(held)
+        .await
+        .expect("A's log head is created");
+    a.requests.respond(held).expect("answer A's request");
+    tokio::time::timeout(Duration::from_secs(30), a_create)
+        .await
+        .expect("A's create finishes")
+        .expect("A's task")
+        .expect("A loads the dataset");
+    assert_eq!(a.native.dataset_log(TABLE), Some(b_log.clone()));
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+
+    // A later instance opens the copy B registered, with B's rows.
+    let c = Instance::start(&objects, "c", LEASE).await;
+    c.open_table(&b.data_url).await;
+    assert_eq!(c.native.dataset_log(TABLE), Some(b_log));
+    assert_eq!(c.count_and_sum().await, expected(1..=100));
+}
+
+/// How many reads of the registry's log `instance` has sent.
+fn registry_reads(instance: &Instance) -> usize {
+    instance
+        .requests
+        .log()
+        .into_iter()
+        .filter(|applied| {
+            matches!(applied.op, Op::Get | Op::GetConditional | Op::Head)
+                && applied
+                    .path
+                    .as_ref()
+                    .starts_with(crate::common::LOCATION_CATALOG)
+                && !applied.path.as_ref().contains("/leases/")
+        })
+        .count()
+}
+
+/// Create dataset `name`, other than the tests' dataset, on `instance`.
+async fn create_other(instance: &Instance, name: &str) -> Result<(), String> {
+    let url = crate::common::location_data_url(&instance.native, name);
+    instance
+        .builder(&url)
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig::default(),
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// A create on the registry's writer that is still in flight when the
+/// registry moves to another instance, which does not load the dataset, starts
+/// again: it asks for the registry back and creates the dataset in a new
+/// folder, since the log it created first keeps its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_fenced_by_a_registry_handoff_starts_again_in_a_new_folder() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    // A's create stops at the creation of its new dataset log's head.
+    let datasets = a.native.datasets_prefix().to_string();
+    a.requests.arm(
+        Op::Create,
+        move |path| path.as_ref().starts_with(&datasets) && path.as_ref().ends_with("/head"),
+        Fault::Hold,
+    );
+    let a_create = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.open_or_create().await }
+    });
+    let held = tokio::time::timeout(Duration::from_secs(30), a.requests.wait_held(None))
+        .await
+        .expect("A's create reaches its log's head");
+    a.requests.clear_rules();
+
+    // B, which loads another dataset, asks for the registry and creates that
+    // dataset; it keeps the registry.
+    let b = Instance::start(&objects, "b", LEASE).await;
+    tokio::time::timeout(LEASE * 4, create_other(&b, "other"))
+        .await
+        .expect("B loads its dataset within the wait")
+        .expect("B creates its dataset");
+
+    // A's create resumes while B writes the registry.
+    a.requests
+        .deliver(held)
+        .await
+        .expect("A's log head is created");
+    a.requests.respond(held).expect("answer A's request");
+    tokio::time::timeout(LEASE * 10, a_create)
+        .await
+        .expect("A's create finishes")
+        .expect("A's task")
+        .expect("A creates the dataset");
+    a.insert(1, 100).await.expect("A writes the dataset");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+
+    // A later instance opens the copy A registered, with A's rows.
+    let c = Instance::start(&objects, "c", LEASE).await;
+    c.open_or_create().await.expect("C opens the dataset");
+    assert_eq!(c.native.dataset_log(TABLE), a.native.dataset_log(TABLE));
+    assert_eq!(c.count_and_sum().await, expected(1..=100));
+}
+
+/// An instance waiting for a dataset the registry's writer does not load asks
+/// for the registry even while that writer keeps registering other datasets,
+/// and creates the dataset itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_asks_for_the_registry_while_its_writer_keeps_creating_other_datasets() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    let b = Instance::start(&objects, "b", LEASE).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Instant::now();
+    // A creates one dataset after another, and never B's.
+    let a_loads = tokio::spawn({
+        let a = Arc::clone(&a);
+        let stop = Arc::clone(&stop);
+        async move {
+            let mut created = Vec::new();
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // A create the handoff interrupts may fail; A goes on.
+                if create_other(&a, &format!("filler_{n}")).await.is_ok() {
+                    created.push(Instant::now());
+                }
+                n += 1;
+                tokio::time::sleep(LEASE / 30).await;
+            }
+            created
+        }
+    });
+    let loaded = tokio::time::timeout(LEASE * 16, b.open_or_create()).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let created = a_loads.await.expect("A's task");
+    // The registry kept gaining datasets, never pausing as long as B waits
+    // before asking, for as long as progress defers B's request.
+    let mut last = started;
+    for at in created
+        .iter()
+        .take_while(|at| at.duration_since(started) < LEASE * 4)
+    {
+        assert!(
+            at.duration_since(last) < LEASE / 3,
+            "A registers a dataset at least every {:?}: {:?} after the last",
+            LEASE / 3,
+            at.duration_since(last)
+        );
+        last = *at;
+    }
+    assert!(
+        last.duration_since(started) > LEASE * 11 / 3,
+        "A registers datasets for four lease durations: the last at {:?}",
+        last.duration_since(started)
+    );
+    loaded
+        .expect("B loads the dataset")
+        .expect("B creates the dataset");
+    b.insert(1, 100).await.expect("B writes the dataset");
+    assert_eq!(b.count_and_sum().await, expected(1..=100));
+}
+
+/// A create that fails to take its new log's own lease, while another dataset
+/// on its consumer keeps the consumer refused here, leaves that log unnamed
+/// and forgotten: no renewal writes the log's lease after the store recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_that_cannot_take_its_own_lease_is_forgotten() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&store, "a", units()).await;
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("A creates the copy");
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        a.catalog
+            .drop_table("orders")
+            .await
+            .expect("the drop of orders is not refused"),
+        "orders is dropped"
+    );
+
+    // The lease of any log created from now on cannot be read or written.
+    let datasets = a.catalog.datasets_prefix().to_string();
+    let existing = object_paths(&objects).await;
+    let new_lease = {
+        let datasets = datasets.clone();
+        let existing = existing.clone();
+        move |path: &Path| {
+            let path = path.as_ref();
+            path.starts_with(&datasets)
+                && path.ends_with("leases/writer.json")
+                && !existing.contains(path)
+        }
+    };
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        faults.fail_while(op, new_lease.clone());
+    }
+    a.load_defined("orders", defined_at("store", "db-b"))
+        .await
+        .expect_err("the create cannot take its log's lease");
+    faults.clear_rules();
+    let created: Vec<String> = object_paths(&objects)
+        .await
+        .difference(&existing)
+        .filter(|path| path.starts_with(&datasets) && path.ends_with("/head"))
+        .cloned()
+        .collect();
+    assert_eq!(created.len(), 1, "the create made one new log: {created:?}");
+    let abandoned = created[0]
+        .strip_prefix(&format!("{datasets}/"))
+        .and_then(|rest| rest.split('/').next())
+        .map(|folder| format!("{datasets}/{folder}/"))
+        .expect("the new log is in a dataset folder");
+
+    // The store recovers, and the refused dataset is replaced by one built
+    // from the new definition: the unit is written whole again.
+    assert!(
+        a.catalog
+            .drop_table("audit")
+            .await
+            .expect("the drop of audit is not refused"),
+        "audit is dropped"
+    );
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("store", "db-b"))
+            .await
+            .expect("A creates the copy again");
+    }
+    wait_for(LEASE * 4, "A writes both datasets again", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    // The unit renews its members for two lease periods; none of them is the
+    // log the failed create left.
+    tokio::time::sleep(LEASE * 2).await;
+    for path in object_paths(&objects)
+        .await
+        .into_iter()
+        .filter(|path| path.starts_with(&abandoned) && path.ends_with("leases/writer.json"))
+    {
+        let bytes = objects
+            .get(&Path::from(path.as_str()))
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record");
+        assert_eq!(record.lease_duration_ms, 0, "{path} is not held");
+    }
+}
+
+/// Every object path in `objects`.
+async fn object_paths(objects: &Arc<dyn ObjectStore>) -> std::collections::BTreeSet<String> {
+    objects
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list objects")
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect()
+}
+
 /// Two datasets that share a change source's consumer are one write unit:
 /// one instance writes both, and when it stops, another takes both over, at
 /// the generation its lease grants, never one of them alone. Loaded together,
