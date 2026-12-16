@@ -37,7 +37,8 @@ use super::{
 };
 use crate::component::dataset::DatasetSpec;
 use crate::otlp_datasets::{
-    OTLP_CONNECTOR, StoreAcceleration, otlp_store_columns, signal_of_from, unknown_signal_message,
+    LoadedStore, OTLP_CONNECTOR, StoreAcceleration, StoreKind, otlp_store_columns, signal_of_from,
+    unknown_signal_message,
 };
 
 /// Connector name for `from: otlp:<signal>`.
@@ -64,7 +65,7 @@ fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
     let projection = otlp_store_columns(
         signal,
         StoreAcceleration::of_dataset(spec.acceleration.as_ref()).as_ref(),
-        spec.columns.iter().map(|column| column.name.as_str()),
+        &spec.columns,
         spec.time_column.as_deref(),
     )?;
     let schema = signal.store_schema();
@@ -76,7 +77,12 @@ fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
         ),
         None => schema,
     };
-    Ok(SinkConnector::with_known_schema(schema))
+    Ok(
+        SinkConnector::with_known_schema(schema).storing(LoadedStore {
+            signal,
+            kind: StoreKind::Otlp,
+        }),
+    )
 }
 
 impl DataConnectorFactory for OtlpConnectorFactory {
@@ -148,6 +154,14 @@ mod tests {
             let connector = connector_for(&spec(&from, Some(cayenne()), &[])).expect("loads");
             assert!(connector.has_known_schema(), "{from}");
             assert_eq!(connector.schema(), signal.store_schema(), "{from}");
+            assert_eq!(
+                connector.stores(),
+                Some(LoadedStore {
+                    signal,
+                    kind: StoreKind::Otlp
+                }),
+                "{from}"
+            );
         }
     }
 
@@ -281,6 +295,21 @@ mod tests {
         assert_eq!(
             connector_for(&spec("otlp:logs", acceleration, &[])).err(),
             Some("OpenTelemetry logs arrive only by export, so `acceleration.refresh_sql` selects none of them. Remove it, and list the columns to keep in `columns:`. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+        );
+    }
+
+    /// A store writes the records exported to it as they arrive, so it computes no
+    /// embedding column, and every export would be refused.
+    #[test]
+    fn embeddings_on_a_column_fail() {
+        let mut spec = spec("otlp:logs", Some(cayenne()), &["timestamp", "body"]);
+        spec.columns[1].embeddings = vec![
+            serde_json::from_value(serde_json::json!({ "from": "potion" }))
+                .expect("an embedding column config"),
+        ];
+        assert_eq!(
+            connector_for(&spec).err(),
+            Some("OpenTelemetry logs datasets do not support `embeddings`, set on column 'body'. Remove it. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
         );
     }
 

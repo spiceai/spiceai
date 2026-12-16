@@ -8604,7 +8604,7 @@ fn append_grouping_of(provider: &Arc<dyn TableProvider>) -> Option<Arc<AppendGro
 /// `read` of the accelerated table `provider` wraps, or `None` when it wraps none.
 /// Unwraps what registration stacks around the accelerated table, as
 /// `DataFusion::get_accelerated_table_provider` does.
-fn accelerated_table_of<T>(
+pub(crate) fn accelerated_table_of<T>(
     provider: &Arc<dyn TableProvider>,
     read: impl FnOnce(&AcceleratedTable) -> T,
 ) -> Option<T> {

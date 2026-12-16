@@ -39,6 +39,7 @@ use opentelemetry::metrics::Counter;
 use runtime_acceleration::acceleration::RefreshMode;
 use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use spicepod::component::dataset::Dataset as SpicepodDataset;
+use spicepod::semantic::Column;
 use tonic::Status;
 use util::tracers::OnceTracer;
 use util::warn_once;
@@ -313,6 +314,33 @@ pub fn refresh_sql_message(signal: OtlpSignal) -> String {
     )
 }
 
+/// E5, for a `columns:` entry that sets `embeddings`: a store writes the records exported to
+/// it as they arrive, with no column computed from them, so its table could take none.
+#[must_use]
+pub fn embeddings_message(signal: OtlpSignal, column: &str) -> String {
+    format!(
+        "OpenTelemetry {} datasets do not support `embeddings`, set on column '{column}'. Remove it. See: {OTLP_DOCS}",
+        signal.name()
+    )
+}
+
+/// The OpenTelemetry signal a dataset's connector stores, as the dataset loaded
+/// ([`crate::dataconnector::sink::SinkConnector::storing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedStore {
+    pub signal: OtlpSignal,
+    pub kind: StoreKind,
+}
+
+/// The connector a signal's dataset is loaded with, which decides the columns it stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreKind {
+    /// `from: otlp:<signal>`, which keeps the columns its table holds.
+    Otlp,
+    /// `from: sink` with the deprecated `otlp_metrics: all`, which takes every column.
+    DeprecatedSink,
+}
+
 /// The acceleration settings that decide whether a dataset keeps the records exported to it.
 /// They are read alike from a spicepod dataset, to find a signal's stores, and from the
 /// dataset the connector loads, so the two cannot disagree.
@@ -467,17 +495,17 @@ fn unkept_key_column(
 
 /// The store columns a `from: otlp:<signal>` dataset keeps ([`store_projection`]), or why the
 /// connector refuses it: E6 for an acceleration other than Cayenne's, then
-/// [`keeps_exports_error`], E10 for `refresh_sql`, and E5 for its `columns:` and for a key
-/// column it does not keep. A refused dataset never loads until its configuration changes, so
+/// [`keeps_exports_error`], E10 for `refresh_sql`, and E5 for its `columns:` (one that sets
+/// `embeddings`, which a store does not compute) and for a key column it does not keep. A refused dataset never loads until its configuration changes, so
 /// [`store_targets`] leaves it out.
 ///
 /// # Errors
 ///
 /// The message of the first rule the dataset breaks.
-pub fn otlp_store_columns<'a>(
+pub fn otlp_store_columns(
     signal: OtlpSignal,
     acceleration: Option<&StoreAcceleration>,
-    columns: impl IntoIterator<Item = &'a str>,
+    columns: &[Column],
     time_column: Option<&str>,
 ) -> Result<Option<Vec<usize>>, String> {
     let Some(acceleration) =
@@ -491,7 +519,14 @@ pub fn otlp_store_columns<'a>(
     if acceleration.refresh_sql {
         return Err(refresh_sql_message(signal));
     }
-    let projection = store_projection(signal, columns, time_column)?;
+    if let Some(column) = columns.iter().find(|column| !column.embeddings.is_empty()) {
+        return Err(embeddings_message(signal, &column.name));
+    }
+    let projection = store_projection(
+        signal,
+        columns.iter().map(|column| column.name.as_str()),
+        time_column,
+    )?;
     match unkept_key_column(signal, acceleration, projection.as_deref()) {
         Some(message) => Err(message),
         None => Ok(projection),
@@ -584,7 +619,8 @@ pub(crate) enum Readiness {
     NotLoaded { table: TableReference, failed: bool },
 }
 
-/// Whether every one of `targets` can store an export now: writable once it has loaded.
+/// Whether every one of `targets` can store an export now: writable once it has loaded, and
+/// not one an export waits for ([`StoreTarget::waiting`]).
 ///
 /// A dataset whose load failed holds the export back like one still loading. Its status does
 /// not tell a failure the loader retries, or one a restart clears (such as a directory it
@@ -598,8 +634,8 @@ pub(crate) fn readiness(
 ) -> Readiness {
     if let Some(table) = targets
         .iter()
+        .find(|target| target.waits || !is_writable(&target.table))
         .map(|target| &target.table)
-        .find(|table| !is_writable(table))
     {
         return Readiness::NotLoaded {
             table: table.clone(),
@@ -725,6 +761,8 @@ pub(crate) struct StoreTarget {
     /// Whether the dataset is `from: otlp:<signal>`, whose table holds the columns it was
     /// created with until `on_schema_change` evolves them ([`Self::with_columns_of`]).
     otlp: bool,
+    /// Whether an export waits for the dataset to load instead ([`readiness`]).
+    waits: bool,
 }
 
 impl StoreTarget {
@@ -744,6 +782,24 @@ impl StoreTarget {
             projection,
             schema,
             otlp: false,
+            waits: false,
+        }
+    }
+
+    /// `table`, which an export waits for until it loads.
+    pub(crate) fn waiting(signal: OtlpSignal, table: TableReference) -> Self {
+        Self {
+            waits: true,
+            ..Self::new(signal, table, None)
+        }
+    }
+
+    /// `table`, served by the table its dataset loaded as `store`, in the columns it holds.
+    fn of_store(store: LoadedStore, table: TableReference) -> Self {
+        let target = Self::new(store.signal, table, None);
+        match store.kind {
+            StoreKind::Otlp => target.into_otlp(),
+            StoreKind::DeprecatedSink => target,
         }
     }
 
@@ -825,22 +881,27 @@ impl StoreTarget {
     }
 }
 
-/// The datasets of `runtime`'s app that store `signal` and set `access: read_write`. A
-/// dataset that does not set it stores nothing, which is logged once per process through
-/// `once_tracer`.
+/// The datasets an export of `signal` is stored in, or waits for, in `runtime`'s app.
 ///
-/// A dataset its connector refuses ([`otlp_store_columns`], and
-/// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) never
-/// loads until the spicepod changes, and its load error explains why, so it is left out here
-/// rather than holding back every export of its signal ([`readiness`]). The exception is a
-/// dataset whose table is writable (`is_writable`): an edit the connector refused left the
-/// table it replaced serving, and that table stores exports in the columns it holds
-/// ([`with_table_columns`]).
+/// A dataset whose table serves the signal ([`live_store`]) stores it, whatever its spicepod
+/// says now: an edit the connector refused leaves that table serving, and storing in it is
+/// what keeps the dataset from missing an export. Otherwise a dataset whose spicepod names
+/// the signal and sets `access: read_write` is waited for, until its table loads or one
+/// serving it is replaced. A dataset that does not set `access: read_write` stores nothing,
+/// which is logged once per process through `once_tracer`.
+///
+/// A dataset refused for its configuration, by its connector ([`otlp_store_columns`], and
+/// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) or by
+/// its acceleration ([`RuntimeStatus::is_dataset_refused`]), never loads until the spicepod
+/// changes, and its load error explains why, so it is not waited for: that would hold back
+/// every export of its signal ([`readiness`]).
+///
+/// [`RuntimeStatus::is_dataset_refused`]: runtime_status::RuntimeStatus::is_dataset_refused
 pub(crate) async fn store_targets(
     runtime: Option<&Weak<Runtime>>,
     signal: OtlpSignal,
     once_tracer: &OnceTracer,
-    is_writable: impl Fn(&TableReference) -> bool,
+    engine: &dyn QueryEngine,
 ) -> Vec<StoreTarget> {
     let Some(runtime) = runtime.and_then(Weak::upgrade) else {
         return Vec::new();
@@ -850,13 +911,20 @@ pub(crate) async fn store_targets(
     let Some(app) = app.as_ref() else {
         return Vec::new();
     };
-    let mut writable = Vec::new();
+    let mut targets = Vec::new();
     for dataset in &app.datasets {
+        let table = TableReference::from(dataset.name.as_str());
+        let live = live_store(engine, &table);
+        if let Some(LiveStore::Stores(store)) = live
+            && store.signal == signal
+        {
+            targets.push(StoreTarget::of_store(store, table));
+            continue;
+        }
         if dataset_signal(dataset) != Some(signal) {
             continue;
         }
         let otlp = signal_of_from(&dataset.from).is_some();
-        let table = TableReference::from(dataset.name.as_str());
         let time_column = dataset.time_column.as_deref();
         // Only `from: otlp:<signal>` keeps the columns `columns:` lists. A `sink` dataset with
         // the deprecated `otlp_metrics: all` takes every column, as it did before `columns:`
@@ -864,13 +932,10 @@ pub(crate) async fn store_targets(
         // them all.
         let checked = match StoreAcceleration::of_spicepod(dataset) {
             Err(_) => None,
-            Ok(acceleration) if otlp => otlp_store_columns(
-                signal,
-                acceleration.as_ref(),
-                dataset.columns.iter().map(|column| column.name.as_str()),
-                time_column,
-            )
-            .ok(),
+            Ok(acceleration) if otlp => {
+                otlp_store_columns(signal, acceleration.as_ref(), &dataset.columns, time_column)
+                    .ok()
+            }
             Ok(acceleration) => legacy_metrics_store_error(
                 param_is_set(dataset, RETIRED_LOGS_PARAM),
                 acceleration.as_ref(),
@@ -879,19 +944,72 @@ pub(crate) async fn store_targets(
             .is_none()
             .then_some(None),
         };
-        let projection = match checked {
-            Some(projection) => projection,
-            None if is_writable(&table) => None,
-            None => continue,
+        let Some(projection) = checked else {
+            continue;
         };
         if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
             continue;
         }
-        let target = StoreTarget::new(signal, table, projection);
-        writable.push(if otlp { target.into_otlp() } else { target });
+        match live {
+            // Its table has not loaded. It is waited for, unless its load was refused.
+            None => {
+                if !runtime.status().is_dataset_refused(&table) {
+                    targets.push(StoreTarget::waiting(signal, table));
+                }
+            }
+            // Its table serves another signal, or none, until this configuration replaces it.
+            Some(LiveStore::Stores(_) | LiveStore::Other) => {
+                targets.push(StoreTarget::waiting(signal, table));
+            }
+            // The layers its registration wraps around its connector hide what it stores, so
+            // it stores what its spicepod names.
+            Some(LiveStore::Unknown) => {
+                let target = StoreTarget::new(signal, table, projection);
+                targets.push(if otlp { target.into_otlp() } else { target });
+            }
+        }
     }
-    writable
+    targets
+}
+
+/// What the table registered for a dataset stores, read from the connector it was loaded with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveStore {
+    /// The exports of a signal.
+    Stores(LoadedStore),
+    /// No signal: its connector is not `otlp`, or a `sink` that stores none.
+    Other,
+    /// Not known yet: the connector its acceleration reads from has not resolved.
+    Unknown,
+}
+
+/// What the writable table registered for `table` stores, or `None` while no table that takes
+/// writes is registered for it ([`QueryEngine::is_writable`]).
+fn live_store(engine: &dyn QueryEngine, table: &TableReference) -> Option<LiveStore> {
+    if !engine.is_writable(table) {
+        return None;
+    }
+    let Some(provider) = engine.get_table_sync(table) else {
+        return Some(LiveStore::Unknown);
+    };
+    // Every store is accelerated, and its acceleration reads from its connector, under the
+    // layers its columns add (full-text search, embeddings).
+    let source = crate::datafusion::accelerated_table_of(&provider, |accelerated| {
+        accelerated
+            .get_federated_table_ref()
+            .try_table_provider_sync_ref()
+            .map(|source| {
+                spice_table::peel_to(source, spice_table::LayerWalk::Source)
+                    .downcast_ref::<crate::dataconnector::sink::SinkConnector>()
+                    .and_then(crate::dataconnector::sink::SinkConnector::stores)
+            })
+    });
+    Some(match source {
+        Some(None) => LiveStore::Unknown,
+        Some(Some(Some(store))) => LiveStore::Stores(store),
+        None | Some(Some(None)) => LiveStore::Other,
+    })
 }
 
 /// Where an ingest service of append-only records (logs, traces) stores its exports: every
@@ -940,7 +1058,7 @@ impl SignalStore {
                     self.runtime.as_ref(),
                     self.signal,
                     &self.once_tracer,
-                    |table| self.datafusion.is_writable(table),
+                    self.datafusion.as_ref(),
                 )
                 .await
             }
@@ -1224,6 +1342,20 @@ mod tests {
             }
             other @ Readiness::Ready(_) => panic!("'b' failed and the others loaded: {other:?}"),
         }
+        // A table that serves another signal until the dataset's configuration replaces it
+        // takes writes, but not this signal's.
+        let mut replaced = targets(&["a"]);
+        replaced.push(StoreTarget::waiting(
+            OtlpSignal::Traces,
+            TableReference::bare("b"),
+        ));
+        match readiness(replaced, in_list(&["a", "b"]), in_list(&[])) {
+            Readiness::NotLoaded { table, failed } => {
+                assert_eq!(table, TableReference::bare("b"));
+                assert!(!failed, "'b' is being replaced");
+            }
+            other @ Readiness::Ready(_) => panic!("'b' is being replaced: {other:?}"),
+        }
         // A writable dataset stores the export whatever its status says, such as an error
         // from a refresh after it loaded.
         match readiness(targets(&["a"]), in_list(&["a"]), in_list(&["a"])) {
@@ -1253,7 +1385,10 @@ mod tests {
                     StoreAcceleration::of_spicepod(&dataset)
                         .expect("column references parse")
                         .as_ref(),
-                    columns.iter().copied(),
+                    &columns
+                        .iter()
+                        .map(|column| Column::new(column))
+                        .collect::<Vec<_>>(),
                     time_column,
                 )
             };

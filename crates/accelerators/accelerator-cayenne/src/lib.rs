@@ -1952,6 +1952,18 @@ fn rejects_stored_table(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
+/// Whether `error`, or an error it was caused by, is Cayenne refusing a table option the
+/// table's columns cannot take, such as a lookup index on a list column. The option fails
+/// the same way on every attempt until the dataset's configuration changes.
+fn rejects_table_options(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<cayenne::provider::Error>(),
+            Some(cayenne::provider::Error::InvalidConfiguration { .. })
+        )
+    })
+}
+
 /// The object-store prefixes holding a stored table's files: the table's own, and each
 /// of its partitions' child tables', which write under `{path}/{table_id}/`. Read before
 /// the table is dropped, while the catalog still has the child tables.
@@ -6257,6 +6269,7 @@ impl DataAccelerator for CayenneAccelerator {
                     | Error::TursoMetastoreOnDisk { .. }
             )
         ) || rejects_stored_table(error)
+            || rejects_table_options(error)
     }
 
     fn requires_rebuild(&self, error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {

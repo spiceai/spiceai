@@ -46,8 +46,8 @@ use super::{
     ParameterSpec,
 };
 use crate::otlp_datasets::{
-    RETIRED_LOGS_PARAM, StoreAcceleration, deprecated_metrics_param_message,
-    legacy_metrics_store_error, retired_logs_param_message,
+    LoadedStore, OtlpSignal, RETIRED_LOGS_PARAM, StoreAcceleration, StoreKind,
+    deprecated_metrics_param_message, legacy_metrics_store_error, retired_logs_param_message,
 };
 
 /// The schema a `sink` source advertises when it has no acceleration to inherit from.
@@ -174,6 +174,9 @@ pub struct SinkConnector {
     /// already stores for this dataset, or a fixed schema such as the OTLP logs store's, rather
     /// than the bare [`placeholder_schema`]. Read by [`registers_from_acceleration`].
     schema_known: bool,
+    /// The OpenTelemetry signal the dataset stores, as it loaded. Exports are routed by it
+    /// to the table serving the dataset, even after an edit its connector refused.
+    stores: Option<LoadedStore>,
 }
 
 impl SinkConnector {
@@ -183,7 +186,21 @@ impl SinkConnector {
             schema,
             table_constraints: Constraints::new_unverified(vec![]),
             schema_known: false,
+            stores: None,
         }
+    }
+
+    /// The connector of a dataset that stores the exports of `store`'s signal.
+    #[must_use]
+    pub(crate) fn storing(mut self, store: LoadedStore) -> Self {
+        self.stores = Some(store);
+        self
+    }
+
+    /// The OpenTelemetry signal the dataset stores, as it loaded.
+    #[must_use]
+    pub(crate) fn stores(&self) -> Option<LoadedStore> {
+        self.stores
     }
 
     /// A connector advertising a schema known before the first write: the one the dataset's
@@ -251,9 +268,11 @@ impl DataConnectorFactory for SinkConnectorFactory {
             // Reading the checkpoint needs the accelerator engine registry and the secrets, so
             // the spec is rebound to the runtime handles from the connector context; without a
             // context (connector unit tests) there is no accelerator to inherit from.
+            let mut stores_metrics = false;
             if let ConnectorComponent::Dataset(spec) = &params.component {
                 let sets_retired_logs_param = spec.params.contains_key(RETIRED_LOGS_PARAM);
-                let refusal = if sets_deprecated_metrics_param(spec) {
+                stores_metrics = sets_deprecated_metrics_param(spec);
+                let refusal = if stores_metrics {
                     // The released `otlp_metrics: all` keeps storing metrics, with a warning,
                     // unless the dataset cannot keep them, as `from: otlp:metrics` could not.
                     if !sets_retired_logs_param {
@@ -289,10 +308,16 @@ impl DataConnectorFactory for SinkConnectorFactory {
                 ConnectorComponent::Catalog(_) => None,
             };
 
-            let connector = match checkpoint_schema {
+            let mut connector = match checkpoint_schema {
                 Some(schema) => SinkConnector::with_known_schema(schema),
                 None => SinkConnector::new(placeholder_schema()),
             };
+            if stores_metrics {
+                connector = connector.storing(LoadedStore {
+                    signal: OtlpSignal::Metrics,
+                    kind: StoreKind::DeprecatedSink,
+                });
+            }
 
             Ok(Arc::new(connector) as Arc<dyn DataConnector>)
         })

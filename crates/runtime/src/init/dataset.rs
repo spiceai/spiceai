@@ -744,12 +744,18 @@ impl Runtime {
     fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
         let ds_name = &ds.name;
-        self.status.update_dataset(
-            ds_name,
-            status::ComponentStatus::error_with_message(load_failure_status(ds, &err.to_string())),
-        );
+        let message = load_failure_status(ds, &err.to_string());
+        let permanent = is_permanent_dataset_failure(&err);
+        if permanent {
+            self.status.refuse_dataset(ds_name, message);
+        } else {
+            self.status.update_dataset(
+                ds_name,
+                status::ComponentStatus::error_with_message(message),
+            );
+        }
         metrics::datasets::LOAD_ERROR.add(1, &[]);
-        if is_permanent_dataset_failure(&err) {
+        if permanent {
             error_spaced!(
                 spaced_tracer,
                 "Error initializing dataset {}. {err}",
@@ -1629,13 +1635,15 @@ impl Runtime {
                         &SourceUnavailable::failed(&err),
                     ));
                 }
-                self.status.update_dataset(
-                    &ds.name,
-                    status::ComponentStatus::error_with_message(load_failure_status(
-                        &ds,
-                        &err.to_string(),
-                    )),
-                );
+                let message = load_failure_status(&ds, &err.to_string());
+                if err.is_retriable() {
+                    self.status.update_dataset(
+                        &ds.name,
+                        status::ComponentStatus::error_with_message(message),
+                    );
+                } else {
+                    self.status.refuse_dataset(&ds.name, message);
+                }
                 metrics::datasets::LOAD_ERROR.add(1, &[]);
                 let spaced_tracer = Arc::clone(&self.spaced_tracer);
                 if !err.is_retriable() {
@@ -1966,12 +1974,17 @@ impl Runtime {
                 Ok(())
             }
             Err(err) => {
-                self.status.update_dataset(
-                    &ds.name,
-                    status::ComponentStatus::error_with_message(err.to_string()),
-                );
+                let permanent = is_permanent_dataset_failure(&err);
+                if permanent {
+                    self.status.refuse_dataset(&ds.name, err.to_string());
+                } else {
+                    self.status.update_dataset(
+                        &ds.name,
+                        status::ComponentStatus::error_with_message(err.to_string()),
+                    );
+                }
                 metrics::datasets::LOAD_ERROR.add(1, &[]);
-                if is_permanent_dataset_failure(&err) {
+                if permanent {
                     error_spaced!(spaced_tracer, key = load_failure_log_key(&ds.name), "{err}");
                     return PermanentDatasetFailureSnafu {
                         dataset: ds.name.clone(),
@@ -4098,10 +4111,7 @@ fn refuse_permanently(
     err: &Error,
 ) -> Error {
     let ds_name = &ds.name;
-    status.update_dataset(
-        ds_name,
-        status::ComponentStatus::error_with_message(err.to_string()),
-    );
+    status.refuse_dataset(ds_name, err.to_string());
     metrics::datasets::LOAD_ERROR.add(1, &[]);
     error_spaced!(
         spaced_tracer,

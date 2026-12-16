@@ -1,5 +1,5 @@
 name: otlp-signal-datasets
-duration: 12s
+duration: 18s
 tags: []
 description: >
   `from: otlp:traces` stores OpenTelemetry spans posted to `/v1/traces` as
@@ -17,12 +17,15 @@ description: >
   `mode: file_update` would replace the stored records with that empty source
   (also for the deprecated `sink` metrics store), an `append` refresh has
   neither a time column nor a primary key, `refresh_sql` is set, or the
-  primary key names a column the dataset does not keep. Those are not stores,
-  so the datasets that loaded keep storing every export, and one whose
+  primary key names a column the dataset does not keep, and when the
+  acceleration refuses their configuration: an unknown time column, full-text
+  search without a primary key, an index on a list column. Those are not
+  stores, so the datasets that loaded keep storing every export, and one whose
   `columns:` gained a column its table does not take keeps storing in the
-  columns it has. A store that fails in the acceleration holds its signal's
-  exports back, refused as retryable, until it loads. An edit the connector
-  refuses keeps the dataset's table serving, and storing.
+  columns it has. A store that fails in the acceleration for another reason
+  holds its signal's exports back, refused as retryable, until it loads. An
+  edit the connector refuses keeps the dataset's table serving, and storing
+  the signal it stored, even when the edit names another one.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -180,6 +183,11 @@ steps:
             - { from: 'sink:legacy_full', name: legacy_full, access: read_write, params: { otlp_metrics: all }, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: '(time_unix_nano, series_hash)' } }
             - { from: 'sink:legacy_retired', name: legacy_retired, access: read_write, params: { otlp_metrics: all, otlp_logs: all }, acceleration: { enabled: true, engine: cayenne, mode: file } }
             - { from: 'otlp:traces', name: traces_bad_key, access: read_write, acceleration: { enabled: true, engine: cayenne, primary_key: no_such_column } }
+            # Refused by the acceleration, not the connector: they cannot load until
+            # their configuration changes either.
+            - { from: 'otlp:traces', name: traces_bad_time, access: read_write, time_column: start_time, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+            - { from: 'otlp:traces', name: traces_search_no_key, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: timestamp }, { name: span_name, full_text_search: { enabled: true } }], acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+            - { from: 'otlp:metrics', name: metrics_list_index, access: read_write, time_column: time_unix_nano, time_format: unix_nanos, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)', indexes: { explicit_bounds: enabled } } }
   - assert-status:
       dataset: bad_signal
       status: Error
@@ -234,6 +242,21 @@ steps:
       dataset: traces_bad_key
       status: Error
       message-contains: "`acceleration.primary_key` names 'no_such_column', which must be one of the dataset's columns: 'timestamp', 'end_timestamp', 'duration_ns',"
+    eventually: 30s
+  - assert-status:
+      dataset: traces_bad_time
+      status: Error
+      message-contains: "time_column 'start_time' was not found in dataset traces_bad_time"
+    eventually: 30s
+  - assert-status:
+      dataset: traces_search_no_key
+      status: Error
+      message-contains: 'Full text search requires a primary key'
+    eventually: 30s
+  - assert-status:
+      dataset: metrics_list_index
+      status: Error
+      message-contains: "lookup index column 'explicit_bounds' has type List(Float64), which cannot be indexed"
     eventually: 30s
   - assert-status:
       dataset: legacy_full
@@ -326,6 +349,8 @@ steps:
 
   # An edit the connector refuses leaves the dataset's table serving, so it
   # keeps storing exports rather than missing them while the edit is fixed.
+  # Each edit adds a dataset, listed once the runtime installs the edited
+  # spicepod, so no export is sent before then.
   - restart:
       patch:
         spicepod:
@@ -337,6 +362,10 @@ steps:
           - { <<: *spans, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_sql: 'SELECT * FROM otel_spans' } }
           - *metrics
           - *legacy
+          - &first_edit { from: 'otlp:logs', name: first_edit, acceleration: { enabled: true, engine: cayenne } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"first_edit"' }
+    eventually: 30s
   - assert-log:
       contains: ["Cannot setup the dataset otel_spans \\(otlp\\) with an invalid configuration\\. OpenTelemetry traces arrive only by export, so `acceleration\\.refresh_sql` selects none of them"]
     eventually: 30s
@@ -351,6 +380,46 @@ steps:
     eventually: 30s
   - query: SELECT count(*) FROM otel_traces
     expect: { rows: [['5']] }
+  # A refused edit that names another signal leaves the trace table serving
+  # too: traces still reach it, and no log is written into it.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *traces
+          - { <<: *spans, from: 'otlp:logs' }
+          - *metrics
+          - *legacy
+          - *first_edit
+          - { from: 'otlp:logs', name: second_edit, acceleration: { enabled: true, engine: cayenne } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"second_edit"' }
+    eventually: 30s
+  - assert-log:
+      contains: ["Cannot setup the dataset otel_spans \\(otlp\\) with an invalid configuration\\. `columns:` keeps only the columns it lists, so 'span_name' must be one of"]
+    eventually: 30s
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8adb","name":"after_signal_edit","startTimeUnixNano":"1700000005000000000","endTimeUnixNano":"1700000005000000500"}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT span_name, duration_ns FROM otel_spans WHERE span_name = 'after_signal_edit'
+    expect: { rows: [[after_signal_edit, '500']] }
+    eventually: 30s
+  - query: SELECT count(*) FROM otel_traces
+    expect: { rows: [['6']] }
+  # The datasets the edits added do not set `access: read_write`, so no
+  # dataset stores logs.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000005000000000","body":{"stringValue":"not a span"}}]}]}]}'
+    expect:
+      status: 501
+      body-contains: 'No dataset stores OpenTelemetry logs, so this export was not stored.'
+  - query: SELECT count(*) FROM otel_spans WHERE span_name IS NULL
+    expect: { rows: [['0']] }
 
   # Moving the deprecated dataset to `from: otlp:metrics`, with the same name
   # and acceleration, keeps the rows it stored, and it stores the next export.

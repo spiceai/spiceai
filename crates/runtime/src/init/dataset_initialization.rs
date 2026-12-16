@@ -484,10 +484,16 @@ fn report_deferred_failure(
     dataset: &Dataset,
     err: RuntimeError,
 ) -> RuntimeError {
-    runtime.status.update_dataset(
-        &dataset.name,
-        runtime_status::ComponentStatus::error_with_message(err.to_string()),
-    );
+    if is_permanent_load_failure(&err) {
+        runtime
+            .status
+            .refuse_dataset(&dataset.name, err.to_string());
+    } else {
+        runtime.status.update_dataset(
+            &dataset.name,
+            runtime_status::ComponentStatus::error_with_message(err.to_string()),
+        );
+    }
     runtime_metrics::datasets::LOAD_ERROR.add(1, &[]);
     tracing::error!(
         dataset = %dataset.name,

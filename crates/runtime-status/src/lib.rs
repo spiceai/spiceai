@@ -137,6 +137,10 @@ pub struct RuntimeStatus {
     /// [`Self::clear_changes_decode_degraded`] (a successful full refresh or
     /// snapshot) or process restart, so a later valid event cannot hide the gap.
     changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
+    /// Datasets whose last load was refused for a configuration no retry changes, so they
+    /// stay unloaded until it does. Set by [`Self::refuse_dataset`], and cleared by the next
+    /// status a dataset reports, which only a later load attempt sends.
+    refused_datasets: Arc<RwLock<HashSet<String>>>,
 }
 
 /// Which instance writes a shared acceleration, by instance ID; `None` while
@@ -253,6 +257,7 @@ impl Default for RuntimeStatus {
             dataset_ready_hold: Arc::new(RwLock::new(None)),
             management: Arc::new(RwLock::new(None)),
             changes_decode_degraded: Arc::new(RwLock::new(HashSet::new())),
+            refused_datasets: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 }
@@ -506,6 +511,10 @@ impl RuntimeStatus {
     }
 
     pub fn update_dataset(&self, dataset: &TableReference, status: ComponentStatus) {
+        self.refused_datasets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&dataset.to_string());
         {
             let mut hold = self
                 .dataset_ready_hold
@@ -566,6 +575,27 @@ impl RuntimeStatus {
         self.set_component_status(&format!("dataset:{ds_name}"), status, Some(dataset.clone()));
         runtime_metrics::datasets::STATUS
             .record(metric_value, &[KeyValue::new("dataset", ds_name)]);
+    }
+
+    /// Report that `dataset` failed to load for a configuration no retry changes, with
+    /// `message`, so it stays unloaded until its configuration does
+    /// ([`Self::is_dataset_refused`]). Sets its status to [`ComponentStatus::Error`].
+    pub fn refuse_dataset(&self, dataset: &TableReference, message: String) {
+        self.update_dataset(dataset, ComponentStatus::error_with_message(message));
+        self.refused_datasets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.to_string());
+    }
+
+    /// Whether the last load of `dataset` was refused for its configuration
+    /// ([`Self::refuse_dataset`]), with no load attempted since.
+    #[must_use]
+    pub fn is_dataset_refused(&self, dataset: &TableReference) -> bool {
+        self.refused_datasets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&dataset.to_string())
     }
 
     /// Record that `dataset` skipped a CDC change event that could not be decoded.
