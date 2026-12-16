@@ -31280,7 +31280,9 @@ impl CayenneTableProvider {
             Ok(report) if report.skipped.is_some() => None,
             // Retiring returns no space itself: the retirement sweep deletes the
             // objects later and counts them under this operation.
-            Ok(report) if !report.retired.is_empty() => Some(MaintenanceOutcome::Applied),
+            Ok(report) if !report.retired.is_empty() || !report.aborted_uploads.is_empty() => {
+                Some(MaintenanceOutcome::Applied)
+            }
             Ok(_) => Some(MaintenanceOutcome::NoOp),
             Err(_) => Some(MaintenanceOutcome::Failed),
         };
@@ -31480,6 +31482,18 @@ impl CayenneTableProvider {
         report.retired_index_runs = self
             .retire_unregistered_index_runs(native, &table_id, &table_prefix, &objects)
             .await?;
+        // After the held keys are read: an upload they miss either began after
+        // `store_now`, and is young, or has completed or been aborted, and an
+        // abort of it changes nothing.
+        self.abort_unfinished_uploads(
+            native,
+            &table_prefix,
+            store_now,
+            floor,
+            &held_keys,
+            &mut report,
+        )
+        .await;
         if doomed.is_empty() {
             return Ok(report);
         }
@@ -31525,6 +31539,122 @@ impl CayenneTableProvider {
         }
         report.retired = retired;
         Ok(report)
+    }
+
+    /// Abort the unfinished multipart uploads under the table's directory that
+    /// the store dates older than `floor` against `store_now` and that no write
+    /// of this process holds (`held_keys`), when the location's store can list
+    /// them and this instance writes the table (see [`super::orphan_sweep`]). A
+    /// failure is recorded in the report and logged, and never fails the sweep.
+    async fn abort_unfinished_uploads(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        table_prefix: &ObjectStorePath,
+        store_now: chrono::DateTime<chrono::Utc>,
+        floor: std::time::Duration,
+        held_keys: &HashSet<String>,
+        report: &mut super::orphan_sweep::OrphanSweep,
+    ) {
+        use super::orphan_sweep::{Placement, older_than_floor, placement};
+
+        let Some(uploads) = native.unfinished_uploads() else {
+            report.uploads_skipped =
+                Some("the location's store cannot list unfinished uploads".to_string());
+            return;
+        };
+        // A replica never aborts, so it does not list either: no request, and
+        // no warning about permissions it does not need.
+        if !self.table_writes.allows() {
+            report.uploads_skipped = Some("this instance does not write the table".to_string());
+            return;
+        }
+        let listed = match uploads.list(table_prefix).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                super::orphan_sweep::warn_unfinished_uploads_failed(
+                    self.table_name(),
+                    "list",
+                    &error,
+                );
+                report.uploads_skipped = Some(error.to_string());
+                return;
+            }
+        };
+        // Whether the stored head still carries this instance's generation,
+        // read once before the first abort. An abort needs no fence: it can
+        // only make an upload fail. This check spares the new writer's
+        // in-flight uploads from an instance that does not know another has
+        // taken the table over, as one whose clock stood still while its
+        // lease lapsed.
+        let mut head_is_own: Option<bool> = None;
+        for upload in listed {
+            let Some(relative) = crate::object_relative(table_prefix, &upload.location) else {
+                continue;
+            };
+            // Read now, after the listing: an upload open at the listing and
+            // closed since has completed or aborted, and an abort of it changes
+            // nothing.
+            let held = self.uncommitted_files.holds_open_upload(&upload.location)
+                || match placement(relative) {
+                    Placement::Flat { file }
+                    | Placement::Deletion { file }
+                    | Placement::Staging { file, .. } => held_keys.contains(file),
+                    Placement::Other => false,
+                };
+            if held {
+                report.uploads_kept_in_flight += 1;
+                continue;
+            }
+            if !older_than_floor(upload.initiated, store_now, floor) {
+                report.uploads_kept_young += 1;
+                continue;
+            }
+            // Checked before every abort: the lease can lapse during the pass,
+            // and an instance that does not write the table never aborts.
+            if !self.table_writes.allows() {
+                report.uploads_skipped = Some("this instance does not write the table".to_string());
+                return;
+            }
+            if head_is_own.is_none() {
+                match native
+                    .head_at_own_generation(&self.table_metadata.table_id)
+                    .await
+                {
+                    Ok(Some(own)) => head_is_own = Some(own),
+                    Ok(None) => {
+                        report.uploads_skipped =
+                            Some("this instance does not write the table".to_string());
+                        return;
+                    }
+                    Err(error) => {
+                        report.uploads_skipped = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
+            if head_is_own != Some(true) {
+                report.uploads_skipped =
+                    Some("another instance has taken the table over".to_string());
+                return;
+            }
+            if let Err(error) = uploads.abort(&upload).await {
+                super::orphan_sweep::warn_unfinished_uploads_failed(
+                    self.table_name(),
+                    "abort",
+                    &error,
+                );
+                report.uploads_skipped = Some(error.to_string());
+                return;
+            }
+            report.aborted_uploads.push(relative.to_string());
+        }
+        if !report.aborted_uploads.is_empty() {
+            tracing::debug!(
+                table = self.table_name(),
+                aborted = report.aborted_uploads.len(),
+                "The orphan sweep aborted multipart uploads that writes which stopped mid-upload left unfinished"
+            );
+        }
     }
 
     /// Retire the lookup-index run files under the table's directory that no
