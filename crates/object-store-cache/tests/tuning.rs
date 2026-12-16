@@ -102,15 +102,16 @@ async fn slab_size_override_sets_the_slab_size() {
 
 /// `NodeCacheConfig::file_bytes` sets the size of new slab files: 12 one-MiB
 /// blocks in 3-entry files make four files, none longer than the setting. A
-/// reopen with twice the size serves every old block with no GET and writes
-/// a new object's 6 blocks into files longer than the old size; a reopen with
-/// none serves both objects with no GET. Old files keep their length.
+/// reopen with 5-entry files serves every old block with no GET and writes a
+/// new object's 10 blocks as two full 5-entry files (the automatic 8 MiB size
+/// would give 7 + 3, the old size 3 + 3 + 3 + 1); a reopen with none serves
+/// both objects with no GET. Old files keep their length.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_size_sets_new_files_and_old_files_keep_theirs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(TestStore::default());
     let want = data(1, 12 * MIB);
-    let more = data(2, 6 * MIB);
+    let more = data(2, 10 * MIB);
     put(&store, "t/a.vortex", &want).await;
     put(&store, "t/b.vortex", &more).await;
     let file = 3 * entry_len(MIB);
@@ -146,14 +147,14 @@ async fn file_size_sets_new_files_and_old_files_keep_theirs() {
         "{first:?} within {file}"
     );
 
-    let cache = open_with_size(Some(2 * file)).await;
+    let cache = open_with_size(Some(5 * entry_len(MIB))).await;
     let cached = wrap(&cache, &store);
     let before = store.gets();
     read_blocks(&cached, "t/a.vortex", &want).await;
     assert_eq!(store.gets(), before, "old blocks served with no GET");
     read_blocks(&cached, "t/b.vortex", &more).await;
     cache.wait_idle().await;
-    assert_eq!(cache.stats().entries, 18);
+    assert_eq!(cache.stats().entries, 22);
     cache.close().await.expect("close");
     drop((cached, cache));
     let second = files();
@@ -162,7 +163,11 @@ async fn file_size_sets_new_files_and_old_files_keep_theirs() {
         .filter(|(path, _)| !first.contains_key(*path))
         .map(|(_, len)| *len)
         .collect();
-    assert_eq!(new, vec![2 * file], "one 6-entry file of the new size");
+    assert_eq!(
+        new,
+        vec![5 * entry_len(MIB); 2],
+        "two full 5-entry files of the new size"
+    );
     for (path, len) in &first {
         assert_eq!(second.get(path), Some(len), "{path:?} keeps its length");
     }

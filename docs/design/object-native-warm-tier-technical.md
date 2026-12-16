@@ -358,9 +358,8 @@ from 2 to an eighth of the budget; unset, the size is automatic) sets the size
 of new files under `blocks/slabs/`. Each file holds up to this many MiB of
 blocks, and the warm tier frees space a whole file at a time: smaller files
 free fewer recently read blocks at once but mean more files on disk. Files already on disk keep their size. A value outside
-the range is ignored with one WARN, and the automatic size applies. The range
-assumes the budget fits on the disk: on a smaller disk, a large file size can
-leave no sealed file to free, and reads then go to the object store.
+the range is ignored with one WARN, and the automatic size applies. Keep the size
+well below the disk's free space: a file with writes pending cannot be freed.
 
 Where it applies but cannot hold data (a size of `0`, a refused or locked
 directory, an unsupported platform), the warm tier publishes
