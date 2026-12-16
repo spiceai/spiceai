@@ -434,11 +434,13 @@ impl Stager {
 /// `dataset`'s stager, started on first use. Its lanes run on the query
 /// runtime, as commits do: staging encodes the rows into data files.
 fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
+    // Before `STAGERS` is held: registering a gauge waits for a collection
+    // running the gauges' callbacks, which take `STAGERS`.
+    LazyLock::force(&GAUGES);
     let mut stagers = STAGERS.lock();
     if let Some(stager) = stagers.get(dataset) {
         return Arc::clone(stager);
     }
-    LazyLock::force(&GAUGES);
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
     let stager = Arc::new(Stager::new());
     for lane in 0..MAX_LANES {
@@ -526,7 +528,24 @@ struct Lane {
     last_staged: Option<tokio::time::Instant>,
 }
 
+/// Marks a lane not busy once its task ends, so a lane that stopped (a
+/// panic) is not counted as holding a batch.
+struct LaneExit {
+    stager: Arc<Stager>,
+    lane: usize,
+}
+
+impl Drop for LaneExit {
+    fn drop(&mut self) {
+        self.stager.busy[self.lane].store(false, Ordering::Relaxed);
+    }
+}
+
 async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc<Stager>) {
+    let _exit = LaneExit {
+        stager: Arc::clone(&stager),
+        lane,
+    };
     let mut state = Lane {
         df,
         dataset,
