@@ -28,13 +28,15 @@ limitations under the License.
 //!   the window answers with zero rows, with `now()` already folded into the
 //!   literal it pushes down;
 //! - the rows `ev_fb` loads are selected by the refresh window, whose filter casts
-//!   the column (`ts AT TIME ZONE 'UTC'`) instead of the literal. `PostgreSQL`
-//!   compares that `timestamp` with the `timestamptz` bound in the session
-//!   `TimeZone`, so the window is right only while the connection pool pins every
-//!   session to UTC;
+//!   the column to UTC. On a `timestamptz` column the dialect writes that cast as
+//!   `CAST(ts AS TIMESTAMP WITH TIME ZONE)`, which keeps the instant, so the window
+//!   does not depend on the session `TimeZone`;
 //! - a `date_trunc` on the column is unparsed into `ev_fed`'s scan SQL, where
 //!   `PostgreSQL` truncates in the session `TimeZone` and `DataFusion` in UTC, so it
-//!   relies on that pin too.
+//!   relies on that pin too;
+//! - the refresh window's comparison, as `ev_fed`'s scan writes it, has to count the
+//!   same rows on a session that is not pinned, for a `timestamptz` and a `timestamp`
+//!   column: the dialect writes both sides of it as instants.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -274,6 +276,47 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             let sql = pushed_down_sql(&plan)?;
             if !sql.to_ascii_lowercase().contains("date_trunc") {
                 failures.push(format!("date_trunc was not pushed down: {sql}"));
+            }
+
+            // The refresh window's comparison, `col AT TIME ZONE 'UTC' > <instant>`, as the
+            // federated scan writes it, run on this test's own session. That session stays
+            // in `Asia/Seoul`; the connection pool pins its own sessions to UTC, which would
+            // hide SQL whose answer depends on the zone. `PostgreSQL`'s own count of the
+            // window is the oracle.
+            let naive_bound = bound.trim_end_matches('Z');
+            let window_cases = [
+                (
+                    format!("ts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
+                    format!("ts > TIMESTAMPTZ '{bound}'"),
+                ),
+                (
+                    format!("nts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
+                    format!("nts > TIMESTAMP '{naive_bound}'"),
+                ),
+            ];
+            for (spice_filter, pg_filter) in &window_cases {
+                let plan = run_query(
+                    &rt,
+                    &format!("EXPLAIN SELECT id FROM ev_fed WHERE {spice_filter}"),
+                )
+                .await?;
+                let sql = pushed_down_sql(&plan)?;
+                let expected =
+                    postgres_count(&client, &format!("SELECT count(*) FROM events WHERE {pg_filter}"))
+                        .await?;
+                let on_this_session =
+                    postgres_count(&client, &format!("SELECT count(*) FROM ({sql}) AS pushed"))
+                        .await?;
+                if expected == 0 {
+                    failures.push(format!(
+                        "{pg_filter}: PostgreSQL counted no rows, so the case proves nothing"
+                    ));
+                }
+                if on_this_session != expected {
+                    failures.push(format!(
+                        "WHERE {spice_filter} pushed down as `{sql}` counts {on_this_session} rows on a session in {TIME_ZONE}, PostgreSQL {expected}"
+                    ));
+                }
             }
 
             anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));

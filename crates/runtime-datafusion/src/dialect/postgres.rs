@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::datatypes::TimeUnit;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
 use datafusion::logical_expr::{Expr, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
@@ -27,9 +27,11 @@ use datafusion::sql::unparser::dialect::{
     CharacterLengthStyle, DateFieldExtractStyle, Dialect, DistinctFromStyle, FloatLiteralStyle,
     IntervalStyle, PostgreSqlDialect, ScalarFnToSqlHandler,
 };
+use util::timezone;
 
 /// [`PostgreSqlDialect`], with a tz-aware timestamp literal cast to
-/// `TIMESTAMP WITH TIME ZONE` instead of `TIMESTAMP`.
+/// `TIMESTAMP WITH TIME ZONE` instead of `TIMESTAMP`, and a timezone-aware column
+/// cast to UTC kept as an instant instead of turned into a wall-clock time.
 ///
 /// Every other [`Dialect`] method is forwarded explicitly to the inner dialect:
 /// inheriting a trait default here would silently unparse `PostgreSQL` SQL as if it
@@ -242,6 +244,46 @@ impl Dialect for SpicePostgreSqlDialect {
         self.inner.timestamp_at_time_zone_to_sql(input, tz)
     }
 
+    /// `CAST(col AS Timestamp(_, Some("UTC")))` keeps a timezone-aware column's instant.
+    /// The inherited rendering, `col AT TIME ZONE 'UTC'`, turns a `timestamptz` into the
+    /// zone-less UTC wall-clock `timestamp` instead. Compared with a `timestamptz` bound,
+    /// as the refresh-window filter does, `PostgreSQL` reads that wall-clock time back in
+    /// the session `TimeZone`, so on a server in `Asia/Seoul` the window moves nine hours.
+    /// A bare column whose type resolves to timezone-aware is therefore written
+    /// `CAST(col AS TIMESTAMP WITH TIME ZONE)`, which keeps its instant whatever the
+    /// session `TimeZone` is.
+    ///
+    /// Everything else keeps `AT TIME ZONE`. A zone-less column has to be read in the
+    /// zone, which is what `AT TIME ZONE` does to a `timestamp`. A nested cast or a zoned
+    /// literal resolves to a timezone-aware type whatever SQL was written for it. A zone
+    /// other than UTC changes what `date_trunc` and `extract` see, and `AT TIME ZONE`
+    /// keeps that.
+    fn timestamp_at_time_zone_to_sql_with_input_type(
+        &self,
+        input: ast::Expr,
+        input_type: Option<&DataType>,
+        tz: &str,
+    ) -> Option<ast::Expr> {
+        let column = matches!(
+            input,
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)
+        );
+        if column
+            && timezone::is_utc(tz)
+            && matches!(input_type, Some(DataType::Timestamp(_, Some(_))))
+        {
+            return Some(ast::Expr::Cast {
+                kind: ast::CastKind::Cast,
+                expr: Box::new(input),
+                data_type: ast::DataType::Timestamp(None, ast::TimezoneInfo::WithTimeZone),
+                array: false,
+                format: None,
+            });
+        }
+        self.inner
+            .timestamp_at_time_zone_to_sql_with_input_type(input, input_type, tz)
+    }
+
     fn date32_cast_dtype(&self) -> ast::DataType {
         self.inner.date32_cast_dtype()
     }
@@ -410,8 +452,8 @@ fn names_an_instant(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::common::ScalarValue;
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::common::{DFSchema, ScalarValue};
     use datafusion::logical_expr::{cast, col, lit};
 
     const INSTANT_NANOS: i64 = 1_765_386_000_000_000_000; // 2025-12-10T17:00:00Z
@@ -425,6 +467,29 @@ mod tests {
 
     fn unparse_inherited(expr: &Expr) -> String {
         Unparser::new(&PostgreSqlDialect {})
+            .expr_to_sql(expr)
+            .expect("expression unparses")
+            .to_string()
+    }
+
+    /// Unparses with a schema in which `ts` is a `timestamptz` column and `nts` a
+    /// `timestamp` one, as the `PostgreSQL` connector reads them.
+    fn unparse_with_columns(expr: &Expr) -> String {
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+                false,
+            ),
+            Field::new(
+                "nts",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+        ]))
+        .expect("schema builds");
+        Unparser::new(&SpicePostgreSqlDialect::new())
+            .with_schema(Arc::new(schema))
             .expr_to_sql(expr)
             .expect("expression unparses")
             .to_string()
@@ -475,18 +540,40 @@ mod tests {
         assert_eq!(unparse(&expr), unparse_inherited(&expr));
     }
 
-    /// The refresh-window filter casts the column to the literal's zone, so the
-    /// column side still renders as `AT TIME ZONE`; only the literal changes.
+    /// The refresh-window filter casts the column to the bound's zone. On a `timestamptz`
+    /// column the cast keeps the instant, so both sides are instants and the session
+    /// `TimeZone` moves neither. On a `timestamp` column, `AT TIME ZONE 'UTC'` reads the
+    /// wall-clock value as UTC, which makes it an instant too.
     #[test]
-    fn the_refresh_window_filter_keeps_its_column_rendering() {
-        let expr = cast(
-            col("ts"),
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
-        )
-        .gt(instant(Some("UTC")));
+    fn the_refresh_window_filter_compares_instants() {
+        let window = |column: &str| {
+            cast(
+                col(column),
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+            )
+            .gt(instant(Some("UTC")))
+        };
         assert_eq!(
-            unparse(&expr),
+            unparse_with_columns(&window("ts")),
+            "(CAST(\"ts\" AS TIMESTAMP WITH TIME ZONE) > CAST('2025-12-10T17:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))"
+        );
+        assert_eq!(
+            unparse_with_columns(&window("nts")),
+            "(\"nts\" AT TIME ZONE 'UTC' > CAST('2025-12-10T17:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))"
+        );
+        // Without a schema the column's type is unknown, so the inherited rendering stays.
+        assert_eq!(
+            unparse(&window("ts")),
             "(\"ts\" AT TIME ZONE 'UTC' > CAST('2025-12-10T17:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))"
+        );
+        // A zone other than UTC keeps `AT TIME ZONE`, which date functions read.
+        let seoul = cast(
+            col("ts"),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("Asia/Seoul"))),
+        );
+        assert_eq!(
+            unparse_with_columns(&seoul),
+            "\"ts\" AT TIME ZONE 'Asia/Seoul'"
         );
     }
 
