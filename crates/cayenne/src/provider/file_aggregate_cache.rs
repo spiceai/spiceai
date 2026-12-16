@@ -122,9 +122,11 @@ const MAX_FILL_BUFFER_BYTES: usize = 4 * MAX_ENTRY_BYTES;
 
 /// Bytes an entry costs beyond its batches' buffers: its key, the store's index
 /// and recency entries, and the batch and array structures. Measured as
-/// resident bytes per entry over 200,000 entries (glibc malloc): 1,086 for a
-/// one-row, one-column state.
-const ENTRY_OVERHEAD_BYTES: usize = 1_086;
+/// resident bytes per entry (glibc malloc, each case in its own process) and
+/// averaged over the load the store's index keeps as it grows: 1,253 for a
+/// one-row, one-column state with 104 bytes of buffers (1,159 to 1,402 across
+/// that load).
+const ENTRY_OVERHEAD_BYTES: usize = 1_150;
 
 /// Bytes each column of a state past the first costs beyond its buffers: its
 /// array structure and allocations. Measured as resident bytes per compacted
@@ -557,9 +559,7 @@ impl Default for FileAggregateCache {
 
 impl Drop for FileAggregateCache {
     fn drop(&mut self) {
-        // Freed after the lock is released, so file opens do not wait on it.
-        let entries = self.store.lock().drop_table(self.id);
-        drop(entries);
+        self.drop_entries();
     }
 }
 
@@ -606,7 +606,7 @@ impl FileAggregateCache {
 
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        // Freed after the lock is released, so file opens do not wait on it.
+        // Freed once the lock is released.
         let entries = self.store.lock().drop_table(self.id);
         drop(entries);
     }

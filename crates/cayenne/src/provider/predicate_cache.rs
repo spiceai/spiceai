@@ -122,12 +122,18 @@ use super::scan_cache_store::{Store, StoreKey};
 /// sets the budget (see [`set_budget`]).
 const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Bytes an entry costs beyond its serialized bitmap: its key, the store's
-/// index and recency entries, and the in-memory bitmap's slack over its
-/// serialized form for one container. Measured as resident bytes per entry over
-/// 400,000 entries (glibc malloc): 580 for an empty bitmap and 706 for one of
-/// ten scattered positions. The larger is charged.
-const ENTRY_OVERHEAD_BYTES: usize = 706;
+/// Bytes an entry costs beyond its serialized bitmap when the bitmap is empty:
+/// its key, the store's index and recency entries, and the bitmap. Measured as
+/// resident bytes per entry (glibc malloc, each case in its own process) and
+/// averaged over the load the store's index keeps as it grows: 643 for an
+/// empty bitmap (8 bytes serialized; 580 to 745 across that load) and 1,058
+/// for one container of ten positions (48 serialized; 995 to 1,160).
+const ENTRY_OVERHEAD_BYTES: usize = 640;
+
+/// Bytes a non-empty bitmap's first container costs beyond its serialized
+/// form: the B-tree leaf that holds the bitmap's high keys, and the container.
+/// Measured as above.
+const FIRST_CONTAINER_BYTES: usize = 380;
 
 /// Bytes each container of a bitmap past the first costs beyond its
 /// serialized form: its slot in the bitmap and its own allocation. Measured as
@@ -245,6 +251,7 @@ fn entry_bytes(positions: &RoaringTreemap) -> usize {
         .sum();
     positions.serialized_size()
         + ENTRY_OVERHEAD_BYTES
+        + containers.min(1) * FIRST_CONTAINER_BYTES
         + containers.saturating_sub(1) * CONTAINER_OVERHEAD_BYTES
 }
 
@@ -468,9 +475,7 @@ impl Default for PredicateCache {
 
 impl Drop for PredicateCache {
     fn drop(&mut self) {
-        // Freed after the lock is released, so file opens do not wait on it.
-        let entries = self.store.lock().drop_table(self.id);
-        drop(entries);
+        self.drop_entries();
     }
 }
 
@@ -552,7 +557,7 @@ impl PredicateCache {
 
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        // Freed after the lock is released, so file opens do not wait on it.
+        // Freed once the lock is released.
         let entries = self.store.lock().drop_table(self.id);
         drop(entries);
     }

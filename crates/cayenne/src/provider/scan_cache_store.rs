@@ -142,21 +142,27 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
 
     /// Takes `key`'s entry out of the entries and the file index; the caller
     /// settles its recency and bytes.
+    ///
+    /// Each collection it removes from asks to keep room for twice its keys.
+    /// `shrink_to` reallocates only when that fits in fewer buckets than the
+    /// collection has, so a collection shrinks, at least by half, once about a
+    /// quarter full: one that once held many keys does not keep that capacity,
+    /// uncharged, for as long as it holds a few. It compares the allocation's
+    /// buckets, where `capacity()` can report fewer slots once removals leave
+    /// tombstones. The entries and a table's file index keep room for at least
+    /// 1,024 and 16 keys. The entries charge their keys' slots at the load a
+    /// growing collection keeps.
     fn unlink(&mut self, key: &K) -> Option<StoreEntry<V>> {
         let entry = self.entries.remove(key)?;
-        if let Some(capacity) = shrunk(self.entries.len(), self.entries.capacity(), 1024) {
-            self.entries.shrink_to(capacity);
-        }
+        self.entries.shrink_to((2 * self.entries.len()).max(1024));
         if let Some(files) = self.files.get_mut(&key.table()) {
             if let Some(keys) = files.get_mut(key.file()) {
                 keys.remove(key);
                 if keys.is_empty() {
                     files.remove(key.file());
-                    if let Some(capacity) = shrunk(files.len(), files.capacity(), 16) {
-                        files.shrink_to(capacity);
-                    }
-                } else if let Some(capacity) = shrunk(keys.len(), keys.capacity(), 1) {
-                    keys.shrink_to(capacity);
+                    files.shrink_to((2 * files.len()).max(16));
+                } else {
+                    keys.shrink_to(2 * keys.len());
                 }
             }
             if files.is_empty() {
@@ -204,9 +210,7 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
                 values.push(entry.value);
             }
         }
-        if let Some(capacity) = shrunk(self.entries.len(), self.entries.capacity(), 1024) {
-            self.entries.shrink_to(capacity);
-        }
+        self.entries.shrink_to((2 * self.entries.len()).max(1024));
         values
     }
 
@@ -249,15 +253,6 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     pub(crate) fn eviction_order(&self) -> Vec<K> {
         self.recency.values().cloned().collect()
     }
-}
-
-/// The capacity to shrink a collection of `len` keys and `capacity` slots to,
-/// once it is a quarter full: twice its keys, so a collection that once held
-/// many keys does not keep that capacity, uncharged, for as long as it holds a
-/// few. One of at most four times `floor` slots keeps them. The entries charge
-/// their keys' slots at the load a growing collection keeps.
-fn shrunk(len: usize, capacity: usize, floor: usize) -> Option<usize> {
-    (capacity > 4 * len.max(floor)).then_some(2 * len)
 }
 
 #[cfg(test)]
