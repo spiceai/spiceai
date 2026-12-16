@@ -616,8 +616,11 @@ pub(crate) async fn delete_in_batches(
 /// the key, which lists as an unfinished upload until the write finishes.
 ///
 /// A multipart upload stays open from before its first request until its
-/// handle is dropped, after it completes or aborts; a PUT, until its request
-/// returns. A write completes its uploads only when it publishes them, after
+/// handle is dropped, after it completes or aborts; a PUT, while its caller
+/// awaits it. A caller that drops a PUT before it returns, like one that
+/// drops an upload's handle, gives up the write: a local directory may still
+/// finish it, and the sweep may abort its stage once it is older than the
+/// floor. A write completes its uploads only when it publishes them, after
 /// the sink has closed every file, so a long write keeps uploads open, and
 /// unnamed by any record of its files, for its whole duration. The orphan
 /// sweep never aborts an upload of a key open here.

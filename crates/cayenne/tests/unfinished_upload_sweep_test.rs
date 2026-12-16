@@ -722,7 +722,7 @@ async fn a_put_in_flight_keeps_the_unfinished_upload_of_its_key_whatever_its_age
     writer
         .await
         .expect("join the writer")
-        .expect("the held write and its index runs finish");
+        .expect("the held write finishes");
     rig.raw
         .head(&key)
         .await

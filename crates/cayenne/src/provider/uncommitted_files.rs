@@ -475,7 +475,7 @@ impl UncommittedFiles {
 
     /// Whether a write of this process has an upload of `location` open: a
     /// multipart upload begun and its handle not yet dropped after it completed
-    /// or aborted, or a PUT whose request has not returned. A write
+    /// or aborted, or a PUT its caller still awaits. A write
     /// publishes its uploads only after the sink closes every file, so until
     /// then an upload is open here and no file record names it. The orphan
     /// sweep never aborts such an upload, whatever its age.
