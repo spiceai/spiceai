@@ -653,8 +653,13 @@ impl RowCheck {
         };
         let acked = i128::from(self.acked_rows);
         (added < acked).then(|| {
+            let trailing = if self.count_error.is_empty() {
+                String::new()
+            } else {
+                format!(" (later counts failed: {})", self.count_error)
+            };
             format!(
-                "row check: otel_logs gained {added} rows but the run's Exports acknowledged {acked}"
+                "row check: otel_logs gained {added} rows but the run's Exports acknowledged {acked}{trailing}"
             )
         })
     }
@@ -3058,6 +3063,7 @@ async fn run_benchmark(
     }
 
     let soak_gate = soak_win.gate_input(&s, final_offered, soak_dur_sec);
+    let soak_ingest_p99 = soak_win.ingest_hist.percentile(0.99);
     let mut soak_breaches = Vec::new();
     if cancelled {
         soak_breaches.push(format!("run cancelled during the {cancelled_phase}"));
@@ -3065,7 +3071,7 @@ async fn run_benchmark(
     soak_breaches.extend(load_gate_breaches(&cfg.args, &soak_gate));
     soak_breaches.extend(latency_breaches(
         &cfg.args,
-        soak_win.ingest_hist.percentile(0.99),
+        soak_ingest_p99,
         soak_win.query_hist.percentile(0.99),
         soak_win.freshness_hist.percentile(0.99),
     ));
@@ -3087,10 +3093,9 @@ async fn run_benchmark(
             frame_mib,
             cfg.args.max_ingest_p99_ms,
         ),
-        soak_win
-            .ingest_hist
-            .percentile(0.99)
-            .is_some_and(|p| p <= cfg.args.max_ingest_p99_ms),
+        soak_gate.achieved_mib < soak_gate.offered_mib * cfg.args.min_achieved_ratio
+            && soak_gate.ingest_error_ratio() <= cfg.args.max_ingest_error_ratio
+            && soak_ingest_p99.is_some_and(|p| p <= cfg.args.max_ingest_p99_ms),
         generator_cpu_cores,
         generator_cpu_available_cores,
     );
@@ -3135,7 +3140,7 @@ async fn run_benchmark(
         soak_raw_bytes: s.raw_bytes,
         soak_rows_per_second: soak_rows_per_sec,
         soak_start_offset_seconds,
-        ingest_p99_ms: soak_win.ingest_hist.percentile(0.99),
+        ingest_p99_ms: soak_ingest_p99,
         ingest_p999_ms: soak_win.ingest_hist.percentile(0.999),
         ingest_errors: s.ingest_err,
         ingest_requests: s.ingest_ok + s.ingest_err,
@@ -3521,20 +3526,22 @@ fn workers_short_of_rate(
 }
 
 /// Why the generator, not the server, limited the soak: it used nearly all the CPU it may use,
-/// or its `workers` were too few for the rate (`workers_short`) and inside Exports nearly all
-/// the time while those Exports met the ingest P99 limit. Busy workers with Exports over that
-/// limit are a server result, which the latency and achieved-rate gates judge.
+/// or its `workers` were too few for the rate (`workers_short`), inside Exports nearly all the
+/// time, and the soak fell short of its achieved-rate gate while the Exports themselves were
+/// healthy (`short_with_healthy_exports`: error ratio and ingest P99 within their limits). Busy
+/// workers with failing or slow Exports are a server result, which the server's gates judge.
 fn generator_bound_reason(
     utilization: f64,
     workers: usize,
     workers_short: bool,
-    ingest_p99_within_limit: bool,
+    short_with_healthy_exports: bool,
     cpu_cores: Option<f64>,
     available_cores: f64,
 ) -> Option<String> {
-    if workers_short && ingest_p99_within_limit && utilization >= GENERATOR_SATURATED_UTILIZATION {
+    if workers_short && short_with_healthy_exports && utilization >= GENERATOR_SATURATED_UTILIZATION
+    {
         return Some(format!(
-            "generator-bound: all {workers} ingest workers were inside Exports {:.0}% of the soak with Exports within the P99 limit, so the rate is not a valid server result",
+            "generator-bound: all {workers} ingest workers were inside Exports {:.0}% of the soak and it fell short of the offered rate with healthy Exports, so the rate is not a valid server result",
             utilization * 100.0
         ));
     }
@@ -4919,6 +4926,8 @@ mod tests {
         records: Arc<AtomicU64>,
         /// Written records that `count(*)` leaves out, as if the table lost them.
         lost_rows: Arc<AtomicU64>,
+        /// While set, the row count answers HTTP 500.
+        count_fails: Arc<AtomicBool>,
     }
 
     fn build_test_chunk() -> Result<(Bytes, Bytes, String)> {
@@ -5000,6 +5009,12 @@ mod tests {
         }
         lock_unpoisoned(&st.seen_queries).push(body.clone());
         if body.starts_with("SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '") {
+            if st.count_fails.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "count failed".to_string(),
+                );
+            }
             let n = st
                 .records
                 .load(Ordering::SeqCst)
@@ -5130,6 +5145,7 @@ mod tests {
         seen_queries: Arc<Mutex<Vec<String>>>,
         records: Arc<AtomicU64>,
         lost_rows: Arc<AtomicU64>,
+        count_fails: Arc<AtomicBool>,
         grpc_handle: tokio::task::JoinHandle<()>,
         http_handle: tokio::task::JoinHandle<()>,
     }
@@ -5145,6 +5161,7 @@ mod tests {
         let seen_queries = Arc::new(Mutex::new(Vec::new()));
         let metrics_reqs = Arc::new(Mutex::new(Vec::new()));
         let lost_rows = Arc::new(AtomicU64::new(0));
+        let count_fails = Arc::new(AtomicBool::new(false));
         let (manifest, chunk, rel) = build_test_chunk()?;
 
         let grpc_lis = TcpListener::bind("127.0.0.1:0").await?;
@@ -5182,6 +5199,7 @@ mod tests {
             seen_queries: Arc::clone(&seen_queries),
             records: Arc::clone(&records),
             lost_rows: Arc::clone(&lost_rows),
+            count_fails: Arc::clone(&count_fails),
         };
         let manifest_route = "/log-corpus/manifest/chunks.jsonl";
         let expected_rel = rel;
@@ -5225,6 +5243,7 @@ mod tests {
             seen_queries,
             records,
             lost_rows,
+            count_fails,
             grpc_handle,
             http_handle,
         })
@@ -5471,6 +5490,82 @@ mod tests {
         Ok(())
     }
 
+    /// A ledger that acknowledged `rows` rows.
+    fn ledger_with(rows: u64) -> RowLedger {
+        let ledger = RowLedger::default();
+        ledger.acked.store(rows, Ordering::Relaxed);
+        ledger
+    }
+
+    #[tokio::test]
+    async fn final_row_check_counts_again_until_the_deadline() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        srv.records.store(100, Ordering::SeqCst);
+        srv.lost_rows.store(100, Ordering::SeqCst);
+        let lost_rows = Arc::clone(&srv.lost_rows);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            lost_rows.store(0, Ordering::SeqCst);
+        });
+        let sql = row_count_sql(
+            &base_scenario_config(String::new(), String::new(), 1, 1).args,
+            0,
+        );
+        let started = Instant::now();
+        // A 2 s wait is shorter than the 5 s poll: the check must still count again at the end.
+        let rc = final_row_check(
+            &reqwest::Client::new(),
+            &srv.http_ep,
+            "test-read-key",
+            &sql,
+            0,
+            &ledger_with(100),
+            Duration::from_secs(2),
+        )
+        .await;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        assert!(rc.exact, "{rc:?}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_row_check_keeps_a_trailing_count_error() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        srv.records.store(90, Ordering::SeqCst);
+        let count_fails = Arc::clone(&srv.count_fails);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            count_fails.store(true, Ordering::SeqCst);
+        });
+        let sql = row_count_sql(
+            &base_scenario_config(String::new(), String::new(), 1, 1).args,
+            0,
+        );
+        let rc = final_row_check(
+            &reqwest::Client::new(),
+            &srv.http_ep,
+            "test-read-key",
+            &sql,
+            0,
+            &ledger_with(100),
+            Duration::from_secs(2),
+        )
+        .await;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        assert_eq!(rc.table_rows_after, Some(90));
+        assert!(rc.count_error.contains("500"), "{rc:?}");
+        assert!(
+            rc.breach()
+                .is_some_and(|b| b.contains("later counts failed")),
+            "{:?}",
+            rc.breach()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn scenario_e2e_verify_rows_skips_the_count_when_cancelled() -> Result<()> {
         let srv = start_mock_servers(false, 0).await?;
@@ -5535,19 +5630,19 @@ mod tests {
             None
         );
         assert_eq!(
-            generator_bound_reason(0.97, 211, false, false, Some(1.0), 16.0),
+            generator_bound_reason(0.97, 211, false, true, Some(1.0), 16.0),
             None,
             "busy workers sized for the rate mean slow Exports, which the server's gates judge"
         );
         assert_eq!(
             generator_bound_reason(0.97, 1024, true, false, Some(1.0), 16.0),
             None,
-            "too few workers but Exports over the P99 limit is still a server result"
+            "too few workers, but the soak met its rate or its Exports failed or were slow"
         );
         assert_eq!(
-            generator_bound_reason(0.97, 1024, true, true, Some(1.0), 16.0).as_deref(),
+            generator_bound_reason(0.97, 1026, true, true, Some(1.0), 16.0).as_deref(),
             Some(
-                "generator-bound: all 1024 ingest workers were inside Exports 97% of the soak with Exports within the P99 limit, so the rate is not a valid server result"
+                "generator-bound: all 1026 ingest workers were inside Exports 97% of the soak and it fell short of the offered rate with healthy Exports, so the rate is not a valid server result"
             )
         );
         assert_eq!(
@@ -5682,6 +5777,16 @@ mod tests {
         assert_eq!(
             check(100, Some(149), 50, 0).breach().as_deref(),
             Some("row check: otel_logs gained 49 rows but the run's Exports acknowledged 50")
+        );
+        let trailing = RowCheck {
+            count_error: "HTTP 500: boom".to_string(),
+            ..check(100, Some(149), 50, 0)
+        };
+        assert_eq!(
+            trailing.breach().as_deref(),
+            Some(
+                "row check: otel_logs gained 49 rows but the run's Exports acknowledged 50 (later counts failed: HTTP 500: boom)"
+            )
         );
         assert_eq!(
             check(100, Some(90), 50, 0).breach().as_deref(),
