@@ -35,14 +35,9 @@ use super::{
     ConnectorComponent, ConnectorContext, ConnectorParams, DataConnector, DataConnectorError,
     DataConnectorFactory, ParameterSpec, sink::SinkConnector,
 };
-use crate::component::dataset::{
-    DatasetSpec,
-    acceleration::{Engine, Mode},
-};
+use crate::component::dataset::DatasetSpec;
 use crate::otlp_datasets::{
-    OTLP_CONNECTOR, acceleration_required_message, destructive_refresh_message,
-    keeps_stored_records, rebuilding_mode_message, signal_of_from, store_projection,
-    unknown_signal_message,
+    OTLP_CONNECTOR, StoreAcceleration, otlp_store_columns, signal_of_from, unknown_signal_message,
 };
 
 /// Connector name for `from: otlp:<signal>`.
@@ -60,36 +55,20 @@ impl OtlpConnectorFactory {
 }
 
 /// The connector a dataset of `spec` reads, or why it cannot load: E4 for a `from` that names
-/// no signal, E6 for a dataset Cayenne does not accelerate, a `refresh_mode` that would replace
-/// the stored records with the empty source or a `mode: file_update` that would recreate them
-/// from it, and E5 for `columns:` that drop a required column or name one the store does not
-/// have.
+/// no signal, then the rules of [`otlp_store_columns`], which also decide which datasets
+/// store a signal, so a dataset this refuses is never one.
 fn connector_for(spec: &DatasetSpec) -> Result<SinkConnector, String> {
     let Some(Ok(signal)) = signal_of_from(&spec.from) else {
         return Err(unknown_signal_message(&spec.from));
     };
-    let Some(acceleration) = spec
-        .acceleration
-        .as_ref()
-        .filter(|acceleration| acceleration.enabled && acceleration.engine == Engine::Cayenne)
-    else {
-        return Err(acceleration_required_message(signal));
-    };
-    if let Some(refresh_mode) = acceleration
-        .refresh_mode
-        .filter(|mode| !keeps_stored_records(Some(*mode)))
-    {
-        return Err(destructive_refresh_message(signal, refresh_mode));
-    }
-    if acceleration.mode == Mode::FileUpdate {
-        return Err(rebuilding_mode_message(signal));
-    }
-    let schema = signal.store_schema();
-    let schema = match store_projection(
+    let projection = otlp_store_columns(
         signal,
+        StoreAcceleration::of_dataset(spec.acceleration.as_ref()),
         spec.columns.iter().map(|column| column.name.as_str()),
         spec.time_column.as_deref(),
-    )? {
+    )?;
+    let schema = signal.store_schema();
+    let schema = match projection {
         Some(projection) => Arc::new(
             schema
                 .project(&projection)
@@ -142,7 +121,7 @@ data_connector_api::register_data_connector!("otlp", OtlpConnectorFactory);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::dataset::acceleration::Acceleration;
+    use crate::component::dataset::acceleration::{Acceleration, Engine, Mode};
     use crate::otlp_datasets::OtlpSignal;
     use datafusion::common::TableReference;
     use datafusion::datasource::TableProvider;
@@ -218,10 +197,9 @@ mod tests {
                 refresh_mode: mode,
                 ..cayenne()
             });
-            assert!(
-                connector_for(&spec("otlp:traces", acceleration, &[])).is_ok(),
-                "{mode:?}"
-            );
+            let mut spec = spec("otlp:traces", acceleration, &[]);
+            spec.time_column = Some("timestamp".to_string());
+            assert!(connector_for(&spec).is_ok(), "{mode:?}");
         }
         for (mode, name) in [
             (RefreshMode::Full, "full"),
@@ -261,6 +239,49 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    /// An `append` refresh orders what it reads by the time column or the primary key, and
+    /// the acceleration refuses one with neither; the connector refuses it first, naming the
+    /// signal's time column.
+    #[test]
+    fn an_append_refresh_needs_a_time_column_or_a_primary_key() {
+        use crate::component::dataset::acceleration::RefreshMode;
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+        let append = Acceleration {
+            refresh_mode: Some(RefreshMode::Append),
+            ..cayenne()
+        };
+        assert_eq!(
+            connector_for(&spec("otlp:metrics", Some(append.clone()), &[])).err(),
+            Some("`acceleration.refresh_mode: append` needs `time_column` or `acceleration.primary_key`. Set `time_column: time_unix_nano` and `time_format: unix_nanos`, or leave `acceleration.refresh_mode` unset. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+        );
+        let mut timed = spec("otlp:metrics", Some(append.clone()), &[]);
+        timed.time_column = Some("time_unix_nano".to_string());
+        connector_for(&timed).expect("a time column orders an append refresh");
+        let keyed = Acceleration {
+            primary_key: Some(ColumnReference::new(vec![
+                "time_unix_nano".to_string(),
+                "series_hash".to_string(),
+            ])),
+            ..append
+        };
+        connector_for(&spec("otlp:metrics", Some(keyed), &[]))
+            .expect("a primary key orders an append refresh");
+    }
+
+    /// `refresh_sql` reads the empty source, so it could only narrow the table's columns,
+    /// past the columns every dataset keeps.
+    #[test]
+    fn refresh_sql_fails() {
+        let acceleration = Some(Acceleration {
+            refresh_sql: Some("SELECT body FROM d".to_string()),
+            ..cayenne()
+        });
+        assert_eq!(
+            connector_for(&spec("otlp:logs", acceleration, &[])).err(),
+            Some("OpenTelemetry logs arrive only by export, so `acceleration.refresh_sql` selects none of them. Remove it, and list the columns to keep in `columns:`. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+        );
     }
 
     #[test]

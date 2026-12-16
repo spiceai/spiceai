@@ -46,7 +46,8 @@ use super::{
     ParameterSpec,
 };
 use crate::otlp_datasets::{
-    RETIRED_LOGS_PARAM, deprecated_metrics_param_message, retired_logs_param_message,
+    OtlpSignal, RETIRED_LOGS_PARAM, StoreAcceleration, deprecated_metrics_param_message,
+    keeps_exports_error, retired_logs_param_message,
 };
 
 /// The schema a `sink` source advertises when it has no acceleration to inherit from.
@@ -261,12 +262,29 @@ impl DataConnectorFactory for SinkConnectorFactory {
                     }
                     .into());
                 }
-                // The released `otlp_metrics: all` keeps storing metrics, with a warning.
+                // The released `otlp_metrics: all` keeps storing metrics, with a warning, unless
+                // its acceleration would delete them or cannot load, as for `otlp:metrics`.
                 if sets_deprecated_metrics_param(spec) {
                     tracing::warn!(
                         "{}",
                         deprecated_metrics_param_message(&spec.name.to_string())
                     );
+                    if let Some(message) = StoreAcceleration::of_dataset(spec.acceleration.as_ref())
+                        .and_then(|acceleration| {
+                            keeps_exports_error(
+                                OtlpSignal::Metrics,
+                                &acceleration,
+                                spec.time_column.as_deref(),
+                            )
+                        })
+                    {
+                        return Err(DataConnectorError::InvalidConfigurationNoSource {
+                            dataconnector: SINK_DATACONNECTOR.to_string(),
+                            connector_component: params.component.clone(),
+                            message,
+                        }
+                        .into());
+                    }
                 }
             }
 

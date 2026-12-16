@@ -44,6 +44,7 @@ use util::tracers::OnceTracer;
 use util::warn_once;
 
 use crate::Runtime;
+use crate::component::dataset::acceleration::{Acceleration, Engine, Mode};
 use crate::opentelemetry_logs::{LOGS_STORE_SCHEMA, LOGS_TIME_COLUMN};
 use crate::opentelemetry_store::{METRICS_STORE_SCHEMA, OTLP_METRICS_PARAM};
 use crate::opentelemetry_traces::{TRACES_STORE_SCHEMA, TRACES_TIME_COLUMN};
@@ -104,6 +105,16 @@ impl OtlpSignal {
             Self::Logs => &[LOGS_TIME_COLUMN],
             Self::Metrics => &["time_unix_nano", "series_hash"],
             Self::Traces => &[TRACES_TIME_COLUMN],
+        }
+    }
+
+    /// The `time_column` and `time_format` the documented configuration of the signal sets.
+    #[must_use]
+    pub const fn time_column(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Logs => (LOGS_TIME_COLUMN, "timestamptz"),
+            Self::Metrics => ("time_unix_nano", "unix_nanos"),
+            Self::Traces => (TRACES_TIME_COLUMN, "timestamptz"),
         }
     }
 }
@@ -274,6 +285,132 @@ pub fn rebuilding_mode_message(signal: OtlpSignal) -> String {
     )
 }
 
+/// E9, for an `append` refresh of a signal dataset with neither a time column nor a primary
+/// key, which the acceleration cannot run.
+#[must_use]
+pub fn unordered_append_message(signal: OtlpSignal) -> String {
+    let (column, format) = signal.time_column();
+    format!(
+        "`acceleration.refresh_mode: append` needs `time_column` or `acceleration.primary_key`. Set `time_column: {column}` and `time_format: {format}`, or leave `acceleration.refresh_mode` unset. See: {OTLP_DOCS}"
+    )
+}
+
+/// E10, for a signal dataset that sets `acceleration.refresh_sql`, which reads the connector's
+/// empty source, so it could only narrow the table's columns, as `columns:` does.
+#[must_use]
+pub fn refresh_sql_message(signal: OtlpSignal) -> String {
+    format!(
+        "OpenTelemetry {name} arrive only by export, so `acceleration.refresh_sql` selects none of them. Remove it, and list the columns to keep in `columns:`. See: {OTLP_DOCS}",
+        name = signal.name()
+    )
+}
+
+/// The acceleration settings that decide whether a dataset keeps the records exported to it.
+/// They are read alike from a spicepod dataset, to find a signal's stores, and from the
+/// dataset the connector loads, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StoreAcceleration {
+    /// The engine; `None` for an engine the runtime does not have, such as a removed one.
+    pub engine: Option<Engine>,
+    pub refresh_mode: Option<RefreshMode>,
+    /// `mode: file_update`.
+    pub file_update: bool,
+    /// Sets `primary_key`.
+    pub primary_key: bool,
+    /// Sets `refresh_sql`.
+    pub refresh_sql: bool,
+}
+
+impl StoreAcceleration {
+    /// A loaded dataset's acceleration; `None` when it has none enabled.
+    #[must_use]
+    pub fn of_dataset(acceleration: Option<&Acceleration>) -> Option<Self> {
+        acceleration
+            .filter(|acceleration| acceleration.enabled)
+            .map(|acceleration| Self {
+                engine: Some(acceleration.engine),
+                refresh_mode: acceleration.refresh_mode,
+                file_update: acceleration.mode == Mode::FileUpdate,
+                primary_key: acceleration.primary_key.is_some(),
+                refresh_sql: acceleration.refresh_sql.is_some(),
+            })
+    }
+
+    /// A spicepod dataset's acceleration, where an unset engine is Cayenne and a removed one
+    /// is not; `None` when it has none enabled.
+    fn of_spicepod(dataset: &SpicepodDataset) -> Option<Self> {
+        dataset
+            .acceleration
+            .as_ref()
+            .filter(|acceleration| acceleration.enabled)
+            .map(|acceleration| Self {
+                engine: match acceleration.engine.as_deref() {
+                    None => Some(Engine::default()),
+                    Some(engine) => Engine::try_from(engine).ok(),
+                },
+                refresh_mode: acceleration.refresh_mode.clone().map(RefreshMode::from),
+                file_update: acceleration.mode == spicepod::acceleration::Mode::FileUpdate,
+                primary_key: acceleration.primary_key.is_some(),
+                refresh_sql: acceleration.refresh_sql.is_some(),
+            })
+    }
+}
+
+/// Why a dataset with `acceleration` would lose the `signal` records exported to it, or never
+/// load to hold them: a refresh mode that replaces them (E7), a mode that recreates them (E8),
+/// or an `append` refresh it cannot run (E9). `None` when it keeps them.
+#[must_use]
+pub fn keeps_exports_error(
+    signal: OtlpSignal,
+    acceleration: &StoreAcceleration,
+    time_column: Option<&str>,
+) -> Option<String> {
+    if let Some(mode) = acceleration
+        .refresh_mode
+        .filter(|mode| !keeps_stored_records(Some(*mode)))
+    {
+        return Some(destructive_refresh_message(signal, mode));
+    }
+    if acceleration.file_update {
+        return Some(rebuilding_mode_message(signal));
+    }
+    if acceleration.refresh_mode == Some(RefreshMode::Append)
+        && time_column.is_none()
+        && !acceleration.primary_key
+    {
+        return Some(unordered_append_message(signal));
+    }
+    None
+}
+
+/// The store columns a `from: otlp:<signal>` dataset keeps ([`store_projection`]), or why the
+/// connector refuses it: E6 for an acceleration other than Cayenne's, then
+/// [`keeps_exports_error`], E10 for `refresh_sql` and E5 for its `columns:`. A refused
+/// dataset never loads until its configuration changes, so [`store_targets`] leaves it out.
+///
+/// # Errors
+///
+/// The message of the first rule the dataset breaks.
+pub fn otlp_store_columns<'a>(
+    signal: OtlpSignal,
+    acceleration: Option<StoreAcceleration>,
+    columns: impl IntoIterator<Item = &'a str>,
+    time_column: Option<&str>,
+) -> Result<Option<Vec<usize>>, String> {
+    let Some(acceleration) =
+        acceleration.filter(|acceleration| acceleration.engine == Some(Engine::Cayenne))
+    else {
+        return Err(acceleration_required_message(signal));
+    };
+    if let Some(message) = keeps_exports_error(signal, &acceleration, time_column) {
+        return Err(message);
+    }
+    if acceleration.refresh_sql {
+        return Err(refresh_sql_message(signal));
+    }
+    store_projection(signal, columns, time_column)
+}
+
 /// W4, for a `sink` dataset that sets the deprecated `params.otlp_metrics: all`.
 #[must_use]
 pub fn deprecated_metrics_param_message(dataset: &str) -> String {
@@ -313,8 +450,8 @@ pub fn not_ready_message(signal: OtlpSignal, table: &TableReference) -> String {
     )
 }
 
-/// What an export is told when every dataset of its signal failed to load. `UNAVAILABLE`
-/// is retryable, so exporters keep the export while the dataset is fixed.
+/// What an export is told while a dataset of its signal has failed to load. `UNAVAILABLE` is
+/// retryable, so exporters keep the export while the dataset is fixed.
 #[must_use]
 pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
     format!(
@@ -323,11 +460,11 @@ pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String
     )
 }
 
-/// The warning for a signal dataset that failed to load while others of the signal did.
+/// W5, for a signal dataset that failed to load, which holds its signal's exports back.
 #[must_use]
-pub fn skipped_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
+pub fn refused_while_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
     format!(
-        "Dataset '{table}' failed to load, so OpenTelemetry {} exports are stored only in the signal's other datasets until it loads. Its status names the cause. See: {OTLP_DOCS}",
+        "Dataset '{table}' failed to load, so OpenTelemetry {} exports are refused until it loads, and none of the signal's datasets misses one. Its status names the cause. See: {OTLP_DOCS}",
         signal.name()
     )
 }
@@ -335,59 +472,78 @@ pub fn skipped_failed_message(signal: OtlpSignal, table: &TableReference) -> Str
 /// Whether a signal's store datasets can take an export now.
 #[derive(Debug)]
 pub(crate) enum Readiness {
-    /// Every dataset that loaded, and those that failed to load, which miss the export.
-    Ready {
-        targets: Vec<StoreTarget>,
-        failed: Vec<TableReference>,
-    },
-    /// This dataset is still loading, so the export waits for it: stored now, it would miss
-    /// a dataset that will hold the signal's records once it has loaded.
-    Loading(TableReference),
-    /// Every dataset failed to load: `first`, then the `others`.
-    Failed {
-        first: TableReference,
-        others: Vec<TableReference>,
-    },
+    /// Every dataset loaded.
+    Ready(Vec<StoreTarget>),
+    /// `table` has not loaded, so the export waits for it: stored now, it would be missing
+    /// from `table` once that loads. `failed` when its last load ended in an error.
+    NotLoaded { table: TableReference, failed: bool },
 }
 
-/// Sorts `targets` by whether each can store an export: writable once it has loaded, failed
-/// when its load ended in an error, and otherwise still loading (at startup, during a
-/// reload, or before a retried load).
+/// Whether every one of `targets` can store an export now: writable once it has loaded.
 ///
-/// A dataset that failed to load needs its configuration or source fixed, so the export
-/// goes on without it rather than waiting with every other dataset of the signal.
+/// A dataset whose load failed holds the export back like one still loading. Its status does
+/// not tell a failure the loader retries, or one a restart clears (such as a directory it
+/// could not write), from one that lasts until its configuration changes, and storing the
+/// export without it would leave the dataset without the export once it loads. The
+/// configurations that cannot load are left out before this ([`store_targets`]).
 pub(crate) fn readiness(
     targets: Vec<StoreTarget>,
     is_writable: impl Fn(&TableReference) -> bool,
     failed_to_load: impl Fn(&TableReference) -> bool,
 ) -> Readiness {
-    let mut ready = Vec::with_capacity(targets.len());
-    let mut failed = Vec::new();
-    for target in targets {
-        if is_writable(&target.table) {
-            ready.push(target);
-        } else if failed_to_load(&target.table) {
-            failed.push(target.table);
-        } else {
-            return Readiness::Loading(target.table);
-        }
-    }
-    if ready.is_empty() {
-        let mut failed = failed.into_iter();
-        if let Some(first) = failed.next() {
-            return Readiness::Failed {
-                first,
-                others: failed.collect(),
-            };
-        }
-        return Readiness::Ready {
-            targets: ready,
-            failed: Vec::new(),
+    if let Some(table) = targets
+        .iter()
+        .map(|target| &target.table)
+        .find(|table| !is_writable(table))
+    {
+        return Readiness::NotLoaded {
+            table: table.clone(),
+            failed: failed_to_load(table),
         };
     }
-    Readiness::Ready {
-        targets: ready,
-        failed,
+    Readiness::Ready(targets)
+}
+
+/// The datasets an export of `signal` is stored in: `targets`, once every one has loaded
+/// ([`readiness`]), each with the columns its table holds ([`with_table_columns`]).
+///
+/// # Errors
+///
+/// The message for an export that waits for a dataset, which is retryable.
+pub(crate) async fn loaded_targets(
+    engine: &dyn QueryEngine,
+    runtime: Option<&Weak<Runtime>>,
+    signal: OtlpSignal,
+    targets: Vec<StoreTarget>,
+    once_tracer: &OnceTracer,
+) -> Result<Vec<StoreTarget>, String> {
+    match readiness(
+        targets,
+        |table| engine.is_writable(table),
+        |table| load_failed(runtime, table),
+    ) {
+        Readiness::Ready(targets) => with_table_columns(engine, signal, targets).await,
+        Readiness::NotLoaded {
+            table,
+            failed: false,
+        } => {
+            tracing::debug!(
+                "OpenTelemetry export refused: {} dataset '{table}' is not loaded yet",
+                signal.name()
+            );
+            Err(not_ready_message(signal, &table))
+        }
+        Readiness::NotLoaded {
+            table,
+            failed: true,
+        } => {
+            warn_once!(
+                once_tracer,
+                "{}",
+                refused_while_failed_message(signal, &table)
+            );
+            Err(load_failed_message(signal, &table))
+        }
     }
 }
 
@@ -410,17 +566,16 @@ pub(crate) async fn with_table_columns(
             resolved.push(target);
             continue;
         }
-        let not_stored = |cause: &dyn std::fmt::Display| {
-            format!(
-                "Failed to read the columns of the OpenTelemetry {} dataset '{}', so this export was not stored; retry the export. Cause: {cause}",
-                signal.name(),
-                target.table
-            )
-        };
         let table_schema = engine
             .get_arrow_schema(target.table.clone())
             .await
-            .map_err(|error| not_stored(&error))?;
+            .map_err(|error| {
+                format!(
+                    "Failed to read the columns of the OpenTelemetry {} dataset '{}', so this export was not stored; retry the export. Cause: {error}",
+                    signal.name(),
+                    target.table
+                )
+            })?;
         let same_columns = table_schema
             .fields()
             .iter()
@@ -431,7 +586,13 @@ pub(crate) async fn with_table_columns(
         } else {
             let kept = target
                 .with_columns_of(signal, &table_schema)
-                .map_err(|error| not_stored(&error))?;
+                .map_err(|cause| {
+                    format!(
+                        "The OpenTelemetry {} dataset '{}' cannot store this export, so it was not stored: {cause}. See: {OTLP_DOCS}",
+                        signal.name(),
+                        target.table
+                    )
+                })?;
             resolved.push(kept);
         }
     }
@@ -482,7 +643,7 @@ impl StoreTarget {
     }
 
     /// A `from: otlp:<signal>` dataset ([`Self::otlp`]).
-    fn from_otlp(mut self) -> Self {
+    fn into_otlp(mut self) -> Self {
         self.otlp = true;
         self
     }
@@ -497,7 +658,8 @@ impl StoreTarget {
     ///
     /// # Errors
     ///
-    /// When the table holds a column the signal's store does not have.
+    /// When the table holds a column the signal's store does not have, or lacks one every
+    /// dataset of the signal keeps ([`OtlpSignal::required_columns`]).
     pub(crate) fn with_columns_of(
         &self,
         signal: OtlpSignal,
@@ -510,17 +672,26 @@ impl StoreTarget {
             .map(|field| {
                 store.index_of(field.name()).map_err(|_| {
                     format!(
-                        "dataset '{}' holds column '{}', which OpenTelemetry {} do not have",
-                        self.table,
+                        "its table holds column '{}', which OpenTelemetry {} do not have",
                         field.name(),
                         signal.name()
                     )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(missing) = signal
+            .required_columns()
+            .iter()
+            .find(|column| table_schema.index_of(column).is_err())
+        {
+            return Err(format!(
+                "its table has no column '{missing}', which every OpenTelemetry {} dataset keeps",
+                signal.name()
+            ));
+        }
         let projection =
             (indices != (0..store.fields().len()).collect::<Vec<_>>()).then_some(indices);
-        Ok(Self::new(signal, self.table.clone(), projection).from_otlp())
+        Ok(Self::new(signal, self.table.clone(), projection).into_otlp())
     }
 
     /// A target that keeps every store column, for tests that drive an ingest service
@@ -549,30 +720,12 @@ impl StoreTarget {
     }
 }
 
-/// Whether the `otlp` connector loads a spicepod dataset's acceleration: enabled, with an
-/// engine that is Cayenne (E6), a `refresh_mode` that keeps the stored records
-/// ([`keeps_stored_records`]), and a `mode` other than `file_update`. It refuses any other
-/// dataset, which then never loads.
-fn keeps_stored_records_spicepod(dataset: &SpicepodDataset) -> bool {
-    dataset.acceleration.as_ref().is_some_and(|acceleration| {
-        acceleration.enabled
-            && acceleration.engine.as_deref().is_none_or(|engine| {
-                matches!(
-                    runtime_acceleration::Engine::try_from(engine),
-                    Ok(runtime_acceleration::Engine::Cayenne)
-                )
-            })
-            && keeps_stored_records(acceleration.refresh_mode.clone().map(RefreshMode::from))
-            && acceleration.mode != spicepod::acceleration::Mode::FileUpdate
-    })
-}
-
 /// The datasets of `runtime`'s app that store `signal` and set `access: read_write`. A
 /// dataset that does not set it stores nothing, which is logged once per process through
-/// `once_tracer`. A `from: otlp:<signal>` dataset the connector refuses, for its `columns:`
-/// (E5) or its acceleration (E6), never loads until the spicepod changes, and its load error
-/// explains why, so it is left out here rather than holding every export of its signal as
-/// not ready.
+/// `once_tracer`. A dataset its connector refuses ([`otlp_store_columns`], and
+/// [`keeps_exports_error`] for the deprecated `sink` with `otlp_metrics: all`) never loads
+/// until the spicepod changes, and its load error explains why, so it is left out here rather
+/// than holding back every export of its signal ([`readiness`]).
 pub(crate) async fn store_targets(
     runtime: Option<&Weak<Runtime>>,
     signal: OtlpSignal,
@@ -592,32 +745,37 @@ pub(crate) async fn store_targets(
             continue;
         }
         let otlp = signal_of_from(&dataset.from).is_some();
-        if otlp && !keeps_stored_records_spicepod(dataset) {
-            continue;
-        }
-        let table = TableReference::from(dataset.name.as_str());
-        if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
-            warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
-            continue;
-        }
+        let acceleration = StoreAcceleration::of_spicepod(dataset);
+        let time_column = dataset.time_column.as_deref();
         // Only `from: otlp:<signal>` keeps the columns `columns:` lists. A `sink` dataset with
         // the deprecated `otlp_metrics: all` takes every column, as it did before `columns:`
         // selected any: its `columns:` may only describe them, and its table already holds
         // them all.
         let projection = if otlp {
-            let Ok(projection) = store_projection(
+            let Ok(projection) = otlp_store_columns(
                 signal,
+                acceleration,
                 dataset.columns.iter().map(|column| column.name.as_str()),
-                dataset.time_column.as_deref(),
+                time_column,
             ) else {
                 continue;
             };
             projection
         } else {
+            if acceleration.is_some_and(|acceleration| {
+                keeps_exports_error(signal, &acceleration, time_column).is_some()
+            }) {
+                continue;
+            }
             None
         };
+        let table = TableReference::from(dataset.name.as_str());
+        if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
+            warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
+            continue;
+        }
         let target = StoreTarget::new(signal, table, projection);
-        writable.push(if otlp { target.from_otlp() } else { target });
+        writable.push(if otlp { target.into_otlp() } else { target });
     }
     writable
 }
@@ -654,14 +812,12 @@ impl SignalStore {
         }
     }
 
-    /// The datasets an export is stored in: every one that loaded, once none is still
-    /// loading ([`readiness`]). One whose load failed is skipped, with a warning.
+    /// The datasets an export is stored in, once every one has loaded ([`loaded_targets`]).
     ///
     /// # Errors
     ///
     /// `UNIMPLEMENTED` when no dataset stores the signal, which exporters do not retry, and
-    /// `UNAVAILABLE`, which they do, while one of them is still loading or when every one
-    /// failed to load.
+    /// `UNAVAILABLE`, which they do, while one of them has not loaded.
     pub(crate) async fn ready_targets(&self) -> Result<Vec<StoreTarget>, Status> {
         let targets = match &self.targets_override {
             Some(targets) => targets.clone(),
@@ -672,35 +828,15 @@ impl SignalStore {
             warn_once!(self.once_tracer, "{}", message);
             return Err(Status::unimplemented(message));
         }
-        match readiness(
+        loaded_targets(
+            self.datafusion.as_ref(),
+            self.runtime.as_ref(),
+            self.signal,
             targets,
-            |table| self.datafusion.is_writable(table),
-            |table| load_failed(self.runtime.as_ref(), table),
-        ) {
-            Readiness::Ready { targets, failed } => {
-                for table in &failed {
-                    warn_once!(
-                        self.once_tracer,
-                        "{}",
-                        skipped_failed_message(self.signal, table)
-                    );
-                }
-                with_table_columns(self.datafusion.as_ref(), self.signal, targets)
-                    .await
-                    .map_err(Status::unavailable)
-            }
-            Readiness::Loading(table) => {
-                tracing::debug!(
-                    "OpenTelemetry export refused: {} dataset '{table}' is not loaded yet",
-                    self.signal.name()
-                );
-                Err(Status::unavailable(not_ready_message(self.signal, &table)))
-            }
-            Readiness::Failed { first, .. } => Err(Status::unavailable(load_failed_message(
-                self.signal,
-                &first,
-            ))),
-        }
+            &self.once_tracer,
+        )
+        .await
+        .map_err(Status::unavailable)
     }
 
     /// Stores `batches`, one export's `records` in the full store schema, in every target.
@@ -872,7 +1008,7 @@ mod tests {
             )
             .expect("valid columns"),
         )
-        .from_otlp();
+        .into_otlp();
         let store = OtlpSignal::Traces.store_schema();
         let created_with = store
             .project(&[
@@ -906,15 +1042,26 @@ mod tests {
             configured
                 .with_columns_of(OtlpSignal::Traces, &other)
                 .expect_err("not a store column"),
-            "dataset 'spans' holds column 'http_method', which OpenTelemetry traces do not have"
+            "its table holds column 'http_method', which OpenTelemetry traces do not have"
+        );
+        // A table without the time column, such as one `refresh_sql` narrowed, stores nothing
+        // rather than records without their time.
+        let body_only = store
+            .project(&[store.index_of("span_name").expect("span_name")])
+            .expect("projects");
+        assert_eq!(
+            configured
+                .with_columns_of(OtlpSignal::Traces, &body_only)
+                .expect_err("no time column"),
+            "its table has no column 'timestamp', which every OpenTelemetry traces dataset keeps"
         );
     }
 
-    /// A dataset still loading holds every export of its signal back, since it will store
-    /// them once loaded; one whose load failed does not, so the others keep storing, unless
-    /// every one failed.
+    /// Every dataset of a signal that has not loaded holds its exports back, whether it is
+    /// still loading or its load failed, since either may load and would then miss the
+    /// export; the first in the spicepod's order names the cause.
     #[test]
-    fn an_export_waits_for_a_loading_dataset_but_not_a_failed_one() {
+    fn an_export_waits_for_every_store_dataset_to_load() {
         let targets = |names: &[&str]| -> Vec<StoreTarget> {
             names
                 .iter()
@@ -926,94 +1073,157 @@ mod tests {
         let in_list = |names: &'static [&'static str]| {
             move |table: &TableReference| names.contains(&table.table())
         };
-        let tables = |targets: &[StoreTarget]| -> Vec<String> {
-            targets
-                .iter()
-                .map(|target| target.table.to_string())
-                .collect()
-        };
 
         match readiness(targets(&["a", "b"]), in_list(&["a", "b"]), in_list(&[])) {
-            Readiness::Ready { targets, failed } => {
-                assert_eq!(tables(&targets), ["a", "b"]);
-                assert!(failed.is_empty());
-            }
-            other => panic!("every dataset loaded: {other:?}"),
+            Readiness::Ready(targets) => assert_eq!(
+                targets
+                    .iter()
+                    .map(|target| target.table.to_string())
+                    .collect::<Vec<_>>(),
+                ["a", "b"]
+            ),
+            other @ Readiness::NotLoaded { .. } => panic!("every dataset loaded: {other:?}"),
         }
-        match readiness(targets(&["a", "b", "c"]), in_list(&["a"]), in_list(&["b"])) {
-            Readiness::Loading(table) => assert_eq!(table.to_string(), "c"),
-            other => panic!("'c' is still loading: {other:?}"),
+        match readiness(targets(&["a", "b", "c"]), in_list(&["a"]), in_list(&["c"])) {
+            Readiness::NotLoaded { table, failed } => {
+                assert_eq!(table, TableReference::bare("b"));
+                assert!(!failed, "'b' is still loading");
+            }
+            other @ Readiness::Ready(_) => panic!("'b' is still loading: {other:?}"),
         }
         match readiness(
             targets(&["a", "b", "c"]),
             in_list(&["a", "c"]),
             in_list(&["b"]),
         ) {
-            Readiness::Ready { targets, failed } => {
-                assert_eq!(tables(&targets), ["a", "c"]);
-                assert_eq!(failed, [TableReference::bare("b")]);
+            Readiness::NotLoaded { table, failed } => {
+                assert_eq!(table, TableReference::bare("b"));
+                assert!(failed, "'b' failed to load");
             }
-            other => panic!("'b' failed and the others loaded: {other:?}"),
-        }
-        match readiness(targets(&["a", "b"]), in_list(&[]), in_list(&["a", "b"])) {
-            Readiness::Failed { first, others } => {
-                assert_eq!(first.to_string(), "a");
-                assert_eq!(others, [TableReference::bare("b")]);
-            }
-            other => panic!("every dataset failed: {other:?}"),
+            other @ Readiness::Ready(_) => panic!("'b' failed and the others loaded: {other:?}"),
         }
         // A writable dataset stores the export whatever its status says, such as an error
         // from a refresh after it loaded.
         match readiness(targets(&["a"]), in_list(&["a"]), in_list(&["a"])) {
-            Readiness::Ready { targets, failed } => {
-                assert_eq!(tables(&targets), ["a"]);
-                assert!(failed.is_empty());
-            }
-            other => panic!("'a' is writable: {other:?}"),
+            Readiness::Ready(targets) => assert_eq!(targets.len(), 1),
+            other @ Readiness::NotLoaded { .. } => panic!("'a' is writable: {other:?}"),
+        }
+        match readiness(Vec::new(), in_list(&[]), in_list(&[])) {
+            Readiness::Ready(targets) => assert!(targets.is_empty()),
+            other @ Readiness::NotLoaded { .. } => panic!("no dataset: {other:?}"),
         }
     }
 
-    /// A dataset the connector refuses for its acceleration (E6, or a refresh mode that would
-    /// delete its records) never loads, so it must not count as a store; the rule matches the
-    /// connector's, where an unset engine is Cayenne and a removed engine is refused.
+    /// A dataset the connector refuses never loads, so it must not count as a store, and the
+    /// spicepod form of its acceleration is read as the connector reads the loaded form: an
+    /// unset engine is Cayenne and a removed engine is refused.
     #[test]
     fn only_an_acceleration_the_connector_loads_holds_a_signal() {
-        let with = |acceleration: Option<spicepod::acceleration::Acceleration>| {
+        use spicepod::acceleration::{
+            Acceleration as Spec, Mode as SpecMode, RefreshMode as SpecRefresh,
+        };
+        let check = |acceleration: Option<Spec>, time_column: Option<&str>| {
             let mut dataset = spicepod_dataset("otlp:traces", &[]);
             dataset.acceleration = acceleration;
-            keeps_stored_records_spicepod(&dataset)
+            otlp_store_columns(
+                OtlpSignal::Traces,
+                StoreAcceleration::of_spicepod(&dataset),
+                [],
+                time_column,
+            )
         };
+        let loads = |acceleration: Option<Spec>| check(acceleration, None).is_ok();
         let engine = |engine: Option<&str>, enabled: bool| {
-            Some(spicepod::acceleration::Acceleration {
+            Some(Spec {
                 enabled,
                 engine: engine.map(str::to_string),
-                ..spicepod::acceleration::Acceleration::default()
+                ..Spec::default()
             })
         };
-        assert!(with(engine(Some("cayenne"), true)));
-        assert!(with(engine(Some("Cayenne"), true)));
-        assert!(with(engine(None, true)), "an unset engine is Cayenne");
-        assert!(!with(None), "no acceleration");
-        assert!(!with(engine(Some("cayenne"), false)), "disabled");
-        assert!(!with(engine(Some("duckdb"), true)), "a removed engine");
-        assert!(!with(engine(Some("no_such_engine"), true)));
-        let refresh = |mode: spicepod::acceleration::RefreshMode| {
-            Some(spicepod::acceleration::Acceleration {
+        assert!(loads(engine(Some("cayenne"), true)));
+        assert!(loads(engine(Some("Cayenne"), true)));
+        assert!(loads(engine(None, true)), "an unset engine is Cayenne");
+        assert!(!loads(None), "no acceleration");
+        assert!(!loads(engine(Some("cayenne"), false)), "disabled");
+        assert!(!loads(engine(Some("duckdb"), true)), "a removed engine");
+        assert!(!loads(engine(Some("no_such_engine"), true)));
+        let refresh = |mode: SpecRefresh, primary_key: Option<&str>| {
+            Some(Spec {
                 refresh_mode: Some(mode),
-                ..spicepod::acceleration::Acceleration::default()
+                primary_key: primary_key.map(str::to_string),
+                ..Spec::default()
             })
         };
-        assert!(with(refresh(spicepod::acceleration::RefreshMode::Append)));
-        assert!(!with(refresh(spicepod::acceleration::RefreshMode::Full)));
-        assert!(!with(refresh(spicepod::acceleration::RefreshMode::Caching)));
-        assert!(!with(Some(spicepod::acceleration::Acceleration {
-            mode: spicepod::acceleration::Mode::FileUpdate,
-            ..spicepod::acceleration::Acceleration::default()
+        assert!(!loads(refresh(SpecRefresh::Full, None)));
+        assert!(!loads(refresh(SpecRefresh::Caching, None)));
+        assert_eq!(
+            check(refresh(SpecRefresh::Append, None), None),
+            Err(unordered_append_message(OtlpSignal::Traces)),
+            "an append refresh needs an order"
+        );
+        check(refresh(SpecRefresh::Append, None), Some("timestamp"))
+            .expect("a time column orders an append refresh");
+        assert!(loads(refresh(SpecRefresh::Append, Some("span_id"))));
+        assert_eq!(
+            check(
+                Some(Spec {
+                    mode: SpecMode::FileUpdate,
+                    ..Spec::default()
+                }),
+                None
+            ),
+            Err(rebuilding_mode_message(OtlpSignal::Traces))
+        );
+        assert!(loads(Some(Spec {
+            mode: SpecMode::File,
+            ..Spec::default()
         })));
-        assert!(with(Some(spicepod::acceleration::Acceleration {
-            mode: spicepod::acceleration::Mode::File,
-            ..spicepod::acceleration::Acceleration::default()
-        })));
+        assert_eq!(
+            check(
+                Some(Spec {
+                    refresh_sql: Some("SELECT span_name FROM spans".to_string()),
+                    ..Spec::default()
+                }),
+                None
+            ),
+            Err(refresh_sql_message(OtlpSignal::Traces))
+        );
+    }
+
+    /// A deprecated `sink` metrics store keeps its acceleration's other settings, but one that
+    /// would delete what it stored, or cannot load, is refused like `from: otlp:metrics`.
+    #[test]
+    fn a_deprecated_metrics_store_keeps_what_it_stores() {
+        let keeps = |refresh_mode: Option<RefreshMode>, file_update: bool, primary_key: bool| {
+            keeps_exports_error(
+                OtlpSignal::Metrics,
+                &StoreAcceleration {
+                    engine: None,
+                    refresh_mode,
+                    file_update,
+                    primary_key,
+                    refresh_sql: false,
+                },
+                None,
+            )
+        };
+        assert_eq!(keeps(None, false, false), None);
+        assert_eq!(keeps(Some(RefreshMode::Append), false, true), None);
+        assert_eq!(
+            keeps(Some(RefreshMode::Full), false, true),
+            Some(destructive_refresh_message(
+                OtlpSignal::Metrics,
+                RefreshMode::Full
+            ))
+        );
+        assert_eq!(
+            keeps(None, true, true),
+            Some(rebuilding_mode_message(OtlpSignal::Metrics))
+        );
+        assert_eq!(
+            keeps(Some(RefreshMode::Append), false, false),
+            Some(unordered_append_message(OtlpSignal::Metrics))
+        );
     }
 
     #[test]
@@ -1160,6 +1370,31 @@ mod tests {
         assert_eq!(
             not_writable_message(OtlpSignal::Metrics, &TableReference::bare("m")),
             "Dataset 'm' has no write access, so it stores no OpenTelemetry metrics. Set `access: read_write` on it to store them. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            unordered_append_message(OtlpSignal::Logs),
+            "`acceleration.refresh_mode: append` needs `time_column` or `acceleration.primary_key`. Set `time_column: timestamp` and `time_format: timestamptz`, or leave `acceleration.refresh_mode` unset. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            unordered_append_message(OtlpSignal::Metrics),
+            "`acceleration.refresh_mode: append` needs `time_column` or `acceleration.primary_key`. Set `time_column: time_unix_nano` and `time_format: unix_nanos`, or leave `acceleration.refresh_mode` unset. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            refresh_sql_message(OtlpSignal::Traces),
+            "OpenTelemetry traces arrive only by export, so `acceleration.refresh_sql` selects none of them. Remove it, and list the columns to keep in `columns:`. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        let spans = TableReference::bare("spans");
+        assert_eq!(
+            refused_while_failed_message(OtlpSignal::Traces, &spans),
+            "Dataset 'spans' failed to load, so OpenTelemetry traces exports are refused until it loads, and none of the signal's datasets misses one. Its status names the cause. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            load_failed_message(OtlpSignal::Traces, &spans),
+            "The OpenTelemetry traces dataset 'spans' failed to load, so this export was not stored. Fix the dataset, whose status names the cause, and retry the export. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            not_ready_message(OtlpSignal::Traces, &spans),
+            "The OpenTelemetry traces dataset 'spans' is not loaded yet, so this export was not stored; retry the export"
         );
     }
 }

@@ -342,20 +342,17 @@ impl Service {
     /// Datasets that hold every metric of an export: the `from: otlp:metrics` datasets with
     /// `access: read_write`, and `from: sink` ones with the deprecated `otlp_metrics: all`
     /// param ([`crate::otlp_datasets::store_targets`], which warns once about any dataset
-    /// without write access). Of those, the ones that loaded: one whose load failed is
-    /// skipped with a warning, and when every one failed, the export is routed to
-    /// per-metric datasets alone, as when none is configured.
+    /// without write access), once every one has loaded
+    /// ([`crate::otlp_datasets::loaded_targets`]).
     ///
     /// # Errors
     ///
-    /// The not-ready message while one of them is still loading. Until it has, an export is
-    /// refused as retryable rather than acknowledged while missing from that dataset; logs
-    /// and traces are refused the same way. Also a retryable message when the columns of a
-    /// dataset's table cannot be read ([`crate::otlp_datasets::with_table_columns`]).
+    /// The not-ready message while one of them has not loaded, whether it is still loading
+    /// or its load failed. Until it has, an export is refused as retryable rather than
+    /// acknowledged while missing from that dataset; logs and traces are refused the same
+    /// way. Also a retryable message when the columns of a dataset's table cannot be read
+    /// ([`crate::otlp_datasets::with_table_columns`]).
     async fn metrics_store_tables(&self) -> Result<Vec<StoreTarget>, String> {
-        use crate::otlp_datasets::{
-            Readiness, load_failed, readiness, skipped_failed_message, with_table_columns,
-        };
         let targets = if let Some(tables) = &self.store_tables_override {
             tables.clone()
         } else {
@@ -366,39 +363,14 @@ impl Service {
             )
             .await
         };
-        let skip = |failed: &[TableReference]| {
-            for table in failed {
-                warn_once!(
-                    self.once_tracer,
-                    "{}",
-                    skipped_failed_message(OtlpSignal::Metrics, table)
-                );
-            }
-        };
-        match readiness(
+        crate::otlp_datasets::loaded_targets(
+            self.datafusion.as_ref(),
+            self.runtime.as_ref(),
+            OtlpSignal::Metrics,
             targets,
-            |table| self.datafusion.is_writable(table),
-            |table| load_failed(self.runtime.as_ref(), table),
-        ) {
-            Readiness::Ready { targets, failed } => {
-                skip(&failed);
-                with_table_columns(self.datafusion.as_ref(), OtlpSignal::Metrics, targets).await
-            }
-            Readiness::Failed { first, others } => {
-                skip(std::slice::from_ref(&first));
-                skip(&others);
-                Ok(Vec::new())
-            }
-            Readiness::Loading(table) => {
-                tracing::debug!(
-                    "OpenTelemetry export refused: metrics store dataset '{table}' is not loaded yet"
-                );
-                Err(crate::otlp_datasets::not_ready_message(
-                    OtlpSignal::Metrics,
-                    &table,
-                ))
-            }
-        }
+            &self.once_tracer,
+        )
+        .await
     }
 
     /// Writes every data point of the export to each metrics store table, in batches of

@@ -380,6 +380,17 @@ impl AcceleratedTableBuilderError {
     }
 }
 
+/// Whether a table's source holds its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SourceRows {
+    /// The source holds the table's rows, so a refresh may replace the table's with them.
+    #[default]
+    Held,
+    /// The source reads no rows: every row arrives by a write (`sink`, `otlp`), so a refresh
+    /// that replaces the table's rows with the source's would delete them all.
+    None,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -413,9 +424,8 @@ pub struct AcceleratedTable {
     disable_federation: bool,
     /// Controls where writes (INSERT INTO) are directed.
     write_mode: WriteMode,
-    /// The source reads no rows: every row arrives by a write (`sink`, `otlp`), so a
-    /// refresh that replaces the table's rows with the source's would delete them all.
-    source_reads_no_rows: bool,
+    /// Whether the source holds the table's rows.
+    source_rows: SourceRows,
     synchronized_with: Option<SynchronizedTable>,
     /// Child accelerators that should receive cached data when this parent stores new cache entries (caching mode only)
     synchronized_children: caching::SynchronizedChildren,
@@ -809,7 +819,7 @@ pub struct Builder {
     append_stream: Option<ChangesStream>,
     disable_federation: bool,
     write_to_accelerator_only: bool,
-    source_reads_no_rows: bool,
+    source_rows: SourceRows,
     dual_write: bool,
     write_back: bool,
     /// Connector-owned durable write-back delivery, when the source provides it.
@@ -897,7 +907,7 @@ impl Builder {
             synchronize_with: None,
             disable_federation: false,
             write_to_accelerator_only: false,
-            source_reads_no_rows: false,
+            source_rows: SourceRows::default(),
             dual_write: false,
             write_back: false,
             write_back_deliverer: None,
@@ -1067,7 +1077,7 @@ impl Builder {
     /// (`sink`, `otlp`). An on-demand refresh that would replace the table's rows with
     /// the source's is then refused ([`AcceleratedTable::validate_refresh_overrides`]).
     pub fn source_reads_no_rows(&mut self) -> &mut Self {
-        self.source_reads_no_rows = true;
+        self.source_rows = SourceRows::None;
         self
     }
 
@@ -1987,7 +1997,7 @@ impl Builder {
             refresher,
             disable_federation: self.disable_federation,
             write_mode,
-            source_reads_no_rows: self.source_reads_no_rows,
+            source_rows: self.source_rows,
             synchronized_with: self.synchronize_with,
             synchronized_children: Arc::new(RwLock::new(Vec::new())),
             cache_children_closed: Arc::new(AtomicBool::new(false)),
@@ -2249,7 +2259,7 @@ impl AcceleratedTable {
     /// Returns [`Error::InvalidRefreshOverrides`] describing the first problem found.
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
         let refresh = self.refresh_params.read().await.clone();
-        if self.source_reads_no_rows {
+        if self.source_rows == SourceRows::None {
             overrides
                 .validate_keeps_written_rows(&self.dataset_name, &refresh)
                 .context(InvalidRefreshOverridesSnafu)?;

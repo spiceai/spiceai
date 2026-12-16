@@ -1836,7 +1836,7 @@ mod tests {
 
     /// A span in OTLP/JSON as the specification writes it: ids in hex, 64-bit integers as
     /// decimal strings, and enums as their integer values
-    /// (https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
+    /// (<https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding>).
     fn traces_json_body() -> &'static str {
         r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},
             "scopeSpans":[{"scope":{"name":"app.tracer","version":"1.4"},"spans":[{
