@@ -177,7 +177,15 @@ pub fn sort_plan(
         );
         match ReservedSortExec::try_new(Arc::clone(&input), sort_columns, bytes, context) {
             Ok(sort) => Arc::new(sort),
-            Err(_) => Arc::new(ReservedSortExec::try_new(input, sort_columns, 0, context)?),
+            Err(error) => {
+                tracing::debug!(
+                    bytes,
+                    %error,
+                    "Sorting data by columns {:?} as one, with no reserved memory: the memory pool refused the reservation",
+                    sort_columns
+                );
+                Arc::new(ReservedSortExec::try_new(input, sort_columns, 0, context)?)
+            }
         }
     };
     if sorted.properties().output_partitioning().partition_count() <= 1 {
