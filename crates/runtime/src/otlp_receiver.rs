@@ -631,6 +631,8 @@ fn substitute_special_doubles(value: &mut serde_json::Value) -> Result<(), Strin
     match value {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
+                // Check the body's own numbers before a stand-in is put in their place.
+                substitute_special_doubles(child)?;
                 if DOUBLE_FIELDS.contains(&key.as_str()) {
                     replace(child);
                 } else if key == DOUBLE_ARRAY_FIELD
@@ -638,7 +640,6 @@ fn substitute_special_doubles(value: &mut serde_json::Value) -> Result<(), Strin
                 {
                     items.iter_mut().for_each(replace);
                 }
-                substitute_special_doubles(child)?;
             }
         }
         Value::Array(items) => {
