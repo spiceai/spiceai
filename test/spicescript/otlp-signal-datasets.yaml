@@ -1,4 +1,5 @@
 name: otlp-signal-datasets
+duration: 159s
 tags: []
 description: >
   `from: otlp:traces` stores OpenTelemetry spans posted to `/v1/traces` as
@@ -15,7 +16,8 @@ description: >
   names a column the store does not have, or `refresh_mode: full` or
   `mode: file_update` would replace the stored spans with that empty source.
   The datasets that loaded keep storing every export, also while others fail
-  in the acceleration.
+  in the acceleration, and one whose `columns:` gained a column its table does
+  not take keeps storing in the columns it has.
 
 spicepod:
   version: v1
@@ -101,8 +103,8 @@ steps:
         - ['GET /checkout', '1700000000000000000', '250000000', 5b8efff798038103d269b633813fc60c]
         - ['SELECT orders', '1700000000050000000', '150000000', 5b8efff798038103d269b633813fc60c]
         - [flush, '1700000001000000000', null, null]
-  - wait-metric: { name: otlp_spans_written_total, labels: { dataset: otel_traces }, above: 2, timeout: 30s }
-  - wait-metric: { name: otlp_spans_written_total, labels: { dataset: otel_spans }, above: 2, timeout: 30s }
+  - wait-metric: { name: otlp_spans_written, labels: { dataset: otel_traces }, above: 2, timeout: 30s }
+  - wait-metric: { name: otlp_spans_written, labels: { dataset: otel_spans }, above: 2, timeout: 30s }
   # A refresh that would replace the stored spans with the connector's empty
   # source is refused, and they stay; an append adds none.
   - http: { method: POST, path: /v1/datasets/otel_traces/acceleration/refresh, headers: { content-type: application/json }, body: '{"refresh_mode": "full"}' }
@@ -152,7 +154,10 @@ steps:
         spicepod:
           datasets:
             - *traces
-            - *spans
+            # One more column, which the table, created without it, does not take
+            # under the default `on_schema_change: block`: it keeps its columns and
+            # stores the next export in them.
+            - { <<: *spans, columns: [{ name: span_name }, { name: timestamp }, { name: duration_ns }, { name: trace_id }, { name: span_kind }] }
             - *metrics
             - *legacy
             - { from: 'otlp:spans', name: bad_signal, access: read_write, acceleration: { enabled: true, engine: cayenne } }
@@ -197,11 +202,20 @@ steps:
     eventually: 30s
   - assert-status: { dataset: traces_no_key, status: Error }
     eventually: 30s
+  # Their status gives the cause alone: they have no source to wait for.
+  - http: { method: GET, path: /v1/datasets, query: { status: 'true' } }
+    expect:
+      body-contains: ["Failed to initialize data connector: Cannot setup the dataset traces_file_update (otlp) with an invalid configuration. OpenTelemetry traces arrive only by export"]
+      body-lacks: ['Not served: waits for its source']
   - assert-status: { dataset: metrics_no_key, status: Error }
     eventually: 30s
   - query: SELECT span_name, CAST(timestamp AS BIGINT) AS ts, duration_ns, trace_id FROM otel_spans ORDER BY timestamp
     expect: { rows: *span_rows }
     eventually: 30s
+  - query: >-
+      SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'otel_spans' ORDER BY ordinal_position
+    expect: { rows: [[span_name], [timestamp], [duration_ns], [trace_id]] }
   - query: SELECT metric_name, metric_type, value_int, CAST(time_unix_nano AS BIGINT) FROM legacy_metrics
     expect: { rows: *metric_rows }
     eventually: 30s
@@ -223,7 +237,7 @@ steps:
       headers: { content-type: application/json }
       body: '{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeMetrics":[{"metrics":[{"name":"checkout_requests","gauge":{"dataPoints":[{"asInt":"9","timeUnixNano":"1763500002000000000"}]}}]}]}]}'
     expect: { status: 200 }
-  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) FROM otel_metrics ORDER BY time_unix_nano
+  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM otel_metrics ORDER BY t
     expect: { rows: [['7', '1763500000000000000'], ['9', '1763500002000000000']] }
     eventually: 30s
   - assert-log:
@@ -244,7 +258,7 @@ steps:
               name: legacy_metrics
               access: read_write
               acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
-  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) FROM legacy_metrics ORDER BY time_unix_nano
+  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM legacy_metrics ORDER BY t
     expect: { rows: [['7', '1763500000000000000'], ['9', '1763500002000000000']] }
   - http:
       path: /v1/metrics
@@ -252,6 +266,6 @@ steps:
       headers: { content-type: application/json }
       body: '{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeMetrics":[{"metrics":[{"name":"checkout_requests","gauge":{"dataPoints":[{"asInt":"8","timeUnixNano":"1763500001000000000"}]}}]}]}]}'
     expect: { status: 200 }
-  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) FROM legacy_metrics ORDER BY time_unix_nano
+  - query: SELECT value_int, CAST(time_unix_nano AS BIGINT) AS t FROM legacy_metrics ORDER BY t
     expect: { rows: [['7', '1763500000000000000'], ['8', '1763500001000000000'], ['9', '1763500002000000000']] }
     eventually: 30s

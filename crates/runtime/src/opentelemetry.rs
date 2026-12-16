@@ -350,9 +350,12 @@ impl Service {
     ///
     /// The not-ready message while one of them is still loading. Until it has, an export is
     /// refused as retryable rather than acknowledged while missing from that dataset; logs
-    /// and traces are refused the same way.
+    /// and traces are refused the same way. Also a retryable message when the columns of a
+    /// dataset's table cannot be read ([`crate::otlp_datasets::with_table_columns`]).
     async fn metrics_store_tables(&self) -> Result<Vec<StoreTarget>, String> {
-        use crate::otlp_datasets::{Readiness, load_failed, readiness, skipped_failed_message};
+        use crate::otlp_datasets::{
+            Readiness, load_failed, readiness, skipped_failed_message, with_table_columns,
+        };
         let targets = if let Some(tables) = &self.store_tables_override {
             tables.clone()
         } else {
@@ -379,7 +382,7 @@ impl Service {
         ) {
             Readiness::Ready { targets, failed } => {
                 skip(&failed);
-                Ok(targets)
+                with_table_columns(self.datafusion.as_ref(), OtlpSignal::Metrics, targets).await
             }
             Readiness::Failed { first, others } => {
                 skip(std::slice::from_ref(&first));

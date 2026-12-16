@@ -1454,7 +1454,11 @@ impl Runtime {
     /// The reason a file-accelerated dataset that failed to load is not served from
     /// its acceleration, for its status message.
     fn not_served_reason(ds: &Dataset) -> Option<String> {
-        if !ds.is_file_accelerated() {
+        // A `sink` or `otlp` dataset reads no source, so it never waits for one: its status
+        // gives the cause alone.
+        if !ds.is_file_accelerated()
+            || runtime_acceleration::acceleration::is_sink_connector(ds.source())
+        {
             return None;
         }
         Self::waits_for_source_reason(ds)

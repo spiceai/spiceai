@@ -391,6 +391,53 @@ pub(crate) fn readiness(
     }
 }
 
+/// `targets`, each `from: otlp:<signal>` one with the columns its table holds now
+/// ([`StoreTarget::with_columns_of`]). Its table is read once per export, which is a catalog
+/// lookup.
+///
+/// # Errors
+///
+/// The message for an export that cannot be stored because a table's columns could not be
+/// read, which is retryable.
+pub(crate) async fn with_table_columns(
+    engine: &dyn QueryEngine,
+    signal: OtlpSignal,
+    targets: Vec<StoreTarget>,
+) -> Result<Vec<StoreTarget>, String> {
+    let mut resolved = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !target.otlp {
+            resolved.push(target);
+            continue;
+        }
+        let not_stored = |cause: &dyn std::fmt::Display| {
+            format!(
+                "Failed to read the columns of the OpenTelemetry {} dataset '{}', so this export was not stored; retry the export. Cause: {cause}",
+                signal.name(),
+                target.table
+            )
+        };
+        let table_schema = engine
+            .get_arrow_schema(target.table.clone())
+            .await
+            .map_err(|error| not_stored(&error))?;
+        let same_columns = table_schema
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .eq(target.schema.fields().iter().map(|field| field.name()));
+        if same_columns {
+            resolved.push(target);
+        } else {
+            let kept = target
+                .with_columns_of(signal, &table_schema)
+                .map_err(|error| not_stored(&error))?;
+            resolved.push(kept);
+        }
+    }
+    Ok(resolved)
+}
+
 /// Whether the runtime reports that `table`'s load ended in an error.
 pub(crate) fn load_failed(runtime: Option<&Weak<Runtime>>, table: &TableReference) -> bool {
     runtime.and_then(Weak::upgrade).is_some_and(|runtime| {
@@ -409,6 +456,9 @@ pub(crate) struct StoreTarget {
     projection: Option<Vec<usize>>,
     /// The schema of the batches the dataset takes.
     schema: SchemaRef,
+    /// Whether the dataset is `from: otlp:<signal>`, whose table holds the columns it was
+    /// created with until `on_schema_change` evolves them ([`Self::with_columns_of`]).
+    otlp: bool,
 }
 
 impl StoreTarget {
@@ -427,7 +477,50 @@ impl StoreTarget {
             table,
             projection,
             schema,
+            otlp: false,
         }
+    }
+
+    /// A `from: otlp:<signal>` dataset ([`Self::otlp`]).
+    fn from_otlp(mut self) -> Self {
+        self.otlp = true;
+        self
+    }
+
+    /// The target with the columns its table holds, `table_schema`, matched to the store's by
+    /// name and in the table's order.
+    ///
+    /// A table is created with the columns its `columns:` lists, but when they change, the
+    /// acceleration keeps those it was created with unless `on_schema_change` evolves them,
+    /// and Cayenne warns that the change does not take effect. Exports are then stored in the
+    /// columns the table holds, rather than refused until the configuration is reverted.
+    ///
+    /// # Errors
+    ///
+    /// When the table holds a column the signal's store does not have.
+    pub(crate) fn with_columns_of(
+        &self,
+        signal: OtlpSignal,
+        table_schema: &Schema,
+    ) -> Result<Self, String> {
+        let store = signal.store_schema();
+        let indices = table_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                store.index_of(field.name()).map_err(|_| {
+                    format!(
+                        "dataset '{}' holds column '{}', which OpenTelemetry {} do not have",
+                        self.table,
+                        field.name(),
+                        signal.name()
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let projection =
+            (indices != (0..store.fields().len()).collect::<Vec<_>>()).then_some(indices);
+        Ok(Self::new(signal, self.table.clone(), projection).from_otlp())
     }
 
     /// A target that keeps every store column, for tests that drive an ingest service
@@ -523,7 +616,8 @@ pub(crate) async fn store_targets(
         } else {
             None
         };
-        writable.push(StoreTarget::new(signal, table, projection));
+        let target = StoreTarget::new(signal, table, projection);
+        writable.push(if otlp { target.from_otlp() } else { target });
     }
     writable
 }
@@ -591,7 +685,9 @@ impl SignalStore {
                         skipped_failed_message(self.signal, table)
                     );
                 }
-                Ok(targets)
+                with_table_columns(self.datafusion.as_ref(), self.signal, targets)
+                    .await
+                    .map_err(Status::unavailable)
             }
             Readiness::Loading(table) => {
                 tracing::debug!(
@@ -759,6 +855,59 @@ mod tests {
         ] {
             assert_eq!(signal_of_from(other), None, "{other}");
         }
+    }
+
+    /// A table keeps the columns it was created with when `columns:` changes and
+    /// `on_schema_change` does not evolve it, so exports are stored in the table's columns,
+    /// by name and in its order.
+    #[test]
+    fn a_target_takes_the_columns_its_table_holds() {
+        let configured = StoreTarget::new(
+            OtlpSignal::Traces,
+            TableReference::bare("spans"),
+            store_projection(
+                OtlpSignal::Traces,
+                ["timestamp", "span_name", "duration_ns", "span_kind"],
+                Some("timestamp"),
+            )
+            .expect("valid columns"),
+        )
+        .from_otlp();
+        let store = OtlpSignal::Traces.store_schema();
+        let created_with = store
+            .project(&[
+                store.index_of("span_name").expect("span_name"),
+                store.index_of("timestamp").expect("timestamp"),
+                store.index_of("duration_ns").expect("duration_ns"),
+            ])
+            .expect("projects");
+
+        let kept = configured
+            .with_columns_of(OtlpSignal::Traces, &created_with)
+            .expect("every column is a store column");
+        assert_eq!(kept.table, TableReference::bare("spans"));
+        assert_eq!(kept.schema().as_ref(), &created_with);
+        let batch = RecordBatch::new_empty(Arc::clone(&store));
+        let projected = kept.project(&[batch]).expect("projects");
+        assert_eq!(projected[0].schema().as_ref(), &created_with);
+
+        let every = configured
+            .with_columns_of(OtlpSignal::Traces, &store)
+            .expect("every store column");
+        assert!(every.projection.is_none());
+        assert!(every.otlp);
+
+        let other = Schema::new(vec![arrow::datatypes::Field::new(
+            "http_method",
+            arrow::datatypes::DataType::Utf8,
+            true,
+        )]);
+        assert_eq!(
+            configured
+                .with_columns_of(OtlpSignal::Traces, &other)
+                .expect_err("not a store column"),
+            "dataset 'spans' holds column 'http_method', which OpenTelemetry traces do not have"
+        );
     }
 
     /// A dataset still loading holds every export of its signal back, since it will store
