@@ -103,9 +103,33 @@ pub fn take_released_dataset(dataset: &str) -> bool {
 }
 
 /// `dataset` consumes its change source again: a mark left by
-/// [`release_dataset`] no longer describes it.
+/// [`release_dataset`] or [`retire_dataset`] no longer describes it.
 pub fn clear_released_dataset(dataset: &str) {
     RELEASED_DATASETS.lock().remove(dataset);
+    RETIRED_DATASETS.lock().remove(dataset);
+}
+
+/// Datasets that stop consuming their change source on purpose because the
+/// source table they read is gone, by name (see [`retire_dataset`]).
+static RETIRED_DATASETS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Dataset `dataset` stops consuming its change source on purpose, because the
+/// source table it reads was dropped, renamed, or replaced by another table under
+/// its name: no dataset will consume that table's changes again, so the source
+/// need not keep them. Called just before the stream is stopped; the source
+/// consumes the mark when it sees the stream go ([`take_retired_dataset`]), and
+/// a dataset that joins its source again clears it
+/// ([`clear_released_dataset`]).
+pub fn retire_dataset(dataset: &str) {
+    RETIRED_DATASETS.lock().insert(dataset.to_string());
+}
+
+/// Whether `dataset` was retired with [`retire_dataset`] since it last joined
+/// its source, consuming the mark.
+#[must_use]
+pub fn take_retired_dataset(dataset: &str) -> bool {
+    RETIRED_DATASETS.lock().remove(dataset)
 }
 
 /// The current shutdown epoch. Long-running CDC sources capture this at

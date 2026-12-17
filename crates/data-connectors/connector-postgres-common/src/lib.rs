@@ -164,6 +164,37 @@ pub async fn list_tables(
     schema_name: &str,
     include_views: bool,
 ) -> Result<Vec<String>> {
+    Ok(list_table_relations(pool, schema_name, include_views)
+        .await?
+        .into_iter()
+        .map(|relation| relation.name)
+        .collect())
+}
+
+/// A relation found by [`list_table_relations`]: its name and its
+/// `pg_class.oid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRelation {
+    /// The relation name.
+    pub name: String,
+    /// The relation's `pg_class.oid`. A table dropped and created again under
+    /// the same name gets a new one, so it tells the two tables apart where the
+    /// name cannot.
+    pub oid: u32,
+}
+
+/// [`list_tables`], with each relation's `pg_class.oid`, read in the same query
+/// so a name and its OID always describe the same table.
+///
+/// # Errors
+///
+/// Returns an error if a connection can't be obtained from `pool`, or the
+/// query fails.
+pub async fn list_table_relations(
+    pool: &PostgresConnectionPool,
+    schema_name: &str,
+    include_views: bool,
+) -> Result<Vec<TableRelation>> {
     let conn = pool.connect_direct().await.context(ConnectionFailedSnafu)?;
 
     // 'r' = ordinary table, 'p' = partitioned-table parent (both CDC-able);
@@ -178,7 +209,7 @@ pub async fn list_tables(
     let rows = conn
         .conn
         .query(
-            "SELECT c.relname FROM pg_catalog.pg_class c \
+            "SELECT c.relname, c.oid FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 \
              AND c.relkind::text = ANY($2) \
@@ -193,8 +224,13 @@ pub async fn list_tables(
         .await
         .context(QueryFailedSnafu)?;
 
-    let names: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
-    Ok(names)
+    Ok(rows
+        .iter()
+        .map(|row| TableRelation {
+            name: row.get(0),
+            oid: row.get(1),
+        })
+        .collect())
 }
 
 /// A view-like relation that cannot be CDC-accelerated, paired with a

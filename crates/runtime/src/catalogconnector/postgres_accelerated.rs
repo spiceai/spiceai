@@ -79,8 +79,8 @@ use data_components::RefreshableCatalogProvider;
 use data_components::catalog_filter::TableSelector;
 use data_components::postgres::provider::{
     ReplicaIdentityOutcome, check_cdc_prerequisites, classify_replica_identity,
-    ensure_replication_slot_capacity, list_schemas, list_tables, list_views, replica_identity,
-    replication_slot_status, wal_sender_timeout_ms,
+    ensure_replication_slot_capacity, list_schemas, list_table_relations, list_views,
+    replica_identity, replication_slot_status, wal_sender_timeout_ms,
 };
 use data_components::postgres_replication::config::{catalog_slot_name, catalog_slot_name_on};
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
@@ -353,13 +353,18 @@ impl AccelerationSummary {
 }
 
 /// A table already handed off to a background bootstrap/CDC task, tracked across
-/// refreshes: the dataset name it was registered under and how it is
-/// accelerated (so re-plans re-report its [`AccelerationKind`] without
-/// re-querying its replica identity).
+/// refreshes: the dataset name it was registered under, how it is accelerated
+/// (so re-plans re-report its [`AccelerationKind`] without re-querying its
+/// replica identity), and which source table it was built for.
 #[derive(Debug, Clone)]
 struct SpawnedTable {
     dataset_name: String,
     kind: AccelerationKind,
+    /// The source table's `pg_class.oid` when it was spawned. A table dropped
+    /// and created again under the same name between two refreshes keeps its
+    /// name but not its OID, so this is what tells a refresh the dataset now
+    /// describes a table that no longer exists.
+    relation: u32,
 }
 
 /// Discovery found no CDC-eligible table in the catalog. A hard, actionable
@@ -542,6 +547,14 @@ fn report_unshared_slot_drop(
             );
         }
     }
+}
+
+/// The line logged when a table the source no longer has is removed from the
+/// catalog.
+fn retired_table_message(catalog: &str, schema_name: &str, table_name: &str) -> String {
+    format!(
+        "Catalog '{catalog}': table '{schema_name}.{table_name}' was dropped, renamed or recreated at the source, so it is no longer served from its acceleration; a table now under that name is accelerated afresh from the source."
+    )
 }
 
 /// The startup warning for a catalog whose acceleration `mode` starts empty on every
@@ -854,6 +867,45 @@ impl AcceleratedCatalogProvider {
         Ok((dataset_name, dataset))
     }
 
+    /// Stops serving and unloads the dataset spawned for `schema_name.table_name`,
+    /// which the source no longer has as the same table.
+    ///
+    /// The table leaves its schema provider first, so no query resolves it from
+    /// here on, then its dataset is unloaded, which stops its bootstrap and
+    /// change capture. The `spawned` entry goes last, so a later discovery of a
+    /// table under this name builds it as new. The dataset's persisted
+    /// acceleration is kept: a table created again under the name records a new
+    /// source table, so the change capture rebuilds it from the source rather
+    /// than resuming the dropped table's rows.
+    ///
+    /// `PostgreSQL` removes a dropped table from the catalog's publication
+    /// itself, and a renamed one stays a member under its new name, which the
+    /// dataset for the new name reads, so publication membership is left alone.
+    async fn retire_table(&self, schema_name: &str, table_name: &str, spawned: &SpawnedTable) {
+        let provider = self.schemas.read().get(schema_name).map(Arc::clone);
+        let installed = provider.is_some_and(|provider| {
+            provider.tables.write().remove(table_name);
+            provider
+                .dataset_to_table
+                .write()
+                .remove(&spawned.dataset_name);
+            provider.providers.write().remove(table_name).is_some()
+        });
+        tracing::info!(
+            "{}",
+            retired_table_message(&self.catalog_name, schema_name, table_name)
+        );
+        Arc::clone(&self.runtime)
+            .unload_synthesized_dataset(
+                &TableReference::bare(spawned.dataset_name.clone()),
+                installed,
+            )
+            .await;
+        self.spawned
+            .write()
+            .remove(&(schema_name.to_string(), table_name.to_string()));
+    }
+
     /// Returns the schema provider along with the number of discovered
     /// tables that `include`/`exclude` excluded from it, for the catalog's
     /// startup summary.
@@ -872,14 +924,16 @@ impl AcceleratedCatalogProvider {
     ) -> Result<SchemaPlan, Box<dyn std::error::Error + Send + Sync>> {
         // Views can't be CDC-accelerated (no replica identity) -- exclude them at
         // discovery so they never reach the per-table classification below.
-        let table_names = list_tables(&self.pool, schema_name, false)
+        let relations = list_table_relations(&self.pool, schema_name, false)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
         let mut tables = HashMap::new();
+        let mut relation_oids = HashMap::new();
         let mut summary = AccelerationSummary::default();
         let mut to_spawn = Vec::new();
-        for table_name in table_names {
+        for relation in relations {
+            let table_name = relation.name;
             if !self.selector.selects_table(schema_name, &table_name) {
                 summary.excluded += 1;
                 continue;
@@ -890,10 +944,17 @@ impl AcceleratedCatalogProvider {
             // task for a table `refresh()` already knows about. Its stored
             // acceleration kind is re-counted so re-plans keep the by-kind
             // summary/metrics accurate without re-querying its replica identity.
+            //
+            // Only the same source table is reused: one dropped and created
+            // again under this name has a new OID, and is planned as new here
+            // while `refresh` retires the dataset built for the dropped one.
             let spawn_key = (schema_name.to_string(), table_name.clone());
             let already_spawned = {
                 let guard = self.spawned.read();
-                guard.get(&spawn_key).cloned()
+                guard
+                    .get(&spawn_key)
+                    .filter(|spawned| spawned.relation == relation.oid)
+                    .cloned()
             };
 
             let dataset_name = if let Some(spawned) = already_spawned {
@@ -960,10 +1021,17 @@ impl AcceleratedCatalogProvider {
                 let (dataset_name, dataset) = self
                     .build_accelerated_dataset(schema_name, &table_name, &key)
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-                to_spawn.push((table_name.clone(), dataset_name.clone(), kind, dataset));
+                to_spawn.push(PlannedTable {
+                    table_name: table_name.clone(),
+                    dataset_name: dataset_name.clone(),
+                    kind,
+                    relation: relation.oid,
+                    dataset,
+                });
                 dataset_name
             };
 
+            relation_oids.insert(table_name.clone(), relation.oid);
             tables.insert(table_name, dataset_name);
         }
 
@@ -997,6 +1065,7 @@ impl AcceleratedCatalogProvider {
 
         Ok(SchemaPlan {
             tables,
+            relations: relation_oids,
             summary,
             to_spawn,
         })
@@ -1013,15 +1082,45 @@ impl AcceleratedCatalogProvider {
 /// CDC tasks running orphaned against a catalog that never registers.
 struct SchemaPlan {
     tables: HashMap<String, String>,
+    /// `table_name` -> its `pg_class.oid`, for every table in `tables`.
+    relations: HashMap<String, u32>,
     summary: AccelerationSummary,
-    /// `(table_name, dataset_name, acceleration kind, built dataset)` for each
-    /// new table.
-    to_spawn: Vec<(
-        String,
-        String,
-        AccelerationKind,
-        crate::component::dataset::Dataset,
-    )>,
+    /// Each table new this refresh.
+    to_spawn: Vec<PlannedTable>,
+}
+
+/// A table [`SchemaPlan`] built a dataset for, still to be spawned.
+struct PlannedTable {
+    table_name: String,
+    dataset_name: String,
+    kind: AccelerationKind,
+    /// The source table's `pg_class.oid` (see [`SpawnedTable::relation`]).
+    relation: u32,
+    dataset: crate::component::dataset::Dataset,
+}
+
+/// The spawned tables a successful discovery no longer finds as the same source
+/// table: dropped, renamed away, no longer selected, or dropped and created again
+/// under the same name (a new OID).
+///
+/// Only ever computed from a discovery that succeeded for every schema, so a
+/// schema that failed to list never retires its tables: `refresh` returns that
+/// error before it gets here.
+fn retired_tables(
+    spawned: &HashMap<(String, String), SpawnedTable>,
+    plans: &[(String, SchemaPlan)],
+) -> Vec<((String, String), SpawnedTable)> {
+    spawned
+        .iter()
+        .filter(|((schema, table), spawned)| {
+            plans
+                .iter()
+                .find(|(name, _)| name == schema)
+                .and_then(|(_, plan)| plan.relations.get(table))
+                != Some(&spawned.relation)
+        })
+        .map(|(key, spawned)| (key.clone(), spawned.clone()))
+        .collect()
 }
 
 #[async_trait]
@@ -1061,7 +1160,7 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             let built: Vec<&crate::component::dataset::Dataset> = plans
                 .iter()
                 .flat_map(|(_, plan)| plan.to_spawn.iter())
-                .map(|(_, _, _, dataset)| dataset)
+                .map(|planned| &planned.dataset)
                 .collect();
             if !built.is_empty() {
                 let slot = self.resolve_slot(&built).await?;
@@ -1071,7 +1170,7 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
         }
         let slot_name = self.slot_name().to_string();
         for (_, plan) in &mut plans {
-            for (_, _, _, dataset) in &mut plan.to_spawn {
+            for PlannedTable { dataset, .. } in &mut plan.to_spawn {
                 dataset
                     .params
                     .insert(REPLICATION_SLOT_PARAM.to_string(), slot_name.clone());
@@ -1089,7 +1188,7 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
         if let Some(first) = plans
             .iter()
             .find_map(|(_, plan)| plan.to_spawn.first())
-            .map(|(_, _, _, dataset)| dataset)
+            .map(|planned| &planned.dataset)
         {
             self.declared_through.get_or_init(|| first.clone());
         }
@@ -1150,10 +1249,20 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             }));
         }
 
-        // Phase 2: the whole catalog validated -- now spawn the new datasets
-        // (fire-and-forget, same retry-forever semantics as any spicepod-declared
-        // dataset) and build the schema providers. These steps are infallible, so
-        // registration can no longer be left partially applied.
+        // Phase 2: the whole catalog validated -- first retire the datasets of
+        // tables this discovery no longer finds as the same source table, then
+        // spawn the new datasets (fire-and-forget, same retry-forever semantics as
+        // any spicepod-declared dataset) and build the schema providers.
+        //
+        // A retired table is unloaded before anything is spawned: a table
+        // dropped and created again under the same name is spawned below under
+        // the same dataset name, and it must start from the new table, never from
+        // the dataset still holding the dropped one's rows.
+        let retired = retired_tables(&self.spawned.read(), &plans);
+        for ((schema_name, table_name), spawned) in retired {
+            self.retire_table(&schema_name, &table_name, &spawned).await;
+        }
+
         let mut schemas = HashMap::new();
         for (schema_name, plan) in plans {
             // Reuse this schema's existing provider when there is one. It owns
@@ -1166,7 +1275,14 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             );
             *provider.tables.write() = plan.tables;
 
-            for (table_name, dataset_name, kind, dataset) in plan.to_spawn {
+            for PlannedTable {
+                table_name,
+                dataset_name,
+                kind,
+                relation,
+                dataset,
+            } in plan.to_spawn
+            {
                 // Declare where the provider belongs *before* spawning, so the
                 // dataset is never briefly registered under the default catalog:
                 // users reach these tables through this catalog's own namespace,
@@ -1182,7 +1298,11 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
                 );
                 self.spawned.write().insert(
                     (schema_name.clone(), table_name),
-                    SpawnedTable { dataset_name, kind },
+                    SpawnedTable {
+                        dataset_name,
+                        kind,
+                        relation,
+                    },
                 );
                 tokio::spawn(Arc::clone(&self.runtime).load_synthesized_dataset(Arc::new(dataset)));
             }
@@ -1691,6 +1811,74 @@ mod tests {
         assert!(
             message.contains("picked up on the periodic catalog refresh"),
             "discovery-scope note: {message}"
+        );
+    }
+
+    fn plan_of(relations: &[(&str, u32)]) -> SchemaPlan {
+        SchemaPlan {
+            tables: relations
+                .iter()
+                .map(|(table, _)| ((*table).to_string(), format!("ds_{table}")))
+                .collect(),
+            relations: relations
+                .iter()
+                .map(|(table, oid)| ((*table).to_string(), *oid))
+                .collect(),
+            summary: AccelerationSummary::default(),
+            to_spawn: Vec::new(),
+        }
+    }
+
+    /// A spawned table is retired when a successful discovery no longer finds
+    /// it as the same source table: gone from its schema, its schema gone, or
+    /// its name now on a table with another OID (dropped and created again
+    /// between two refreshes, #12110). One still found under its OID is kept.
+    #[test]
+    fn retired_tables_are_those_no_longer_found_as_the_same_source_table() {
+        let spawned_table = |table: &str, relation: u32| SpawnedTable {
+            dataset_name: format!("ds_{table}"),
+            kind: AccelerationKind::PrimaryKey,
+            relation,
+        };
+        let spawned: HashMap<(String, String), SpawnedTable> = [
+            ("public", "kept", 1),
+            ("public", "dropped", 2),
+            ("public", "recreated", 3),
+            ("gone", "in_dropped_schema", 4),
+        ]
+        .into_iter()
+        .map(|(schema, table, oid)| {
+            (
+                (schema.to_string(), table.to_string()),
+                spawned_table(table, oid),
+            )
+        })
+        .collect();
+        let plans = vec![(
+            "public".to_string(),
+            plan_of(&[("kept", 1), ("recreated", 30), ("added", 5)]),
+        )];
+
+        let mut retired: Vec<(String, String, u32)> = retired_tables(&spawned, &plans)
+            .into_iter()
+            .map(|((schema, table), spawned)| (schema, table, spawned.relation))
+            .collect();
+        retired.sort();
+        assert_eq!(
+            retired,
+            vec![
+                ("gone".to_string(), "in_dropped_schema".to_string(), 4),
+                ("public".to_string(), "dropped".to_string(), 2),
+                ("public".to_string(), "recreated".to_string(), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn retired_table_line_names_the_catalog_and_table() {
+        assert_eq!(
+            retired_table_message("pg", "public", "Orders"),
+            "Catalog 'pg': table 'public.Orders' was dropped, renamed or recreated at the source, so it is no longer served from its acceleration; a table now under that name is accelerated afresh from the source."
         );
     }
 

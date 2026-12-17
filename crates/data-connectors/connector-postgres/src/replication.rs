@@ -98,6 +98,68 @@ struct SidecarAppliedLsnStore {
     /// "already covered", leaving the old rows in place and never loading the
     /// new source's.
     identity: String,
+    /// The source table, by OID (see [`SourceRelation`]).
+    relation: SourceRelation,
+}
+
+/// The source table a [`SidecarAppliedLsnStore`] records positions for, told
+/// apart by its `pg_class.oid` from a table created under the same name after it
+/// was dropped.
+///
+/// [`source_identity`] names the table, and a table dropped and created again
+/// keeps the name: a position recorded against the dropped table would then be
+/// resumed onto an acceleration holding the dropped table's rows, and the new
+/// table's rows would never be loaded. Recording the OID beside the position is
+/// what turns that into a rebuild from the source.
+struct SourceRelation {
+    params: ReplicationParams,
+    schema: String,
+    table: String,
+    /// The OID the acceleration's contents describe: the one read when the
+    /// position was first loaded, kept for the life of the stream so a table
+    /// replaced while it runs is caught at the next load rather than recorded as
+    /// the one already loaded.
+    oid: std::sync::OnceLock<u32>,
+}
+
+impl SourceRelation {
+    fn new(params: &ReplicationParams, schema: &str, table: &str) -> Self {
+        Self {
+            params: params.clone(),
+            schema: schema.to_string(),
+            table: table.to_string(),
+            oid: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The table's OID, read from the source the first time it is asked for,
+    /// or `None` while no table has the name.
+    async fn oid(
+        &self,
+    ) -> std::result::Result<Option<u32>, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(oid) = self.oid.get() {
+            return Ok(Some(*oid));
+        }
+        let oid = data_components::postgres_replication::slot::relation_oid(
+            &self.params,
+            &self.schema,
+            &self.table,
+        )
+        .await?;
+        Ok(oid.map(|oid| *self.oid.get_or_init(|| oid)))
+    }
+}
+
+/// Whether a position recorded against table OID `recorded` describes a different
+/// table from the one now under its name, `current`.
+///
+/// Only a difference between two known OIDs is one. A record written before OIDs
+/// were recorded carries none, and is trusted as it was before, so upgrading does
+/// not re-read every table; the next save records the OID. A name with no table
+/// under it right now has nothing to compare against, and the stream's own setup
+/// fails on it.
+fn recorded_for_another_table(recorded: Option<u32>, current: Option<u32>) -> bool {
+    matches!((recorded, current), (Some(recorded), Some(current)) if recorded != current)
 }
 
 /// Identity of the source a watermark was recorded against: endpoint, database,
@@ -115,6 +177,14 @@ fn source_identity(params: &ReplicationParams, schema: &str, table: &str) -> Str
     )
 }
 
+/// The line logged when an acceleration's recorded position belongs to a table
+/// that was dropped and created again under the same name.
+fn replaced_table_message(schema: &str, table: &str) -> String {
+    format!(
+        "The source table '{schema}.{table}' was dropped and created again since this acceleration recorded how far it had been advanced, so the acceleration holds the dropped table's rows; it will be rebuilt from the source rather than resumed."
+    )
+}
+
 /// Serialized form of [`AppliedLsn`] in the sidecar.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredAppliedLsn {
@@ -124,6 +194,10 @@ struct StoredAppliedLsn {
     /// source — the conservative reading, since they cannot be verified.
     #[serde(default)]
     source: Option<String>,
+    /// The `pg_class.oid` of the table the position was recorded against (see
+    /// [`SourceRelation`]). Absent in records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relation: Option<u32>,
 }
 
 #[async_trait::async_trait]
@@ -131,6 +205,11 @@ impl AppliedLsnStore for SidecarAppliedLsnStore {
     async fn load(
         &self,
     ) -> std::result::Result<RecordedPosition, Box<dyn std::error::Error + Send + Sync>> {
+        // Read first, so every later save records the table's OID — including the
+        // saves of a first load, which finds no recorded position, and of a
+        // rebuild — and it is the table's now, which a load is about to read. An
+        // unreachable source fails the load, which rebuilds rather than resumes.
+        let current = self.relation.oid().await?;
         let Some(checkpoint) = self.blobs.get().await? else {
             return Ok(RecordedPosition::Absent);
         };
@@ -147,6 +226,13 @@ impl AppliedLsnStore for SidecarAppliedLsnStore {
             );
             return Ok(RecordedPosition::Unusable(UnusableReason::ForeignSource));
         }
+        if recorded_for_another_table(stored.relation, current) {
+            tracing::warn!(
+                "{}",
+                replaced_table_message(&self.relation.schema, &self.relation.table)
+            );
+            return Ok(RecordedPosition::Unusable(UnusableReason::ForeignSource));
+        }
         Ok(RecordedPosition::At(AppliedLsn { lsn: stored.lsn }))
     }
 
@@ -154,9 +240,17 @@ impl AppliedLsnStore for SidecarAppliedLsnStore {
         &self,
         applied: AppliedLsn,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The OID `load` read, or, when that read failed, read now: a position
+        // recorded without one would be trusted as one from before OIDs were
+        // recorded, and resumed onto a table created again under the name. A
+        // source that cannot be reached fails the save, which leaves the position
+        // unrecorded and the slot holding the changes since the last one, rather
+        // than writing a record that cannot be checked.
+        let relation = self.relation.oid().await?;
         let payload = serde_json::to_string(&StoredAppliedLsn {
             lsn: applied.lsn,
             source: Some(self.identity.clone()),
+            relation,
         })?;
         self.blobs.upsert(&payload).await?;
         Ok(())
@@ -425,6 +519,7 @@ async fn resolve_applied_lsn(
     let store = SidecarAppliedLsnStore {
         blobs,
         identity: source_identity(&repl_params, &schema_name, &table_name),
+        relation: SourceRelation::new(&repl_params, &schema_name, &table_name),
     };
     match store.load().await {
         Ok(RecordedPosition::At(applied)) => applied.lsn,
@@ -502,6 +597,7 @@ pub async fn build_changes_stream(
             Some(blobs) => Arc::new(SidecarAppliedLsnStore {
                 blobs,
                 identity: source_identity(&params_for_stream, &schema_name, &table_name),
+                relation: SourceRelation::new(&params_for_stream, &schema_name, &table_name),
             }),
             None => Arc::new(NoopAppliedLsnStore),
         }
@@ -1444,6 +1540,58 @@ mod tests {
 
     fn empty_params() -> Parameters {
         Parameters::new(vec![], "pg", crate::PARAMETERS)
+    }
+
+    /// Only two known, different OIDs make a recorded position another table's
+    /// (#12110). A record written before OIDs were recorded must keep resuming,
+    /// or upgrading would re-read every accelerated table.
+    #[test]
+    fn a_position_is_another_tables_only_when_both_oids_are_known_and_differ() {
+        for (recorded, current, another) in [
+            (Some(16_384), Some(16_390), true),
+            (Some(16_384), Some(16_384), false),
+            (None, Some(16_384), false),
+            (Some(16_384), None, false),
+            (None, None, false),
+        ] {
+            assert_eq!(
+                recorded_for_another_table(recorded, current),
+                another,
+                "recorded {recorded:?}, current {current:?}"
+            );
+        }
+    }
+
+    /// A watermark written before the OID was recorded still parses, with no
+    /// OID, and a new one carries it.
+    #[test]
+    fn a_watermark_records_the_table_oid_and_reads_one_without_it() {
+        let legacy: StoredAppliedLsn =
+            serde_json::from_str(r#"{"lsn":42,"source":"db:5432/app/public.t"}"#)
+                .expect("a watermark without a relation parses");
+        assert_eq!(
+            (legacy.lsn, legacy.source.as_deref(), legacy.relation),
+            (42, Some("db:5432/app/public.t"), None)
+        );
+
+        let written = serde_json::to_string(&StoredAppliedLsn {
+            lsn: 43,
+            source: Some("db:5432/app/public.t".to_string()),
+            relation: Some(16_390),
+        })
+        .expect("serializes");
+        assert_eq!(
+            written,
+            r#"{"lsn":43,"source":"db:5432/app/public.t","relation":16390}"#
+        );
+    }
+
+    #[test]
+    fn the_replaced_table_line_names_the_table_and_the_rebuild() {
+        assert_eq!(
+            replaced_table_message("public", "Orders"),
+            "The source table 'public.Orders' was dropped and created again since this acceleration recorded how far it had been advanced, so the acceleration holds the dropped table's rows; it will be rebuilt from the source rather than resumed."
+        );
     }
 
     /// Self-signed CA (`CN=Spice Replication Test CA`, `CA:TRUE`), expiring in 2126.

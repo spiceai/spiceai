@@ -114,10 +114,10 @@ const POSTGRES_CONNECTOR_DOCS: &str =
     "https://spiceai.org/docs/components/data-connectors/postgres";
 
 pub use connector_postgres_common::{
-    ReplicaIdentityOutcome, ReplicationSlotStatus, SkipReason, ViewRelation,
+    ReplicaIdentityOutcome, ReplicationSlotStatus, SkipReason, TableRelation, ViewRelation,
     check_cdc_prerequisites, classify_replica_identity, ensure_replication_slot_capacity,
-    list_schemas, list_tables, list_views, primary_key_columns, replica_identity,
-    replication_slot_status, wal_sender_timeout_ms,
+    list_schemas, list_table_relations, list_tables, list_views, primary_key_columns,
+    replica_identity, replication_slot_status, wal_sender_timeout_ms,
 };
 
 /// A single foreign key constraint discovered from `information_schema`.

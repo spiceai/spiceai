@@ -1,0 +1,165 @@
+name: postgres-catalog-drop-recreate
+duration: 249s
+description: >
+  A table of a PostgreSQL catalog accelerated by change capture that is dropped
+  at the source leaves the catalog at its next refresh, and a table created
+  again under the same name is accelerated afresh: it serves the new table's
+  rows and follows its changes, never the rows of the table that was dropped.
+  The same holds when the table is dropped and created again between two
+  refreshes, and, for an acceleration that persists, while Spice is down. A
+  renamed table is served under its new name and nothing remains under the old
+  one. Holds on the memory, file and object-native metastores (#12110).
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  memory: {}
+  file: { catalogs: { '*': { acceleration: { mode: file } } } }
+  # Named with underscores: the variant names the catalog, which queries use unquoted.
+  file_object_native: { catalogs: { '*': { acceleration: { mode: file } } }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-catalog-drop-recreate
+  catalogs:
+    - from: pg:postgres
+      name: pg_${variant.name}
+      params: ${sources.src.params}
+      acceleration: { engine: cayenne, refresh_mode: changes, mode: memory }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE keep (id int PRIMARY KEY, v text);
+        INSERT INTO keep VALUES (1, 'kept');
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'old ' || i FROM generate_series(1, 50) i;
+        CREATE TABLE r (id int PRIMARY KEY, v text);
+        INSERT INTO r VALUES (1, 'renamed');
+        CREATE TABLE u (id int PRIMARY KEY, v text);
+        INSERT INTO u SELECT i, 'old ' || i FROM generate_series(1, 30) i;
+  - start: {}
+  - query: SELECT * FROM pg_${variant.name}.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+  - query: SELECT * FROM pg_${variant.name}.public.r
+    oracle-sql: SELECT * FROM r
+    eventually: 60s
+  - query: SELECT * FROM pg_${variant.name}.public.u
+    oracle-sql: SELECT * FROM u
+    eventually: 60s
+
+  # Drop and rename at the source: the next refresh (every minute) drops the
+  # table and the old name from the catalog. PostgreSQL itself takes a dropped
+  # table out of the publication, and keeps a renamed one under its new name.
+  - source-exec:
+      src: |
+        DROP TABLE t;
+        ALTER TABLE r RENAME TO r2;
+  - source-query: { src: "SELECT tablename FROM pg_publication_tables ORDER BY 1" }
+    expect: { rows: [[keep], [r2], [u]] }
+  - query: >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'pg_${variant.name}' AND table_schema = 'public' ORDER BY 1
+    expect: { rows: [[keep], [r2], [u]] }
+    eventually: 150s
+  - query: SELECT * FROM pg_${variant.name}.public.r2
+    oracle-sql: SELECT * FROM r2
+    eventually: 60s
+  # The dropped and renamed-away tables hold back nothing: the slot acknowledges
+  # past a position recorded after they were retired, so it keeps no WAL for them.
+  - source-exec:
+      src: |
+        CREATE TABLE wal_mark AS SELECT pg_current_wal_lsn() AS lsn;
+        UPDATE keep SET v = 'ticked' WHERE id = 1;
+  - query: SELECT * FROM pg_${variant.name}.public.keep
+    oracle-sql: SELECT * FROM keep
+    eventually: 30s
+  - source-query:
+      src: >
+        SELECT bool_and(s.confirmed_flush_lsn >= m.lsn)::text
+        FROM pg_replication_slots s, wal_mark m WHERE s.database = current_database()
+    expect: { rows: [["true"]] }
+    eventually: 60s
+
+  # Create the table again with other rows: it is accelerated from the new
+  # table, not served from what was captured of the dropped one. `u` is dropped
+  # and created again at once, so no refresh sees it gone.
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'new ' || i FROM generate_series(40, 60) i;
+        DROP TABLE u;
+        CREATE TABLE u (id int PRIMARY KEY, v text);
+        INSERT INTO u SELECT i, 'new ' || i FROM generate_series(20, 25) i;
+  - query: SELECT * FROM pg_${variant.name}.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 150s
+  - query: SELECT * FROM pg_${variant.name}.public.u
+    oracle-sql: SELECT * FROM u
+    eventually: 150s
+  # They follow the new tables' changes.
+  - source-exec:
+      src: |
+        INSERT INTO t VALUES (100, 'after recreate');
+        UPDATE t SET v = 'updated' WHERE id = 45;
+        DELETE FROM t WHERE id = 60;
+        INSERT INTO u VALUES (100, 'after recreate');
+        DELETE FROM u WHERE id = 20;
+  - query: SELECT * FROM pg_${variant.name}.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM pg_${variant.name}.public.u
+    oracle-sql: SELECT * FROM u
+    eventually: 30s
+  - query: SELECT * FROM pg_${variant.name}.public.keep
+    oracle-sql: SELECT * FROM keep
+  - source-query: { src: "SELECT tablename FROM pg_publication_tables ORDER BY 1" }
+    expect: { rows: [[keep], [r2], [t], [u]] }
+
+  # A table dropped and created again while Spice is down: an acceleration that
+  # persists is rebuilt from the new table on the next start, not resumed. `t`
+  # was accelerated afresh above; `keep` has run since the first start, so its
+  # recorded position is the one its first run wrote.
+  - stop: {}
+    only: [file, file_object_native]
+  - source-exec:
+      src: |
+        DROP TABLE t;
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'while down ' || i FROM generate_series(55, 58) i;
+        DROP TABLE keep;
+        CREATE TABLE keep (id int PRIMARY KEY, v text);
+        INSERT INTO keep VALUES (5, 'while down'), (6, 'while down');
+    only: [file, file_object_native]
+  - start: {}
+    only: [file, file_object_native]
+  - query: SELECT * FROM pg_${variant.name}.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+    only: [file, file_object_native]
+  - source-exec: { src: "INSERT INTO t VALUES (200, 'after restart')" }
+    only: [file, file_object_native]
+  - query: SELECT * FROM pg_${variant.name}.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+    only: [file, file_object_native]
+  - query: SELECT * FROM pg_${variant.name}.public.u
+    oracle-sql: SELECT * FROM u
+    only: [file, file_object_native]
+  - query: SELECT * FROM pg_${variant.name}.public.keep
+    oracle-sql: SELECT * FROM keep
+    eventually: 60s
+    only: [file, file_object_native]
+  - source-exec: { src: "INSERT INTO keep VALUES (7, 'after restart')" }
+    only: [file, file_object_native]
+  - query: SELECT * FROM pg_${variant.name}.public.keep
+    oracle-sql: SELECT * FROM keep
+    eventually: 30s
+    only: [file, file_object_native]
