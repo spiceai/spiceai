@@ -94,7 +94,7 @@ pub enum Error {
     MissingHost,
 
     #[snafu(display(
-        "The S3 endpoint '{url}' has no port. Use an http:// or https:// endpoint, or add the port."
+        "The S3 endpoint '{url}' has no usable port. Use an http:// or https:// endpoint, or set its port. See https://spiceai.org/docs/components/data-connectors/iceberg"
     ))]
     MissingS3EndpointPort { url: String },
 

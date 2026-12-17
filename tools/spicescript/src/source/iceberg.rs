@@ -200,6 +200,14 @@ impl Source for Iceberg {
         self.store.start_stopped().await
     }
 
+    async fn pause_server(&self) -> Result<()> {
+        self.store.pause().await
+    }
+
+    async fn unpause_server(&self) -> Result<()> {
+        self.store.unpause().await
+    }
+
     fn containers(&self) -> Vec<&Container> {
         vec![&self.catalog, &self.store]
     }
