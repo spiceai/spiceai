@@ -457,6 +457,7 @@ impl AdbcFactory {
             Arc::clone(&pool),
             federation_enabled,
             &driver_name_owned,
+            driver_path,
         );
 
         Ok(Arc::new(Adbc {
@@ -2699,10 +2700,19 @@ mod function_support_tests {
         federation_enabled: bool,
         driver_name: &str,
     ) -> Arc<dyn TableProvider> {
+        stub_table_provider_at(federation_enabled, driver_name, None).await
+    }
+
+    /// [`stub_table_provider`] with the library configured as `adbc_driver_path`.
+    async fn stub_table_provider_at(
+        federation_enabled: bool,
+        driver_name: &str,
+        driver_path: Option<&str>,
+    ) -> Arc<dyn TableProvider> {
         let pool = Arc::new(
             ADBCPool::new(StubDatabase::default(), None).expect("build the stub ADBC pool"),
         );
-        AdbcTableFactoryWithPolicy::new(pool, federation_enabled, driver_name)
+        AdbcTableFactoryWithPolicy::new(pool, federation_enabled, driver_name, driver_path)
             .table_provider(TableReference::bare("t"), dialect_for_driver(driver_name))
             .await
             .expect("build the ADBC table provider")
@@ -2723,7 +2733,7 @@ mod function_support_tests {
         let pool = Arc::new(ADBCPool::new(database, None).expect("build the stub ADBC pool"));
         let provider = match registration {
             RegistrationPath::Dataset => {
-                AdbcTableFactoryWithPolicy::new(pool, federation_enabled, "bigquery")
+                AdbcTableFactoryWithPolicy::new(pool, federation_enabled, "bigquery", None)
                     .table_provider(TableReference::bare("t"), dialect_for_driver("bigquery"))
                     .await
                     .expect("build the dataset-registered BigQuery provider")
@@ -2732,6 +2742,7 @@ mod function_support_tests {
                 pool,
                 federation_enabled,
                 "bigquery",
+                None,
             )
             .table_provider(TableReference::bare("t"), dialect_for_driver("bigquery"))
             .await
@@ -2840,7 +2851,11 @@ mod function_support_tests {
     /// Whether a plan carrying `expr` federates to a provider built for
     /// `driver_name`.
     async fn federates(driver_name: &str, expr: Expr) -> bool {
-        let provider = stub_table_provider(true, driver_name).await;
+        provider_federates(&stub_table_provider(true, driver_name).await, expr)
+    }
+
+    /// Whether a plan carrying `expr` over `provider` federates.
+    fn provider_federates(provider: &Arc<dyn TableProvider>, expr: Expr) -> bool {
         let adaptor = (provider.as_ref() as &dyn std::any::Any)
             .downcast_ref::<FederatedTableProviderAdaptor>()
             .expect("a federation-enabled factory must produce a federated provider");
@@ -2848,7 +2863,7 @@ mod function_support_tests {
             adaptor
                 .source
                 .federation_provider()
-                .analyzer(&scan_project(&provider, expr)),
+                .analyzer(&scan_project(provider, expr)),
             Some(FederationAnalyzerForLogicalPlan::With(_))
         )
     }
@@ -2857,17 +2872,7 @@ mod function_support_tests {
     /// connector builds for `driver_name` — its own factory path, so the
     /// policy it installs is the one under test.
     async fn federates_via_catalog(driver_name: &str, expr: Expr) -> bool {
-        let provider = stub_catalog_table_provider(true, driver_name).await;
-        let adaptor = (provider.as_ref() as &dyn std::any::Any)
-            .downcast_ref::<FederatedTableProviderAdaptor>()
-            .expect("a federation-enabled factory must produce a federated provider");
-        matches!(
-            adaptor
-                .source
-                .federation_provider()
-                .analyzer(&scan_project(&provider, expr)),
-            Some(FederationAnalyzerForLogicalPlan::With(_))
-        )
+        provider_federates(&stub_catalog_table_provider(true, driver_name).await, expr)
     }
 
     /// Regression test for #14482 on the ADBC routes: a `duckdb`, `postgresql`
@@ -2951,6 +2956,25 @@ mod function_support_tests {
                 federates(driver, random()).await && federates_via_catalog(driver, random()).await,
                 "{driver} computes a volatile output once, so it must keep the pushdown"
             );
+        }
+        // With a library path, the driver name is a label that need not name the engine.
+        for (path, stays_local) in [
+            ("/opt/adbc/libadbc_driver_mysql.so", true),
+            ("/opt/mysql/libadbc_driver_postgresql.so", false),
+        ] {
+            let dataset = stub_table_provider_at(true, "warehouse", Some(path)).await;
+            let catalog = stub_catalog_table_provider_at(true, "warehouse", Some(path)).await;
+            for provider in [&dataset, &catalog] {
+                assert_eq!(
+                    !provider_federates(provider, uuid()),
+                    stays_local,
+                    "a volatile call through a driver labelled 'warehouse' at {path}"
+                );
+                assert!(
+                    provider_federates(provider, repeatable.clone()),
+                    "{repeatable} must keep federating to {path}"
+                );
+            }
         }
     }
 
@@ -3918,16 +3942,31 @@ mod function_support_tests {
         federation_enabled: bool,
         driver_name: &str,
     ) -> Arc<dyn TableProvider> {
+        stub_catalog_table_provider_at(federation_enabled, driver_name, None).await
+    }
+
+    /// [`stub_catalog_table_provider`] with the library configured as
+    /// `adbc_driver_path`.
+    async fn stub_catalog_table_provider_at(
+        federation_enabled: bool,
+        driver_name: &str,
+        driver_path: Option<&str>,
+    ) -> Arc<dyn TableProvider> {
         let pool = Arc::new(
             ADBCPool::new(StubDatabase::default(), None).expect("build the stub ADBC pool"),
         );
-        runtime::catalogconnector::adbc::build_table_factory(pool, federation_enabled, driver_name)
-            .table_provider(
-                TableReference::bare("t"),
-                runtime::catalogconnector::adbc::catalog_dialect_for_driver(driver_name),
-            )
-            .await
-            .expect("build the ADBC catalog table provider")
+        runtime::catalogconnector::adbc::build_table_factory(
+            pool,
+            federation_enabled,
+            driver_name,
+            driver_path,
+        )
+        .table_provider(
+            TableReference::bare("t"),
+            runtime::catalogconnector::adbc::catalog_dialect_for_driver(driver_name),
+        )
+        .await
+        .expect("build the ADBC catalog table provider")
     }
 
     #[tokio::test]

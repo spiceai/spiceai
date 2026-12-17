@@ -316,13 +316,21 @@ pub fn expression_support_for_engine(engine: &str) -> Option<ExpressionSupport> 
 /// so one row would show two values of one call. Computing the call in Spice gives
 /// each row one value.
 ///
-/// `driver` is the configured `adbc_driver`: a name in any letter case, or the path
-/// of the driver's library.
+/// `driver` is the configured `adbc_driver`, a name in any letter case or the path of
+/// the driver's library. `driver_path` is the configured `adbc_driver_path`: with one,
+/// the library it names is loaded and `driver` can be any label, so either can show
+/// that the engine is `MySQL`.
 #[must_use]
-pub fn expression_support_for_adbc_driver(driver: &str) -> Option<ExpressionSupport> {
-    let file_name = driver.rsplit(['/', '\\']).next().unwrap_or(driver);
-    let file_name = file_name.to_ascii_lowercase();
-    if !file_name.contains("mysql") && !file_name.contains("mariadb") {
+pub fn expression_support_for_adbc_driver(
+    driver: &str,
+    driver_path: Option<&str>,
+) -> Option<ExpressionSupport> {
+    let names_mysql = |driver: &str| {
+        let file_name = driver.rsplit(['/', '\\']).next().unwrap_or(driver);
+        let file_name = file_name.to_ascii_lowercase();
+        file_name.contains("mysql") || file_name.contains("mariadb")
+    };
+    if !names_mysql(driver) && !driver_path.is_some_and(names_mysql) {
         return expression_support_for_engine(driver);
     }
     Some(Arc::new(|expr: &Expr, scope: Option<&DFSchema>| {

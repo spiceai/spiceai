@@ -70,14 +70,14 @@ pub(crate) fn dialect_for_driver(driver_name: &str) -> Option<Arc<dyn Dialect + 
 /// so they take the policy written for that dialect: the functions it renders
 /// natively, the built-ins it must not be handed, and the expression gate,
 /// which for `DuckDB` also keeps a decimal `avg` local (issue #14492).
-fn function_support_for_driver(driver_name: &str) -> FunctionSupport {
+fn function_support_for_driver(driver_name: &str, driver_path: Option<&str>) -> FunctionSupport {
     match driver_name {
         BIGQUERY_DRIVER => return deny_spice_functions_for_bigquery_table_providers(),
         DUCKDB_DRIVER => return deny_spice_functions_for_duckdb_table_providers(),
         _ => {}
     }
     let support = deny_spice_functions_for_table_providers();
-    match expression_support_for_adbc_driver(driver_name) {
+    match expression_support_for_adbc_driver(driver_name, driver_path) {
         Some(gate) => runtime_udfs_api::and_expression_support(support, gate),
         None => support,
     }
@@ -143,11 +143,16 @@ where
         clippy::disallowed_methods,
         reason = "the driver's deny-list is installed on the factory below: `with_function_support(function_support_for_driver(..))`"
     )]
-    pub(crate) fn new(pool: Arc<ADBCPool<D>>, federation_enabled: bool, driver_name: &str) -> Self {
+    pub(crate) fn new(
+        pool: Arc<ADBCPool<D>>,
+        federation_enabled: bool,
+        driver_name: &str,
+        driver_path: Option<&str>,
+    ) -> Self {
         Self {
             factory: AdbcTableFactory::new(pool)
                 .with_federation_enabled(federation_enabled)
-                .with_function_support(function_support_for_driver(driver_name))
+                .with_function_support(function_support_for_driver(driver_name, driver_path))
                 .with_pre_federation_optimizer_rules(pre_federation_optimizer_rules_for_driver(
                     driver_name,
                 )),

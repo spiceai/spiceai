@@ -212,8 +212,12 @@ impl CatalogConnector for AdbcCatalog {
             .redact_secrets(&self.params.parameters)
         })?;
 
-        let table_factory =
-            build_table_factory(Arc::clone(&pool), federation_enabled, &driver_name);
+        let table_factory = build_table_factory(
+            Arc::clone(&pool),
+            federation_enabled,
+            &driver_name,
+            self.params.parameters.get("driver_path").expose().ok(),
+        );
 
         let provider = Arc::new(AdbcCatalogProvider::new(
             pool,
@@ -269,6 +273,7 @@ pub fn build_table_factory<D>(
     pool: Arc<ADBCPool<D>>,
     federation_enabled: bool,
     driver_name: &str,
+    driver_path: Option<&str>,
 ) -> AdbcTableFactory<D>
 where
     D: adbc_core::Database + Send + 'static,
@@ -284,7 +289,7 @@ where
         // Keep casts the engine evaluates differently from DataFusion local (#14482),
         // and volatile calls `MySQL` would draw once per reference.
         let support = deny_spice_functions_for_table_providers();
-        match expression_support_for_adbc_driver(driver_name) {
+        match expression_support_for_adbc_driver(driver_name, driver_path) {
             Some(gate) => runtime_udfs_api::and_expression_support(support, gate),
             None => support,
         }
