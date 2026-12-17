@@ -22,8 +22,8 @@ limitations under the License.
 //! object-store listing cost both grow linearly with file count.
 //!
 //! The picker buckets files by size into tiers — small, mid, large — and emits
-//! a [`CompactionCandidate`] when the smallest non-empty tier has enough files
-//! whose combined size is worth a rewrite. The warm-tier runner (in
+//! a [`CompactionCandidate`] when a tier has enough files whose combined size is
+//! worth a rewrite: Small first, unless Mid holds more files. The warm-tier runner (in
 //! [`crate::provider::table`]) rewrites **only** `candidate.paths` for
 //! key-delete / append-only tables with no protected snapshots, and carries
 //! unpicked settled files into the new snapshot via hardlink (local FS) or copy
@@ -438,11 +438,12 @@ pub(crate) fn compaction_runtime_env() -> Option<Arc<RuntimeEnv>> {
 /// `mid_max_bytes` = `target_vortex_file_size_bytes` / 2 — anything below counts
 ///   as "mid" and is eligible for L1 → L2 compaction.
 /// `target_file_size` = `target_vortex_file_size_bytes` — the bytes the Mid tier
-///   holds before it merges, so a Mid merge writes at least one full file.
+///   must hold before it merges.
 ///
 /// Files at or above `mid_max_bytes` are settled. The writer closes a file near
-/// the target, most often below it, so a full file is at least half the target
-/// and a merge of such files would only rewrite them into as many files again.
+/// the target, most often below it, so a full file is usually at least half the
+/// target and a merge of such files would only rewrite them into as many files
+/// again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompactionTiers {
     pub small_max_bytes: u64,
@@ -462,9 +463,8 @@ impl CompactionTiers {
     }
 
     /// Files below this size, a sixteenth of the Small tier's bound (4 MiB at
-    /// the default 256 MiB target), are writes rather than merge outputs: a
-    /// Small-tier merge takes them whatever else it merges
-    /// ([`mergeable_files_of_key`]).
+    /// the default 256 MiB target), cost little to rewrite: a Small-tier merge
+    /// takes them whatever else it merges ([`mergeable_files_of_key`]).
     #[must_use]
     pub(crate) const fn tiny_max_bytes(&self) -> u64 {
         self.small_max_bytes / 16
@@ -472,53 +472,63 @@ impl CompactionTiers {
 }
 
 /// Past [`CompactionTiers::tiny_max_bytes`], a file joins a Small-tier merge
-/// only when it holds at most this many times the bytes of the smaller files
+/// only when it holds at most this many times the bytes of the other files
 /// merged with it ([`mergeable_files_of_key`]).
 const SMALL_MERGE_MAX_SIZE_RATIO: u64 = 2;
 
-/// Sort `files`, all of the Small tier, by size and keep the run one merge takes:
-/// the first run, smallest file first, in which each file is tiny
-/// ([`CompactionTiers::tiny_max_bytes`]) or holds at most
-/// [`SMALL_MERGE_MAX_SIZE_RATIO`] times the bytes before it in the run. Empty
-/// when no two files make such a run.
+/// How many of `files`, Small-tier files sorted smallest first, one merge takes:
+/// all of them, less the largest for as long as it is not tiny
+/// ([`CompactionTiers::tiny_max_bytes`]) and holds more than
+/// [`SMALL_MERGE_MAX_SIZE_RATIO`] times the bytes of the files before it.
 ///
 /// A merge output stays in the Small tier until it reaches the tier's bound.
 /// Merged again with every few new files, it would be rewritten each time for a
-/// gain much smaller than itself. Under this rule a file is rewritten only when
-/// its merge grows it by half or more, so each byte is rewritten a bounded number
-/// of times before it leaves the tier.
-fn small_merge_run<P>(files: &mut Vec<FileEntry<P>>, tiers: &CompactionTiers) {
-    files.sort_by_key(|entry| entry.size_bytes);
-    let joins = |size: u64, before: u64| {
-        size < tiers.tiny_max_bytes() || size <= before.saturating_mul(SMALL_MERGE_MAX_SIZE_RATIO)
-    };
-    for start in 0..files.len().saturating_sub(1) {
-        let mut bytes = files[start].size_bytes;
-        let mut end = start + 1;
-        while end < files.len() && joins(files[end].size_bytes, bytes) {
-            bytes = bytes.saturating_add(files[end].size_bytes);
-            end += 1;
+/// gain much smaller than itself. Under this rule a merge's output holds at least
+/// half again the bytes of each file past the tiny bound it takes, so each of
+/// those bytes is rewritten a bounded number of times before it leaves the tier.
+/// Files below the tiny bound are rewritten as often as the trigger merges them.
+///
+/// A prefix of the files one merge takes can break the rule, so every cut of
+/// them to a pick's files or bytes keeps only the prefix this allows again.
+fn small_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
+    let mut before = files
+        .iter()
+        .fold(0_u64, |bytes, entry| bytes.saturating_add(entry.size_bytes));
+    let mut len = files.len();
+    while let Some(largest) = len.checked_sub(1).map(|last| files[last].size_bytes) {
+        before = before.saturating_sub(largest);
+        if largest < tiers.tiny_max_bytes()
+            || largest <= before.saturating_mul(SMALL_MERGE_MAX_SIZE_RATIO)
+        {
+            break;
         }
-        if end - start >= 2 {
-            files.truncate(end);
-            files.drain(..start);
-            return;
-        }
+        len -= 1;
     }
-    files.clear();
+    len
 }
 
 /// Keep, smallest first, the files of one key's `tier` that one merge takes:
-/// every Mid file, or the Small tier's [`small_merge_run`]. Empty when fewer
-/// than two remain.
+/// every Mid file, or the Small files [`small_merge_len`] allows. Empty when
+/// fewer than two remain.
 fn key_merge_files<P>(files: &mut Vec<FileEntry<P>>, tier: Tier, tiers: &CompactionTiers) {
-    match tier {
-        Tier::Small => small_merge_run(files, tiers),
-        Tier::Mid => files.sort_by_key(|entry| entry.size_bytes),
+    files.sort_by_key(|entry| entry.size_bytes);
+    if tier == Tier::Small {
+        files.truncate(small_merge_len(files, tiers));
     }
     if files.len() < 2 {
         files.clear();
     }
+}
+
+/// `picked`, a cut of a Small-tier pick to its files, sorted and cut again to the
+/// files one merge takes ([`small_merge_len`]); `None` when fewer than two remain.
+fn small_merge_files<'a, P>(
+    picked: &'a mut [FileEntry<P>],
+    tiers: &CompactionTiers,
+) -> Option<&'a mut [FileEntry<P>]> {
+    picked.sort_unstable_by_key(|entry| entry.size_bytes);
+    let len = small_merge_len(picked, tiers);
+    (len >= 2).then(|| &mut picked[..len])
 }
 
 /// The files of one key a small-file pass can merge into fewer: in each tier,
@@ -624,15 +634,15 @@ pub(crate) struct CompactionCandidate<P> {
 /// 1. Bucket files into `Small` and `Mid` tiers (anything at/above
 ///    `mid_max_bytes` is settled).
 /// 2. A tier qualifies when `count >= trigger_files` AND its bytes reach that
-///    tier's threshold; its candidate is its `max_files_per_pick` smallest files.
+///    tier's threshold; its candidate is its `max_files_per_pick` smallest files,
+///    for Small cut to those one merge takes ([`small_merge_len`]).
 /// 3. Small goes first, unless both tiers qualify and Mid holds more files.
 ///    Otherwise return `None`.
 ///
 /// Picking the smallest files first keeps the candidate focused on the tier
 /// with the most file-count pressure. Small merges are the cheapest, but under
 /// sustained writes the Small tier can qualify again by the end of every pass;
-/// Mid then goes first once its backlog outgrows Small's, so it cannot grow
-/// without bound.
+/// Mid then goes first once its backlog outgrows Small's.
 #[must_use]
 pub(crate) fn pick_candidates<P: Clone>(
     files: impl IntoIterator<Item = FileEntry<P>>,
@@ -700,7 +710,11 @@ fn pick_from_bucket<P: Clone>(
     if max_pick < bucket.len() {
         let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
     }
-    let picked = &bucket[..max_pick];
+    let picked = &mut bucket[..max_pick];
+    let picked = match tier {
+        Tier::Small => small_merge_files(picked, &cfg.tiers)?,
+        Tier::Mid => picked,
+    };
     let picked_bytes: u64 = picked.iter().map(|entry| entry.size_bytes).sum();
     let paths = picked.iter().map(|entry| entry.path.clone()).collect();
     Some(CompactionCandidate {
@@ -721,7 +735,8 @@ fn pick_from_bucket<P: Clone>(
 /// `groups` holds each key's files. Keys with the most files of `tier` go
 /// first, each its smallest files first, taking at most `max_files` files and
 /// at most `max_bytes` (the pass an unpartitioned table with these files would
-/// run). As in [`pick_candidates`], the pass's first `max_files_per_pick` files
+/// run); a key's Small files so cut are cut again to what one merge takes
+/// ([`small_merge_len`]). As in [`pick_candidates`], the pass's first `max_files_per_pick` files
 /// are taken whatever their bytes, so a key whose files are larger than the
 /// unpartitioned pass's (which merged files that no key holds two of) still
 /// merges; a pass never merges more than the unpartitioned picker merges at
@@ -771,14 +786,19 @@ pub(crate) fn pick_keyed_candidates<P>(
                 break;
             }
             picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
-            picked.push(entry.path);
+            picked.push(entry);
+        }
+        if tier == Tier::Small {
+            picked.truncate(small_merge_len(&picked, &cfg.tiers));
         }
         // One file of a key merges with nothing: its rows come back unchanged.
         if picked.len() < 2 {
             continue;
         }
-        total_bytes = total_bytes.saturating_add(picked_bytes);
-        paths.extend(picked);
+        for entry in picked {
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+            paths.push(entry.path);
+        }
     }
     (!paths.is_empty()).then_some(CompactionCandidate {
         tier,
@@ -816,7 +836,7 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
         if keep < small.len() {
             let _ = small.select_nth_unstable_by_key(keep, |entry| entry.size_bytes);
         }
-        let picked = &small[..keep];
+        let picked = small_merge_files(&mut small[..keep], &cfg.tiers)?;
         Some(CompactionCandidate {
             tier: Tier::Small,
             paths: picked.iter().map(|entry| entry.path.clone()).collect(),
@@ -1471,7 +1491,7 @@ mod tests {
     #[test]
     fn a_keyed_pass_merges_keys_with_two_files_of_the_tier_most_first() {
         const MIB: u64 = 1024 * 1024;
-        // Target 64 MiB: small below 16 MiB, mid below 64 MiB.
+        // Target 64 MiB: small below 16 MiB, mid below 32 MiB.
         let cfg = CompactionPickerConfig::new(8, 32, 64 * MIB);
         // The same tiers, four files a pick: files past the fourth count bytes.
         let pick_four = CompactionPickerConfig::new(8, 4, 64 * MIB);
@@ -1894,7 +1914,7 @@ mod tests {
         assert_eq!(files.len(), 4);
         assert!(pick_candidates(files.clone(), &cfg).is_none());
         assert!(pick_append_only_candidates(&files, &cfg).is_none());
-        // A key's run of new files merges without its merge output.
+        // A key's new files merge without its merge output.
         let mut snowball = vec![300 * 1024; 10];
         snowball.push(50 * MIB);
         assert_eq!(keyed(&snowball), Some(10 * 300 * 1024));
@@ -1905,10 +1925,47 @@ mod tests {
         );
         // Files of a size merge.
         assert_eq!(keyed(&[15 * MIB; 4]), Some(60 * MIB));
-        // A file that pairs with nothing smaller does not hold back larger ones.
-        assert_eq!(keyed(&[5 * MIB, 20 * MIB, 20 * MIB]), Some(40 * MIB));
-        // No two files make a run.
+        // A smaller file merges with larger ones that each hold at most twice the
+        // bytes of the rest.
+        assert_eq!(keyed(&[5 * MIB, 20 * MIB, 20 * MIB]), Some(45 * MIB));
+        // No two files make a merge.
         assert_eq!(keyed(&[5 * MIB, 20 * MIB]), None);
+    }
+
+    /// Two tiny files do not hide the tier's larger files: a Small merge drops
+    /// only its largest files, each while it holds more than twice the bytes of
+    /// the rest. A pick cut to fewer files keeps what one merge of those takes.
+    #[test]
+    fn tiny_files_do_not_hide_larger_small_files() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = CompactionPickerConfig::new(4, 32, 256 * MIB);
+        let mut sizes = vec![MIB, MIB];
+        sizes.extend([20 * MIB; 30]);
+
+        let files = mergeable_files_of_key(entries(&sizes), &cfg.tiers);
+        assert_eq!(files.len(), 32);
+        let candidate = pick_candidates(files, &cfg).expect("the Small tier qualifies");
+        assert_eq!(
+            (candidate.tier, candidate.paths.len(), candidate.total_bytes),
+            (Tier::Small, 32, 602 * MIB)
+        );
+        let keyed = |max_files: usize| {
+            pick_keyed_candidates(
+                vec![entries(&sizes)],
+                Tier::Small,
+                max_files,
+                u64::MAX,
+                &cfg,
+            )
+            .map(|candidate| (candidate.paths.len(), candidate.total_bytes))
+        };
+        assert_eq!(keyed(32), Some((32, 602 * MIB)));
+
+        // Three files would merge a 20 MiB file into 2 MiB: only the tiny ones merge.
+        assert_eq!(keyed(3), Some((2, 2 * MIB)));
+        let three = CompactionPickerConfig::new(2, 3, 256 * MIB);
+        let candidate = pick_candidates(entries(&sizes), &three).expect("the Small tier qualifies");
+        assert_eq!((candidate.paths.len(), candidate.total_bytes), (2, 2 * MIB));
     }
 
     /// Under sustained writes the Small tier can qualify again by the end of
@@ -1964,7 +2021,7 @@ mod tests {
 
     #[test]
     fn picker_caps_at_max_files_per_pick() {
-        // Target = 64 MiB → mid_max = 64 MiB, small_max = 16 MiB.
+        // Target = 64 MiB → mid_max = 32 MiB, small_max = 16 MiB.
         // 10 small files of 10 MiB each. The whole Small tier totals 100 MiB,
         // which is above the 16 MiB Small-tier threshold, so the picker has
         // work and then caps the retained candidate paths at max_files_per_pick.
@@ -1989,7 +2046,7 @@ mod tests {
     #[test]
     fn picker_picks_smallest_files_first_within_tier() {
         // Cap max_files_per_pick = 8 so the picker MUST choose, and pick
-        // sizes that make the smallest 8 exceed mid_max — otherwise the picker
+        // sizes that make the smallest 8 exceed small_max — otherwise the picker
         // correctly skips. Target = 128 MiB → small_max = 32 MiB.
         // Sizes 17..28 MiB are all in Small (< 32 MiB); smallest 8 sum to
         // 17+18+19+20+21+22+23+24 = 164 MiB > 128.

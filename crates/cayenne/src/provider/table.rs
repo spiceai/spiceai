@@ -28674,11 +28674,11 @@ impl CayenneTableProvider {
         self.small_file_pass_owed(&self.context.compaction_picker_config())
     }
 
-    /// The committed files of `snapshot_id` a small-file pass could merge: those
-    /// below the mid tier's bound ([`super::compaction::Tier::classify`]), as the
-    /// catalog counts them while records apply, whoever wrote them. `None` where
-    /// the catalog keeps no such count or cannot read it now, and for a table
-    /// with a primary key or with its data outside the object-native location:
+    /// The committed files of `snapshot_id` below the mid tier's bound
+    /// ([`super::compaction::Tier::classify`]), as the catalog counts them while
+    /// records apply, whoever wrote them. `None` where the catalog keeps no such
+    /// count or cannot read it now, and for a table with a primary key or with
+    /// its data outside the object-native location:
     /// a keyed table's passes, and those of a table whose passes list its
     /// directory rather than its manifest, follow the credits writes add.
     fn committed_compaction_eligible(
@@ -64268,10 +64268,10 @@ mod tests {
     }
 
     /// A partitioned pass merges only the files one merge of their key's tier
-    /// takes: never a key's lone file, nor a merge output past the run of its
-    /// key's new files, nor a file whose key was not recorded.
+    /// takes: never a key's lone file, nor a merge output more than twice the
+    /// bytes of its key's new files, nor a file whose key was not recorded.
     #[test]
-    fn files_that_can_merge_holds_each_keys_merge_run() {
+    fn files_that_can_merge_holds_what_each_keys_merge_takes() {
         const MIB: u64 = 1024 * 1024;
         let tiers =
             crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(256 * MIB);

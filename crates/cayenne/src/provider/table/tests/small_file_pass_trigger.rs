@@ -69,10 +69,7 @@ fn every_id() -> Vec<i64> {
 }
 
 /// A keyless table in the object-native location of an in-memory store, one
-/// file per append, seeded with [`SEEDED_WRITES`] appends while the compaction
-/// lock was held, so no pass merged any of them. A pass merges two files: with a
-/// 1 MiB target, a pass extends its pick only by files under 16 KiB
-/// (`append_only_merge_set`), and each seeded file is larger.
+/// file per append, with a 1 MiB target: Small below 256 KiB, tiny below 16 KiB.
 struct Keyless {
     name: &'static str,
     bucket: Arc<dyn ObjectStore>,
@@ -81,7 +78,40 @@ struct Keyless {
 }
 
 impl Keyless {
+    /// Seeded with [`SEEDED_WRITES`] appends while the compaction lock was held,
+    /// so no pass merged any of them. A pass merges two files: a pass extends its
+    /// pick only by files under 16 KiB (`append_only_merge_set`), and each seeded
+    /// file is larger.
     async fn seeded(name: &'static str) -> Self {
+        let table = Self::create(name, 2, 2).await;
+        let held = table.provider.hold_compaction().await;
+        for k in 0..SEEDED_WRITES {
+            insert_batch(&table.provider, rows(k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+        }
+        table.release(held).await;
+        let files = live_files(&table.provider).await;
+        assert_eq!(
+            files.len(),
+            usize::try_from(SEEDED_WRITES).expect("fits"),
+            "precondition: one unmerged file per append"
+        );
+        let tiers = table.provider.context.compaction_picker_config().tiers;
+        let extends_below = tiers.tiny_max_bytes();
+        assert!(
+            files
+                .iter()
+                .all(|(_, size)| *size >= extends_below && *size < tiers.small_max_bytes),
+            "precondition: every seeded file is small but too large for a pass to extend its pick by ({files:?}, extends below {extends_below}, small below {})",
+            tiers.small_max_bytes
+        );
+        table
+    }
+
+    async fn create(
+        name: &'static str,
+        compaction_trigger_files: usize,
+        compaction_max_files_per_pick: usize,
+    ) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = Self::open_catalog(&bucket).await;
         catalog.init().await.expect("init the catalog");
@@ -96,8 +126,8 @@ impl Keyless {
             inline_max_bytes: 0,
             inline_max_buffer_bytes: 0,
             compaction_background_interval_ms: 3_600_000,
-            compaction_trigger_files: 2,
-            compaction_max_files_per_pick: 2,
+            compaction_trigger_files,
+            compaction_max_files_per_pick,
             target_vortex_file_size_mb: 1,
             stream_publish_interval_ms: 0,
             ..VortexConfig::default()
@@ -119,11 +149,18 @@ impl Keyless {
                 && provider.data_in_object_native_location(),
             "precondition: a keyless table in the object-native location"
         );
-
-        let held = provider.hold_compaction().await;
-        for k in 0..SEEDED_WRITES {
-            insert_batch(&provider, rows(k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+        Self {
+            name,
+            bucket,
+            data_url,
+            provider,
         }
+    }
+
+    /// Runs the maintenance of the appends made while `held` held the
+    /// compaction lock, whose passes declined on it, then releases the lock.
+    async fn release(&self, held: tokio::sync::OwnedRwLockWriteGuard<()>) {
+        let provider = &self.provider;
         provider
             .flush_pending_maintenance()
             .await
@@ -146,27 +183,6 @@ impl Keyless {
             "no manifest rebuild retry is pending to take the lock alone",
         )
         .await;
-        let files = live_files(&provider).await;
-        assert_eq!(
-            files.len(),
-            usize::try_from(SEEDED_WRITES).expect("fits"),
-            "precondition: one unmerged file per append"
-        );
-        let tiers = provider.context.compaction_picker_config().tiers;
-        let extends_below = tiers.tiny_max_bytes();
-        assert!(
-            files
-                .iter()
-                .all(|(_, size)| *size >= extends_below && *size < tiers.small_max_bytes),
-            "precondition: every seeded file is small but too large for a pass to extend its pick by ({files:?}, extends below {extends_below}, small below {})",
-            tiers.small_max_bytes
-        );
-        Self {
-            name,
-            bucket,
-            data_url,
-            provider,
-        }
     }
 
     async fn open_catalog(bucket: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
@@ -600,4 +616,68 @@ async fn new_files_owe_a_pass_when_the_outputs_subtracted_are_gone() {
     }
     let expected: Vec<i64> = (0..next + appended * ROWS_PER_WRITE).collect();
     assert_eq!(sorted_ids(provider).await, expected);
+}
+
+/// Two tiny appends do not hide a table's larger small files from its passes: a
+/// merge drops only its largest files, each while it holds more than twice the
+/// bytes of the rest, so the larger files merge with the tiny ones. An idle
+/// table gets no new files that would let a pass reach them otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiny_files_do_not_hide_a_tables_larger_small_files() {
+    const LARGER: i64 = 8;
+    const LARGER_ROWS: i64 = 2 * ROWS_PER_WRITE;
+    const TINY_ROWS: i64 = 20;
+    let table = Keyless::create("tiny_files_hide_nothing", 4, 32).await;
+    let provider = &table.provider;
+    let held = provider.hold_compaction().await;
+    for k in 0..LARGER {
+        insert_batch(provider, rows(k * LARGER_ROWS, LARGER_ROWS)).await;
+    }
+    for k in 0..2 {
+        insert_batch(
+            provider,
+            rows(LARGER * LARGER_ROWS + k * TINY_ROWS, TINY_ROWS),
+        )
+        .await;
+    }
+    table.release(held).await;
+
+    let before = live_files(provider).await;
+    let tiers = provider.context.compaction_picker_config().tiers;
+    let (tiny, larger): (Vec<u64>, Vec<u64>) = before
+        .iter()
+        .map(|(_, size)| *size)
+        .partition(|size| *size < tiers.tiny_max_bytes());
+    let tiny_bytes: u64 = tiny.iter().sum();
+    assert!(
+        tiny.len() == 2
+            && larger.len() == usize::try_from(LARGER).expect("fits")
+            && larger.iter().all(|size| *size < tiers.small_max_bytes)
+            && larger.iter().sum::<u64>() >= tiers.small_max_bytes
+            && larger.iter().all(|size| *size > 2 * tiny_bytes),
+        "premise: two tiny files, and larger small files that hold the Small tier's bytes, each more than twice the tiny files' ({before:?}, tiny below {}, small below {})",
+        tiers.tiny_max_bytes(),
+        tiers.small_max_bytes
+    );
+
+    let compacted = crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+        .await
+        .expect("the trigger");
+    assert!(compacted, "a pass merges the larger files: {before:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let live = live_files(provider).await;
+        if live.iter().all(|live| !before.contains(live)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every file to be merged: before {before:?}, live {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sorted_ids(provider).await,
+        (0..LARGER * LARGER_ROWS + 2 * TINY_ROWS).collect::<Vec<i64>>()
+    );
 }
