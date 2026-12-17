@@ -1205,41 +1205,6 @@
       "group": "cayenne"
     }
   ],
-  "object-native-rolling-add-dataset": [
-    {
-      "run": "object-native-rolling-add-dataset",
-      "who": "b",
-      "key": "assert-status: {\"dataset\":\"t2\",\"status\":\"Ready\"}",
-      "kind": "status",
-      "signature": "expected status Ready, saw status=Refreshing ready=false message=",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-rolling-add-dataset",
-      "who": "b",
-      "key": "http: {\"path\":\"/v1/ready\"}",
-      "kind": "status",
-      "signature": "status 503, expected 200",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-rolling-add-dataset",
-      "who": "b",
-      "key": "query: SELECT id, v FROM t2",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.t2' not found: table 'spice.public.t2' not found",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-rolling-add-dataset",
-      "who": "b",
-      "key": "assert-log: {\"lacks\":\"Dataset 't2' \\\\(cayenne\\\\) is not in the shared state location yet\"}",
-      "kind": "other",
-      "signature": "1 log problem in <path>",
-      "group": "cayenne",
-      "may-pass": true
-    }
-  ],
   "object-native-data-file-damage": [
     {
       "run": "object-native-data-file-damage",
