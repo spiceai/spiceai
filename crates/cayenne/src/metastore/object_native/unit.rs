@@ -293,7 +293,7 @@ impl Units {
             handled_request: Mutex::new(None),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
-            opening: Mutex::new(Weak::new()),
+            renewing: AtomicBool::new(false),
             deadline: Mutex::new(None),
             renewal_started_boot_ns: Mutex::new(None),
             lapsed_at_boot_ns: Mutex::new(None),
@@ -657,22 +657,13 @@ struct Held {
 /// What a member's log opens as.
 pub(super) enum OpenAs {
     /// The writer, taking its head over at this generation, with writes held
-    /// until `valid_until_boot_ns` on the boot clock. The lease is renewed
-    /// while `opening` is held, until the unit's keeper starts.
+    /// until `valid_until_boot_ns` on the boot clock.
     Writer {
         generation: u64,
         valid_until_boot_ns: u64,
-        opening: Option<Opening>,
     },
     /// A replica of the instance `holder`, when the lease names one.
     Replica { holder: Option<Arc<str>> },
-}
-
-/// Held by a member log from its takeover until it joins its unit or is
-/// dropped: while any is held and the unit's keeper has not started, the
-/// lease is renewed ([`UnitLease::renew_while_opening`]).
-pub(super) struct Opening {
-    _held: Arc<()>,
 }
 
 /// A writer lease on one write unit, shared by its member datasets' logs.
@@ -714,9 +705,9 @@ pub(super) struct UnitLease {
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
-    /// Live while a member log taken over under the lease holds an
-    /// [`Opening`].
-    opening: Mutex<Weak<()>>,
+    /// Whether the lease is renewed while member logs open
+    /// ([`Self::renew_while_opening`]).
+    renewing: AtomicBool,
     /// When the members' data writes close unless the lease this process
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
@@ -1053,39 +1044,30 @@ impl UnitLease {
                     .map(Arc::from),
             });
         }
+        self.renew_while_opening(&held);
         Ok(OpenAs::Writer {
             generation,
             valid_until_boot_ns: held.valid_until_boot_ns.unwrap_or(0),
-            opening: self.renew_while_opening(&held),
         })
     }
 
     /// Renew the lease `held` while member logs taken over under it load,
     /// which can take longer than the lease lasts, until the keeper starts as
-    /// they join or every one is dropped. Renewing takes nothing over: each
-    /// log keeps the generation it was opened at, and a renewal that finds a
-    /// new generation or another holder leaves the members to the keeper.
-    /// `None` once the keeper runs.
-    fn renew_while_opening(self: &Arc<Self>, held: &Held) -> Option<Opening> {
-        if self.keeper.load(Ordering::Acquire) {
-            return None;
+    /// they join, or every log of the unit is dropped (as when its catalog
+    /// fails to open), which drops the unit. Renewing takes nothing over:
+    /// each log keeps the generation it was opened at, and a renewal that
+    /// finds a new generation or another holder leaves the members to the
+    /// keeper.
+    fn renew_while_opening(self: &Arc<Self>, held: &Held) {
+        if self.keeper.load(Ordering::Acquire) || self.renewing.swap(true, Ordering::AcqRel) {
+            return;
         }
-        let mut opening = self.opening.lock();
-        if let Some(live) = opening.upgrade() {
-            return Some(Opening { _held: live });
-        }
-        let live = Arc::new(());
-        *opening = Arc::downgrade(&live);
-        let pending = Arc::downgrade(&live);
         let unit = Arc::downgrade(self);
         let every = self.renew_every();
         let mut wait = self.next_renewal_in(held);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(wait).await;
-                if pending.strong_count() == 0 {
-                    break;
-                }
                 let Some(unit) = unit.upgrade() else {
                     break;
                 };
@@ -1096,14 +1078,22 @@ impl UnitLease {
                 }
             }
         });
-        Some(Opening { _held: live })
     }
 
     /// One renewal of [`Self::renew_while_opening`]: the unit's lease, then
     /// its members' own. Returns whether to renew again at once, or `None` to
-    /// stop, once the keeper runs or this process no longer holds the lease.
+    /// stop, once the keeper runs or this process no longer holds the lease;
+    /// a later takeover starts the renewal again.
     async fn renew_opening(&self) -> Option<bool> {
         let mut held = self.held.lock().await;
+        let again = self.renew_opening_held(&mut held).await;
+        if again.is_none() {
+            self.renewing.store(false, Ordering::Release);
+        }
+        again
+    }
+
+    async fn renew_opening_held(&self, held: &mut Held) -> Option<bool> {
         if self.keeper.load(Ordering::Acquire)
             || held.generation == 0
             || self.units.upgrade().is_none_or(|units| units.closing())
@@ -1111,9 +1101,9 @@ impl UnitLease {
         {
             return None;
         }
-        match self.find(&mut held, None).await {
+        match self.find(held, None).await {
             Ok(Found::Holder { .. }) => match self.take_member_leases().await {
-                Ok(None) => Some(self.next_renewal_in(&held).is_zero()),
+                Ok(None) => Some(self.next_renewal_in(held).is_zero()),
                 // Another instance writes a member under its own lease: none
                 // of the unit's writes open here, and the keeper steps the
                 // members down.

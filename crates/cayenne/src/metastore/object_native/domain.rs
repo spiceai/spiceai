@@ -190,7 +190,6 @@ impl Domain {
         if let Some(unit) = &self.unit {
             unit.join(self).await;
         }
-        self.opening.lock().take();
     }
 
     /// Whether this instance declined the log's writer lease
@@ -620,18 +619,15 @@ impl Domain {
         let mut config = config;
         let mut generation = None;
         let mut valid_until_boot_ns = None;
-        let mut opening = None;
         let writer = tokio::sync::watch::Sender::new(None);
         if let Some(unit) = &unit {
             config.access = match unit.open_as(&prefix).await? {
                 OpenAs::Writer {
                     generation: at,
                     valid_until_boot_ns: until,
-                    opening: renewing,
                 } => {
                     generation = Some(at);
                     valid_until_boot_ns = Some(until);
-                    opening = renewing;
                     writer.send_replace(Some(Arc::from(unit.identity())));
                     Access::Writer
                 }
@@ -679,7 +675,6 @@ impl Domain {
             name: Arc::from(dataset),
             writer,
             declined: std::sync::atomic::AtomicBool::new(false),
-            opening: Mutex::new(opening),
             reopens: tokio::sync::watch::Sender::new(0),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),

@@ -84,9 +84,6 @@ struct Domain {
     /// its copy: the instance then writes no member of the log's unit, so it
     /// never becomes the writer of a copy it does not serve.
     declined: std::sync::atomic::AtomicBool,
-    /// Held from the log's takeover until it joins its unit, so the unit's
-    /// lease is renewed while the log loads ([`Self::join_unit`]).
-    opening: parking_lot::Mutex<Option<unit::Opening>>,
 }
 
 /// What opening the catalog found, for the startup log.
