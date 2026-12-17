@@ -1,5 +1,5 @@
 name: object-native-view-takeover
-duration: 52s
+duration: 95s
 tags: []
 description: >
   Two instances share one local-directory state location and one Postgres
