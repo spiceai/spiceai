@@ -1053,12 +1053,6 @@ mod tests {
         let consumed =
             status("Bootstrap generation was consumed or superseded; its status cannot be reused");
         let other = status("the location's lease is held by another instance");
-        // Only the whole status line is seen past the first: a later line that
-        // happens to hold the cause (a row dump, a log line) is not.
-        let mut dumped = other.clone();
-        dumped.message.push_str(
-            "\n--- log\nwhole: Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
-        );
         assert_eq!(
             signature(&consumed.message),
             signature(&other.message),
@@ -1071,11 +1065,34 @@ mod tests {
             1,
             "another cause of the same status is a change"
         );
+    }
+
+    #[test]
+    fn a_pattern_sees_no_later_line_of_a_failure_but_the_whole_status_message() {
+        let script = script_in("t/known-failing/g");
+        let mut drained = entry("a", false);
+        drained.varies = true;
+        drained.pattern = Some("Bootstrap generation was consumed or superseded".into());
+        let mut ledger = ledger(&script, vec![drained]);
+        // The cause only in lines a step lists after its failure: a log excerpt.
+        let mut listed = failure("a");
+        listed.message = "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 4 }\n--- log\nERROR Execution error: Bootstrap generation was consumed or superseded".into();
         assert_eq!(
-            ledger.judge(&script, &[dumped]).changed.len(),
+            ledger.judge(&script, &[listed.clone()]).changed.len(),
             1,
-            "a cause on another line is not the status message"
+            "a cause in a later line is not this failure's"
         );
+        ledger.record(&script, &[listed.clone()]);
+        assert_eq!(
+            ledger.entries(&script)[0].also,
+            vec![signature(&listed.message)],
+            "recording keeps it as another symptom"
+        );
+        let mut status = failure("a");
+        status.message = format!(
+            "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset…\n{WHOLE_STATUS_MESSAGE}Failed to setup the dataset public.otel_logs (otlp). Execution error: Bootstrap generation was consumed or superseded"
+        );
+        assert_eq!(ledger.judge(&script, &[status]).expected, 1);
     }
 
     #[test]
