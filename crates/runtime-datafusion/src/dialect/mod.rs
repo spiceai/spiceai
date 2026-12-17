@@ -30,12 +30,14 @@ use runtime_datafusion_udfs::inner_product::INNER_PRODUCT_UDF_NAME;
 mod bigquery;
 mod duckdb;
 mod duckdb_dialect;
+mod postgres;
 mod re2;
 mod string_literal;
 
 pub use string_literal::quote_safe_string_literal;
 
 pub use bigquery::SpiceBigQueryDialect;
+pub use postgres::SpicePostgreSqlDialect;
 
 pub(crate) const BTRIM_NAME: &str = "btrim";
 const TO_HEX_NAME: &str = "to_hex";

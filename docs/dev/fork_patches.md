@@ -119,7 +119,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `2c4a88a987b46a623832cbb11565ad5d99dbda36` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d9f3e75c7c623c56b0fb82baf59b8a2718c40158` | `spiceai-55` (carries spiceai/datafusion-table-providers#139 and #140) |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
@@ -629,6 +629,12 @@ Between `b0464de` and `d16a4c8` (spiceai/datafusion-table-providers#132 and #133
 scan through one helper that keeps a filter the source does not accept out of the SQL and applies it locally (the
 SQL-scan row below; `core/src/sql/sql_provider_datafusion/mod.rs` and each backend's `sql_table.rs`), with its test,
 and moves its own federation pin to match this workspace's.
+Between `d16a4c8` and `d9f3e75` (spiceai/datafusion-table-providers#140, then #139, squash-merged on
+`spiceai-55`), it changes only the PostgreSQL connection pool (`core/src/sql/db_connection_pool/postgrespool.rs`)
+and its tests (`core/tests/postgres/`), and no manifest. A pool checkout returns the connection error as soon as
+a connection attempt fails, with bb8's connection retry off (the fail-fast row below), and every connection the
+pool opens pins its session `TimeZone` to UTC (the session-time-zone row below). Every other row below was
+re-confirmed present at `d9f3e75`: the diff touches no other file.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
@@ -676,6 +682,8 @@ structs that only spiceai/datafusion-federation#92 (still open) can read back. T
 | MySQL: SQL reaches MySQL with its double quotes (`db_connection_pool/mysqlpool.rs`, the pool's dialect). `SqlExec` keeps a sort on a nullable column local when its dialect cannot write `NULLS FIRST/LAST`, as MySQL's and CQL's cannot (`sql_provider_datafusion/mod.rs`; table-providers PR #126) | The MySQL connection removed every `"` from the SQL, so `name = 'a"b'` compared with `ab` and returned no rows. Without the sort rule, a sort pushed into such a database's SQL returns NULLs where the database puts them, which can differ from where the query asks: MySQL puts NULLs first for `ASC`, `DataFusion` last | silent (wrong data); silent (wrong order) | `test/spicescript/mysql-literals.yaml` (the federated comparisons with `a''b"c_d%e`); `crates/data-connectors/connector-scylladb/src/scylladb/mod.rs::tests::a_sort_on_a_nullable_column_stays_local_for_cql`, with `a_default_sql_table_absorbs_the_sort_into_its_query` (the same table with the column NOT NULL) as its control; in the fork, `core/tests/mysql/mod.rs::test_mysql_sql_keeps_double_quotes` and `sql_provider_datafusion/mod.rs::test_sort_pushdown_keeps_a_nullable_key_local_when_the_dialect_cannot_write_the_null_order` |
 | `SqlExec` adds pushed-down filters, sorts and limits outside string literals and quoted names (`sql_provider_datafusion/mod.rs`; table-providers PR #127) | The SQL editor searched the text for ` LIMIT ` and ` WHERE `, so a value such as `'speed LIMIT 50'` was cut at the word and Postgres rejected the SQL | query failure | `test/spicescript/postgres-dml.yaml` (the query for `note = 'speed LIMIT 50'`); in the fork, `mod.rs::test_limit_and_sort_pushdown_skip_a_limit_word_inside_a_literal` and `test_sql_that_cannot_be_edited_takes_no_pushdown` |
 | Postgres DML: a sub-microsecond timestamp bound compares exactly and a `SET` value truncates to the microsecond (`sql_provider_datafusion/expr.rs`; table-providers PR #128) | Such a bound or value is refused, so the statement fails | query failure | `test/spicescript/postgres-dml.yaml` (the `DELETE` and `SET` on `ev` at `T+1.5us`); in the fork, `expr.rs::test_postgres_sub_microsecond_bounds_compare_exactly` and `test_postgres_set_value_truncates_to_the_microsecond`, and `core/tests/postgres/mod.rs::test_postgres_dml_with_a_timestamp_between_two_microseconds` |
+| Postgres pool: every connection it opens runs `SET timezone TO 'UTC'` first, and is refused if the server rejects it (`db_connection_pool/postgrespool.rs::configure_session`; table-providers PR #139) | A source whose server, database or role defaults to another zone evaluates pushed-down `date_trunc`, `extract`/`date_part` and `CAST(.. AS DATE)` on a `timestamptz` in that zone, while `DataFusion` evaluates the same functions in UTC, so a federated or fallback query buckets the same instants into other hours, days or months than the local plan | silent (wrong rows) | `crates/runtime/tests/postgres/timestamptz_pushdown.rs::timestamptz_filters_match_postgres_on_a_non_utc_server`, which runs against a database set to `Asia/Seoul`; in the fork, `core/tests/postgres/mod.rs::test_postgres_session_time_zone_is_utc` |
+| Postgres pool: a checkout returns the connection error as soon as a connection attempt fails, and bb8's connection retry is off (`db_connection_pool/postgrespool.rs::checkout` and `pool_builder`; table-providers PR #140) | With the PostgreSQL server down while `spiced` runs, a query on a Postgres dataset that finds no usable idle connection, federated or through the `on_zero_results: use_source` fallback, waits out bb8's connection timeout (30 s by default) and then fails with `Timed out in bb8` instead of the connection error. Losing only the retry switch brings back a doubling backoff: successive failing queries take up to 15 s each | silent (each failing query is reported late) | **GAP** — the guard, `crates/runtime/tests/postgres/source_stopped.rs::every_query_fails_fast_while_postgres_is_stopped`, lands with [#17449](https://github.com/spiceai/spiceai/pull/17449); see [Open gaps](#open-gaps). In the fork, `postgrespool.rs::tests::a_checkout_fails_fast_when_the_server_refuses_connections` and `every_checkout_fails_fast_while_the_server_stays_down` |
 
 ## arrow-adbc
 
@@ -1073,7 +1081,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**84 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**85 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1124,7 +1132,11 @@ They are not equal in consequence; this is the order to close them in.
    evidence is the three models served on the 3-node DGX Spark cluster.
 6. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
    #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
-   refuses and checks that the filter stays out of the SQL and is applied above the scan.
+   refuses and checks that the filter stays out of the SQL and is applied above the scan. Its PostgreSQL pool
+   fail-fast (table-providers PR #140) is covered by the fork's tests only too: with the server down, each failing
+   query waits out bb8's connection timeout instead of returning the connection error. Its guard, which stops
+   PostgreSQL under a running runtime and times each failing query, lands with
+   [#17449](https://github.com/spiceai/spiceai/pull/17449), which replaces its **GAP** marker.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
