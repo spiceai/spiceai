@@ -15,7 +15,9 @@ limitations under the License.
 */
 
 //! A table in the object-native location scans from its manifest, and the
-//! first scan after its file set changes rebuilds the listing. The rebuild
+//! first scan after its file set changes, or after a refresh expires the
+//! listing, as a replica's reload of the writer's commits does, rebuilds the
+//! listing. The rebuild
 //! takes the statistics of every file it still lists from the previous
 //! listing, so it collects only the new files' statistics, however few of the
 //! others the per-file statistics cache still holds: an LRU smaller than the
@@ -166,6 +168,32 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
         collected(&provider) - before,
         1,
         "after a compaction, only its output file's statistics are collected"
+    );
+}
+
+/// A replica reloads the writer's commits through a listing refresh, which
+/// expires the cached listing. The rebuild after it still takes the statistics
+/// of every file it already listed from the expired listing.
+#[tokio::test]
+async fn a_listing_rebuilt_after_a_refresh_collects_only_new_files_statistics() {
+    let provider = placed("listing_statistics_refresh").await;
+    for k in 0..4 {
+        append(&provider, k).await;
+    }
+    assert_eq!(scan_sorted_ids(&provider).await, ids(4));
+
+    provider.scan_file_statistics.clear();
+    let before = collected(&provider);
+    append(&provider, 4).await;
+    provider
+        .refresh_listing_table()
+        .await
+        .expect("refresh the listing");
+    assert_eq!(scan_sorted_ids(&provider).await, ids(5));
+    assert_eq!(
+        collected(&provider) - before,
+        1,
+        "after a refresh, only the appended file's statistics are collected"
     );
 }
 

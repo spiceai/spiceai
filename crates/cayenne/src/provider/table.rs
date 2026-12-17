@@ -3364,14 +3364,16 @@ pub struct CayenneTableProvider {
     /// footer/catalog fetches; the query still prunes with its own predicate.
     /// A miss rebuilds it taking the statistics of every file it still lists
     /// from the listing it replaces, while that listing's
-    /// [`CachedSnapshotListing::statistics_generation`] is current.
+    /// [`CachedSnapshotListing::statistics_generation`] is current. A refresh
+    /// only expires the listing ([`Self::listing_cache_epoch`]), so it stays the
+    /// next listing's statistics source; a statistics clear empties the slot.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
     /// Triggered seq-prefix bakes skipped in a row because another table's bake
     /// held the process-wide bake slot (see
     /// [`Self::bake_seq_prefix_protected_snapshots_on_trigger`]). Shared across
     /// writer clones.
     bake_slot_skips: Arc<AtomicUsize>,
-    /// Bumped whenever [`Self::cached_snapshot_listing`] is dropped. Distinct
+    /// Bumped whenever [`Self::cached_snapshot_listing`] expires. Distinct
     /// from [`Self::current_dir_generation`]: bumping that generation aborts
     /// compaction. An in-flight LIST samples this at start and skips storing
     /// if it moved, so a listing that overlapped
@@ -20371,13 +20373,14 @@ impl CayenneTableProvider {
         cache.count_exact = false;
     }
 
-    /// Drop the unpruned snapshot listing cache and bump
-    /// [`Self::listing_cache_epoch`] so an in-flight LIST cannot re-store the
-    /// file set this drop is invalidating. Does **not** bump
+    /// Stop the unpruned snapshot listing cache from answering by bumping
+    /// [`Self::listing_cache_epoch`], which every hit checks and an in-flight
+    /// LIST samples, so neither the cached listing nor one that LIST builds can
+    /// serve the file set this invalidates. The listing stays in the slot as the
+    /// next listing's statistics source. Does **not** bump
     /// [`Self::current_dir_generation`] (that aborts compaction).
-    fn drop_cached_snapshot_listing(&self) {
+    fn expire_cached_snapshot_listing(&self) {
         self.listing_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        self.cached_snapshot_listing.store(None);
     }
 
     pub(crate) fn clear_scan_file_statistics_cache(&self) {
@@ -20386,7 +20389,8 @@ impl CayenneTableProvider {
         // invalidating — from publishing into the cache afterwards.
         self.scan_file_statistics_flights
             .invalidate(|| self.scan_file_statistics.clear());
-        self.drop_cached_snapshot_listing();
+        self.expire_cached_snapshot_listing();
+        self.cached_snapshot_listing.store(None);
     }
 
     /// Discard cached views before physically removing their captured files.
@@ -36947,11 +36951,11 @@ impl CayenneTableProvider {
 
     /// Discard a rewrite of `snapshot_id` whose commit the catalog refused
     /// because another writer committed to the table after the rewrite read it
-    /// (`cause`), and stop serving what the rewrite read: drop the snapshot's
-    /// cached listing and the scan views built from it, so the next scan, and
+    /// (`cause`), and stop serving what the rewrite read: expire the snapshot's
+    /// cached listing and drop the scan views built from it, so the next scan, and
     /// the next rewrite, read the snapshot's manifest again.
     fn abort_rewrite_overtaken_by_commit(&self, snapshot_id: &str, cause: &CatalogError) {
-        self.drop_cached_snapshot_listing();
+        self.expire_cached_snapshot_listing();
         self.notify_scan_input_change();
         tracing::debug!(
             target: "cayenne::compaction",
@@ -44703,7 +44707,7 @@ impl CayenneTableProvider {
         // `current_dir_generation` (position-based checkpoint, schema evolution),
         // so a generation-keyed hit would serve the pre-refresh file set.
         Self::invalidate_list_files_cache(self.context.runtime_env(), &snapshot_dir_url);
-        self.drop_cached_snapshot_listing();
+        self.expire_cached_snapshot_listing();
 
         let new_listing_table = Self::create_listing_table(
             &snapshot_dir_url,
@@ -56774,7 +56778,10 @@ impl CayenneTableProvider {
             && cached.statistics_schema == request.file_statistics_schema
             && cached.snapshot_id == request.snapshot_id
             && cached.dir_generation == dir_generation
+            // An expired listing stays in the slot only as a statistics source:
+            // it answers no scan, whatever epoch the scan's capture sampled.
             && cached.listing_epoch == listing_epoch
+            && listing_epoch == self.listing_cache_epoch.load(Ordering::Acquire)
             && request.captured_files.is_none_or(|captured| {
                 Arc::ptr_eq(&captured.files, &cached.files)
                     || cached
@@ -79630,7 +79637,7 @@ mod tests {
     ) -> (Arc<CayenneTableProvider>, SessionContext, tempfile::TempDir) {
         let (provider, ctx, dir) = shared_listing_table(name, 0).await;
         overwrite_ids(&ctx, &provider, 100, 1).await;
-        provider.drop_cached_snapshot_listing();
+        provider.expire_cached_snapshot_listing();
         provider.notify_scan_input_change();
         (provider, ctx, dir)
     }
@@ -79677,6 +79684,17 @@ mod tests {
 
     fn snapshot_listing_builds(provider: &CayenneTableProvider) -> u64 {
         provider.test_listing.builds.load(Ordering::Relaxed)
+    }
+
+    /// The cached snapshot listing, if it still answers scans: an expired one
+    /// stays in the slot only as the next listing's statistics source.
+    fn answering_listing(provider: &CayenneTableProvider) -> Option<Arc<CachedSnapshotListing>> {
+        provider
+            .cached_snapshot_listing
+            .load_full()
+            .filter(|cached| {
+                cached.listing_epoch == provider.listing_cache_epoch.load(Ordering::Acquire)
+            })
     }
 
     fn shared_listing_requests(provider: &CayenneTableProvider) -> u64 {
@@ -80028,7 +80046,7 @@ mod tests {
             shared_listing(&view).is_none(),
             "a failed listing must not be stored in the view"
         );
-        assert!(provider.cached_snapshot_listing.load_full().is_none());
+        assert!(answering_listing(&provider).is_none());
 
         assert_eq!(lookup_value(&provider, &ctx, 7).await, vec![71]);
         assert!(
@@ -80053,7 +80071,7 @@ mod tests {
         let invalidating = Arc::clone(&provider);
         *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
-                invalidating.drop_cached_snapshot_listing();
+                invalidating.expire_cached_snapshot_listing();
             })
         }));
         assert_eq!(
@@ -80066,7 +80084,7 @@ mod tests {
             shared_listing(&latest_scan_view(&provider)).is_none(),
             "a listing an invalidation overtook must not be stored in the view"
         );
-        assert!(provider.cached_snapshot_listing.load_full().is_none());
+        assert!(answering_listing(&provider).is_none());
     }
 
     /// A write that changes what a scan sees without changing the snapshot's files
@@ -80182,7 +80200,7 @@ mod tests {
         // Invalidate the listing cache without anything else changing, so scans
         // keep being served the same view. Its listing belongs to the previous
         // epoch and must not answer them; each scan builds its own instead.
-        provider.drop_cached_snapshot_listing();
+        provider.expire_cached_snapshot_listing();
         assert_scans_bypass_view_listing(&provider, &ctx, &second, "listing-cache epoch").await;
         provider
             .current_dir_generation
@@ -80298,8 +80316,8 @@ mod tests {
             "refresh_listing_table must not bump current_dir_generation"
         );
         assert!(
-            provider.cached_snapshot_listing.load_full().is_none(),
-            "listing refresh must drop the snapshot listing cache"
+            answering_listing(&provider).is_none(),
+            "listing refresh must expire the snapshot listing cache"
         );
         assert_eq!(
             query_pk_i64(
@@ -80372,7 +80390,7 @@ mod tests {
         // listing yet. The refresh in the hook below moves the epoch again while
         // that LIST is in flight, as a refresh does to a listing that sampled the
         // epoch before it.
-        provider.drop_cached_snapshot_listing();
+        provider.expire_cached_snapshot_listing();
 
         let extra = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -80429,7 +80447,7 @@ mod tests {
             "refresh_listing_table must not bump current_dir_generation"
         );
         assert!(
-            provider.cached_snapshot_listing.load_full().is_none(),
+            answering_listing(&provider).is_none(),
             "an overlapping LIST must not re-store the pre-refresh file set"
         );
         assert_eq!(
