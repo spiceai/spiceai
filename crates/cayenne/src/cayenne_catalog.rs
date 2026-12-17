@@ -2921,6 +2921,14 @@ impl MetadataCatalog for CayenneCatalog {
         &self,
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<()> {
+        if publications
+            .iter()
+            .any(|publication| publication.full_text_run.is_some())
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Full-text run publication requires the object-native catalog".to_owned(),
+            });
+        }
         if publications.is_empty() {
             return Ok(());
         }
@@ -3592,10 +3600,18 @@ impl MetadataCatalog for CayenneCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         const MAX_PARAMS: usize = 32_000;
         const PARAMS_PER_DELETE_FILE: usize = 10;
 
+        if !removed_files.is_empty() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "Cannot remove data files of table_id '{table_id}' in a delete commit: the SQLite metastore keeps no retirement record"
+                ),
+            });
+        }
         ensure_raw_inline_entries(&updated_data)?;
 
         for delete_file in &delete_files {
@@ -3668,6 +3684,11 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
+        if commit.full_text_run.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Full-text run publication requires the object-native catalog".to_owned(),
+            });
+        }
         commit.ensure_names_only_the_required_snapshot()?;
         let table_id = &commit.table_id;
         ensure_reinsert_keys_have_key_based_delete_file(
@@ -4609,9 +4630,15 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
+        if manifest.is_some_and(|manifest| manifest.full_text_run.is_some()) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Full-text runs require the object-native catalog".to_owned(),
+            });
+        }
+        let files = manifest.map(|manifest| manifest.files);
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
         // commit_overwrite_in_txn below. Retrying is safe with an inline payload:
@@ -10480,6 +10507,7 @@ mod tests {
                 }],
                 Vec::new(),
                 Vec::new(),
+                crate::catalog::RemovedDataFiles::default(),
             )
             .await
             .expect_err("missing inline rewrite target must abort the transaction");

@@ -27,6 +27,7 @@ mod publisher_conflicts;
 mod publisher_retirement;
 mod read_programs;
 mod reads;
+mod registry_create;
 mod replicas;
 mod retention;
 mod schema;
@@ -419,6 +420,22 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "registry-create",
+            family: "registry-create",
+            mode: "registry-create",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "registry-create-unconditional",
+            family: "registry-create",
+            mode: "registry-create-unconditional",
+            bound: 0,
+            seed: None,
+            failure: "a registered folder is never replaced",
         },
         Run {
             name: "dataset-create-keeps-own-folder",
@@ -4260,6 +4277,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && match run.name {
                 "dataset-lifecycle"
                 | "dataset-create"
+                | "registry-create"
                 | "definitions"
                 | "schema"
                 | "source-positions"
@@ -4498,6 +4516,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
         "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
+        "registry-create" => v.visit(registry_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {
             v.visit(standby::reads::Protocol::new(r.mode), r, None)
@@ -4994,7 +5013,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 39, "{:?}", render.families);
+        assert_eq!(render.families.len(), 40, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
