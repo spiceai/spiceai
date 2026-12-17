@@ -1627,6 +1627,28 @@ pub(crate) mod tests {
             .expect("table should be registered");
         df.mark_dataset_writable(&local)
             .expect("table should be marked writable");
+        let stored = || async {
+            df.ctx
+                .sql("SELECT x FROM spice.public.local ORDER BY x")
+                .await
+                .expect("query should plan")
+                .collect()
+                .await
+                .expect("query should run")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("x is Int64")
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        };
+        // Each append is stored when it is acknowledged, before the next is sent.
+        let mut expected = Vec::new();
         for (value, name) in [
             (1_i64, "local"),
             (2, "public.local"),
@@ -1646,28 +1668,9 @@ pub(crate) mod tests {
                 ),
                 "{name}: the writer stores the append"
             );
+            expected.push(value);
+            assert_eq!(stored().await, expected, "{name}");
         }
-        let stored = df
-            .ctx
-            .sql("SELECT x FROM spice.public.local ORDER BY x")
-            .await
-            .expect("query should plan")
-            .collect()
-            .await
-            .expect("query should run");
-        let values: Vec<i64> = stored
-            .iter()
-            .flat_map(|batch| {
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .expect("x is Int64")
-                    .values()
-                    .to_vec()
-            })
-            .collect();
-        assert_eq!(values, vec![1, 2, 3]);
     }
 
     /// A batch of a signal's records goes in format 2, which a publisher that reads only
