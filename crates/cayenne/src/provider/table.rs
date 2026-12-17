@@ -47138,9 +47138,9 @@ impl CayenneTableProvider {
     /// allocates at most ([`inline_entry_decode_bytes`]), read from each
     /// entry's header, and the reservation goes with the decode, so a caller
     /// that stops waiting cannot hand it to another reader while the decode
-    /// still allocates. An entry that decodes into more than its page's
-    /// reservation holds (a widened schema) joins the view only once the pool
-    /// grants the rest. Each entry is decoded and filtered on its own, so the
+    /// still allocates. An entry that holds more than its page's reservation
+    /// (a widened schema, or statistics that copy large values) joins the view
+    /// only once the pool grants the rest. Each entry is decoded and filtered on its own, so the
     /// view is the one decoding them all at once builds.
     ///
     /// Fails, naming the dataset and `backlog`, when the pool refuses; every

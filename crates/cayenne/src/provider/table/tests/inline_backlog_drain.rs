@@ -296,18 +296,15 @@ async fn create_table(
         .expect("table created")
 }
 
-/// The bytes the cached inline view holds: each entry's decoded rows and the
-/// stored payload it keeps.
+/// The bytes the cached inline view holds: each entry's decoded rows, the
+/// stored payload it keeps and the values its statistics copy.
 async fn view_bytes(provider: &CayenneTableProvider) -> usize {
     provider
         .cached_inlined_view()
         .await
         .expect("the inline view")
         .iter()
-        .map(|entry| {
-            crate::provider::inlined_cache::resident_bytes(&entry.batches)
-                + entry.envelope.data_ipc.len()
-        })
+        .map(|entry| entry.bytes())
         .sum()
 }
 

@@ -78,10 +78,9 @@ pub(crate) struct DecodedInlinedEntry {
 }
 
 impl DecodedInlinedEntry {
-    /// The memory the entry holds: its decoded batches, and the stored payload
-    /// its envelope keeps.
+    /// The memory the entry holds ([`inline_entry_bytes`]).
     pub(crate) fn bytes(&self) -> usize {
-        resident_bytes(&self.batches).saturating_add(self.envelope.data_ipc.len())
+        inline_entry_bytes(&self.batches, &self.envelope, &self.statistics)
     }
 
     /// The view entry, holding `memory` as its charge.
@@ -167,6 +166,34 @@ pub(crate) struct InlinedCache {
     /// pay that for the whole cache on the write path. A caller that needs one
     /// flat list builds it with [`Self::batches`].
     pub(crate) view: Arc<Vec<Arc<InlinedViewEntry>>>,
+}
+
+impl InlinedViewEntry {
+    /// The memory the entry holds, as its charge counts it
+    /// ([`inline_entry_bytes`]).
+    pub(crate) fn bytes(&self) -> usize {
+        inline_entry_bytes(&self.batches, &self.envelope, &self.statistics)
+    }
+}
+
+/// The memory an inline view entry holds: its decoded `batches`, the stored
+/// payload its `envelope` keeps, and the values its `statistics` copy (a
+/// string column's bounds are copies of its smallest and largest strings).
+pub(crate) fn inline_entry_bytes(
+    batches: &[RecordBatch],
+    envelope: &InlinedData,
+    statistics: &Statistics,
+) -> usize {
+    let bounds = statistics
+        .column_statistics
+        .iter()
+        .flat_map(|column| [&column.min_value, &column.max_value, &column.sum_value])
+        .filter_map(|value| value.get_value())
+        .map(datafusion_common::ScalarValue::size)
+        .fold(0_usize, usize::saturating_add);
+    resident_bytes(batches)
+        .saturating_add(envelope.data_ipc.len())
+        .saturating_add(bounds)
 }
 
 impl InlinedCache {
