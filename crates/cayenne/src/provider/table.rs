@@ -46246,6 +46246,20 @@ impl CayenneTableProvider {
             && ipc_len <= inline_max_bytes
     }
 
+    /// A buffer that takes an append's batches while they are within what the
+    /// inline tier reads to judge an append: the caps an append's admission
+    /// buffers its stream under before it encodes anything.
+    pub(crate) fn inline_admission_buffer(
+        &self,
+        schema: SchemaRef,
+    ) -> super::mutation_writer::InlineBatchBuffer {
+        super::mutation_writer::InlineBatchBuffer::new(
+            schema,
+            self.context.inline_max_rows(),
+            self.context.inline_max_buffer_bytes(),
+        )
+    }
+
     /// Write small batches directly to the metastore, optionally atomically
     /// rewriting inline rows they replace. Returns `None` when the batches do
     /// not fit inline, and otherwise the write's publish, which makes its rows

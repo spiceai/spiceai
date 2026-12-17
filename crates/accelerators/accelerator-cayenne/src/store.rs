@@ -27,8 +27,8 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StagedAppend,
-    TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
+    StagedAppend, StagedBatch, StagedBatchForm, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -95,18 +95,34 @@ impl AcceleratedStore for CayenneStore {
         data: SendableRecordBatchStream,
         slice: &str,
         number: u64,
-    ) -> Result<Vec<u8>, BoxError> {
+        stage_as: StageBatchAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch, BoxError> {
         let batch = self
             .0
-            .stage_append_files(
+            .stage_append(
                 data,
                 cayenne::provider::StagedBatchId {
                     slice: slice.to_string(),
                     number,
                 },
+                match stage_as {
+                    StageBatchAs::EngineChoice => cayenne::provider::StageAs::RowsWhenSmall,
+                    StageBatchAs::Rows => cayenne::provider::StageAs::Rows,
+                    StageBatchAs::Files => cayenne::provider::StageAs::Files,
+                },
+                max_rows_bytes,
             )
             .await?;
-        Ok(batch.encode())
+        let form = if batch.inline.is_some() {
+            StagedBatchForm::Rows
+        } else {
+            StagedBatchForm::Files
+        };
+        Ok(StagedBatch {
+            bytes: batch.encode(),
+            form,
+        })
     }
 
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {

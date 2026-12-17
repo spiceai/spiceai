@@ -28,7 +28,7 @@ use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
-use crate::provider::{StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows};
+use crate::provider::{StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -6725,5 +6725,402 @@ async fn rows_batches_past_the_inline_flush_limit_are_written_to_a_data_file() {
     assert_eq!(
         collect_id_value_pairs(&ctx, &reopened, name).await,
         expected
+    );
+}
+
+/// A stream of rows `(id, id * 10)`, one record batch per list of `batches`.
+fn rows_stream(batches: &[&[i64]]) -> SendableRecordBatchStream {
+    let batches: Vec<datafusion::error::Result<RecordBatch>> = batches
+        .iter()
+        .map(|ids| {
+            let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+            Ok(id_value_batch(schema(), ids, &values))
+        })
+        .collect();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::stream::iter(batches),
+    ))
+}
+
+/// Stage `batches` on `provider` as batch `number` of `slice`, in the form
+/// `stage_as` names, with no limit on what a message carries.
+async fn stage_in_form(
+    provider: &CayenneTableProvider,
+    batches: &[&[i64]],
+    slice: &str,
+    number: u64,
+    stage_as: StageAs,
+) -> Result<StagedBatch> {
+    provider
+        .stage_append(
+            rows_stream(batches),
+            StagedBatchId {
+                slice: slice.to_string(),
+                number,
+            },
+            stage_as,
+            usize::MAX,
+        )
+        .await
+}
+
+/// Why `staged`, asked for as rows, was not staged.
+fn not_staged_as_rows(staged: Result<StagedBatch>) -> &'static str {
+    match staged {
+        Err(Error::StagedRowsUnsupported { reason, .. }) => reason,
+        other => panic!("expected a batch refused as rows, got: {other:?}"),
+    }
+}
+
+/// A small batch is staged carrying its rows, writing nothing to the store,
+/// once this process holds a time of the store to stamp it with: the first
+/// batch, and one staged after that time went stale, are written as data
+/// files, whose times the store tells, and stamp the batches after them. A
+/// batch staged as rows holds its stream's rows in one entry under the
+/// dataset's schema, stamped with the time read; committed, its rows read
+/// back with the file batches', each once, also after a restart. Asked for
+/// as rows, a batch that cannot be dated or has no rows is refused; a batch
+/// of no rows is otherwise staged as it always was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_batch_is_staged_as_rows_once_a_store_time_is_known() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_stage",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+
+    assert!(
+        not_staged_as_rows(stage_in_form(provider, &[&[1]], "a", 1, StageAs::Rows).await)
+            .contains("read no time of the dataset's store in the last 15 seconds"),
+        "no time of the store is known yet, so nothing dates a batch of rows"
+    );
+    let a1 = stage_in_form(provider, &[&[10, 11]], "a", 1, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage a1");
+    assert!(
+        a1.inline.is_none() && !a1.files.is_empty() && a1.rows == 2,
+        "with no store time known, a small batch is written as data files: {a1:?}"
+    );
+    let read = a1.written_not_before_ms;
+    assert!(read.is_some(), "the file batch reads the store's time");
+    let objects = table_objects(&fixture).await;
+
+    // Two record batches of one stream are one batch's rows.
+    let a2 = stage_in_form(
+        provider,
+        &[&[12], &[13, 14]],
+        "a",
+        2,
+        StageAs::RowsWhenSmall,
+    )
+    .await
+    .expect("stage a2");
+    let rows = a2.inline.clone().expect("a small batch carries its rows");
+    assert!(
+        a2.files.is_empty() && a2.rows == 3,
+        "a batch that carries its rows declares no file: {a2:?}"
+    );
+    assert_eq!(
+        a2.written_not_before_ms, read,
+        "the batch is stamped with the store time the file batch read"
+    );
+    assert_eq!(
+        Some(rows.schema),
+        crate::stats::schema_identity(&schema()),
+        "the rows are declared under the dataset's schema"
+    );
+    assert_eq!(
+        crate::inline_payload::stream_len(rows.encoding, &rows.payload).expect("the payload"),
+        usize::try_from(rows.ipc_len).expect("a stream length"),
+        "the payload holds a stream of the length declared"
+    );
+    assert_eq!(
+        table_objects(&fixture).await,
+        objects,
+        "staging rows writes nothing to the store"
+    );
+    let a3 = stage_in_form(provider, &[&[15]], "a", 3, StageAs::Rows)
+        .await
+        .expect("stage a3 as rows");
+    assert!(a3.inline.is_some() && a3.files.is_empty());
+    assert_eq!(
+        not_staged_as_rows(stage_in_form(provider, &[&[]], "a", 9, StageAs::Rows).await),
+        "the batch has no rows"
+    );
+    let empty = stage_in_form(provider, &[&[]], "a", 4, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage an empty batch");
+    assert!(
+        empty.inline.is_none() && empty.files.is_empty() && empty.rows == 0,
+        "a batch of no rows declares nothing: {empty:?}"
+    );
+
+    // The time read goes stale: the next batch is written as data files, and
+    // reads the store's time for the batches after it.
+    provider
+        .staged_commits
+        .advance_stamp_clock(std::time::Duration::from_secs(15));
+    assert!(
+        not_staged_as_rows(stage_in_form(provider, &[&[1]], "a", 9, StageAs::Rows).await)
+            .contains("read no time of the dataset's store in the last 15 seconds"),
+        "a store time read 15 seconds ago dates no batch"
+    );
+    let a5 = stage_in_form(provider, &[&[16]], "a", 5, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage a5");
+    assert!(
+        a5.inline.is_none() && !a5.files.is_empty(),
+        "once the time read is stale, a small batch is written as data files: {a5:?}"
+    );
+    let a6 = stage_in_form(provider, &[&[17]], "a", 6, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage a6");
+    assert!(
+        a6.inline.is_some(),
+        "the file batch read the store's time again: {a6:?}"
+    );
+
+    for (batch, rows) in [(a1, 2), (a2, 3), (a3, 1), (empty, 0), (a5, 1), (a6, 1)] {
+        assert_eq!(
+            commit_encoded(provider, &batch.encode())
+                .await
+                .expect("commit"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    let expected = rows_of(10..=17);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, name).await, expected);
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 6)]
+    );
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
+/// A batch is staged as rows only within the limits the dataset's inline
+/// tier puts on an append, and within what one message carries: at the row
+/// limit it carries its rows; one row past it, or with rows larger than a
+/// message carries, it is written as data files, or refused when asked for
+/// as rows. A dataset that keeps no rows inline stages none as rows. Either
+/// way every row commits and reads back once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_past_the_inline_limits_is_staged_as_files() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline_with(
+        "staged_rows_limits",
+        &ctx,
+        VortexConfig {
+            inline_max_rows: 4,
+            ..VortexConfig::default()
+        },
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    // A file batch reads the store's time, which dates the batches after it.
+    let a1 = stage_in_form(provider, &[&[1]], "a", 1, StageAs::Files)
+        .await
+        .expect("stage a1");
+    assert!(a1.inline.is_none() && !a1.files.is_empty());
+
+    let at_the_limit = stage_in_form(provider, &[&[10, 11], &[12, 13]], "a", 2, StageAs::Rows)
+        .await
+        .expect("a batch at the row limit carries its rows");
+    assert_eq!(at_the_limit.rows, 4);
+    let over: &[&[i64]] = &[&[20, 21], &[22, 23, 24]];
+    assert_eq!(
+        not_staged_as_rows(stage_in_form(provider, over, "a", 9, StageAs::Rows).await),
+        "the batch is larger than the dataset keeps as rows"
+    );
+    let past_the_limit = stage_in_form(provider, over, "a", 3, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage a batch one row past the limit");
+    assert!(
+        past_the_limit.inline.is_none()
+            && !past_the_limit.files.is_empty()
+            && past_the_limit.rows == 5,
+        "one row past the limit, the batch is written as data files, whole: {past_the_limit:?}"
+    );
+
+    let id = |number| StagedBatchId {
+        slice: "a".to_string(),
+        number,
+    };
+    let carried = at_the_limit
+        .inline
+        .as_ref()
+        .expect("the batch carries its rows")
+        .payload
+        .len();
+    assert_eq!(
+        not_staged_as_rows(
+            provider
+                .stage_append(rows_stream(&[&[30]]), id(9), StageAs::Rows, 8)
+                .await
+        ),
+        "the rows are more than one message to the dataset's writer carries"
+    );
+    let too_large_to_send = provider
+        .stage_append(
+            rows_stream(&[&[30, 31, 32, 33]]),
+            id(4),
+            StageAs::RowsWhenSmall,
+            carried - 1,
+        )
+        .await
+        .expect("stage rows larger than a message carries");
+    assert!(
+        too_large_to_send.inline.is_none() && !too_large_to_send.files.is_empty(),
+        "rows larger than a message carries are written as data files: {too_large_to_send:?}"
+    );
+    let fits_a_message = provider
+        .stage_append(
+            rows_stream(&[&[40, 41, 42, 43]]),
+            id(5),
+            StageAs::RowsWhenSmall,
+            carried,
+        )
+        .await
+        .expect("stage rows a message carries");
+    assert!(fits_a_message.inline.is_some(), "{fits_a_message:?}");
+
+    for (batch, rows) in [
+        (a1, 1),
+        (at_the_limit, 4),
+        (past_the_limit, 5),
+        (too_large_to_send, 4),
+        (fits_a_message, 4),
+    ] {
+        assert_eq!(
+            commit_encoded(provider, &batch.encode())
+                .await
+                .expect("commit"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of(
+            [1].into_iter()
+                .chain(10..=13)
+                .chain(20..=24)
+                .chain(30..=33)
+                .chain(40..=43)
+        )
+    );
+
+    // A dataset that keeps no rows inline.
+    let files_only = Fixture::new("staged_rows_limits_files_only", &ctx).await;
+    let first = stage_in_form(&files_only.provider, &[&[1]], "f", 1, StageAs::Files)
+        .await
+        .expect("stage a file batch");
+    assert_eq!(
+        not_staged_as_rows(
+            stage_in_form(&files_only.provider, &[&[2]], "f", 9, StageAs::Rows).await
+        ),
+        "the batch is larger than the dataset keeps as rows"
+    );
+    let second = stage_in_form(
+        &files_only.provider,
+        &[&[2]],
+        "f",
+        2,
+        StageAs::RowsWhenSmall,
+    )
+    .await
+    .expect("stage a small batch");
+    assert!(
+        second.inline.is_none() && !second.files.is_empty(),
+        "a dataset that keeps no rows inline stages every batch as data files: {second:?}"
+    );
+    for batch in [first, second] {
+        commit_encoded(&files_only.provider, &batch.encode())
+            .await
+            .expect("commit");
+    }
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &files_only.provider, files_only.name).await,
+        rows_of([1, 2])
+    );
+}
+
+/// A replica stages a small batch carrying its rows, writing nothing to the
+/// store, once a batch it wrote as data files read the store's time; it
+/// commits no batch itself. The writer commits both batches, and both
+/// instances then read their rows, each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_stages_rows_and_the_writer_commits_them() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_on_replica",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let name = fixture.name;
+    insert_batch(&fixture.provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+
+    let b1 = stage_in_form(&replica, &[&[100, 101]], "r", 1, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage b1 on the replica");
+    assert!(
+        b1.inline.is_none() && !b1.files.is_empty(),
+        "the replica's first batch is written as data files: {b1:?}"
+    );
+    let objects = table_objects(&fixture).await;
+    let b2 = stage_in_form(&replica, &[&[102]], "r", 2, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage b2 on the replica");
+    assert!(
+        b2.inline.is_some() && b2.files.is_empty(),
+        "the replica's next small batch carries its rows: {b2:?}"
+    );
+    assert_eq!(
+        table_objects(&fixture).await,
+        objects,
+        "the replica writes nothing to the store for a batch of rows"
+    );
+    let (b1, b2) = (b1.encode(), b2.encode());
+
+    let error = commit_encoded(&replica, &b2)
+        .await
+        .expect_err("a replica commits no batch");
+    assert!(
+        matches!(error, Error::StagedBatchNotPublisher { .. }),
+        "answered as not the publisher, got: {error}"
+    );
+    for (batch, rows) in [(&b1, 2), (&b2, 1)] {
+        assert_eq!(
+            commit_encoded(&fixture.provider, batch)
+                .await
+                .expect("commit on the writer"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    let expected = rows_of([1, 100, 101, 102]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, name).await,
+        expected,
+        "the writer reads the batches the replica staged"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        expected,
+        "the replica reads its batches once the writer commits them"
     );
 }

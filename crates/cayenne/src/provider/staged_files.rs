@@ -153,7 +153,11 @@ limitations under the License.
 //!
 //! A batch may carry its rows in place of files ([`StagedRows`]): the payload
 //! one entry of the dataset's inline tier stores, as an append that small
-//! stores its rows when it is written where it commits. It is a batch of its
+//! stores its rows when it is written where it commits.
+//! [`CayenneTableProvider::stage_append`] stages a batch that way when the
+//! dataset would keep an append of it inline and this process holds a recent
+//! time of the store to stamp it with, and as files otherwise; staging rows
+//! writes nothing to the store. It is a batch of its
 //! slice like any other: numbered with the slice's batches, committed in that
 //! order, at most once, in a record with the batches sent with it. Its commit
 //! adds the rows as an inline entry at a sequence of its own, in the record
@@ -185,7 +189,7 @@ use super::uncommitted_files::UncommittedFiles;
 use super::{
     Error, Result, StagedAppendUnsupportedSnafu, StagedBatchConflictSnafu,
     StagedBatchNotPublisherSnafu, StagedBatchOutOfOrderSnafu, StagedBatchRefusedSnafu,
-    StagedCommitStoppedSnafu,
+    StagedCommitStoppedSnafu, StagedRowsUnsupportedSnafu,
 };
 use crate::metadata::{DictionaryColumn, InlinedData, PartitionSpecField, RecordedFileStatistics};
 use crate::metastore::object_native::ObjectNativeCatalog;
@@ -378,6 +382,26 @@ pub struct StagedFile {
     /// [`StagedBatch::partition_spec`], as its writer recorded it. `None` for
     /// an untagged file, which every scan reads whatever its filter.
     pub partition_values: Option<Vec<String>>,
+}
+
+/// The form [`CayenneTableProvider::stage_append`] stages a batch in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageAs {
+    /// Its rows ([`StagedRows`]) when the dataset would keep an append of
+    /// them in its inline tier and they can be dated, data files otherwise.
+    #[default]
+    RowsWhenSmall,
+    /// Its rows; staging fails for a batch that cannot carry them.
+    Rows,
+    /// Data files.
+    Files,
+}
+
+/// A batch [`CayenneTableProvider::stage_rows`] did not stage as rows: its
+/// stream, with the batches read from it ahead of the rest, and why.
+struct NotStagedAsRows {
+    data: SendableRecordBatchStream,
+    reason: &'static str,
 }
 
 /// The rows of a small [`StagedBatch`], carried in place of data files: what
@@ -913,6 +937,11 @@ struct RecordedRound {
     answer_started: Option<Instant>,
 }
 
+/// Why a batch is not staged as its rows when this process holds no time of
+/// the store read less than [`STAMP_REFRESH`] ago: nothing would date it.
+const NO_FRESH_STORE_TIME: &str = "this instance read no time of the dataset's store in the last 15 seconds to date the rows by; stage a batch as data files first, which reads one";
+const _: () = assert!(STAMP_REFRESH.as_secs() == 15);
+
 /// Why a batch that carries its rows conflicts with a dataset that does not
 /// keep an append of their size as rows: its inline tier's limits are lower
 /// than the batch's stager judged it by, or it now writes every append as
@@ -1275,6 +1304,219 @@ impl StagedBatch {
 }
 
 impl CayenneTableProvider {
+    /// Stage `data` for [`Self::commit_staged_files`] to commit as batch `id`
+    /// of its slice, in the form `stage_as` names. Nothing is visible until
+    /// the commit.
+    ///
+    /// A batch is staged as its rows ([`StagedRows`]) when all of this holds:
+    /// the dataset keeps an append's rows in its inline tier
+    /// ([`Self::append_inline_policy`]); the batch is within the limits that
+    /// tier puts on an append, the ones an append written where it commits is
+    /// judged by; its rows are in the dataset's schema; its stored payload is
+    /// at most `max_rows_bytes`, what its sender can carry to the dataset's
+    /// publisher in one message; and this process read a time of the store
+    /// less than [`STAMP_REFRESH`] ago to stamp it with. Otherwise it is
+    /// staged as data files ([`Self::stage_append_files`]), whose times the
+    /// store tells, which gives the batches staged next a time to stamp
+    /// theirs with. Staging rows writes nothing to the store.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stage_append_files`]; and, for [`StageAs::Rows`],
+    /// [`Error::StagedRowsUnsupported`] naming why the batch cannot carry
+    /// its rows.
+    pub async fn stage_append(
+        &self,
+        data: SendableRecordBatchStream,
+        id: StagedBatchId,
+        stage_as: StageAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch> {
+        if stage_as == StageAs::Files {
+            return self.stage_append_files(data, id).await;
+        }
+        self.ensure_stages_files()?;
+        match self.stage_rows(data, &id, max_rows_bytes).await? {
+            Ok(batch) => Ok(batch),
+            Err(NotStagedAsRows { reason, .. }) if stage_as == StageAs::Rows => {
+                StagedRowsUnsupportedSnafu {
+                    table: self.table_name(),
+                    reason,
+                }
+                .fail()
+            }
+            Err(NotStagedAsRows { data, .. }) => self.stage_append_files(data, id).await,
+        }
+    }
+
+    /// Stage `data` as batch `id` carrying its rows, when it can
+    /// ([`Self::stage_append`]): the outer error is the stream's; the inner
+    /// one hands the stream back, whole, with why the batch is not staged as
+    /// rows.
+    async fn stage_rows(
+        &self,
+        mut data: SendableRecordBatchStream,
+        id: &StagedBatchId,
+        max_rows_bytes: usize,
+    ) -> Result<std::result::Result<StagedBatch, NotStagedAsRows>> {
+        if !self.append_inline_policy().can_inline() {
+            return Ok(Err(NotStagedAsRows {
+                data,
+                reason: "the dataset writes every append as data files",
+            }));
+        }
+        // A batch that carries its rows names no file whose time the store
+        // tells, so it is stamped only with a time this process read from the
+        // store moments ago.
+        let known = self.store_time_known();
+        if known.fresh(self.staged_commits.store_time.now()).is_none() {
+            return Ok(Err(NotStagedAsRows {
+                data,
+                reason: NO_FRESH_STORE_TIME,
+            }));
+        }
+        let schema = data.schema();
+        let identity = crate::stats::schema_identity(&self.table_schema());
+        let Some(identity) =
+            identity.filter(|identity| crate::stats::schema_identity(&schema) == Some(*identity))
+        else {
+            return Ok(Err(NotStagedAsRows {
+                data,
+                reason: "the rows are not in the dataset's schema",
+            }));
+        };
+        let mut buffer = self.inline_admission_buffer(Arc::clone(&schema));
+        while let Some(batch) = data.next().await {
+            buffer.push(batch.map_err(|source| Error::DataFusion { source })?);
+            if !buffer.should_continue_buffering() {
+                break;
+            }
+        }
+        let over_limits = "the batch is larger than the dataset keeps as rows";
+        if !buffer.should_continue_buffering() {
+            return Ok(Err(NotStagedAsRows {
+                data: buffer.into_chained_stream(data),
+                reason: over_limits,
+            }));
+        }
+        let rows = buffer.total_rows();
+        if rows == 0 {
+            return Ok(Err(NotStagedAsRows {
+                data: buffer.into_chained_stream(data),
+                reason: "the batch has no rows",
+            }));
+        }
+        let (payload, ipc_len) = match self.encode_staged_rows(buffer.batches()).await {
+            Ok(Some(encoded)) => encoded,
+            Ok(None) => {
+                return Ok(Err(NotStagedAsRows {
+                    data: buffer.into_chained_stream(data),
+                    reason: over_limits,
+                }));
+            }
+            // Rows that do not encode as an inline entry are still written as
+            // data files, as every batch was before a batch could carry rows.
+            Err(error) => {
+                tracing::debug!(
+                    table = self.table_name(),
+                    %error,
+                    "Failed to encode a staged batch's rows to carry them; the batch is staged as data files"
+                );
+                return Ok(Err(NotStagedAsRows {
+                    data: buffer.into_chained_stream(data),
+                    reason: "the rows could not be encoded to be carried",
+                }));
+            }
+        };
+        if payload.bytes.len() > max_rows_bytes {
+            return Ok(Err(NotStagedAsRows {
+                data: buffer.into_chained_stream(data),
+                reason: "the rows are more than one message to the dataset's writer carries",
+            }));
+        }
+        // Judged once the rows are encoded, as a file batch's stamp is judged
+        // once its files are written: a slow stream never stamps a batch with
+        // an older time than that.
+        let Some(fresh) = known.fresh(self.staged_commits.store_time.now()) else {
+            return Ok(Err(NotStagedAsRows {
+                data: buffer.into_chained_stream(data),
+                reason: NO_FRESH_STORE_TIME,
+            }));
+        };
+        Ok(Ok(StagedBatch {
+            hold: None,
+            id: id.clone(),
+            write_key: Self::new_staging_snapshot_id(),
+            files: Vec::new(),
+            rows: rows as u64,
+            ndv_sketches: None,
+            partition_spec: Vec::new(),
+            written_not_before_ms: Some(fresh.max(known.swept.unwrap_or(fresh))),
+            inline: Some(StagedRows {
+                entry_id: uuid::Uuid::now_v7().to_string(),
+                payload: payload.bytes,
+                encoding: payload.encoding,
+                ipc_len: ipc_len as u64,
+                schema: identity,
+            }),
+        }))
+    }
+
+    /// What one inline entry stores for `batches`, with the length of its
+    /// Arrow IPC stream, as an inline append encodes its rows
+    /// ([`Self::try_inline_batches_with_inlined_deletions`]): one record
+    /// batch, compressed where the table stores compressed entries. `None`
+    /// when the inline tier does not take them as one entry: they are over
+    /// its limits ([`Self::inline_tier_admits`]), or the dataset's partition
+    /// key cannot be computed for one of them, which a flush of the tier
+    /// needs.
+    async fn encode_staged_rows(
+        &self,
+        batches: &[arrow::record_batch::RecordBatch],
+    ) -> Result<Option<(crate::inline_payload::Stored, usize)>> {
+        let rows = batches
+            .iter()
+            .map(arrow::record_batch::RecordBatch::num_rows)
+            .sum::<usize>();
+        if !self.inline_tier_admits(rows, 0) || !self.partition_keys_compute(batches, rows).await {
+            return Ok(None);
+        }
+        // Concatenating, encoding and compressing the rows is CPU-bound: on
+        // rayon's pool, not on the async task.
+        let compresses = self.writes_object_native_formats();
+        let batches = batches.to_vec();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let stream = match batches.as_slice() {
+                    [] | [_] => super::table::serialize_batches_to_ipc(&batches),
+                    [first, ..] => arrow::compute::concat_batches(first.schema_ref(), &batches)
+                        .and_then(|coalesced| {
+                            super::table::serialize_batches_to_ipc(std::slice::from_ref(&coalesced))
+                        }),
+                }?;
+                let ipc_len = stream.len();
+                let stored = if compresses {
+                    crate::inline_payload::compress(stream)
+                } else {
+                    crate::inline_payload::Stored::raw(stream)
+                };
+                Ok::<_, arrow::error::ArrowError>((stored, ipc_len))
+            }));
+            let _ = tx.send(encoded);
+        });
+        let Ok(Ok(encoded)) = rx.await else {
+            return Err(Error::Internal {
+                table: self.table_name().to_string(),
+                message: "Failed to encode the rows of a staged batch: the encode task stopped before it finished; stage the batch again".to_string(),
+            });
+        };
+        let (stored, ipc_len) = encoded.map_err(|source| Error::Arrow { source })?;
+        Ok(self
+            .inline_tier_admits(rows, ipc_len)
+            .then_some((stored, ipc_len)))
+    }
+
     /// Write `data` at its final keys in the table's directory, for
     /// [`Self::commit_staged_files`] to commit. Nothing is visible until then.
     ///
