@@ -618,6 +618,174 @@ async fn pk_less_subset_rewrite_keeps_a_delete_of_a_file_the_snapshot_lacks() {
     assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
 }
 
+/// Five files of 50 rows each, one per append, with no write starting a pass, and a
+/// delete of rows in each of the first two.
+async fn five_files_two_deleted_from(
+    name: &str,
+    config: VortexConfig,
+) -> (CayenneTableProvider, tempfile::TempDir) {
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let (provider, temp_dir) = create_cayenne_table_with_config(
+        name,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for i in 0..5 {
+        insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    delete_ids(&provider, &ctx, 0, 5).await;
+    delete_ids(&provider, &ctx, 50, 55).await;
+    wait_out_maintenance(&provider).await;
+    (provider, temp_dir)
+}
+
+/// Waits out the writes' maintenance: it rebuilds manifests under the compaction lock,
+/// and a rebuild that found the lock held retries later. Either would turn away a pass
+/// the test runs.
+async fn wait_out_maintenance(provider: &CayenneTableProvider) {
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' maintenance runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while provider
+        .manifest_rebuild_retry_scheduled
+        .load(Ordering::Acquire)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the manifest rebuild retry ends"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A compaction trigger, as a write or the periodic tick runs one.
+async fn run_trigger(provider: &CayenneTableProvider) -> bool {
+    crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+        .await
+        .expect("the trigger runs")
+}
+
+async fn run_small_file_pass(provider: &CayenneTableProvider) -> bool {
+    provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the pass runs")
+}
+
+/// A pass whose merge needs files whose deletes have not settled defers it without
+/// noting the listing as declined: the three settled files are below the four-file
+/// trigger, the five are not. Once the deletes settle, the next trigger merges with no
+/// new write.
+#[tokio::test]
+async fn a_merge_deferred_for_unsettled_deletes_runs_once_they_settle() {
+    const NAME: &str = "deferred_for_unsettled_deletes";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    settle_position_deletes_after(&provider, Duration::from_secs(3_600));
+    assert!(
+        !run_small_file_pass(&provider).await,
+        "the pass defers the merge"
+    );
+    assert_eq!(list_current(&provider).await.files.len(), 5);
+    settle_position_deletes_after(&provider, Duration::ZERO);
+    assert!(
+        run_small_file_pass(&provider).await,
+        "once the deletes settle, the next trigger merges"
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[5..50, 55..250])
+    );
+}
+
+/// After a reopen every delete is new to the picks, so the first trigger, which counts
+/// the small files the table opened with, defers the merge; it does not note the
+/// listing as declined or retire that count, and once the deletes settle a trigger
+/// merges them, with no new write.
+#[tokio::test]
+async fn a_merge_deferred_after_a_reopen_runs_once_the_deletes_settle() {
+    const NAME: &str = "deferred_after_reopen";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    let reopened = reopen(&provider, NAME).await;
+    settle_position_deletes_after(&reopened, Duration::from_secs(3_600));
+    assert!(
+        !run_trigger(&reopened).await,
+        "the reopened table's first trigger defers the merge"
+    );
+    settle_position_deletes_after(&reopened, Duration::ZERO);
+    assert!(
+        run_trigger(&reopened).await,
+        "once the deletes settle, a trigger merges what the table opened with"
+    );
+    assert_eq!(
+        scan_sorted_ids(&reopened).await,
+        live_ids(&[5..50, 55..250])
+    );
+}
+
+/// A merge deferred for a settle time without a merge runs once among every file, so
+/// deletes that keep touching a table's files do not hold its small files back.
+#[tokio::test]
+async fn a_merge_deferred_for_a_settle_time_runs_among_every_file() {
+    const NAME: &str = "deferred_for_a_settle_time";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    settle_position_deletes_after(&provider, Duration::from_secs(3_600));
+    assert!(!run_small_file_pass(&provider).await, "the pass defers");
+    let deferred_since = provider
+        .small_file_pass_deferred_since
+        .lock()
+        .expect("the pass recorded when it deferred");
+    *provider.small_file_pass_deferred_since.lock() = Some(
+        deferred_since
+            .checked_sub(Duration::from_secs(3_600))
+            .expect("an hour ago is an instant"),
+    );
+    assert!(
+        run_small_file_pass(&provider).await,
+        "a settle time after it first deferred, the pass merges among every file"
+    );
+    assert!(provider.small_file_pass_deferred_since.lock().is_none());
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[5..50, 55..250])
+    );
+}
+
+/// A table that keeps its layout whole rewrites the whole snapshot, holding writers off
+/// from its listing to its commit, so no delete lands during its pass: deletes that
+/// have not settled do not hold its merge back.
+#[tokio::test]
+async fn a_whole_snapshot_pass_merges_files_whose_deletes_have_not_settled() {
+    const NAME: &str = "whole_snapshot_unsettled_deletes";
+    let config = VortexConfig {
+        cluster_by: vec!["value".to_string()],
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, config).await;
+    settle_position_deletes_after(&provider, Duration::from_secs(3_600));
+    assert!(
+        provider.small_file_pass_rewrites_whole_snapshot(),
+        "fixture: an unpartitioned clustered table rewrites its whole snapshot"
+    );
+    assert!(run_small_file_pass(&provider).await, "the pass merges");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Full
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[5..50, 55..250])
+    );
+}
+
 /// Runs `change` inside a pass, where the pass waits for it, and fails the test if it
 /// does not finish: a pass holding the write lock there would deadlock it.
 async fn within_the_pass(change: impl std::future::Future<Output = ()>) {

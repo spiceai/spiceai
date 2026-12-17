@@ -4386,8 +4386,9 @@ pub struct CayenneTableProvider {
     /// settings it selected with, or 0. Until a change to the current snapshot's
     /// files or to those settings (adaptive tuning moves the trigger and the
     /// target file size) replaces it, the same listing would decline again, so no
-    /// trigger lists it ([`Self::small_file_pass_owed`]). Shared across writer
-    /// clones.
+    /// trigger lists it ([`Self::small_file_pass_owed`]). A pass that defers a merge
+    /// for files whose position deletes have not settled does not set it: they
+    /// settle with time, not with a new file. Shared across writer clones.
     small_file_pass_declined_at: Arc<AtomicU64>,
     /// How many of the files the catalog counts for the current snapshot
     /// ([`Self::committed_compaction_eligible`]) owe no pass: those the last
@@ -4410,6 +4411,10 @@ pub struct CayenneTableProvider {
     /// as changed then ([`Self::unsettled_position_deleted_files_now`]). Shared across
     /// writer clones.
     position_delete_changes: Arc<ParkingMutex<PositionDeleteChanges>>,
+    /// When the small-file pass first deferred a merge for files whose position
+    /// deletes have not settled, since it last merged or found nothing; `None`
+    /// otherwise ([`Self::settled_first_merge_set`]). Shared across writer clones.
+    small_file_pass_deferred_since: Arc<ParkingMutex<Option<Instant>>>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -8845,6 +8850,34 @@ fn picked_position_delete_lengths<'a>(
         .collect()
 }
 
+/// What a small-file pass's selection found
+/// ([`CayenneTableProvider::settled_first_merge_set`]).
+enum SmallFileSelection<'a> {
+    /// The files to merge, and how many of them the picker chose.
+    Merge(usize, CompactionCandidate<&'a str>),
+    /// Nothing until files whose position deletes have not settled settle: the
+    /// listing merges with them.
+    Deferred,
+    /// Nothing in the listing.
+    Nothing,
+}
+
+/// Whether a small-file pass chooses among `settled`, the files of `files` whose
+/// position deletes have settled: when some of `files` are not among them, and at
+/// least two of them are files a tier can pick.
+fn picks_among_settled_files(
+    files: &[(String, u64)],
+    settled: &[(String, u64)],
+    tiers: &super::compaction::CompactionTiers,
+) -> bool {
+    settled.len() < files.len()
+        && settled
+            .iter()
+            .filter(|(_, size)| super::compaction::Tier::classify(*size, tiers).is_some())
+            .count()
+            >= 2
+}
+
 /// `candidate` with the files of `files` whose position deletion vector has settled
 /// (`vectors` names the file and `unsettled` does not) added, smallest first, against
 /// a budget of their own (`max_bytes`, `max_files`), so the small files a pass merges
@@ -8913,9 +8946,9 @@ struct SubsetCommitDeletes {
 /// memory hold it (`held`), and with `relink` (the source and new snapshot ids)
 /// names the file's link in the new snapshot's folder. A row of any other file,
 /// such as a cold-tier file or one retention unlinked, or of no file, stays as it
-/// is: the commit changes only the rows it lists. `None` when a picked or carried file's row is
-/// not one the scan applied or memory holds: the vectors in memory differ from the
-/// catalog.
+/// is: the commit changes only the rows it lists. `None` when a picked or carried
+/// file's row is not one the scan applied or memory holds: the vectors in memory
+/// differ from the catalog.
 fn split_subset_delete_rows(
     rows: Vec<crate::metadata::DeleteFile>,
     picked: &HashSet<&str>,
@@ -17190,6 +17223,7 @@ impl CayenneTableProvider {
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             subset_pass_shrank: Arc::new(AtomicBool::new(false)),
             position_delete_changes: Arc::default(),
+            small_file_pass_deferred_since: Arc::default(),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -20161,6 +20195,7 @@ impl CayenneTableProvider {
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             subset_pass_shrank: Arc::clone(&self.subset_pass_shrank),
             position_delete_changes: Arc::clone(&self.position_delete_changes),
+            small_file_pass_deferred_since: Arc::clone(&self.small_file_pass_deferred_since),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -29611,9 +29646,15 @@ impl CayenneTableProvider {
         }
         // A file whose position deletes changed lately is the likeliest to lose the pass
         // to a delete during its encode, so the picker chooses among the other files
-        // first. Recorded rather than propagated bare, as the listing's failure is: a
-        // partitioned table's selection reads its files' keys from the catalog.
-        let unsettled = self.unsettled_position_deleted_files_now();
+        // first. A pass that rewrites the whole snapshot holds writers off from its
+        // listing to its commit, so no delete lands meanwhile. Recorded rather than
+        // propagated bare, as the listing's failure is: a partitioned table's
+        // selection reads its files' keys from the catalog.
+        let unsettled = if self.small_file_pass_rewrites_whole_snapshot() {
+            HashSet::new()
+        } else {
+            self.unsettled_position_deleted_files_now()
+        };
         let settled: Vec<(String, u64)> = if unsettled.is_empty() {
             Vec::new()
         } else {
@@ -29623,11 +29664,11 @@ impl CayenneTableProvider {
                 .cloned()
                 .collect()
         };
-        let merge_set = match self
+        let selection = match self
             .settled_first_merge_set(&snapshot_id, &files, &settled, &cfg)
             .await
         {
-            Ok(merge_set) => merge_set,
+            Ok(selection) => selection,
             Err(e) => {
                 maintenance_metrics::track_compaction(
                     table_name,
@@ -29637,27 +29678,48 @@ impl CayenneTableProvider {
                 return Err(e);
             }
         };
-        let Some((picked_files, candidate)) = merge_set else {
-            maintenance_metrics::track_compaction(
-                table_name,
-                CompactionKind::SubsetCurrent,
-                CompactionOutcome::DeclinedNoQualifyingTier,
-            );
-            // The selection reads only the listed files, their keys and the
-            // picker's settings, so the same listing declines again until a file
-            // arrives or the snapshot is replaced: stop listing the table on every
-            // trigger until then. The credits kept let the next write's file admit
-            // a pass that re-checks (with any retuned settings). A partitioned
-            // table whose keys each hold one small file stays in this state,
-            // however many keys it has.
-            self.note_small_file_pass_found_nothing(
-                &snapshot_id,
-                listed_decline_key,
-                credits_seen,
-                cfg.trigger_files,
-            )
-            .await;
-            return Ok(false);
+        let (picked_files, candidate) = match selection {
+            SmallFileSelection::Merge(picked_files, candidate) => (picked_files, candidate),
+            // The files settle with time, not with a new file, so the listing is not
+            // noted as found nothing and its credits stay: the next trigger lists it
+            // again.
+            SmallFileSelection::Deferred => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::DeclinedNoQualifyingTier,
+                );
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    unsettled = unsettled.len(),
+                    "Deferring current-snapshot small-file compaction until the deletes of \
+                     the files it would merge settle"
+                );
+                return Ok(false);
+            }
+            SmallFileSelection::Nothing => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::DeclinedNoQualifyingTier,
+                );
+                // The selection reads only the listed files, their keys and the
+                // picker's settings, so the same listing declines again until a file
+                // arrives or the snapshot is replaced: stop listing the table on every
+                // trigger until then. The credits kept let the next write's file admit
+                // a pass that re-checks (with any retuned settings). A partitioned
+                // table whose keys each hold one small file stays in this state,
+                // however many keys it has.
+                self.note_small_file_pass_found_nothing(
+                    &snapshot_id,
+                    listed_decline_key,
+                    credits_seen,
+                    cfg.trigger_files,
+                )
+                .await;
+                return Ok(false);
+            }
         };
 
         self.log_snapshot_maintenance_trigger(SnapshotMaintenanceTrigger::SmallFileCount {
@@ -30074,25 +30136,51 @@ impl CayenneTableProvider {
         self.unsettled_position_deleted_files(&self.pk_deletion_strategy.position_cache().load())
     }
 
-    /// The small-file pass's merge set ([`Self::small_file_merge_set`]), chosen among
-    /// `settled`, the files of `files` whose position deletes have settled, when some
-    /// have not, so a file whose deletes have not settled neither joins a pick nor
-    /// counts toward its trigger. When fewer than two have settled, it is chosen among
-    /// all of `files`, so a table whose deletes touch every file still compacts.
+    /// The small-file pass's selection ([`Self::small_file_merge_set`]). When some of
+    /// `files` have position deletes that have not settled and at least two files a
+    /// tier can pick have ([`picks_among_settled_files`]), it is chosen among
+    /// `settled`, so a file whose deletes have not settled neither joins a pick nor
+    /// counts toward its trigger. When the settled files leave nothing to merge but
+    /// all of `files` would, the merge is deferred until the others settle, for at
+    /// most one settle time ([`POSITION_DELETE_SETTLE_TIME`]): then it is chosen among
+    /// all of `files` once, as it is when fewer than two files a tier can pick have
+    /// settled, so a table whose deletes keep touching its files still compacts.
     async fn settled_first_merge_set<'a>(
         &self,
         snapshot_id: &str,
         files: &'a [(String, u64)],
         settled: &'a [(String, u64)],
         cfg: &super::compaction::CompactionPickerConfig,
-    ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
-        let choose_among = if settled.len() >= 2 && settled.len() < files.len() {
-            settled
-        } else {
-            files
-        };
-        self.small_file_merge_set(snapshot_id, choose_among, cfg)
-            .await
+    ) -> Result<SmallFileSelection<'a>> {
+        if picks_among_settled_files(files, settled, &cfg.tiers) {
+            if let Some((picked, candidate)) =
+                self.small_file_merge_set(snapshot_id, settled, cfg).await?
+            {
+                *self.small_file_pass_deferred_since.lock() = None;
+                return Ok(SmallFileSelection::Merge(picked, candidate));
+            }
+            let Some((picked, candidate)) =
+                self.small_file_merge_set(snapshot_id, files, cfg).await?
+            else {
+                *self.small_file_pass_deferred_since.lock() = None;
+                return Ok(SmallFileSelection::Nothing);
+            };
+            let now = Instant::now();
+            let mut deferred_since = self.small_file_pass_deferred_since.lock();
+            let since = *deferred_since.get_or_insert(now);
+            if now.duration_since(since) < self.position_delete_settle_time() {
+                return Ok(SmallFileSelection::Deferred);
+            }
+            *deferred_since = None;
+            return Ok(SmallFileSelection::Merge(picked, candidate));
+        }
+        *self.small_file_pass_deferred_since.lock() = None;
+        Ok(self
+            .small_file_merge_set(snapshot_id, files, cfg)
+            .await?
+            .map_or(SmallFileSelection::Nothing, |(picked, candidate)| {
+                SmallFileSelection::Merge(picked, candidate)
+            }))
     }
 
     /// The names of the files whose position deletion vector in `positions` has not
@@ -65013,6 +65101,40 @@ mod tests {
                 vec!["a.vortex", "d.vortex", "c.vortex", "b.vortex"],
                 1_000_090
             )
+        );
+    }
+
+    /// A pass chooses among the settled files only when some file has not settled and
+    /// two of the settled ones are files a tier can pick: files at or past the target
+    /// size never merge, so they do not keep it from the fallback to every file.
+    #[test]
+    fn a_pass_chooses_among_settled_files_only_when_two_of_them_can_merge() {
+        const MIB: u64 = 1024 * 1024;
+        let tiers =
+            crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(256 * MIB);
+        let file = |name: &str, size: u64| (format!("t/{name}.vortex"), size);
+        let small = |name: &str| file(name, MIB);
+        let large = |name: &str| file(name, 300 * MIB);
+        let files = vec![large("a"), large("b"), small("c"), small("d"), small("e")];
+
+        assert!(!picks_among_settled_files(
+            &files,
+            &[large("a"), large("b")],
+            &tiers
+        ));
+        assert!(!picks_among_settled_files(
+            &files,
+            &[large("a"), large("b"), small("c")],
+            &tiers
+        ));
+        assert!(picks_among_settled_files(
+            &files,
+            &[large("a"), small("c"), small("d")],
+            &tiers
+        ));
+        assert!(
+            !picks_among_settled_files(&files, &files, &tiers),
+            "every file settled: the pick is among all of them"
         );
     }
 

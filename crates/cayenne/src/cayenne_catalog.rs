@@ -11925,9 +11925,6 @@ mod tests {
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
     }
 
-    /// Helper used by the `commit_compaction_in_txn` tests: create a table and
-    /// attach a delete file to it so the `in_txn` variant has metadata to clear
-    /// and a snapshot pointer to advance.
     /// A subset compaction commit retires the delete files it applied by id and
     /// points the ones it keeps at their data files' links, with the snapshot flip:
     /// a delete file it does not name stays as it was.
@@ -12028,6 +12025,9 @@ mod tests {
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
     }
 
+    /// Helper used by the `commit_compaction_in_txn` tests: create a table and
+    /// attach a delete file to it so the `in_txn` variant has metadata to clear
+    /// and a snapshot pointer to advance.
     async fn setup_table_with_delete_file(
         catalog: &CayenneCatalog,
         table_name: &str,
