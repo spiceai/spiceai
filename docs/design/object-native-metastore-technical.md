@@ -1403,6 +1403,25 @@ hint (`statistics_to_inexact`).
   writes, stored as blobs (`SetTableStats`). They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
   A schema change that invalidates them clears them in the same record.
+- **Publishing column statistics.** Every record states the live row count.
+  The per-table bounds and null counts are a blob, and each blob a record
+  replaces stays stored until the retirement sweep deletes it, so a record
+  republishes the published blob, which uploads nothing, until the row count
+  or some column's null count has moved by 10% since that blob was
+  published, a column gains a bound or a null count it lacked, or the oldest
+  unpublished write is ten minutes old. The writer carries the merged
+  bounds and null counts in memory meanwhile, serves them to its own
+  planner, and publishes them as it does carried sketches: on the background
+  wake once ten minutes old, and when it quiesces. A record that replaces the
+  aggregate, and every record of a table outside the object-native location,
+  publishes. Null counts are sums, not unions, so a carried merge is only
+  ever merged onto, then published or dropped, never merged into the
+  published blob again: a write is counted once. A writer that stops
+  without publishing loses the carried bounds and null counts for good (no
+  open recounts them); the published ones then miss those writes until a
+  rewrite replaces the aggregate. They are estimates only: scans downgrade
+  them to inexact, and the folds that answer from statistics read the
+  files' (see *Per file*), never the table's.
 - **Publishing NDV sketches.** A record republishes the published sketches
   until some column's estimate moves by 10%, or the oldest unpublished write is
   ten minutes old; the writer carries the merged sketches in memory meanwhile,
@@ -1535,8 +1554,8 @@ references, so the record that replaces or drops a reference (`SetSchema`,
 record (a record that changes no data file's liveness compares only the
 table's blob keys, so a statistics record costs nothing per file), and the retirement sweep deletes it once T has passed, as it does a
 data file (decision G1): never by a listing of what is live. A record that
-names the same bytes again (statistics republishing unchanged NDV sketches)
-reuses the stored reference instead of uploading, and keeps it live. A reuse
+names the same bytes again (statistics republishing unchanged NDV sketches,
+or the published bounds and null counts) reuses the stored reference instead of uploading, and keeps it live. A reuse
 decided before the writer takes the log's state is decided again on that
 state, since a commit in between may have retired the blob; naming a retired
 key again is refused. The orphan sweep treats a blob as it does a data file:

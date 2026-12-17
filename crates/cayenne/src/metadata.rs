@@ -2547,6 +2547,11 @@ pub struct ColdTierFile {
 /// `table_id` and upserted on every write: each write's `ColumnStatsAccumulator`
 /// is *merged* into the existing blob (min/max widen, null counts accumulate),
 /// so the entry is a running per-table aggregate, not a last-write snapshot.
+/// In an object-native location, where each blob a record replaces is an
+/// object kept until the retirement sweep deletes it, a record may republish
+/// the published blob while the writer carries the merge in memory, until it
+/// has moved far enough or waited long enough to publish; the row count is
+/// stated in every record.
 ///
 /// Consumers should treat these values as optimization hints only. Uses Vortex's
 /// native statistics format for zero-conversion overhead and compatibility with
