@@ -34,6 +34,60 @@ pub fn parameters<T: JsonSchema + Serialize>() -> Option<Value> {
     }
 }
 
+/// [`parameters`], closed to arguments it does not declare (`additionalProperties: false`), for a
+/// parameters type that cannot use `#[serde(deny_unknown_fields)]` (a type another one
+/// flattens). Its tool rejects undeclared arguments with [`reject_unknown_arguments`].
+pub fn closed_parameters<T: JsonSchema + Serialize>() -> Option<Value> {
+    let mut schema = parameters::<T>()?;
+    if let Some(object) = schema.as_object_mut() {
+        object.insert("additionalProperties".to_string(), Value::Bool(false));
+    }
+    Some(schema)
+}
+
+/// Fails when `arg`, a tool's arguments as a JSON object, holds a key that neither is a property
+/// of the tool's parameter `schema` nor is in `aliases`.
+///
+/// An argument the tool does not know would otherwise be dropped without a word, and the call
+/// would answer as though it had not been given: a misspelled filter returns unfiltered rows.
+/// The error names each unknown argument and the ones the tool takes, so a model can retry.
+pub fn reject_unknown_arguments(
+    tool: &str,
+    schema: Option<&Value>,
+    arg: &str,
+    aliases: &[&str],
+) -> Result<(), String> {
+    let Some(properties) = schema
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    // Anything but an object (an empty argument, `null`) is left to the tool's own parsing.
+    let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(arg) else {
+        return Ok(());
+    };
+    let unknown: Vec<&str> = arguments
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !properties.contains_key(*key) && !aliases.contains(key))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    fn quote<'a>(names: impl Iterator<Item = &'a str>) -> String {
+        names
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    Err(format!(
+        "Tool `{tool}` does not take the argument(s) {unknown}, so it was not run. Its arguments are {known}.",
+        unknown = quote(unknown.into_iter()),
+        known = quote(properties.keys().map(String::as_str)),
+    ))
+}
+
 /// Serialize record batches to a JSON string.
 pub fn write_to_json_string(
     data: &[RecordBatch],
@@ -102,6 +156,24 @@ mod tests {
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
     use super::*;
+
+    #[test]
+    fn reject_unknown_arguments_names_the_unknown_and_the_known() {
+        let schema = closed_parameters::<runtime_search::request::SearchRequestBaseJson>();
+        assert_eq!(
+            schema.as_ref().and_then(|s| s.get("additionalProperties")),
+            Some(&Value::Bool(false))
+        );
+        let check =
+            |arg: &str| reject_unknown_arguments("search", schema.as_ref(), arg, &["where_cond"]);
+
+        check(r#"{"text":"x","where":"a = 1"}"#).expect("declared arguments");
+        check(r#"{"text":"x","where_cond":"a = 1"}"#).expect("an alias");
+        check("null").expect("no arguments is left to the tool");
+        let err = check(r#"{"text":"x","filter":"a = 1","k":2}"#).expect_err("unknown arguments");
+        assert!(err.contains("`filter`, `k`"), "{err}");
+        assert!(err.contains("`where`"), "{err}");
+    }
 
     fn batch(rows: usize) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
