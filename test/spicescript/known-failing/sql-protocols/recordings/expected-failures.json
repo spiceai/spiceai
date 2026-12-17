@@ -1,4 +1,15 @@
 {
+  "cayenne-advertised-schema-metadata": [
+    {
+      "run": "cayenne-advertised-schema-metadata",
+      "who": "default",
+      "key": "query: SELECT id FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int64, metadata: {\"source_type\":\"bigint\"} }], metadata: {\"spice.accelerator\":\"cayenne\",\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_columns\":\"[{\\\"column\\\":\\\"id\\\",\\\"desc\\\":false}]\",",
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: Flight SQL advertised schema Schema .*\"spice\\.inferred_primary_key\".*, streamed Schema .*metadata: \\{\"spice\\.accelerator\":\"cayenne\"\\} \\}$"
+    }
+  ],
   "flight-sql-schema-metadata": [
     {
       "run": "flight-sql-schema-metadata",
@@ -23,6 +34,43 @@
       "kind": "error",
       "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: LargeUtf8 }], metadata: {\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_columns\":\"[{\\\"column\\\":\\\"id\\\",\\\"de",
       "group": "sql-protocols"
+    }
+  ],
+  "flightsql-cayenne-schema-metadata": [
+    {
+      "run": "flightsql-cayenne-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, s FROM t WHERE id = 25",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: Utf8, nullable: true, metadata: {\"source_type\":\"text\"} }], metadata: {\"spice.accelerator\":",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "flightsql-cayenne-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, amount FROM t WHERE amount = 12.50",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"amount\", data_type: Decimal128(10, 2), nullable: true, metadata: {\"source_type\":\"numeric(10,2)\"} }], meta",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "flightsql-cayenne-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, amount FROM t WHERE amount = $1",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"amount\", data_type: Decimal128(10, 2), nullable: true, metadata: {\"source_type\":\"numeric(10,2)\"} }], metadata: {\"spice.accelerator\":\"ca",
+      "group": "sql-protocols"
+    }
+  ],
+  "grouping-result-nullability": [
+    {
+      "run": "grouping-result-nullability",
+      "who": "file",
+      "key": "query: SELECT k,grouping(k) AS gid,count(*) AS n FROM a GROUP BY ROLLUP(k)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"k\", data_type: Int64, nullable: true, metadata: {\"source_type\":\"bigint\"} }, Field { name: \"gid\", data_type: Int32 }, Field { name: \"n\", data_type: Int64 }], metadata: {\"spice.accelerator\":\"cayenne\",\"spice.inferre",
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: Flight SQL advertised schema Schema .*Field \\{ name: \"gid\", data_type: Int32 \\}.*, streamed Schema .*Field \\{ name: \"gid\", data_type: Int32, nullable: true \\}.*$"
     }
   ],
   "operator-values": [
