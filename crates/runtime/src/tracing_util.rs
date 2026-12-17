@@ -26,7 +26,7 @@ use crate::{
 
 use std::fmt::Write;
 
-// Format: Dataset taxi_trips registered (s3://spiceai-demo-datasets/taxi_trips/2024/), acceleration (duckdb), results cache enabled.
+// Format: Dataset taxi_trips registered (s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/), acceleration (duckdb), results cache enabled.
 pub fn dataset_registered_trace(
     data_connector: &dyn DataConnector,
     ds: &Dataset,

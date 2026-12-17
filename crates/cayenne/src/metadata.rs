@@ -1088,9 +1088,9 @@ pub struct VortexConfig {
     #[serde(default = "default_compaction_trigger_snapshot_age_ms")]
     pub compaction_trigger_snapshot_age_ms: u64,
     /// Maximum number of consecutive compaction passes that a single trigger can
-    /// run. Each pass picks the smallest eligible tier and rewrites a single
-    /// snapshot. Capping this avoids unbounded write amplification when the
-    /// picker would keep finding work after each promotion.
+    /// run. Each pass picks one eligible tier and rewrites a single snapshot.
+    /// Capping this avoids unbounded write amplification when the picker would
+    /// keep finding work after each promotion.
     ///
     /// Defaults to 3.
     #[serde(default = "default_compaction_max_levels")]
@@ -2380,6 +2380,19 @@ pub struct SnapshotFileStatistics {
     pub statistics_blob: Vec<u8>,
 }
 
+/// A top-level column a data file stores as dictionaries in every chunk, and
+/// the most values any one of those dictionaries holds, as its footer lists
+/// them. The count is kept rather than whether it is small
+/// enough for a scan to return the column as a dictionary, so changing that
+/// limit leaves no answer a table holds stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionaryColumn {
+    /// The column's name in the file.
+    pub name: String,
+    /// The most values any one of the column's dictionaries in the file holds.
+    pub max_values: u64,
+}
+
 /// One row of the authoritative per-snapshot data-file manifest
 /// (`cayenne_snapshot_file`). Unlike [`SnapshotFileStatistics`] (a best-effort
 /// pruning cache), the manifest is the COMPLETE file set for a snapshot — every
@@ -2435,6 +2448,11 @@ pub struct RecordedFileStatistics {
     /// decode by the scan's column types, and a decimal's unscaled bounds would
     /// decode at another scale.
     pub schema: u64,
+    /// The top-level columns the file stores as dictionaries in every chunk,
+    /// read from the footer the writer wrote, so a planner knows them without
+    /// the footer. `None` when the writer did not record them: a planner then
+    /// learns them from the footer once a scan has read it.
+    pub dictionary_columns: Option<Vec<DictionaryColumn>>,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).
@@ -2531,17 +2549,17 @@ pub struct TableStatistics {
 /// A persisted secondary index run of a table, recorded in the metastore.
 ///
 /// The run's bytes live in the table's object store at
-/// `<table>/_lookup_index/<index_key>/<run_name>`: the metastore records which
-/// runs exist, so opening a table reads the runs it lists rather than listing
-/// the directory, and a file the metastore does not list is an orphan.
+/// `<table>/_lookup_index/<index_key>/<run_name>` for lookup indexes or at
+/// [`crate::full_text_index::object_path`] for full-text indexes. The metastore
+/// is the authority on committed runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexRunRecord {
     /// Table the run indexes (`UUIDv7`).
     pub table_id: String,
-    /// The index key's directory: a digest of the key's columns, their stored
-    /// types and the run format.
+    /// The index key's directory, derived from the indexed columns and the
+    /// index's encoding and analysis configuration.
     pub index_key: String,
-    /// The run's file name, a digest of its content.
+    /// The run's file name, derived from its contents.
     pub run_name: String,
     /// Rows the run indexes.
     pub row_count: u64,
@@ -2563,8 +2581,13 @@ pub struct InlinedData {
     pub table_id: String,
     /// Partition key (for partitioned tables), `None` for non-partitioned
     pub partition_key: Option<String>,
-    /// Arrow IPC serialized `RecordBatch`
+    /// The entry's rows as stored: an Arrow IPC stream in the form
+    /// [`Self::encoding`] names. Read it with
+    /// [`crate::inline_payload::ipc_stream`].
     pub data_ipc: Vec<u8>,
+    /// How `data_ipc` is encoded. The metastore records it with the entry; the
+    /// SQLite metastore holds only [`crate::inline_payload::Encoding::ArrowIpc`].
+    pub encoding: crate::inline_payload::Encoding,
     /// Number of rows in this batch
     pub record_count: i64,
     /// Sequence number when this data was inlined
@@ -2710,14 +2733,15 @@ impl InlinedData {
     pub(crate) fn pending_catalog_insert(
         table_id: String,
         partition_key: Option<String>,
-        data_ipc: Vec<u8>,
+        stored: crate::inline_payload::Stored,
         record_count: i64,
     ) -> Self {
         Self {
             inlined_id: String::new(),
             table_id,
             partition_key,
-            data_ipc,
+            data_ipc: stored.bytes,
+            encoding: stored.encoding,
             record_count,
             sequence_number: 0,
             created_at: String::new(),

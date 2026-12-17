@@ -28,7 +28,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersi
 use object_store_occ::LocalConditionalPut;
 use object_store_occ::{ConditionalWriteError, Expected, conditional_put, put_immutable};
 
-fn hold(path: &std::path::Path) -> std::fs::File {
+pub(crate) fn hold(path: &std::path::Path) -> std::fs::File {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

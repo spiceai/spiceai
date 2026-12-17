@@ -34,6 +34,10 @@ const CAYENNE_WARM_TIER_MB_PARAM: &str = "cayenne_warm_tier_mb";
 /// The directory the warm tier keeps its files in; unset, it is
 /// `<data dir>/warm`. A relative path is against the working directory.
 const CAYENNE_WARM_TIER_PATH_PARAM: &str = "cayenne_warm_tier_path";
+/// Expert tuning: the size in MiB of each file under the warm tier's
+/// `blocks/slabs/`, a whole number from 2 to an eighth of the warm tier's
+/// size. Unset, the size is automatic.
+const CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM: &str = "cayenne_warm_tier_blocks_file_size_mb";
 /// The pod's ephemeral-storage limit in bytes, set by the deployment. Only a
 /// warm directory on a container's root filesystem or an `emptyDir` is sized
 /// from it. Set it only when the pod has an ephemeral-storage limit: for a
@@ -417,6 +421,8 @@ enum DiskCacheDecision {
         dir_configured: bool,
         budget: DiskCacheBudget,
         sizing: SizingInputs,
+        /// `runtime.params.cayenne_warm_tier_blocks_file_size_mb`, unparsed.
+        file_size_mb: Option<String>,
     },
 }
 
@@ -553,6 +559,9 @@ fn disk_cache_decision(
         dir_configured,
         budget,
         sizing,
+        file_size_mb: params
+            .get(CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM)
+            .cloned(),
     }
 }
 
@@ -694,16 +703,31 @@ fn disk_cache_open_failed_message(
     )
 }
 
+/// The folder a failed open names: the blocks folder when the error is an I/O
+/// failure inside it, otherwise the tier's root (the root, its lock file).
+fn disk_cache_failed_folder(
+    root: &std::path::Path,
+    error: &object_store_cache::Error,
+) -> std::path::PathBuf {
+    let blocks = root.join(object_store_cache::BLOCKS_DIR);
+    match error {
+        object_store_cache::Error::Io { path, .. } if path.starts_with(&blocks) => blocks,
+        _ => root.to_path_buf(),
+    }
+}
+
 /// The WARN line for a warm tier whose files could not be read or written at
-/// open; they are kept, so the next start tries again.
+/// open; they are kept, so the next start tries again. `dir` is the tier's
+/// root and `files` the folder (see `disk_cache_failed_folder`) to delete.
 fn disk_cache_files_failed_message(
     location: &str,
     dir: &std::path::Path,
+    files: &std::path::Path,
     cause: &dyn std::fmt::Display,
 ) -> String {
-    let dir = dir.display();
+    let (dir, files) = (dir.display(), files.display());
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{dir}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{dir}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{files}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{files}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -889,6 +913,7 @@ fn register_disk_cache_decision(
             dir_configured,
             budget,
             sizing,
+            file_size_mb,
         } => cayenne::disk_cache::register_opener(move || {
             open_disk_cache(
                 location,
@@ -897,6 +922,7 @@ fn register_disk_cache_decision(
                 budget,
                 sizing,
                 unparsable_storage_limit,
+                file_size_mb,
             )
         }),
     };
@@ -913,13 +939,59 @@ fn node_cache_config(
     budget_bytes: u64,
     volume: Arc<dyn object_store_cache::VolumeSpace>,
     container: ContainerSignal,
+    file_bytes: Option<u64>,
 ) -> object_store_cache::NodeCacheConfig {
     object_store_cache::NodeCacheConfig {
         dir,
         budget_bytes,
         volume,
         in_container: container.uncapped_reserve(),
+        file_bytes,
     }
+}
+
+/// The size in bytes for the warm tier's slab files that `raw`, the value of
+/// `runtime.params.cayenne_warm_tier_blocks_file_size_mb`, asks for in a warm
+/// tier of `budget_bytes`: `Ok(None)` when unset (the automatic size), and
+/// `Err` with the WARN line when it is not a whole number of MiB from 2 to an
+/// eighth of the budget.
+fn blocks_file_bytes(
+    location: &str,
+    raw: Option<&str>,
+    budget_bytes: u64,
+) -> Result<Option<u64>, String> {
+    const MIB: u64 = 1 << 20;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let max = budget_bytes / MIB / 8;
+    match raw.trim().parse::<u64>() {
+        Ok(mb) if (2..=max).contains(&mb) => Ok(Some(mb * MIB)),
+        _ => Err(blocks_file_size_ignored_message(
+            location,
+            raw,
+            max,
+            object_store_cache::default_file_bytes(budget_bytes),
+        )),
+    }
+}
+
+/// The WARN line for a `runtime.params.cayenne_warm_tier_blocks_file_size_mb`
+/// outside `2..=max` MiB or not a whole number; `auto_bytes` is the size the
+/// warm tier uses instead.
+fn blocks_file_size_ignored_message(
+    location: &str,
+    value: &str,
+    max: u64,
+    auto_bytes: u64,
+) -> String {
+    const MIB: u64 = 1 << 20;
+    let tenths = auto_bytes.saturating_mul(10) / MIB;
+    let auto = format!("{}.{}", tenths / 10, tenths % 10);
+    let auto = auto.strip_suffix(".0").unwrap_or(&auto);
+    format!(
+        "The Cayenne warm tier for '{location}' ignores `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`: '{value}' is not a whole number of MiB from 2 to {max} (an eighth of `{CAYENNE_WARM_TIER_MB_PARAM}`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size. See: {CAYENNE_DOCS}"
+    )
 }
 
 /// Open and install the warm tier, reporting why it holds nothing when it
@@ -932,6 +1004,7 @@ async fn open_disk_cache(
     budget: DiskCacheBudget,
     sizing: SizingInputs,
     unparsable_storage_limit: Option<String>,
+    file_size_mb: Option<String>,
 ) {
     if cayenne::disk_cache::process_disk_cache().is_some() {
         // A second runtime in one process keeps the first one's open warm tier.
@@ -987,7 +1060,18 @@ async fn open_disk_cache(
                 return;
             }
         };
-    let config = node_cache_config(dir.clone(), budget_bytes, volume, sizing.container);
+    let file_bytes = blocks_file_bytes(&location, file_size_mb.as_deref(), budget_bytes)
+        .unwrap_or_else(|warning| {
+            tracing::warn!(target: "runtime::builder", "{warning}");
+            None
+        });
+    let config = node_cache_config(
+        dir.clone(),
+        budget_bytes,
+        volume,
+        sizing.container,
+        file_bytes,
+    );
     let uncapped_reserve = config.in_container;
     let cache = match object_store_cache::NodeCache::open(config).await {
         Ok(cache) => cache,
@@ -1002,7 +1086,12 @@ async fn open_disk_cache(
         Err(error @ object_store_cache::Error::Io { .. }) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
-                disk_cache_files_failed_message(&location, &dir, &error)
+                disk_cache_files_failed_message(
+                    &location,
+                    &dir,
+                    &disk_cache_failed_folder(&dir, &error),
+                    &error
+                )
             );
             return;
         }
@@ -1047,9 +1136,9 @@ mod test {
     use super::{
         CAYENNE_VNEXT_PARAM, CAYENNE_WARM_TIER_MB_PARAM, CAYENNE_WARM_TIER_PATH_PARAM, ClusterRole,
         ContainerSignal, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, DiskCacheMount,
-        DiskCacheVolumeChecked, SizingInputs, budget_for_mount, container_signal_from,
-        create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
-        disk_cache_default_budget_bytes, disk_cache_files_failed_message,
+        DiskCacheVolumeChecked, SizingInputs, blocks_file_bytes, budget_for_mount,
+        container_signal_from, create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
+        disk_cache_default_budget_bytes, disk_cache_failed_folder, disk_cache_files_failed_message,
         disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_open_budget,
         disk_cache_open_failed_message, disk_cache_opened_message, disk_cache_reopen_message,
         disk_cache_unsupported_platform_message, disk_cache_unusable_path_message,
@@ -1170,8 +1259,43 @@ mod test {
                 GIB,
                 Arc::new(object_store_cache::Statvfs),
                 signal,
+                None,
             );
             assert_eq!(config.in_container, expected, "{signal:?}");
+        }
+    }
+
+    /// The slab file size in MiB must be a whole number from 2 to an eighth of
+    /// the budget; unset keeps the automatic size, and anything else is
+    /// reported with the automatic size named.
+    #[test]
+    fn the_blocks_file_size_is_a_whole_number_of_mib_up_to_an_eighth_of_the_budget() {
+        let loc = "s3://bucket/state/";
+        let ok = |raw: Option<&str>, budget_mib: u64| blocks_file_bytes(loc, raw, budget_mib * MIB);
+        assert_eq!(ok(None, 1024), Ok(None));
+        assert_eq!(ok(Some("2"), 1024), Ok(Some(2 * MIB)));
+        assert_eq!(ok(Some(" 8 "), 1024), Ok(Some(8 * MIB)));
+        assert_eq!(ok(Some("128"), 1024), Ok(Some(128 * MIB)));
+        assert_eq!(ok(Some("16"), 128), Ok(Some(16 * MIB)));
+        assert_eq!(ok(Some("2"), 16), Ok(Some(2 * MIB)));
+        for (raw, budget_mib, max, auto) in [
+            ("abc", 1024, 128, "16"),
+            ("0", 1024, 128, "16"),
+            ("1", 1024, 128, "16"),
+            ("129", 1024, 128, "16"),
+            ("2.5", 1024, 128, "16"),
+            ("", 1024, 128, "16"),
+            ("2", 15, 1, "1.8"),
+            ("2", 8, 1, "1"),
+        ] {
+            let message = ok(Some(raw), budget_mib).expect_err(raw);
+            assert_eq!(
+                message,
+                format!(
+                    "The Cayenne warm tier for 's3://bucket/state/' ignores `runtime.params.cayenne_warm_tier_blocks_file_size_mb`: '{raw}' is not a whole number of MiB from 2 to {max} (an eighth of `cayenne_warm_tier_mb`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size.{SEE}"
+                ),
+                "{raw} in {budget_mib} MiB"
+            );
         }
     }
 
@@ -1331,6 +1455,7 @@ mod test {
             dir_configured,
             budget,
             sizing,
+            file_size_mb: None,
         }
     }
 
@@ -2294,11 +2419,35 @@ mod test {
                 "The Cayenne warm tier for 's3://bucket/state/' holds nothing: failed to open it at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Cause: Permission denied (os error 13).{SEE}"
             )
         );
+        let root_files = Path::new("/srv/.spice/data/warm");
         assert_eq!(
-            disk_cache_files_failed_message(location, dir, &cause),
+            disk_cache_files_failed_message(location, dir, root_files, &cause),
             format!(
                 "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
+        );
+        let blocks = Path::new("/srv/.spice/data/warm/blocks");
+        assert_eq!(
+            disk_cache_files_failed_message(location, dir, blocks, &cause),
+            format!(
+                "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm/blocks', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+            )
+        );
+        let io = |path: &str| object_store_cache::Error::Io {
+            action: "open",
+            path: path.into(),
+            source: std::io::Error::other("denied"),
+        };
+        assert_eq!(
+            disk_cache_failed_folder(dir, &io("/srv/.spice/data/warm/lock")),
+            root_files
+        );
+        assert_eq!(
+            disk_cache_failed_folder(
+                dir,
+                &io("/srv/.spice/data/warm/blocks/slabs/slab-00000000.dat")
+            ),
+            blocks
         );
     }
 
