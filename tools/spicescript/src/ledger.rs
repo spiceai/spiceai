@@ -283,6 +283,17 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// A ledger that holds `entries` for `script`, as its recordings file would.
+    #[cfg(test)]
+    pub(crate) fn of(script: &Script, entries: Vec<Entry>) -> Self {
+        let mut files = BTreeMap::new();
+        files.insert(
+            script.dir.clone(),
+            BTreeMap::from([(script.file_stem.clone(), entries)]),
+        );
+        Self { files }
+    }
+
     pub fn load(scripts: &[Script]) -> Result<Self> {
         let mut files = BTreeMap::new();
         for script in scripts {
@@ -906,12 +917,7 @@ mod tests {
     }
 
     fn ledger(script: &Script, entries: Vec<Entry>) -> Ledger {
-        let mut files = BTreeMap::new();
-        files.insert(
-            script.dir.clone(),
-            BTreeMap::from([(script.file_stem.clone(), entries)]),
-        );
-        Ledger { files }
+        Ledger::of(script, entries)
     }
 
     #[test]

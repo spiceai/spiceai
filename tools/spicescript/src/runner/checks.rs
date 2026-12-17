@@ -498,16 +498,18 @@ fn status_failure(step: &StatusStep, status: &str, ready: bool, message: &str) -
     } else {
         return None;
     };
-    let seen = status_seen(status, ready, message, 160);
-    let uncut = status_seen(status, ready, message, usize::MAX);
-    Some(if uncut == seen {
-        format!("expected {expected}, saw {seen}")
-    } else {
-        format!(
-            "expected {expected}, saw {seen}\n{}expected {expected}, saw {uncut}",
-            crate::ledger::UNCUT_FIRST_LINE
-        )
-    })
+    let first = format!(
+        "expected {expected}, saw {}",
+        status_seen(status, ready, message, 160)
+    );
+    if one_line(message, usize::MAX).chars().count() <= 160 {
+        return Some(first);
+    }
+    Some(format!(
+        "{first}\n{}expected {expected}, saw {}",
+        crate::ledger::UNCUT_FIRST_LINE,
+        status_seen(status, ready, message, usize::MAX)
+    ))
 }
 
 /// Checks a dataset's status until its timing is satisfied; returns what it saw.
@@ -565,28 +567,38 @@ mod tests {
     };
     use crate::script::{Action, LineCount, LogStep, Script, Timing};
 
-    /// The rename known failure's committed ledger entry, judged against what its script's
-    /// `assert-status` step reports: its cause, with the dataset in error and the runtime not
-    /// ready, is expected; the same cause with another status or readiness, or another cause, is
-    /// a change.
+    /// The rename known failure's ledger entry, judged against what its script's `assert-status`
+    /// step reports: its cause, with the dataset in error and the runtime not ready, is expected;
+    /// the same cause with another status or readiness, or another cause, is a change. The step
+    /// and the entry are copies of the committed ones
+    /// (`test/spicescript/known-failing/cayenne/object-native-otlp-rename-same-table.yaml` and its
+    /// recordings), which running that script judges against each other.
     #[test]
     fn the_rename_known_failure_is_its_cause_while_not_ready() {
-        let path = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../test/spicescript/known-failing/cayenne/object-native-otlp-rename-same-table.yaml"
-        ));
-        let script = Script::load(path, false).expect("the script loads");
-        let ledger =
-            crate::ledger::Ledger::load(std::slice::from_ref(&script)).expect("the ledger loads");
-        let step = script
-            .steps
-            .iter()
-            .find(|step| {
-                matches!(&step.action, Action::AssertStatus(s) if s.dataset == "public.otel_logs")
-            })
-            .expect("the script checks the renamed dataset's status");
+        let mut script = Script::parse(
+            "name: object-native-otlp-rename-same-table\nspicepod: {}\nsteps:\n  - assert-status: { dataset: public.otel_logs, status: Ready }\n",
+        )
+        .expect("the script parses");
+        script.dir = std::path::PathBuf::from("known-failing/cayenne");
+        script.file_stem = script.name.clone();
+        let entry: crate::ledger::Entry = serde_json::from_str(
+            r#"
+            {
+                "run": "object-native-otlp-rename-same-table",
+                "who": "default",
+                "key": "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}",
+                "kind": "error",
+                "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e…",
+                "pattern": "^uncut: expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public\\.otel_logs \\(otlp\\)\\. Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
+                "group": "cayenne"
+            }
+            "#,
+        )
+        .expect("the entry parses");
+        let ledger = crate::ledger::Ledger::of(&script, vec![entry]);
+        let step = &script.steps[0];
         let Action::AssertStatus(check) = &step.action else {
-            unreachable!("the step was found by its action");
+            panic!("the step checks a status");
         };
         let judge = |status: &str, ready: bool, cause: &str| {
             let message = format!(
@@ -643,6 +655,17 @@ mod tests {
                 format!(
                     "expected status Ready, saw status=Error ready=false message={}…\nuncut: expected status Ready, saw status=Error ready=false message={long}",
                     "x".repeat(160)
+                )
+                .as_str()
+            )
+        );
+        // A message one character past the cut that ends as a cut one does is still given uncut.
+        let ellipsis = format!("{}…", "x".repeat(160));
+        assert_eq!(
+            status_failure(&step(Some("Ready"), None), "Error", false, &ellipsis).as_deref(),
+            Some(
+                format!(
+                    "expected status Ready, saw status=Error ready=false message={ellipsis}\nuncut: expected status Ready, saw status=Error ready=false message={ellipsis}"
                 )
                 .as_str()
             )
