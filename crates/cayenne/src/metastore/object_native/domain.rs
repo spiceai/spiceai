@@ -1545,6 +1545,10 @@ impl Domain {
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
+        // A log that accepts no change may still hold, applied, a change that
+        // never committed, until it has read its state back: a file found
+        // in that state is not one the table names.
+        inner.ensure_accepting()?;
         if let Some(named) = first_named_file(inner.table(table_id)?, files) {
             return Ok(Some(named));
         }
@@ -3724,6 +3728,118 @@ mod tests {
             retried("e2", 2, 2_000).await,
             Some("e2".to_string()),
             "the retry of a record that landed finds its entry"
+        );
+    }
+
+    /// Files whose record the store refused are not answered as files the
+    /// table names. The refused record stays applied to the log's own state
+    /// until the log has read its state back, so a second call made at once
+    /// must not judge the files by that state: it commits nothing, as the
+    /// first did, and a call made once the log accepts changes again commits
+    /// the files with their counters.
+    #[tokio::test]
+    async fn files_whose_record_was_refused_are_not_answered_as_named() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let domain = log_with_a_table(
+            &store,
+            // No retry: the commit's first answer is its outcome.
+            NativeCatalogConfig {
+                publish_attempts: 0,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await;
+        let is_head = |path: &Path| path.as_ref().ends_with("/head");
+        let file = crate::metadata::SnapshotFile {
+            table_id: ROWS_TABLE.to_string(),
+            snapshot_id: "s0".to_string(),
+            file_path: "data/f1.vortex".to_string(),
+            row_count: 2,
+            file_size_bytes: 10,
+            min_sequence: 1,
+            max_sequence: 1,
+            digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+        };
+        let counters = slice_counters(1, 1_000);
+        let groups: Vec<(&str, &[(String, i64)])> = counters
+            .iter()
+            .map(|(key, counters)| (*key, counters.as_slice()))
+            .collect();
+        let commit = || {
+            domain.add_new_snapshot_files_and_advance_counters(
+                ROWS_TABLE,
+                std::slice::from_ref(&file),
+                &groups,
+            )
+        };
+        // The files the table names and slice `a`'s position, as the store
+        // holds them.
+        let stored = || async {
+            let state = replayed_from(&store).await.state;
+            let files: Vec<String> = state.tables[ROWS_TABLE]
+                .files
+                .keys()
+                .map(|(_, path)| path.to_string())
+                .collect();
+            (files, rows_and_counters(&state, "none").1)
+        };
+
+        // The log's writer sends a record's head three times before it gives
+        // up: refuse all three.
+        let refused_heads = || {
+            faults
+                .blocked()
+                .iter()
+                .filter(|(path, _, _)| is_head(path))
+                .count()
+        };
+        let refused_before = refused_heads();
+        for _ in 0..3 {
+            faults.arm(Op::Cas, is_head, Fault::Fail);
+        }
+        let error = commit()
+            .await
+            .expect_err("a commit the store refused fails");
+        assert_eq!(
+            refused_heads() - refused_before,
+            3,
+            "precondition: the record was refused, got: {error}"
+        );
+        assert_eq!(
+            stored().await,
+            (Vec::new(), None),
+            "precondition: a refused record leaves neither the file nor a counter"
+        );
+
+        // At once, before the log has read its state back.
+        let again = commit().await;
+        assert!(
+            !matches!(again, Ok(Some(_))),
+            "files whose record never committed are not answered as files the table names, got: {again:?}"
+        );
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                match commit().await {
+                    Ok(named) => break named,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("the log accepts changes again once it has read its state back");
+        let (files, position) = stored().await;
+        assert_eq!(
+            (files, position),
+            (vec!["data/f1.vortex".to_string()], Some(1)),
+            "the files and their counters are committed, whichever call committed them: the last answered {committed:?}"
         );
     }
 
