@@ -7214,6 +7214,35 @@ fn deletion_bytes_over_ceiling(
 /// Read from the filters themselves, not from every node: a wrapper such as
 /// `CayenneAccelerationExec` reports its child's metrics as its own, so a sum
 /// over every node would count a wrapped filter's rows twice.
+/// The partition key a data file's manifest entry records, or `None` for a
+/// file that records none.
+fn file_partition_tags(file: &PartitionedFile) -> Option<Arc<[String]>> {
+    file.extensions
+        .get::<super::partition_key::FilePartitionTags>()
+        .map(|tags| Arc::clone(&tags.0))
+}
+
+/// The partition keys of a merge's input `files`, in groups of at most `width`
+/// keys, or `None` when they hold no more than `width` keys and one read of
+/// them all writes each key once anyway.
+fn merge_partition_key_groups<'a>(
+    files: impl Iterator<Item = &'a [PartitionedFile]>,
+    width: usize,
+) -> Option<Vec<HashSet<Option<Arc<[String]>>>>> {
+    let mut keys: Vec<Option<Arc<[String]>>> = files.flatten().map(file_partition_tags).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let width = width.max(1);
+    if keys.len() <= width {
+        return None;
+    }
+    Some(
+        keys.chunks(width)
+            .map(|group| group.iter().cloned().collect())
+            .collect(),
+    )
+}
+
 fn rows_deleted_by(plan: &Arc<dyn ExecutionPlan>) -> u64 {
     let is_deletion_filter = plan.downcast_ref::<KeyBasedDeletionFilterExec>().is_some()
         || plan.downcast_ref::<Int64PkDeletionFilterExec>().is_some();
@@ -39819,31 +39848,6 @@ impl CayenneTableProvider {
         let pk_indices = self.pk_column_indices.clone();
 
         let target_partitions_hint = state.config().target_partitions();
-        let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(inputs.len());
-        for (snapshot_id, threshold) in &inputs {
-            let plan = self
-                .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
-                .await?;
-            let filtered = self.apply_partial_deletion_filter(
-                plan,
-                &pk_indices,
-                *threshold,
-                &deletion_snapshot,
-            )?;
-            plans.push(filtered);
-        }
-
-        // Captured before `UnionExec` consumes `plans`: the inputs' own statistics
-        // are a histogram of the key, where the union's merged statistic is only
-        // its outer range. Cutting at equal row mass instead of equal width is
-        // what keeps every encoder fed when the key is skewed.
-        let input_statistics = merge_input_statistics(&plans);
-
-        let merged_plan: Arc<dyn ExecutionPlan> = if plans.len() == 1 {
-            plans.remove(0)
-        } else {
-            UnionExec::try_new(plans)?
-        };
         // The shard count the write will ACTUALLY use, resolved before the bounds
         // so they are cut for the encoders that exist.
         //
@@ -39872,15 +39876,121 @@ impl CayenneTableProvider {
             write_policy.fan_out,
         );
 
-        // Range-partition the merge on its shard key when the inputs can say where
-        // the rows are. This is the rewrite that produces the long-lived layout,
-        // and it is the only write with that view: a streaming CDC write knows
-        // nothing about the keys still to arrive, so it hashes. Hashing here would
-        // spread every key across every output file and leave a predicate on the
-        // key nothing to prune.
-        let range_bounds = self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
-        let merged_plan_for_metrics = Arc::clone(&merged_plan);
-        let stream = datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?;
+        // Capture every input's files up front: a partitioned table's merge
+        // groups them by the partition key each file records before planning.
+        let mut captures: Vec<(&str, i64, CapturedSnapshotFiles)> =
+            Vec::with_capacity(inputs.len());
+        for (snapshot_id, threshold) in &inputs {
+            captures.push((
+                snapshot_id.as_str(),
+                *threshold,
+                self.capture_snapshot_files_under_fence(snapshot_id).await?,
+            ));
+        }
+        // A partitioned write gives each key its own file, but only as many at
+        // once as it keeps open. A union of the inputs read in parallel
+        // interleaves every key the inputs hold, so a merge spanning more keys
+        // than that writes each key as many small pieces, and the read fan-out
+        // this merge exists to collapse grows instead. Reading the inputs a
+        // group of keys at a time, no more keys than the write keeps open,
+        // writes each key once.
+        let key_groups = if self.partition_key.is_some() {
+            merge_partition_key_groups(
+                captures.iter().map(|(_, _, captured)| captured.files.as_slice()),
+                write_shards,
+            )
+        } else {
+            None
+        };
+        let mut merged_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        let (stream, range_bounds) = if let Some(groups) = key_groups {
+            for group in &groups {
+                let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(captures.len());
+                for (snapshot_id, threshold, captured) in &captures {
+                    let files: Vec<PartitionedFile> = captured
+                        .files
+                        .iter()
+                        .filter(|file| group.contains(&file_partition_tags(file)))
+                        .cloned()
+                        .collect();
+                    if files.is_empty() {
+                        continue;
+                    }
+                    let plan = self
+                        .create_snapshot_scan_plan_from_capture(
+                            &state,
+                            snapshot_id,
+                            &captured.narrowed_to(files),
+                        )
+                        .await?;
+                    plans.push(self.apply_partial_deletion_filter(
+                        plan,
+                        &pk_indices,
+                        *threshold,
+                        &deletion_snapshot,
+                    )?);
+                }
+                merged_plans.push(if plans.len() == 1 {
+                    plans.remove(0)
+                } else {
+                    UnionExec::try_new(plans)?
+                });
+            }
+            let schema = merged_plans[0].schema();
+            let task_ctx = state.task_ctx();
+            // One group's plan starts only once the one before it has ended.
+            let batches = stream::iter(merged_plans.clone().into_iter().map(Ok::<_, DataFusionError>))
+                .and_then(move |plan| {
+                    futures::future::ready(datafusion_physical_plan::execute_stream(
+                        plan,
+                        Arc::clone(&task_ctx),
+                    ))
+                })
+                .try_flatten();
+            // A partitioned write cuts no range bounds for its encoders.
+            (
+                Box::pin(RecordBatchStreamAdapter::new(schema, batches)) as SendableRecordBatchStream,
+                None,
+            )
+        } else {
+            let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(captures.len());
+            for (snapshot_id, threshold, captured) in &captures {
+                let plan = self
+                    .create_snapshot_scan_plan_from_capture(&state, snapshot_id, captured)
+                    .await?;
+                plans.push(self.apply_partial_deletion_filter(
+                    plan,
+                    &pk_indices,
+                    *threshold,
+                    &deletion_snapshot,
+                )?);
+            }
+
+            // Captured before `UnionExec` consumes `plans`: the inputs' own statistics
+            // are a histogram of the key, where the union's merged statistic is only
+            // its outer range. Cutting at equal row mass instead of equal width is
+            // what keeps every encoder fed when the key is skewed.
+            let input_statistics = merge_input_statistics(&plans);
+
+            let merged_plan: Arc<dyn ExecutionPlan> = if plans.len() == 1 {
+                plans.remove(0)
+            } else {
+                UnionExec::try_new(plans)?
+            };
+            // Range-partition the merge on its shard key when the inputs can say where
+            // the rows are. This is the rewrite that produces the long-lived layout,
+            // and it is the only write with that view: a streaming CDC write knows
+            // nothing about the keys still to arrive, so it hashes. Hashing here would
+            // spread every key across every output file and leave a predicate on the
+            // key nothing to prune.
+            let range_bounds =
+                self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+            merged_plans.push(Arc::clone(&merged_plan));
+            (
+                datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?,
+                range_bounds,
+            )
+        };
         let plan_build_ms = phase2_start.elapsed().as_millis();
 
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
@@ -40125,7 +40235,7 @@ impl CayenneTableProvider {
         // once the merge is published: an overwrite that discarded it above removed
         // the rows and the tombstones together.
         self.reclaim_yield_inputs
-            .record_rows_removed_before_reclaim(rows_deleted_by(&merged_plan_for_metrics));
+            .record_rows_removed_before_reclaim(merged_plans.iter().map(rows_deleted_by).sum());
 
         // The merged-away inputs are now unreferenced by the catalog: RETIRE
         // them for event-anchored deferred deletion and sweep whatever earlier
@@ -55849,6 +55959,38 @@ impl CayenneTableProvider {
         limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let captured = self.capture_snapshot_files_under_fence(snapshot_id).await?;
+        self.create_snapshot_scan_plan_captured(
+            state,
+            snapshot_id,
+            projection,
+            filters,
+            limit,
+            &captured,
+        )
+        .await
+    }
+
+    /// [`Self::create_snapshot_scan_plan`] over the files of `captured`, which
+    /// may be a [`CapturedSnapshotFiles::narrowed_to`] subset of the snapshot.
+    async fn create_snapshot_scan_plan_from_capture(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        captured: &CapturedSnapshotFiles,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.create_snapshot_scan_plan_captured(state, snapshot_id, None, &[], None, captured)
+            .await
+    }
+
+    async fn create_snapshot_scan_plan_captured(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        captured: &CapturedSnapshotFiles,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.create_snapshot_scan_plan_with_config(
             state,
             snapshot_id,
@@ -55869,7 +56011,7 @@ impl CayenneTableProvider {
             // Internal reads (compaction, keyset) also benefit from keeping small
             // groups whole: merging N small runs otherwise pays N × tp footer opens.
             Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-            Some(&captured),
+            Some(captured),
             None,
             None,
             None,
