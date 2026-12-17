@@ -85,9 +85,9 @@ steps:
         INSERT INTO kv SELECT i, (i * 7919) % 1000, (i * 2654435761) % 1000000007, md5(i::text) FROM generate_series(1::bigint, 2000000::bigint) i;
         ANALYZE kv;
   - start: {}
-  - assert-log: { contains: ["The Cayenne warm tier for 's3://[^']+' uses up to [0-9.]+ [MGT]iB at '[^']+'"] }
+  - assert-log: { contains: ["The Cayenne warm tier uses up to [0-9.]+ [MGT]iB at '[^']+'"] }
     only: disk-cache
-  - assert-log: { lacks: ['The Cayenne warm tier for .* uses up to'] }
+  - assert-log: { lacks: ['The Cayenne warm tier uses up to'] }
     except: disk-cache
   - query: SELECT count(*) AS n, sum(v) AS sv, count(DISTINCT grp) AS g, min(s) AS lo, max(s) AS hi FROM kv
   - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/kv-, contains: .vortex, min: 4 }

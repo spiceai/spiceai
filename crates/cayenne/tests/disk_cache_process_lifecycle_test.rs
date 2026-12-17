@@ -65,11 +65,7 @@ async fn a_closed_disk_cache_is_not_returned_to_later_catalogs() {
         let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
             .await
             .expect("open cache");
-        assert!(cayenne::disk_cache::install(
-            cache,
-            cache_dir,
-            "s3://bucket/state/".to_string()
-        ));
+        assert!(cayenne::disk_cache::install(cache, cache_dir));
     }));
     let opened = cayenne::disk_cache::process_disk_cache_or_open()
         .await
@@ -97,11 +93,7 @@ async fn a_later_runtime_reopens_the_closed_cache_directory() {
             let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
                 .await
                 .expect("open the cache in the directory");
-            assert!(cayenne::disk_cache::install(
-                cache,
-                cache_dir,
-                "s3://bucket/state/".to_string()
-            ));
+            assert!(cayenne::disk_cache::install(cache, cache_dir));
         })
     };
     assert!(register(dir.path().to_path_buf()));
@@ -142,11 +134,7 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
             let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
                 .await
                 .expect("open cache");
-            assert!(cayenne::disk_cache::install(
-                cache,
-                cache_dir,
-                "s3://bucket/state/".to_string()
-            ));
+            assert!(cayenne::disk_cache::install(cache, cache_dir));
         }
     }));
     let first = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
@@ -203,7 +191,7 @@ async fn close_during_a_stuck_open_returns_within_its_time() {
                 .await
                 .expect("open cache");
             installed.store(
-                cayenne::disk_cache::install(cache, cache_dir, "s3://bucket/state/".to_string()),
+                cayenne::disk_cache::install(cache, cache_dir),
                 Ordering::SeqCst,
             );
         }
@@ -255,8 +243,7 @@ async fn a_refused_cache_is_closed() {
     let first = open(first_dir.path()).await.expect("open the first cache");
     assert!(cayenne::disk_cache::install(
         first,
-        first_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        first_dir.path().to_path_buf()
     ));
 
     let second = open(second_dir.path())
@@ -285,8 +272,7 @@ async fn a_refused_cache_is_closed() {
     assert!(!idx.exists(), "the slab being written has no index yet");
     assert!(!cayenne::disk_cache::install(
         second,
-        second_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        second_dir.path().to_path_buf()
     ));
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -396,11 +382,7 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     // cached from a thread without this subscriber.
     let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
     let installed = tracing::subscriber::with_default(subscriber, || {
-        cayenne::disk_cache::install(
-            cache,
-            dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string(),
-        )
+        cayenne::disk_cache::install(cache, dir.path().to_path_buf())
     });
     assert!(installed, "the cache was installed");
     let output =
@@ -472,13 +454,7 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
         .enable_all()
         .build()
         .expect("idle runtime");
-    assert!(idle.block_on(async {
-        cayenne::disk_cache::install(
-            cache,
-            dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string(),
-        )
-    }));
+    assert!(idle.block_on(async { cayenne::disk_cache::install(cache, dir.path().to_path_buf()) }));
     // The close cannot write the index of the file being written: a
     // directory is where the index's temporary file goes.
     std::fs::create_dir(
@@ -595,11 +571,7 @@ async fn warm_tier_metrics_follow_the_registration() {
         let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
             .await
             .expect("open cache");
-        assert!(cayenne::disk_cache::install(
-            cache,
-            cache_dir,
-            "s3://bucket/state/".to_string()
-        ));
+        assert!(cayenne::disk_cache::install(cache, cache_dir));
     }));
     assert!(
         process_disk_cache_metrics().is_none(),

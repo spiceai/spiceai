@@ -65,8 +65,6 @@ const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
 struct Installed {
     cache: Arc<NodeCache>,
     dir: PathBuf,
-    /// The `runtime.state.location` whose data files the cache holds.
-    location: String,
     /// Cancelled once, by [`close_process_disk_cache`] under the write lock of
     /// [`PROCESS_DISK_CACHE`].
     closed: CancellationToken,
@@ -243,14 +241,14 @@ pub fn register_holds_nothing() -> bool {
     register_deferred(DeferredAction::HoldNothing)
 }
 
-/// Make `cache`, opened in `dir` for the data in `location`, the process's
+/// Make `cache`, opened in `dir`, the process's
 /// disk cache, and start reporting its errors. Returns false, and closes
 /// `cache` instead, when an open cache is installed already (a second runtime
 /// in one process keeps the first one's) or the runtime that registered the
 /// open has shut down (an open that outlived the shutdown's wait). A closed
 /// cache is replaced. Warns when the open dropped cache files that failed
 /// their checks, or could not write the index of cache files it kept.
-pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
+pub fn install(cache: Arc<NodeCache>, dir: PathBuf) -> bool {
     let stats = cache.stats();
     let shown = dir.display().to_string();
     if let Some(message) = quarantine_warning(&shown, stats.quarantined_slabs, stats.slabs_at_open)
@@ -265,7 +263,6 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     let installed = Arc::new(Installed {
         cache,
         dir,
-        location,
         closed: CancellationToken::new(),
         reporter: Mutex::new(None),
     });
@@ -473,7 +470,7 @@ async fn report_errors(installed: Arc<Installed>) {
             () = installed.cache.turned_off(), if !reported_off => {
                 if let Some((_, cause)) = installed.cache.disabled().into_iter().next() {
                     reported_off = true;
-                    tracing::warn!("{}", turned_off_warning(&installed.location, &dir, &cause));
+                    tracing::warn!("{}", turned_off_warning(&dir, &cause));
                 }
                 continue;
             }
@@ -530,11 +527,11 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
     ))
 }
 
-/// The WARN, once, for a cache that turned itself off for `location` because
+/// The WARN, once, for a cache that turned itself off because
 /// an eviction could not be made durable.
-fn turned_off_warning(location: &str, dir: &str, cause: &str) -> String {
+fn turned_off_warning(dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -778,7 +775,6 @@ mod tests {
         let installed = Arc::new(Installed {
             cache,
             dir: dir.path().to_path_buf(),
-            location: "s3://bucket/state/".to_string(),
             closed: CancellationToken::new(),
             reporter: Mutex::new(None),
         });
@@ -923,14 +919,13 @@ mod tests {
     }
 
     #[test]
-    fn turned_off_warning_names_the_location_the_dir_and_the_cause() {
+    fn turned_off_warning_names_the_dir_and_the_cause() {
         assert_eq!(
             turned_off_warning(
-                "s3://bucket/state/",
                 "/srv/.spice/data/warm",
                 "Failed to write tombstone: No space left on device (os error 28)"
             ),
-            "The Cayenne warm tier for 's3://bucket/state/' is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }
