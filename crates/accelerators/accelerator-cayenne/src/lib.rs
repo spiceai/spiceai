@@ -6660,6 +6660,22 @@ impl DataAccelerator for CayenneAccelerator {
     }
 
     async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The runtime has stopped the writes by now (a cancelled refresh drops
+        // its uploads, which abort themselves), so the parts they sent are
+        // released before the process exits rather than left for the orphan
+        // sweep and its age floor. Bounded: an upload still open at the bound
+        // is left to the sweep.
+        let open = cayenne::dataset_storage::wait_for_open_uploads(
+            cayenne::dataset_storage::OPEN_UPLOADS_AT_SHUTDOWN,
+        )
+        .await;
+        if open > 0 {
+            tracing::debug!(
+                open,
+                "Cayenne accelerator shutdown: multipart uploads still open after {:?}; the orphan sweep aborts them once they are older than its age floor",
+                cayenne::dataset_storage::OPEN_UPLOADS_AT_SHUTDOWN
+            );
+        }
         tracing::debug!("Cayenne accelerator shutdown: starting catalog shutdown");
         let result = self.shutdown_catalogs().await;
         // After the catalogs close, so the next instance never opens a

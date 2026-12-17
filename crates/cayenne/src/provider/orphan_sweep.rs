@@ -67,8 +67,9 @@ limitations under the License.
 //! retired in batched requests and counts it under `op="orphan_file_sweep"`.
 //!
 //! **Unfinished multipart uploads.** A write that stops mid-upload (a crash, a
-//! kill, or a shutdown that does not wait for the abort a dropped upload
-//! spawns) leaves the parts it sent. They never become an object, so the
+//! kill, or a graceful shutdown whose bounded wait for the aborts of its
+//! stopped writes runs out, see [`crate::dataset_storage::wait_for_open_uploads`])
+//! leaves the parts it sent. They never become an object, so the
 //! listing above does not show them, but they take storage. When the
 //! location's store can list them ([`object_store_occ::UnfinishedUploads`]),
 //! the sweep also aborts each unfinished upload under the table's directory
@@ -113,9 +114,9 @@ pub struct OrphanSweep {
     pub kept_young: usize,
     /// Unnamed objects kept because a write in this process holds them.
     pub kept_in_flight: usize,
-    /// Unfinished multipart uploads aborted, by the keys they would have
-    /// created, relative to the table's directory.
-    pub aborted_uploads: Vec<String>,
+    /// Unfinished multipart uploads aborted. A count, not their keys: a sweep
+    /// of a large backlog holds one page of the listing, not a key per abort.
+    pub aborted_uploads: usize,
     /// Unfinished uploads kept because the store dates them younger than the
     /// floor.
     pub uploads_kept_young: usize,
