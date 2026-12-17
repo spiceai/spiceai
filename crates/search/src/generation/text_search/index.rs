@@ -41,8 +41,8 @@ use spice_table::{Index, WriteWindow};
 use tantivy::merge_policy::LogMergePolicy;
 use tantivy::query::{ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{
-    DocParsingError, FieldEntry, IndexRecordOption, Schema, SchemaBuilder, TextFieldIndexing,
-    TextOptions, Type,
+    DocParsingError, FieldEntry, IndexRecordOption, NumericOptions, Schema, SchemaBuilder,
+    TextFieldIndexing, TextOptions, Type,
 };
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyDocument, TantivyError};
 use tantivy_datafusion_filter::{
@@ -82,7 +82,8 @@ fn needs_unique_field(primary_key: &[String], search_fields: &[String]) -> bool 
 }
 
 /// A [`TextOptions`] for [`tantivy::schema::TEXT`] with [`EN_STEM_TOKENIZER_NAME`] tokenization.
-fn tokenized_text_options() -> TextOptions {
+/// The `text_match` in-memory fallback uses the same options, so both tokenize alike.
+pub(crate) fn tokenized_text_options() -> TextOptions {
     TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_index_option(IndexRecordOption::WithFreqsAndPositions)
@@ -1161,39 +1162,41 @@ impl FullTextDatabaseIndex {
         )
     }
 
-    // Adds the Arrow [`Field`] as a stored and indexed field.
+    // Adds the Arrow [`Field`] as a stored and indexed field. With `fast`, a numeric or boolean
+    // field is also a columnar fast field, so matches can read it without decoding stored
+    // documents.
     //
     // Note: for Utf8, does not tokenize.
     fn add_to_tantivy_schema(
         schema_builder: &mut SchemaBuilder,
         field: &Field,
+        fast: bool,
     ) -> Result<(), super::Error> {
+        let numeric = |opts: NumericOptions| {
+            if fast {
+                opts | tantivy::schema::FAST
+            } else {
+                opts
+            }
+        };
+        let stored_indexed =
+            || NumericOptions::default() | tantivy::schema::STORED | tantivy::schema::INDEXED;
         match field.data_type() {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                schema_builder.add_f64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_f64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                schema_builder.add_u64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_u64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                schema_builder.add_i64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_i64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::Boolean => {
-                schema_builder.add_bool_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_bool_field(field.name().as_str(), numeric(stored_indexed()));
             }
 
+            // Text and bytes fast fields store dictionary ordinals, which `text_match` does not
+            // read (it reads stored values instead), so these never get `fast`.
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 // [`tantivy::schema::STRING`] means we won't tokenize, important for primary key lookup via [`TermQuery`].
                 schema_builder.add_text_field(
@@ -1233,7 +1236,8 @@ impl FullTextDatabaseIndex {
             let Some((_, field)) = schema.column_with_name(p) else {
                 return Err(super::Error::PrimaryKeyNotFound { column: p.clone() });
             };
-            Self::add_to_tantivy_schema(&mut schema_builder, field)?;
+            // Primary keys are fast fields, so `text_match` reads them without stored documents.
+            Self::add_to_tantivy_schema(&mut schema_builder, field, true)?;
         }
 
         // If we need `INDEX_UNIQUE_FIELD_NAME`, add to schema.
@@ -1254,7 +1258,7 @@ impl FullTextDatabaseIndex {
                 && !search_fields.contains(f)
                 && let Some((_, field)) = schema.column_with_name(f)
             {
-                Self::add_to_tantivy_schema(&mut schema_builder, field)?;
+                Self::add_to_tantivy_schema(&mut schema_builder, field, false)?;
             }
         }
 
@@ -3408,6 +3412,68 @@ mod tests {
         .expect("Failed to create test batch")
     }
 
+    /// A full-text index over `contents`, keyed on `id` (1-based row number), with every
+    /// document indexed and visible to the reader.
+    async fn text_match_index(contents: &[&str]) -> FullTextDatabaseIndex {
+        let ids: Vec<i32> = (1..=i32::try_from(contents.len()).expect("few rows")).collect();
+        let rb = batch(&ids, contents);
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(rb.schema(), vec![vec![rb.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &[],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![rb])
+            .await
+            .expect("failed to compute_index");
+        index.reader.reload().expect("failed to reload the reader");
+        index
+    }
+
+    /// The sorted `id`s `text_match` returns for `query` on `content`.
+    async fn text_match_ids(
+        index: &FullTextDatabaseIndex,
+        query: &str,
+    ) -> Result<Vec<i32>, DataFusionError> {
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let batches: Vec<RecordBatch> = search_index
+            .text_match(query.to_string())
+            .try_collect()
+            .await?;
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.num_rows() <= super::super::TEXT_MATCH_BATCH_SIZE),
+            "text_match batches are bounded"
+        );
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                assert_eq!(batch.num_columns(), 1, "text_match returns only the key");
+                batch
+                    .column_by_name("id")
+                    .expect("results carry the id column")
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .expect("id keeps the table's Int32 type")
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     /// The key of every document matching `query`, sorted with NULL first: one entry per
     /// document, so a key that appears twice has two documents.
     async fn search_keys(index: &FullTextDatabaseIndex, query: &str) -> Vec<Option<String>> {
@@ -3826,5 +3892,273 @@ mod tests {
 
         assert_eq!(search_keys(&index, "apple").await, vec![Some(long_key)]);
         assert_eq!(search_keys(&index, "pear").await, vec![None]);
+    }
+
+    /// Primary keys are fast fields, so `text_match` reads ids without stored documents.
+    #[tokio::test]
+    async fn text_match_index_keeps_the_primary_key_as_a_fast_field() {
+        let index = text_match_index(&["alpha"]).await;
+        let schema = index.reader.searcher().schema().clone();
+        let id = schema.get_field("id").expect("id is in the index");
+        assert!(schema.get_field_entry(id).is_fast());
+    }
+
+    /// Backward compatibility: an index that an earlier version wrote, where the primary key is
+    /// not a fast field, opens without a rebuild. `text_match` reads its rows from the stored
+    /// primary keys, and later writes go into the same index.
+    #[tokio::test]
+    async fn text_match_reads_an_index_written_before_primary_keys_were_fast_fields() {
+        let contents = [
+            "error in payment",
+            "all good",
+            "payment error again",
+            "noise",
+        ];
+        let directory = tempfile::tempdir().expect("failed to create a temporary directory");
+
+        // Write the documents with the schema and the field values that earlier versions used:
+        // `id` is stored and indexed, not fast.
+        {
+            let mut schema_builder = tantivy::schema::Schema::builder();
+            let id = schema_builder
+                .add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
+            let content = schema_builder.add_text_field("content", tokenized_text_options());
+            let old = tantivy::Index::create_in_dir(directory.path(), schema_builder.build())
+                .expect("failed to create an index without fast fields");
+            let mut writer: tantivy::IndexWriter = old
+                .writer_with_num_threads(1, MEMORY_BUDGET_FOR_INDEX_WRITER)
+                .expect("failed to create a writer");
+            for (row, text) in (1_i64..).zip(contents) {
+                writer
+                    .add_document(tantivy::doc!(id => row, content => text))
+                    .expect("failed to add a document");
+            }
+            writer.commit().expect("failed to commit");
+        }
+
+        let table_rows = batch(&[1, 2, 3, 4], &contents);
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(table_rows.schema(), vec![vec![table_rows]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            Some(directory.path().to_path_buf()),
+            &[],
+            false,
+        )
+        .expect("an index without fast fields still opens");
+        index.reader.reload().expect("failed to reload the reader");
+
+        let id_is_fast = |index: &FullTextDatabaseIndex| {
+            let schema = index.reader.searcher().schema().clone();
+            schema
+                .get_field_entry(schema.get_field("id").expect("id is in the index"))
+                .is_fast()
+        };
+        assert!(!id_is_fast(&index), "the persisted schema is kept");
+        assert!(
+            !index.requires_rebuild(),
+            "the old documents are used, not replayed"
+        );
+        assert_eq!(
+            text_match_ids(&index, "error").await.expect("query runs"),
+            vec![1, 3],
+            "documents written by an earlier version are read from stored ids"
+        );
+        assert_eq!(
+            text_match_ids(&text_match_index(&contents).await, "error")
+                .await
+                .expect("query runs"),
+            vec![1, 3],
+            "a new index with fast-field ids gives the same result"
+        );
+
+        // Writes after the upgrade: replace row 2 and add row 5.
+        index
+            .compute_index(vec![batch(&[2, 5], &["error resolved", "new error"])])
+            .await
+            .expect("failed to compute_index");
+        index.reader.reload().expect("failed to reload the reader");
+        assert!(!id_is_fast(&index), "writes keep the persisted schema");
+        assert_eq!(
+            text_match_ids(&index, "error").await.expect("query runs"),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            text_match_ids(&index, "good").await.expect("query runs"),
+            Vec::<i32>::new(),
+            "the replaced document is deleted"
+        );
+    }
+
+    /// `text_match` is not capped like `text_search`: every matching row is returned.
+    #[tokio::test]
+    async fn text_match_returns_every_match_beyond_the_search_limit() {
+        const ROWS: usize = 12_345;
+        let contents: Vec<String> = (0..ROWS)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("rare event {i}")
+                } else {
+                    format!("common event {i}")
+                }
+            })
+            .collect();
+        let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
+        let index = text_match_index(&contents).await;
+
+        let all = text_match_ids(&index, "event").await.expect("query runs");
+        assert_eq!(all.len(), ROWS, "every document matches 'event'");
+        assert_eq!(
+            all,
+            (1..=i32::try_from(ROWS).expect("fits")).collect::<Vec<_>>()
+        );
+
+        let common = text_match_ids(&index, "common").await.expect("query runs");
+        assert_eq!(common.len(), ROWS - ROWS.div_ceil(5));
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_required_and_excluded_terms() {
+        let index = text_match_index(&[
+            "dolphins play",
+            "dolphins furiously",
+            "pearls and dolphins",
+            "pearls furiously",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "+dolphins -furiously")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            text_match_ids(&index, "dolphins AND NOT furiously")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            text_match_ids(&index, "-dolphins")
+                .await
+                .expect("query runs"),
+            vec![4],
+            "a query of only excluded terms matches every other document"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_phrases() {
+        let index = text_match_index(&[
+            "failed to place order",
+            "order failed to place",
+            "place order",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "\"failed to place order\"")
+                .await
+                .expect("query runs"),
+            vec![1]
+        );
+        assert_eq!(
+            text_match_ids(&index, "\"place order\"")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_regexes() {
+        let index = text_match_index(&[
+            "connection refused",
+            "reconnecting now",
+            "cache miss",
+            "order placed",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "content:/conn.*/")
+                .await
+                .expect("query runs"),
+            vec![1],
+            "a regex matches whole indexed terms, so 'reconnecting' does not match 'conn.*'"
+        );
+        assert_eq!(
+            text_match_ids(&index, "content:/.*nnec.*/")
+                .await
+                .expect("query runs"),
+            vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_rejects_an_invalid_query() {
+        let index = text_match_index(&["connection refused"]).await;
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+
+        // `text_search` falls back to a bag-of-words match; `text_match` must not.
+        let err = search_index
+            .parse_text_match_query("no_such_field:refused")
+            .expect_err("a field the index does not have is an error");
+        assert!(
+            matches!(
+                err,
+                crate::generation::text_search::Error::InvalidTextSearchQueryError { .. }
+            ),
+            "{err}"
+        );
+        assert!(
+            text_match_ids(&index, "no_such_field:refused")
+                .await
+                .is_err(),
+            "the stream fails too"
+        );
+    }
+
+    /// The in-memory fallback and the full-text index return the same rows for a query.
+    #[tokio::test]
+    async fn text_match_fallback_agrees_with_the_index() {
+        let contents = [
+            "failed to place order",
+            "order placed",
+            "failed to load cart",
+            "cart loaded",
+            "connection refused",
+            "reconnecting to orders service",
+        ];
+        let index = text_match_index(&contents).await;
+        let matcher = crate::generation::text_search::text_match::InMemoryTextMatcher::new();
+        let values = StringArray::from(contents.to_vec());
+
+        for query in [
+            "failed",
+            "+failed +order",
+            "failed -cart",
+            "\"place order\"",
+            "content:/conn.*/",
+            "content:/.*nnec.*/",
+            "orders",
+            "-cart",
+            "failed OR cart",
+        ] {
+            let indexed = text_match_ids(&index, query).await.expect("query runs");
+            let scanned = matcher
+                .evaluate("content", &values, query)
+                .expect("query runs");
+            let fallback: Vec<i32> = scanned
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| *hit == Some(true))
+                .map(|(row, _)| i32::try_from(row + 1).expect("few rows"))
+                .collect();
+            assert_eq!(indexed, fallback, "query {query}");
+        }
     }
 }
