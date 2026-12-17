@@ -784,21 +784,15 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
     );
 }
 
-/// A merge of protected runs that together hold more keys than its write keeps
-/// files open writes each key once. Read in parallel, the runs interleave every
-/// key they hold, and once the rows held for keys with no open file pass the
-/// write's bound, each key would land as a file per visit: the merge would
-/// leave more files than it read, the fan-out it exists to collapse.
-#[tokio::test]
-async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once() {
-    let table = keyed_table(
-        "protected_merge_key_groups",
-        Layout::Unordered,
-        Rows::PrimaryKey,
-    )
-    .await;
-    // Below one key's rows in one run, so a key that finds no open file is
-    // written out the next time any row arrives for another key.
+/// A table whose partitioned writes hold below one key's rows of one run for
+/// the keys that find no open file, seeded with as many protected runs as fill
+/// a merge tier, each writing every key and starting at a different one, so
+/// the runs list their files, and a parallel read meets their keys, in
+/// different orders. Returns the table and every id it holds.
+async fn table_of_interleaved_runs(name: &str) -> (Table, Vec<i64>) {
+    let table = keyed_table(name, Layout::Unordered, Rows::PrimaryKey).await;
+    // A key that finds no open file is written out the next time any row
+    // arrives for another key.
     table
         .provider
         .test_max_buffered_partition_bytes
@@ -810,9 +804,6 @@ async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once
         .max(2);
     let mut expected = Vec::new();
     for run in 0..runs {
-        // Each run writes its keys starting at a different one, so the runs
-        // list their files, and a parallel read meets their keys, in different
-        // orders.
         let run_i64 = i64::try_from(run).expect("run index");
         let shift = run_i64 * KEYS / i64::try_from(runs).expect("run count");
         let ids: Vec<i64> = (0..KEYS)
@@ -833,20 +824,45 @@ async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once
             .await
             .expect("seed a protected run");
     }
-    let protected = |provider: &CayenneTableProvider| -> Vec<String> {
-        provider
-            .protected_snapshots
-            .load()
-            .keys()
-            .cloned()
-            .collect()
-    };
     assert_eq!(
-        protected(&table.provider).len(),
+        protected_runs(&table.provider).len(),
         runs,
         "premise: one protected run per seed"
     );
+    expected.sort_unstable();
+    (table, expected)
+}
 
+fn protected_runs(provider: &CayenneTableProvider) -> Vec<String> {
+    provider
+        .protected_snapshots
+        .load()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Asserts the protected run `run` holds one file per key.
+async fn assert_one_file_per_key(provider: &CayenneTableProvider, run: &str) {
+    let files = provider
+        .list_snapshot_files_with_sizes(run)
+        .await
+        .expect("list the rewritten run");
+    assert_eq!(
+        files.len(),
+        usize::try_from(KEYS).expect("key count"),
+        "one file per key, each below the target size"
+    );
+}
+
+/// A merge of protected runs that together hold more keys than its write keeps
+/// files open writes each key once. Read in parallel, the runs interleave every
+/// key they hold, and once the rows held for keys with no open file pass the
+/// write's bound, each key would land as a file per visit: the merge would
+/// leave more files than it read, the fan-out it exists to collapse.
+#[tokio::test]
+async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once() {
+    let (table, expected) = table_of_interleaved_runs("protected_merge_key_groups").await;
     assert!(
         table
             .provider
@@ -855,24 +871,43 @@ async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once
             .expect("the merge runs"),
         "premise: the runs fill a tier, so the merge commits"
     );
-    let merged = protected(&table.provider);
+    let merged = protected_runs(&table.provider);
     assert_eq!(
         merged.len(),
         1,
         "the merge folded every run into one: {merged:?}"
     );
-    let files = table
-        .provider
-        .list_snapshot_files_with_sizes(&merged[0])
-        .await
-        .expect("list the merged run");
+    assert_one_file_per_key(&table.provider, &merged[0]).await;
     assert_eq!(
-        files.len(),
-        usize::try_from(KEYS).expect("key count"),
-        "one file per key, each below the target size"
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
     );
+}
 
-    expected.sort_unstable();
+/// A seq-prefix bake that re-encodes runs holding more keys than its write
+/// keeps files open writes each key once, as the merge does.
+#[tokio::test]
+async fn a_bake_across_more_keys_than_open_files_writes_each_key_once() {
+    let (table, expected) = table_of_interleaved_runs("bake_key_groups").await;
+    // Re-encode every file, as a bake of a table in the object-native location
+    // always does.
+    table.provider.test_bake_files.lock().rewrite_all = true;
+    let before = protected_runs(&table.provider);
+    assert!(
+        table
+            .provider
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("the bake runs"),
+        "premise: the older runs form a prefix the bake commits"
+    );
+    let baked: Vec<String> = protected_runs(&table.provider)
+        .into_iter()
+        .filter(|run| !before.contains(run))
+        .collect();
+    assert_eq!(baked.len(), 1, "the bake wrote one run: {baked:?}");
+    assert_one_file_per_key(&table.provider, &baked[0]).await;
     assert_eq!(
         scan_sorted_ids(&table.provider).await,
         expected,
