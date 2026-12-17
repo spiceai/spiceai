@@ -69,18 +69,24 @@ macro_rules! warn_once {
 /// intervals, however many distinct keys come and go.
 pub struct SpacedTracer {
     logged: Mutex<Logged>,
-    pub interval: Duration,
+    /// Fixed at construction: the generations of `logged` are counted in it.
+    interval: Duration,
 }
 
 /// When each key was last logged, by generation: fixed spans of one interval counted from
 /// `epoch`. `current` holds the keys logged in generation `generation`, and `previous` those
 /// of the one before it. A key of an older generation was logged more than an interval ago,
 /// so it limits nothing, and is dropped.
+///
+/// Time is read forward only: a sample earlier than `latest`, the latest one seen (`epoch`
+/// at first), counts as `latest`. `Instant` rarely steps back, but a key's age and the
+/// generations are then never counted from a time later than the one a call is judged at.
 struct Logged {
     current: HashMap<String, Instant>,
     previous: HashMap<String, Instant>,
     epoch: Instant,
     generation: u128,
+    latest: Instant,
 }
 
 impl Logged {
@@ -103,6 +109,8 @@ impl Logged {
         if interval.is_zero() {
             return (true, dropped);
         }
+        let now = now.max(self.latest);
+        self.latest = now;
         let generation = now.saturating_duration_since(self.epoch).as_nanos() / interval.as_nanos();
         if generation > self.generation {
             dropped[0] = std::mem::take(&mut self.previous);
@@ -135,6 +143,7 @@ impl SpacedTracer {
                 previous: HashMap::new(),
                 epoch: start,
                 generation: 0,
+                latest: start,
             }),
             interval,
         }
@@ -168,7 +177,7 @@ macro_rules! info_spaced {
     }};
 }
 
-/// Logs a warning at most once per `$tracer.interval` for each key.
+/// Logs a warning at most once per the tracer's interval for each key.
 ///
 /// `warn_spaced!(tracer, key = k, "...", args)` limits on `k` and formats the message from the
 /// remaining arguments, so the key never has to appear in the text.
@@ -186,7 +195,7 @@ macro_rules! warn_spaced {
     };
 }
 
-/// Logs an error at most once per `$tracer.interval` for each key.
+/// Logs an error at most once per the tracer's interval for each key.
 ///
 /// Takes the same two forms as `warn_spaced!`.
 #[macro_export]
@@ -233,10 +242,10 @@ mod tests {
         let tracer = SpacedTracer::started_at(interval, start);
         let at = |seconds| start + Duration::from_secs(seconds);
         assert!(tracer.admits_at("a", start));
-        assert!(!tracer.admits_at("a", at(14)));
         for i in 0..1_000 {
             assert!(tracer.admits_at(&format!("refusal {i}"), start));
         }
+        assert!(!tracer.admits_at("a", at(14)));
         assert!(tracer.admits_at("late", at(14)));
         assert_eq!(tracer.held(), 1_002);
 
@@ -262,6 +271,28 @@ mod tests {
         assert!(tracer.admits_at("c", at(320)));
         assert!(!tracer.admits_at("c", at(331)));
         assert_eq!(tracer.held(), 1);
+    }
+
+    /// The tracer reads time forward only: a sample before it started, or earlier than one it
+    /// has seen, counts as the latest it has seen, so it never holds a key older than two
+    /// intervals of that time, and a key logged at such a sample is aged from that time.
+    #[test]
+    fn a_spaced_tracer_reads_time_forward_only() {
+        let interval = Duration::from_secs(10);
+        let start = Instant::now();
+        let tracer = SpacedTracer::started_at(interval, start);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let before_start = start
+            .checked_sub(Duration::from_secs(2))
+            .expect("the clock should be past two seconds");
+        assert!(tracer.admits_at("a", before_start));
+        assert!(!tracer.admits_at("a", at(9)));
+        assert!(tracer.admits_at("b", at(20)));
+        assert_eq!(tracer.held(), 1);
+
+        assert!(tracer.admits_at("d", at(30)));
+        assert!(tracer.admits_at("e", at(28)));
+        assert!(!tracer.admits_at("e", at(39)));
     }
 
     /// With no interval, every line is logged and no key is held.
