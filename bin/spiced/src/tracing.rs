@@ -95,6 +95,7 @@ const INTERNAL_COMPONENTS: &[&str] = &[
     "runtime",
     "secrets",
     "data_components",
+    "data_connector_api",
     "connector_graphql",
     // Which identity signs a GitHub App's JWTs when its private key is in a key service.
     "connector_github",
