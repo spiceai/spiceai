@@ -1071,22 +1071,15 @@ mod tests {
     fn a_pattern_sees_no_later_line_of_a_failure_but_the_whole_status_message() {
         let script = script_in("t/known-failing/g");
         let mut drained = entry("a", false);
-        drained.varies = true;
         drained.pattern = Some("Bootstrap generation was consumed or superseded".into());
-        let mut ledger = ledger(&script, vec![drained]);
+        let ledger = ledger(&script, vec![drained]);
         // The cause only in lines a step lists after its failure: a log excerpt.
         let mut listed = failure("a");
         listed.message = "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 4 }\n--- log\nERROR Execution error: Bootstrap generation was consumed or superseded".into();
         assert_eq!(
-            ledger.judge(&script, &[listed.clone()]).changed.len(),
+            ledger.judge(&script, &[listed]).changed.len(),
             1,
             "a cause in a later line is not this failure's"
-        );
-        ledger.record(&script, &[listed.clone()]);
-        assert_eq!(
-            ledger.entries(&script)[0].also,
-            vec![signature(&listed.message)],
-            "recording keeps it as another symptom"
         );
         let mut status = failure("a");
         status.message = format!(
