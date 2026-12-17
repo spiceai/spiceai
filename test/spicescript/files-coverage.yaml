@@ -138,3 +138,11 @@ steps:
         SELECT label, 1 AS priority FROM (SELECT DISTINCT label FROM tagged) AS labels
         UNION ALL SELECT label, 2 AS priority FROM tagged
       ) AS ranked ORDER BY priority, label LIMIT 8
+  # Which arm publishes its threshold first is a race, so the plan is checked as well:
+  # the TopK each arm runs has to rank by the tag too.
+  - explain: >-
+      SELECT label, priority FROM (
+        SELECT label, 1 AS priority FROM (SELECT DISTINCT label FROM tagged) AS labels
+        UNION ALL SELECT label, 2 AS priority FROM tagged
+      ) AS ranked ORDER BY priority, label LIMIT 8
+    contains: 'TopK(fetch=8), expr=[priority@1 ASC NULLS LAST, label@0 ASC NULLS LAST]'
