@@ -1,0 +1,105 @@
+name: state-location-move-slot
+duration: 14s
+description: >
+  With `runtime.params.cayenne_vnext` enabled, a PostgreSQL change-capture
+  dataset's replication slot is named for its state location. Moving the
+  location (the local default to S3, then one S3 prefix to another) loads the
+  dataset into the new location on a new slot, and the old location's slot
+  stays on the source, inactive. Spice leaves it, because another deployment
+  may replicate the same dataset through it, and warns at each start, naming
+  every such slot and the statement that drops it, so the source does not
+  retain WAL for it unnoticed (#17337). Once dropped, it is not named again,
+  and a slot whose name only starts like the dataset's generated names is never
+  named.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: state-location-change-leaves-slot
+  runtime:
+    params: { cayenne_vnext: enabled }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL);
+        INSERT INTO orders SELECT g, 'new' FROM generate_series(1, 1000) g;
+  # The default location: one slot, active.
+  - start: {}
+  - query: SELECT * FROM orders
+    eventually: 60s
+  - source-query:
+      src: SELECT count(*) FILTER (WHERE active) AS active, count(*) FILTER (WHERE NOT active) AS inactive FROM pg_replication_slots WHERE database = current_database()
+    expect: { rows: [['1', '0']] }
+    eventually: 30s
+  # Move the location to S3: the dataset follows changes on a new slot.
+  - restart:
+      patch:
+        spicepod:
+          runtime:
+            state:
+              location: s3://${sources.lake.bucket}/a/
+              params:
+                s3_endpoint: ${sources.lake.endpoint}
+                s3_region: us-east-1
+                s3_auth: key
+                s3_key: ${sources.lake.key}
+                s3_secret: ${sources.lake.secret}
+                allow_http: 'true'
+  # The move took effect: a new metastore in the new location.
+  - assert-log: { contains: ["Created the Cayenne object-native metastore at 's3://[^']*/a/"] }
+  - source-exec:
+      src: UPDATE orders SET status = 'paid' WHERE id <= 10;
+  - query: SELECT * FROM orders
+    eventually: 60s
+  # The default location's slot stays, inactive, and the start names it.
+  - source-query:
+      src: SELECT count(*) AS inactive FROM pg_replication_slots WHERE database = current_database() AND NOT active
+    expect: { rows: [['1']] }
+    eventually: 30s
+  - assert-log:
+      count: { "WARN .*Dataset 'orders': replication slot `spice_orders_[0-9a-f]{6}_[0-9a-f]{8}` on the source is inactive and has the name Spice generates for this dataset under another state location or instance.*run `SELECT pg_drop_replication_slot\\('spice_orders_[0-9a-f]{6}_[0-9a-f]{8}'\\)`": '1' }
+  # Move it again, to another prefix of the bucket.
+  - restart:
+      patch:
+        spicepod: { runtime: { state: { location: 's3://${sources.lake.bucket}/b/' } } }
+  - assert-log: { contains: ["Created the Cayenne object-native metastore at 's3://[^']*/b/"] }
+  - source-exec:
+      src: UPDATE orders SET status = 'shipped' WHERE id <= 5;
+  - query: SELECT * FROM orders
+    eventually: 60s
+  # Both earlier locations' slots stay; this start names each once (the log
+  # keeps every start, so 1 + 2).
+  - source-query:
+      src: SELECT count(*) AS inactive FROM pg_replication_slots WHERE database = current_database() AND NOT active
+    expect: { rows: [['2']] }
+    eventually: 30s
+  - assert-log:
+      count: { "WARN .*Dataset 'orders': replication slot `spice_orders_[0-9a-f]{6}_[0-9a-f]{8}` on the source is inactive": '3' }
+  # Dropped as the warning says, the slots are not named at the next start. An
+  # inactive slot that only starts like the dataset's generated names, as an
+  # explicit `pg_replication_slot` could, is not one of them and is not named.
+  - source-exec:
+      src: SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = current_database() AND NOT active
+  - source-exec:
+      src: SELECT pg_create_logical_replication_slot(left(slot_name, length(slot_name) - 8) || 'cdc', 'pgoutput') FROM pg_replication_slots WHERE database = current_database() AND active
+  - restart: {}
+  - query: SELECT * FROM orders
+    eventually: 60s
+  - source-query:
+      src: SELECT count(*) AS decoys FROM pg_replication_slots WHERE database = current_database() AND NOT active AND slot_name LIKE '%\_cdc'
+    expect: { rows: [['1']] }
+  - assert-log:
+      count: { "on the source is inactive and has the name Spice generates for this dataset": '3' }
