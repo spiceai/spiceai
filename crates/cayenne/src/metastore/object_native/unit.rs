@@ -658,9 +658,6 @@ struct Held {
     /// Whether a task renews the lease while member logs load
     /// ([`UnitLease::renew_while_opening`]).
     renewing: bool,
-    /// Whether the keeper takes the members over
-    /// ([`UnitLease::take_members_over`]).
-    taking_over: bool,
 }
 
 impl Held {
@@ -1055,13 +1052,16 @@ impl UnitLease {
         self.prefixes.lock().insert(prefix.to_string());
         // Opens queue on the lease one after another: one that finds a
         // renewal due makes it first, so the queue never holds it back.
+        let mut renewed = false;
         if held.generation != 0 && self.renewal_due(&held) <= tokio::time::Instant::now() {
             match self.renew(&mut held).await {
-                Renewal::Holder { .. } | Renewal::Failed => {}
+                Renewal::Holder { .. } => renewed = true,
+                Renewal::Failed => {}
                 Renewal::MemberElsewhere {
                     prefix: member,
                     holder,
                 } => {
+                    held.renew_at = Some(tokio::time::Instant::now());
                     return Ok(OpenAs::Replica {
                         holder: holder
                             .filter(|_| prefix.as_ref() == member.as_str())
@@ -1071,6 +1071,7 @@ impl UnitLease {
                 Renewal::Standby { holder } => {
                     let named = holder.as_deref().map(Arc::from);
                     *self.holder.lock() = holder;
+                    held.renew_at = Some(tokio::time::Instant::now());
                     return Ok(OpenAs::Replica { holder: named });
                 }
             }
@@ -1107,7 +1108,8 @@ impl UnitLease {
             }
         };
         *self.holder.lock() = Some(self.identity().to_string());
-        if let Some((member, holder)) = self.take_member_leases().await? {
+        // The renewal just made took every member's lease, this one's too.
+        if !renewed && let Some((member, holder)) = self.take_member_leases().await? {
             // The observed holder writes this member, not necessarily the
             // other datasets whose consumer this instance groups with it.
             return Ok(OpenAs::Replica {
@@ -1127,14 +1129,13 @@ impl UnitLease {
     }
 
     /// Renew the lease `held` while member logs taken over under it load,
-    /// which can take longer than the lease lasts: until the keeper starts as
-    /// they join and has no member to take over, or every log of the unit is
-    /// dropped (as when its catalog fails to open), which drops the unit. The
-    /// renewal takes no member over: each log keeps the generation it was
-    /// opened at, and the keeper takes the members over again if the lease
-    /// moved on meanwhile.
+    /// which can take longer than the lease lasts, until the keeper starts as
+    /// they join, or every log of the unit is dropped (as when its catalog
+    /// fails to open), which drops the unit. The renewal takes no member over:
+    /// each log keeps the generation it was opened at, and the keeper takes
+    /// the members over again if the lease moved on meanwhile.
     fn renew_while_opening(self: &Arc<Self>, held: &mut Held) {
-        if held.renewing {
+        if held.renewing || self.keeper.load(Ordering::Acquire) {
             return;
         }
         held.renewing = true;
@@ -1155,12 +1156,12 @@ impl UnitLease {
     }
 
     /// One renewal of [`Self::renew_while_opening`]. Returns when the next is
-    /// due, or `None` to stop: once the keeper runs and takes no member over,
-    /// or this process no longer holds the lease, which the keeper then acts
-    /// on at once. A later takeover starts the renewal again.
+    /// due, or `None` to stop: once the keeper runs, or this process no
+    /// longer holds the lease, which the keeper then acts on at once as the
+    /// logs join. A later takeover starts the renewal again.
     async fn renew_opening(&self) -> Option<tokio::time::Instant> {
         let mut held = self.held.lock().await;
-        if self.keeper.load(Ordering::Acquire) && !held.taking_over
+        if self.keeper.load(Ordering::Acquire)
             || held.generation == 0
             || self.units.upgrade().is_none_or(|units| units.closing())
             || self.declined()
@@ -1177,12 +1178,7 @@ impl UnitLease {
         }
         let lost = match self.renew(&mut held).await {
             Renewal::Holder { .. } | Renewal::Failed => false,
-            // Another instance writes a member under its own lease: none of
-            // the unit's writes open here.
-            Renewal::MemberElsewhere { .. } => {
-                held.generation = 0;
-                true
-            }
+            Renewal::MemberElsewhere { .. } => true,
             Renewal::Standby { holder } => {
                 self.holder.lock().clone_from(&holder);
                 true
@@ -1196,14 +1192,11 @@ impl UnitLease {
         Some(self.renewal_due(&held))
     }
 
-    /// One renewal, as [`Self::keep`] and [`Self::renew_while_opening`] make
-    /// it: renew or take over the unit's lease, then every member's own
-    /// lease. Only once all are renewed are the members' writes held to the
-    /// renewal's deadline; writes already open move to it as it lands, while
-    /// every member is written here at its generation. A renewal that landed
-    /// late leaves less than a period, or nothing, before its own deadline,
-    /// so the next is due at once rather than let the lease lapse a second
-    /// time.
+    /// One renewal: renew or take over the unit's lease, then every member's
+    /// own lease. Only once all are renewed are the members' writes held to
+    /// the renewal's deadline. A renewal that landed late leaves less than a
+    /// period, or nothing, before its own deadline, so the next is due at once
+    /// rather than let the lease lapse a second time.
     async fn renew(&self, held: &mut Held) -> Renewal {
         let holds = held.generation != 0;
         *self.renewal_started_boot_ns.lock() = crate::boot_clock::now_ns();
@@ -1248,15 +1241,6 @@ impl UnitLease {
             }
         }
         self.hold_until(held, valid_until_boot_ns);
-        if self.complete(generation) {
-            for member in self.members() {
-                if member.published_writer_generation() == Some(generation)
-                    && member.data_writes.allows()
-                {
-                    member.data_writes.hold_until_boot_ns(valid_until_boot_ns);
-                }
-            }
-        }
         if self.lapses_soon(held) {
             held.renew_at = Some(tokio::time::Instant::now());
         }
@@ -1709,12 +1693,6 @@ impl UnitLease {
                 if unit.members().is_empty() {
                     break;
                 }
-                // An open that found the renewal due made it meanwhile.
-                let due = unit.held.lock().await.renew_at;
-                if let Some(due) = due.filter(|due| *due > tokio::time::Instant::now()) {
-                    at = due;
-                    continue;
-                }
                 at = unit.keep().await;
             }
         });
@@ -1837,9 +1815,6 @@ impl UnitLease {
                     self.answer_handoff_request().await;
                     return next;
                 }
-                if held.taking_over {
-                    return next;
-                }
                 // Some member is not written at this generation (a failed
                 // takeover, a member that opened as a replica, a commit whose
                 // outcome is unknown): every member is taken over again, at a
@@ -1857,46 +1832,70 @@ impl UnitLease {
                     }
                 };
                 self.close_writes();
-                self.take_members_over(held, generation).await
+                self.take_members_over(&mut held, generation).await
             }
         }
     }
 
-    /// Take every member over at `generation`, which can take longer than the
-    /// lease lasts as each log loads again: the lease is renewed meanwhile
-    /// ([`Self::renew_while_opening`]). The writes open once every member is
-    /// taken over, if the lease is still held at `generation` and its deadline
-    /// has not passed. Returns when the next renewal is due.
-    async fn take_members_over(
-        self: &Arc<Self>,
-        mut held: tokio::sync::MutexGuard<'_, Held>,
-        generation: u64,
-    ) -> tokio::time::Instant {
-        held.taking_over = true;
-        self.renew_while_opening(&mut held);
-        drop(held);
-        for member in self.members() {
-            match member.take_over_at(generation).await {
-                Ok(true) => tracing::info!(
-                    "{}",
-                    super::took_over_message(member.dataset_name(), &member.location().await)
-                ),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    "{} holds its writer lease but could not take the dataset over, so it keeps serving queries as a replica and retries. Cause: {error}",
-                    subject(member.dataset_name())
-                ),
+    /// Take every member over at `generation`. Each log loads again, which
+    /// can take longer than the lease lasts, so the lease is renewed meanwhile.
+    /// The writes open once every member is taken over, if no renewal
+    /// meanwhile lost the lease or found a member's own lease held elsewhere,
+    /// the lease is still held at `generation`, its deadline has not passed,
+    /// and no member declined it. Returns when the next renewal is due.
+    async fn take_members_over(&self, held: &mut Held, generation: u64) -> tokio::time::Instant {
+        let members = self.members();
+        let mut lost = false;
+        let takeover = async {
+            for member in &members {
+                match member.take_over_at(generation).await {
+                    Ok(true) => tracing::info!(
+                        "{}",
+                        super::took_over_message(member.dataset_name(), &member.location().await)
+                    ),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(
+                        "{} holds its writer lease but could not take the dataset over, so it keeps serving queries as a replica and retries. Cause: {error}",
+                        subject(member.dataset_name())
+                    ),
+                }
+            }
+        };
+        tokio::pin!(takeover);
+        let mut renewing = true;
+        loop {
+            let due = self.renewal_due(held);
+            tokio::select! {
+                () = &mut takeover => break,
+                () = tokio::time::sleep_until(due), if renewing => {
+                    if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
+                        renewing = false;
+                        continue;
+                    }
+                    match self.renew(held).await {
+                        Renewal::Holder { generation: renewed, .. } if renewed == generation => {}
+                        Renewal::Failed => {}
+                        _ => {
+                            lost = true;
+                            renewing = false;
+                            held.renew_at = Some(tokio::time::Instant::now());
+                        }
+                    }
+                }
             }
         }
-        let mut held = self.held.lock().await;
-        held.taking_over = false;
-        if held.generation == generation && !held.lapsed() && self.complete(generation) {
+        if !lost
+            && held.generation == generation
+            && !held.lapsed()
+            && !self.declined()
+            && self.complete(generation)
+        {
             self.open_writes(held.valid_until_boot_ns);
         }
-        if self.lapses_soon(&held) {
+        if self.lapses_soon(held) {
             held.renew_at = Some(tokio::time::Instant::now());
         }
-        self.renewal_due(&held)
+        self.renewal_due(held)
     }
 
     /// Hand the unit to the instance whose request is waiting beside the
@@ -3613,6 +3612,53 @@ mod tests {
                 ),
                 (true, false),
                 "the third instance stands by: {}",
+                logs.text()
+            );
+        }
+
+        /// A takeover cut short while a log loads, as when the request that
+        /// drives it is dropped, leaves the next renewal free to take the log
+        /// over and open its writes.
+        #[tokio::test]
+        async fn a_takeover_cut_short_while_a_log_loads_is_made_again_at_the_next_renewal() {
+            const LEASE: std::time::Duration = std::time::Duration::from_millis(1500);
+            let (logs, _guard) = capture_logs();
+            let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            create_log(&memory, "a").await;
+            let slow = Arc::new(SlowLoad::new(
+                Arc::clone(&memory),
+                std::time::Duration::from_secs(3),
+            ));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&slow) as Arc<dyn ObjectStore>;
+            let first_units = units_lasting(&memory, "w", LEASE);
+            let first = open_unjoined(&memory, &first_units, "w", LEASE, "a").await;
+            first.join_unit().await;
+            let standby_units = units_lasting(&store, "s", LEASE);
+            let standby = open_unjoined(&store, &standby_units, "s", LEASE, "a").await;
+            let unit = Arc::clone(standby.unit.as_ref().expect("a leased log has a unit"));
+            // Marked as kept, so the join starts no keeper: each renewal is
+            // made below.
+            unit.keeper
+                .store(true, std::sync::atomic::Ordering::Release);
+            standby.join_unit().await;
+            slow.slow_next_load();
+            drop(first);
+            let cut = tokio::time::timeout(4 * LEASE, async {
+                while tokio::time::timeout(LEASE / 3, unit.keep()).await.is_ok() {
+                    tokio::time::sleep(LEASE / 10).await;
+                }
+            })
+            .await;
+            assert!(
+                cut.is_ok(),
+                "precondition: the standby takes the lease and starts loading the log"
+            );
+            tokio::time::timeout(LEASE, unit.keep())
+                .await
+                .expect("the next renewal returns");
+            assert!(
+                standby.data_writes.allows(),
+                "the next renewal takes the log over and opens its writes: {}",
                 logs.text()
             );
         }

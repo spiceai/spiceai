@@ -412,9 +412,11 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   after the previous one started, however long that one took, and at once when
   it leaves less than a period; an open that finds a renewal due makes it
   first. A renewal moves the gate's deadline only once the unit's lease and
-  every member's own lease are renewed, and writes already open move to it as
-  it lands. No renewal waits for a commit in flight: each log publishes the
-  generation it is written at whenever its state is returned.
+  every member's own lease are renewed, and the keeper's pass moves writes
+  already open to it as it lands. A standby that takes members over renews the
+  lease while each log loads again, under the same lock as every other change
+  to the lease state. No renewal waits for a commit in flight: each log
+  publishes the generation it is written at whenever its state is returned.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
