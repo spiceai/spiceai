@@ -2816,6 +2816,10 @@ impl CayenneCatalog {
     }
 }
 
+/// Most inline entries whose sizes one page read of
+/// [`MetadataCatalog::get_inlined_data_range`] lists.
+const INLINED_PAGE_SIZES: i64 = 4096;
+
 #[async_trait]
 impl MetadataCatalog for CayenneCatalog {
     async fn commit_pending(&self) -> CatalogResult<()> {
@@ -5770,8 +5774,10 @@ impl MetadataCatalog for CayenneCatalog {
         through_sequence: i64,
         max_bytes: usize,
     ) -> CatalogResult<Vec<InlinedData>> {
-        // The entries' sizes first, to find where the page ends, then the
-        // payloads of that page only.
+        // The sizes of at most `INLINED_PAGE_SIZES` entries first, to find
+        // where the page ends, then the payloads of that page only. The page
+        // read takes every entry up to that sequence number, so a write the
+        // size read cut keeps all its entries.
         let sizes = self
             .metastore
             .query_helper(
@@ -5781,11 +5787,13 @@ impl MetadataCatalog for CayenneCatalog {
                     FROM cayenne_inlined_data
                     WHERE table_id = ?1 AND sequence_number > ?2 AND sequence_number <= ?3
                     ORDER BY sequence_number
+                    LIMIT ?4
                     ",
                     params: vec![
                         MetastoreValue::Text(table_id.to_string()),
                         MetastoreValue::Integer(after_sequence),
                         MetastoreValue::Integer(through_sequence),
+                        MetastoreValue::Integer(INLINED_PAGE_SIZES),
                     ],
                 },
                 |row| Ok((row.get_i64(0)?, row.get_i64(1)?)),

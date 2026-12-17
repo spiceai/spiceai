@@ -17139,7 +17139,7 @@ impl CayenneTableProvider {
         if drain_inline_backlog {
             // Boxed, so the flush's deep future does not deepen the future
             // of every caller that awaits an open.
-            futures::FutureExt::boxed(provider.drain_inline_backlog_at_open()).await;
+            futures::FutureExt::boxed(provider.drain_inline_backlog_at_open()).await?;
         }
 
         // Startup replay for the orphaned-DV sweep. A publication that raises the
@@ -53139,12 +53139,14 @@ impl CayenneTableProvider {
     /// times its stored size, more than the process may hold. With no view
     /// cached at open, each flush takes a bounded slice
     /// ([`Self::capture_inline_flush_slice`]) and commits it, so a restart
-    /// during the drain keeps what it flushed. A flush that fails leaves the
-    /// rest inline, where queries read it, and the table opens as it would
-    /// have without the drain.
-    async fn drain_inline_backlog_at_open(&self) {
+    /// during the drain keeps what it flushed. A flush that fails before its
+    /// commit leaves the rest inline, where queries read it, and the table
+    /// opens as it would have without the drain. One that may have committed
+    /// without publishing leaves the table refusing work until it reloads
+    /// from its catalog, so the open fails, as such a write's own call does.
+    async fn drain_inline_backlog_at_open(&self) -> Result<()> {
         if !self.pk_deletion_strategy.is_position_based() || !self.writes_dataset() {
-            return;
+            return Ok(());
         }
         let name = self.table_metadata.table_name.as_str();
         let started = Instant::now();
@@ -53185,6 +53187,7 @@ impl CayenneTableProvider {
         }
         .await;
         match drained {
+            Err(error) if self.refuses_work_until_reload() => return Err(error),
             Err(error) => tracing::warn!(
                 "{}",
                 super::inline_flush::checkpoint_failed_warning(name, &error)
@@ -53195,6 +53198,7 @@ impl CayenneTableProvider {
             ),
             Ok(()) => {}
         }
+        Ok(())
     }
 
     /// Flush the inline corpus to a Vortex file.
@@ -53466,9 +53470,12 @@ impl CayenneTableProvider {
                 .decode_and_filter_inlined_entries(page, deletions.clone())
                 .await?
             {
+                // The decoded rows, and the stored payload the entry keeps
+                // for the view.
                 let bytes =
                     usize::try_from(arrow_tools::batch_bytes::RetainedBytes::of(&entry.batches))
-                        .unwrap_or(usize::MAX);
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(entry.envelope.data_ipc.len());
                 let sequence = entry.envelope.sequence_number;
                 let fits = memory.size().saturating_add(bytes) <= INLINE_FLUSH_SLICE_BYTES
                     && memory.try_grow(bytes).is_ok();
