@@ -54,7 +54,7 @@ pub(crate) use sink::{
 // Crate-internal types used by table.rs
 pub(crate) use filter_exec::{
     ColdDeletionFilterExec, ColdTombstones, InsertRecordHandling, Int64PkDeletionFilterExec,
-    KeyBasedDeletionFilterExec, is_pk_visible_i64,
+    KeyBasedDeletionFilterExec, is_pk_visible_i64, is_pk_visible_row_key,
 };
 pub(crate) use vector_io::{
     DeletionIdentifier, DeletionVectorReadResult, DeletionVectorWriteResult,
