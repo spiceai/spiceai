@@ -1088,8 +1088,9 @@ pub struct VortexConfig {
     #[serde(default = "default_compaction_trigger_snapshot_age_ms")]
     pub compaction_trigger_snapshot_age_ms: u64,
     /// Maximum number of consecutive compaction passes that a single trigger can
-    /// run. Each pass picks one eligible tier and rewrites a single snapshot. Capping this avoids unbounded write amplification when the
-    /// picker would keep finding work after each promotion.
+    /// run. Each pass picks one eligible tier and rewrites a single snapshot.
+    /// Capping this avoids unbounded write amplification when the picker would
+    /// keep finding work after each promotion.
     ///
     /// Defaults to 3.
     #[serde(default = "default_compaction_max_levels")]
