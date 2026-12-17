@@ -523,7 +523,8 @@ pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(
 /// The longest pause [`CompactionBackoff`] holds the small-file pass for.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
-/// Pauses a table's small-file pass after it runs out of memory, for
+/// Pauses a table's small-file pass after it runs out of memory (its caller records
+/// only those failures and commits; any `Err` it is given pauses), for
 /// [`COMPACTION_FAILURE_BACKOFF_MIN`], doubling with each failure in a row up to
 /// [`COMPACTION_FAILURE_BACKOFF_MAX`]. A pass that fails again each time it runs
 /// (a rewrite the memory pool cannot hold) would otherwise run after every write. A

@@ -30745,14 +30745,22 @@ impl CayenneTableProvider {
                 return Ok(None);
             }
             let write = self.write_lock_arc().lock_owned().await;
-            if !self.has_inflight_staging_appends_pinned_to_their_snapshot() {
+            if !self.has_inflight_staging_appends_pinned_to_their_snapshot()
+                && !self.inline_changes_unpublished_by_others()
+            {
                 break write;
             }
             drop(write);
-            // An append reserved between the wait and the lock: let it publish,
-            // within the same deadline. One the wait does not count is this
-            // task's own scope's, which publishes only after this pass returns.
-            if Instant::now() >= deadline || !self.staging_appends_pinned_inflight_by_others() {
+            // An append reserved, or a change buffered with its publish held until
+            // its record commits, between the wait and the lock: let it publish,
+            // within the same deadline. The catalog already serves such a change, so
+            // the deletes this pass reads with the lock held would include one not
+            // yet durable. One the wait does not count is this task's own scope's,
+            // which publishes only after this pass returns.
+            if Instant::now() >= deadline
+                || !(self.staging_appends_pinned_inflight_by_others()
+                    || self.inline_changes_unpublished_by_others())
+            {
                 tracing::debug!(
                     target: "cayenne::compaction",
                     table,
@@ -30766,6 +30774,17 @@ impl CayenneTableProvider {
             _write: write,
             _visibility: visibility,
         };
+        // A write that could not learn whether its commit landed leaves the
+        // catalog's state unsafe to serve until the table reloads, so this pass
+        // neither commits nor reloads deletes from it.
+        if self.refuses_work_until_reload() {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table,
+                "Aborting subset small-file rewrite: an earlier write's outcome is unknown"
+            );
+            return Ok(None);
+        }
         let positions_now = self.pk_deletion_strategy.position_cache().load_full();
         let positions_unchanged = Arc::ptr_eq(&positions_now, positions_at_capture)
             || (positions_now.is_empty() && positions_at_capture.is_empty());

@@ -475,6 +475,40 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
     assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
 }
 
+/// A pass that meets a delete the in-memory vectors lack, while an earlier write's
+/// outcome is unknown, neither commits nor reloads the table's deletes: until the
+/// table reloads, the catalog may hold a change no reader should see yet.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_nothing_while_an_outcome_is_unknown() {
+    const NAME: &str = "pk_less_subset_outcome_unknown";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(Arc::clone(&before));
+    provider.mark_publication_outcome_unknown();
+
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    assert!(
+        Arc::ptr_eq(&cache.load_full(), &before),
+        "the deletes in memory are unchanged"
+    );
+}
+
 /// A picked file whose vector in memory holds fewer positions than its recorded
 /// delete: a later delete of the same file committed, but memory kept the earlier
 /// vector. The subset rewrite would clear the newer delete without applying it, so

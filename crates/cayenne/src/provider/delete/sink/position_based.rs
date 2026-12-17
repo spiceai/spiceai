@@ -1083,6 +1083,10 @@ impl CayenneDeletionSink {
         delete_file_paths: &[String],
         error: &crate::catalog::CatalogError,
     ) -> crate::provider::Result<bool> {
+        debug_assert!(
+            !delete_file_paths.is_empty(),
+            "a delete commit names at least one file"
+        );
         if crate::catalog::commit_left_to_scope_owner() {
             return Ok(false);
         }
