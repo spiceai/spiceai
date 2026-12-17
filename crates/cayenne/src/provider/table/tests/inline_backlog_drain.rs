@@ -211,8 +211,9 @@ async fn an_object_native_inline_backlog_over_the_memory_pool_drains_in_counted_
     drains_in_counted_slices_at_open(Location::object_native().await).await;
 }
 
-async fn drains_in_counted_slices_at_open(location: Location) {
-    let catalog = Arc::clone(&location.catalog);
+/// Writes the backlog through a table with an unbounded pool and inline caps,
+/// and returns that table, its id and its inline stats.
+async fn write_backlog(location: &Location) -> (CayenneTableProvider, String, InlinedDataStats) {
     let ctx = SessionContext::new();
     let provider = location
         .builder(ctx.runtime_env())
@@ -231,7 +232,8 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         insert_batch(&provider, entry_batch(entry)).await;
     }
     let table_id = provider.table_id().to_string();
-    let backlog = catalog
+    let backlog = location
+        .catalog
         .get_inlined_data_stats(&table_id)
         .await
         .expect("inline stats");
@@ -247,7 +249,12 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         decoded > 4 * u64::try_from(POOL_BYTES).expect("fits u64"),
         "premise: the backlog decodes into more than four pools: {decoded} bytes"
     );
+    (provider, table_id, backlog)
+}
 
+/// A runtime whose memory pool is [`POOL_BYTES`], with the pool that records
+/// the largest inline flush reservation.
+fn small_pool() -> (Arc<FlushPeakPool>, Arc<RuntimeEnv>) {
     let pool = Arc::new(FlushPeakPool {
         inner: GreedyMemoryPool::new(POOL_BYTES),
         flush_peak: AtomicUsize::new(0),
@@ -256,6 +263,13 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
         .build_arc()
         .expect("runtime env");
+    (pool, runtime_env)
+}
+
+async fn drains_in_counted_slices_at_open(location: Location) {
+    let catalog = Arc::clone(&location.catalog);
+    let (_writer, table_id, backlog) = write_backlog(&location).await;
+    let (pool, runtime_env) = small_pool();
     let context = CayenneContext::new(&config(FLUSH_MAX_BYTES), Arc::clone(&runtime_env), NAME);
     let reopened = location
         .builder(runtime_env)
@@ -279,6 +293,62 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         reopened.inline_cache_refills(),
         0,
         "the open never decoded the whole corpus into the inline view"
+    );
+    let flush_peak = pool.flush_peak.load(Ordering::Relaxed);
+    assert!(
+        flush_peak > 0 && flush_peak <= POOL_BYTES,
+        "each flush held at most the pool, counted in it: peak {flush_peak} bytes"
+    );
+    assert_eq!(
+        scan_sorted_ids(&reopened).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_flushes_an_inline_backlog_over_the_memory_pool_whole() {
+    checkpoint_flushes_the_whole_backlog(Location::sqlite().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_native_checkpoint_flushes_an_inline_backlog_over_the_memory_pool_whole() {
+    checkpoint_flushes_the_whole_backlog(Location::object_native().await).await;
+}
+
+/// DELETE, overwrite and schema changes rely on `checkpoint_inlined_data`
+/// leaving no row inline, though each flush takes only a slice the pool fits.
+async fn checkpoint_flushes_the_whole_backlog(location: Location) {
+    let (_writer, table_id, backlog) = write_backlog(&location).await;
+    let (pool, runtime_env) = small_pool();
+    let context = CayenneContext::new(&config(i64::MAX), Arc::clone(&runtime_env), NAME);
+    let reopened = location
+        .builder(runtime_env)
+        .with_context(context)
+        .open(NAME)
+        .await
+        .expect("the table opens over its inline backlog");
+
+    let flushed = reopened
+        .checkpoint_inlined_data()
+        .await
+        .expect("the checkpoint flushes the inline corpus");
+    let left = location
+        .catalog
+        .get_inlined_data_stats(&table_id)
+        .await
+        .expect("inline stats");
+    assert_eq!(
+        (left.record_count, left.entry_count),
+        (0, 0),
+        "the checkpoint left no row inline: {} of {} rows left",
+        left.record_count,
+        backlog.record_count
+    );
+    assert_eq!(
+        i64::try_from(flushed).expect("fits i64"),
+        backlog.record_count,
+        "the checkpoint reports every row it flushed"
     );
     let flush_peak = pool.flush_peak.load(Ordering::Relaxed);
     assert!(
