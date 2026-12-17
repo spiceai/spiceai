@@ -926,11 +926,7 @@ fn node_cache_config(
 /// tier of `budget_bytes`: `Ok(None)` when unset (the automatic size), and
 /// `Err` with the WARN line when it is not a whole number of MiB from 2 to an
 /// eighth of the budget.
-fn blocks_file_bytes(
-    location: &str,
-    raw: Option<&str>,
-    budget_bytes: u64,
-) -> Result<Option<u64>, String> {
+fn blocks_file_bytes(raw: Option<&str>, budget_bytes: u64) -> Result<Option<u64>, String> {
     const MIB: u64 = 1 << 20;
     let Some(raw) = raw else {
         return Ok(None);
@@ -939,7 +935,6 @@ fn blocks_file_bytes(
     match raw.trim().parse::<u64>() {
         Ok(mb) if (2..=max).contains(&mb) => Ok(Some(mb * MIB)),
         _ => Err(blocks_file_size_ignored_message(
-            location,
             raw,
             max,
             object_store_cache::default_file_bytes(budget_bytes),
@@ -950,18 +945,13 @@ fn blocks_file_bytes(
 /// The WARN line for a `runtime.params.cayenne_warm_tier_blocks_file_size_mb`
 /// outside `2..=max` MiB or not a whole number; `auto_bytes` is the size the
 /// warm tier uses instead.
-fn blocks_file_size_ignored_message(
-    location: &str,
-    value: &str,
-    max: u64,
-    auto_bytes: u64,
-) -> String {
+fn blocks_file_size_ignored_message(value: &str, max: u64, auto_bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
     let tenths = auto_bytes.saturating_mul(10) / MIB;
     let auto = format!("{}.{}", tenths / 10, tenths % 10);
     let auto = auto.strip_suffix(".0").unwrap_or(&auto);
     format!(
-        "The Cayenne warm tier for '{location}' ignores `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`: '{value}' is not a whole number of MiB from 2 to {max} (an eighth of `{CAYENNE_WARM_TIER_MB_PARAM}`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier ignores `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`: '{value}' is not a whole number of MiB from 2 to {max} (an eighth of `{CAYENNE_WARM_TIER_MB_PARAM}`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -1029,8 +1019,8 @@ async fn open_disk_cache(
                 return;
             }
         };
-    let file_bytes = blocks_file_bytes(&location, file_size_mb.as_deref(), budget_bytes)
-        .unwrap_or_else(|warning| {
+    let file_bytes =
+        blocks_file_bytes(file_size_mb.as_deref(), budget_bytes).unwrap_or_else(|warning| {
             tracing::warn!(target: "runtime::builder", "{warning}");
             None
         });
@@ -1231,8 +1221,7 @@ mod test {
     /// reported with the automatic size named.
     #[test]
     fn the_blocks_file_size_is_a_whole_number_of_mib_up_to_an_eighth_of_the_budget() {
-        let loc = "s3://bucket/state/";
-        let ok = |raw: Option<&str>, budget_mib: u64| blocks_file_bytes(loc, raw, budget_mib * MIB);
+        let ok = |raw: Option<&str>, budget_mib: u64| blocks_file_bytes(raw, budget_mib * MIB);
         assert_eq!(ok(None, 1024), Ok(None));
         assert_eq!(ok(Some("2"), 1024), Ok(Some(2 * MIB)));
         assert_eq!(ok(Some(" 8 "), 1024), Ok(Some(8 * MIB)));
@@ -1253,7 +1242,7 @@ mod test {
             assert_eq!(
                 message,
                 format!(
-                    "The Cayenne warm tier for 's3://bucket/state/' ignores `runtime.params.cayenne_warm_tier_blocks_file_size_mb`: '{raw}' is not a whole number of MiB from 2 to {max} (an eighth of `cayenne_warm_tier_mb`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size.{SEE}"
+                    "The Cayenne warm tier ignores `runtime.params.cayenne_warm_tier_blocks_file_size_mb`: '{raw}' is not a whole number of MiB from 2 to {max} (an eighth of `cayenne_warm_tier_mb`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size.{SEE}"
                 ),
                 "{raw} in {budget_mib} MiB"
             );
