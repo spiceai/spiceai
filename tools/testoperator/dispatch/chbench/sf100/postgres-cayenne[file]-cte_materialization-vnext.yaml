@@ -1,0 +1,10 @@
+# chbench/sf100/postgres-cayenne[file]-cte_materialization.yaml on `cayenne_vnext`.
+tests:
+  htap:
+    spicepod_path: accelerated/postgres-cayenne[file]-cte_materialization-vnext.yaml
+    runner_type: spiceai-dev-xlarge-runners
+    scale_factor: 100
+    terminals: 100
+    duration: 1800
+    ready_wait: 600
+    rate: 10000

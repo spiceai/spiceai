@@ -22,14 +22,14 @@ use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableProvider},
     common::TableReference,
-    common::{Column, Constraint, Constraints, DFSchemaRef, JoinType},
+    common::{Column, Constraint, Constraints, DFSchemaRef, JoinType, NullEquality},
     datasource::{DefaultTableSource, TableType},
     error::DataFusionError,
     logical_expr::{
         LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, TableProviderFilterPushDown,
     },
     physical_plan::ExecutionPlan,
-    prelude::{Expr, array_element, binary_expr, cast, col, ident, lit, substring},
+    prelude::{Expr, array_element, binary_expr, cast, ident, lit, substring},
 };
 use datafusion_expr::select_expr::SelectExpr;
 use futures::future::BoxFuture;
@@ -152,6 +152,17 @@ impl SearchQueryProvider {
     ) -> Self {
         self.scan_callback = Some(func);
         self
+    }
+
+    /// The table the `text_search` or `vector_search` call that built this provider
+    /// searches, or `None` for a provider no table function built.
+    #[must_use]
+    pub fn searched_table(&self) -> Option<TableReference> {
+        let (UdtfSource::TextSearch { table, .. } | UdtfSource::VectorSearch { table, .. }) =
+            self.udtf_source.as_ref()?;
+        // `table` is the call's table reference as displayed, unquoted, so its
+        // parts keep their case.
+        Some(TableReference::parse_str_normalized(table, true))
     }
 
     /// Sets the UDTF source for distributed serialization.
@@ -327,7 +338,7 @@ impl SearchQueryProvider {
         let mut bldr = search_index_table
             // Add subquery so that we can uniquely identify columns between search index and underlying table scan.
             .alias("search_index")?
-            .join(
+            .join_detailed(
                 self.underlying_table_scan(projection_column_names, filters, &search_index_schema)?,
                 // The base table decides which rows exist, so a hit whose primary key is
                 // not there is a stale index entry rather than a result. An outer join
@@ -353,6 +364,10 @@ impl SearchQueryProvider {
                     })
                     .cloned()
                     .reduce(Expr::and),
+                // A NULL key component is part of the key, as it is in the index, which holds
+                // one document per key with NULL equal to NULL. A join where NULL equals
+                // nothing would drop every hit whose key has a NULL component.
+                NullEquality::NullEqualsNull,
             )?;
         let join_schema = Arc::clone(bldr.schema());
 
@@ -407,8 +422,8 @@ impl SearchQueryProvider {
             return Ok(input);
         }
 
-        let first = array_element(col(&search_offset), lit(1));
-        let second = array_element(col(&search_offset), lit(2));
+        let first = array_element(ident(&search_offset), lit(1));
+        let second = array_element(ident(&search_offset), lit(2));
 
         let input_with_match: Vec<Expr> = [
             input

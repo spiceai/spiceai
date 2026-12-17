@@ -30,7 +30,7 @@ limitations under the License.
 use http::{HeaderName, HeaderValue};
 
 /// The field name: `Server-Timing` on HTTP/1.1, `server-timing` as gRPC metadata.
-pub(crate) const SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
+pub const SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
 
 /// The single metric the field carries. W3C names it freely and `total` is
 /// the conventional name for the whole of a request's server time.
@@ -41,7 +41,7 @@ const METRIC: &str = "total";
 /// `dur` is in milliseconds by the specification. Three decimals keep
 /// microsecond resolution without printing float noise.
 #[must_use]
-pub(crate) fn field_value(milliseconds: f64) -> HeaderValue {
+pub fn field_value(milliseconds: f64) -> HeaderValue {
     // Only ASCII digits, `.`, `;` and `=` are ever formatted, so this cannot
     // fail. A non-finite value (it cannot come from an elapsed `Instant`)
     // degrades to zero rather than printing `NaN` into a header.

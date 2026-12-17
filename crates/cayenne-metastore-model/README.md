@@ -10,7 +10,7 @@ checked independently of value selection and count identical physical rows.
 No model check runs through `cargo test`; it runs the Explorer render test and
 the mem-tier trace replays.
 The `seq-order-two-writers-*` runs are the concurrent-ingest scenarios of
-Milestone 3.
+concurrent writers.
 
 ```sh
 nice -n 10 cargo run --release -p cayenne-metastore-model -- list
@@ -173,7 +173,7 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 
 | Run prefix | Protocol components and checked properties | Bounds |
 |---|---|---|
-| `remote-maintenance*` | Milestone 2: one ingest writer, remote file-set maintenance plans, guarded CAS retries without sequence shifting, warm subsets, warm-to-cold promotion, cold rewrites, coverage and PK checkpoints; optional Prepare cap; I4/I6/I8/I9 and multiplicity | 2 tables/keys, 2 drawn operations (minimal: 1), 3 accepted records (Prepare: 4), 1 or 2 maintainers; 2 plans/node, at most 2 commits with one maintainer or 1/node with two; one lease turnover/node; directed clear-retry uses 4 records |
+| `remote-maintenance*` | Maintenance beside the writer: one ingest writer, remote file-set maintenance plans, guarded CAS retries without sequence shifting, warm subsets, warm-to-cold promotion, cold rewrites, coverage and PK checkpoints; optional Prepare cap; I4/I6/I8/I9 and multiplicity | 2 tables/keys, 2 drawn operations (minimal: 1), 3 accepted records (Prepare: 4), 1 or 2 maintainers; 2 plans/node, at most 2 commits with one maintainer or 1/node with two; one lease turnover/node; directed clear-retry uses 4 records |
 | `read-transaction-*` | BEGIN, two explicit statements over the BEGIN snapshot plus own overlay, one publication with union footprints, whole-transaction validation/re-plan, independent transaction-program replay; I9 and multiplicity | Fixed necessity pairs; widened pairs of 28 programs per dependent writer against 15 two-table blind programs, 2 writers plus blind, exhaustive 1/2 selected transactions or blind records, 3 attempts; 3 selections sampled |
 | `position-delete*` | Position deletes racing one compaction with changed output positions; either winner order, retained row mapping, exact target visibility and multiplicity; proven prior deletion completes as a no-op | 1 input/output file, 3 row identities, 2 output permutations, 1 position delete; optional prior deletion, every committed version |
 | `read-widened-*` | Full modeled program-family selection per statement, two sequential statements per writer, rule 2 / stamping at commit; program replay, I9 and live-row multiplicity | Exhaustive 2/3 total selected statements, 3 planning attempts per statement, 2 tables, 3 keys and columns 0..=2; six-selection samples |
@@ -225,6 +225,11 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `window-txn` | Transaction resolution composed with explicit delayed byte-batch sealing and eviction; I3–I6, I8 | Exhaustive 0; samples 2, 3 |
 | `concurrent-txn-overlap`, `concurrent-txn-disjoint` | Two transaction identities, overlapping/disjoint footprints, ordinary writer, rejected and late Prepare, opposite reservations, cleanup, checkpointed pending ids; I4, I6, I8 | Exhaustive/control 0; samples 1, 2 |
 | `concurrent-floor-aligned` | Published floor at batch boundaries, reader reopen, a query kept by retention and delayed deletion; I4, I7, I8 | Exhaustive 6 records; samples 7, 9 |
+| `publisher` | Stagers submit batches to the one publisher: each of 2 stagers owns a slice and stages its batches in order (batch `b` carries source position `b`), sends each to the current lease generation's publisher and resends it while unacknowledged; messages are delivered in order per stager and can be lost. The publisher commits its queue as one record: it drops batches the log already holds (batch ids are in the log), holds a batch back until its slice predecessor is committed, assigns sequence numbers at commit, records each slice's position with its rows, and acknowledges only after the record is accepted. A takeover starts a publisher at a new generation that reads the batch ids from the log. An acknowledged batch is committed, at most once, in slice order; a slice's position never passes its committed rows; sequence numbers rise in commit order. Controls: `no-dedup`, `no-dedup-read` (batch ids only in memory), `stamp-at-staging`, `ack-before-accept`, `position-apart` (positions in one record, rows in the next) | Exhaustive: 2 slices × 2 batches, 2 resends, 1 lost message, 1 takeover |
+| `publisher-conflicts` | Staged batches carry conflict hints: the sequence they were staged against and what they depend on (nothing, the keys read, or the whole table). The publisher commits any prefix of its queue as one record and refuses a batch when a commit after its base, or a batch accepted ahead of it into the same record, wrote what it depends on; the stager stages it again. Batches reach the queue in any order; a source change waits for its slice's previous batch. Writers: two increments of `k0` (`Keys{k0}`), a sum reading `k0` and `k1` into `k1` (`WholeTable`), a blind append (no dependencies), two source changes of one key through one slice. A committed batch read the values current at its commit (stated over the values read, not the hint); the source's last change holds; an append is never refused. Controls: `no-check`, `no-buffered-check` (log only, not the same record), `incomplete-footprint` (the sum names only `k1`), `shared-key-slices` (the two changes come through different slices) | Exhaustive: 6 writers, 1 restage each |
+| `publisher-retirement` | The publisher retires idle, ephemeral slices: idle by its own clock, marked in the store's. A stager stages its units in order as batches of its current slice, each carrying a stamp (a store time no later than its files were written), sends each and resends it once per tick while unanswered, until its resend deadline (4 ticks); it opens a new slice when its slice has had nothing staged for a while, and after an `expired` answer. Messages arrive within the tick, or are lost, or held back to any later time; a takeover loses in-flight submissions and the publisher's memory. The publisher keeps per-slice counters (count, the latest stamp among its committed batches; it only advances) and a per-table mark in the log, and in memory when it last committed each slice (a slice not committed since a takeover counts from the takeover). It acknowledges a batch the counter covers and drops one out of order; otherwise it answers `expired` for a batch written before the mark and commits it when it is not. It retires the slices it has not committed for `delay` ticks, dropping their counters and raising the mark past their file times in the same record. A batch commits at most once; an acknowledged batch is committed; no batch written before the mark in force commits; every batch has an answer by its deadline; an `expired` batch is never committed. The retirement delay is the deadline plus the stamp's lag; `any-stamp` (any stamp, even a later one; 2 units) still commits no batch twice and none below the mark, and answers no committed batch `expired`, though a stamp far behind can expire a fresh batch. Controls: `delay-equals-deadline` (no margin for the stamp's lag: a slice retires while a copy of its batch is still being resent, and that copy, now out of order, gets no answer by its deadline), `stamp-at-arrival` (the publisher stamps each copy on arrival: a held copy commits twice), `stale-floor` (a stamp trailing by the retirement delay expires a fresh batch), `counter-overwrites` (a slice's counter keeps its last batch's stamp, not its latest: a held copy commits twice), `expire-without-mark`, `mark-apart` (counters dropped in one record, mark in the next), `deadline-after-retirement` (delay two ticks short of the deadline), `no-roll` (the stager keeps an idle slice) | Exhaustive: 3 units, 3 faults (loss, hold, takeover), horizon 10 ticks |
+| `staged-files` | The data file of each batch staged on one instance and committed by the dataset's one publisher, against the publisher's orphan sweep. The stager writes a batch's file into the shared directory and sends its declaration (resent while unanswered; any order; lost); it holds nothing once it sends. The publisher holds the file from arrival to the end of its commit, which answers a batch the log names as committed, refuses one whose record would name a retired file or whose file is missing (the arrival read trusted only while its process deleted nothing since), and otherwise names the file. The sweep plans from its process's view (written, unnamed, unretired, unheld) and commits the plan as a fenced retirement that leaves out files named since; a retired file may be deleted at any later time. A takeover keeps the former publisher's view and plan; its arrivals are lost. No age floor: every file is old enough, so the properties do not rest on it. A named file is never retired or deleted; an acknowledged batch's file is named. Controls: `no-retired-check`, `retire-stale-view`, `unfenced-sweep` | Exhaustive: 2 batches, 1 loss, 2 resends, 1 takeover |
+| `group-commit` | Concurrent inline upserts of one key committed together by one writer: each write applies to the buffered state in order (taking the next sequence number) and holds the entry it replaces; one flight at a time takes every buffered write and is accepted or fails (failing every buffered write, which releases its hold); a committed write publishes, releasing its hold and advancing the watermark. Readers take the committed state, keep held entries as they were and show entries at or below the watermark. A reader sees the key exactly once and only committed writes; witnesses: a flight carrying several writes, every write published, a failed flight's writes leaving the key as it was. `unordered` (publish as soon as committed) must find a reader seeing the key twice; `buffered-reads` (readers take the buffered state) holds | Exhaustive: 4 writes (`unordered`: 3), one failed flight |
 | `seq-order` | Per-key versions, buffered upserts/deletes, committed-prefix readers, compaction, CAS loser uniform shift and conflict re-plan; I8, I9, inherited file ranges | Two keys; one writer: 2 operations; two writers: 2 each, 2 maintenance commits; samples 3 each, seeds 7, 42, 20261024 |
 | `naming` | Retained state and checkpoint names versus files, tombstones and schema; naming by sequence versus a dense commit number | Exhaustive 3 mutation/maintenance/metadata records; arbitrary checkpoint writes |
 | `table-seq` | Two per-table allocators under one head, upserts/deletes, a two-table record and an atomic partition key move; refusal safety predicate, I9 values versus serial oracle, per-table ranges | Exhaustive 3 accepted records, 2 keys, initial high-water marks [4, 0] |
@@ -683,6 +688,114 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Checkpoint pages
+
+The `checkpoint-pages*` runs check how a checkpoint reuses the pages of the
+one before it, and how the collector deletes pages. The writer stages a
+checkpoint from the floor's: a page whose content the floor's checkpoint
+lists is listed again by reference, and any other is uploaded under a name
+that carries the staging checkpoint's commit. Uploads take one step per page,
+and the writer may abandon an attempt, leaving its pages behind. Recording a
+checkpoint moves the floor. The collector chooses any recorded floor up to the
+current one, as a floor that came due after the retention may be older than
+the current one, or one below a floor another collector already collected at.
+It lists the pages written at or below it that its checkpoint does not list,
+and deletes them later, with the checkpoints below it. A deleted checkpoint
+reads as gone, and the collector then lists no page. A fenced writer's delayed
+upload can create it again (`Recreate`), listing no page; its digest is not
+the one the head published with the floor, so the collector treats it as gone. A reader
+polls the floor and later reads its checkpoint's pages; one whose checkpoint
+was deleted polls again, which the `window` family's retention covers.
+
+| Property | Checked as |
+|---|---|
+| Retained checkpoints are whole | Every page listed by the checkpoint collected at, or by any recorded checkpoint above it, is present |
+| A retained checkpoint reads whole | A reader of a retained checkpoint finds all its pages |
+| A page is listed again by a later checkpoint, an abandoned attempt's page is collected | Reachable (`sometimes`) |
+
+Bounds: three attempts, two page contents. `checkpoint-pages` holds
+exhaustively (31,260 states). Controls, each failing "retained checkpoints are
+whole":
+
+| Run | Removes |
+|---|---|
+| `checkpoint-pages-reuse-found-present` | reuse only from the floor: a page found present with the right content is reused, though the collector may have chosen it |
+| `checkpoint-pages-reuse-older-floor` | the chain: a page an older recorded checkpoint lists is reused though the floor's does not list it, so the floor collected at does not protect it |
+| `checkpoint-pages-collect-ignores-floor` | the floor bound: pages written above the floor, by an upload still running, are collected |
+| `checkpoint-pages-collect-ignores-listing` | the listing: every page written below the floor is collected |
+| `checkpoint-pages-collect-trusts-recreated` | the digest check: a collector behind another reads a checkpoint created again at its floor, which lists no page, and collects pages later checkpoints reuse |
+
+Limits: one writer, besides a fenced one re-creating a deleted checkpoint;
+staging, uploads and recording are one attempt at a time,
+as the catalog runs them; time is not modeled, the `window` family covers it.
+
+## Replaced snapshots as deltas
+
+The `snapshot-deltas*` runs check how a table's state keeps a snapshot that a
+record replaced (#17333). Live snapshots keep full manifests; a replaced one is
+a delta from the current snapshot after the record (its own entries, the files
+it lacks, and its ranges as a default plus exceptions), and resolves through a
+chain of deltas to a live manifest. Appends, upserts and removals change the
+current manifest in place, after rebasing the deltas that resolve through it,
+and bump its version. A compaction is planned, possibly on another node, then
+published as a carry of the planned snapshot that names the version it read;
+`apply` refuses a stale one and the node re-plans. A replaced snapshot may be
+protected again (refused while it names a retired file) and replaced again
+when the protection is dropped; each departure keeps its delta under a new
+generation, and the sweep times and forgets a snapshot by snapshot and
+generation.
+The sweep forgets a replaced snapshot strictly after T on its own timer, with
+the snapshots that resolve through it, and a forgotten retired file leaves
+every delta. A restart loses the timers.
+
+The oracle is each snapshot's manifest when a record replaced it, recorded by
+that record and never derived from a delta. A query of a snapshot protected
+again checks that manifest exactly, since nothing changes it in place. A query
+of the current snapshot checks that each file it captured keeps its entry,
+since appends grow it in place; an in-place upsert or removal of a file drops
+that one file from what the current snapshot's queries captured.
+
+| Property | Checked as |
+|---|---|
+| A query resolves its snapshot's manifest exactly within T | In every state, every query started at most T ago resolves its snapshot: a replaced or protected-again one to exactly its manifest when it was replaced, and every one to every entry it captured that no in-place change has touched since. A query is dropped once T has passed, and the running queries are kept sorted, so the order they started in is not state |
+| Every kept replaced snapshot resolves | No delta's chain reaches a forgotten snapshot |
+| A live file's range covers its commit sequences | Every file of a live snapshot carries a range that contains its own sequences (an append's `seq`, a merge's inputs' range) |
+
+Bounds: three files, four snapshots, three ticks with T = 2, one in-place
+upsert or removal, and one compaction plan at a time. A restart and a revival
+together do not fit the checker's time cap, so the runs that must hold split
+them: `snapshot-deltas` has two queries and one restart, and
+`snapshot-deltas-revival` has one query and one replaced snapshot protected
+again. A restart only clears the sweep's timers, which delays a forget; a
+revival keeps the snapshot under a new generation, which restarts its timer;
+neither shortens the other's wait. The controls, which fail fast, have two
+queries, one restart and one revival.
+`snapshot-deltas` holds exhaustively (38,866,638 unique states, about 43
+seconds), and so does `snapshot-deltas-revival` (32,637,771 unique states,
+about 31 seconds). Controls:
+
+| Run | Removes | Fails |
+|---|---|---|
+| `snapshot-deltas-forget-at-departure` | the delta: a replaced snapshot is dropped by the record that replaces it | resolve: two appends, plan, query, publish |
+| `snapshot-deltas-forget-ignores-retention` | the timer: the sweep forgets a replaced snapshot when it first sees it | resolve: query, append, restat, sweep |
+| `snapshot-deltas-drops-ranges` | ranges: carried files take the successor's range | resolve: three appends, plan, query, publish |
+| `snapshot-deltas-drops-changed` | own entries for files the successor changed | resolve: three appends, restat, query, restat |
+| `snapshot-deltas-no-rebase` | the rebase before an in-place change | resolve: query, append, restat, append to the successor |
+| `snapshot-deltas-carry-no-version-check` | the carry's version check | range: two appends, plan, append, publish |
+| `snapshot-deltas-timer-by-id` | the generation in the sweep's timer key | resolve: append, restat, sweep, protect again, three ticks, query, unprotect, sweep |
+| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | holds (rule not required): the sweep observes all replaced snapshots in one pass, and one that resolves through S was replaced before S, so it is due no later; a snapshot protected again and replaced again takes the current snapshot as its successor, so it resolves through nothing older |
+
+Limits: one table; one compaction plan at a time, which merges the two oldest
+files and stamps one range on the rest; leases and the head CAS are not
+modeled (`remote-maintenance*` covers them); a delta's successor is always the current snapshot after the
+replacing record, and a protected snapshot is never changed in place; checkpoint encoding is not modeled, the state is.
+At these bounds no delta needs a range exception: a compaction leaves one
+shared file, which either range choice covers, so "a delta keeps a range
+exception" is not reached. Exceptions are checked by
+`cayenne-metastore-actions`' `replaced_snapshots_resolve_exactly` (seeded,
+against manifests recorded when each snapshot was replaced) and
+`checkpoint_growth_does_not_scale_with_live_files` (which counts them).
+
 ## Composition boundaries and liveness
 
 `dataset-lifecycle` is one graph with shared head, committed versions, file/deletion
@@ -783,8 +896,8 @@ commit order. That case needs two-phase commit.
 The `intent-roll-forward*` runs verify fast single-writer cross-dataset
 transactions and, in `intent-roll-forward-partitioned*`, fast partitioned
 cross-dataset transactions, where each source partition has its own exclusive
-writer over the same two dataset heads. No milestone requires either
-capability; two-phase commit remains the general path.
+writer over the same two dataset heads. Neither capability is
+planned; two-phase commit remains the general path.
 
 In the partitioned graphs both partition writers race on both heads, so a
 writer's CAS loses to the other partition's records and to its turnovers and is
@@ -829,7 +942,7 @@ or unbounded safety and liveness. The three-participant symmetry run exhausts bo
 not three concurrent transactions. Its bound-one samples have one outstanding
 request per dataset and reach all-three commit, all-three abort, helper resolution
 after turnover, and checkpointed pending state at every seed. They do not reach
-Resolve batch eviction or a second outstanding handle per dataset. The original Milestone 1 graph retains its existing bounds. The new lifecycle siblings share its physical apply, rewrite, coverage and recovery helpers, and most compose one additional mechanism. Two combine them: `dataset-prepare-query-expiry` (prepared actions with queries bounded by retention, bound 3) and `dataset-prepare-query-expiry-byte-window` (prepared actions, query expiry and byte batches together, bound 5), where a query started during a prepared transaction must return its snapshot without the prepared rows. The prepared sibling abstracts the other participant and durable decision to a nondeterministic commit/abort; it does not recheck the existing multi-participant decision race. The child table stays unchanged in these siblings; parent/child allocation remains covered by the original graph. Their smaller action alphabets omit lease turnover, staging and the predecessor upload race. In the expiry sibling, terminal errors ignore late GET completions. Byte tokens stand for complete immutable action payloads: metadata-only records cost one symbolic byte and file/delete mutations two; the journal is an encoding dictionary and audit oracle, never a fallback for a missing batch. Store.root is a symbolic prefix descriptor rather than retained physical WAL; old-state recovery uses actual checkpoint pages and tail tokens. Pages include physical state and the checkpoint PK collection; recovery of protected states requires actual retained pages plus contiguous batch/window tokens.
+Resolve batch eviction or a second outstanding handle per dataset. The original single-writer graph retains its existing bounds. The new lifecycle siblings share its physical apply, rewrite, coverage and recovery helpers, and most compose one additional mechanism. Two combine them: `dataset-prepare-query-expiry` (prepared actions with queries bounded by retention, bound 3) and `dataset-prepare-query-expiry-byte-window` (prepared actions, query expiry and byte batches together, bound 5), where a query started during a prepared transaction must return its snapshot without the prepared rows. The prepared sibling abstracts the other participant and durable decision to a nondeterministic commit/abort; it does not recheck the existing multi-participant decision race. The child table stays unchanged in these siblings; parent/child allocation remains covered by the original graph. Their smaller action alphabets omit lease turnover, staging and the predecessor upload race. In the expiry sibling, terminal errors ignore late GET completions. Byte tokens stand for complete immutable action payloads: metadata-only records cost one symbolic byte and file/delete mutations two; the journal is an encoding dictionary and audit oracle, never a fallback for a missing batch. Store.root is a symbolic prefix descriptor rather than retained physical WAL; old-state recovery uses actual checkpoint pages and tail tokens. Pages include physical state and the checkpoint PK collection; recovery of protected states requires actual retained pages plus contiguous batch/window tokens.
 
 The single-writer `intent-roll-forward*` runs have one key, at most two source
 transactions, one maintenance commit per dataset and at most two turnovers.
@@ -1140,10 +1253,40 @@ write their usual reinsert vector stamps and precomputed insert records.
 publication of every staged catalog call. Its `Flush` is idempotent and has no
 durability effect; the object-native run also accepts an empty `Flush`.
 
-All five mutations are based on `mem-tier-seal-delete-only`. Four are negative
+`Cancel` stops a seal or checkpoint while the process runs on. It is enabled
+only where the engine leaves the operation's outcome unknown when it stops (a
+seal after its stage step until it ends, a checkpoint from its stage step until
+it publishes, `table.rs::CommitOutcomeGuard`), because only there does the
+table reload. The table first commits everything it buffered
+(`registry.rs::reopen_table_once_readable`), then reloads from what committed,
+and the source replays from its last acknowledged position. A full rewrite in
+flight belongs to the table being replaced, whose outcome the cancel marked
+unknown; the rewrite checks that mark under the listing fence before it commits
+(`table.rs::rewrite_current_snapshot_holding_bounded`), so a `Cancel` that
+lands before that check ends it without committing. Each run must reach
+`cancel during a full rewrite`, and the replay harness asserts the engine's
+rewrite then returns without committing
+(`mem_tier_model_replay_cancel_during_full_rewrite` goes red with that check
+removed). A cancel that lands after the check, while the rewrite holds the
+fence on its way to its catalog commit, lets the rewrite commit: that schedule
+is the model's `FullRewrite` then `Cancel`, and
+`mem_tier_model_replay_cancel_after_the_rewrites_outcome_check` replays it with
+the cancel parked between the check and the commit, also with the replacement
+table opened while the old rewrite is still paused, against the model's live
+reads, recovered rows and catalog. `Cancel` and
+`Crash` draw on one shared budget, because each ends with the same reload from
+committed state. That narrows the default runs, which allow one of the two per
+history: a cancel followed by a crash is explored only by the deep runs, whose
+budget of two covers every pair. Each run must reach `cancel after staging` (a cancel
+that drops staged changes), except the SQLite runs, whose engine stages none.
+
+All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
-safe or hidden. The fifth, `mem-tier-late-stamp`, is a `rule-not-required` run:
+safe or hidden. `mem-tier-cancel-no-flush` reloads after a cancel without committing what the
+table buffered, so a later commit carries the cancelled operation's changes
+into a catalog the reloaded table never read; it requires `recovered reads
+match the source`. The sixth, `mem-tier-late-stamp`, is a `rule-not-required` run:
 it expects to hold, because its
 mutation is unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
@@ -1169,9 +1312,8 @@ again after that delete writes no tombstone of its own. With one bake,
 `mem-tier-seal-delete-only-deep` and `mem-tier-seal-delete-only-sqlite-deep` run
 the same protocols with two crash/recoveries and two full-rewrite attempts. A
 second of each is reachable, and each alone multiplies the graph several times
-over: together about 200 million states in 215 s and 53 million in 61 s on an
-M-series Mac, against 14 million in 19 s and 4 million in 5 s for the default
-runs. They are not in `quick`, so a pull request does not run them; `all` (the
+over: about 97 million states in 53 s and 29 million in 17 s on an M-series
+Mac, against 7.0 million in 4 s and 2.3 million in 1 s for the default runs. They are not in `quick`, so a pull request does not run them; `all` (the
 scheduled run) does. Each must reach `second crash` and `second full rewrite
 committed`.
 
@@ -1185,6 +1327,7 @@ EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-one-
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-insert-records
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
+EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-cancel-no-flush
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-late-stamp
 nice -n 10 cargo clippy -p cayenne-metastore-model --release --tests --no-deps -- -D warnings
 nice -n 10 cargo test -p cayenne-metastore-model --release --test mem_tier_steps -- --nocapture
@@ -1195,7 +1338,12 @@ sequences. State identity includes the live catalog, a separately materialized
 durable catalog, the pending actions and all protocol/visibility/witness state.
 Historical record grouping is audit-only: histories with identical state in all
 those fields have identical successors and property verdicts, so their old record
-boundaries are excluded from equality/hashing. The trace API keeps the actual
+boundaries are excluded from equality/hashing. Witness flags that mark a single
+step (a floor raised by this step's tag, a checkpoint flushed, a stage crashed)
+are cleared at the start of every step, so two histories that differ only in
+an earlier event share one state; `full rewrite interleaves apply` stays set
+until its rewrite ends, because it marks an overlap rather than one step. The
+trace API keeps the actual
 path's records and folds them independently to check the materialized durable
 catalog on every replayed step. Every scan keeps physical multiplicity, including identical copies.
 The safety properties are unchanged: live rows equal the source outside recovery;

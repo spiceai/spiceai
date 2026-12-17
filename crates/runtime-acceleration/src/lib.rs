@@ -27,6 +27,7 @@ pub mod layout;
 pub mod schema_change;
 pub mod sidecar;
 pub mod snapshot;
+pub mod write_lock;
 // Test-only; behind a feature so it never reaches a shipped build.
 #[cfg(feature = "test-support")]
 pub mod testing;

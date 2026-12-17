@@ -229,13 +229,13 @@ impl StateFeature {
         !matches!(self, Self::CayenneData | Self::StartupCheck)
     }
 
-    /// Whether the feature's conflict and cleanup counters are published at zero only
-    /// once its store is opened, rather than at startup. The Cayenne metastore is in
-    /// the location only when a dataset opens the object-native metastore there; until
-    /// then the counters do not apply to it and it has no series.
+    /// Whether the feature's counters are published at zero only once its store is
+    /// opened, rather than at startup. The Cayenne metastore and data files are in
+    /// the location only when a dataset opens the object-native metastore there;
+    /// until then the counters do not apply to them and they have no series.
     #[must_use]
     pub fn publishes_counters_when_used(self) -> bool {
-        matches!(self, Self::CayenneMetastore)
+        matches!(self, Self::CayenneMetastore | Self::CayenneData)
     }
 
     /// The folder the feature writes under in a `runtime.state` location.
@@ -338,12 +338,60 @@ pub async fn build_object_store(
     state: &StateLocation,
     feature: StateFeature,
 ) -> Result<(Arc<dyn ObjectStore>, String)> {
-    let (store, prefix) = build_unmetered_object_store(secrets, io_runtime, state, feature).await?;
-    Ok((metrics::metered(store, feature), prefix))
+    let built = build_unmetered_object_store(secrets, io_runtime, state, feature).await?;
+    Ok((metrics::metered(built.store, feature), built.prefix))
+}
+
+/// A state location's store, as [`build_unmetered_object_store`] builds it.
+#[derive(Debug, Clone)]
+pub struct LocationStore {
+    pub store: Arc<dyn ObjectStore>,
+    /// The key prefix of the feature's objects in `store`.
+    pub prefix: String,
+    /// The store's identity, for an `s3://` location.
+    pub identity: Option<StoreIdentity>,
+    /// Lists and aborts the location's unfinished multipart uploads: for the
+    /// Cayenne features on an `s3://` or `file://` location, `None` otherwise.
+    pub unfinished_uploads: Option<Arc<dyn object_store_occ::UnfinishedUploads>>,
+}
+
+/// What decides which bytes an object path of an `s3://` location names: the
+/// endpoint the store sends requests to, the bucket, and the location's prefix.
+/// It holds no credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreIdentity {
+    pub scheme: String,
+    /// The endpoint, lower case and without a trailing `/`; `None` for AWS's
+    /// default endpoint.
+    pub endpoint: Option<String>,
+    pub bucket: String,
+    pub prefix: String,
+}
+
+impl StoreIdentity {
+    /// A name for the backend that differs whenever any part of the identity
+    /// differs: the hex BLAKE3 hash of its parts.
+    #[must_use]
+    pub fn namespace(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for part in [
+            self.scheme.as_str(),
+            self.endpoint.as_deref().unwrap_or(""),
+            self.bucket.as_str(),
+            self.prefix.as_str(),
+        ] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
 }
 
 /// [`build_object_store`] without the metrics: the caller meters the store with
 /// [`metrics::metered`], once for each feature whose requests go through it.
+/// Also returns the store's [`StoreIdentity`] for an `s3://` location (`None`
+/// for every other scheme), and for the Cayenne features on an `s3://` or
+/// `file://` location, what lists and aborts its unfinished multipart uploads.
 ///
 /// # Errors
 ///
@@ -353,7 +401,7 @@ pub async fn build_unmetered_object_store(
     io_runtime: Handle,
     state: &StateLocation,
     feature: StateFeature,
-) -> Result<(Arc<dyn ObjectStore>, String)> {
+) -> Result<LocationStore> {
     let usage = feature.usage();
     let state_location = state.location.as_str();
     let params = state.params.as_ref();
@@ -398,12 +446,15 @@ pub async fn build_unmetered_object_store(
         } else {
             object_store_occ::LocalConditionalPut::new(&local_path)
         };
-        let store: Arc<dyn ObjectStore> =
-            Arc::new(local.map_err(|source| Error::LocalFileSystemInit {
-                usage,
-                location: local_path.display().to_string(),
-                source: Box::new(source),
-            })?);
+        let local = local.map_err(|source| Error::LocalFileSystemInit {
+            usage,
+            location: local_path.display().to_string(),
+            source: Box::new(source),
+        })?;
+        let unfinished_uploads = cayenne.then(|| {
+            Arc::new(local.unfinished_uploads()) as Arc<dyn object_store_occ::UnfinishedUploads>
+        });
+        let store: Arc<dyn ObjectStore> = Arc::new(local);
 
         let prefix = if cayenne {
             // The directory's own key, decoded from the URL: `my dir`, not `my%20dir`.
@@ -417,7 +468,12 @@ pub async fn build_unmetered_object_store(
         } else {
             feature_prefix("")
         };
-        return Ok((store, prefix));
+        return Ok(LocationStore {
+            store,
+            prefix,
+            identity: None,
+            unfinished_uploads,
+        });
     }
 
     let base_prefix = if matches!(url.scheme(), "abfs" | "abfss")
@@ -443,13 +499,15 @@ pub async fn build_unmetered_object_store(
         feature_prefix(url.path().trim_matches('/'))
     };
 
+    let mut identity = None;
+    let mut unfinished_uploads = None;
     let store: Arc<dyn ObjectStore> = if url.scheme() == "s3" {
         let params = params.map(Params::as_string_map);
         let s3_params =
             build_s3_parameters(Arc::clone(&secrets), params.as_ref(), feature, state.source)
                 .await?;
 
-        S3ObjectStoreBuilder::from_url(&url, io_runtime)
+        let builder = S3ObjectStoreBuilder::from_url(&url, io_runtime)
             .context(S3ObjectStoreInitSnafu {
                 usage,
                 location: url.to_string(),
@@ -458,13 +516,33 @@ pub async fn build_unmetered_object_store(
             .context(S3ObjectStoreInitSnafu {
                 usage,
                 location: url.to_string(),
-            })?
-            .build()
-            .await
-            .context(S3ObjectStoreInitSnafu {
+            })?;
+        identity = Some(StoreIdentity {
+            scheme: url.scheme().to_string(),
+            endpoint: builder
+                .effective_endpoint()
+                .map(|endpoint| endpoint.trim_end_matches('/').to_ascii_lowercase())
+                .filter(|endpoint| !endpoint.is_empty()),
+            bucket: url.host_str().unwrap_or_default().to_string(),
+            prefix: base_prefix.clone(),
+        });
+        if cayenne {
+            let (store, uploads) =
+                builder
+                    .build_with_unfinished_uploads()
+                    .await
+                    .context(S3ObjectStoreInitSnafu {
+                        usage,
+                        location: url.to_string(),
+                    })?;
+            unfinished_uploads = Some(uploads);
+            store
+        } else {
+            builder.build().await.context(S3ObjectStoreInitSnafu {
                 usage,
                 location: url.to_string(),
             })?
+        }
     } else if matches!(url.scheme(), "abfs" | "abfss") {
         let params = params.map(Params::as_string_map);
         let azure_params = build_secret_resolved_parameters(secrets, params.as_ref()).await;
@@ -506,7 +584,12 @@ pub async fn build_unmetered_object_store(
             })?
     };
 
-    Ok((store, base_prefix))
+    Ok(LocationStore {
+        store,
+        prefix: base_prefix,
+        identity,
+        unfinished_uploads,
+    })
 }
 
 /// Validates an `s3://` location's `params`, given by `source`, against
@@ -844,6 +927,120 @@ mod tests {
                 assert_eq!(prefix, expected, "{location} for {feature:?}");
             }
         }
+    }
+
+    /// An `s3://` location's identity carries the endpoint as the store uses
+    /// it (lower case, no trailing `/`), the bucket and the prefix, so two
+    /// endpoints serving the same bucket name get different namespaces; a
+    /// `file://` location has none.
+    #[tokio::test]
+    async fn s3_location_identity_names_endpoint_bucket_and_prefix() {
+        let identity = |endpoint: &'static str| async move {
+            let params = [
+                ("s3_endpoint", endpoint),
+                ("s3_key", "AKID"),
+                ("s3_secret", "SECRET"),
+                ("s3_region", "us-east-1"),
+            ];
+            build_unmetered_object_store(
+                secrets(),
+                Handle::current(),
+                &runtime_state("s3://bucket/state/", &params),
+                StateFeature::CayenneData,
+            )
+            .await
+            .expect("runtime.state store should build")
+            .identity
+            .expect("an s3 location has an identity")
+        };
+        let first = identity("http://LocalHost:9000/").await;
+        assert_eq!(
+            first,
+            StoreIdentity {
+                scheme: "s3".to_string(),
+                endpoint: Some("http://localhost:9000".to_string()),
+                bucket: "bucket".to_string(),
+                prefix: "state/cayenne".to_string(),
+            }
+        );
+        assert_eq!(
+            first.namespace(),
+            identity("http://localhost:9000").await.namespace()
+        );
+        assert_ne!(
+            first.namespace(),
+            identity("http://localhost:9001").await.namespace()
+        );
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let local = build_unmetered_object_store(
+            secrets(),
+            Handle::current(),
+            &runtime_state(&format!("file://{}/", temp_dir.path().display()), &[]),
+            StateFeature::CayenneData,
+        )
+        .await
+        .expect("file state store should build");
+        assert_eq!(local.identity, None);
+    }
+
+    /// A Cayenne `file://` location lists and aborts the multipart uploads a
+    /// stopped writer left under its prefix, through the store the location
+    /// builds; another feature's location gets no lister.
+    #[tokio::test]
+    async fn cayenne_file_location_lists_and_aborts_unfinished_uploads() {
+        use object_store::{ObjectStoreExt, PutPayload};
+
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root = std::fs::canonicalize(temp_dir.path()).expect("canonical temp dir");
+        let location = runtime_state(&format!("file://{}/", root.display()), &[]);
+        let built = build_unmetered_object_store(
+            secrets(),
+            Handle::current(),
+            &location,
+            StateFeature::CayenneData,
+        )
+        .await
+        .expect("file state store should build");
+        let uploads = built
+            .unfinished_uploads
+            .expect("a Cayenne file location lists its unfinished uploads");
+        let prefix = object_store::path::Path::from(built.prefix.as_str());
+        let key = prefix.clone().join("t").join("a.vortex");
+        let mut upload = built.store.put_multipart(&key).await.expect("begin upload");
+        upload
+            .put_part(PutPayload::from(vec![7_u8; 1024]))
+            .await
+            .expect("send part");
+        // Left as a killed writer leaves it: no destructor runs.
+        std::mem::forget(upload);
+
+        let listed = uploads.list(&prefix).await.expect("list uploads");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|u| u.location.clone())
+                .collect::<Vec<_>>(),
+            vec![key.clone()]
+        );
+        uploads.abort(&listed[0]).await.expect("abort");
+        assert_eq!(
+            uploads.list(&prefix).await.expect("list uploads"),
+            [] as [object_store_occ::UnfinishedUpload; 0]
+        );
+        assert!(matches!(
+            built.store.head(&key).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        let other = build_unmetered_object_store(
+            secrets(),
+            Handle::current(),
+            &location,
+            StateFeature::RateControl,
+        )
+        .await
+        .expect("file state store should build");
+        assert!(other.unfinished_uploads.is_none());
     }
 
     #[tokio::test]

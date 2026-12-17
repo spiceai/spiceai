@@ -631,7 +631,6 @@ async fn databricks(
             &format!("embedding '{embedding_name}' (databricks)"),
             endpoint,
             identity,
-            &token_provider_registry,
         )
         .await
         .map_err(embedding_error)?;

@@ -234,7 +234,11 @@ fn load_and_run(
         .worker_threads(cpu_budget::cpu_budget().main_runtime_worker_threads())
         .enable_all()
         .build()?;
-    tokio_runtime.block_on(spiced::run(args, app_bundle, open_file_limit))?;
+    let result = tokio_runtime.block_on(spiced::run(args, app_bundle, open_file_limit));
+    // However the run ended: a request, a cache or a load can hold a model past the runtime that
+    // served it, as when a second signal cuts the shutdown short.
+    spiced::unload_models();
+    result?;
     Ok(())
 }
 

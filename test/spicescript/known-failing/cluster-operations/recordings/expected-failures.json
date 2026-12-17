@@ -141,26 +141,6 @@
       "group": "cluster-operations"
     }
   ],
-  "cluster-failed-dataset-empties-others": [
-    {
-      "run": "cluster-failed-dataset-empties-others",
-      "who": "default",
-      "key": "query: SELECT count(*) AS n FROM t",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Cannot query t: its partitions have not been discovered yet; retry the query: Cannot query t: its partitions have not been discovered yet; retry the query",
-      "pattern": "Cannot query t: (its partitions have not been discovered yet|no ready executor serves (\\d+|<n>) of its (\\d+|<n>) partitions)",
-      "group": "cluster-operations"
-    },
-    {
-      "run": "cluster-failed-dataset-empties-others",
-      "who": "default",
-      "key": "query: SELECT * FROM t",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Cannot query t: its partitions have not been discovered yet; retry the query: Cannot query t: its partitions have not been discovered yet; retry the query",
-      "pattern": "Cannot query t: (its partitions have not been discovered yet|no ready executor serves (\\d+|<n>) of its (\\d+|<n>) partitions)",
-      "group": "cluster-operations"
-    }
-  ],
   "cluster-http-caching": [
     {
       "run": "cluster-http-caching",

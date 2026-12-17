@@ -39,15 +39,12 @@ datasets:
         id: upsert
 ```
 
-`primary_key` + `on_conflict: upsert` are **required** (except on the
-append-only `arrow` engine): UPDATE events apply as upserts keyed on the
+`primary_key` + `on_conflict: upsert` are **required**: UPDATE events apply as upserts keyed on the
 primary key and DELETE events are routed by it. The connector fails fast at
 startup with an actionable message if either is missing.
 
-All upsert-capable accelerator engines are supported — `cayenne`, `sqlite`,
-and `postgres` — and each persists the binlog resume
-position in its `spice_sys_mysql_binlog` sidecar when file-backed. The
-`arrow` engine works append-only (UPDATEs insert new rows).
+The acceleration engine is Cayenne, the only one since v2.5. When file-backed,
+it persists the binlog resume position in its `spice_sys_mysql_binlog` sidecar.
 
 ## Source prerequisites
 
@@ -89,7 +86,7 @@ GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'replicator'@'%';
 6. **Restart.** On restart with a persisted position, Spice resumes from it
    directly — no snapshot — and marks the dataset ready immediately. Because
    the position lives inside the accelerator itself, data and cursor share
-   one lifecycle: a non-persistent accelerator (`arrow`, `mode: memory`)
+   one lifecycle: a non-persistent acceleration (`mode: memory`)
    boots with no position and naturally re-snapshots — no special
    configuration needed.
 

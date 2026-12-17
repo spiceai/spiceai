@@ -1,0 +1,122 @@
+name: object-native-replica-compaction
+duration: 121s
+description: >
+  Two instances share one local-directory state location and one Postgres
+  source. While A writes orders and compacts it, B serves it as a replica and
+  runs no compaction pass on it: none is refused by the data-write gate and
+  none is logged. After A is killed, B takes the dataset over and compacts it.
+  Regression test for #17059.
+
+sources:
+  src: { kind: postgres, shared: true }
+  state: { kind: files, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-compaction
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+        params:
+          # Compact at the lowest triggers, so each instance's compaction
+          # tick finds passes to run while the writer applies changes.
+          cayenne_compaction_trigger_files: '2'
+          cayenne_compaction_trigger_protected_snapshots: '2'
+          cayenne_compaction_trigger_snapshot_age_ms: '5000'
+          cayenne_bake_deletion_index_trigger: '1'
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_total numeric(15, 2));
+        INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1, 1000) AS i;
+    only: a
+
+  # A starts first and writes the dataset; B serves it as a replica.
+  - start: {}
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: b
+
+  # A applies inserts large enough to land in data files, and updates that
+  # add to the deletion index, so its compaction ticks commit merges and
+  # bakes. B follows each commit.
+  - background:
+      id: churn
+      source-exec: { src: "INSERT INTO orders SELECT 1000000 * (${round} + 1) + i, 'C', i FROM generate_series(1, 50000) AS i; UPDATE orders SET o_total = o_total + 1 WHERE o_id <= 200" }
+      every: 1s
+    only: a
+  - background:
+      id: reads
+      query: SELECT count(*) AS n FROM orders
+      every: 2s
+    only: b
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed }, above: 4, timeout: 120s }
+    only: a
+  # B's compactor wakes three more times while A has passes to run: each wake
+  # takes a compaction slot before it asks the table for a pass, and each step
+  # waits for the count to rise above where it started.
+  - wait-metric: { name: cayenne_compaction_acquire_wait_ms_count, labels: { table: orders }, increases: true, timeout: 60s }
+    only: b
+  - wait-metric: { name: cayenne_compaction_acquire_wait_ms_count, labels: { table: orders }, increases: true, timeout: 60s }
+    only: b
+  - wait-metric: { name: cayenne_compaction_acquire_wait_ms_count, labels: { table: orders }, increases: true, timeout: 60s }
+    only: b
+  - stop-background: { id: reads }
+    only: b
+  - stop-background: { id: churn }
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+  # B ran no compaction pass on the dataset it does not write.
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders }, absent: true, timeout: 5s }
+    only: b
+  - assert-log: { lacks: ["Background compaction failed", "Post-write compaction trigger failed"] }
+    only: b
+
+  # A dies; B takes the dataset over and compacts it as its writer.
+  - kill-spiced: {}
+    only: a
+  - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
+    eventually: 120s
+    only: b
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: bake, outcome: committed }
+      above: 0
+      timeout: 120s
+      drive: { src: "INSERT INTO orders SELECT 900000000 + 100000 * ${round} + i, 'T', i FROM generate_series(1, 50000) AS i; UPDATE orders SET o_total = o_total + 1 WHERE o_id <= 200", every: 2s, rounds: 50 }
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b

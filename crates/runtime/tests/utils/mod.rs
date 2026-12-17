@@ -720,7 +720,7 @@ async fn openai_bearer() -> Result<String, String> {
     }
     let source = SubjectTokenSource::github_actions_from_env(openai_audience())
         .map_err(|e| e.to_string())?;
-    let provider = WorkloadIdentityTokenProvider::try_new(
+    let provider = WorkloadIdentityTokenProvider::shared(
         "the tests' OpenAI availability check",
         source,
         Exchange::openai(
@@ -834,7 +834,7 @@ async fn anthropic_credential_value() -> Result<(String, bool), String> {
         AnthropicCredential::WorkloadIdentity => {
             let source = SubjectTokenSource::github_actions_from_env(ANTHROPIC_AUDIENCE)
                 .map_err(|e| e.to_string())?;
-            let provider = WorkloadIdentityTokenProvider::try_new(
+            let provider = WorkloadIdentityTokenProvider::shared(
                 "the tests' Anthropic availability check",
                 source,
                 Exchange::anthropic(
@@ -1201,4 +1201,20 @@ pub fn require_process_per_test(why: &str) {
          `cargo nextest run -p runtime --test integration <test name>`: plain \
          `cargo test` runs every test in the binary on threads of one process"
     );
+}
+
+/// Whether any `.vortex` file exists under `dir` — the gate a Cayenne test uses to
+/// prove its rows reached a file rather than staying in the metastore's inline tier.
+pub(crate) fn has_vortex_file(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            has_vortex_file(&path)
+        } else {
+            path.extension().is_some_and(|ext| ext == "vortex")
+        }
+    })
 }

@@ -674,7 +674,11 @@ pub use runtime_cluster::{ExecutorRegistry, FederatedPartitionProvider, TablePar
 pub use runtime_cluster::{metrics_collector, pki};
 pub use scheduler_registry::start_scheduler_registry;
 pub use scheduler_registry::{SchedulerPeers, remote_scheduler_addresses};
-pub use servers::{start_executor_flight_server, start_internal_cluster_server};
+#[cfg(test)]
+pub(crate) use servers::serve_publisher;
+pub use servers::{
+    start_executor_flight_server, start_internal_cluster_server, start_internal_publisher_server,
+};
 pub(crate) use service::discover_cayenne_tables;
 pub use service::{ClusterServiceImpl, ExecutorControlStreamRegistry};
 
@@ -1331,13 +1335,16 @@ pub(crate) async fn initialize_cluster_scheduler_future(
 
     if let Some(config) = app.runtime.resolved_scheduler() {
         if rt.partition_store().is_some() {
-            // Validate all accelerated datasets/views have partition keys
-            // for distributed partition assignment.
-            partition::validate_partition_keys(&app).map_err(|e| {
-                crate::Error::FailedToStartClusterScheduler {
-                    source: Box::new(e),
-                }
-            })?;
+            // Only accelerations with `partition_by` are partition-sharded across
+            // executors. Each executor loads an acceleration without it whole, and a
+            // query reads it from one executor, so it is not a startup error.
+            let unpartitioned = partition::unpartitioned_accelerated_components(&app);
+            if !unpartitioned.is_empty() {
+                tracing::info!(
+                    components = ?unpartitioned,
+                    "Accelerated components without `partition_by` are loaded whole by each executor and each query reads them from one executor (not partition-sharded; async queries reject them)"
+                );
+            }
 
             // Seed partition metadata for all accelerated tables. Requires the
             // PartitionService to have been wired onto `DataFusion` during
@@ -2645,6 +2652,15 @@ async fn executor_bind_app(
 
     let grpc_client = ClusterGrpcClientConfig::from_params(&app_def.runtime.params);
     let telemetry = app_def.runtime.telemetry.clone();
+    // The address resolves from this pod's environment, so a scheduler that
+    // started cleanly does not prove it.
+    if let Some(exporter) = &telemetry.otel_exporter {
+        crate::otel_push_exporter::validate_exporter(exporter).map_err(|message| {
+            FailedToStartClusterExecutor {
+                source: message.into(),
+            }
+        })?;
+    }
     rt.df.set_runtime_state_location(
         app_def
             .runtime

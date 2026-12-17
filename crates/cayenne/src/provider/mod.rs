@@ -87,11 +87,16 @@ pub mod deletion_index;
 pub(crate) mod deletion_strategy;
 pub(crate) mod deletion_yield;
 pub mod delta_encoding;
+mod exact_decimal_cast;
 pub(crate) mod fadvise_tier;
+pub(crate) mod file_aggregate_cache;
+pub(crate) mod file_aggregate_exec;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
+pub(crate) mod hand_over;
+pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod lookup_index;
@@ -107,12 +112,15 @@ pub(crate) mod on_conflict;
 pub mod orphan_sweep;
 pub(crate) mod overwrite;
 pub(crate) mod overwrite_postpass;
+pub mod partition_key;
 pub mod partitioned_wal;
 pub(crate) mod pk_deletion_mode;
 pub(crate) mod pk_index;
 pub(crate) mod pk_keyset_budget;
 pub(crate) mod pk_validation;
+pub(crate) mod predicate_cache;
 pub(crate) mod predicate_stats;
+pub mod prepared_append;
 pub(crate) mod protected_merge_claims;
 pub(crate) mod query_admission;
 pub(crate) mod retention;
@@ -122,11 +130,15 @@ pub(crate) mod scan_file_statistics;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
+pub(crate) mod sorted_runs;
+pub(crate) mod staged_files;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
 pub(crate) mod streaming;
 pub(crate) mod structural_version;
+pub(crate) mod sweep_follow_up;
 pub(crate) mod table;
+pub(crate) mod time_slice;
 pub(crate) mod transaction;
 pub(crate) mod tuning;
 #[cfg(test)]
@@ -150,6 +162,8 @@ pub use compaction::{
     set_compaction_runtime_env, set_compaction_runtime_handle,
 };
 pub use context::CayenneContext;
+pub use hand_over::WritePermit;
+pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
     clear_global_mem_tier_pool_account, global_mem_tier_pool_account_bytes, global_mem_tier_total,
@@ -172,6 +186,10 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::{
+    StagedBatch, StagedBatchId, StagedCommit, StagedFile,
+    check_test_settings as check_staged_test_settings,
+};
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
@@ -249,6 +267,23 @@ pub enum Error {
     #[snafu(display("Invalid configuration for table '{table}': {message}"))]
     InvalidConfiguration { table: String, message: String },
 
+    /// A table is opened with a partition key other than the one it records.
+    /// The accelerator words it for the dataset; this text names the table.
+    #[snafu(display(
+        "Failed to open table '{table}': its files are partitioned by [{}], but it is configured to partition by [{}]. A table's partition key cannot change in place, so the table must be rebuilt with the new key",
+        stored.join(", "),
+        configured.join(", ")
+    ))]
+    PartitionKeyChanged {
+        table: String,
+        /// The key the table records, as `partition_by` entries
+        /// ([`crate::metadata::partition_by_entry`]); empty when it has none.
+        stored: Vec<String>,
+        /// The key it was opened with, as `partition_by` entries; empty when it
+        /// has none.
+        configured: Vec<String>,
+    },
+
     /// A `mode: memory` (in-RAM) table reached its configured memory limit. Memory
     /// mode never spills to disk, so the write is rejected rather than silently
     /// dropped or grown unbounded.
@@ -316,6 +351,70 @@ pub enum Error {
     /// what each refuses until Spice learns the outcome, and the cause.
     #[snafu(display("{message}"))]
     TransactionOutcomeUnknown { message: String },
+
+    /// A table whose appends cannot be staged on one instance and committed
+    /// by its publisher.
+    #[snafu(display(
+        "Failed to stage an append for dataset '{table}': {reason}, so its appends commit where they are written"
+    ))]
+    StagedAppendUnsupported { table: String, reason: &'static str },
+
+    /// A staged batch that is incomplete or does not match its declaration;
+    /// none of its rows were added.
+    #[snafu(display(
+        "Failed to commit {rows} staged row(s) to dataset '{table}', so none of them were added: {reason}. Write the rows again"
+    ))]
+    StagedBatchRefused {
+        table: String,
+        rows: u64,
+        reason: String,
+    },
+
+    /// A staged batch that does not fit the dataset as it is now, which
+    /// changed after the batch was staged; none of its rows were added, and
+    /// staged again from its rows it may commit.
+    #[snafu(display(
+        "Failed to commit {rows} staged row(s) to dataset '{table}', so none of them were added: {reason}, which changed after they were staged. Write the rows again"
+    ))]
+    StagedBatchConflict {
+        table: String,
+        rows: u64,
+        reason: String,
+    },
+
+    /// Bytes that are not a staged batch this build can read.
+    #[snafu(display(
+        "Failed to read a staged batch sent by another instance: {reason}. Write the rows again"
+    ))]
+    StagedBatchUndecodable { reason: String },
+
+    /// A staged batch whose slice has not committed the batch before it; none
+    /// of its rows were added.
+    #[snafu(display(
+        "Failed to commit batch {number} of staged slice '{slice}' to dataset '{table}': the slice has committed through batch {position}, and its batches commit in order. Send the slice's batches again from the first not acknowledged"
+    ))]
+    StagedBatchOutOfOrder {
+        table: String,
+        slice: String,
+        number: u64,
+        position: u64,
+    },
+
+    /// A staged batch sent to an instance whose table does not write the
+    /// dataset (it is a replica, or another instance took writing over since
+    /// the table opened); nothing was committed or checked.
+    #[snafu(display(
+        "Failed to commit a staged batch to dataset '{table}': this instance does not write it, so the batch was not committed. Send it to the instance that writes the dataset"
+    ))]
+    StagedBatchNotPublisher { table: String },
+
+    /// The commit of a staged batch stopped before its outcome was known (its
+    /// task panicked); the batch may or may not have committed, and sending it
+    /// again resolves which.
+    #[snafu(display(
+        "Failed to learn whether a staged batch committed to dataset '{table}': its commit stopped before its outcome was known. Send the batch again"
+    ))]
+    StagedCommitStopped { table: String },
 
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]

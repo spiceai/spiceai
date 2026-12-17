@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::accelerated::partition_scope::{PartitionScope, scope_changes};
 use crate::accelerated::refresh::{self, RefreshOverrides};
 use crate::accelerated::refresh_completion::{RefreshCompletionOutcome, RefreshCompletionWaiter};
+use crate::accelerated::refresh_task::SourceSchemaEvolution;
 use crate::accelerated::refresh_task::changes::{CdcSchemaEvolution, install_cdc_schema_evolution};
 use crate::accelerated::refresh_task::probe_acceleration_contents;
 use crate::accelerated::snapshots::{SnapshotRefreshState, reload_on_snapshot_notifications};
@@ -47,6 +48,7 @@ use crate::dataaccelerator::{AcceleratorEngineRegistry, get_acceleration_layout}
 use crate::dataconnector::deferred::DeferredConnector;
 use crate::dataconnector::localpod::LOCALPOD_DATACONNECTOR;
 use crate::dataconnector::parameters::RuntimeConnectorContext;
+use crate::dataconnector::refresh_source::ConnectorRefreshSource;
 use crate::dataconnector::sink::SINK_DATACONNECTOR;
 use crate::dataconnector::sink::SinkConnector;
 use crate::dataconnector::{DataConnector, DataConnectorError};
@@ -529,7 +531,7 @@ pub enum Error {
 
     #[snafu(display(
         "Acceleration mode `append` requires `time_column` parameter for source {}. Configure `time_column` parameter and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#time_column",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     AppendRequiresTimeColumn { from: String },
 
@@ -848,43 +850,70 @@ async fn read_one_row(
 /// type, or let the optimizer fold `IS NULL` on a column that became nullable
 /// to `false`. Every lookup in the plans cache checks a hit with this.
 pub(crate) fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
+    plan_matches_current_scans(plan, None)
+}
+
+pub(super) fn plan_matches_current_scans(
+    plan: &LogicalPlan,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> bool {
+    check_scanned_schemas(plan, engine).is_ok()
+}
+
+pub(super) fn check_scanned_schemas(
+    plan: &LogicalPlan,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> datafusion::error::Result<()> {
     use datafusion::common::tree_node::TreeNodeRecursion;
-    let mut matches = true;
-    let _ = plan.apply_with_subqueries(|node| {
+    plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
-            let current = scan.source.schema();
-            let planned = scan.projected_schema.fields();
-            let same =
-                match &scan.projection {
-                    Some(indices) => {
-                        indices.len() == planned.len()
-                            && indices.iter().zip(planned.iter()).all(|(&index, planned)| {
-                                current.fields().get(index).is_some_and(|field| {
-                                    field.name() == planned.name()
-                                        && field.data_type() == planned.data_type()
-                                        && field.is_nullable() == planned.is_nullable()
-                                })
-                            })
-                    }
-                    None => {
-                        current.fields().len() == planned.len()
-                            && current.fields().iter().zip(planned.iter()).all(
-                                |(field, planned)| {
-                                    field.name() == planned.name()
-                                        && field.data_type() == planned.data_type()
-                                        && field.is_nullable() == planned.is_nullable()
-                                },
-                            )
-                    }
-                };
-            if !same {
-                matches = false;
-                return Ok(TreeNodeRecursion::Stop);
+            let mut matches = scan_matches_schema(scan, &scan.source.schema());
+            if matches
+                && let Some(engine) = engine
+                && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+                && let Some(raw) = query::direct_scan_origin(&provider)
+                && !Arc::ptr_eq(raw, &provider)
+                && engine.supports_scan_replanning(raw.as_ref())
+            {
+                // An outer layer can advertise a schema that still matches after its storage widens.
+                matches = scan_matches_schema(scan, &raw.schema());
+            }
+            if !matches {
+                return Err(DataFusionError::Plan(format!("Table '{}' changed schema while planning the query, so no result rows were returned.", scan.table_name)));
             }
         }
         Ok(TreeNodeRecursion::Continue)
-    });
-    matches
+    })?;
+    Ok(())
+}
+
+fn scan_matches_schema(
+    scan: &datafusion::logical_expr::logical_plan::TableScan,
+    current: &arrow_schema::Schema,
+) -> bool {
+    let planned = scan.projected_schema.fields();
+    let same = |a: &arrow_schema::FieldRef, b: &arrow_schema::FieldRef| {
+        a.name() == b.name() && a.data_type() == b.data_type() && a.is_nullable() == b.is_nullable()
+    };
+    match &scan.projection {
+        Some(indices) => {
+            indices.len() == planned.len()
+                && indices.iter().zip(planned.iter()).all(|(&i, field)| {
+                    current
+                        .fields()
+                        .get(i)
+                        .is_some_and(|live| same(live, field))
+                })
+        }
+        None => {
+            current.fields().len() == planned.len()
+                && current
+                    .fields()
+                    .iter()
+                    .zip(planned.iter())
+                    .all(|(live, bound)| same(live, bound))
+        }
+    }
 }
 
 fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
@@ -1352,6 +1381,42 @@ fn initialization_error(error: DataFusionError, dataset_name: String) -> Error {
     }
 }
 
+/// Whether a full refresh of `dataset` takes a source schema change that its
+/// `on_schema_change` policy evolves in place, as registration does, rather than only at
+/// a restart. A full refresh re-reads every row, but only a Cayenne table in a file mode
+/// widens in place while it serves. A dataset whose queries write to its source or read
+/// it when the acceleration has no rows, or whose source carries search indexes or
+/// embeddings, also reads its source outside refreshes, through the provider built at
+/// registration, so it keeps that schema until a restart. So does a dataset in a cluster
+/// (`in_cluster`): its executors refresh it, but its scheduler plans queries with the
+/// schema it registered.
+fn full_refresh_takes_source_schema_changes(
+    dataset: &Dataset,
+    acceleration: &Acceleration,
+    refresh_mode: RefreshMode,
+    in_cluster: bool,
+) -> bool {
+    refresh_mode == RefreshMode::Full
+        && !in_cluster
+        && matches!(
+            dataset.on_schema_change,
+            OnSchemaChange::AppendNewColumns
+                | OnSchemaChange::SyncAllColumns
+                | OnSchemaChange::DropAndRecreate
+        )
+        && engine_supports_in_place_evolution(acceleration.engine)
+        && dataset.is_file_accelerated()
+        && !dataset.access().allows_write()
+        && !matches!(acceleration.on_zero_results, ZeroResultsAction::UseSource)
+        && !dataset.has_embeddings()
+        && !dataset.has_full_text_column()
+        && dataset.fts_engine().is_none()
+        && !dataset
+            .vectors
+            .as_ref()
+            .is_some_and(|vectors| vectors.enabled)
+}
+
 /// A drain that never succeeds, for a failed build whose producers nothing stopped.
 fn unproven_cleanup() -> runtime_acceleration::change_sink::Publication {
     let (_, receiver) =
@@ -1656,6 +1721,11 @@ pub struct DataFusion {
     /// to them at write time, so the tables need not exist yet. Absent when
     /// unconfigured.
     pub(crate) drasi_forwarders: OnceLock<Arc<crate::drasi::internal::InternalForwarders>>,
+    /// One permit per commit of a staged batch this instance keeps for its
+    /// query runtime, waiting or running, whoever sent the batch: another
+    /// instance through `PublisherService` or this instance itself (see
+    /// [`crate::staged_ingest`]).
+    pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
 
     /// Signalled after each completed streaming write; the cluster executor
     /// statistics reporter listens so scheduler-side stats (and the COUNT(*)
@@ -1686,7 +1756,7 @@ pub struct DataFusion {
     pub(crate) task_history_captured_output: bool,
     // Dedicated runtime for CPU-bound DataFusion queries
     cpu_runtime: OnceLock<ManagedTokioRuntime>,
-    // Small runtime for queries that read a bounded set of rows by primary key
+    // Dedicated runtime for queries that read a bounded set of rows by primary key
     // (`point_lookup::is_bounded_key_lookup`), so a lookup does not queue behind
     // analytical work on `cpu_runtime`.
     interactive_runtime: OnceLock<ManagedTokioRuntime>,
@@ -3514,6 +3584,7 @@ impl DataFusion {
                 update_type,
                 update_schema,
                 update_data,
+                true,
             )
             .await;
         }
@@ -3524,6 +3595,10 @@ impl DataFusion {
     /// The work every committed `write_data` call is followed by: forwarding to
     /// Drasi, invalidating cached query state, marking the dataset ready, and
     /// broadcasting the rows to subscribers.
+    ///
+    /// `invalidate_cache` is false only for a member of a shared write whose
+    /// dataset name an earlier member already invalidated after that write: the
+    /// one invalidation follows every member's rows.
     async fn after_write(
         &self,
         table_reference: &TableReference,
@@ -3531,6 +3606,7 @@ impl DataFusion {
         update_type: UpdateType,
         update_schema: SchemaRef,
         update_data: Arc<Vec<RecordBatch>>,
+        invalidate_cache: bool,
     ) {
         // Queue the committed write for Drasi, when `runtime.drasi` names this
         // table. After the write, so Drasi only sees rows the runtime kept; and
@@ -3554,10 +3630,11 @@ impl DataFusion {
         // - plans cache may hold stale `Arc<dyn TableProvider>` references
         //   whose in-memory state (e.g. Cayenne protected snapshots / deletion
         //   caches) no longer reflects the latest write.
-        if let Err(e) = self
-            .caching()
-            .invalidate_for_table(table_reference.clone())
-            .await
+        if invalidate_cache
+            && let Err(e) = self
+                .caching()
+                .invalidate_for_table(table_reference.clone())
+                .await
         {
             tracing::warn!(
                 "Failed to invalidate caches for table {table_reference} after write: {e}"
@@ -3622,10 +3699,17 @@ impl DataFusion {
         };
 
         // The turn is taken at once only when it is free and no append is
-        // queued. An append that finds it free with appends queued goes behind
-        // them, and writes them before its own, so it never overtakes an earlier
-        // append of the same key.
-        let mut turn = match queue.try_take_turn() {
+        // queued; the append then writes alone.
+        //
+        // Any other append takes its place in the queue at once, as it found the
+        // turn, and is measured there, off the async workers and holding no
+        // turn: no group forms past an append still being measured, and a turn
+        // that finds one at the head waits for it. So appends are written, and
+        // their updates published, in the order they found the turn, however
+        // long each takes to measure. An append too large to share a write, or
+        // with rows the accelerator refuses, is written in a group of its own,
+        // in its place.
+        let turn = match queue.try_take_turn() {
             Some(append_coalescer::FreeTurn::Idle(turn)) => {
                 let result = self
                     .insert_alone(table_provider, schema, data, overwrite)
@@ -3639,19 +3723,18 @@ impl DataFusion {
             Some(append_coalescer::FreeTurn::Behind(turn)) => Some(turn),
             None => None,
         };
-
-        // An append too large to share a write, or with rows the accelerator
-        // refuses, is still queued, in a group of its own, so that it too keeps
-        // its place behind earlier appends.
-        let keys = append_coalescer::row_keys(&grouping, schema, data);
-        let mut queued = queue.enqueue(
+        let mut queued = queue.reserve(
             table_reference.clone(),
             Arc::clone(table_provider),
             Arc::clone(schema),
             Arc::clone(data),
-            keys,
             rebind_guard,
         );
+        // The appends ahead are written while this one is measured.
+        drop(turn);
+        let measured = measure_append(grouping, write_schema_of(table_provider), data).await;
+        queue.fill(&queued, measured);
+        let mut turn = None;
         loop {
             let woken = if let Some(turn) = turn.take() {
                 Woken::Turn(turn)
@@ -3668,13 +3751,25 @@ impl DataFusion {
                     return member_result(table_reference, outcome).map(|()| Written::InGroup);
                 }
                 Woken::Claimed => break,
-                Woken::Turn(turn) => {
+                Woken::Turn(held) => {
+                    // Registered before the claim, so a measurement that lands
+                    // between the two still wakes this turn.
+                    let changed = queue.changed();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
                     // Claiming the group and spawning its write happen with no
                     // `.await` between them, so a cancelled caller cannot leave
                     // claimed rows unwritten.
                     match queue.claim(&queued) {
                         Some(group) => {
-                            self.spawn_group_insert(Arc::clone(&queue), group, turn);
+                            self.spawn_group_insert(Arc::clone(&queue), group, held);
+                        }
+                        // The append at the head is still being measured, and
+                        // nothing may be written before it: hold the turn until
+                        // it is measured or withdrawn, then claim again.
+                        None if queue.is_queued(&queued) => {
+                            changed.await;
+                            turn = Some(held);
                         }
                         // Another append's group holds these rows; its outcome
                         // follows. Hand the turn to the next group.
@@ -3698,7 +3793,6 @@ impl DataFusion {
         insert_batches(
             Arc::clone(table_provider),
             self.ctx.state(),
-            self.ctx.task_ctx(),
             Arc::clone(schema),
             data.as_ref().clone(),
             overwrite,
@@ -3728,7 +3822,6 @@ impl DataFusion {
         turn: tokio::sync::OwnedMutexGuard<()>,
     ) {
         let state = self.ctx.state();
-        let task_ctx = self.ctx.task_ctx();
         let datafusion = self.datafusion_ref.get().cloned();
         let append_coalescer::AppendGroup {
             provider,
@@ -3744,7 +3837,6 @@ impl DataFusion {
             let result = insert_batches(
                 Arc::clone(&provider),
                 state,
-                task_ctx,
                 Arc::clone(&schema),
                 batches,
                 InsertOp::Append,
@@ -3756,7 +3848,14 @@ impl DataFusion {
             if result.is_ok()
                 && let Some(datafusion) = datafusion.as_ref().and_then(Weak::upgrade)
             {
+                // One cache invalidation per name the members wrote to, after the
+                // write that stored all their rows.
+                let mut invalidated: Vec<TableReference> = Vec::with_capacity(1);
                 for member in members {
+                    let invalidate_cache = !invalidated.contains(&member.table_reference);
+                    if invalidate_cache {
+                        invalidated.push(member.table_reference.clone());
+                    }
                     datafusion
                         .after_write(
                             &member.table_reference,
@@ -3764,6 +3863,7 @@ impl DataFusion {
                             UpdateType::Append,
                             Arc::clone(&schema),
                             member.data,
+                            invalidate_cache,
                         )
                         .await;
                 }
@@ -3823,14 +3923,15 @@ impl DataFusion {
     pub async fn hold_accelerator_write_lock(
         &self,
         table_reference: &TableReference,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         let table_provider = self.get_table_provider(table_reference).await.ok()?;
         let lock = accelerated_table_of(&table_provider, AcceleratedTable::accelerator_write_lock)?;
         Some(lock.lock_owned().await)
     }
 
-    /// How many appends to `table_reference` wait to be written together, and
-    /// how many groups and appends have been written together so far.
+    /// How many appends to `table_reference` wait, measured, to be written
+    /// together, and how many groups and appends have been written together so
+    /// far.
     /// `#[doc(hidden)]` for integration tests; not a stable API.
     #[doc(hidden)]
     #[must_use]
@@ -4136,9 +4237,12 @@ impl DataFusion {
                 // replaced: left in place, a full refresh finds the checkpoint and skips the
                 // initial load, and a CDC source resumes past every row the table lost. A
                 // snapshot it bootstrapped from carries its own state, so that is kept.
+                // A recreate that waits until this instance writes the dataset kept
+                // the table, and the state describing it is cleared when it drops.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
+                    && !accelerator.recreate_awaits_writer(dataset.as_ref())
                 {
                     clear_recreated_acceleration_state(dataset.as_ref(), registry)
                         .await
@@ -4868,7 +4972,8 @@ impl DataFusion {
         };
 
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
-        let accelerator_write_mutex: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock> =
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
         let mut accelerated_table_builder = AcceleratedTable::builder(
             Arc::clone(&self.runtime_status),
@@ -4887,8 +4992,17 @@ impl DataFusion {
             &acceleration_settings,
             &source_table_provider,
             &accelerated_table_provider,
+            &self.ctx,
         ) {
             accelerated_table_builder.groups_appends_by(grouping);
+        }
+        // A file-backed, unpartitioned Cayenne table orders concurrent writes
+        // under its own write lock and commits them together.
+        if acceleration_settings.engine == Engine::Cayenne
+            && !matches!(acceleration_settings.mode, Mode::Memory)
+            && acceleration_settings.partition_by.is_empty()
+        {
+            accelerated_table_builder.orders_concurrent_direct_writes();
         }
         accelerated_table_builder.data_update_publisher(Some(
             crate::dataupdate::DataUpdatePublisher::new(
@@ -4906,6 +5020,20 @@ impl DataFusion {
             // Hide the storage-only namespace column from query planning. Users
             // see the same columns they would have seen pre-isolation.
             accelerated_table_builder.user_facing_schema(Arc::clone(&refresh_schema));
+        }
+        if full_refresh_takes_source_schema_changes(
+            dataset,
+            &acceleration_settings,
+            refresh_mode,
+            self.cluster_config.effective_role().is_some(),
+        ) {
+            let dataset_arc = Arc::new(dataset.clone());
+            accelerated_table_builder.source_schema_evolution(SourceSchemaEvolution::new(
+                ConnectorRefreshSource::new_arc(Arc::clone(&source), Arc::clone(&dataset_arc)),
+                Arc::new(dataset.spec.clone()),
+                dataset_arc,
+                constraint_columns.clone(),
+            ));
         }
 
         let retention_builder = Retention::builder(dataset.name.to_string())
@@ -5204,17 +5332,24 @@ impl DataFusion {
         // write this one: then this instance serves its queries, runs no refresh
         // and consumes no change stream, and the dataset reloads when that
         // changes (see `watch_writer_role`).
-        let writer_role = match self
+        let (writer_role, recreate_awaits_writer) = match self
             .accelerator_engine_registry
             .get_accelerator_engine(acceleration_settings.engine)
             .await
         {
-            Some(engine) => engine.writer_role(dataset).await,
-            None => None,
+            Some(engine) => (
+                engine.writer_role(dataset).await,
+                engine.recreate_awaits_writer(dataset),
+            ),
+            None => (None, false),
         };
+        // A `mode: file_create` that waited for this instance to write the
+        // dataset has not dropped the acceleration yet: the table serves the
+        // committed state as a replica even if writing began since, and the
+        // change of writer reloads it through the drop.
         let replica = writer_role
             .as_ref()
-            .is_some_and(|role| !*role.writes.borrow());
+            .is_some_and(|role| !*role.writes.borrow() || recreate_awaits_writer);
         if let Some(role) = &writer_role {
             self.runtime_status()
                 .set_dataset_writer(&dataset.name, role.writer.clone());
@@ -5222,7 +5357,10 @@ impl DataFusion {
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
-                runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
+                runtime_table::accelerated::SharedAcceleration::Replica {
+                    initial_load,
+                    writer: role.writer.clone(),
+                }
             } else {
                 let reloads = self.writer_role_changes.clone();
                 let name = dataset.name.clone();
@@ -5451,6 +5589,21 @@ impl DataFusion {
     pub(crate) fn set_runtime_state_location(&self, location: Option<String>) {
         self.snapshot_notifications
             .set_runtime_state_location(location);
+    }
+
+    /// Whether `acceleration` is one the cluster's executors serve whole, so this
+    /// scheduler marks it ready once it is registered.
+    ///
+    /// An enabled acceleration without `partition_by` is not partition-sharded: each
+    /// executor loads all of it and a query reads it from one executor. The scheduler
+    /// loads none of it and no partition acks arrive for it (those come only for
+    /// partitions), so without this it would stay `Refreshing` and `/v1/ready` would
+    /// never answer ready.
+    fn executors_serve_unpartitioned(&self, acceleration: Option<&Acceleration>) -> bool {
+        matches!(
+            self.cluster_config.effective_role(),
+            Some(crate::config::ClusterRole::Scheduler)
+        ) && acceleration.is_some_and(|acc| acc.enabled && acc.partition_by.is_empty())
     }
 
     /// The queue consumers shared by local snapshot bootstrap and refresh.
@@ -6678,7 +6831,7 @@ impl DataFusion {
             writers.insert(dataset.name.clone());
         }
         accelerated_tables.insert(dataset.name.clone());
-        if caching_ready {
+        if caching_ready || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
             self.runtime_status
                 .update_dataset(&dataset.name, status::ComponentStatus::Ready);
         }
@@ -7580,6 +7733,7 @@ impl DataFusion {
                 view.ready_state,
                 ReadyState::OnRegistration | ReadyState::OnSchemaResolved
             )
+            || self.executors_serve_unpartitioned(Some(acceleration))
         {
             self.runtime_status
                 .update_view(&view.name, status::ComponentStatus::Ready);
@@ -8002,7 +8156,13 @@ impl runtime_cluster::context::PartitionDiscoverer for DataFusion {
     {
         crate::cluster::partition::discovery::query_source_partitions(table, partition_by, self)
             .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .map_err(|e| match e {
+                // Passed on as itself, so the scheduler can tell it apart.
+                crate::cluster::partition::Error::DatasetNotLoaded { source } => {
+                    Box::new(source) as Box<dyn std::error::Error + Send + Sync>
+                }
+                e => Box::new(e) as Box<dyn std::error::Error + Send + Sync>,
+            })
     }
 }
 
@@ -8293,16 +8453,31 @@ fn partition_expr_from_table_provider(table_provider: &Arc<dyn TableProvider>) -
     None
 }
 
-/// Insert `batches` into `provider` as one statement.
+/// Insert `batches` into `provider` as one statement, and one write: the rows
+/// are all in hand, and their callers are told one outcome for all of them, so
+/// the table commits them whole or not at all ([`datafusion_dml::InsertAsOneWrite`]).
+/// The insert states the size of those rows too
+/// ([`datafusion_dml::InsertSizeBytes`]), for a table that writes them as data
+/// files.
 async fn insert_batches(
     provider: Arc<dyn TableProvider>,
-    state: SessionState,
-    task_ctx: Arc<TaskContext>,
+    mut state: SessionState,
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
     overwrite: InsertOp,
 ) -> std::result::Result<(), append_coalescer::InsertFailure> {
     use append_coalescer::{InsertFailure, InsertStage};
+    state
+        .config_mut()
+        .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+    // The rows are all in hand, so their size is known before the table reads
+    // the first of them.
+    state
+        .config_mut()
+        .set_extension(Arc::new(datafusion_dml::InsertSizeBytes(
+            arrow_tools::batch_bytes::RetainedBytes::of(&batches),
+        )));
+    let task_ctx = Arc::new(TaskContext::from(&state));
     let insert_stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             schema,
@@ -8321,6 +8496,73 @@ async fn insert_batches(
         .await
         .map_err(|error| InsertFailure::new(InsertStage::Execute, find_datafusion_root(error)))?;
     Ok(())
+}
+
+/// The schema an append to `provider` is converted to when it is written: the
+/// stored schema of the engine table beneath it, which the provider registered
+/// for the dataset may advertise otherwise (with view types for strings, for
+/// one), or the provider's own when there is no engine table. Read when the
+/// append is measured, so an in-place schema change is seen.
+fn write_schema_of(provider: &Arc<dyn TableProvider>) -> SchemaRef {
+    accelerated_table_of(provider, |accelerated| {
+        data_accelerator_api::hooks::find_engine_store(
+            accelerated.get_accelerator_ref().as_ref(),
+            spice_table::LayerWalk::Write,
+        )
+        .map(|store| store.table_schema())
+    })
+    .flatten()
+    .unwrap_or_else(|| provider.schema())
+}
+
+/// The keys an append joins a group by and its size as written
+/// ([`append_coalescer::measure_append`]), computed on the CPU pool: evaluating
+/// a partition key such as `date_trunc` over an append's rows, converting its
+/// columns, or counting the views it nests can hold a thread for milliseconds,
+/// which would stall every task on an async worker. The job holds the rows only
+/// weakly, so an append cancelled while its job waits for a thread keeps none
+/// of them alive, and its job does no work. An append whose keys could not be
+/// computed is written alone, with every check the write makes, and counted
+/// larger than any group, which it never joins.
+async fn measure_append(
+    grouping: Arc<AppendGrouping>,
+    table: SchemaRef,
+    data: &Arc<Vec<RecordBatch>>,
+) -> append_coalescer::MeasuredAppend {
+    measure_append_with(grouping, table, data, rayon::spawn).await
+}
+
+/// [`measure_append`], running its job with `spawn`.
+async fn measure_append_with(
+    grouping: Arc<AppendGrouping>,
+    table: SchemaRef,
+    data: &Arc<Vec<RecordBatch>>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+) -> append_coalescer::MeasuredAppend {
+    let rows = Arc::downgrade(data);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    spawn(Box::new(move || {
+        if send.is_closed() {
+            return;
+        }
+        let Some(data) = rows.upgrade() else {
+            return;
+        };
+        let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            append_coalescer::measure_append(&grouping, &table, &data)
+        }));
+        drop(data);
+        // The receiver is gone only when the append was cancelled; nothing
+        // waits for its keys.
+        let _ = send.send(measured);
+    }));
+    match receive.await {
+        Ok(Ok(measured)) => measured,
+        Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
+            keys: append_coalescer::RowKeys::Alone,
+            bytes: usize::MAX,
+        },
+    }
 }
 
 /// The error `write_data` returns for an insert into `table_reference` that failed.
@@ -8436,10 +8678,22 @@ fn accelerated_table_of<T>(
 /// How concurrent appends to a dataset may be written together, or `None` when
 /// its appends must each be written alone (see [`append_coalescer`]).
 ///
-/// Only an unpartitioned, file-backed Cayenne acceleration: it keeps the last
+/// Only a file-backed Cayenne acceleration that is one table: it keeps the last
 /// arrival of a key within one append as across appends, and counts the copies an
 /// append repeats itself as superseded, so a group whose members share no key
-/// stores and counts what the members would one after another.
+/// stores and counts what the members would one after another. A `partition_by`
+/// dataset is one table when its files each hold one key and record it: a write
+/// splits its rows by key into files it commits together, so a group is one
+/// write like any other. Such a table is the engine table its write path
+/// reaches through the layers registration wraps it in. A dataset whose keys
+/// are child tables is not: an append is split by key into writes of separate
+/// tables, so each append is written alone. A partitioned group computes its
+/// partition key for every row of an append before the append joins, so the
+/// key's expressions keep an append whose rows they fail on out of groups, as
+/// `non_null` keeps out an append with a null the table refuses. Only a key
+/// cheap and bounded to compute there is
+/// ([`append_coalescer::partition_key_is_bounded`]); a dataset partitioned by
+/// any other expression writes each append alone.
 ///
 /// The key is the one the table resolves: the primary key the opened
 /// acceleration reports, which is its stored one even when it kept that through a
@@ -8449,17 +8703,47 @@ fn accelerated_table_of<T>(
 /// let a key two members share into the superseded count; the rows stored are the
 /// same. A null, though, fails the whole write, so every column any of these keys
 /// names keeps an append with a null in it out of groups.
+///
+/// The accelerator converts every batch it is given to its schema, so an append
+/// is checked against that schema, read when the append is queued, before it
+/// joins a group: one with a value the table refuses is written alone, and the
+/// keys of the others are read from the rows they write.
 fn append_grouping(
     acceleration: &Acceleration,
     source: &FederatedTable,
     accelerator: &Arc<dyn TableProvider>,
+    ctx: &SessionContext,
 ) -> Option<AppendGrouping> {
-    if acceleration.engine != Engine::Cayenne
-        || matches!(acceleration.mode, Mode::Memory)
-        || !acceleration.partition_by.is_empty()
-    {
+    if acceleration.engine != Engine::Cayenne || matches!(acceleration.mode, Mode::Memory) {
         return None;
     }
+    let partition_key: Vec<datafusion::logical_expr::Expr> = if acceleration.partition_by.is_empty()
+    {
+        Vec::new()
+    } else {
+        data_accelerator_api::hooks::find_engine_store(
+            accelerator.as_ref(),
+            spice_table::LayerWalk::Write,
+        )?;
+        let schema = datafusion::common::DFSchema::try_from(accelerator.schema()).ok()?;
+        let partition_key: Vec<datafusion::logical_expr::Expr> =
+            runtime_table_partition::expression::partition_by_expressions(
+                &acceleration.partition_by,
+                ctx,
+                &schema,
+            )
+            .ok()?
+            .into_iter()
+            .map(|partition| partition.expression)
+            .collect();
+        if !partition_key
+            .iter()
+            .all(|expr| append_coalescer::partition_key_is_bounded(expr, &schema))
+        {
+            return None;
+        }
+        partition_key
+    };
     let stored: Vec<String> = accelerator
         .constraints()
         .map(|constraints| {
@@ -8496,6 +8780,7 @@ fn append_grouping(
     Some(AppendGrouping {
         key: key.into(),
         non_null: non_null.into(),
+        partition_key: partition_key.into(),
     })
 }
 
@@ -9157,6 +9442,46 @@ mod tests {
     use crate::builder::RuntimeBuilder;
 
     use super::*;
+
+    /// An append cancelled while the job measuring it waits for a CPU thread
+    /// keeps none of its rows alive: the job holds them only weakly, and does
+    /// no work once it runs.
+    #[test]
+    fn a_cancelled_append_leaves_no_rows_with_its_waiting_job() {
+        let jobs = parking_lot::Mutex::new(Vec::<Box<dyn FnOnce() + Send>>::new());
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let data = Arc::new(vec![
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+            )
+            .expect("batch"),
+        ]);
+        let rows = Arc::downgrade(&data);
+        let grouping = Arc::new(AppendGrouping {
+            key: Arc::from([]),
+            non_null: Arc::from([]),
+            partition_key: Arc::from([]),
+        });
+        let mut measuring = Box::pin(measure_append_with(grouping, schema, &data, |job| {
+            jobs.lock().push(job);
+        }));
+        assert!(
+            futures::FutureExt::now_or_never(&mut measuring).is_none(),
+            "premise: the append waits for its job"
+        );
+        drop(measuring);
+        drop(data);
+        assert!(
+            rows.upgrade().is_none(),
+            "the cancelled append's rows are freed while its job waits"
+        );
+        let jobs = jobs.into_inner();
+        assert_eq!(jobs.len(), 1, "premise: the append queued one job");
+        for job in jobs {
+            job();
+        }
+    }
 
     /// The dataset's source is named without the credentials its URL carries.
     #[test]

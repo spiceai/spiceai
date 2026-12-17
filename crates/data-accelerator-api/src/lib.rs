@@ -69,10 +69,12 @@ pub mod planning;
 pub mod store;
 pub use catalog::MetadataSchema;
 pub use planning::{
-    CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
-    TableProviderPredicate,
+    AccelerationRead, AccelerationReadLookup, CayenneOptimizerRules, EnginePhysicalCodec,
+    LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
-pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
+pub use store::{
+    AcceleratedStore, EngineTransaction, PublishOutcome, StagedAppend, TransactionCommitError,
+};
 
 pub mod keep_first;
 pub mod pk_write_guard;
@@ -601,27 +603,36 @@ pub struct DrainOutcome {
     pub remaining: usize,
 }
 
+/// The runtime settings an engine reads while the runtime is built.
+#[derive(Clone, Copy)]
+pub struct EngineConfig<'a> {
+    pub runtime_params: &'a HashMap<String, String>,
+    pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
+    pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+}
+
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Whether this exact provider is native storage whose read-only physical
+    /// scan preparation can be repeated before execution. The caller must also
+    /// establish that the whole plan consists of one such scan and pure operations.
+    fn supports_scan_replanning(&self, provider: &dyn TableProvider) -> bool;
+
     // Lifecycle. The engine's maintenance, budgets and metastore settings are
     // process-global: each call below applies to every engine table in the
     // process, whichever runtime makes it.
 
-    /// Applies the engine's `runtime.params` settings (for Cayenne, the
-    /// metastore tunables). Called while the runtime is built; a parameter
-    /// left unset keeps the engine's default.
-    fn configure(&self, runtime_params: &HashMap<String, String>);
+    /// Applies the engine's runtime settings (for Cayenne, the metastore
+    /// tunables and the process-wide node disk cache decision). Called while
+    /// the runtime is built, before a catalog can be created; a parameter left
+    /// unset keeps the engine's default, and a process keeps the first
+    /// runtime's disk cache decision.
+    fn configure(&self, config: &EngineConfig<'_>);
 
     /// Installs the process-wide write and memory budgets. They apply to every
     /// engine table, including ones created later through DDL.
     fn install_budgets(&self, budgets: &EngineBudgets);
-
-    /// The engine's default inline limits, in bytes, as
-    /// `(inline_max_bytes, inline_max_buffer_bytes)`: the largest serialized
-    /// entry kept inline, and the most memory one inline write stream may
-    /// buffer.
-    fn inline_buffer_defaults(&self) -> (u64, u64);
 
     /// The Tokio runtime (and optional `DataFusion` runtime environment) the
     /// engine's background maintenance runs on.
@@ -677,12 +688,17 @@ pub trait DataAccelerator: Send + Sync {
         on_keys: &[(String, String)],
         assignment_sql: &[(String, String)],
     ) -> datafusion::error::Result<LocalMergePlanInput>;
+    /// Adds the engine's logical rules to `rules`. `is_engine_table` tells a
+    /// rule whether a scan reads one of the engine's tables, and
+    /// `acceleration_read` finds the accelerated table a scan reads through,
+    /// whose acceleration a rule may then plan against directly.
     fn install_logical_rules(
         &self,
         rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
         flags: CayenneOptimizerRules,
         cte: spicepod::component::runtime::CteMaterialization,
         is_engine_table: TableProviderPredicate,
+        acceleration_read: AccelerationReadLookup,
     );
     fn install_physical_rules(
         &self,
@@ -694,6 +710,14 @@ pub trait DataAccelerator: Send + Sync {
         &self,
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
     fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// Starts, off the async runtime, the CPU work an append of `batches` to
+    /// one of the engine's tables does inside that table's serialized write, so
+    /// the append finds it done while it waits its turn. The append matches
+    /// the work by the batches' buffers: one handed other batches, or that
+    /// takes another write path, does the work itself and leaves this unused.
+    /// An engine with no such work does nothing.
+    fn prepare_append(&self, batches: &[arrow::array::RecordBatch]);
 
     /// Starts a multi-statement transaction over this engine's tables.
     fn begin_transaction(&self) -> Arc<dyn EngineTransaction>;
@@ -894,7 +918,9 @@ pub trait DataAccelerator: Send + Sync {
     ///
     /// `unset_refresh_mode` is what an absent `refresh_mode` resolves to for the source's
     /// connector, which the caller resolves because only it knows the `from:` value (see
-    /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`).
+    /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`), and
+    /// `connector` is that connector's name (`sink`, `postgres`, …), or `None` for an
+    /// acceleration with no `from:` of its own (a catalog's).
     ///
     /// Asked of the engine rather than recomputed by the runtime so the budget cannot
     /// disagree with the tables it is budgeting for: the same classification configures
@@ -903,6 +929,7 @@ pub trait DataAccelerator: Send + Sync {
         &self,
         _acceleration: &spicepod::acceleration::Acceleration,
         _unset_refresh_mode: runtime_acceleration::acceleration::RefreshMode,
+        _connector: Option<&str>,
     ) -> Option<SpicepodWriteProfile> {
         None
     }
@@ -1084,6 +1111,15 @@ pub trait DataAccelerator: Send + Sync {
     /// `None` when this instance always writes the acceleration (it is the
     /// only one that can). No default, so every engine states which it is.
     async fn writer_role(&self, source: &dyn AccelerationSource) -> Option<WriterRole>;
+
+    /// Whether `source` started with `mode: file_create` while this instance
+    /// waited to write its shared acceleration, so [`Self::init`] kept the
+    /// committed state instead of dropping it. The runtime then serves the
+    /// dataset as a replica, keeps the state the drop would clear, and once
+    /// this instance writes the dataset loads it through [`Self::init`] again,
+    /// which drops it then. No default, so every engine states which it is;
+    /// a wrapper forwards it.
+    fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool;
 
     /// The identity of the location through which `source`'s acceleration is
     /// shared with other instances, when it is: the same for every instance on
@@ -1544,6 +1580,12 @@ pub struct SpicepodWriteProfile {
     /// Small writes are inlined rather than written straight through, which needs a write
     /// buffer sized per table.
     pub inlines_small_writes: bool,
+    /// The largest inline entry, in serialized bytes, the engine admits when no param
+    /// sets it; 0 when it inlines nothing.
+    pub inline_max_bytes: usize,
+    /// The most bytes the engine buffers while deciding whether to inline a write, when no
+    /// param sets it; 0 when it inlines nothing.
+    pub inline_max_buffer_bytes: usize,
 }
 
 #[cfg(test)]

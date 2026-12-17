@@ -108,7 +108,7 @@ use datafusion::common::Result as DataFusionResult;
 use datafusion::common::TableReference;
 use datafusion::functions::expr_fn::octet_length;
 use datafusion::functions_aggregate::expr_fn::{bool_or, count, max, min, sum};
-use datafusion::prelude::{DataFrame, Expr, SessionContext, cast, coalesce, col, lit};
+use datafusion::prelude::{DataFrame, Expr, SessionContext, cast, coalesce, col, ident, lit};
 use datafusion::scalar::ScalarValue;
 use tokio::runtime::Handle;
 
@@ -573,7 +573,7 @@ fn measured_bytes(field: &arrow::datatypes::Field) -> Option<Expr> {
             // cache cannot overflow the running sum, and give NULL a weight of
             // zero rather than poisoning the row's total.
             Some(coalesce(vec![
-                cast(octet_length(col(field.name())), DataType::Int64),
+                cast(octet_length(ident(field.name())), DataType::Int64),
                 lit(0_i64),
             ]))
         }
@@ -963,8 +963,8 @@ async fn rank_entries(
     if has_fetched_at {
         // Rank on — and expire by — the entry's *oldest* page: an entry is only
         // as fresh as the least fresh row a query would be served from it.
-        aggregates.push(min(col(CACHE_REFRESHED_AT_COLUMN)).alias("oldest"));
-        aggregates.push(max(col(CACHE_REFRESHED_AT_COLUMN)).alias("newest"));
+        aggregates.push(min(ident(CACHE_REFRESHED_AT_COLUMN)).alias("oldest"));
+        aggregates.push(max(ident(CACHE_REFRESHED_AT_COLUMN)).alias("newest"));
     }
     if let Some(configured) = configured {
         aggregates.push(bool_or(configured).alias("configured"));
@@ -1058,7 +1058,7 @@ fn entry_predicate(
 ) -> Option<Expr> {
     let identity = key
         .iter()
-        .map(|(name, value)| value.as_ref().map(|v| col(name).eq(lit(v.as_str()))))
+        .map(|(name, value)| value.as_ref().map(|v| ident(name).eq(lit(v.as_str()))))
         .collect::<Option<Vec<_>>>()?
         .into_iter()
         .reduce(Expr::and)?;

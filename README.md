@@ -74,7 +74,7 @@ The `spiceai/quickstart` Spicepod declares one dataset, Parquet files in S3 acce
 
 ```yaml
 datasets:
-  - from: s3://spiceai-demo-datasets/taxi_trips/2024/
+  - from: s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/
     name: taxi_trips
     params:
       s3_auth: public
