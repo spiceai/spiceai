@@ -7221,13 +7221,16 @@ fn file_partition_tags(file: &PartitionedFile) -> Option<Arc<[String]>> {
         .map(|tags| Arc::clone(&tags.0))
 }
 
+/// The partition keys a merge reads together, each as its files record it.
+type PartitionKeyGroup = HashSet<Option<Arc<[String]>>>;
+
 /// The partition keys of a merge's input `files`, in groups of at most `width`
 /// keys, or `None` when they hold no more than `width` keys and one read of
 /// them all writes each key once anyway.
 fn merge_partition_key_groups<'a>(
     files: impl Iterator<Item = &'a [PartitionedFile]>,
     width: usize,
-) -> Option<Vec<HashSet<Option<Arc<[String]>>>>> {
+) -> Option<Vec<PartitionKeyGroup>> {
     let mut keys: Vec<Option<Arc<[String]>>> = files.flatten().map(file_partition_tags).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -19728,6 +19731,10 @@ impl CayenneTableProvider {
     }
 
     /// [`MAX_BUFFERED_PARTITION_BYTES`], or a test's bound in its place.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only a test build reads its bound")
+    )]
     fn max_buffered_partition_bytes(&self) -> usize {
         #[cfg(test)]
         {

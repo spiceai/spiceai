@@ -869,7 +869,7 @@ async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once
     assert_eq!(
         files.len(),
         usize::try_from(KEYS).expect("key count"),
-        "one file per key, each below the target size: {files:?}"
+        "one file per key, each below the target size"
     );
 
     expected.sort_unstable();
