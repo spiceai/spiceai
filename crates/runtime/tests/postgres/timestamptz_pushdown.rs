@@ -74,7 +74,12 @@ const SEED: &str = "DROP TABLE IF EXISTS events;
      INSERT INTO events
        SELECT g, now() - make_interval(hours => g, mins => 30), \
               (now() - make_interval(hours => g, mins => 30)) AT TIME ZONE 'UTC'
-         FROM generate_series(0, 239) g;";
+         FROM generate_series(0, 239) g;
+     -- Either side of the hour New York repeats when daylight saving ends.
+     INSERT INTO events
+       SELECT 1000 + g, t, t AT TIME ZONE 'UTC'
+         FROM generate_series(0, 7) g,
+              LATERAL (SELECT TIMESTAMPTZ '2026-11-01T03:30:00Z' + make_interval(hours => g)) s(t);";
 
 fn dataset(port: usize, name: &str) -> Dataset {
     let mut ds = Dataset::new("postgres:public.events".to_string(), name.to_string());
@@ -276,6 +281,41 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     "ev_fed",
                     format!("ts < '{naive_bound}' AT TIME ZONE '{TIME_ZONE}'"),
                     format!("ts < TIMESTAMPTZ '{naive_bound}+09:00'"),
+                ),
+                // The seconds since 1970 depend on the instant, not on the zone's clock.
+                (
+                    "ev_fed",
+                    format!(
+                        "extract(epoch FROM ts AT TIME ZONE '{TIME_ZONE}') < extract(epoch FROM TIMESTAMP '{naive_bound}')"
+                    ),
+                    format!("ts < TIMESTAMPTZ '{bound}'"),
+                ),
+                // `PostgreSQL` reads this offset as nine hours west of UTC.
+                (
+                    "ev_fed",
+                    format!("date_trunc('day', ts AT TIME ZONE '+09:00') = TIMESTAMP '{naive_day}'"),
+                    pg_seoul_day.clone(),
+                ),
+                // Six hours later on the clock is not six hours later across the end of
+                // daylight saving.
+                (
+                    "ev_fed",
+                    "(ts AT TIME ZONE 'America/New_York') + INTERVAL '6 hours' < TIMESTAMP '2026-11-01 06:00:00'"
+                        .to_string(),
+                    "ts + INTERVAL '6 hours' < TIMESTAMPTZ '2026-11-01 06:00:00-05'".to_string(),
+                ),
+                // Wall-clock times and instants meet in a subquery and in a join key.
+                (
+                    "ev_fed",
+                    format!("ts IN (SELECT ts AT TIME ZONE '{TIME_ZONE}' FROM ev_fed)"),
+                    "true".to_string(),
+                ),
+                (
+                    "ev_fed",
+                    format!(
+                        "id IN (SELECT a.id FROM (SELECT id, ts AT TIME ZONE '{TIME_ZONE}' AS x FROM ev_fed) a JOIN (SELECT ts AS x FROM ev_fed) b USING (x))"
+                    ),
+                    "true".to_string(),
                 ),
                 // A column cast to another zone, against a column that is an instant.
                 (

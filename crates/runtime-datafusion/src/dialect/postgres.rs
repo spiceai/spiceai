@@ -16,12 +16,12 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, LocalResult, NaiveDateTime, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, Result};
+use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::{Cast, Expr, Operator, SortExpr, TryCast};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
@@ -174,8 +174,8 @@ impl Dialect for SpicePostgreSqlDialect {
     ///
     /// A literal in a zone other than UTC keeps `TIMESTAMP` too, which drops the offset and
     /// leaves the wall-clock time in that zone. `PostgreSQL` gives a `timestamptz` column
-    /// cast to the zone the same form (`ts AT TIME ZONE 'Asia/Seoul'`), and
-    /// [`reads_other_zones_as_datafusion`] lets it be compared with nothing else.
+    /// cast to the zone the same form (`ts AT TIME ZONE 'Asia/Seoul'`). See
+    /// [`reads_other_zones_as_datafusion`].
     fn timestamp_literal_cast_dtype(
         &self,
         time_unit: &TimeUnit,
@@ -220,9 +220,12 @@ impl Dialect for SpicePostgreSqlDialect {
             && let Some(text) = string_literal(&value)
             && !is_zone_less(text)
         {
-            let text = instant_named_by(text).map_or(value, |instant| {
-                ast::Expr::value(ast::Value::SingleQuotedString(instant.to_rfc3339()))
-            });
+            // A year past 9999 gets a sign in RFC 3339, which PostgreSQL cannot read.
+            let text = instant_named_by(text)
+                .filter(|instant| (1..=9999).contains(&instant.year()))
+                .map_or(value, |instant| {
+                    ast::Expr::value(ast::Value::SingleQuotedString(instant.to_rfc3339()))
+                });
             return Some(ast::Expr::Cast {
                 kind: ast::CastKind::Cast,
                 expr: Box::new(text),
@@ -271,38 +274,35 @@ impl Dialect for SpicePostgreSqlDialect {
     /// zone-less UTC wall-clock `timestamp` instead. Compared with a `timestamptz` bound,
     /// as the refresh-window filter does, `PostgreSQL` reads that wall-clock time back in
     /// the session `TimeZone`, so on a server in `Asia/Seoul` the window moves nine hours.
-    /// A bare column whose type resolves to timezone-aware is therefore written
-    /// `CAST(col AS TIMESTAMP WITH TIME ZONE)`, which keeps its instant whatever the
-    /// session `TimeZone` is.
     ///
-    /// `PostgreSQL` reads that instant in the session `TimeZone` where it needs a
-    /// wall-clock time: in a comparison with a zone-less bound, and in `date_trunc` or
-    /// `extract`. Those follow UTC because the connection pool sets every session's
-    /// `TimeZone` to UTC.
+    /// A cast to UTC is therefore always written as a `timestamptz`. A zone-less column is
+    /// read in UTC with `AT TIME ZONE`, which is what that does to a `timestamp`. Anything
+    /// else of a known type is written `CAST(... AS TIMESTAMP WITH TIME ZONE)`, which keeps
+    /// the instant of a `timestamptz` whatever the session `TimeZone` is.
     ///
-    /// Everything else keeps `AT TIME ZONE`. A zone-less column has to be read in the
-    /// zone, which is what `AT TIME ZONE` does to a `timestamp`. A nested cast or a zoned
-    /// literal resolves to a timezone-aware type whatever SQL was written for it. A zone
-    /// other than UTC changes what `date_trunc` and `extract` see, and `AT TIME ZONE`
-    /// keeps that.
+    /// `PostgreSQL` uses the session `TimeZone` where it needs a wall-clock time from that
+    /// instant (a comparison with a zone-less bound, `date_trunc`, `extract`) and where a
+    /// computed zone-less value, text or a `DATE` is cast. Those follow UTC because the
+    /// connection pool sets every session's `TimeZone` to UTC.
     ///
-    /// Text that names an instant is planned as zone-less but written as a `timestamptz`
-    /// ([`Self::string_to_timestamp_to_sql`]), which `AT TIME ZONE` would convert the other
-    /// way. It is turned back into the zone-less UTC time the plan holds first.
+    /// A zone other than UTC keeps `AT TIME ZONE`. See [`reads_other_zones_as_datafusion`].
     fn timestamp_at_time_zone_to_sql_with_input_type(
         &self,
         input: ast::Expr,
         input_type: Option<&DataType>,
         tz: &str,
     ) -> Option<ast::Expr> {
-        let column = matches!(
+        let is_column = matches!(
             input,
             ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)
         );
-        if column
-            && timezone::is_utc(tz)
-            && matches!(input_type, Some(DataType::Timestamp(_, Some(_))))
-        {
+        let keeps_instant = timezone::is_utc(tz)
+            && match input_type {
+                None => false,
+                Some(DataType::Timestamp(_, None)) => !is_column,
+                Some(data_type) => other_zone(data_type).is_none(),
+            };
+        if keeps_instant {
             return Some(ast::Expr::Cast {
                 kind: ast::CastKind::Cast,
                 expr: Box::new(input),
@@ -311,18 +311,6 @@ impl Dialect for SpicePostgreSqlDialect {
                 format: None,
             });
         }
-        let input = if matches!(input_type, Some(DataType::Timestamp(_, None)))
-            && matches!(
-                &input,
-                ast::Expr::Cast {
-                    data_type: ast::DataType::Timestamp(_, ast::TimezoneInfo::WithTimeZone),
-                    ..
-                }
-            ) {
-            self.inner.timestamp_at_time_zone_to_sql(input, "UTC")?
-        } else {
-            input
-        };
         self.inner
             .timestamp_at_time_zone_to_sql_with_input_type(input, input_type, tz)
     }
@@ -442,130 +430,78 @@ fn is_zone_less(text: &str) -> bool {
     string_to_datetime(&Utc, text).is_ok() && instant_named_by(text).is_none()
 }
 
-/// What `PostgreSQL` holds for an expression `DataFusion` reads as a timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TimestampForm {
-    /// The zone-less value the plan holds.
-    ZoneLess,
-    /// A `timestamptz`.
-    Instant,
-    /// A zone-less `timestamp` with the wall-clock time in this zone, where `DataFusion`
-    /// holds an instant.
-    WallClock(Arc<str>),
-}
-
-/// The form `expr` takes in the SQL [`SpicePostgreSqlDialect`] writes, or `None` when it
-/// is not a timestamp or its form cannot be told from the expression. A column in a zone
-/// other than UTC is the second kind: the query below it decides which form it has.
-fn timestamp_form(expr: &Expr, scope: &DFSchema) -> Option<TimestampForm> {
-    match expr {
-        Expr::Alias(alias) => return timestamp_form(&alias.expr, scope),
-        Expr::Literal(value, _) => {
-            if let Some(text) = value.try_as_str().flatten() {
-                return is_zone_less(text).then_some(TimestampForm::ZoneLess);
-            }
-            if let DataType::Timestamp(_, Some(zone)) = value.data_type()
-                && !timezone::is_utc(&zone)
-            {
-                return Some(TimestampForm::WallClock(zone));
-            }
-        }
-        Expr::Cast(Cast { expr, field }) => {
-            if let DataType::Timestamp(_, Some(zone)) = field.data_type()
-                && !timezone::is_utc(zone)
-            {
-                // `AT TIME ZONE` turns a `timestamptz` into a wall-clock time, and reads a
-                // `timestamp` as one.
-                return match timestamp_form(expr, scope)? {
-                    TimestampForm::Instant => Some(TimestampForm::WallClock(Arc::clone(zone))),
-                    TimestampForm::ZoneLess => Some(TimestampForm::Instant),
-                    TimestampForm::WallClock(_) => None,
-                };
-            }
-        }
-        Expr::ScalarFunction(function) if function.name() == "date_trunc" => {
-            let form = function
-                .args
-                .get(1)
-                .and_then(|arg| timestamp_form(arg, scope));
-            if matches!(form, Some(TimestampForm::WallClock(_))) {
-                return form;
-            }
-        }
-        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::Plus | Operator::Minus) => {
-            let is_interval = |operand: &Expr| {
-                matches!(operand_type(operand, scope), Some(DataType::Interval(_)))
-            };
-            let timestamp = if is_interval(&binary.right) {
-                Some(&binary.left)
-            } else if is_interval(&binary.left) && binary.op == Operator::Plus {
-                Some(&binary.right)
-            } else {
-                None
-            };
-            let form = timestamp.and_then(|operand| timestamp_form(operand, scope));
-            if matches!(form, Some(TimestampForm::WallClock(_))) {
-                return form;
-            }
-        }
-        _ => {}
-    }
-    match operand_type(expr, scope)? {
-        DataType::Timestamp(_, None) => Some(TimestampForm::ZoneLess),
-        DataType::Timestamp(_, Some(zone)) if timezone::is_utc(&zone) => {
-            Some(TimestampForm::Instant)
-        }
+/// The zone of a timestamp type in a zone other than UTC.
+fn other_zone(data_type: &DataType) -> Option<&Arc<str>> {
+    match data_type {
+        DataType::Timestamp(_, Some(zone)) if !timezone::is_utc(zone) => Some(zone),
         _ => None,
     }
 }
 
-/// Whether `PostgreSQL` reads this node's operands in a zone other than UTC the way
-/// `DataFusion` does. A node with no such operand always passes.
+/// Whether `PostgreSQL` reads this node's timestamps in a zone other than UTC the way
+/// `DataFusion` does. A node with no such timestamp always passes.
 ///
 /// `DataFusion` holds `ts AT TIME ZONE 'Asia/Seoul'` as an instant that remembers its
 /// zone. `PostgreSQL` has no such type: it turns a `timestamptz` into a zone-less
-/// wall-clock time in Seoul, and a `timestamp` into a `timestamptz` that forgets the zone.
+/// wall-clock time in Seoul. Every value of such a type that is pushed down is that
+/// wall-clock time, so a column, a join key or a `UNION` arm of one zone always has one
+/// form. Two things keep it so:
 ///
-/// - A wall-clock time is what `date_trunc`, `date_part` and a cast to `DATE` read. It
-///   compares correctly with a wall-clock time in the same zone, and with a zone-less
-///   value, which `DataFusion` reads in that zone. Against an instant it is off by the
-///   zone's offset. The hour a zone repeats when daylight saving ends is the exception:
-///   its two passes have the same wall-clock times.
-/// - A `timestamptz` compares correctly with another one, and those functions would read
-///   it in the session's zone instead.
+/// - Only a UTC column is cast to another zone. `PostgreSQL` would turn a zone-less column,
+///   text or a `DATE` into a `timestamptz`, the opposite of a wall-clock time.
+/// - The zone has an `Area/City` name. `PostgreSQL` reads `'+09:00'` as nine hours *west*
+///   of UTC, and `CET` as an abbreviation that has no daylight saving.
 ///
-/// `min`, `max`, `count` and a `NULL` test do not look at the zone. Any other use stays
-/// local, as does one whose operand has a form [`timestamp_form`] cannot tell.
-///
-/// Text and a `DATE` cast to another zone stay local too. `DataFusion` reads them as a
-/// wall-clock time in that zone, and `PostgreSQL` takes either for a `timestamptz` under
-/// `AT TIME ZONE`, which converts it the other way.
+/// A wall-clock time then serves only what does not need the instant: the calendar fields
+/// and whole days it names, its `DATE`, a row count, a `NULL` test, and a comparison with a
+/// literal that the zone has once. Anything else stays local, such as an interval added
+/// across a daylight-saving change, `epoch`, or two values from the hour a zone repeats
+/// when daylight saving ends.
 pub(super) fn reads_other_zones_as_datafusion(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let empty = DFSchema::empty();
     let scope = scope.unwrap_or(&empty);
     let in_another_zone = |operand: &Expr| {
-        matches!(
-            operand_type(operand, scope),
-            Some(DataType::Timestamp(_, Some(zone))) if !timezone::is_utc(&zone)
-        )
+        operand_type(operand, scope).is_some_and(|data_type| other_zone(&data_type).is_some())
     };
-    if let Expr::Cast(Cast {
-        expr: operand,
-        field,
-    })
-    | Expr::TryCast(TryCast {
-        expr: operand,
-        field,
-    }) = expr
-        && matches!(field.data_type(), DataType::Timestamp(_, Some(zone)) if !timezone::is_utc(zone))
-        && !matches!(
-            operand_type(operand, scope),
-            Some(DataType::Timestamp(_, _))
-        )
+
+    if let Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) = expr
+        && let Some(zone) = other_zone(field.data_type())
     {
-        return false;
+        return zone.contains('/')
+            && matches!(
+                expr,
+                Expr::Cast(Cast { expr: column, .. }) if matches!(column.as_ref(), Expr::Column(_))
+                    && matches!(
+                        operand_type(column, scope),
+                        Some(DataType::Timestamp(_, Some(zone))) if timezone::is_utc(&zone)
+                    )
+            );
     }
-    let mut found = false;
+
+    // The keys of a `USING` join, and the rows `INTERSECT` and `EXCEPT` match, arrive as two
+    // separate columns. A wall-clock time equals only one of the same zone.
+    if let Expr::Column(column) = expr
+        && let Some(data_type) = operand_type(expr, scope)
+        && let Some(zone) = other_zone(&data_type)
+    {
+        return !scope.iter().any(|(relation, field)| {
+            (relation.is_none() || relation != column.relation.as_ref())
+                && matches!(field.data_type(), DataType::Timestamp(_, _))
+                && other_zone(field.data_type()) != Some(zone)
+        });
+    }
+
+    let subquery = match expr {
+        Expr::InSubquery(in_subquery) => Some(&in_subquery.subquery),
+        Expr::SetComparison(comparison) => Some(&comparison.subquery),
+        _ => None,
+    };
+    let mut found = subquery.is_some_and(|subquery| {
+        let fields = subquery.subquery.schema().fields();
+        fields
+            .iter()
+            .any(|field| other_zone(field.data_type()).is_some())
+    });
     let visited = expr.apply_children(|operand| {
         found |= in_another_zone(operand);
         Ok(TreeNodeRecursion::Continue)
@@ -574,94 +510,137 @@ pub(super) fn reads_other_zones_as_datafusion(expr: &Expr, scope: Option<&DFSche
         return true;
     }
 
-    let is_wall_clock = |operand: &Expr| {
-        matches!(
-            timestamp_form(operand, scope),
-            Some(TimestampForm::WallClock(_))
-        )
-    };
     match expr {
         Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => true,
-        Expr::Cast(Cast { expr, field }) => {
-            field.data_type() == &DataType::Date32 && is_wall_clock(expr)
-        }
+        Expr::Cast(Cast { field, .. }) => field.data_type() == &DataType::Date32,
         Expr::ScalarFunction(function) => {
-            matches!(function.name(), "date_trunc" | "date_part")
-                && function
-                    .args
-                    .iter()
-                    .filter(|arg| in_another_zone(arg))
-                    .all(is_wall_clock)
+            let Some(Expr::Literal(unit, _)) = function.args.first() else {
+                return false;
+            };
+            let unit = unit
+                .try_as_str()
+                .flatten()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match function.name() {
+                "date_trunc" => {
+                    matches!(unit.as_str(), "day" | "week" | "month" | "quarter" | "year")
+                }
+                "date_part" => matches!(
+                    unit.as_str(),
+                    "minute"
+                        | "hour"
+                        | "day"
+                        | "dow"
+                        | "isodow"
+                        | "doy"
+                        | "week"
+                        | "month"
+                        | "quarter"
+                        | "year"
+                        | "isoyear"
+                ),
+                _ => false,
+            }
         }
         Expr::AggregateFunction(aggregate) => {
-            matches!(aggregate.func.name(), "min" | "max" | "count")
-                && !aggregate.params.distinct
-                && aggregate.params.order_by.is_empty()
-                && aggregate
-                    .params
-                    .args
-                    .iter()
-                    .all(|arg| timestamp_form(arg, scope).is_some())
+            aggregate.func.name() == "count" && !aggregate.params.distinct
         }
-        Expr::BinaryExpr(binary) => match binary.op {
-            Operator::Eq
-            | Operator::NotEq
-            | Operator::Lt
-            | Operator::LtEq
-            | Operator::Gt
-            | Operator::GtEq
-            | Operator::IsDistinctFrom
-            | Operator::IsNotDistinctFrom => {
-                compare_alike([binary.left.as_ref(), binary.right.as_ref()], scope)
-            }
-            Operator::Plus | Operator::Minus => is_wall_clock(expr),
-            _ => false,
-        },
-        Expr::Between(between) => compare_alike(
-            [
-                between.expr.as_ref(),
-                between.low.as_ref(),
-                between.high.as_ref(),
-            ],
+        Expr::BinaryExpr(binary) => {
+            matches!(
+                binary.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+            ) && (is_bounded_by(&binary.left, [binary.right.as_ref()], scope)
+                || is_bounded_by(&binary.right, [binary.left.as_ref()], scope))
+        }
+        Expr::Between(between) => is_bounded_by(
+            &between.expr,
+            [between.low.as_ref(), between.high.as_ref()],
             scope,
         ),
-        Expr::InList(list) => {
-            compare_alike(std::iter::once(list.expr.as_ref()).chain(&list.list), scope)
-        }
+        Expr::InList(list) => is_bounded_by(&list.expr, &list.list, scope),
         _ => false,
     }
 }
 
-/// Whether `PostgreSQL` compares these operands, at least one of them in a zone other than
-/// UTC, as `DataFusion` does: all instants, or wall-clock times in one zone and zone-less
-/// values.
-fn compare_alike<'a>(operands: impl IntoIterator<Item = &'a Expr>, scope: &DFSchema) -> bool {
-    let Some(forms) = operands
-        .into_iter()
-        .map(|operand| timestamp_form(operand, scope))
-        .collect::<Option<Vec<_>>>()
-    else {
+/// Whether `value` is a timestamp in a zone other than UTC and every bound is a literal
+/// wall-clock time which that zone has exactly once. `DataFusion` compares the instants and
+/// `PostgreSQL` the wall-clock times, and outside a repeated hour both give one order.
+fn is_bounded_by<'a>(
+    value: &Expr,
+    bounds: impl IntoIterator<Item = &'a Expr>,
+    scope: &DFSchema,
+) -> bool {
+    if matches!(value, Expr::Literal(..)) {
         return false;
-    };
-    if forms.iter().all(|form| *form == TimestampForm::Instant) {
-        return true;
     }
-    let mut zones = forms.iter().filter_map(|form| match form {
-        TimestampForm::WallClock(zone) => Some(zone),
-        _ => None,
-    });
-    let Some(first) = zones.next() else {
+    let Some(data_type) = operand_type(value, scope) else {
         return false;
     };
-    zones.all(|zone| zone == first) && forms.iter().all(|form| *form != TimestampForm::Instant)
+    let Some(zone) = other_zone(&data_type) else {
+        return false;
+    };
+    let Ok(tz) = zone.parse::<Tz>() else {
+        return false;
+    };
+    bounds.into_iter().all(|bound| {
+        literal_wall_clock(bound, zone, tz)
+            .is_some_and(|time| matches!(tz.from_local_datetime(&time), LocalResult::Single(_)))
+    })
+}
+
+/// The wall-clock time in `zone` that a literal gives: one in that zone, or one that names
+/// no zone, which `DataFusion` reads in it.
+fn literal_wall_clock(bound: &Expr, zone: &Arc<str>, tz: Tz) -> Option<NaiveDateTime> {
+    let (value, is_cast) = match bound {
+        Expr::Literal(value, _) => (value, false),
+        Expr::Cast(Cast { expr, field })
+            if matches!(field.data_type(), DataType::Timestamp(_, None)) =>
+        {
+            let Expr::Literal(value, _) = expr.as_ref() else {
+                return None;
+            };
+            (value, true)
+        }
+        _ => return None,
+    };
+    if let Some(text) = value.try_as_str().flatten() {
+        return is_zone_less(text)
+            .then(|| string_to_datetime(&Utc, text).ok())
+            .flatten()
+            .map(|time| time.naive_utc());
+    }
+    let of_zone = match value.data_type() {
+        DataType::Timestamp(_, None) => None,
+        DataType::Timestamp(_, Some(of_zone)) if !is_cast && of_zone == *zone => Some(of_zone),
+        _ => return None,
+    };
+    let ScalarValue::TimestampMicrosecond(Some(micros), _) = value
+        .cast_to(&DataType::Timestamp(TimeUnit::Microsecond, of_zone.clone()))
+        .ok()?
+    else {
+        return None;
+    };
+    let time = DateTime::from_timestamp_micros(micros)?;
+    Some(match of_zone {
+        Some(_) => time.with_timezone(&tz).naive_local(),
+        None => time.naive_utc(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{Field, Schema};
-    use datafusion::common::{DFSchema, ScalarValue};
-    use datafusion::functions::expr_fn::date_trunc;
+    use datafusion::functions::expr_fn::{date_part, date_trunc};
+    use datafusion::functions_aggregate::expr_fn::{count, count_distinct, max};
     use datafusion::logical_expr::{cast, col, lit};
 
     const INSTANT_NANOS: i64 = 1_765_386_000_000_000_000; // 2025-12-10T17:00:00Z
@@ -829,6 +808,8 @@ mod tests {
             ),
             // Arrow needs the seconds. PostgreSQL does not, and reads the offset.
             ("2026-12-11T09:00-0800", "2026-12-11T09:00-0800"),
+            // In UTC this is the year 10000.
+            ("9999-12-31T23:59:59-05:00", "9999-12-31T23:59:59-05:00"),
         ] {
             assert_eq!(
                 unparse(&col("ts").lt(cast(lit(text), naive.clone()))),
@@ -838,20 +819,11 @@ mod tests {
         }
         // The inherited rendering drops the offset.
         assert_eq!(
-            unparse_inherited(&col("ts").lt(cast(lit("2026-12-11T09:00:00Z"), naive.clone()))),
+            unparse_inherited(&col("ts").lt(cast(lit("2026-12-11T09:00:00Z"), naive))),
             "(\"ts\" < CAST('2026-12-11T09:00:00Z' AS TIMESTAMP))"
-        );
-        // The plan holds zone-less 09:00 here, and reads it as 09:00 in Seoul.
-        let seoul = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("Asia/Seoul")));
-        assert_eq!(
-            unparse(&cast(cast(lit("2026-12-11T09:00:00Z"), naive), seoul)),
-            "CAST('2026-12-11T09:00:00+00:00' AS TIMESTAMP WITH TIME ZONE) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Seoul'"
         );
     }
 
-    /// Text without an offset is a wall-clock time and keeps `TIMESTAMP`, so a
-    /// `timestamp without time zone` column compares as before. A bare date is not
-    /// mistaken for a time with an offset.
     /// Which uses of a timestamp in another zone reach `PostgreSQL`. The integration test
     /// `timestamptz_filters_match_postgres_on_a_non_utc_server` checks rows against
     /// `PostgreSQL`'s own.
@@ -866,6 +838,7 @@ mod tests {
             )
         };
         let day = |expr: Expr| date_trunc(lit("day"), expr);
+        let part = |field: &str, expr: Expr| date_part(lit(field), expr);
         let scope = event_columns();
         let pushed_down = |expr: &Expr| {
             !expr
@@ -877,42 +850,90 @@ mod tests {
             // No other zone in sight.
             col("ts").lt(col("nts")),
             day(cast(col("ts"), zoned("UTC"))).eq(naive()),
-            // A `timestamptz` column is a wall-clock time in the zone.
+            // The wall-clock time `PostgreSQL` gives a `timestamptz` column.
             seoul(col("ts")).lt(naive()),
-            seoul(col("ts")).lt(seoul(col("ts"))),
+            seoul(col("ts")).between(naive(), lit("2026-12-14T00:00:00")),
             day(seoul(col("ts"))).eq(naive()),
+            part("hour", seoul(col("ts"))).lt(lit(9)),
             cast(seoul(col("ts")), DataType::Date32).eq(lit("2026-12-13")),
+            count(seoul(col("ts"))),
             seoul(col("ts")).is_not_null(),
-            // A zone-less column, and a zone-less literal, are instants.
-            seoul(col("nts")).lt(col("ts")),
-            col("ts").lt(seoul(naive())),
+            cast(col("ts"), zoned("America/New_York")).lt(naive()),
         ] {
             assert!(pushed_down(&expr), "stays local: {expr}");
         }
         for expr in [
-            // A wall-clock time against an instant, or against another zone's.
+            // `PostgreSQL` makes a `timestamptz` of these.
+            seoul(col("nts")).is_not_null(),
+            seoul(naive()).is_not_null(),
+            seoul(cast(
+                lit("2026-12-13T09:00:00Z"),
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+            ))
+            .is_not_null(),
+            seoul(lit("2026-12-13 09:00:00")).is_not_null(),
+            seoul(cast(lit("2026-12-13"), DataType::Date32)).is_not_null(),
+            // Not a bare column, so its form depends on the SQL written for it.
+            seoul(cast(col("ts"), zoned("UTC"))).is_not_null(),
+            cast(seoul(col("ts")), zoned("America/New_York")).is_not_null(),
+            // Zones `PostgreSQL` reads as another one.
+            cast(col("ts"), zoned("+09:00")).is_not_null(),
+            cast(col("ts"), zoned("CET")).is_not_null(),
+            // The instant matters.
             seoul(col("ts")).lt(col("ts")),
-            seoul(col("ts")).lt(seoul(col("nts"))),
-            seoul(col("ts")).lt(cast(col("ts"), zoned("America/New_York"))),
-            // An instant that forgot its zone, where the zone is what matters.
-            seoul(col("nts")).lt(naive()),
-            day(seoul(col("nts"))).eq(naive()),
-            cast(seoul(col("nts")), DataType::Date32).eq(lit("2026-12-13")),
-            // Casts that leave the zone.
+            seoul(col("ts")).lt(seoul(col("ts"))),
+            seoul(col("ts")).lt(lit("2026-12-13T09:00:00Z")),
+            part("epoch", seoul(col("ts"))).lt(lit(9)),
+            date_trunc(lit("hour"), seoul(col("ts"))).eq(naive()),
+            max(seoul(col("ts"))),
+            count_distinct(seoul(col("ts"))),
             cast(
                 seoul(col("ts")),
                 DataType::Timestamp(TimeUnit::Nanosecond, None),
             )
             .lt(naive()),
-            cast(seoul(col("ts")), zoned("America/New_York")).is_not_null(),
-            // `PostgreSQL` takes these for a `timestamptz` under `AT TIME ZONE`.
-            seoul(lit("2026-12-13 09:00:00")).is_not_null(),
-            seoul(cast(lit("2026-12-13"), DataType::Date32)).is_not_null(),
+            (seoul(col("ts")) + lit(ScalarValue::new_interval_dt(1, 0))).lt(naive()),
+            // New York has 01:30 twice on the day daylight saving ends.
+            cast(col("ts"), zoned("America/New_York")).lt(lit("2026-11-01T01:30:00")),
         ] {
             assert!(!pushed_down(&expr), "pushed down: {expr}");
         }
     }
 
+    /// A join key in another zone stays local when the other side holds another type.
+    #[test]
+    fn a_join_key_in_another_zone_needs_the_same_zone_on_both_sides() {
+        let side = |name: &str, zone: Option<&str>| {
+            DFSchema::try_from_qualified_schema(
+                name,
+                &Schema::new(vec![Field::new(
+                    "x",
+                    DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from)),
+                    false,
+                )]),
+            )
+            .expect("schema builds")
+        };
+        let seoul = || side("a", Some("Asia/Seoul"));
+        for (right, expected) in [
+            (Some("Asia/Seoul"), true),
+            (Some("America/New_York"), false),
+            (Some("UTC"), false),
+            (None, false),
+        ] {
+            let scope = seoul().join(&side("b", right)).expect("schemas join");
+            assert_eq!(
+                reads_other_zones_as_datafusion(&col("a.x"), Some(&scope)),
+                expected,
+                "{right:?}"
+            );
+        }
+        assert!(reads_other_zones_as_datafusion(&col("a.x"), Some(&seoul())));
+    }
+
+    /// Text without an offset is a wall-clock time and keeps `TIMESTAMP`, so a
+    /// `timestamp without time zone` column compares as before. A bare date is not
+    /// mistaken for a time with an offset.
     #[test]
     fn text_without_an_offset_stays_timestamp() {
         let naive = DataType::Timestamp(TimeUnit::Nanosecond, None);
