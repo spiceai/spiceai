@@ -1,0 +1,49 @@
+# `Cache-Control: only-if-cached` on `POST /v1/search` is answered from the
+# cache or refused: with no cached entry the search is not run and the status is
+# 504, as for `POST /v1/sql`.
+name: search-only-if-cached
+duration: 20s
+description: >
+  A `/v1/search` request with `Cache-Control: only-if-cached` and no cached
+  entry is a 504 and runs no search; once a plain request has made the entry,
+  the same request is served from it.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-only-if-cached
+  runtime:
+    caching:
+      search_results: { enabled: true, item_ttl: 60s }
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id bigint PRIMARY KEY, body text);
+        INSERT INTO docs VALUES (1, 'alpha beta'), (2, 'beta gamma'), (3, 'gamma delta'), (4, 'alpha delta');
+  - start: {}
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['4']] }
+    eventually: 30s
+  # Nothing cached for this search yet.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, Cache-Control: only-if-cached }, body: '{"text": "delta", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 504 }
+  # SQL, for comparison, answers 504 for a query it has not cached.
+  - http: { method: POST, path: /v1/sql, headers: { Cache-Control: only-if-cached }, body: 'SELECT count(*) AS n FROM docs' }
+    expect: { status: 504 }
+  # A plain request makes the entry, and then `only-if-cached` serves it.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "delta", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, type: array, length: 2 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, Cache-Control: only-if-cached }, body: '{"text": "delta", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, type: array, length: 2 }] }

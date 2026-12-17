@@ -197,6 +197,10 @@ impl MetricsService for Service {
         if let StoreOutcome::Rejected(message) = &store_outcome {
             return Err(Status::invalid_argument(message.clone()));
         }
+        if let StoreOutcome::Unsupported(message) = &store_outcome {
+            // Exporters do not retry `UNIMPLEMENTED`.
+            return Err(Status::unimplemented(message.clone()));
+        }
         let stored_in_metrics_store = store_outcome == StoreOutcome::Stored;
         let resource_metrics = request.resource_metrics;
         tracing::debug!(
@@ -303,6 +307,8 @@ enum StoreOutcome {
     Failed,
     /// The export is too large to store, so it is rejected without being retried.
     Rejected(String),
+    /// A table cannot take writes on this node, and a retry cannot change that.
+    Unsupported(String),
 }
 
 /// A metric's batch was valid for its table but the write failed. The export is retryable if
@@ -449,6 +455,18 @@ impl Service {
                     )
                     .await
                 {
+                    if let Some(reason) = crate::datafusion::scheduler_write_refusal(&e) {
+                        warn_once!(
+                            self.once_tracer,
+                            "{}",
+                            format!(
+                                "OpenTelemetry metrics store dataset '{table}' cannot store exports: {reason}"
+                            )
+                        );
+                        return StoreOutcome::Unsupported(format!(
+                            "The OpenTelemetry metrics store dataset '{table}' cannot store this export: {reason}"
+                        ));
+                    }
                     tracing::warn!(
                         "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
                         This export falls back to per-metric datasets, so metrics without a writable \

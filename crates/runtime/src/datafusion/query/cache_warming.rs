@@ -560,13 +560,26 @@ impl DataFusion {
             if status.is_shutdown() {
                 return false;
             }
-            if self.accelerated_initial_loads_done(status).await {
+            if self.cluster_executors_connected().await
+                && self.accelerated_initial_loads_done(status).await
+            {
                 return true;
             }
             tokio::select! {
                 () = shutdown.cancelled() => return false,
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
+        }
+    }
+
+    /// A cluster scheduler holds no data: replayed queries run on executors.
+    /// An unpartitioned dataset is marked `Ready` when it is registered, before
+    /// any executor connects, so replay must wait for one. Always true outside a
+    /// scheduler.
+    async fn cluster_executors_connected(&self) -> bool {
+        match self.executor_registry() {
+            Some(registry) => registry.has_flight_sql_clients().await,
+            None => true,
         }
     }
 
@@ -928,6 +941,7 @@ async fn warm_distinct_key_rows(
         Ok(result) => result,
         Err(e) => {
             query_error_to_warmup_bound(shutdown, &e)?;
+            tracing::warn!("SQL results cache warmup key query failed to replay: {e}");
             return Ok(WarmupReplay::Unusable);
         }
     };
@@ -1040,6 +1054,7 @@ async fn execute_warmup_sql_inner(
     query_cancel: CancellationToken,
     timeout: Duration,
 ) -> Result<bool, WarmupBound> {
+    let is_parameterized = parameters.is_some();
     let mut builder = QueryBuilder::new(sql, Arc::clone(df))
         .for_results_cache_warming()
         .cancellation_token(query_cancel.clone());
@@ -1064,16 +1079,26 @@ async fn execute_warmup_sql_inner(
                 Ok(()) => Ok(true),
                 Err(e) => {
                     stream_error_to_warmup_bound(shutdown, &e)?;
-                    tracing::debug!("SQL results cache warmup query failed: {e}");
+                    log_warmup_replay_failure(&e, is_parameterized);
                     Ok(false)
                 }
             }
         }
         Err(e) => {
             query_error_to_warmup_bound(shutdown, &e)?;
-            tracing::debug!("SQL results cache warmup query failed: {e}");
+            log_warmup_replay_failure(&e, is_parameterized);
             Ok(false)
         }
+    }
+}
+
+/// A whole-template failure is logged as a warning. A failure for one key of a
+/// parameterized template stays at debug level: it repeats once per key.
+fn log_warmup_replay_failure(error: &dyn std::fmt::Display, is_parameterized: bool) {
+    if is_parameterized {
+        tracing::debug!("SQL results cache warmup query failed: {error}");
+    } else {
+        tracing::warn!("SQL results cache warmup query failed to replay: {error}");
     }
 }
 

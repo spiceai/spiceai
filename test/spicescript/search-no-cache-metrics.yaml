@@ -1,0 +1,61 @@
+# A `/v1/search` request with `Cache-Control: no-cache` skips the search results
+# cache and is not counted in `search_results_cache_hits` or
+# `search_results_cache_requests`, as a SQL `no-cache` query is not counted in
+# the SQL results cache's counters.
+name: search-no-cache-metrics
+duration: 15s
+description: >
+  Five `no-cache` searches that bypass the search results cache leave the
+  cache's hit and request counters as they were, as five SQL `no-cache` queries
+  do for the SQL results cache's counters.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-no-cache-metrics
+  runtime:
+    caching:
+      search_results: { enabled: true, item_ttl: 60s }
+      sql_results: { enabled: true, item_ttl: 60s }
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id bigint PRIMARY KEY, body text);
+        INSERT INTO docs VALUES (1, 'alpha beta'), (2, 'beta gamma'), (3, 'gamma delta'), (4, 'alpha delta');
+  - start: {}
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['4']] }
+    eventually: 30s
+  # A search and a query that make and use their entries.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "alpha", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "alpha", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM docs' }
+    expect: { status: 200 }
+  - mark-metrics: before
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, Cache-Control: no-cache }, body: '{"text": "alpha", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, Cache-Control: no-cache }, body: '{"text": "alpha", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, Cache-Control: no-cache }, body: '{"text": "alpha", "datasets": ["docs"], "limit": 5}' }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, headers: { Cache-Control: no-cache }, body: 'SELECT count(*) AS n FROM docs' }
+    expect: { status: 200, headers: { results-cache-status: BYPASS } }
+  - http: { method: POST, path: /v1/sql, headers: { Cache-Control: no-cache }, body: 'SELECT count(*) AS n FROM docs' }
+    expect: { status: 200, headers: { results-cache-status: BYPASS } }
+  - wait-metric: { name: results_cache_requests, since: before, increased-at-most: 0 }
+  - wait-metric: { name: search_results_cache_hits, since: before, increased-at-most: 0 }
+  - wait-metric: { name: search_results_cache_requests, since: before, increased-at-most: 0 }

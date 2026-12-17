@@ -38,7 +38,7 @@ pub enum Error {
 
     /// The time column's data type is not supported for retention filtering.
     #[snafu(display(
-        "Unsupported data type '{data_type}' for time-based retention on column '{time_column}'. Expected Timestamp, Date, or string (ISO 8601) type"
+        "Unsupported data type '{data_type}' for time-based retention on column '{time_column}'. Expected Timestamp, Date, string (ISO 8601), or an integer column with a unix `time_format`"
     ))]
     UnsupportedDataType {
         /// Name of the column with the unsupported type.
@@ -81,6 +81,23 @@ impl TimeRetentionFilterBuilder {
         retention_seconds: u64,
         schema: &SchemaRef,
     ) -> Result<Self> {
+        Self::try_new_with_unix_scale(time_column, retention_seconds, schema, None)
+    }
+
+    /// Like [`Self::try_new`], and also accepts an integer or float time column
+    /// holding unix-epoch values. `unix_timestamp_scale` is the divisor from
+    /// nanoseconds to the column's unit (`1` for nanoseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column is not found in the schema or its data
+    /// type is not supported for retention filtering.
+    pub fn try_new_with_unix_scale(
+        time_column: impl Into<String>,
+        retention_seconds: u64,
+        schema: &SchemaRef,
+        unix_timestamp_scale: Option<u128>,
+    ) -> Result<Self> {
         let time_column = time_column.into();
         let field = schema
             .column_with_name(&time_column)
@@ -88,12 +105,11 @@ impl TimeRetentionFilterBuilder {
             .context(ColumnNotFoundSnafu {
                 time_column: &time_column,
             })?;
-        let time_format = data_type_to_timestamp_format(field.data_type(), None).context(
-            UnsupportedDataTypeSnafu {
+        let time_format = data_type_to_timestamp_format(field.data_type(), unix_timestamp_scale)
+            .context(UnsupportedDataTypeSnafu {
                 time_column: &time_column,
                 data_type: field.data_type().clone(),
-            },
-        )?;
+            })?;
         let converter = TimestampFilterConvert::new(time_column.clone(), time_format, None, None);
 
         Ok(Self {
@@ -259,6 +275,33 @@ mod tests {
         assert!(
             matches!(err, Error::UnsupportedDataType { .. }),
             "expected UnsupportedDataType, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_unix_nanos_uint64_column() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "time_unix_nano",
+            DataType::UInt64,
+            false,
+        )]));
+
+        assert!(
+            TimeRetentionFilterBuilder::try_new("time_unix_nano", 60, &schema).is_err(),
+            "an integer column needs a unix scale"
+        );
+
+        let builder = TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            "time_unix_nano",
+            60,
+            &schema,
+            Some(1),
+        )
+        .expect("UInt64 with unix_nanos scale should be supported");
+        let filter_str = format!("{}", builder.keep_filter());
+        assert!(
+            filter_str.contains("time_unix_nano >= UInt64("),
+            "keep filter should compare the raw column with a nanosecond literal: {filter_str}"
         );
     }
 

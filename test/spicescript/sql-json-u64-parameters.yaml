@@ -1,0 +1,39 @@
+# A `/v1/sql` JSON parameter above the largest signed 64-bit integer binds as
+# UInt64 and keeps its exact value, so adjacent values differ and a comparison
+# with an unsigned 64-bit column selects only the matching row.
+name: sql-json-u64-parameters
+duration: 8s
+description: >
+  A `/v1/sql` JSON parameter between 9223372036854775808 and
+  18446744073709551615 keeps its value exactly: it is an unsigned 64-bit
+  integer, two adjacent values differ, and a comparison with a UInt64 column
+  selects only the row that holds it.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sql-json-u64-parameters
+  views:
+    - name: hashes
+      sql: >
+        SELECT * FROM (VALUES
+          (arrow_cast(18446744073709551615, 'UInt64'), 'max'),
+          (arrow_cast(18446744073709551614, 'UInt64'), 'max-1'),
+          (arrow_cast(9223372036854775808, 'UInt64'), 'i64-max+1'),
+          (arrow_cast(1, 'UInt64'), 'one')) AS t(h, label)
+
+steps:
+  - start: {}
+  # The largest signed value, which works.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT $1 AS v, arrow_typeof($1) AS t", "parameters": [9223372036854775807]}' }
+    expect: { status: 200, body-matches: ['"v":9223372036854775807', '"t":"Int64"'] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT $1 AS v, arrow_typeof($1) AS t", "parameters": [9223372036854775808]}' }
+    expect: { status: 200, body-matches: ['"v":9223372036854775808', '"t":"UInt64"'] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT $1 AS v, arrow_typeof($1) AS t", "parameters": [18446744073709551615]}' }
+    expect: { status: 200, body-matches: ['"v":18446744073709551615', '"t":"UInt64"'] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT $1 = $2 AS same", "parameters": [18446744073709551615, 18446744073709551614]}' }
+    expect: { status: 200, body-contains: '"same":false' }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT label FROM hashes WHERE h = $1", "parameters": [18446744073709551614]}' }
+    expect: { status: 200, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/label, equals: max-1 }] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT label FROM hashes WHERE h = $1", "parameters": [18446744073709551615]}' }
+    expect: { status: 200, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/label, equals: max }] }

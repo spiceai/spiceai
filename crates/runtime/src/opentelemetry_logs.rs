@@ -891,6 +891,19 @@ impl LogsService for LogsIngestService {
                 )
                 .await
             {
+                // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                if let Some(reason) = crate::datafusion::scheduler_write_refusal(&e) {
+                    warn_once!(
+                        self.once_tracer,
+                        "{}",
+                        format!(
+                            "OpenTelemetry logs dataset '{table}' cannot store exports: {reason}"
+                        )
+                    );
+                    return Err(Status::unimplemented(format!(
+                        "The OpenTelemetry logs dataset '{table}' cannot store this export: {reason}"
+                    )));
+                }
                 tracing::warn!(
                     "Failed to write OpenTelemetry logs to dataset '{table}', so the export was refused and the exporter will retry it. Cause: {e}"
                 );

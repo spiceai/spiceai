@@ -47,7 +47,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"s3_bad_secret\",\"message-contains\":\"Authentication failed\",\"status\":\"Error\"}",
       "kind": "error",
-      "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>\u2026",
+      "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>…",
       "group": "api-and-errors"
     },
     {
@@ -55,7 +55,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"mg_bad_host\",\"message-contains\":\"Ensure that the host and port are correctly configured\",\"status\":\"Error\"}",
       "kind": "error",
-      "signature": "expected a message containing 'Ensure that the host and port are correctly configured', saw status=Error ready=false message=Failed to initialize data connector: Cannot connect to the dataset mg_bad_host (mongodb). Failed to connect to MongoDB: Kind: Server selection timeout: No avail\u2026",
+      "signature": "expected a message containing 'Ensure that the host and port are correctly configured', saw status=Error ready=false message=Failed to initialize data connector: Cannot connect to the dataset mg_bad_host (mongodb). Failed to connect to MongoDB: Kind: Server selection timeout: No avail…",
       "group": "api-and-errors"
     },
     {

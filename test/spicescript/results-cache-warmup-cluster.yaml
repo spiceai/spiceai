@@ -1,0 +1,52 @@
+# Results-cache warmup on a cluster scheduler: after a restart it waits for an
+# executor to connect, then replays every recorded query shape and stores one
+# result per id. The shape stays in the catalog and no replay fails.
+name: results-cache-warmup-cluster
+duration: 40s
+description: >
+  With warmup on, a cluster scheduler that restarts after answering two queries
+  of one shape fills the cache for every id of a 200-row dataset before it is
+  ready, as one node does, and keeps the recorded shape.
+
+sources:
+  lake: { kind: files }
+
+defaults:
+  cluster: { executors: 1 }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-warmup-cluster
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        warmup: on_first_refresh
+        item_ttl: 30m
+  datasets:
+    - from: 'file://${sources.lake.path}/orders/'
+      name: orders
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: always }
+
+steps:
+  - generate:
+      lake:
+        table: orders
+        rows: 200
+        seed: 1
+        format: parquet
+        columns: [{ name: id, sequence: 1 }, { name: status, choice: [old] }]
+  - start: { ready-timeout: 120s }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT id, status FROM orders WHERE id = 1' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT id, status FROM orders WHERE id = 2' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - restart: {}
+  - assert-log:
+      count:
+        'Finished warming SQL results cache: stored 200 results': 1
+      lacks: ['failed to replay']
+  - http: { method: POST, path: /v1/sql, body: 'SELECT id, status FROM orders WHERE id = 77', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
