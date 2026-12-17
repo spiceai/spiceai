@@ -29374,8 +29374,8 @@ impl CayenneTableProvider {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
-        let candidate = self.pick_within_one_merge(candidate, &files);
         let candidate = self.with_position_deleted_files(candidate, &files);
+        let candidate = self.pick_within_one_merge(candidate, &files);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -29925,6 +29925,11 @@ impl CayenneTableProvider {
     /// keyed table's pass resets them. A limit under two runs leaves the pick
     /// alone, since a one-file pick is no subset rewrite and would widen the
     /// pass to the whole table just when memory is short.
+    ///
+    /// Runs after [`Self::with_position_deleted_files`]: every file a position
+    /// deletion vector names stays, since the pass must retire every vector,
+    /// and the other files fill the runs left. When the named files alone take
+    /// every run, the pick is left alone.
     fn pick_within_one_merge<'a>(
         &self,
         mut candidate: CompactionCandidate<&'a str>,
@@ -29944,8 +29949,27 @@ impl CayenneTableProvider {
         if most_runs < 2 || candidate.paths.len() <= most_runs {
             return candidate;
         }
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        let is_named = |path: &str| named.contains(file_name_of(path));
+        let named_picked = candidate.paths.iter().filter(|path| is_named(path)).count();
+        let Some(mut others_left) = most_runs.checked_sub(named_picked).filter(|left| *left > 0)
+        else {
+            return candidate;
+        };
         let picked = candidate.paths.len();
-        candidate.paths.truncate(most_runs);
+        candidate.paths.retain(|path| {
+            if is_named(path) {
+                return true;
+            }
+            let keep = others_left > 0;
+            others_left = others_left.saturating_sub(1);
+            keep
+        });
         let kept: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
         candidate.total_bytes = files
             .iter()
@@ -29956,7 +29980,7 @@ impl CayenneTableProvider {
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
             picked,
-            kept = most_runs,
+            kept = candidate.paths.len(),
             "Trimmed a small-file pass to the sorted runs one merge takes"
         );
         candidate

@@ -37,9 +37,9 @@ limitations under the License.
 //!
 //! The first lane takes whatever is waiting whenever it has room. The others
 //! open with the load: one takes a batch only when what is waiting fills at
-//! least half a batch, or when the oldest export waiting has waited as long
-//! as the dataset's recent batches took to stage (either way the lanes before
-//! it fall behind). A light load is staged by one lane, in batches as large
+//! least half a batch, or when the oldest export waiting has waited
+//! [`LATE_AFTER_STAGES`] times as long as the dataset's recent batches took
+//! to stage (either way the lanes before it fall behind). A light load is staged by one lane, in batches as large
 //! as it allows; a load the open lanes do not keep up with opens another
 //! before a half-full batch builds, so its exports do not wait behind them.
 //! Across its lanes a dataset keeps at most [`IN_FLIGHT`] batches staging or
@@ -98,12 +98,19 @@ use crate::opentelemetry_logs::LOGS_STORE_SCHEMA;
 use crate::staged_ingest::{self, Sent};
 
 /// The most lanes a logs dataset opens. Lanes past the first stage only
-/// batches at least half full, or exports the open lanes left waiting longer
-/// than a batch takes to stage ([`may_take`]), so more of them stage more
-/// rows at once without making batches small: with eight lanes that each took
-/// whatever was waiting, three instances staging to one writer made batches so
-/// small that its commit rounds took half the rows per second.
+/// batches at least half full, or exports the open lanes left waiting
+/// [`LATE_AFTER_STAGES`] batches' staging time ([`may_take`]), so more lanes
+/// stage more rows at once without making batches small. Lanes that each took
+/// whatever was waiting would split a steady load into many small batches,
+/// whose commit rounds at the writer store fewer rows per second.
 const MAX_LANES: usize = 8;
+
+/// How many of the dataset's average batch staging times an export waits
+/// before a lane past the first takes it in a batch less than half full. An
+/// export that arrives while the first lane stages waits about one staging
+/// time for that lane; waiting a second means the open lanes are falling
+/// behind.
+const LATE_AFTER_STAGES: u32 = 2;
 
 /// The batches a logs dataset keeps staging or sent and not yet answered,
 /// across its lanes. Each counts against the commits its writer keeps
@@ -238,16 +245,20 @@ struct Stager {
 }
 
 impl Stager {
-    /// When the oldest export waiting has waited as long as a batch takes to
-    /// stage, so the lanes open are falling behind; `None` while no export
-    /// waits or no batch has been staged yet.
-    fn late_at(&self) -> Option<tokio::time::Instant> {
+    /// How long an export waits before it is late ([`LATE_AFTER_STAGES`]
+    /// average staging times); `None` before the first batch is staged.
+    fn late_after(&self) -> Option<Duration> {
         let stage = self.stage_micros.load(Ordering::Relaxed);
-        if stage == 0 {
-            return None;
-        }
+        (stage > 0).then(|| Duration::from_micros(stage) * LATE_AFTER_STAGES)
+    }
+
+    /// When the oldest export waiting grows late ([`Self::late_after`]), so
+    /// the lanes open are falling behind; `None` while no export waits or no
+    /// batch has been staged yet.
+    fn late_at(&self) -> Option<tokio::time::Instant> {
+        let after = self.late_after()?;
         let oldest = self.waiting.lock().exports.front()?.arrived;
-        Some(oldest + Duration::from_micros(stage))
+        Some(oldest + after)
     }
 
     /// Records that a batch took `took` to stage, and wakes the lanes, so one
@@ -546,8 +557,9 @@ fn batch_of<'a>(exports: impl Iterator<Item = &'a Export>) -> (usize, usize, usi
 /// Whether lane `lane` takes a batch of `rows` rows and `bytes` bytes now:
 /// one with its `own` exports (of a slice given up) always; otherwise the
 /// first lane any, and the others one at least half full, by rows or by
-/// bytes, or one whose oldest export is `late`: it has waited as long as a
-/// batch takes to stage, so the lanes open are not keeping up and a lane
+/// bytes, or one whose oldest export is `late`: it has waited
+/// [`LATE_AFTER_STAGES`] batches' staging time, so the lanes open are not
+/// keeping up and a lane
 /// more opens with the load before a half-full batch builds. While exports
 /// are at most half a batch each, a batch that stops at a bound is more than
 /// half full.
@@ -564,13 +576,14 @@ fn take(
     lane: usize,
     own: &mut VecDeque<Export>,
 ) -> Option<(Vec<Export>, Turn)> {
-    let stage = stager.stage_micros.load(Ordering::Relaxed);
+    let late_after = stager.late_after();
     let mut waiting = stager.waiting.lock();
-    let late = stage > 0
-        && waiting
+    let late = late_after.is_some_and(|after| {
+        waiting
             .exports
             .front()
-            .is_some_and(|oldest| oldest.arrived.elapsed() >= Duration::from_micros(stage));
+            .is_some_and(|oldest| oldest.arrived.elapsed() >= after)
+    });
     let (count, rows, bytes) = batch_of(own.iter().chain(waiting.exports.iter()));
     if count == 0 || !may_take(lane, !own.is_empty(), late, rows, bytes) {
         return None;
@@ -1173,7 +1186,7 @@ mod tests {
     }
 
     /// A lane past the first also takes a batch less than half full once its
-    /// oldest export has waited as long as a batch takes to stage on average,
+    /// oldest export has waited [`LATE_AFTER_STAGES`] average staging times,
     /// and never before a batch has staged (no average yet).
     #[tokio::test(start_paused = true)]
     async fn a_lane_past_the_first_takes_a_small_batch_once_its_oldest_export_is_late() {
@@ -1198,9 +1211,10 @@ mod tests {
         let arrived = tokio::time::Instant::now();
         assert_eq!(
             stager.late_at(),
-            Some(arrived + Duration::from_millis(200))
+            Some(arrived + Duration::from_millis(400))
         );
-        tokio::time::advance(Duration::from_millis(199)).await;
+        // One average staging time is the wait behind a busy first lane.
+        tokio::time::advance(Duration::from_millis(399)).await;
         assert_eq!(take_second(&mut own), None);
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(take_second(&mut own), Some(vec![2]));
@@ -1214,7 +1228,7 @@ mod tests {
         stager.staged_in(Duration::from_millis(10));
         assert_eq!(late_wake(&stager, 1), None, "no export waits");
         stager.queue(export(&stager, 1));
-        let late = tokio::time::Instant::now() + Duration::from_millis(10);
+        let late = tokio::time::Instant::now() + Duration::from_millis(20);
         assert_eq!(late_wake(&stager, 0), None);
         assert_eq!(late_wake(&stager, 1), Some(late));
 
