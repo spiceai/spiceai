@@ -447,8 +447,8 @@ fn disk_cache_settings_given(mb: bool, path: bool) -> Option<(String, String)> {
 /// `runtime.state.location`, which is where `cayenne_vnext: enabled` keeps
 /// them outside a cluster; anywhere else it does not apply. It is opened when
 /// the first object-native catalog gives it something to serve, sized by
-/// [`DiskCacheBudget`] (`0` in `runtime.params.cayenne_warm_tier_mb` makes it
-/// hold nothing); `dir` is `runtime.params.cayenne_warm_tier_path` (relative
+/// [`DiskCacheBudget`] (`0` in `runtime.params.cayenne_warm_tier_mb` turns it
+/// off); `dir` is `runtime.params.cayenne_warm_tier_path` (relative
 /// to `working_dir`), else `warm` under `data_dir`, the Spice data directory.
 fn disk_cache_decision(
     params: &HashMap<String, String>,
@@ -510,6 +510,14 @@ fn disk_cache_decision(
             )
         });
     }
+    // A size of `0` turns the warm tier off whatever the path, even an empty
+    // one: an INFO, never a WARN.
+    if zero_size {
+        return DiskCacheDecision::HoldsNothing {
+            message: disk_cache_zero_size_message(&location),
+            warn: false,
+        };
+    }
     let configured_dir = match configured_path {
         None => None,
         Some(raw) if raw.trim().is_empty() => {
@@ -525,13 +533,7 @@ fn disk_cache_decision(
         None if dir_configured => DiskCacheBudget::MostOfVolume,
         None => DiskCacheBudget::HalfOfVolume,
         Some(raw) => match raw.trim().parse::<u64>() {
-            // A size of `0` turns the warm tier off, with or without the path.
-            Ok(0) => {
-                return DiskCacheDecision::HoldsNothing {
-                    message: disk_cache_zero_size_message(&location),
-                    warn: false,
-                };
-            }
+            // Never `0` here: a size of `0` returned above.
             Ok(mb) => DiskCacheBudget::Configured(mb.saturating_mul(MIB)),
             Err(_) => {
                 return DiskCacheDecision::HoldsNothing {
@@ -2058,43 +2060,31 @@ mod test {
 
     /// A size of `0` makes a warm tier that is off: an INFO line,
     /// logged when the first object-native catalog is created, with or
-    /// without the path.
+    /// without the path, even an empty one.
     #[test]
     fn size_zero_holds_nothing() {
         let s3 = state("s3://bucket/state/");
-        for zero in ["0", " 0 "] {
-            assert_eq!(
-                holds_nothing(decide(
-                    &[VNEXT, (CAYENNE_WARM_TIER_MB_PARAM, zero)],
-                    Some(&s3),
-                    None
-                )),
-                (
-                    format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
-                    ),
-                    false
-                ),
-                "{zero:?}"
-            );
-        }
-        assert_eq!(
-            holds_nothing(decide(
-                &[
-                    VNEXT,
-                    (CAYENNE_WARM_TIER_MB_PARAM, "0"),
-                    (CAYENNE_WARM_TIER_PATH_PARAM, "/mnt/nvme/spice")
-                ],
-                Some(&s3),
-                None
-            )),
-            (
-                format!(
-                    "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
-                ),
-                false
-            )
+        let info = (
+            format!(
+                "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
+            ),
+            false,
         );
+        // With a path, empty or not, the decision is still the INFO, never
+        // `Open`, so the path's directory is not created.
+        for path in [None, Some("/mnt/nvme/spice"), Some(""), Some("  ")] {
+            for zero in ["0", " 0 ", "0 "] {
+                let mut entries = vec![VNEXT, (CAYENNE_WARM_TIER_MB_PARAM, zero)];
+                if let Some(path) = path {
+                    entries.push((CAYENNE_WARM_TIER_PATH_PARAM, path));
+                }
+                assert_eq!(
+                    holds_nothing(decide(&entries, Some(&s3), None)),
+                    info,
+                    "size {zero:?}, path {path:?}"
+                );
+            }
+        }
     }
 
     /// A setting given where the warm tier does not apply has no effect and
