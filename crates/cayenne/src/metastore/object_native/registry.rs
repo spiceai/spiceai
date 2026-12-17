@@ -1088,18 +1088,20 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<Option<String>> {
-        self.add_new_snapshot_files_and_advance_counters_under(files, &[(key, counters)])
+        self.add_new_snapshot_files_and_advance_counters_under(files, None, &[(key, counters)])
             .await
     }
 
     /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
     /// under several keys, `(key, counters)`, each of which must name the
-    /// files' dataset: the files and every counter commit together, or none.
+    /// files' dataset: the files, every counter, and the full-text run over
+    /// the files (when given) commit together, or none.
     /// # Errors
     /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
     pub async fn add_new_snapshot_files_and_advance_counters_under(
         &self,
         files: &[crate::metadata::SnapshotFile],
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let Some(first) = files.first() else {
@@ -1124,7 +1126,12 @@ impl ObjectNativeCatalog {
             }
         }
         domain
-            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, groups)
+            .add_new_snapshot_files_and_advance_counters(
+                &first.table_id,
+                files,
+                full_text_run,
+                groups,
+            )
             .await
     }
 

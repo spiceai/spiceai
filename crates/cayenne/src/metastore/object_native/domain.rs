@@ -1563,7 +1563,8 @@ impl Domain {
     /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
     /// enclosing deferred record): the counters never commit without the
     /// files, nor the files without the counters, whatever other change of
-    /// the same table commits meanwhile.
+    /// the same table commits meanwhile. The full-text run over the files,
+    /// when given, commits with them.
     ///
     /// Only files the table does not name yet are added. When one of `files`
     /// is in any snapshot's manifest, or retired, nothing commits and its path
@@ -1578,6 +1579,7 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
@@ -1585,6 +1587,9 @@ impl Domain {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
+        if let Some(run) = full_text_run {
+            actions.push(super::publish::full_text_run_action(table_id, run)?);
+        }
         for (key, counters) in groups {
             actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         }
