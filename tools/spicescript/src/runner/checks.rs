@@ -476,7 +476,7 @@ fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>)
 fn whole_message(message: &str, shown: usize) -> String {
     let flat = one_line(message, usize::MAX);
     if flat.chars().count() > shown {
-        format!("\nwhole status message: {flat}")
+        format!("\n{}{flat}", crate::ledger::WHOLE_STATUS_MESSAGE)
     } else {
         String::new()
     }

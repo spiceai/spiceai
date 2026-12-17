@@ -148,20 +148,34 @@ impl Entry {
     }
 
     /// Whether a failure is this entry's. A signature is the failure's first
-    /// line, as [`signature`] gives it. A `pattern` sees each line of the
-    /// failure whole, normalized the same way: the part it names can lie past
-    /// the cut a signature makes, as an error in the second of several
-    /// datasets a readiness failure lists does, or past the cut a step makes
-    /// on the first line, as the cause at the end of a long dataset status
-    /// message does (`assert-status` gives the message whole on the next line).
+    /// line, as [`signature`] gives it. A `pattern` sees that line whole,
+    /// normalized the same way, and the whole status message an
+    /// `assert-status` failure gives on a line of its own
+    /// ([`WHOLE_STATUS_MESSAGE`]): the part a pattern names can lie past the
+    /// cut a signature makes, as an error in the second of several datasets a
+    /// readiness failure lists does, or past the cut the step makes on the
+    /// first line, as the cause at the end of a long dataset error does. No
+    /// other line (a row dump, log lines) is matched.
     fn matches(&self, message: &str) -> bool {
         if let Some(pattern) = &self.pattern {
             return Regex::new(pattern)
-                .is_ok_and(|re| message.split('\n').any(|line| re.is_match(&normalized(line))));
+                .is_ok_and(|re| pattern_lines(message).any(|line| re.is_match(&normalized(line))));
         }
         let signature = signature(message);
         self.signature == signature || self.also.contains(&signature)
     }
+}
+
+/// How an `assert-status` failure starts the line that gives the status
+/// message whole, after a first line that cuts it.
+pub const WHOLE_STATUS_MESSAGE: &str = "whole status message: ";
+
+/// The lines of a failure a `pattern` sees: its first, and the whole status
+/// message of an `assert-status` failure.
+fn pattern_lines(message: &str) -> impl Iterator<Item = &str> {
+    let mut lines = message.split('\n');
+    let first = lines.next().unwrap_or_default();
+    std::iter::once(first).chain(lines.filter(|line| line.starts_with(WHOLE_STATUS_MESSAGE)))
 }
 
 fn failure_id(f: &Failure) -> (&str, &str, &str, Option<u64>) {
@@ -1039,6 +1053,12 @@ mod tests {
         let consumed =
             status("Bootstrap generation was consumed or superseded; its status cannot be reused");
         let other = status("the location's lease is held by another instance");
+        // Only the whole status line is seen past the first: a later line that
+        // happens to hold the cause (a row dump, a log line) is not.
+        let mut dumped = other.clone();
+        dumped.message.push_str(
+            "\n--- log\nwhole: Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
+        );
         assert_eq!(
             signature(&consumed.message),
             signature(&other.message),
@@ -1050,6 +1070,11 @@ mod tests {
             ledger.judge(&script, &[other]).changed.len(),
             1,
             "another cause of the same status is a change"
+        );
+        assert_eq!(
+            ledger.judge(&script, &[dumped]).changed.len(),
+            1,
+            "a cause on another line is not the status message"
         );
     }
 
