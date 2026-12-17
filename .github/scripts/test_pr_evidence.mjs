@@ -673,6 +673,10 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.ok(benchPushAt >= 0, 'testoperator_run_bench.yml has the push-snapshots job');
   const benchPush = benchCaller.slice(benchPushAt);
   assert.match(benchPush, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
+  // A run off trunk opens its PR against its own ref, so its branch names that ref: on
+  // trunk's branch, its snapshots would join the PR trunk's run set to merge by itself.
+  // The ref is added right after the id is first set, before the branch name is built.
+  assert.match(benchPush, /^ {10}BRANCH_ID="\$\{SPICED_COMMIT:-\$\{GITHUB_RUN_ID\}\}"\n(?: {10}#.*\n)+ {10}if \[ "\$\{GITHUB_REF\}" != "refs\/heads\/trunk" \]; then\n {12}BRANCH_ID="\$\(printf '%s' "\$\{GITHUB_REF\}" \| git hash-object --stdin \| cut -c1-12\)-\$\{BRANCH_ID\}"\n {10}fi\n[^]*^ {10}BASE_BRANCH=/m);
   assert.match(benchPush, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
   // The snapshot job runs the helpers from a copy of this run's commit, since it
   // checks out the snapshot branch before it calls them.
@@ -683,7 +687,7 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.match(cluster, /WORKLOAD="\$\{WORKLOAD\} queries=\$\{CB_SCENARIO_QUERY_FILE\}"/, 'scenario queries are part of the workload');
   assert.equal((cluster.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator cluster bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   // Runs that share a branch run one at a time, keyed on the same inputs as the branch.
-  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}-\$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}\n {6}cancel-in-progress: false$/m);
+  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ github\.ref \}\}-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}-\$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}\n {6}cancel-in-progress: false$/m);
   assert.match(benchPush, /^ {10}WL_POSTGRES_VERSION: \$\{\{ contains\(github\.event\.inputs\.spicepod_path, 'postgres'\) && \(github\.event\.inputs\.postgres_version \|\| '16'\) \|\| '' \}\}$/m, 'the PostgreSQL source version is part of the workload');
   assert.match(benchPush, /WORKLOAD="\$\{WORKLOAD\} postgres=\$\{WL_POSTGRES_VERSION\}"/);
   assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
@@ -767,6 +771,7 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   const pathLists = [...read('attestation_script_test.yml').matchAll(/^ {4}paths:\n((?: {6}- .*\n)+)/gm)].map((match) => match[1]);
   assert.equal(pathLists.length, 2, 'attestation_script_test.yml filters pull_request and push by path');
   for (const list of pathLists) {
+    assert.doesNotMatch(list, /^ {6}- ['"]?!/m, 'no exclusion takes a file back out of a list');
     const missing = [...filesRead].filter((name) => !list.includes(`- '.github/workflows/${name}'\n`));
     assert.deepEqual(missing, [], 'attestation_script_test.yml runs on a change to every workflow this test reads');
   }

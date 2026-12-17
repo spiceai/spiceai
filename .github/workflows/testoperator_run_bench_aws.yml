@@ -132,15 +132,15 @@ jobs:
     # The Databricks service principal's federation policy trusts this environment's subject.
     # The environment also holds the BigQuery workload identity federation settings (`BIGQUERY_*` secrets).
     environment: ci
-    # Runs of one workload pinned to one spiced commit share a snapshot branch and
-    # its PR (the caller's push-snapshots job), so they run one at a time: two
-    # at once could publish the PR's evidence out of order. The group names the
-    # same inputs as the branch key; an unpinned run is keyed by its own run id. So
+    # Runs of one workload on one ref, pinned to one spiced commit, share a snapshot
+    # branch and its PR (the caller's push-snapshots job), so they run one at a time: two
+    # at once could publish the PR's evidence out of order. The group names the ref and
+    # the same inputs as the branch key; an unpinned run is keyed by its own run id. So
     # only duplicates share a group, and a pending duplicate GitHub replaces loses
     # nothing. A PostgreSQL Spicepod's source version is part of the workload, so
     # the versions of one Spicepod do not replace each other while they wait.
     concurrency:
-      group: testoperator-bench-${{ inputs.spiced_commit || github.run_id }}-${{ inputs.query_set }}-sf${{ inputs.scale_factor }}-${{ inputs.spicepod_path }}-${{ inputs.layout }}-${{ inputs.scenario_query_file }}-${{ inputs.query_overrides }}-${{ contains(inputs.spicepod_path, 'postgres') && (inputs.postgres_version || '16') || '' }}
+      group: testoperator-bench-${{ github.ref }}-${{ inputs.spiced_commit || github.run_id }}-${{ inputs.query_set }}-sf${{ inputs.scale_factor }}-${{ inputs.spicepod_path }}-${{ inputs.layout }}-${{ inputs.scenario_query_file }}-${{ inputs.query_overrides }}-${{ contains(inputs.spicepod_path, 'postgres') && (inputs.postgres_version || '16') || '' }}
       cancel-in-progress: false
     name: Run benchmark e2e tests
     runs-on: ${{ inputs.runner_type }}
