@@ -8041,9 +8041,16 @@ mod tests {
             )
         }
 
+        /// Plans `sql` in a session whose list-files cache cannot hold the dataset's
+        /// listing, as on a large S3 prefix: every listing goes to the store.
         async fn guarded_plan(store: &Arc<MatrixStore>, sql: &str) -> String {
-            let ctx = SessionContext::new_with_config(
+            let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_object_list_cache_limit(1)
+                .build_arc()
+                .expect("runtime env");
+            let ctx = SessionContext::new_with_config_rt(
                 datafusion::prelude::SessionConfig::new().with_collect_statistics(false),
+                runtime,
             );
             ctx.register_table("t", guarded_partitioned(&ctx, store))
                 .expect("register table");
@@ -8074,7 +8081,7 @@ mod tests {
             assert_eq!(
                 store.lists(),
                 1,
-                "only the scan lists; the guard does not list the prefix first"
+                "only the scan lists its partition; the guard does not list the prefix first"
             );
         }
 
