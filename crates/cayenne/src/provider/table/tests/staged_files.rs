@@ -5478,3 +5478,140 @@ async fn a_cancelled_stage_leaves_no_write_behind() {
         rows_of([3])
     );
 }
+
+/// An inline entry of the fixture's table under `id`, holding rows
+/// `(id, id * 10)` for `ids` as the inline tier stores them.
+fn inline_entry_of(
+    provider: &CayenneTableProvider,
+    id: &str,
+    ids: &[i64],
+) -> crate::metadata::InlinedData {
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    let stream =
+        crate::provider::table::serialize_batches_to_ipc(&[id_value_batch(schema(), ids, &values)])
+            .expect("encode the rows");
+    crate::metadata::InlinedData {
+        inlined_id: id.to_string(),
+        table_id: provider.table_id().to_string(),
+        partition_key: None,
+        data_ipc: stream,
+        encoding: crate::inline_payload::Encoding::ArrowIpc,
+        record_count: i64::try_from(ids.len()).expect("a row count"),
+        sequence_number: 0,
+        created_at: String::new(),
+    }
+}
+
+/// Inline rows commit with counters only under keys that name their own
+/// dataset, so both are in its log: a key of another dataset, or no rows at
+/// all, is refused and nothing commits. Under the dataset's own keys the
+/// entry lands at the sequence given with both counters, and an entry the
+/// table already holds is answered with its id and commits no counter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_rows_commit_with_counters_only_under_their_datasets_keys() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_rows_keys", &ctx).await;
+    let provider = &fixture.provider;
+    let catalog = provider
+        .catalog()
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog");
+    let positions = format!("spice_sys_staged_batches/{}", provider.table_name());
+    let activity = format!("spice_sys_staged_slice_activity/{}", provider.table_name());
+    let entry = inline_entry_of(provider, "entry-1", &[10, 11]);
+    let position = [("a".to_string(), 1_i64)];
+    let stamp = [("a".to_string(), 1_000_i64)];
+    let stored = || async {
+        let mut entries: Vec<(String, i64, i64)> = provider
+            .catalog()
+            .get_inlined_data(provider.table_id())
+            .await
+            .expect("read the inline entries")
+            .into_iter()
+            .map(|entry| (entry.inlined_id, entry.record_count, entry.sequence_number))
+            .collect();
+        entries.sort();
+        entries
+    };
+
+    let error = catalog
+        .add_inlined_data_and_advance_counters_under(
+            std::slice::from_ref(&entry),
+            7,
+            &[
+                (positions.as_str(), position.as_slice()),
+                ("spice_sys_staged_slice_activity/another", stamp.as_slice()),
+            ],
+        )
+        .await
+        .expect_err("a key of another dataset is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("are not kept in the log of table"),
+        "refused for the other dataset's key, got: {error}"
+    );
+    let error = catalog
+        .add_inlined_data_and_advance_counters_under(
+            &[],
+            7,
+            &[(positions.as_str(), position.as_slice())],
+        )
+        .await
+        .expect_err("counters without rows are refused");
+    assert!(
+        error.to_string().contains("none were given"),
+        "refused for the missing rows, got: {error}"
+    );
+    assert_eq!(stored().await, Vec::new(), "a refusal commits no rows");
+    assert_eq!(
+        slice_positions(provider).await,
+        Vec::<(String, i64)>::new(),
+        "a refusal commits no counter"
+    );
+
+    let groups = [
+        (positions.as_str(), position.as_slice()),
+        (activity.as_str(), stamp.as_slice()),
+    ];
+    assert_eq!(
+        catalog
+            .add_inlined_data_and_advance_counters_under(std::slice::from_ref(&entry), 7, &groups)
+            .await
+            .expect("commit under the dataset's own keys"),
+        None
+    );
+    assert_eq!(stored().await, vec![("entry-1".to_string(), 2, 7)]);
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)]
+    );
+    assert_eq!(
+        dataset_counters(provider, "spice_sys_staged_slice_activity").await,
+        vec![("a".to_string(), 1_000)]
+    );
+
+    let next = [("a".to_string(), 2_i64)];
+    assert_eq!(
+        catalog
+            .add_inlined_data_and_advance_counters_under(
+                std::slice::from_ref(&entry),
+                8,
+                &[(positions.as_str(), next.as_slice())],
+            )
+            .await
+            .expect("an entry the table holds is answered"),
+        Some("entry-1".to_string())
+    );
+    assert_eq!(
+        stored().await,
+        vec![("entry-1".to_string(), 2, 7)],
+        "the entry is held once, at its first sequence"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)],
+        "an entry the table holds advances no counter"
+    );
+}

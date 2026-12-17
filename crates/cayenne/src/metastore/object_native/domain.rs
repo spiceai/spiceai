@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
-    metadata::{CreateTableOptions, SnapshotFile, TableStatistics},
+    metadata::{CreateTableOptions, InlinedData, SnapshotFile, TableStatistics},
 };
 use arrow_schema::SchemaRef;
 use cayenne_metastore_actions::{Action, DatasetState, Kind, ObjRef, Record, proto};
@@ -1549,6 +1549,73 @@ impl Domain {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
+        for (key, counters) in groups {
+            actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        }
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        inner.commit(actions).await?;
+        Ok(None)
+    }
+
+    /// Add `data`, inline entries of `table_id`, at `sequence`, as
+    /// [`crate::catalog::MetadataCatalog::commit_inlined_mutation`] adds the
+    /// rows of an append, and advance the counters of each `(key, counters)`
+    /// of `groups` as [`Self::set_sidecar_value_and_counters`] does, in one
+    /// commit (or in the enclosing deferred record): the counters never commit
+    /// without the entries, nor the entries without the counters, whatever
+    /// other change of the same table commits meanwhile.
+    ///
+    /// Each entry is added under the id it carries. When the table already
+    /// holds an entry under one of them, nothing commits and that id is
+    /// returned: adding it again would hold its rows twice, which the state
+    /// refuses and which would stop the log. The check and the commit hold
+    /// the log, so no other entry lands in between.
+    /// # Errors
+    /// Returns an error when an entry carries no id, two of them carry the
+    /// same one, one is of another table, a counter name is empty, the table
+    /// is unknown, or the commit is not accepted.
+    pub(super) async fn add_inlined_data_and_advance_counters(
+        &self,
+        table_id: &str,
+        data: &[InlinedData],
+        sequence: i64,
+        groups: &[(&str, &[(String, i64)])],
+    ) -> CatalogResult<Option<String>> {
+        let mut inner = self.inner.take().await;
+        // A log that accepts no change may still hold, applied, a change that
+        // never committed, until it has read its state back: an entry found
+        // in that state is not one the table holds.
+        inner.ensure_accepting()?;
+        let table = inner.table(table_id)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in data {
+            if entry.table_id != table_id {
+                return Err(invalid("inline data table does not match commit table"));
+            }
+            if entry.inlined_id.is_empty() {
+                return Err(invalid(
+                    "an inline entry that commits with counters carries no id",
+                ));
+            }
+            if !ids.insert(entry.inlined_id.as_str()) {
+                return Err(invalid(format!(
+                    "inline entry id {} is given twice",
+                    entry.inlined_id
+                )));
+            }
+        }
+        if let Some(held) = data
+            .iter()
+            .find(|entry| table.inlined_data.contains_key(&entry.inlined_id))
+        {
+            return Ok(Some(held.inlined_id.clone()));
+        }
+        let mut actions: Vec<Action> = data
+            .iter()
+            .map(|entry| actions::add_inlined(table_id, entry, &entry.inlined_id, sequence))
+            .collect();
         for (key, counters) in groups {
             actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         }
@@ -3320,6 +3387,343 @@ mod tests {
             "s3 still replays as written"
         );
         assert_eq!(current(&replayed.state), current(&written.state));
+    }
+
+    const ROWS_TABLE: &str = "t";
+    const SLICE_POSITIONS: &str = "spice_sys_staged_batches/orders";
+    const SLICE_ACTIVITY: &str = "spice_sys_staged_slice_activity/orders";
+
+    /// A log holding the table [`ROWS_TABLE`] of dataset `orders`, in `store`.
+    async fn log_with_a_table(store: &Arc<dyn ObjectStore>, config: NativeCatalogConfig) -> Domain {
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let domain = Domain::create_with_config(
+            Arc::clone(store),
+            Path::from("catalog"),
+            config,
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        domain
+            .commit_actions(vec![Action::new(Kind::CreateTable(proto::CreateTable {
+                table_id: ROWS_TABLE.into(),
+                name: "orders".into(),
+                path: "data".into(),
+                current_snapshot_id: "s0".into(),
+                ..proto::CreateTable::default()
+            }))])
+            .await
+            .expect("create the table");
+        domain
+    }
+
+    /// An inline entry of [`ROWS_TABLE`] under `id`, holding `payload`.
+    fn inline_entry(id: &str, payload: &[u8], rows: i64) -> crate::metadata::InlinedData {
+        crate::metadata::InlinedData {
+            inlined_id: id.to_string(),
+            table_id: ROWS_TABLE.to_string(),
+            partition_key: None,
+            data_ipc: payload.to_vec(),
+            encoding: crate::inline_payload::Encoding::ArrowIpc,
+            record_count: rows,
+            sequence_number: 0,
+            created_at: String::new(),
+        }
+    }
+
+    /// The counters a staged batch of slice `a` commits with its rows: its
+    /// number as the slice's position, and `stamp` as the slice's activity.
+    fn slice_counters(number: i64, stamp: i64) -> [(&'static str, Vec<(String, i64)>); 2] {
+        [
+            (SLICE_POSITIONS, vec![("a".to_string(), number)]),
+            (SLICE_ACTIVITY, vec![("a".to_string(), stamp)]),
+        ]
+    }
+
+    /// The log in `store`, replayed from what the store holds.
+    async fn replayed_from(store: &Arc<dyn ObjectStore>) -> super::Replayed {
+        let (_, opened) = Reader::open(Arc::clone(store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        replay_state(opened).expect("replay the log")
+    }
+
+    /// An inline entry's `(payload, rows, sequence)`, then slice `a`'s position
+    /// and its activity, as a state holds them.
+    type RowsAndCounters = (Option<(Vec<u8>, i64, i64)>, Option<i64>, Option<i64>);
+
+    /// The inline entry `id` of [`ROWS_TABLE`] in `state`, and slice `a`'s
+    /// position and activity.
+    fn rows_and_counters(state: &DatasetState, id: &str) -> RowsAndCounters {
+        let counter = |key: &str| {
+            state
+                .positions
+                .get(&(key.to_string(), "a".to_string()))
+                .map(|bytes| {
+                    i64::from_be_bytes(bytes.as_slice().try_into().expect("an 8-byte counter"))
+                })
+        };
+        (
+            state.tables[ROWS_TABLE]
+                .inlined_data
+                .get(id)
+                .map(|entry| (entry.raw_payload.to_vec(), entry.count, entry.seq)),
+            counter(SLICE_POSITIONS),
+            counter(SLICE_ACTIVITY),
+        )
+    }
+
+    /// Inline rows and the counters given with them commit in one record of
+    /// the log, and its replay yields both: the entry under its id with its
+    /// payload, row count and sequence, and each counter at its value. An
+    /// entry the table already holds is answered with its id and commits
+    /// nothing, the counters given with it included, and the log goes on.
+    #[tokio::test]
+    async fn inline_rows_and_their_counters_commit_in_one_record() {
+        use cayenne_metastore_actions::Kind;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = log_with_a_table(&store, NativeCatalogConfig::default()).await;
+        let counters = slice_counters(1, 1_000);
+        let groups: Vec<(&str, &[(String, i64)])> = counters
+            .iter()
+            .map(|(key, counters)| (*key, counters.as_slice()))
+            .collect();
+        assert_eq!(
+            domain
+                .add_inlined_data_and_advance_counters(
+                    ROWS_TABLE,
+                    &[inline_entry("e1", b"rows-1", 3)],
+                    7,
+                    &groups,
+                )
+                .await
+                .expect("commit the rows with the counters"),
+            None,
+            "the entry is new, so it commits"
+        );
+
+        let replayed = replayed_from(&store).await;
+        let carrying: Vec<Vec<&'static str>> = replayed
+            .since_floor
+            .iter()
+            .flat_map(|(_, records)| records)
+            .filter(|record| {
+                record.actions.iter().any(
+                    |action| matches!(&action.kind, Some(Kind::AddInlinedData(row)) if row.id == "e1"),
+                )
+            })
+            .map(|record| {
+                record
+                    .actions
+                    .iter()
+                    .map(|action| match &action.kind {
+                        Some(Kind::AddInlinedData(_)) => "rows",
+                        Some(Kind::AdvanceSourcePosition(position))
+                            if position.source == SLICE_POSITIONS
+                                && position.partition == "a"
+                                && position.position == 1_i64.to_be_bytes() =>
+                        {
+                            "position"
+                        }
+                        Some(Kind::AdvanceSourcePosition(position))
+                            if position.source == SLICE_ACTIVITY
+                                && position.partition == "a"
+                                && position.position == 1_000_i64.to_be_bytes() =>
+                        {
+                            "activity"
+                        }
+                        _ => "other",
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            carrying,
+            vec![vec!["rows", "position", "activity"]],
+            "one record carries the rows, the position and the activity, and nothing else"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed.state, "e1"),
+            (Some((b"rows-1".to_vec(), 3, 7)), Some(1), Some(1_000)),
+            "the replayed log holds the entry and both counters"
+        );
+
+        // The same entry again, with counters past the committed ones.
+        let later = slice_counters(2, 2_000);
+        let later_groups: Vec<(&str, &[(String, i64)])> = later
+            .iter()
+            .map(|(key, counters)| (*key, counters.as_slice()))
+            .collect();
+        assert_eq!(
+            domain
+                .add_inlined_data_and_advance_counters(
+                    ROWS_TABLE,
+                    &[inline_entry("e1", b"rows-1-again", 3)],
+                    8,
+                    &later_groups,
+                )
+                .await
+                .expect("an entry the table holds is answered, not refused by the log"),
+            Some("e1".to_string()),
+            "the table already holds the entry"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e1"),
+            (Some((b"rows-1".to_vec(), 3, 7)), Some(1), Some(1_000)),
+            "an entry the table holds commits nothing: neither its rows nor the counters given with it"
+        );
+        assert_eq!(
+            domain
+                .add_inlined_data_and_advance_counters(
+                    ROWS_TABLE,
+                    &[inline_entry("e2", b"rows-2", 1)],
+                    8,
+                    &later_groups,
+                )
+                .await
+                .expect("the log still accepts changes"),
+            None
+        );
+        let state = replayed_from(&store).await.state;
+        assert_eq!(
+            rows_and_counters(&state, "e2"),
+            (Some((b"rows-2".to_vec(), 1, 8)), Some(2), Some(2_000))
+        );
+        assert_eq!(
+            rows_and_counters(&state, "e1").0,
+            Some((b"rows-1".to_vec(), 3, 7)),
+            "the first entry is kept as it was"
+        );
+    }
+
+    /// Inline rows and their counters land together or not at all. When the
+    /// store refuses the record, the log holds neither the entry nor a
+    /// counter, and a retry commits both. When the store applies the record
+    /// and its answer is lost, the log holds both, and a retry is answered
+    /// that the table holds the entry.
+    #[tokio::test]
+    async fn inline_rows_and_their_counters_land_together_or_not_at_all() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let domain = log_with_a_table(
+            &store,
+            // No retry: the commit's first answer is its outcome.
+            NativeCatalogConfig {
+                publish_attempts: 0,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await;
+        let is_head = |path: &Path| path.as_ref().ends_with("/head");
+        let commit = |id: &'static str, number: i64, stamp: i64| {
+            let domain = &domain;
+            async move {
+                let counters = slice_counters(number, stamp);
+                let groups: Vec<(&str, &[(String, i64)])> = counters
+                    .iter()
+                    .map(|(key, counters)| (*key, counters.as_slice()))
+                    .collect();
+                domain
+                    .add_inlined_data_and_advance_counters(
+                        ROWS_TABLE,
+                        &[inline_entry(id, id.as_bytes(), 2)],
+                        number,
+                        &groups,
+                    )
+                    .await
+            }
+        };
+        // Once the log has read its state back after a commit that failed.
+        let retried = |id: &'static str, number: i64, stamp: i64| {
+            let commit = &commit;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        match commit(id, number, stamp).await {
+                            Ok(held) => break held,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the log accepts changes again once it has read its state back")
+            }
+        };
+
+        // The log's writer sends a record's head three times before it gives
+        // up: refuse all three.
+        let refused_heads = || {
+            faults
+                .blocked()
+                .iter()
+                .filter(|(path, _, _)| is_head(path))
+                .count()
+        };
+        let refused_before = refused_heads();
+        for _ in 0..3 {
+            faults.arm(Op::Cas, is_head, Fault::Fail);
+        }
+        let error = commit("e1", 1, 1_000)
+            .await
+            .expect_err("a commit the store refused fails");
+        assert_eq!(
+            refused_heads() - refused_before,
+            3,
+            "precondition: the record was refused, got: {error}"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e1"),
+            (None, None, None),
+            "a refused record leaves neither the rows nor a counter"
+        );
+        assert_eq!(
+            retried("e1", 1, 1_000).await,
+            None,
+            "the retry of a record that did not land commits it"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e1"),
+            (Some((b"e1".to_vec(), 2, 1)), Some(1), Some(1_000))
+        );
+
+        // The record lands and its answer is lost, and the log writer's own
+        // read of the head fails too, so the commit reports a failure.
+        let seen = faults.log().len();
+        faults.arm(Op::Cas, is_head, Fault::DropResponse);
+        faults.arm(Op::Get, is_head, Fault::Fail);
+        commit("e2", 2, 2_000)
+            .await
+            .expect_err("a commit whose answer was lost reports a failure");
+        assert_eq!(
+            faults.log()[seen..]
+                .iter()
+                .filter(|applied| applied.op == Op::Cas && is_head(&applied.path))
+                .map(|applied| applied.result.is_ok())
+                .next(),
+            Some(true),
+            "precondition: the record was applied and its answer lost"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e2"),
+            (Some((b"e2".to_vec(), 2, 2)), Some(2), Some(2_000)),
+            "a record that landed holds the rows and both counters"
+        );
+        assert_eq!(
+            retried("e2", 2, 2_000).await,
+            Some("e2".to_string()),
+            "the retry of a record that landed finds its entry"
+        );
     }
 
     /// A compaction naming every file of a large table is restated and applied
