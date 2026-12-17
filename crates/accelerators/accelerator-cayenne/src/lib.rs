@@ -764,7 +764,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_tier_errors",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative errors of a Cayenne tier, by operation: reading byte ranges it holds (read), storing blocks in it (fill), removing blocks from it (evict), or a block it held but did not read from its disk within 1 s (read_timeout). The read goes to the object store and still succeeds; a read_timeout read waited up to 1 s first.",
+        description: "Cumulative errors of a Cayenne tier, by operation. A read that fails on the tier is served from the object store and still succeeds.",
         unit: "{error}",
         series: &[
             (|r| r.warm.read_errors, &[WARM, ("operation", "read")]),
