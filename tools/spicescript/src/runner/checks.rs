@@ -469,16 +469,19 @@ fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>)
     format!("{name} {now} ({delta:+} {from})")
 }
 
-/// A status message cut to `shown` characters on a failure's first line, whole on a line of its
-/// own after it: the cause a dataset error ends with often lies past the cut, and a ledger
-/// `pattern` matches it there while the signature, the first line, stays as short as before.
-/// Empty when nothing was cut.
-fn whole_message(message: &str, shown: usize) -> String {
-    let flat = one_line(message, usize::MAX);
-    if flat.chars().count() > shown {
-        format!("\n{}{flat}", crate::ledger::WHOLE_STATUS_MESSAGE)
-    } else {
-        String::new()
+/// An `assert-status` failure that `head` begins: its first line shows `seen`, whose status
+/// message is cut, and when the cut dropped part of the message, a line of its own repeats the
+/// first line with the message whole ([`crate::ledger::UNCUT_FIRST_LINE`]). The cause a dataset
+/// error ends with often lies past the cut; a ledger `pattern` matches it there together with the
+/// check that failed, the status and readiness, while the signature, the first line, stays as
+/// before.
+fn status_failure(head: &str, seen: &str, whole: Option<&str>) -> String {
+    match whole {
+        Some(whole) => format!(
+            "{head}{seen}\n{}{head}{whole}",
+            crate::ledger::UNCUT_FIRST_LINE
+        ),
+        None => format!("{head}{seen}"),
     }
 }
 
@@ -499,22 +502,31 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
                 .unwrap_or("")
                 .to_string();
             let ready = instance.spiced.ready().await;
-            let seen = format!(
-                "status={status} ready={ready} message={}",
-                one_line(&message, 160)
-            );
-            let whole = whole_message(&message, 160);
+            let shown = |message: &str| format!("status={status} ready={ready} message={message}");
+            let seen = shown(&one_line(&message, 160));
+            let flat = one_line(&message, usize::MAX);
+            let whole = (flat.chars().count() > 160).then(|| shown(&flat));
+            let failure = |head: String| status_failure(&head, &seen, whole.as_deref());
             if let Some(want) = &step.status {
-                ensure!(&status == want, "expected status {want}, saw {seen}{whole}");
+                ensure!(
+                    &status == want,
+                    "{}",
+                    failure(format!("expected status {want}, saw "))
+                );
             }
             if let Some(want) = &step.message_contains {
                 ensure!(
                     message.contains(want.as_str()),
-                    "expected a message containing '{want}', saw {seen}{whole}"
+                    "{}",
+                    failure(format!("expected a message containing '{want}', saw "))
                 );
             }
             if let Some(want) = step.ready {
-                ensure!(ready == want, "expected ready={want}, saw {seen}{whole}");
+                ensure!(
+                    ready == want,
+                    "{}",
+                    failure(format!("expected ready={want}, saw "))
+                );
             }
             let set = |field: &String| info.get(field).is_some_and(|v| !v.is_null());
             for field in &step.has {

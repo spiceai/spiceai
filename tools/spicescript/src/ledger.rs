@@ -150,8 +150,8 @@ impl Entry {
     /// Whether a failure is this entry's. A signature is the failure's first
     /// line, as [`signature`] gives it. A `pattern` sees that line whole,
     /// normalized the same way, and, for an `assert-status` step's failure,
-    /// the whole status message it gives on a line of its own
-    /// ([`WHOLE_STATUS_MESSAGE`]): the part a pattern names can lie past the
+    /// the line that repeats it with the status message uncut
+    /// ([`UNCUT_FIRST_LINE`]): the part a pattern names can lie past the
     /// cut a signature makes, as an error in the second of several datasets a
     /// readiness failure lists does, or past the cut the step makes on the
     /// first line, as the cause at the end of a long dataset error does. No
@@ -166,18 +166,18 @@ impl Entry {
     }
 }
 
-/// How an `assert-status` failure starts the line that gives the status
-/// message whole, after a first line that cuts it.
-pub const WHOLE_STATUS_MESSAGE: &str = "whole status message: ";
+/// How an `assert-status` failure starts the line that repeats its first line
+/// with the status message uncut, when the first line cuts it.
+pub const UNCUT_FIRST_LINE: &str = "uncut: ";
 
-/// The lines of a failure a `pattern` sees: its first, and the whole status
-/// message of an `assert-status` step's failure.
+/// The lines of a failure a `pattern` sees: its first, and the uncut first
+/// line of an `assert-status` step's failure.
 fn pattern_lines(failure: &Failure) -> impl Iterator<Item = &str> {
     let status = failure.key.starts_with("assert-status:");
     let mut lines = failure.message.split('\n');
     let first = lines.next().unwrap_or_default();
     std::iter::once(first)
-        .chain(lines.filter(move |line| status && line.starts_with(WHOLE_STATUS_MESSAGE)))
+        .chain(lines.filter(move |line| status && line.starts_with(UNCUT_FIRST_LINE)))
 }
 
 fn failure_id(f: &Failure) -> (&str, &str, &str, Option<u64>) {
@@ -1034,43 +1034,106 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_matches_the_whole_status_message_on_the_line_after_the_cut() {
+    fn a_pattern_matches_the_uncut_first_line_after_the_cut() {
         let script = script_in("t/known-failing/g");
         let mut bootstrap = entry("a", false);
         bootstrap.pattern = Some(
-            "^whole status message: .*Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded".into(),
+            "^uncut: expected status Ready, saw status=Error ready=false message=.*Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded".into(),
         );
         let ledger = ledger(&script, vec![bootstrap]);
-        let status = |cause: &str| {
+        let status = |ready: bool, cause: &str| {
             let message = format!(
                 "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
             );
+            let head = "expected status Ready, saw ";
             let mut f = failure("a");
             f.message = format!(
-                "expected status Ready, saw status=Error ready=false message={}…\nwhole status message: {message}",
+                "{head}status=Error ready={ready} message={}…\n{UNCUT_FIRST_LINE}{head}status=Error ready={ready} message={message}",
                 message.chars().take(160).collect::<String>()
             );
             f
         };
         let consumed =
-            status("Bootstrap generation was consumed or superseded; its status cannot be reused");
-        let other = status("the location's lease is held by another instance");
+            "Bootstrap generation was consumed or superseded; its status cannot be reused";
+        let other = status(false, "the location's lease is held by another instance");
         assert_eq!(
-            signature(&consumed.message),
+            signature(&status(false, consumed).message),
             signature(&other.message),
             "the test needs causes the first line cannot tell apart"
         );
-        let verdict = ledger.judge(&script, &[consumed]);
+        let verdict = ledger.judge(&script, &[status(false, consumed)]);
         assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
         assert_eq!(
             ledger.judge(&script, &[other]).changed.len(),
             1,
             "another cause of the same status is a change"
         );
+        assert_eq!(
+            ledger
+                .judge(&script, &[status(true, consumed)])
+                .changed
+                .len(),
+            1,
+            "the same cause while the runtime reports ready is a change"
+        );
+    }
+
+    /// The committed entry of the rename known failure: its cause, with the
+    /// dataset in error and the runtime not ready, and nothing else.
+    #[test]
+    fn the_rename_known_failure_is_its_cause_while_not_ready() {
+        let mut script = script_in(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test/spicescript/known-failing/cayenne"
+        ));
+        script.file_stem = "object-native-otlp-rename-same-table".into();
+        let ledger = Ledger::load(std::slice::from_ref(&script)).expect("the ledger loads");
+        let status = |status: &str, ready: bool, cause: &str| {
+            let message = format!(
+                "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
+            );
+            let head = "expected status Ready, saw ";
+            Failure {
+                run: script.file_stem.clone(),
+                who: "default".into(),
+                step: 6,
+                key: "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}"
+                    .into(),
+                what: "assert-status".into(),
+                query: None,
+                labels: Vec::new(),
+                message: format!(
+                    "{head}status={status} ready={ready} message={}…\n{UNCUT_FIRST_LINE}{head}status={status} ready={ready} message={message}",
+                    message.chars().take(160).collect::<String>()
+                ),
+            }
+        };
+        let consumed =
+            "Bootstrap generation was consumed or superseded; its status cannot be reused";
+        let verdict = |failure: Failure| {
+            let verdict = ledger.judge(&script, &[failure]);
+            (verdict.expected, verdict.changed.len())
+        };
+        assert_eq!(verdict(status("Error", false, consumed)), (1, 0));
+        assert_eq!(verdict(status("Error", true, consumed)), (0, 1), "ready");
+        assert_eq!(
+            verdict(status("Refreshing", false, consumed)),
+            (0, 1),
+            "status"
+        );
+        assert_eq!(
+            verdict(status(
+                "Error",
+                false,
+                "the location's lease is held by another instance"
+            )),
+            (0, 1),
+            "cause"
+        );
     }
 
     #[test]
-    fn a_pattern_sees_no_later_line_of_a_failure_but_the_whole_status_message() {
+    fn a_pattern_sees_no_later_line_of_a_failure_but_the_uncut_first_line() {
         let script = script_in("t/known-failing/g");
         let drained = |key: &str| {
             let mut e = entry("a", false);
@@ -1100,17 +1163,17 @@ mod tests {
             changed(
                 "query: SELECT 1",
                 format!(
-                    "answer differs from the expected one: RowCountMismatch {{ expected: 3, actual: 4 }}\n{WHOLE_STATUS_MESSAGE}Execution error: Bootstrap generation was consumed or superseded"
+                    "answer differs from the expected one: RowCountMismatch {{ expected: 3, actual: 4 }}\n{UNCUT_FIRST_LINE}Execution error: Bootstrap generation was consumed or superseded"
                 )
             ),
             (0, 1),
-            "only an assert-status failure's whole status line is seen"
+            "only an assert-status failure's uncut first line is seen"
         );
         assert_eq!(
             changed(
                 &status_key,
                 format!(
-                    "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset…\n{WHOLE_STATUS_MESSAGE}Failed to setup the dataset public.otel_logs (otlp). Execution error: Bootstrap generation was consumed or superseded"
+                    "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset…\n{UNCUT_FIRST_LINE}expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Execution error: Bootstrap generation was consumed or superseded"
                 )
             ),
             (1, 0)

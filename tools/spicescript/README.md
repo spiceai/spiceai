@@ -1090,9 +1090,10 @@ handle failures that depend on timing:
   details vary too much to list around a stable core (which reader saw a
   torn read, which operator ran out of memory). It sees the failure's first
   line whole, normalized as a signature is, and nothing after it but the
-  line on which `assert-status` gives a long status message whole
-  (`whole status message: …`) after cutting it on the first line, so a
-  pattern can pin the cause a dataset error ends with.
+  line on which `assert-status` repeats its first line with a long status
+  message uncut (`uncut: expected status Ready, saw status=Error ready=false
+  message=…`), so a pattern can pin the cause a dataset error ends with
+  together with the status and readiness the step saw.
 
 A fourth ties a failure to the one that causes it, which a signature alone
 cannot do:
