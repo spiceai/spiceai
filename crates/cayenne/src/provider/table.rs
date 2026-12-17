@@ -31,6 +31,8 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+mod native_fts_demo;
+
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -2001,7 +2003,9 @@ pub(crate) const SEQ_RESERVE_BLOCK: i64 = 1024;
 /// The refill durably bumps `persisted_hi` (an fsynced `UPDATE … RETURNING`)
 /// BEFORE advancing `next` past the newly reserved range, so a crash/restart
 /// reseeds from a DB high-water that is `>=` every value ever handed out and
-/// therefore never reissues one. See `reserve_sequences_local`.
+/// therefore never reissues one. See `reserve_sequences_local`. Reloading the
+/// inline visibility watermark from the catalog also raises `persisted_hi` to
+/// at least the catalog's sequence and `next` above it ([`Self::skip_past`]).
 pub(crate) struct SeqAllocator {
     /// Next sequence number to hand out.
     next: i64,
@@ -2010,6 +2014,15 @@ pub(crate) struct SeqAllocator {
     /// Whether this table may write: bound when it opened, so a table seeded
     /// before another instance wrote the dataset refuses until it reopens.
     writes: crate::catalog::DataWriteGate,
+}
+
+impl SeqAllocator {
+    /// Hand out only sequences above `sequence`, the catalog's sequence for
+    /// the table, as opening the table at that sequence does.
+    fn skip_past(&mut self, sequence: i64) {
+        self.persisted_hi = self.persisted_hi.max(sequence);
+        self.next = self.next.max(sequence.saturating_add(1));
+    }
 }
 
 /// Reserve `count` (>= 1) consecutive sequence numbers from a shared in-memory
@@ -2931,6 +2944,9 @@ struct CachedSnapshotListing {
     /// Captured file set these statistics enrich, when built for a scan view.
     /// A query may reuse the enrichment only for that same immutable file set.
     source_files: Option<Arc<Vec<PartitionedFile>>>,
+    /// The tag index of `files` for a table with a partition key, built by the
+    /// first scan that prunes by the key.
+    tagged: std::sync::OnceLock<super::partition_key::TaggedListing>,
 }
 
 impl ScanViewCache {
@@ -8485,20 +8501,34 @@ pub(crate) enum RewriteOrder {
     /// Lexicographic, by `sort_columns` entries (see
     /// `util::stream_utils::sort_plan`).
     Sorted(Vec<String>),
-    /// Along the Hilbert curve over the columns at these schema indices.
+    /// By the values of the one clustering column at this schema index,
+    /// ascending, NULLs last (see `clustering::single_column_ordering`).
+    Column(usize),
+    /// Along the Hilbert curve over the clustering columns at these schema
+    /// indices.
     Curve(Vec<usize>),
 }
 
 impl RewriteOrder {
-    /// A curve over `curve_indices` when there are any, else a sort by
-    /// `sort_columns` when there are any, else no order.
+    /// A clustering over `curve_indices` when there are any
+    /// ([`Self::clustered`]), else a sort by `sort_columns` when there are any,
+    /// else no order.
     fn new(curve_indices: Vec<usize>, sort_columns: Vec<String>) -> Self {
         if !curve_indices.is_empty() {
-            Self::Curve(curve_indices)
+            Self::clustered(curve_indices)
         } else if !sort_columns.is_empty() {
             Self::Sorted(sort_columns)
         } else {
             Self::Unordered
+        }
+    }
+
+    /// A clustering over the columns at `indices`: one column sorts on its own
+    /// values, more follow the Hilbert curve.
+    fn clustered(indices: Vec<usize>) -> Self {
+        match indices.as_slice() {
+            &[index] => Self::Column(index),
+            _ => Self::Curve(indices),
         }
     }
 
@@ -27791,7 +27821,7 @@ impl CayenneTableProvider {
         super::delta_encoding::WritePolicy,
     )> {
         let order = if self.context.has_cluster_by() {
-            RewriteOrder::Curve(self.configured_clustering_indices())
+            RewriteOrder::clustered(self.configured_clustering_indices())
         } else if self.context.sort_columns_are_authoritative() {
             RewriteOrder::Sorted(self.context.sort_columns().to_vec())
         } else {
@@ -31490,7 +31520,9 @@ impl CayenneTableProvider {
             Ok(report) if report.skipped.is_some() => None,
             // Retiring returns no space itself: the retirement sweep deletes the
             // objects later and counts them under this operation.
-            Ok(report) if !report.retired.is_empty() => Some(MaintenanceOutcome::Applied),
+            Ok(report) if !report.retired.is_empty() || report.aborted_uploads > 0 => {
+                Some(MaintenanceOutcome::Applied)
+            }
             Ok(_) => Some(MaintenanceOutcome::NoOp),
             Err(_) => Some(MaintenanceOutcome::Failed),
         };
@@ -31690,6 +31722,18 @@ impl CayenneTableProvider {
         report.retired_index_runs = self
             .retire_unregistered_index_runs(native, &table_id, &table_prefix, &objects)
             .await?;
+        // After the held keys are read: an upload they miss either began after
+        // `store_now`, and is young, or has completed or been aborted, and an
+        // abort of it changes nothing.
+        self.abort_unfinished_uploads(
+            native,
+            &table_prefix,
+            store_now,
+            floor,
+            &held_keys,
+            &mut report,
+        )
+        .await;
         if doomed.is_empty() {
             return Ok(report);
         }
@@ -31735,6 +31779,126 @@ impl CayenneTableProvider {
         }
         report.retired = retired;
         Ok(report)
+    }
+
+    /// Abort the unfinished multipart uploads under the table's directory that
+    /// the store dates older than `floor` against `store_now` and that no write
+    /// of this process holds (`held_keys`), when the location's store can list
+    /// them and this instance writes the table (see [`super::orphan_sweep`]). A
+    /// failure is recorded in the report and logged, and never fails the sweep.
+    async fn abort_unfinished_uploads(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        table_prefix: &ObjectStorePath,
+        store_now: chrono::DateTime<chrono::Utc>,
+        floor: std::time::Duration,
+        held_keys: &HashSet<String>,
+        report: &mut super::orphan_sweep::OrphanSweep,
+    ) {
+        use super::orphan_sweep::{Placement, older_than_floor, placement};
+
+        let Some(uploads) = native.unfinished_uploads() else {
+            report.uploads_skipped =
+                Some("the location's store cannot list unfinished uploads".to_string());
+            return;
+        };
+        // A replica never aborts, so it does not list either: no request, and
+        // no warning about permissions it does not need.
+        if !self.table_writes.allows() {
+            report.uploads_skipped = Some("this instance does not write the table".to_string());
+            return;
+        }
+        // Taken one at a time as the store lists them, a page at a time, and
+        // each aborted before the next page is listed: the sweep holds one
+        // page, however many uploads are left.
+        let mut listed = uploads.list(table_prefix);
+        // Whether the stored head still carries this instance's generation,
+        // read once before the first abort. An abort needs no fence: it can
+        // only make an upload fail. This check spares the new writer's
+        // in-flight uploads from an instance that does not know another has
+        // taken the table over, as one whose clock stood still while its
+        // lease lapsed.
+        let mut head_is_own: Option<bool> = None;
+        while let Some(upload) = listed.next().await {
+            let upload = match upload {
+                Ok(upload) => upload,
+                Err(error) => {
+                    super::orphan_sweep::warn_unfinished_uploads_failed(
+                        self.table_name(),
+                        "list",
+                        &error,
+                    );
+                    report.uploads_skipped = Some(error.to_string());
+                    return;
+                }
+            };
+            let Some(relative) = crate::object_relative(table_prefix, &upload.location) else {
+                continue;
+            };
+            // Read now, after the store listed it: an upload open then and
+            // closed since has completed or aborted, and an abort of it changes
+            // nothing.
+            let held = self.uncommitted_files.holds_open_upload(&upload.location)
+                || match placement(relative) {
+                    Placement::Flat { file }
+                    | Placement::Deletion { file }
+                    | Placement::Staging { file, .. } => held_keys.contains(file),
+                    Placement::Other => false,
+                };
+            if held {
+                report.uploads_kept_in_flight += 1;
+                continue;
+            }
+            if !older_than_floor(upload.initiated, store_now, floor) {
+                report.uploads_kept_young += 1;
+                continue;
+            }
+            // Checked before every abort: the lease can lapse during the pass,
+            // and an instance that does not write the table never aborts.
+            if !self.table_writes.allows() {
+                report.uploads_skipped = Some("this instance does not write the table".to_string());
+                return;
+            }
+            if head_is_own.is_none() {
+                match native
+                    .head_at_own_generation(&self.table_metadata.table_id)
+                    .await
+                {
+                    Ok(Some(own)) => head_is_own = Some(own),
+                    Ok(None) => {
+                        report.uploads_skipped =
+                            Some("this instance does not write the table".to_string());
+                        return;
+                    }
+                    Err(error) => {
+                        report.uploads_skipped = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
+            if head_is_own != Some(true) {
+                report.uploads_skipped =
+                    Some("another instance has taken the table over".to_string());
+                return;
+            }
+            if let Err(error) = uploads.abort(&upload).await {
+                super::orphan_sweep::warn_unfinished_uploads_failed(
+                    self.table_name(),
+                    "abort",
+                    &error,
+                );
+                report.uploads_skipped = Some(error.to_string());
+                return;
+            }
+            report.aborted_uploads += 1;
+        }
+        if report.aborted_uploads > 0 {
+            tracing::debug!(
+                table = self.table_name(),
+                aborted = report.aborted_uploads,
+                "The orphan sweep aborted multipart uploads that writes which stopped mid-upload left unfinished"
+            );
+        }
     }
 
     /// Retire the lookup-index run files under the table's directory that no
@@ -35985,10 +36149,10 @@ impl CayenneTableProvider {
         //     stay lexicographic — an operator's explicit order is a stated
         //     intent whose ordering the scan may advertise, and an
         //     inference-derived key still attests today.
-        //   * Two or more columns. A one-column curve is just an ascending
-        //     sort, but it places NULLs first where a bare sort column is
-        //     NULLS LAST, and it discards ASC/DESC — so it would change the
-        //     physical order for no gain.
+        //   * Two or more columns. One column orders the rows the same either
+        //     way, and only the lexicographic rewrite may attest that order
+        //     when the table's sort columns are that one column (the attest
+        //     check after the commit); a clustered rewrite never attests.
         //   * All clusterable. `is_row_sortable_type` admits `Decimal256`,
         //     `Dictionary` and `FixedSizeBinary`, which the curve kernel maps
         //     to the reserved zero key; such a dimension would cost a transpose
@@ -36017,7 +36181,7 @@ impl CayenneTableProvider {
         let order = RewriteOrder::new(curve_indices, rewrite_sort_columns.clone());
         let rewrite_is_sorted = order.is_ordered();
         match &order {
-            RewriteOrder::Curve(_) => {
+            RewriteOrder::Column(_) | RewriteOrder::Curve(_) => {
                 let clustering_columns = if self.context.has_cluster_by() {
                     self.context.cluster_by()
                 } else {
@@ -36027,7 +36191,7 @@ impl CayenneTableProvider {
                     target: "cayenne::compaction",
                     table = self.table_metadata.table_name.as_str(),
                     clustering_columns = ?clustering_columns,
-                    "Clustering compaction rewrite along a curve before writing consolidated output files"
+                    "Clustering compaction rewrite on its clustering columns before writing consolidated output files"
                 );
             }
             RewriteOrder::Sorted(_) => {
@@ -36784,13 +36948,14 @@ impl CayenneTableProvider {
             // correctness bug. Recovering the optimization means storing the
             // attested key alongside the id and advertising from it (follow-up).
             //
-            // A curve-ordered rewrite must NEVER attest, and the suppression is
-            // an explicit flag rather than a column comparison on purpose: the
-            // curve is applied to an observed-filter key, and schema inference
-            // fills `cayenne_sort_columns` on every catalog-visible CDC table,
-            // so that key can be EQUAL to `context.sort_columns()` while the
-            // physical order is a Hilbert curve rather than the lexicographic
-            // order the scan would advertise. Comparing the lists would pass and
+            // A clustered rewrite (one column or a curve) must NEVER attest, and
+            // the suppression is an explicit flag rather than a column comparison
+            // on purpose: the clustering is applied to an observed-filter key,
+            // and schema inference fills `cayenne_sort_columns` on every
+            // catalog-visible CDC table, so that key can be EQUAL to
+            // `context.sort_columns()` while the physical order is the
+            // clustering's rather than the lexicographic order the scan would
+            // advertise. Comparing the lists would pass and
             // claim an ordering the files do not have.
             //
             // A partitioned table never attests: its rewrite writes each key's
@@ -36801,7 +36966,7 @@ impl CayenneTableProvider {
             // order, so a scan reads each one as a run (`SortedScanOrdering::Runs`).
             if self.partition_key.is_none()
                 && !rewrite_sort_columns.is_empty()
-                && !matches!(order, RewriteOrder::Curve(_))
+                && matches!(order, RewriteOrder::Sorted(_))
                 && rewrite_sort_columns == self.context.sort_columns()
             {
                 self.current_sorted_snapshot
@@ -37105,6 +37270,10 @@ impl CayenneTableProvider {
                 sort_columns,
                 task_ctx,
             )?),
+            RewriteOrder::Column(index) => {
+                let ordering = super::clustering::single_column_ordering(&plan.schema(), *index)?;
+                Ok(util::stream_utils::sort_plan_by(plan, ordering, task_ctx)?)
+            }
             RewriteOrder::Curve(indices) => {
                 let columns = plan.schema().fields().len();
                 // One set of bounds for every partition, so all keys share one
@@ -37262,14 +37431,16 @@ impl CayenneTableProvider {
             .collect()
     }
 
-    /// Cluster `plan`'s rows along the Hilbert curve over `clustering_indices`
-    /// in byte-capped runs, each sorted on its own: the key is projected in
-    /// every partition of `plan` concurrently, the partitions are coalesced,
-    /// and `bounded_sort_stream` sorts the runs, capping per-run memory and
+    /// Cluster `plan`'s rows over `clustering_indices` in byte-capped runs, each
+    /// sorted on its own: the Hilbert key is projected in every partition of
+    /// `plan` concurrently, the partitions are coalesced, and
+    /// `bounded_sort_stream` sorts the runs, capping per-run memory and
     /// first-batch latency. Key ranges overlap ACROSS runs, so the result is
     /// not globally ordered — only safe where the files advertise no ordering,
-    /// as cold-tier files do. The key column is stripped again. Empty
-    /// `clustering_indices` returns the rows unclustered.
+    /// as cold-tier files do. The key column is stripped again. A single
+    /// clustering column sorts on itself, with no key
+    /// (`clustering::single_column_ordering`). Empty `clustering_indices`
+    /// returns the rows unclustered.
     ///
     /// # Errors
     ///
@@ -37286,7 +37457,22 @@ impl CayenneTableProvider {
                 Arc::clone(task_ctx),
             )?);
         }
+        let run_size_bytes = self
+            .table_metadata
+            .vortex_config
+            .cold_clustering_run_size_bytes();
         let original_schema = plan.schema();
+        if let &[index] = clustering_indices {
+            let ordering = super::clustering::single_column_ordering(&original_schema, index)?;
+            let stream = datafusion_physical_plan::execute_stream(plan, Arc::clone(task_ctx))?;
+            return Ok(super::streaming::bounded_sort_stream_by(
+                &self.table_metadata.table_name,
+                stream,
+                ordering,
+                task_ctx,
+                run_size_bytes,
+            ));
+        }
         let (keyed, key) = super::clustering::with_cluster_key(
             plan,
             clustering_indices,
@@ -37296,11 +37482,9 @@ impl CayenneTableProvider {
         let sorted = super::streaming::bounded_sort_stream(
             &self.table_metadata.table_name,
             keyed,
-            vec![key],
+            &[key],
             task_ctx,
-            self.table_metadata
-                .vortex_config
-                .cold_clustering_run_size_bytes(),
+            run_size_bytes,
         );
         let schema = Arc::clone(&original_schema);
         let stripped = sorted.map(move |res| {
@@ -38028,10 +38212,10 @@ impl CayenneTableProvider {
             table = self.table_metadata.table_name.as_str(),
             source_tier = "warm",
             target_tier = "datalake",
-            clustering = "hilbert",
             warm_bytes,
             warm_files,
-            "Moving warm-tier data to the datalake (Hilbert clustered)"
+            "Moving warm-tier data of table '{}' to the datalake",
+            self.table_metadata.table_name
         );
 
         // Exclude writers for the whole graduation (mirrors begin_overwrite),
@@ -38111,7 +38295,7 @@ impl CayenneTableProvider {
             "Planned the cross-tier read stream for the data move"
         );
 
-        // Cluster along the curve for a read-optimized cold layout.
+        // Cluster for a read-optimized cold layout.
         let clustering = self.resolve_cold_clustering_indices();
         let clustering_is_empty = clustering.is_empty();
         let task_ctx = ctx.task_ctx();
@@ -44556,6 +44740,12 @@ impl CayenneTableProvider {
             .get_sequence_number(table_id)
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // `sequence` is the top of the last block a writer reserved, not the
+        // last sequence it published. Seed this table's allocator past it, as
+        // opening the table does, so a write it makes once its writer lease is
+        // renewed publishes above the watermark set below. Only a block refill
+        // holds the allocator across an await.
+        self.seq_allocator.lock().await.skip_past(sequence);
         // Drop the materialized inline view first: invalidating also zeroes the
         // counters, which are then set to what the catalog holds, and the
         // structural bump publishes them to the next scan.
@@ -56577,6 +56767,25 @@ impl CayenneTableProvider {
             .collect()
     }
 
+    /// The positions of the files of `files` whose partition keys `filter`
+    /// allows, and the number it excludes. Uses the tag index of the cached
+    /// listing when `files` is that listing, building it on first use.
+    fn files_with_allowed_keys(
+        &self,
+        files: &Arc<Vec<PartitionedFile>>,
+        filter: &super::partition_key::TagFilter,
+    ) -> (Vec<usize>, usize) {
+        if let Some(cached) = self.cached_snapshot_listing.load_full()
+            && Arc::ptr_eq(&cached.files, files)
+        {
+            return cached
+                .tagged
+                .get_or_init(|| super::partition_key::TaggedListing::new(files))
+                .candidates(filter);
+        }
+        super::partition_key::TaggedListing::new(files).candidates(filter)
+    }
+
     async fn list_files_for_snapshot_scan(
         &self,
         request: &SnapshotScanListingRequest<'_>,
@@ -56621,23 +56830,27 @@ impl CayenneTableProvider {
             .partition_key
             .as_ref()
             .and_then(|key| key.tag_filter(request.data_filters));
-        let mut kept = Vec::new();
-        for part_file in unpruned.iter() {
-            if let Some(tag_filter) = tag_filter.as_ref()
-                && part_file
-                    .extensions
-                    .get::<super::partition_key::FilePartitionTags>()
-                    .is_some_and(|tags| tag_filter.excludes(&tags.0))
-            {
-                // Not counted by `track_scan_files`, whose counters measure the
-                // footer-statistics pruning of the files the key leaves.
+        // A file the key excludes is skipped without being visited, so the
+        // listing's other keys cost a scan nothing. Not counted by
+        // `track_scan_files`, whose counters measure the footer-statistics
+        // pruning of the files the key leaves.
+        let candidates = tag_filter.as_ref().map(|tag_filter| {
+            let (candidates, excluded) = self.files_with_allowed_keys(&unpruned, tag_filter);
+            if excluded > 0 {
                 tracing::debug!(
                     table = %table_name,
-                    file = %part_file.object_meta.location,
-                    "Pruned Vortex file at listing time via its partition key"
+                    excluded,
+                    "Pruned Vortex files at listing time via their partition key"
                 );
-                continue;
             }
+            candidates
+        });
+        let visited: Box<dyn Iterator<Item = &PartitionedFile>> = match &candidates {
+            Some(candidates) => Box::new(candidates.iter().map(|&position| &unpruned[position])),
+            None => Box::new(unpruned.iter()),
+        };
+        let mut kept = Vec::new();
+        for part_file in visited {
             let prune = if let Some((col_idx, value)) = pk_eq {
                 super::file_pruning::should_prune_i64_eq(part_file, col_idx, value)
             } else if let Some(ref predicate) = listing_pruning_predicate {
@@ -56944,6 +57157,7 @@ impl CayenneTableProvider {
                             source_files: request
                                 .captured_files
                                 .map(|captured| Arc::clone(&captured.files)),
+                            tagged: std::sync::OnceLock::new(),
                         })));
                 }
                 current = true;

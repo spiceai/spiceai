@@ -704,6 +704,11 @@ pub enum Action {
         id: String,
         /// Failures matching one of these do not fail the step.
         allow: Vec<regex::Regex>,
+        /// A known defect's failures. Each is classified like an allowed one,
+        /// so any other failure still fails the step first; when there are
+        /// no others, the step fails once for these, with its own message,
+        /// for a known-failing script's ledger.
+        known: Vec<regex::Regex>,
         /// For a `lag` sampler: a source and a query answering the number of
         /// changed rows it must have sampled.
         expect_samples: Option<(String, String)>,
@@ -1635,6 +1640,9 @@ impl Script {
         let mut ids = std::collections::BTreeSet::new();
         // Each background's id, and whether it is a `lag` sampler.
         let mut backgrounds = std::collections::BTreeMap::new();
+        // Every id any `lag` background has used, whether or not a later
+        // declaration (which may never run) reuses it.
+        let mut lag_ids = std::collections::BTreeSet::new();
         // A load's faults are steps too, checked as the steps around them.
         let nested: Vec<&Step> = script
             .steps
@@ -1667,7 +1675,22 @@ impl Script {
                 }
             }
             if let Action::Background(b) = &step.action {
-                backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+                let lag = matches!(b.work, BackgroundWork::Lag(_));
+                if lag {
+                    lag_ids.insert(b.id.clone());
+                }
+                backgrounds.insert(b.id.clone(), lag);
+            }
+            // A `lag` sampler's own checks run after its errors are
+            // classified, so a known failure would hide them.
+            if let Action::StopBackground { id, known, .. } = &step.action
+                && !known.is_empty()
+            {
+                ensure!(
+                    !lag_ids.contains(id),
+                    "step {}: `known` does not apply to a `lag` background, whose own checks it would hide",
+                    step.index
+                );
             }
             if let Action::Http(HttpStep {
                 background: Some(id),
@@ -2830,14 +2853,15 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             })
         }
         "stop-background" => {
-            let (id, allow, expect_samples, writer) = match arg {
-                Value::String(id) => (id, Vec::new(), None, None),
+            let (id, allow, known, expect_samples, writer) = match arg {
+                Value::String(id) => (id, Vec::new(), Vec::new(), None, None),
                 Value::Object(m) => {
                     let mut inner = Opts(m);
                     let id = inner
                         .string("id")?
                         .context("`stop-background` needs an `id`")?;
                     let allow = one_or_many(inner.take("allow"), "allow", "a pattern or a list")?;
+                    let known = one_or_many(inner.take("known"), "known", "a pattern or a list")?;
                     let expect_samples = match inner.take("expect-samples") {
                         None => None,
                         Some(Value::Object(m)) => {
@@ -2859,6 +2883,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     (
                         id,
                         compile_patterns("allow", &allow)?,
+                        compile_patterns("known", &known)?,
                         expect_samples,
                         writer,
                     )
@@ -2868,6 +2893,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::StopBackground {
                 id,
                 allow,
+                known,
                 expect_samples,
                 writer,
             }
@@ -4304,6 +4330,10 @@ mod tests {
                 "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, writer: nobody }\n",
                 "step 2: `writer: nobody` names no earlier background",
             ),
+            (
+                "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, known: pair }\n",
+                "step 2: `known` does not apply to a `lag` background, whose own checks it would hide",
+            ),
         ] {
             assert_eq!(
                 format!("{:#}", parse(steps).expect_err(steps)),
@@ -4311,6 +4341,13 @@ mod tests {
                 "{steps}"
             );
         }
+        // A later declaration of the id, which may never run, doesn't hide
+        // the sampler.
+        let shadowed = "name: s\nspicepod: {}\nmatrix:\n  mode: [lag]\nsteps:\n  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - background: { id: lag, query: SELECT 1 }\n    when: { mode: query }\n  - stop-background: { id: lag, known: pair }\n";
+        assert_eq!(
+            format!("{:#}", Script::parse(shadowed).expect_err(shadowed)),
+            "step 3: `known` does not apply to a `lag` background, whose own checks it would hide"
+        );
     }
 
     #[test]

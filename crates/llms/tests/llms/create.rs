@@ -111,13 +111,13 @@ async fn openai_token() -> Result<Arc<dyn TokenProvider>, anyhow::Error> {
     let audience =
         env_nonempty("OPENAI_WIF_AUDIENCE").unwrap_or_else(|| "https://api.openai.com".to_string());
     let source = SubjectTokenSource::github_actions_from_env(audience)?;
-    let provider = WorkloadIdentityTokenProvider::try_new(
+    let provider = WorkloadIdentityTokenProvider::shared(
         "test model (openai)",
         source,
         Exchange::openai(provider_id, service_account),
     )
     .await?;
-    Ok(Arc::new(provider))
+    Ok(provider)
 }
 
 async fn openai(model_id: &str) -> Result<Openai<llms::config::HostedModelConfig>, anyhow::Error> {
@@ -149,7 +149,7 @@ pub(crate) async fn create_anthropic(
 ) -> Result<Arc<dyn Chat>, anyhow::Error> {
     let auth = if let Some(rule_id) = env_nonempty("ANTHROPIC_FEDERATION_RULE_ID") {
         let source = SubjectTokenSource::github_actions_from_env(ANTHROPIC_AUDIENCE)?;
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "test model (anthropic)",
             source,
             Exchange::anthropic(
@@ -162,7 +162,7 @@ pub(crate) async fn create_anthropic(
             ),
         )
         .await?;
-        GenericAuthMechanism::from_bearer_token_provider(Arc::new(provider))
+        GenericAuthMechanism::from_bearer_token_provider(provider)
     } else if let Some(api_key) = env_nonempty("SPICE_ANTHROPIC_API_KEY") {
         GenericAuthMechanism::from_api_key(api_key)
     } else if let Some(auth_token) = env_nonempty("SPICE_ANTHROPIC_AUTH_TOKEN") {

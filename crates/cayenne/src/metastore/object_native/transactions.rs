@@ -840,6 +840,29 @@ impl ObjectNativeCatalog {
             }
         });
     }
+    /// The manifest rows of each of `snapshot_ids` (a scan's current and
+    /// protected snapshots) and the table's full-text index runs, read from one
+    /// committed view of the table's log.
+    pub(crate) async fn local_text_snapshot(
+        &self,
+        table_id: &str,
+        snapshot_ids: &[&str],
+    ) -> CatalogResult<super::LocalTextSnapshot> {
+        let reader = self.for_table(table_id).read().await?;
+        if !reader.state.tables.contains_key(table_id) {
+            return Err(crate::catalog::CatalogError::TableNotFound {
+                table_name: table_id.to_owned(),
+            });
+        }
+        Ok(super::LocalTextSnapshot {
+            files: snapshot_ids
+                .iter()
+                .flat_map(|snapshot_id| reader.get_snapshot_files(table_id, snapshot_id))
+                .collect(),
+            runs: reader.list_index_runs(table_id),
+        })
+    }
+
     /// Whether a transaction across datasets is prepared, and not yet resolved,
     /// with `table_id` in its footprint: its commit would add the files its
     /// `Prepare` names, so nothing may reclaim them meanwhile.
@@ -932,6 +955,25 @@ impl ObjectNativeCatalog {
         self.for_table(table_id)
             .retire_orphans(table_id, keys)
             .await
+    }
+    /// Whether the stored head of `table_id`'s log is still at the generation
+    /// this process writes it at, so no other instance's takeover has
+    /// published; `None` when this process does not write the log. One read
+    /// of the head: a takeover can publish just after it, so this is no fence,
+    /// only a check that spares a stale instance acting on what another now
+    /// writes.
+    /// # Errors
+    /// Returns an error when the head cannot be read.
+    pub async fn head_at_own_generation(&self, table_id: &str) -> CatalogResult<Option<bool>> {
+        let domain = self.for_table(table_id);
+        let Some(generation) = domain.own_generation().await else {
+            return Ok(None);
+        };
+        let prefix = self.log_of(&domain.folder);
+        let stored = object_store_occ::headlog::head_generation(self.store.as_ref(), &prefix)
+            .await
+            .map_err(invalid)?;
+        Ok(Some(stored == Some(generation)))
     }
     /// The lease generation this process writes the log that holds
     /// `table_id` at, while it writes it and the log accepts changes; `None`

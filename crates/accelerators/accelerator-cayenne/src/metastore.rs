@@ -627,8 +627,12 @@ impl CayenneAccelerator {
                     }
                 }
                 // One client for the location.
-                let (store, prefix, identity) =
-                    runtime_state_location::build_unmetered_object_store(
+                let runtime_state_location::LocationStore {
+                    store,
+                    prefix,
+                    identity,
+                    unfinished_uploads,
+                } = runtime_state_location::build_unmetered_object_store(
                         Arc::clone(&secrets),
                         tokio::runtime::Handle::current(),
                         &location,
@@ -683,6 +687,10 @@ impl CayenneAccelerator {
                     .await
                     .map_err(|error| open_failure(&location.location, instance_local, error))?;
                 let native = native.with_data_store(data_store);
+                let native = match unfinished_uploads {
+                    Some(uploads) => native.with_unfinished_uploads(uploads),
+                    None => native,
+                };
                 // The node disk cache reads data files through the meter, so the
                 // data requests measured are the cache's misses.
                 let native = match cayenne::disk_cache::process_disk_cache_or_open()
@@ -1011,15 +1019,16 @@ impl CayenneAccelerator {
                 return Ok(false);
             }
             let location = object_native_location(source)?;
-            let (store, prefix, _) = runtime_state_location::build_unmetered_object_store(
-                source.secrets(),
-                tokio::runtime::Handle::current(),
-                &location,
-                runtime_state_location::StateFeature::CayenneMetastore,
-            )
-            .await
-            .boxed()
-            .context(AccelerationInitializationFailedSnafu)?;
+            let runtime_state_location::LocationStore { store, prefix, .. } =
+                runtime_state_location::build_unmetered_object_store(
+                    source.secrets(),
+                    tokio::runtime::Handle::current(),
+                    &location,
+                    runtime_state_location::StateFeature::CayenneMetastore,
+                )
+                .await
+                .boxed()
+                .context(AccelerationInitializationFailedSnafu)?;
             let head = object_store::path::Path::parse(&prefix)
                 .boxed()
                 .context(AccelerationInitializationFailedSnafu)?

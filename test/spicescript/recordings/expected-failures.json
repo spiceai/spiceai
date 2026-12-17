@@ -281,6 +281,82 @@
       "group": "federation-postgres"
     }
   ],
+  "cayenne-native-fts-restart": [
+    {
+      "run": "cayenne-native-fts-restart",
+      "who": "native",
+      "key": "query: SELECT \"NoteId\", \"Text\" FROM notes ORDER BY \"NoteId\" #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-restart",
+      "who": "native",
+      "key": "assert-log: {\"contains\":[\"WARN.*index_store\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "unassigned"
+    }
+  ],
+  "cayenne-native-fts-staged-batches": [
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "b",
+      "key": "http: {\"body\":\"{\\\"dataset\\\": \\\"docs\\\", \\\"slice\\\": \\\"s\\\", \\\"number\\\": 1, \\\"sends\\\": 2, \\\"sql\\\": \\\"SELECT column1 AS \\\\\\\"DocId\\\\\\\", column2 AS \\\\\\\"Body\\\\\\\" FROM (VALUES (CAST(10 AS BIGINT), 'apple strudel'), (11, 'tart apple tart'), (12, 'plum jam'))\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/test/staged_batches\"}",
+      "kind": "status",
+      "signature": "status 400, expected 200; json '/outcomes/0/outcome' reached nothing; json '/outcomes/1' reached nothing; the body was:",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "a",
+      "key": "query: SELECT \"DocId\", \"Body\" FROM docs ORDER BY \"DocId\" #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 7, actual: 4 }",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "b",
+      "key": "query: SELECT \"DocId\", \"Body\" FROM docs ORDER BY \"DocId\" #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 7, actual: 4 }",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "a",
+      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "b",
+      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "a",
+      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "unassigned"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "b",
+      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "unassigned"
+    }
+  ],
   "clickhouse-literals": [
     {
       "run": "clickhouse-literals",
@@ -2437,6 +2513,44 @@
       "kind": "error",
       "signature": "the query succeeded, but the script expected an error:",
       "group": "other",
+      "may-pass": true
+    }
+  ],
+  "results-cache-directives": [
+    {
+      "run": "results-cache-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT id, txt FROM t\",\"path\":\"/v1/sql\"}",
+      "kind": "error",
+      "signature": "connection lost while reading the response body: error decoding response body for url (http://127.0.0.1:<port>/v1/sql): request or response body error: error reading a body from connection: unexpected EOF during chunk size line",
+      "group": "results-cache",
+      "may-pass": true
+    },
+    {
+      "run": "results-cache-directives",
+      "who": "plan-key",
+      "key": "assert-log: {\"lacks\":[\"ResourcesExhausted\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "results-cache",
+      "may-pass": true
+    },
+    {
+      "run": "results-cache-directives",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT id, txt FROM t\",\"path\":\"/v1/sql\"}",
+      "kind": "error",
+      "signature": "connection lost while reading the response body: error decoding response body for url (http://127.0.0.1:<port>/v1/sql): request or response body error: error reading a body from connection: unexpected EOF during chunk size line",
+      "group": "results-cache",
+      "may-pass": true
+    },
+    {
+      "run": "results-cache-directives",
+      "who": "sql-key",
+      "key": "assert-log: {\"lacks\":[\"ResourcesExhausted\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "results-cache",
       "may-pass": true
     }
   ],
