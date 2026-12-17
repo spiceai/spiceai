@@ -8408,10 +8408,10 @@ async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racin
         Racing::SmallFilePass => {
             let (send, begun) = tokio::sync::oneshot::channel();
             let racer = Arc::clone(&store);
-            let sent = a2.clone();
+            let rows = a2.clone();
             *store.provider().test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
-                    let _ = send.send(racer.commit_held_at(at, &sent).await);
+                    let _ = send.send(racer.commit_held_at(at, &rows).await);
                 })
             }));
             let compaction = tokio::spawn({
