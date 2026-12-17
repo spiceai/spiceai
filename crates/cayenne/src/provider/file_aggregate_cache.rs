@@ -120,17 +120,18 @@ pub(crate) const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 /// batches a partial aggregate emits may hold more than their rows need.
 const MAX_FILL_BUFFER_BYTES: usize = 4 * MAX_ENTRY_BYTES;
 
-/// Bytes an entry costs beyond its batches' buffers: its key, the store's index
-/// and recency entries, and the batch and array structures. Measured as
-/// resident bytes per entry (glibc malloc, each case in its own process) and
-/// averaged over the load the store's index keeps as it grows: 1,253 for a
-/// one-row, one-column state with 104 bytes of buffers (1,159 to 1,402 across
-/// that load).
+/// Bytes an entry costs beyond what its batches report as their arrays'
+/// memory: its key, the store's index and recency entries, the batch, and the
+/// allocations around its arrays. Measured as resident bytes per entry (glibc
+/// malloc, each case in its own process) and averaged over the load the store's
+/// index keeps as it grows: 1,253 for a one-row, one-column state whose arrays
+/// report 104 bytes (1,159 to 1,402 across that load).
 const ENTRY_OVERHEAD_BYTES: usize = 1_150;
 
-/// Bytes each column of a state past the first costs beyond its buffers: its
-/// array structure and allocations. Measured as resident bytes per compacted
-/// state of 1 to 16 columns: 128 with glibc malloc, 133 with jemalloc.
+/// Bytes each column of a state past the first costs beyond what its array
+/// reports: the allocations around the array and its buffers. Measured as
+/// resident bytes per compacted state of 1 to 16 columns: 128 with glibc
+/// malloc, 133 with jemalloc.
 const COLUMN_OVERHEAD_BYTES: usize = 136;
 
 /// Distinct plan shapes a table remembers having run, for admission. A shape
