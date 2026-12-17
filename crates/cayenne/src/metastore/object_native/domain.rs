@@ -61,6 +61,17 @@ impl Domain {
         }
     }
 
+    /// The generation this process took the log over at and commits under,
+    /// while it writes the log: unlike [`Self::writer_generation`], not the
+    /// last head read, which may carry a later writer's generation.
+    pub(super) async fn own_generation(&self) -> Option<u64> {
+        let inner = self.inner.take().await;
+        match &inner.head {
+            Head::Writer(writer) if inner.stop.is_none() => Some(writer.generation()),
+            _ => None,
+        }
+    }
+
     /// Take the log over as its writer at `generation`, its unit's lease
     /// generation, from the committed state. Its data writes stay closed: the
     /// unit opens them once every member is taken over. Returns whether this
@@ -374,6 +385,42 @@ impl Domain {
             return Ok(());
         }
         self.inner.take().await.commit(actions).await
+    }
+
+    /// Commit `actions`, which register dataset `dataset` under `entry`, only
+    /// while `entry` holds no value and the dataset's bookkeeping kept here is
+    /// exactly `moved`, checked against the state the commit applies to.
+    /// Returns whether it committed. A create that began before the registry
+    /// changed writer, and resumed after this instance wrote it again, must
+    /// neither replace the folder another instance registered meanwhile nor
+    /// leave behind bookkeeping recorded after it moved the rest.
+    pub(super) async fn register_if_unregistered(
+        &self,
+        entry: &(String, String),
+        dataset: &str,
+        moved: &[((String, String), Vec<u8>)],
+        actions: Vec<Action>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let positions = &inner.reader.state.positions;
+        let kept = positions
+            .iter()
+            .filter(|((source, _), _)| {
+                source
+                    .split_once('/')
+                    .is_some_and(|(_, named)| named == dataset)
+            })
+            .count();
+        if positions.contains_key(entry)
+            || kept != moved.len()
+            || moved
+                .iter()
+                .any(|(key, value)| positions.get(key) != Some(value))
+        {
+            return Ok(false);
+        }
+        inner.commit(actions).await?;
+        Ok(true)
     }
 
     /// The transactions prepared on this log and not yet resolved, with their
@@ -1516,7 +1563,8 @@ impl Domain {
     /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
     /// enclosing deferred record): the counters never commit without the
     /// files, nor the files without the counters, whatever other change of
-    /// the same table commits meanwhile.
+    /// the same table commits meanwhile. The full-text run over the files,
+    /// when given, commits with them.
     ///
     /// Only files the table does not name yet are added. When one of `files`
     /// is in any snapshot's manifest, or retired, nothing commits and its path
@@ -1531,6 +1579,7 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
@@ -1538,6 +1587,9 @@ impl Domain {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
+        if let Some(run) = full_text_run {
+            actions.push(super::publish::full_text_run_action(table_id, run)?);
+        }
         for (key, counters) in groups {
             actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         }
@@ -2793,6 +2845,86 @@ mod tests {
     };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
+
+    /// A registration commits only while the dataset is unregistered and its
+    /// bookkeeping is exactly what the create moved: not over another
+    /// registration, nor past a value changed or a key added since.
+    #[tokio::test]
+    async fn a_registration_commits_only_over_the_bookkeeping_it_moved() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let registry = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the registry");
+        let entry = ("cayenne:datasets".to_string(), "t".to_string());
+        let register = |folder: &str| {
+            vec![super::super::position(
+                &entry.0,
+                &entry.1,
+                Some(folder.as_bytes().to_vec()),
+            )]
+        };
+        let kept = (("store/t".to_string(), String::new()), b"1".to_vec());
+        registry
+            .commit_actions(vec![super::super::position(
+                &kept.0.0,
+                "",
+                Some(kept.1.clone()),
+            )])
+            .await
+            .expect("record the bookkeeping");
+
+        // The bookkeeping moved was read before a key was added: refused.
+        assert!(
+            !registry
+                .register_if_unregistered(&entry, "t", &[], register("mine"))
+                .await
+                .expect("checked")
+        );
+        // A value moved that changed since: refused.
+        let stale = (kept.0.clone(), b"0".to_vec());
+        assert!(
+            !registry
+                .register_if_unregistered(&entry, "t", &[stale], register("mine"))
+                .await
+                .expect("checked")
+        );
+        // Exactly what is kept: registered.
+        assert!(
+            registry
+                .register_if_unregistered(
+                    &entry,
+                    "t",
+                    std::slice::from_ref(&kept),
+                    register("mine")
+                )
+                .await
+                .expect("registered")
+        );
+        // Registered already: refused, and the registered folder stays.
+        assert!(
+            !registry
+                .register_if_unregistered(
+                    &entry,
+                    "t",
+                    std::slice::from_ref(&kept),
+                    register("theirs")
+                )
+                .await
+                .expect("checked")
+        );
+        assert_eq!(
+            registry.positions_under(&entry.0).await,
+            vec![("t".to_string(), b"mine".to_vec())]
+        );
+    }
 
     const KEY: &str = "cdc-checkpoint";
     const REPLICA_VALUE: &[u8] = b"replica-state";

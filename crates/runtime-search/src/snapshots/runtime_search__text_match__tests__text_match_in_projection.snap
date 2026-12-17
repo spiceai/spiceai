@@ -1,0 +1,6 @@
+---
+source: crates/runtime-search/src/text_match.rs
+expression: plan.display_indent().to_string()
+---
+Projection: logs.id, text_match(logs.body, Utf8("failed")) AS hit
+  TableScan: logs

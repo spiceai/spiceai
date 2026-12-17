@@ -438,6 +438,13 @@ fn declare_vortex_parallelism() {
     }
 }
 
+/// Frees the models the runtime's own engines still hold, for a process about to exit: ggml
+/// aborts one that exits with memory allocated on an Apple GPU.
+pub fn unload_models() {
+    #[cfg(feature = "llamacpp")]
+    llms_llamacpp::unload_all();
+}
+
 /// Run the runtime. `open_file_limit` is what raising the open file limit at
 /// startup did, logged once the runtime's subscriber is installed.
 pub async fn run(

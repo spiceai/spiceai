@@ -64,6 +64,7 @@ use vortex::session::VortexSession;
 use vortex_datafusion::VortexWriteObserver;
 
 use super::table::LiveSchema;
+use crate::full_text_index::Observed;
 use crate::metadata::RecordedFileStatistics;
 
 /// Files written into snapshot directories and not yet named by a commit, by
@@ -75,6 +76,9 @@ pub(crate) struct UncommittedFiles {
     final_key_writes: Mutex<HashMap<String, FinalKeyWrite>>,
     /// Names of deletion-vector files written and not known to be committed.
     deletion_files: Mutex<HashSet<String>>,
+    /// The open uploads and PUTs of each dataset store this table and the
+    /// tables it replaced write through ([`Self::holds_open_upload`]).
+    open_uploads: Mutex<Vec<std::sync::Weak<crate::dataset_storage::OpenUploads>>>,
 }
 
 /// The snapshots an append writing at its final keys may commit into.
@@ -155,6 +159,7 @@ struct FinalKeyWrite {
 struct HeldFile {
     size: u64,
     record: WrittenFileRecord,
+    full_text: Option<Observed>,
 }
 
 /// What the writer of a data file learned about it while writing it, for the
@@ -240,7 +245,11 @@ impl UncommittedFiles {
     /// written into `snapshot_id`, or into the write at final keys whose key
     /// `snapshot_id` is.
     pub(crate) fn note(&self, snapshot_id: &str, name: &str, size: u64, record: WrittenFileRecord) {
-        let held = HeldFile { size, record };
+        let held = HeldFile {
+            size,
+            record,
+            full_text: None,
+        };
         if let Some(write) = self.final_key_writes.lock().get_mut(snapshot_id) {
             write.files.insert(name.to_string(), held);
             return;
@@ -250,6 +259,38 @@ impl UncommittedFiles {
             .entry(snapshot_id.to_string())
             .or_default()
             .insert(name.to_string(), held);
+    }
+
+    /// Attach the full-text observer's result to this closed data file.
+    pub(crate) fn note_full_text(&self, snapshot: &str, name: &str, full_text: Observed) {
+        if let Some(file) = self
+            .final_key_writes
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|write| write.files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        } else if let Some(file) = self
+            .by_snapshot
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|files| files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        }
+    }
+
+    /// Full-text input for a file this write still holds, including any observer error.
+    pub(crate) fn full_text(&self, snapshot: &str, name: &str) -> Option<Observed> {
+        if let Some(write) = self.final_key_writes.lock().get(snapshot) {
+            return write.files.get(name)?.full_text.clone();
+        }
+        self.by_snapshot
+            .lock()
+            .get(snapshot)?
+            .get(name)?
+            .full_text
+            .clone()
     }
 
     /// What the writer of `name`, a data file still held, learned about it. A
@@ -460,6 +501,28 @@ impl UncommittedFiles {
         for name in names {
             held.remove(name);
         }
+    }
+
+    /// Counts the uploads open in `uploads`, a dataset store's, in
+    /// [`Self::holds_open_upload`] while that store lives.
+    pub(crate) fn add_open_uploads(&self, uploads: &Arc<crate::dataset_storage::OpenUploads>) {
+        let mut open = self.open_uploads.lock();
+        open.retain(|registered| registered.strong_count() > 0);
+        open.push(Arc::downgrade(uploads));
+    }
+
+    /// Whether a write of this process has an upload of `location` open: a
+    /// multipart upload begun and its handle not yet dropped after it completed
+    /// or aborted, or a PUT its caller still awaits. A write
+    /// publishes its uploads only after the sink closes every file, so until
+    /// then an upload is open here and no file record names it. The orphan
+    /// sweep never aborts such an upload, whatever its age.
+    pub(crate) fn holds_open_upload(&self, location: &object_store::path::Path) -> bool {
+        self.open_uploads
+            .lock()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|uploads| uploads.contains(location))
     }
 
     /// The deletion-vector files still held, by name.

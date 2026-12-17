@@ -31,6 +31,7 @@ mod model;
 mod mtp;
 pub mod rpc;
 mod sampler;
+mod special;
 
 use std::sync::OnceLock;
 
@@ -41,9 +42,14 @@ pub use devices::gpu_free_memory;
 pub use model::{Model, ModelParams, Vocab};
 pub use mtp::{DraftKind, DraftRequest, Mtp, MtpParams};
 pub use sampler::Sampler;
+pub use special::{Markup, SpecialToken, words};
 
 /// The llama.cpp release this crate is built from, such as `v1.0.0`.
 pub const RELEASE: &str = env!("LLAMA_CPP_RELEASE");
+
+/// Where the build found the vocabularies llama.cpp tests its tokenizers with. For tests.
+#[doc(hidden)]
+pub const VOCABULARIES: &str = env!("LLAMA_CPP_VOCABULARIES");
 
 mod sys {
     //! The raw bindings bindgen generates from `llama.h` and the MTP shim.
@@ -83,6 +89,14 @@ pub enum Error {
 
     #[snafu(display("The text is too long for llama.cpp to tokenize: {bytes} bytes"))]
     TextTooLong { bytes: usize },
+
+    #[snafu(display("The special tokens of the model's vocabulary could not be read: {source}"))]
+    SpecialTokens { source: aho_corasick::BuildError },
+
+    #[snafu(display(
+        "The model's tokenizer could not read a special token that a message spells as text"
+    ))]
+    BrokenSpelling,
 
     #[snafu(display(
         "llama.cpp could not start MTP drafting with this model and its draft head: {reason}"

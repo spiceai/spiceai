@@ -1674,6 +1674,73 @@ async fn a_superseded_deletion_vector_of_an_idle_table_is_deleted_after_the_rete
         .await;
 }
 
+/// A data file a delete leaves no row in is deleted once the retention has
+/// passed even when the table takes no further write: the delete's own commit
+/// starts the file's retention. As above, the table is reopened before the
+/// delete so no earlier write's sweep is waiting, and nothing runs a sweep by
+/// hand; only the retention clock is moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_file_a_delete_empties_in_an_idle_table_is_deleted_after_the_retention() {
+    let config = VortexConfig {
+        // The background maintenance tick runs, as it does in the runtime.
+        compaction_background_interval_ms: 100,
+        ..parked()
+    };
+    let (location, process) =
+        Location::create_with("events", false, SessionConfig::new(), &config).await;
+    for ids in [0..KEYS, KEYS..2 * KEYS] {
+        common::insert_batch(&process.table, batch(ids, |id| id))
+            .await
+            .expect("load");
+    }
+    process
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    process.table.quiesce().await;
+    drop(process);
+    let process = location.open("events", &config, SessionConfig::new()).await;
+    assert!(
+        process
+            .table
+            .spawn_background_compaction(Arc::new(tokio::sync::Semaphore::new(1))),
+        "background compaction"
+    );
+    let before = location.data_files().await;
+    assert_eq!(before.len(), 2, "one data file per insert: {before:?}");
+
+    process
+        .ctx
+        .sql(&format!("DELETE FROM events WHERE id < {KEYS}"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("delete");
+    assert_eq!(
+        location.arrow_objects().await,
+        BTreeSet::new(),
+        "the delete wrote no deletion vector"
+    );
+
+    eventually(
+        Duration::from_secs(30),
+        "the idle table deletes the emptied file once the retention has passed",
+        async || {
+            process.table.elapse_data_file_retention();
+            let stored = location.data_files().await;
+            (stored.len() == 1, stored)
+        },
+    )
+    .await;
+    let expected: Vec<(i64, i64)> = (KEYS..2 * KEYS).map(|id| (id, id)).collect();
+    assert_eq!(process.rows("events").await, expected);
+    process
+        .assert_named_files_stored(&location, "after the sweep")
+        .await;
+}
+
 /// A captured file list has the same retention bound as a remote reader:
 /// after T, reading a retired file fails rather than returning other rows.
 #[tokio::test(flavor = "multi_thread")]

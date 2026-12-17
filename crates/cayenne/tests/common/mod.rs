@@ -172,6 +172,9 @@ struct ObjectNativeLocation {
     /// The URL `store`'s keys are relative to: `s3://<bucket>`, or `file://` for
     /// a local directory, whose store is keyed by absolute paths.
     root_url: String,
+    /// The store's unfinished multipart uploads, as the runtime gives them to
+    /// the catalog: `None` for an in-memory store.
+    uploads: Option<Arc<dyn object_store_occ::UnfinishedUploads>>,
 }
 
 impl ObjectNativeLocation {
@@ -187,7 +190,14 @@ impl ObjectNativeLocation {
             state_url: format!("s3://{bucket}/{state_prefix}"),
             state_prefix,
             root_url: format!("s3://{bucket}"),
+            uploads: None,
         }
+    }
+
+    /// The location, with its store's unfinished uploads listed through `uploads`.
+    fn with_uploads(mut self, uploads: Arc<dyn object_store_occ::UnfinishedUploads>) -> Self {
+        self.uploads = Some(uploads);
+        self
     }
 
     /// A location in local directory `directory`, in the store the runtime builds
@@ -197,12 +207,15 @@ impl ObjectNativeLocation {
         std::fs::create_dir_all(directory)?;
         let store =
             object_store_occ::LocalConditionalPut::new_durable_keyed_by_absolute_path(directory)?;
+        let uploads: Arc<dyn object_store_occ::UnfinishedUploads> =
+            Arc::new(store.unfinished_uploads());
         let state_prefix = directory.to_string_lossy().trim_matches('/').to_string();
         Ok(Self {
             store: Arc::new(store),
             state_url: format!("file:///{state_prefix}"),
             state_prefix,
             root_url: "file://".to_string(),
+            uploads: Some(uploads),
         })
     }
 
@@ -220,7 +233,10 @@ impl ObjectNativeLocation {
             harness_native_config(),
         )
         .await?;
-        Ok(catalog)
+        Ok(match &self.uploads {
+            Some(uploads) => catalog.with_unfinished_uploads(Arc::clone(uploads)),
+            None => catalog,
+        })
     }
 
     /// The data store a placed dataset's table is given: the store, under the
@@ -393,17 +409,35 @@ impl FixtureDataStore {
             )
             .into());
         };
-        let store = object_store::aws::AmazonS3Builder::new()
-            .with_endpoint(&endpoint)
-            .with_bucket_name(&bucket)
-            .with_access_key_id(access_key)
-            .with_secret_access_key(secret_key)
-            .with_region("us-east-1")
-            .with_allow_http(endpoint.starts_with("http://"))
-            .with_virtual_hosted_style_request(false)
-            .build()?;
+        let options =
+            object_store::ClientOptions::new().with_allow_http(endpoint.starts_with("http://"));
+        let store = Arc::new(
+            object_store::aws::AmazonS3Builder::new()
+                .with_endpoint(&endpoint)
+                .with_bucket_name(&bucket)
+                .with_access_key_id(access_key)
+                .with_secret_access_key(secret_key)
+                .with_region("us-east-1")
+                .with_client_options(options.clone())
+                .with_virtual_hosted_style_request(false)
+                .build()?,
+        );
+        let client = object_store::client::HttpConnector::connect(
+            &object_store::client::ReqwestConnector::default(),
+            &options,
+        )?;
+        // Two uploads a page, so a listing of more continues over several
+        // pages, as one of over 1,000 does in production.
+        let uploads = Arc::new(
+            object_store_occ::unfinished_uploads::S3UnfinishedUploads::new(
+                Arc::clone(&store),
+                client,
+                "us-east-1",
+            )
+            .with_page_size(std::num::NonZeroU16::new(2).ok_or("a page of two")?),
+        );
         let root = format!("cayenne-test/{}", uuid::Uuid::now_v7().simple());
-        Ok(ObjectNativeLocation::new(Arc::new(store), &bucket, &root))
+        Ok(ObjectNativeLocation::new(store, &bucket, &root).with_uploads(uploads))
     }
 
     /// The `base_path` for `CreateTableOptions` of a new table `table_name`: the
@@ -887,10 +921,23 @@ impl TestFixture {
     pub async fn object_native_through(
         wrap: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>,
     ) -> Result<(Self, Arc<dyn object_store::ObjectStore>), Box<dyn std::error::Error>> {
+        Self::object_native_through_uploads(wrap, |uploads| uploads).await
+    }
+
+    /// [`Self::object_native_through`], with the location's unfinished
+    /// uploads, where its store can list them, reached through
+    /// `wrap_uploads(uploads)`.
+    pub async fn object_native_through_uploads(
+        wrap: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>,
+        wrap_uploads: impl FnOnce(
+            Arc<dyn object_store_occ::UnfinishedUploads>,
+        ) -> Arc<dyn object_store_occ::UnfinishedUploads>,
+    ) -> Result<(Self, Arc<dyn object_store::ObjectStore>), Box<dyn std::error::Error>> {
         let temp_dir = Arc::new(TempDir::new()?);
         let mut location = FixtureDataStore::location_from_env(temp_dir.path())?;
         let raw = Arc::clone(&location.store);
         location.store = wrap(Arc::clone(&raw));
+        location.uploads = location.uploads.map(wrap_uploads);
         let fixture = Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await?;
         Ok((fixture, raw))
     }
@@ -1027,7 +1074,7 @@ pub fn require_process_per_test(why: &str) {
 /// | `mutation_property_test::prop_sequential_cold_impl` | Cold tier, which object-native data does not support. |
 /// | `mutation_property_test::prop_sequential_cold_upsert_replay_impl` | As above. |
 /// | `scan_view_retention_test::scan_view_selection_during_retention` | Holds a scan's planning on retention's unlink of a data file; a table in the object-native location keeps a retired file for `DATA_FILE_RETENTION`, so the delete unlinks nothing. |
-/// | `file_based_retention_delete_test` (all but `test_loader_errors_on_missing_needed_dv_impl`) | File-based retention (whole-file deletes) runs only for local data files; a table in an object store deletes the expired rows through deletion vectors, so the file counts, deleted-row counts and orphaned deletion vectors these tests assert differ. The two list-files cache tests also need a listing the table never makes. |
+/// | `file_based_retention_delete_test` (all but `test_loader_errors_on_missing_needed_dv_impl`) | File-based retention (whole-file deletes that unlink the file) runs only for local data files; a table in the object-native location takes a file whose rows all expired out of its snapshot and keeps it for `DATA_FILE_RETENTION`, and expires other rows through deletion vectors, so the file counts, deleted-row counts and orphaned deletion vectors these tests assert differ. The two list-files cache tests also need a listing the table never makes. |
 /// | `file_scan_statistics_source_test::concurrent_cold_scans_share_one_footer_read_and_upsert_per_file` | Counts footer reads through the session's `file://` store and upserts through SQLite triggers. |
 /// | `file_scan_statistics_source_test::scan_file_statistics_counters_match_the_store_and_the_metastore` | As above. |
 /// | `integration_test::test_cayenne_catalog_persistence_impl` | Reopens a SQLite catalog file. |

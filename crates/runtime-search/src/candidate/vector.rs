@@ -16,7 +16,7 @@ limitations under the License.
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
-use datafusion::common::{Column, UnnestOptions};
+use datafusion::common::{Column, NullEquality, UnnestOptions};
 use datafusion::datasource::{DefaultTableSource, ViewTable};
 use datafusion::error::DataFusionError;
 use datafusion::functions::math::isnan;
@@ -473,13 +473,16 @@ impl ChunkedNonIndexVectorGeneration {
                 LogicalExpr::Column(Column::new(Some("rank"), SEARCH_SCORE_COLUMN_NAME))
                     .sort(false, false),
             ])?
-            .join(
+            .join_detailed(
                 additional_table,
                 JoinType::Left,
                 pks.iter()
                     .map(|pk| (Column::from_name(pk), Column::from_name(pk)))
                     .collect(),
                 None,
+                // A NULL key component is part of the key: a row whose key has one takes its
+                // columns from its own base row, not NULLs.
+                NullEquality::NullEqualsNull,
             )?
             .project(
                 [
@@ -578,13 +581,16 @@ impl ChunkedNonIndexVectorGeneration {
                 LogicalExpr::Column(Column::new(Some("rank"), AGG_SCORE_COLUMN_NAME))
                     .sort(false, false),
             ])?
-            .join(
+            .join_detailed(
                 additional_table,
                 JoinType::Left,
                 pks.iter()
                     .map(|pk| (Column::from_name(pk), Column::from_name(pk)))
                     .collect(),
                 None,
+                // A NULL key component is part of the key: a row whose key has one takes its
+                // columns from its own base row, not NULLs.
+                NullEquality::NullEqualsNull,
             )?
             .project(
                 [
@@ -714,13 +720,16 @@ impl ChunkedNonIndexVectorGeneration {
 
         let plan = aggregated
             .sort(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?
-            .join(
+            .join_detailed(
                 additional_table,
                 JoinType::Left,
                 pks.iter()
                     .map(|pk| (Column::from_name(pk), Column::from_name(pk)))
                     .collect(),
                 None,
+                // A NULL key component is part of the key: a row whose key has one takes its
+                // columns from its own base row, not NULLs.
+                NullEquality::NullEqualsNull,
             )?
             .project(
                 [

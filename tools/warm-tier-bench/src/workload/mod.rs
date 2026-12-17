@@ -136,8 +136,8 @@ pub struct Common {
     pub disk_mb: Option<u64>,
     #[arg(long, default_value_t = 1024)]
     pub block_kib: u64,
-    /// Slab size in MiB; default: the shipped rule (a quarter of the budget,
-    /// at most 256 MiB).
+    /// Slab size in MiB, of both write streams; default: the shipped rule
+    /// (16 MiB, or an eighth of a budget under 128 MiB).
     #[arg(long)]
     pub slab_mib: Option<u64>,
     #[arg(long, value_enum, default_value = "value-per-byte")]
@@ -665,6 +665,7 @@ async fn open_cache(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Resul
             available: 1 << 50,
         }),
         in_container: false,
+        file_bytes: None,
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
