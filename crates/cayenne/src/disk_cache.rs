@@ -349,7 +349,7 @@ pub fn process_disk_cache_metrics() -> Option<ProcessDiskCacheMetrics> {
 
 /// Open the process's disk cache on the first call, or wait for the opening
 /// already started by another caller. When the registered action only reports
-/// why the cache is off, report it once and return `None`.
+/// why the cache is disabled, report it once and return `None`.
 pub async fn process_disk_cache_or_open() -> Option<Arc<NodeCache>> {
     if let Some(cache) = process_disk_cache() {
         return Some(cache);
@@ -534,7 +534,7 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
 /// an eviction could not be made durable.
 fn turned_off_warning(location: &str, dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -930,7 +930,7 @@ mod tests {
                 "/srv/.spice/data/warm",
                 "Failed to write tombstone: No space left on device (os error 28)"
             ),
-            "The Cayenne warm tier for 's3://bucket/state/' is off until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier for 's3://bucket/state/' is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }

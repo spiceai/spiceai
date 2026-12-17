@@ -19,7 +19,7 @@ sources:
 # as they do on a dataset larger than memory: `cache-off` reads every miss
 # from the store, `disk-cache` from the warm tier, and `segment-2g` holds the
 # whole working set in memory. The arms other than `disk-cache` set the warm
-# tier's size to 0, so it is off.
+# tier's size to 0, so it is disabled.
 variants:
   cache-off:
     spicepod:

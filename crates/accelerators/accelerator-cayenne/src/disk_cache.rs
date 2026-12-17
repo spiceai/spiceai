@@ -439,8 +439,8 @@ fn disk_cache_settings_given(mb: bool, path: bool) -> Option<String> {
 /// `runtime.state.location`, which is where `cayenne_vnext: enabled` keeps
 /// them outside a cluster; anywhere else it does not apply. It is opened when
 /// the first object-native catalog gives it something to serve, sized by
-/// [`DiskCacheBudget`] (`0` in `runtime.params.cayenne_warm_tier_mb` turns it
-/// off); `dir` is `runtime.params.cayenne_warm_tier_path` (relative
+/// [`DiskCacheBudget`] (`0` in `runtime.params.cayenne_warm_tier_mb` disables
+/// it); `dir` is `runtime.params.cayenne_warm_tier_path` (relative
 /// to `working_dir`), else `warm` under `data_dir`, the Spice data directory.
 fn disk_cache_decision(
     params: &HashMap<String, String>,
@@ -464,7 +464,7 @@ fn disk_cache_decision(
         match disk_cache_settings_given(configured_mb.is_some(), configured_path.is_some()) {
             None => DiskCacheDecision::NotApplicable,
             Some(subject) => DiskCacheDecision::NotApplicableWarning(format!(
-                "The Cayenne warm tier is off: {} See: {CAYENNE_DOCS}",
+                "The Cayenne warm tier is disabled: {} See: {CAYENNE_DOCS}",
                 message(&subject)
             )),
         }
@@ -499,7 +499,7 @@ fn disk_cache_decision(
             )
         });
     }
-    // A size of `0` turns the warm tier off whatever the path, even an empty
+    // A size of `0` disables the warm tier whatever the path, even an empty
     // one: an INFO, never a WARN.
     if zero_size {
         return DiskCacheDecision::HoldsNothing {
@@ -603,7 +603,7 @@ fn probe_disk_cache_volume(
 /// The WARN line for an empty `runtime.params.cayenne_warm_tier_path`.
 fn disk_cache_empty_path_message(location: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` is empty. Set it to a directory on a local disk, or remove it to use the data directory. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` is empty. Set it to a directory on a local disk, or remove it to use the data directory. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -611,7 +611,7 @@ fn disk_cache_empty_path_message(location: &str) -> String {
 /// or without `runtime.params.cayenne_warm_tier_path`.
 fn disk_cache_zero_size_message(location: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -619,7 +619,7 @@ fn disk_cache_zero_size_message(location: &str) -> String {
 /// number of MiB.
 fn disk_cache_invalid_size_message(location: &str, value: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is '{value}', not a number of MiB. Set it to the most MiB the warm tier may use, or remove it for an automatic size. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is '{value}', not a number of MiB. Set it to the most MiB the warm tier may use, or remove it for an automatic size. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -631,7 +631,7 @@ fn disk_cache_unusable_path_message(
     cause: &dyn std::fmt::Display,
 ) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` '{}' could not be created or is not a directory. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: {cause}. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier for '{location}' is disabled: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` '{}' could not be created or is not a directory. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: {cause}. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
@@ -640,14 +640,14 @@ fn disk_cache_unusable_path_message(
 /// tier setting given.
 fn disk_cache_unsupported_platform_message(location: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: it is not supported on this platform. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled: it is not supported on this platform. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN line for a warm directory another warm tier holds.
 fn disk_cache_locked_message(location: &str, dir: &std::path::Path) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: '{}' is already in use by another Spice instance. Give each Spice process its own data directory, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}`. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier for '{location}' is disabled: '{}' is already in use by another Spice instance. Give each Spice process its own data directory, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}`. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
@@ -659,7 +659,7 @@ fn disk_cache_open_failed_message(
     cause: &dyn std::fmt::Display,
 ) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: failed to open it at '{}'. Cause: {cause}. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier for '{location}' is disabled: failed to open it at '{}'. Cause: {cause}. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
@@ -688,7 +688,7 @@ fn disk_cache_files_failed_message(
 ) -> String {
     let (dir, files) = (dir.display(), files.display());
     format!(
-        "The Cayenne warm tier for '{location}' is off for this run: failed to open its files at '{files}'. Check the disk that holds '{dir}', or delete '{files}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled for this run: failed to open its files at '{files}'. Check the disk that holds '{dir}', or delete '{files}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -726,7 +726,7 @@ fn disk_cache_opened_message(
     let basis = budget.describe();
     match (space, reserve) {
         (Some(space), Some(reserve)) if capacity == 0 => format!(
-            "The Cayenne warm tier for '{location}' is off until space frees up: '{dir}' has {} free, below the {} it leaves free on its volume. Free space on that volume, or point `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` at a disk with room. See: {CAYENNE_DOCS}",
+            "The Cayenne warm tier for '{location}' is disabled until space frees up: '{dir}' has {} free, below the {} it leaves free on its volume. Free space on that volume, or point `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` at a disk with room. See: {CAYENNE_DOCS}",
             format_bytes(space.available),
             format_bytes(reserve),
         ),
@@ -770,7 +770,7 @@ fn disk_cache_reopen_message(
     }
 }
 
-/// The line for a warm tier in `dir` that is off because of its volume.
+/// The line for a warm tier in `dir` that is disabled because of its volume.
 fn disk_cache_volume_refused_message(
     location: &str,
     dir: &std::path::Path,
@@ -789,17 +789,17 @@ fn disk_cache_volume_refused_message(
         ),
     };
     format!(
-        "The Cayenne warm tier for '{location}' is off: '{dir}' is {volume}, and {why}. Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` to one. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled: '{dir}' is {volume}, and {why}. Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` to one. See: {CAYENNE_DOCS}"
     )
 }
 
-/// The INFO line for the default warm tier, which is off in a
+/// The INFO line for the default warm tier, which is disabled in a
 /// container whose `dir` is `volume`, on the node's disk (the container's
 /// root filesystem or an `emptyDir`), with no storage limit declared.
 fn disk_cache_node_disk_message(location: &str, dir: &std::path::Path, volume: &str) -> String {
     let dir = dir.display();
     format!(
-        "The Cayenne warm tier for '{location}' is off: '{dir}' is {volume}, which uses the node's disk, and the pod declares no storage limit. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '{dir}', or set `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` to the most MiB the warm tier may use here. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is disabled: '{dir}' is {volume}, which uses the node's disk, and the pod declares no storage limit. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '{dir}', or set `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` to the most MiB the warm tier may use here. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -1261,7 +1261,7 @@ mod test {
     fn unsupported_platform_line_says_the_warm_tier_holds_nothing() {
         assert_eq!(
             disk_cache_unsupported_platform_message("s3://bucket/state/"),
-            "The Cayenne warm tier for 's3://bucket/state/' is off: it is not supported on this platform. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier for 's3://bucket/state/' is disabled: it is not supported on this platform. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -1910,7 +1910,7 @@ mod test {
                 "on the container's root filesystem (overlay)"
             ),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: '/app/.spice/data/warm' is on the container's root filesystem (overlay), which uses the node's disk, and the pod declares no storage limit. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '/app/.spice/data/warm', or set `runtime.params.cayenne_warm_tier_mb` to the most MiB the warm tier may use here.{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: '/app/.spice/data/warm' is on the container's root filesystem (overlay), which uses the node's disk, and the pod declares no storage limit. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '/app/.spice/data/warm', or set `runtime.params.cayenne_warm_tier_mb` to the most MiB the warm tier may use here.{SEE}"
             )
         );
     }
@@ -2038,7 +2038,7 @@ mod test {
         }
     }
 
-    /// A size of `0` makes a warm tier that is off: an INFO line,
+    /// A size of `0` makes a warm tier that is disabled: an INFO line,
     /// logged when the first object-native catalog is created, with or
     /// without the path, even an empty one.
     #[test]
@@ -2046,7 +2046,7 @@ mod test {
         let s3 = state("s3://bucket/state/");
         let info = (
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
             ),
             false,
         );
@@ -2104,7 +2104,7 @@ mod test {
         assert_eq!(
             not_in_use(decide(&[path], Some(&s3), None)),
             format!(
-                "The Cayenne warm tier is off: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier needs `runtime.params.cayenne_vnext: enabled`.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier needs `runtime.params.cayenne_vnext: enabled`.{SEE}"
             )
         );
         assert_eq!(
@@ -2114,13 +2114,13 @@ mod test {
                 Some(&ClusterRole::Executor)
             )),
             format!(
-                "The Cayenne warm tier is off: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier does not apply to a cluster scheduler or executor.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier does not apply to a cluster scheduler or executor.{SEE}"
             )
         );
         assert_eq!(
             not_in_use(decide(&[path, VNEXT], None, None)),
             format!(
-                "The Cayenne warm tier is off: `runtime.params.cayenne_warm_tier_path` is set, but `runtime.state.location` is not set.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` is set, but `runtime.state.location` is not set.{SEE}"
             )
         );
         assert_eq!(
@@ -2130,7 +2130,7 @@ mod test {
                 None
             )),
             format!(
-                "The Cayenne warm tier is off: `runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` are set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` are set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location.{SEE}"
             )
         );
         // A size that is not a number, where the warm tier does not apply,
@@ -2142,7 +2142,7 @@ mod test {
                 None
             )),
             format!(
-                "The Cayenne warm tier is off: `runtime.params.cayenne_warm_tier_mb` is set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_mb` is set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location.{SEE}"
             )
         );
         for empty in ["", "  "] {
@@ -2154,7 +2154,7 @@ mod test {
                 )),
                 (
                     format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_path` is empty. Set it to a directory on a local disk, or remove it to use the data directory.{SEE}"
+                        "The Cayenne warm tier for 's3://bucket/state/' is disabled: `runtime.params.cayenne_warm_tier_path` is empty. Set it to a directory on a local disk, or remove it to use the data directory.{SEE}"
                     ),
                     true
                 ),
@@ -2223,34 +2223,34 @@ mod test {
         assert_eq!(
             disk_cache_unusable_path_message(location, dir, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_path` '/mnt/nvme/spice' could not be created or is not a directory. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: `runtime.params.cayenne_warm_tier_path` '/mnt/nvme/spice' could not be created or is not a directory. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let dir = Path::new("/srv/.spice/data/warm");
         assert_eq!(
             disk_cache_locked_message(location, dir),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: '/srv/.spice/data/warm' is already in use by another Spice instance. Give each Spice process its own data directory, or set `runtime.params.cayenne_warm_tier_path`.{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: '/srv/.spice/data/warm' is already in use by another Spice instance. Give each Spice process its own data directory, or set `runtime.params.cayenne_warm_tier_path`.{SEE}"
             )
         );
         assert_eq!(
             disk_cache_open_failed_message(location, dir, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: failed to open it at '/srv/.spice/data/warm'. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: failed to open it at '/srv/.spice/data/warm'. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let root_files = Path::new("/srv/.spice/data/warm");
         assert_eq!(
             disk_cache_files_failed_message(location, dir, root_files, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off for this run: failed to open its files at '/srv/.spice/data/warm'. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled for this run: failed to open its files at '/srv/.spice/data/warm'. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let blocks = Path::new("/srv/.spice/data/warm/blocks");
         assert_eq!(
             disk_cache_files_failed_message(location, dir, blocks, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off for this run: failed to open its files at '/srv/.spice/data/warm/blocks'. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled for this run: failed to open its files at '/srv/.spice/data/warm/blocks'. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let io = |path: &str| object_store_cache::Error::Io {
@@ -2285,7 +2285,7 @@ mod test {
                 }
             ),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: '/srv/.spice/data/warm' is in memory (tmpfs), and a warm tier there takes memory queries need. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: '/srv/.spice/data/warm' is in memory (tmpfs), and a warm tier there takes memory queries need. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
             )
         );
         assert_eq!(
@@ -2297,7 +2297,7 @@ mod test {
                 }
             ),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' is off: '/srv/.spice/data/warm' is on a network or remote filesystem (nfs4), and a warm tier there is no faster than the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled: '/srv/.spice/data/warm' is on a network or remote filesystem (nfs4), and a warm tier there is no faster than the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
             )
         );
     }
@@ -2317,7 +2317,7 @@ mod test {
                 Some((
                     true,
                     format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' is off: failed to open it at '/srv/.spice/data/warm'. Cause: failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/warm': Permission denied (os error 13).{SEE}"
+                        "The Cayenne warm tier for 's3://bucket/state/' is disabled: failed to open it at '/srv/.spice/data/warm'. Cause: failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/warm': Permission denied (os error 13).{SEE}"
                     )
                 )),
                 "explicit: {explicit}"
@@ -2523,7 +2523,7 @@ mod test {
                     space(4 * TIB, 36 * GIB),
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' is off until space frees up: '/srv/.spice/data/warm' has 36.0 GiB free, below the 64.0 GiB it leaves free on its volume. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room.",
+                "The Cayenne warm tier for 's3://bucket/state/' is disabled until space frees up: '/srv/.spice/data/warm' has 36.0 GiB free, below the 64.0 GiB it leaves free on its volume. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room.",
             ),
             (
                 disk_cache_opened_message(
