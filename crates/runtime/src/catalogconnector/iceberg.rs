@@ -502,6 +502,12 @@ pub(crate) async fn verify_s3_endpoint(endpoint: &str) -> Result<()> {
     let url = Url::parse(endpoint).context(UrlParseSnafu)?;
     let host = url.host_str().context(MissingHostSnafu)?;
     let port = match (url.port(), url.scheme()) {
+        (Some(0), _) => {
+            return MissingS3EndpointPortSnafu {
+                url: endpoint.to_string(),
+            }
+            .fail();
+        }
         (Some(port), _) => port,
         (None, "http") => 80,
         (None, "https") => 443,
@@ -1461,7 +1467,7 @@ mod tests {
             .into_spec();
         let component = ConnectorComponent::from(&Arc::new(catalog));
 
-        for endpoint in ["not a url", "file:///warehouse", "s3://minio"] {
+        for endpoint in ["not a url", "file:///warehouse", "s3://minio", "http://minio:0"] {
             let error = verify_s3_endpoint(endpoint)
                 .await
                 .expect_err("an invalid S3 endpoint should fail validation");

@@ -109,8 +109,8 @@ impl Runtime {
             };
 
             if let Err(err) = Arc::clone(&self).register_catalog(catalog, connector).await {
+                tracing::error!("{err}");
                 if is_permanent_catalog_failure(&err) {
-                    tracing::error!("{err}");
                     let catalog_name = &catalog.name;
                     self.status.update_catalog(
                         catalog_name,
@@ -119,7 +119,6 @@ impl Runtime {
                     metrics::catalogs::LOAD_ERROR.add(1, &[]);
                     return Err(RetryError::permanent(err));
                 }
-                warn_spaced!(spaced_tracer, key = catalog.name.as_str(), "{err}");
                 return Err(RetryError::transient(err));
             }
 

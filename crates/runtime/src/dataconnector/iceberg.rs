@@ -688,7 +688,7 @@ mod tests {
         let dataset = DatasetSpec::new("iceberg:s3://warehouse/orders", "orders".into());
         let component = ConnectorComponent::from(&dataset);
 
-        for endpoint in ["not a url", "file:///warehouse", "s3://minio"] {
+        for endpoint in ["not a url", "file:///warehouse", "s3://minio", "http://minio:0"] {
             let error = verify_s3_endpoint(endpoint)
                 .await
                 .expect_err("an invalid S3 endpoint should fail validation");
