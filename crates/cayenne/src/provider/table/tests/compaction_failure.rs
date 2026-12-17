@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! A compaction pass whose subset rewrite fails ends there and leaves the table as
-//! it was.
+//! A compaction pass whose subset rewrite fails ends there: it leaves the table as
+//! it was, and the small-file pass pauses before it runs again.
 
 use super::*;
+use crate::provider::compaction::COMPACTION_FAILURE_BACKOFF_MIN;
 
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -124,13 +125,87 @@ async fn current_files(provider: &CayenneTableProvider) -> (String, Vec<(String,
     (snapshot_id, files)
 }
 
-/// The small-file pass whose subset rewrite fails returns the failure and leaves
-/// the snapshot, its files, its rows and its position delete as they were. It does
-/// not fall back to a whole-table rewrite, which on a table with no primary key
-/// holds writers off while it reads and encodes. Once the rewrite can run, the next
-/// pass compacts, and a reopen reads the same rows.
+/// A small-file pass that runs out of memory in its own sort pauses: the sort of
+/// a pick larger than the memory it may hold, with spilling disabled, fails with
+/// `ResourcesExhausted`, and that error reaches the pass through the scan, the
+/// sort and the sink as one that pauses it. The table is left as it was.
 #[tokio::test]
-async fn a_failed_small_file_subset_rewrite_ends_the_pass_and_leaves_the_table() {
+async fn a_small_file_pass_out_of_memory_in_its_sort_pauses_the_pass() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+    const NAME: &str = "small_file_pass_out_of_memory";
+    // Four ~8 MB files make a pick whose sort charges about twice its rows: more
+    // than half this pool, the most a sort may hold before it spills.
+    const POOL_BYTES: usize = 64 * 1024 * 1024;
+    const FILE_ROWS: i64 = 20_000;
+    let runtime_env = Arc::new(
+        RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(POOL_BYTES)))
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build()
+            .expect("finite-pool runtime env"),
+    );
+    let schema = id_value_schema();
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        VortexConfig {
+            sort_columns: vec!["value".to_string()],
+            ..four_file_pick()
+        },
+        Vec::new(),
+        runtime_env,
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for i in 0..5 {
+        insert_batch(&provider, id_value_rows(&schema, i * FILE_ROWS, FILE_ROWS)).await;
+    }
+    settle(&provider).await;
+    let before = current_files(&provider).await;
+    assert_eq!(before.1.len(), 5, "fixture: one file per append");
+
+    let error = provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect_err("the pick's sort runs out of memory");
+    assert!(
+        error.is_resources_exhausted(),
+        "the sort's out-of-memory error reaches the pass as one: {error}"
+    );
+    assert!(
+        provider.compaction_backoff.current_pause().is_some(),
+        "running out of memory pauses the small-file pass"
+    );
+    assert!(
+        provider
+            .compaction_backoff
+            .last_pause()
+            .is_some_and(|pause| pause >= COMPACTION_FAILURE_BACKOFF_MIN),
+        "for as long as the pass ran, and at least the shortest pause"
+    );
+    assert_eq!(
+        current_files(&provider).await,
+        before,
+        "the failed pass leaves the table's files"
+    );
+}
+
+/// The small-file pass whose subset rewrite fails returns the failure and leaves
+/// the snapshot, its files, its rows and its position delete as they were, now
+/// and after a reopen. It does not fall back to a whole-table rewrite, which on a
+/// table with no primary key holds writers off while it reads and encodes. The
+/// failed pass pauses: a trigger in the pause skips it,
+/// the next failure doubles the pause, and once the rewrite can run the first
+/// trigger after the pause compacts.
+#[tokio::test]
+async fn a_failed_small_file_subset_rewrite_leaves_the_table_and_pauses_the_pass() {
     const NAME: &str = "failed_small_file_subset";
     let (provider, _temp_dir, _ctx) = five_files_and_a_delete(NAME).await;
     let rows: Vec<i64> = (10..400).collect();
@@ -144,37 +219,63 @@ async fn a_failed_small_file_subset_rewrite_ends_the_pass_and_leaves_the_table()
         .compact_current_snapshot_small_files()
         .await
         .expect_err("the pass returns its subset rewrite's failure");
+    // The checks below take longer than the shortest pause on a loaded machine.
+    provider.compaction_backoff.hold_pause();
     assert_eq!(
-        (
-            current_files(&provider).await,
-            provider.last_small_file_compact_path()
-        ),
-        (before, LastSmallFileCompactPath::None),
-        "the failed pass publishes no snapshot and takes no whole-table rewrite"
+        current_files(&provider).await,
+        before,
+        "the failed pass publishes no snapshot"
     );
     assert_eq!(
         scan_sorted_ids(&provider).await,
         rows,
         "rows and delete kept"
     );
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "the failed pass pauses"
+    );
+    assert!(
+        !provider
+            .run_compaction_trigger()
+            .await
+            .expect("a trigger in the pause skips the pass"),
+        "a trigger in the pause compacts nothing"
+    );
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "a trigger in the pause does not run the pass, which would fail again"
+    );
+    provider.compaction_backoff.end_pause();
+    provider
+        .run_compaction_trigger()
+        .await
+        .expect_err("the trigger returns the pass's failure once the pause ends");
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+        "a failure in a row doubles the pause"
+    );
+    assert_eq!(current_files(&provider).await, before);
 
     provider
         .test_fail_subset_rewrite
         .store(false, Ordering::Release);
+    provider.compaction_backoff.end_pause();
     assert!(
         provider
-            .compact_current_snapshot_small_files()
+            .run_compaction_trigger()
             .await
             .expect("the pass runs"),
-        "the next pass compacts the files the failure left"
+        "the first trigger after the pause compacts the files the failures left"
     );
+    assert_eq!(provider.compaction_backoff.last_pause(), None);
     assert_eq!(
-        (
-            current_files(&provider).await.1.len(),
-            provider.last_small_file_compact_path()
-        ),
-        (1, LastSmallFileCompactPath::Subset),
-        "the five picked files merge into one by subset"
+        current_files(&provider).await.1.len(),
+        1,
+        "the five picked files merge into one"
     );
     assert_eq!(scan_sorted_ids(&provider).await, rows);
     let ctx = SessionContext::new();
@@ -210,5 +311,115 @@ async fn a_failed_tiered_subset_rewrite_leaves_the_table() {
         scan_sorted_ids(&provider).await,
         (10..400).collect::<Vec<i64>>(),
         "rows and delete kept"
+    );
+}
+
+/// While the small-file pass is paused, a trigger still runs the table's other
+/// passes: here the bake, which prunes a tombstone its prefix applied.
+#[tokio::test]
+async fn a_paused_small_file_pass_leaves_the_bake_running() {
+    const SEQS: [i64; 9] = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+    let ctx = SessionContext::new();
+    let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+        "paused_small_file_pass_bake",
+        ctx.runtime_env(),
+        &SEQS,
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            bake_deletion_index_trigger: 1,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    install_int64_deletes(&provider, &[(0, 15)]);
+    provider
+        .compaction_backoff
+        .record(&Err::<bool, ()>(()), std::time::Instant::now());
+    provider.compaction_backoff.hold_pause();
+    assert!(
+        provider.compaction_backoff.current_pause().is_some(),
+        "fixture: the small-file pass is paused"
+    );
+
+    assert!(
+        provider
+            .run_compaction_trigger()
+            .await
+            .expect("the trigger runs"),
+        "the bake reports work"
+    );
+    assert_eq!(
+        int64_tombstones(&provider).delete_len(),
+        0,
+        "the bake pruned the tombstone its prefix applied"
+    );
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "the trigger skipped the paused pass"
+    );
+}
+
+/// While the small-file pass is paused, a trigger still reclaims a deletion index
+/// over its trigger: that rewrite is what keeps the index within memory.
+#[tokio::test]
+async fn a_paused_small_file_pass_leaves_the_reclaim_running() {
+    const NAME: &str = "paused_small_file_pass_reclaim";
+    let ctx = SessionContext::new();
+    let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+        NAME,
+        ctx.runtime_env(),
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Auto,
+            bake_deletion_index_trigger: 2,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let schema = Arc::clone(&provider.table_metadata.schema);
+    insert_batch(
+        &provider,
+        id_value_batch(Arc::clone(&schema), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    provider
+        .run_position_capture()
+        .await
+        .expect("position capture");
+    insert_batch(&provider, id_value_batch(schema, &[1, 2, 3], &[11, 21, 31])).await;
+    drain_post_write_maintenance(&provider).await;
+    assert!(
+        provider.deletion_index_reclaim_trigger().is_some(),
+        "fixture: the upserts' tombstones are over the trigger of two"
+    );
+    provider.forget_auto_reclaim_pace();
+    provider
+        .compaction_backoff
+        .record(&Err::<bool, ()>(()), std::time::Instant::now());
+    provider.compaction_backoff.hold_pause();
+
+    assert!(
+        provider
+            .run_compaction_trigger()
+            .await
+            .expect("the trigger runs"),
+        "the reclaim runs in the pause"
+    );
+    assert!(
+        provider.deletion_index_reclaim_trigger().is_none(),
+        "the reclaim cleared the index"
+    );
+    assert_eq!(
+        provider.compaction_backoff.last_pause(),
+        Some(COMPACTION_FAILURE_BACKOFF_MIN),
+        "the reclaim's outcome is not the small-file pass's: the pause stands"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &provider, NAME).await,
+        vec![(1, 11), (2, 21), (3, 31)],
     );
 }
