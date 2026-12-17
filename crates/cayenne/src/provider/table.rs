@@ -45856,35 +45856,104 @@ impl CayenneTableProvider {
         InlinePublishTurn { _turn: turn }
     }
 
-    /// Register `sequence`, reserved for an inline entry about to commit, as
-    /// an inline append in flight until its publish
-    /// ([`Self::publish_inline_appends_under_held_fence`]).
-    pub(crate) fn register_inline_append(&self, sequence: i64) -> InlineAppendSlot {
-        InlineAppendSlot::register(&self.inline_appends_in_flight, sequence)
+    /// Whether the inline cache could take a pure append's entry at its
+    /// publish ([`Self::inline_cache_extension_point`]): the table has no
+    /// primary key, and a scan or a flush has filled the cache for the
+    /// current generation. Read before an entry is recorded, to decide
+    /// whether the readers' view of it is worth building
+    /// ([`Self::recorded_inline_append`]).
+    pub(crate) fn inline_cache_may_take_append(&self) -> bool {
+        self.is_position_based()
+            && self.inlined_cache.load().generation
+                == self.inlined_generation.load(Ordering::Acquire)
     }
 
-    /// Make inline entries a committed record added visible, each `(rows,
-    /// sequence, slot)`, in sequence order, as an inline append's publish
-    /// does ([`InlinedWritePublish::run`]): one step under the scan fence.
-    /// The entries replace no row and hide none.
+    /// An inline entry of `rows` rows a record added at `sequence`, which
+    /// stores `batches`, for its publish
+    /// ([`Self::publish_inline_appends_under_held_fence`]). The sequence is
+    /// registered as an inline append in flight until then. With `envelope`,
+    /// the entry as the catalog holds it, the readers' view of the entry is
+    /// built from `batches` on rayon meanwhile, as an inline append builds
+    /// its own ([`Self::spawn_own_append_view_entry`]), for the publish to
+    /// add to the inline cache.
+    pub(crate) fn recorded_inline_append(
+        &self,
+        rows: usize,
+        sequence: i64,
+        batches: Vec<RecordBatch>,
+        envelope: Option<InlinedData>,
+    ) -> RecordedInlineAppend {
+        let slot = InlineAppendSlot::register(&self.inline_appends_in_flight, sequence);
+        let view =
+            envelope.map(|envelope| self.spawn_own_append_view_entry(envelope, batches.clone()));
+        RecordedInlineAppend {
+            rows,
+            sequence,
+            slot,
+            batches,
+            view,
+        }
+    }
+
+    /// Make inline entries a committed record added visible, in sequence
+    /// order, as an inline append's publish does
+    /// ([`InlinedWritePublish::run`]): one step under the scan fence. The
+    /// entries replace no row and hide none. Each entry whose view was built
+    /// is added to the inline cache when the cache can take it
+    /// ([`Self::publish_inlined_mutation_with_own_append`]), so the scans and
+    /// the flush that follow do not read it back from the catalog.
+    ///
+    /// With `feeds_aggregates`, the entries' rows are prepared as an insert
+    /// for the maintained aggregates, which the caller feeds
+    /// ([`Self::feed_published_inline_appends`]); without it, the caller has
+    /// marked them stale.
     ///
     /// For a caller that holds the visibility lock and the listing fence, and
     /// this write's turn ([`Self::inline_publish_turn`]): the scan-state lock
     /// is the only one taken here.
     pub(crate) async fn publish_inline_appends_under_held_fence(
         &self,
-        appended: Vec<(usize, i64, InlineAppendSlot)>,
-    ) {
+        appended: Vec<RecordedInlineAppend>,
+        feeds_aggregates: bool,
+    ) -> PublishedInlineAppends {
         if appended.is_empty() {
-            return;
+            return PublishedInlineAppends(None);
+        }
+        // Built while the record committed. An entry whose view failed to
+        // build is left to the readers, who decode it.
+        let mut ready = Vec::with_capacity(appended.len());
+        for append in appended {
+            let view = match append.view {
+                Some(built) => built.await.ok().flatten(),
+                None => None,
+            };
+            ready.push((
+                append.rows,
+                append.sequence,
+                append.slot,
+                append.batches,
+                view,
+            ));
         }
         let _view_guard = self.scan_state_lock.write().await;
-        for (rows, sequence, slot) in appended {
-            self.publish_inlined_mutation(rows, 0, Some(sequence));
+        let mut stored = Vec::new();
+        for (rows, sequence, slot, batches, view) in ready {
+            self.publish_inlined_mutation_with_own_append(rows, 0, Some(sequence), view);
             slot.release();
+            if feeds_aggregates {
+                stored.extend(batches);
+            }
         }
-        // The rows were not fed to the maintained aggregates.
-        self.mark_maintained_aggregates_stale();
+        PublishedInlineAppends(self.prepare_maintained_aggregate_insert_batches(Arc::new(stored)))
+    }
+
+    /// Feed the maintained aggregates the rows of the inline entries
+    /// `published` made visible. Call it under the write lock, which orders
+    /// the feed among the table's writes, and after releasing the visibility
+    /// lock and the listing fence: the feed may wait for the applier.
+    pub(crate) async fn feed_published_inline_appends(&self, published: PublishedInlineAppends) {
+        self.apply_maintained_aggregate_insert_batches(published.0)
+            .await;
     }
 
     /// Count a change of `scope` whose publish waits for the scope's commit,
@@ -60847,6 +60916,33 @@ impl Default for PublishOrder {
         }
     }
 }
+
+/// An inline entry a committed record added, for a caller that publishes it
+/// under fences it holds
+/// ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
+pub(crate) struct RecordedInlineAppend {
+    rows: usize,
+    sequence: i64,
+    /// Registered from when the entry was recorded until its publish.
+    slot: InlineAppendSlot,
+    /// The batches the entry stores.
+    batches: Vec<RecordBatch>,
+    /// The readers' view of the entry, being built, when the inline cache
+    /// may take it at the publish.
+    view: Option<tokio::sync::oneshot::Receiver<Option<InlinedViewEntry>>>,
+}
+
+impl RecordedInlineAppend {
+    /// The sequence the entry was recorded at.
+    pub(crate) fn sequence(&self) -> i64 {
+        self.sequence
+    }
+}
+
+/// The insert a publish of inline entries prepared for the maintained
+/// aggregates ([`CayenneTableProvider::feed_published_inline_appends`]).
+#[must_use = "the maintained aggregates expect the insert this publish prepared"]
+pub(crate) struct PublishedInlineAppends(Option<PendingMaintainedAggregateInsert>);
 
 /// A write's turn to publish its inline entries, once every earlier turn has
 /// ended ([`CayenneTableProvider::inline_publish_turn`]); ends when dropped.

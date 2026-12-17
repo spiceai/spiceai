@@ -143,6 +143,7 @@ impl Fixture {
             bucket,
             catalog,
             key,
+            Vec::new(),
         )
         .await
     }
@@ -177,11 +178,32 @@ impl Fixture {
             config.inline_max_rows > 0 && config.inline_max_bytes > 0,
             "precondition: the table keeps small appends inline"
         );
-        Self::build(name, ctx, config, bucket, catalog, Vec::new()).await
+        Self::build(name, ctx, config, bucket, catalog, Vec::new(), Vec::new()).await
+    }
+
+    /// [`Self::keeping_rows_inline`], maintaining `aggregates`.
+    async fn keeping_rows_inline_maintaining(
+        name: &'static str,
+        ctx: &SessionContext,
+        aggregates: Vec<MaintainedAggregateSpec>,
+    ) -> Self {
+        Self::build(
+            name,
+            ctx,
+            VortexConfig {
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+            Arc::new(InMemory::new()),
+            NativeCatalogConfig::default(),
+            Vec::new(),
+            aggregates,
+        )
+        .await
     }
 
     /// A table in the object-native location of `bucket` with exactly
-    /// `vortex_config`.
+    /// `vortex_config`, maintaining `aggregates`.
     async fn build(
         name: &'static str,
         ctx: &SessionContext,
@@ -189,6 +211,7 @@ impl Fixture {
         bucket: Arc<dyn ObjectStore>,
         catalog: NativeCatalogConfig,
         key: Vec<crate::provider::partition_key::PartitionKeyField>,
+        aggregates: Vec<MaintainedAggregateSpec>,
     ) -> Self {
         let catalog = open_catalog_with(&bucket, catalog).await;
         let data_url = format!(
@@ -199,6 +222,7 @@ impl Fixture {
         let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
             .with_object_store(Self::store_config(&bucket, &data_url))
             .with_partition_key(key.clone())
+            .with_maintained_aggregates(aggregates)
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: schema(),
@@ -6946,6 +6970,242 @@ async fn a_batch_its_writer_staged_commits_from_the_rows_the_stager_kept() {
         collect_id_value_pairs(&ctx, &reopened, name).await,
         expected,
         "a restarted writer reads the same rows"
+    );
+}
+
+/// The entries the table's inline cache holds now, without reading anything
+/// in: each entry's id, its sequence and its `(id, value)` rows, in order.
+fn cached_inline_entries(provider: &CayenneTableProvider) -> Vec<(String, i64, Vec<(i64, i64)>)> {
+    provider
+        .inlined_cache
+        .load()
+        .view
+        .iter()
+        .map(|entry| {
+            let mut rows = Vec::new();
+            for batch in &entry.batches {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("ids");
+                let values = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("values");
+                rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
+            }
+            (
+                entry.envelope.inlined_id.clone(),
+                entry.envelope.sequence_number,
+                rows,
+            )
+        })
+        .collect()
+}
+
+/// The commit of a batch that carries its rows adds the batch's entry to the
+/// readers' inline cache, as an inline append's publish adds its own: once a
+/// scan has filled the cache, each commit leaves it holding exactly the
+/// entries before plus the batch's, at the sequence the catalog holds it at,
+/// current for the table's generation. A batch decoded on arrival, one taken
+/// from what its stager kept, and two committed in one record all do. The
+/// scan that follows reads every row once, and neither it nor the commits
+/// read the cache back in from the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rows_commit_adds_its_entry_to_the_inline_cache() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_cache",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    // What the cache must hold: each committed entry at the sequence the
+    // catalog holds it at, in that order.
+    let mut expected: Vec<(String, i64, Vec<(i64, i64)>)> = Vec::new();
+    let committed = |expected: &mut Vec<(String, i64, Vec<(i64, i64)>)>,
+                     entries: &std::collections::BTreeMap<String, (i64, i64)>,
+                     id: &str,
+                     ids: &[i64]| {
+        expected.push((id.to_string(), entries[id].1, rows_of(ids.iter().copied())));
+        expected.sort_by_key(|(_, sequence, _)| *sequence);
+    };
+
+    let a1 = rows_batch(provider, &[10, 11], "a", 1, Some(STAGED_AT)).await;
+    let a1_entry = entry_id(&a1);
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([10, 11])
+    );
+    committed(
+        &mut expected,
+        &inline_entries(provider).await,
+        &a1_entry,
+        &[10, 11],
+    );
+    assert_eq!(
+        cached_inline_entries(provider),
+        expected,
+        "precondition: the scan filled the cache"
+    );
+    let filled = provider.inline_cache_refills();
+
+    // A batch another process staged: decoded when it arrives.
+    let a2 = rows_batch(provider, &[12], "a", 2, Some(STAGED_AT)).await;
+    let a2_entry = entry_id(&a2);
+    assert_eq!(
+        commit_encoded(provider, &a2.encode())
+            .await
+            .expect("commit a2"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    committed(
+        &mut expected,
+        &inline_entries(provider).await,
+        &a2_entry,
+        &[12],
+    );
+    assert_eq!(
+        cached_inline_entries(provider),
+        expected,
+        "the commit added the batch's entry to the cache"
+    );
+    assert_eq!(
+        (
+            provider.inlined_cache.load().generation,
+            provider.cached_inlined_materialized_through_sequence()
+        ),
+        (provider.inlined_generation(), expected[1].1),
+        "the cache is current through the entry, so the next read takes it as it is"
+    );
+
+    // A batch this table staged, of two record batches: taken as kept. A
+    // batch of files staged first, and never committed, reads the store's
+    // time that dates it.
+    stage_in_form(provider, &[&[1]], "unsent", 1, StageAs::Files)
+        .await
+        .expect("stage a batch of files");
+    let a3 = stage_in_form(provider, &[&[13], &[14]], "a", 3, StageAs::Rows)
+        .await
+        .expect("stage a3");
+    let a3_entry = entry_id(&a3);
+    let decoded = provider.staged_commits.rows_decoded();
+    assert_eq!(
+        commit_encoded(provider, &a3.encode())
+            .await
+            .expect("commit a3"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        provider.staged_commits.rows_decoded(),
+        decoded,
+        "precondition: a3 was taken from what its stager kept"
+    );
+    committed(
+        &mut expected,
+        &inline_entries(provider).await,
+        &a3_entry,
+        &[13, 14],
+    );
+    assert_eq!(cached_inline_entries(provider), expected);
+
+    // Two batches of two slices in one record: both entries, in the order
+    // of their sequences.
+    let a4 = rows_batch(provider, &[15], "a", 4, Some(STAGED_AT)).await;
+    let b1 = rows_batch(provider, &[20, 21], "b", 1, Some(STAGED_AT)).await;
+    let (a4_entry, b1_entry) = (entry_id(&a4), entry_id(&b1));
+    let answers = commit_together(provider, &[b1.encode(), a4.encode()]).await;
+    assert_eq!(
+        answers
+            .into_iter()
+            .map(|answer| answer.expect("each batch commits"))
+            .collect::<Vec<_>>(),
+        [2, 1].map(|rows| StagedCommit::Committed { rows })
+    );
+    let entries = inline_entries(provider).await;
+    committed(&mut expected, &entries, &a4_entry, &[15]);
+    committed(&mut expected, &entries, &b1_entry, &[20, 21]);
+    assert_eq!(cached_inline_entries(provider), expected);
+    assert_eq!(
+        provider.inlined_cache.load().generation,
+        provider.inlined_generation()
+    );
+
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([10, 11, 12, 13, 14, 15, 20, 21]),
+        "a scan right after the commits reads every row once"
+    );
+    assert_eq!(
+        provider.inline_cache_refills(),
+        filled,
+        "neither the commits nor the scan read the cache back in from the catalog"
+    );
+}
+
+/// The rows of a committed batch that carries them are fed to the table's
+/// maintained aggregates, as an inline append's are: the aggregates serve
+/// them without a rebuild, batch after batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rows_commit_feeds_the_maintained_aggregates() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline_maintaining(
+        "staged_rows_aggregates",
+        &ctx,
+        vec![id_count_sum_spec()],
+    )
+    .await;
+    let provider = &fixture.provider;
+    let aggregate = build_id_count_sum_aggregate_exec();
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("the aggregates start from the empty table");
+
+    let a1 = rows_batch(provider, &[10, 11], "a", 1, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        collect_id_count_sum(&poll_maintained_serve(provider, &aggregate).await),
+        vec![(10, 1, 100), (11, 1, 110)],
+        "the aggregates serve the batch's rows"
+    );
+
+    let a2 = rows_batch(provider, &[10, 12], "a", 2, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a2).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let served = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let served = collect_id_count_sum(&poll_maintained_serve(provider, &aggregate).await);
+            if served.len() == 3 {
+                break served;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the aggregates take in the second batch");
+    assert_eq!(
+        served,
+        vec![(10, 2, 200), (11, 1, 110), (12, 1, 120)],
+        "each batch's rows are counted once"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        vec![(10, 100), (10, 100), (11, 110), (12, 120)]
     );
 }
 

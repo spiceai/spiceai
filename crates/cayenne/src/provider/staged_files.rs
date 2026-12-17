@@ -179,6 +179,14 @@ limitations under the License.
 //! decoded once, when it arrives. The checks of what the dataset is when the
 //! batch commits (its schema, its limits, whether it keeps appends inline)
 //! run under the write lock either way.
+//!
+//! The commit publishes the entry as an inline append publishes its own:
+//! the readers' view of the entry is built from those batches while the
+//! record commits, and the publish adds it to the inline cache when the
+//! cache is current, so the scan and the flush that follow read nothing back
+//! from the catalog and decode nothing; and the rows are fed to the
+//! maintained aggregates, unless the record also holds a batch of files,
+//! whose rows are not fed and leave them stale.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -193,7 +201,7 @@ use snafu::ensure;
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
 use super::table::{
-    CayenneTableProvider, EncodeFanOut, InlineAppendSlot, record_cayenne_write_phase,
+    CayenneTableProvider, EncodeFanOut, RecordedInlineAppend, record_cayenne_write_phase,
 };
 use super::uncommitted_files::UncommittedFiles;
 use super::{
@@ -947,6 +955,9 @@ struct CheckedRows {
     /// The rows' column statistics, for the maintenance their commit
     /// schedules.
     stats: Arc<ColumnStatsAccumulator>,
+    /// The batches the entry decodes to, which its publish hands the inline
+    /// cache and the maintained aggregates.
+    batches: Vec<arrow::record_batch::RecordBatch>,
 }
 
 /// The rows of a batch accepted for a round's record.
@@ -955,9 +966,11 @@ struct AcceptedRows {
     entry_id: String,
     /// The entry, until it is recorded.
     entry: Option<InlinedData>,
-    /// Once recorded: the entry's sequence, registered as an inline append
-    /// in flight until its publish.
-    recorded: Option<(i64, InlineAppendSlot)>,
+    /// The batches the entry decodes to, until it is recorded.
+    batches: Vec<arrow::record_batch::RecordBatch>,
+    /// Once recorded: the entry at its sequence, in flight until its
+    /// publish.
+    recorded: Option<RecordedInlineAppend>,
 }
 
 /// How many of one batch's file sizes are read at once.
@@ -2464,6 +2477,7 @@ impl CayenneTableProvider {
             schema: declared,
             ipc_len: declared_len,
             stats,
+            batches,
         })
     }
 
@@ -2524,6 +2538,7 @@ impl CayenneTableProvider {
             schema,
             ipc_len,
             stats,
+            batches,
         } = checked?;
         // As the dataset is now, under the write lock: a table whose appends
         // are written as data files takes none as rows.
@@ -2573,6 +2588,7 @@ impl CayenneTableProvider {
             inline: Some(Box::new(AcceptedRows {
                 entry_id: entry.inlined_id.clone(),
                 entry: Some(entry),
+                batches,
                 recorded: None,
             })),
             _commit_hold: None,
@@ -2603,6 +2619,9 @@ impl CayenneTableProvider {
     /// the listing fence only after that wait, as that write's publish takes
     /// both, and publishes its own entries under them without taking them
     /// again ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
+    /// Each entry's view for the inline cache is built while the record
+    /// commits, and the rows are fed to the maintained aggregates once both
+    /// are released.
     async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
         let mut recorded = RecordedRound::default();
         if accepted.is_empty() {
@@ -2617,8 +2636,8 @@ impl CayenneTableProvider {
         } else {
             None
         };
-        let _visibility = self.visibility_lock_arc().lock_owned().await;
-        let _fence = self.lock_listing_fence_write_owned().await;
+        let visibility = self.visibility_lock_arc().lock_owned().await;
+        let fence = self.lock_listing_fence_write_owned().await;
         // Drawn before anything is recorded, and outside the deferred scope:
         // a block reserved for the round commits now if it must, so no
         // sequence is handed out that the log has not reserved.
@@ -2697,14 +2716,27 @@ impl CayenneTableProvider {
                         next_sequence += 1;
                         match rows.entry.take() {
                             Some(entry) => {
+                                // The entry as the catalog will hold it, for
+                                // the readers' view of it: copied only when
+                                // the inline cache may take that view.
+                                let envelope = self.inline_cache_may_take_append().then(|| {
+                                    let mut envelope = entry.clone();
+                                    envelope.sequence_number = sequence;
+                                    envelope
+                                });
                                 let added = self
                                     .commit_rows_at_slice_position(entry, sequence, &position)
                                     .await;
                                 if added.is_ok() {
                                     // In flight from here until the round
-                                    // publishes it.
-                                    rows.recorded =
-                                        Some((sequence, self.register_inline_append(sequence)));
+                                    // publishes it; its view is built while
+                                    // the record commits.
+                                    rows.recorded = Some(self.recorded_inline_append(
+                                        usize::try_from(batch.rows).unwrap_or(usize::MAX),
+                                        sequence,
+                                        std::mem::take(&mut rows.batches),
+                                        envelope,
+                                    ));
                                 }
                                 added
                             }
@@ -2807,25 +2839,30 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(_, batch, _)| batch.id.slice.as_str()),
         );
-        if published
+        // The rows of a batch of files are not fed to the maintained
+        // aggregates, so a record that holds one leaves them stale.
+        let added_files = published
             .iter()
-            .any(|(_, batch, _)| batch.rows > 0 && batch.inline.is_none())
-        {
+            .any(|(_, batch, _)| batch.rows > 0 && batch.inline.is_none());
+        if added_files {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }
         // The inline entries the record added, in the order it added them,
         // which is the order of their sequences.
-        let appended: Vec<(usize, i64, InlineAppendSlot)> = published
+        let appended: Vec<RecordedInlineAppend> = published
             .iter_mut()
-            .filter_map(|(_, batch, _)| {
-                let rows = usize::try_from(batch.rows).unwrap_or(usize::MAX);
-                let (sequence, slot) = batch.inline.as_mut()?.recorded.take()?;
-                Some((rows, sequence, slot))
-            })
+            .filter_map(|(_, batch, _)| batch.inline.as_mut()?.recorded.take())
             .collect();
-        self.publish_inline_appends_under_held_fence(appended).await;
+        let inline_published = self
+            .publish_inline_appends_under_held_fence(appended, !added_files)
+            .await;
         inline_publish.disarm();
+        // As an inline append does: the feed may wait for the applier, so it
+        // runs under the write lock alone.
+        drop(fence);
+        drop(visibility);
+        self.feed_published_inline_appends(inline_published).await;
         let appended_rows = published.iter().any(|(_, batch, _)| batch.inline.is_some());
         let retention = self.has_retention_delete_filters();
         for (reply, batch, reserved_delta) in published {
@@ -2916,7 +2953,7 @@ impl CayenneTableProvider {
             Some(rows) => {
                 self.inline_entry_committed(
                     &rows.entry_id,
-                    rows.recorded.as_ref().map(|(sequence, _)| *sequence),
+                    rows.recorded.as_ref().map(RecordedInlineAppend::sequence),
                 )
                 .await
             }
