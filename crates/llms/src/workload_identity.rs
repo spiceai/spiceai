@@ -371,15 +371,17 @@ pub fn federation_message(
     )
 }
 
+/// The token provider every component with the same identity token source and exchange settings
+/// shares, so a token file's token is exchanged once however many models and endpoints use it.
 async fn token_provider(
     component: &str,
     source: SubjectTokenSource,
     exchange: Exchange,
 ) -> Result<Arc<dyn TokenProvider>, FederationError> {
-    let provider = WorkloadIdentityTokenProvider::try_new(component, source, exchange)
+    let provider = WorkloadIdentityTokenProvider::shared(component, source, exchange)
         .await
         .map_err(FederationError::Exchange)?;
-    Ok(Arc::new(provider))
+    Ok(provider)
 }
 
 /// The token provider of an `OpenAI` model configured for workload identity federation, or `None`
