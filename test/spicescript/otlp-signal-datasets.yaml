@@ -666,16 +666,16 @@ steps:
       json:
         - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_no_format' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s
-  # Two datasets in different schemas share the table name `events`, a third
-  # is named `"app.events"`, which displays as the first, and none can load.
-  # Each export names the first dataset of its signal, and the log has each
-  # dataset's error, which the answer points to.
+  # A dataset named `"app.events"`, one in schema `app` named `events`, and
+  # one in schema `audit` with the same table name, and none can load. Each
+  # export names the first dataset of its signal as SQL quotes it, as its
+  # refusal's line in the log does: `Audit.Events` is `audit.events`.
   - edit-spicepod:
       spicepod:
         datasets:
-          - { from: 'otlp:traces', name: app.events, access: read_write, columns: [{ name: span_name }], acceleration: { enabled: true, engine: cayenne } }
           - { from: 'otlp:traces', name: '"app.events"', access: read_write, columns: [{ name: span_name }], acceleration: { enabled: true, engine: cayenne } }
-          - { from: 'otlp:logs', name: audit.events, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: body }], acceleration: { enabled: true, engine: cayenne } }
+          - { from: 'otlp:traces', name: app.events, access: read_write, columns: [{ name: span_name }], acceleration: { enabled: true, engine: cayenne } }
+          - { from: 'otlp:logs', name: Audit.Events, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: body }], acceleration: { enabled: true, engine: cayenne } }
   - http:
       path: /v1/traces
       method: POST
@@ -684,7 +684,7 @@ steps:
     expect:
       status: 501
       json:
-        - { pointer: /message, equals: "The OpenTelemetry traces dataset 'app.events' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
+        - { pointer: /message, equals: "The OpenTelemetry traces dataset '\"app.events\"' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s
   - http:
       path: /v1/logs

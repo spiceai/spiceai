@@ -72,10 +72,40 @@ pub struct SpacedTracer {
     pub interval: Duration,
 }
 
-/// When each key was last logged, and when keys the tracer no longer limits were last dropped.
+/// When each key was last logged, in two generations: the keys logged since `rotated`, and
+/// those logged in the generation before it. Older keys are dropped: they limit nothing.
 struct Logged {
-    times: HashMap<String, Instant>,
-    pruned: Instant,
+    current: HashMap<String, Instant>,
+    previous: HashMap<String, Instant>,
+    rotated: Instant,
+}
+
+impl Logged {
+    /// Whether a line keyed `key` may be logged at `now`, because none was within `interval`,
+    /// and if so, records it as logged at `now`. Also returns the keys it dropped, for the
+    /// caller to free once the lock is released.
+    ///
+    /// At most once an interval it starts a new generation and drops the oldest. Every key in
+    /// that one was logged before `rotated`, an interval or more before `now`, so it logs
+    /// again just as a key never seen does: dropping it changes no answer.
+    fn admit(
+        &mut self,
+        key: &str,
+        now: Instant,
+        interval: Duration,
+    ) -> (bool, HashMap<String, Instant>) {
+        let last = self.current.get(key).or_else(|| self.previous.get(key));
+        if last.is_some_and(|last| now.saturating_duration_since(*last) < interval) {
+            return (false, HashMap::new());
+        }
+        let mut dropped = HashMap::new();
+        if now.saturating_duration_since(self.rotated) >= interval {
+            dropped = std::mem::replace(&mut self.previous, std::mem::take(&mut self.current));
+            self.rotated = now;
+        }
+        self.current.insert(key.to_string(), now);
+        (true, dropped)
+    }
 }
 
 impl SpacedTracer {
@@ -83,8 +113,9 @@ impl SpacedTracer {
     pub fn new(interval: Duration) -> Self {
         SpacedTracer {
             logged: Mutex::new(Logged {
-                times: HashMap::new(),
-                pruned: Instant::now(),
+                current: HashMap::new(),
+                previous: HashMap::new(),
+                rotated: Instant::now(),
             }),
             interval,
         }
@@ -94,34 +125,18 @@ impl SpacedTracer {
     /// if so, records it as logged now.
     #[must_use]
     pub fn admits(&self, key: &str) -> bool {
-        self.admits_at(key, Instant::now())
-    }
-
-    /// [`Self::admits`] at `now`.
-    ///
-    /// At most once an interval, it drops every key last logged an interval or more ago: such a
-    /// key logs again just as a key never seen does, so dropping it changes no answer.
-    fn admits_at(&self, key: &str, now: Instant) -> bool {
-        let mut logged = self.logged.lock().unwrap_or_else(|poisoned| {
-            tracing::error!("Lock poisoned while logging: {poisoned}");
-            poisoned.into_inner()
-        });
-        let interval = self.interval;
-        if logged
-            .times
-            .get(key)
-            .is_some_and(|last| now.saturating_duration_since(*last) < interval)
-        {
-            return false;
-        }
-        if now.saturating_duration_since(logged.pruned) >= interval {
-            logged
-                .times
-                .retain(|_, last| now.saturating_duration_since(*last) < interval);
-            logged.pruned = now;
-        }
-        logged.times.insert(key.to_string(), now);
-        true
+        let (admitted, dropped) = {
+            let mut logged = self.logged.lock().unwrap_or_else(|poisoned| {
+                tracing::error!("Lock poisoned while logging: {poisoned}");
+                poisoned.into_inner()
+            });
+            // Read under the lock, so callers are judged in the order they take it.
+            let now = Instant::now();
+            logged.admit(key, now, self.interval)
+        };
+        // A past burst's keys are freed here, without holding the lock.
+        drop(dropped);
+        admitted
     }
 }
 
@@ -173,12 +188,20 @@ mod tests {
     use super::*;
 
     impl SpacedTracer {
-        fn held(&self) -> usize {
+        fn admits_at(&self, key: &str, now: Instant) -> bool {
             self.logged
                 .lock()
                 .expect("the tracer's lock should not be poisoned")
-                .times
-                .len()
+                .admit(key, now, self.interval)
+                .0
+        }
+
+        fn held(&self) -> usize {
+            let logged = self
+                .logged
+                .lock()
+                .expect("the tracer's lock should not be poisoned");
+            logged.current.len() + logged.previous.len()
         }
     }
 
@@ -189,19 +212,24 @@ mod tests {
         let interval = Duration::from_secs(15);
         let tracer = SpacedTracer::new(interval);
         let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
         assert!(tracer.admits_at("a", start));
-        assert!(!tracer.admits_at("a", start + Duration::from_secs(14)));
+        assert!(!tracer.admits_at("a", at(14)));
         for i in 0..1_000 {
             assert!(tracer.admits_at(&format!("refusal {i}"), start));
         }
-        assert!(!tracer.admits_at("refusal 7", start + Duration::from_secs(14)));
-        assert_eq!(tracer.held(), 1_001);
+        assert!(tracer.admits_at("late", at(14)));
+        assert_eq!(tracer.held(), 1_002);
 
-        // An interval on, each key logs again, and only the one just logged is held.
-        assert!(tracer.admits_at("a", start + interval));
-        assert_eq!(tracer.held(), 1);
-        assert!(!tracer.admits_at("a", start + interval + Duration::from_secs(1)));
-        assert!(tracer.admits_at("refusal 7", start + interval + Duration::from_secs(1)));
-        assert_eq!(tracer.held(), 2);
+        // An interval on, each key logs again once its own interval has passed, and a key
+        // from the generation before still limits its lines.
+        assert!(tracer.admits_at("a", at(15)));
+        assert!(!tracer.admits_at("late", at(20)));
+        assert!(tracer.admits_at("refusal 7", at(20)));
+
+        // Another interval on, the keys of the oldest generation are dropped.
+        assert!(tracer.admits_at("b", at(30)));
+        assert_eq!(tracer.held(), 3);
+        assert!(!tracer.admits_at("refusal 7", at(31)));
     }
 }

@@ -621,6 +621,9 @@ pub fn refused_store_message(signal: OtlpSignal, dataset: &str) -> String {
 
 /// A dataset whose Spicepod names a signal but that stores none of its exports until the
 /// Spicepod changes ([`store_targets`]).
+///
+/// Each names the dataset as SQL quotes it, as the line Spice logs for its refused
+/// configuration does, or by its Spicepod name when that is not one a dataset can take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlockedStore {
     /// The dataset, which does not set `access: read_write`.
@@ -1006,15 +1009,15 @@ pub(crate) async fn store_targets(
     datasets.sort_by_key(|(_, rejected)| *rejected);
     for (dataset, rejected) in datasets {
         let names_signal = dataset_signal(dataset) == Some(signal);
-        let refused = || BlockedStore::Configuration(dataset.name.clone());
         // A name no dataset can take never named a loaded table, whichever table it resolves to.
-        if crate::component::dataset::Dataset::parse_table_reference(&dataset.name).is_err() {
+        let Ok(table) = crate::component::dataset::Dataset::parse_table_reference(&dataset.name)
+        else {
             if names_signal {
-                blocked.get_or_insert_with(refused);
+                blocked.get_or_insert_with(|| BlockedStore::Configuration(dataset.name.clone()));
             }
             continue;
-        }
-        let table = TableReference::from(dataset.name.as_str());
+        };
+        let refused = || BlockedStore::Configuration(table.to_quoted_string());
         let resolved = crate::datafusion::resolve_table_reference(table.clone());
         if tables.contains(&resolved) {
             continue;
@@ -1073,7 +1076,7 @@ pub(crate) async fn store_targets(
         }
         if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
-            blocked.get_or_insert_with(|| BlockedStore::ReadOnly(dataset.name.clone()));
+            blocked.get_or_insert_with(|| BlockedStore::ReadOnly(table.to_quoted_string()));
             continue;
         }
         if runtime.load_refused(&dataset.name) {
