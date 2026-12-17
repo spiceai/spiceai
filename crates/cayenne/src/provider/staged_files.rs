@@ -116,15 +116,15 @@ limitations under the License.
 //!
 //! A table that writes its dataset also reads the store's time from its
 //! log's head after a round it committed
-//! ([`CayenneTableProvider::keep_store_time_of_commit`]): the commit wrote
-//! the head after it began, so the time on the head is the store's from
-//! that instant or later, and no later than the store's present when it is
-//! read. It dates the batches staged next exactly as a file's time does,
-//! kept by the same rule, so a writer that keeps committing stages no batch
-//! as data files only to read a time. The head's time is used only after a
-//! commit of this process: on a dataset no one has committed to for a while
-//! it is as old as that, and a stamp that old could fall before the
-//! retirement mark.
+//! ([`CayenneTableProvider::keep_store_time_of_commit`]): the commit that
+//! carried the round's record wrote the head after the round began that
+//! record, so the time on the head is the store's from that instant or
+//! later, and no later than the store's present when it is read. It dates
+//! the batches staged next exactly as a file's time does, kept by the same
+//! rule, so a writer that keeps committing stages no batch as data files
+//! only to read a time. The head's time is used only after a commit of this
+//! process: on a dataset no one has committed to for a while it is as old as
+//! that, and a stamp that old could fall before the retirement mark.
 //!
 //! Idleness is timed by one process, the writer, so neither another
 //! instance's clock nor a jump of the wall clock shortens it; a writer that
@@ -745,8 +745,9 @@ struct StoreTime {
     /// began writing: the store wrote the file no earlier than its present
     /// at that instant, so a stamp taken from it trails the store's present
     /// by no more than the time since then. Or the time on the dataset's log
-    /// head read after a commit of this process, and when that commit began:
-    /// the store wrote the head no earlier than its present at that instant
+    /// head read after a round of this process committed, and when the round
+    /// began its record: the commit that carried the record wrote the head
+    /// after that, so no earlier than the store's present at that instant
     /// ([`CayenneTableProvider::keep_store_time_of_commit`]).
     read: parking_lot::Mutex<Option<(i64, Instant)>>,
     /// The newest log-head time an orphan sweep of this process measured
@@ -1110,9 +1111,10 @@ struct RecordedRound {
     /// When the record's commit returned, for the `staged_round_publish`
     /// phase; `None` when nothing was sent to commit.
     answer_started: Option<Instant>,
-    /// When the record's commit began, by the clock that dates the store
-    /// times kept for stamps ([`StoreTime::now`]), once it committed: the
-    /// store wrote the log's head after that.
+    /// When the round began its record, by the clock that dates the store
+    /// times kept for stamps ([`StoreTime::now`]), once the record
+    /// committed: the store wrote the log's head after that, whichever
+    /// commit of the table carried the record.
     head_written: Option<Instant>,
 }
 
@@ -2695,6 +2697,9 @@ impl CayenneTableProvider {
             return recorded;
         }
         let record_started = Instant::now();
+        // Before anything of the record is buffered: whichever commit
+        // carries it writes the log's head after this.
+        let record_began = self.staged_commits.store_time.now();
         let key = self.staged_batches_key();
         // Held until the round's inline entries are published, or it ends
         // without any. Without a turn, the round records no batch that
@@ -2873,14 +2878,13 @@ impl CayenneTableProvider {
             buffered.iter().any(|(_, batch, _)| batch.inline.is_some()),
         );
         let commit_started = Instant::now();
-        let commit_began = self.staged_commits.store_time.now();
         let flushed = receipts
             .within(self.catalog().commit_pending_for(self.table_id()))
             .await;
         record_cayenne_write_phase(self.table_name(), "staged_round_commit", commit_started);
         recorded.answer_started = Some(Instant::now());
         if flushed.is_ok() {
-            recorded.head_written = Some(commit_began);
+            recorded.head_written = Some(record_began);
         }
         let mut published = Vec::new();
         for (reply, batch, reserved_delta) in buffered {
@@ -3823,14 +3827,15 @@ impl CayenneTableProvider {
     }
 
     /// Keep the store's time on the dataset's log head as a time to stamp
-    /// the batches staged next with ([`StoreTime::read`]), after a commit of
-    /// this table that began at `began` (by [`StoreTime::now`]) and wrote the
-    /// head. The head read here was written by that commit or a later one,
-    /// so its time is the store's from `began` or later: a stamp taken from
-    /// it trails the store's present by no more than the time since `began`,
-    /// as one taken from a file's time trails it by no more than the time
-    /// since the file's batch began. It was read before any batch it stamps
-    /// is staged, so it is no later than the store's present then.
+    /// the batches staged next with ([`StoreTime::read`]), after a round of
+    /// this table whose record, begun at `began` (by [`StoreTime::now`]),
+    /// committed. The head read here was written by the commit that carried
+    /// that record, which may be another task's, or by a later one, so its
+    /// time is the store's from `began` or later: a stamp taken from it
+    /// trails the store's present by no more than the time since `began`, as
+    /// one taken from a file's time trails it by no more than the time since
+    /// the file's batch began. It was read before any batch it stamps is
+    /// staged, so it is no later than the store's present then.
     ///
     /// Reads the head only when the time kept is at least half
     /// [`STAMP_REFRESH`] old by then, so a table that commits many times a
