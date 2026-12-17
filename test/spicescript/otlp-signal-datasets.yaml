@@ -30,7 +30,9 @@ description: >
   wait for it. A deprecated metrics store whose table its first export
   created stores the next export too. An edit that makes a dataset invalid
   while the load of the definition it replaces still retries stops that load,
-  so the invalid definition holds back no export.
+  so the invalid definition holds back no export. An export that no dataset
+  can store names the first dataset of its signal that cannot store it, and
+  the fix: one without write access, or one whose configuration cannot load.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -432,7 +434,7 @@ steps:
   - query: SELECT count(*) FROM otel_traces
     expect: { rows: [['6']] }
   # The datasets the edits added do not set `access: read_write`, so no
-  # dataset stores logs.
+  # dataset stores logs, and the export is told the first of them and the fix.
   - http:
       path: /v1/logs
       method: POST
@@ -440,7 +442,8 @@ steps:
       body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000005000000000","body":{"stringValue":"not a span"}}]}]}]}'
     expect:
       status: 501
-      body-contains: 'No dataset stores OpenTelemetry logs, so this export was not stored.'
+      json:
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'first_edit' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp" }
   - query: SELECT count(*) FROM otel_spans WHERE span_name IS NULL
     expect: { rows: [['0']] }
   # An edit the connector refuses for a reason the columns do not show (a
@@ -618,4 +621,26 @@ steps:
     eventually: 15s
   - query: SELECT span_name FROM otel_traces WHERE span_name = 'after_invalid_edit'
     expect: { rows: [[after_invalid_edit]] }
+    eventually: 30s
+
+  # The only logs dataset sets `time_column: timestamp` without
+  # `time_format: timestamptz`, so the acceleration refuses it. A logs export
+  # is refused as permanent, and told which dataset to fix rather than to add
+  # one the Spicepod already has.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *traces
+          - { from: 'otlp:logs', name: logs_no_format, access: read_write, time_column: timestamp, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+  - assert-status: { dataset: logs_no_format, status: Error }
+    eventually: 30s
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000010000000000","body":{"stringValue":"no time format"}}]}]}]}'
+    expect:
+      status: 501
+      json:
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_no_format' cannot load until its configuration changes, so this export was not stored. Fix the dataset, whose status names the cause. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s

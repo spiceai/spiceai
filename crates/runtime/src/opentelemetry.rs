@@ -363,6 +363,7 @@ impl Service {
                 self.datafusion.as_ref(),
             )
             .await
+            .targets
         };
         crate::otlp_datasets::loaded_targets(
             self.datafusion.as_ref(),

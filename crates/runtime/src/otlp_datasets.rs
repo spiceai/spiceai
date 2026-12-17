@@ -593,6 +593,47 @@ pub fn no_store_message(signal: OtlpSignal) -> String {
     )
 }
 
+/// What an export is told when a dataset of its signal is configured but none can store it,
+/// and `dataset` does not set `access: read_write`. `UNIMPLEMENTED`, as in [`no_store_message`].
+#[must_use]
+pub fn read_only_store_message(signal: OtlpSignal, dataset: &str) -> String {
+    format!(
+        "The OpenTelemetry {} dataset '{dataset}' has no write access, so this export was not stored. Set `access: read_write` on it. See: {OTLP_DOCS}",
+        signal.name()
+    )
+}
+
+/// What an export is told when a dataset of its signal is configured but none can store it,
+/// and `dataset` cannot load until its configuration changes. `UNIMPLEMENTED`, as in
+/// [`no_store_message`].
+#[must_use]
+pub fn refused_store_message(signal: OtlpSignal, dataset: &str) -> String {
+    format!(
+        "The OpenTelemetry {} dataset '{dataset}' cannot load until its configuration changes, so this export was not stored. Fix the dataset, whose status names the cause. See: {OTLP_DOCS}",
+        signal.name()
+    )
+}
+
+/// A dataset whose Spicepod names a signal but that stores none of its exports until the
+/// Spicepod changes ([`store_targets`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockedStore {
+    /// The dataset, which does not set `access: read_write`.
+    ReadOnly(String),
+    /// The dataset, whose configuration cannot load.
+    Configuration(String),
+}
+
+impl BlockedStore {
+    /// What an export of `signal` is told when no dataset is left to store it.
+    pub(crate) fn message(&self, signal: OtlpSignal) -> String {
+        match self {
+            Self::ReadOnly(dataset) => read_only_store_message(signal, dataset),
+            Self::Configuration(dataset) => refused_store_message(signal, dataset),
+        }
+    }
+}
+
 /// The warning for a signal dataset that does not set `access: read_write`, so it stores
 /// nothing.
 #[must_use]
@@ -926,22 +967,27 @@ impl StoreTarget {
 /// the export is routed is seen by the exporter's next export, never by half of this one.
 ///
 /// Spicepod names that resolve to one table are one target.
+///
+/// [`Routes::blocked`] is the first dataset, in the order they are checked, whose Spicepod
+/// names the signal but that stores nothing until the Spicepod changes: without write access,
+/// or with a configuration that cannot load. An export no target is left for names it.
 pub(crate) async fn store_targets(
     runtime: Option<&Weak<Runtime>>,
     signal: OtlpSignal,
     once_tracer: &OnceTracer,
     engine: &dyn QueryEngine,
-) -> Vec<StoreTarget> {
+) -> Routes {
     let Some(runtime) = runtime.and_then(Weak::upgrade) else {
-        return Vec::new();
+        return Routes::default();
     };
     // Released before the lookups below wait on a parked `sink`'s first write.
     let app = runtime.app().read().await.clone();
     let Some(app) = app else {
-        return Vec::new();
+        return Routes::default();
     };
     let datafusion = runtime.datafusion();
     let mut targets = Vec::new();
+    let mut blocked = None;
     // Two spicepod names can name one table (`events` and `spice.public.events`); it is a
     // target once, or each export would be stored in it twice.
     let mut tables = HashSet::new();
@@ -954,8 +1000,13 @@ pub(crate) async fn store_targets(
         .collect();
     datasets.sort_by_key(|(_, rejected)| *rejected);
     for (dataset, rejected) in datasets {
+        let names_signal = dataset_signal(dataset) == Some(signal);
+        let refused = || BlockedStore::Configuration(dataset.name.clone());
         // A name no dataset can take never named a loaded table, whichever table it resolves to.
         if crate::component::dataset::Dataset::parse_table_reference(&dataset.name).is_err() {
+            if names_signal {
+                blocked.get_or_insert_with(refused);
+            }
             continue;
         }
         let table = TableReference::from(dataset.name.as_str());
@@ -981,10 +1032,12 @@ pub(crate) async fn store_targets(
             if predecessor_loads {
                 tables.insert(resolved);
                 targets.push(StoreTarget::waiting(signal, table));
+            } else if names_signal {
+                blocked.get_or_insert_with(refused);
             }
             continue;
         }
-        if dataset_signal(dataset) != Some(signal) {
+        if !names_signal {
             continue;
         }
         let otlp = signal_of_from(&dataset.from).is_some();
@@ -1010,13 +1063,16 @@ pub(crate) async fn store_targets(
             .is_none(),
         };
         if !loads {
+            blocked.get_or_insert_with(refused);
             continue;
         }
         if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
+            blocked.get_or_insert_with(|| BlockedStore::ReadOnly(dataset.name.clone()));
             continue;
         }
         if runtime.load_refused(&dataset.name) {
+            blocked.get_or_insert_with(refused);
             continue;
         }
         // No table that stores the signal serves it yet: it is loading, or a table its
@@ -1024,7 +1080,17 @@ pub(crate) async fn store_targets(
         tables.insert(resolved);
         targets.push(StoreTarget::waiting(signal, table));
     }
-    targets
+    Routes { targets, blocked }
+}
+
+/// What [`store_targets`] found for a signal.
+#[derive(Debug, Default)]
+pub(crate) struct Routes {
+    /// The datasets an export is stored in, or waits for.
+    pub(crate) targets: Vec<StoreTarget>,
+    /// The first dataset that names the signal but stores none of its exports until the
+    /// Spicepod changes.
+    pub(crate) blocked: Option<BlockedStore>,
 }
 
 /// The signal the writable table registered for `table` stores, read from the connector it
@@ -1105,10 +1171,15 @@ impl SignalStore {
     /// # Errors
     ///
     /// `UNIMPLEMENTED` when no dataset stores the signal, which exporters do not retry, and
-    /// `UNAVAILABLE`, which they do, while one of them has not loaded.
+    /// `UNAVAILABLE`, which they do, while one of them has not loaded. When a dataset names the
+    /// signal but cannot store it until the Spicepod changes, the `UNIMPLEMENTED` message names
+    /// it and the fix ([`Routes::blocked`]).
     pub(crate) async fn ready_targets(&self) -> Result<Vec<StoreTarget>, Status> {
-        let targets = match &self.targets_override {
-            Some(targets) => targets.clone(),
+        let routes = match &self.targets_override {
+            Some(targets) => Routes {
+                targets: targets.clone(),
+                blocked: None,
+            },
             None => {
                 store_targets(
                     self.runtime.as_ref(),
@@ -1119,8 +1190,11 @@ impl SignalStore {
                 .await
             }
         };
-        if targets.is_empty() {
-            let message = no_store_message(self.signal);
+        if routes.targets.is_empty() {
+            let message = routes.blocked.map_or_else(
+                || no_store_message(self.signal),
+                |blocked| blocked.message(self.signal),
+            );
             warn_once!(self.once_tracer, "{}", message);
             return Err(Status::unimplemented(message));
         }
@@ -1128,7 +1202,7 @@ impl SignalStore {
             self.datafusion.as_ref(),
             self.runtime.as_ref(),
             self.signal,
-            targets,
+            routes.targets,
             &self.once_tracer,
         )
         .await
@@ -1785,6 +1859,14 @@ mod tests {
         assert_eq!(
             no_store_message(OtlpSignal::Logs),
             "No dataset stores OpenTelemetry logs, so this export was not stored. Add a dataset with `from: otlp:logs`, `access: read_write` and Cayenne acceleration. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            BlockedStore::ReadOnly("app_logs".to_string()).message(OtlpSignal::Logs),
+            "The OpenTelemetry logs dataset 'app_logs' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp"
+        );
+        assert_eq!(
+            BlockedStore::Configuration("spans".to_string()).message(OtlpSignal::Traces),
+            "The OpenTelemetry traces dataset 'spans' cannot load until its configuration changes, so this export was not stored. Fix the dataset, whose status names the cause. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         // The metrics wording is the released one.
         assert_eq!(
