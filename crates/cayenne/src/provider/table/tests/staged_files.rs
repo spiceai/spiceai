@@ -2143,12 +2143,12 @@ async fn a_replica_following_an_append_collects_only_the_new_files_statistics() 
 }
 
 /// A writer's position delete changes the deletion state a replica reloads
-/// when it follows the delete, and the statistics the replica collected before
-/// count rows the delete removed. The replica lends none of them: it collects
-/// every file's statistics again, they count the live rows, and what its
-/// queries answer from them agrees with the writer.
+/// when it follows the delete. The statistics the replica holds, in its listing
+/// and its statistics cache, are each file's before deletes, so it collects
+/// none again: it applies the delete to them, they count the live rows, and
+/// what its queries answer from them agrees with the writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_following_a_delete_lends_no_statistics_from_before_it() {
+async fn a_replica_following_a_delete_applies_it_to_the_statistics_it_holds() {
     use datafusion_common::ScalarValue;
     use datafusion_common::stats::Precision;
 
@@ -2168,7 +2168,6 @@ async fn a_replica_following_a_delete_lends_no_statistics_from_before_it() {
     );
 
     // The table's smallest and largest rows, each its file's bound.
-    replica.scan_file_statistics.clear();
     let delete = fixture
         .provider
         .delete_from(
@@ -2189,8 +2188,8 @@ async fn a_replica_following_a_delete_lends_no_statistics_from_before_it() {
     );
     assert_eq!(
         statistics_collected(&replica) - before,
-        4,
-        "the replica collects every file's statistics again"
+        0,
+        "the replica collects no file's statistics again"
     );
     // File `k` holds ids `10 * k ..= 10 * k + 9`; its maximum, a bound the
     // delete keeps, names it. The delete took one row from file 0 and one

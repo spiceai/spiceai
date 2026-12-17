@@ -197,12 +197,12 @@ async fn a_listing_rebuilt_after_a_refresh_collects_only_new_files_statistics() 
     );
 }
 
-/// A listing's statistics count the live rows under the position deletes it
-/// was built for. Deletes installed without a statistics clear, as a keyed
-/// upsert's are, leave it nothing to lend: the next listing collects every
-/// file's statistics again.
+/// A listing lends its files' statistics as they were before deletes, and the
+/// next listing applies its own scan's. Deletes installed without a statistics
+/// clear, as a keyed upsert's are, leave every lent statistic valid: the next
+/// listing collects none, and the file the delete reaches counts its live rows.
 #[tokio::test]
-async fn a_listing_built_under_other_position_deletes_lends_no_statistics() {
+async fn a_listing_under_new_position_deletes_applies_them_to_the_statistics_it_takes() {
     use crate::provider::deletion_strategy::{PositionBitmap, PositionDeletionVector};
     use roaring::RoaringBitmap;
 
@@ -238,8 +238,29 @@ async fn a_listing_built_under_other_position_deletes_lends_no_statistics() {
     );
     assert_eq!(
         collected(&provider) - before,
-        3,
-        "every file's statistics are collected again"
+        0,
+        "the listing takes every file's statistics from the previous one"
+    );
+    let listing = provider
+        .unexpired_snapshot_listing()
+        .expect("the scan stored its listing");
+    let mut rows: Vec<usize> = listing
+        .files
+        .iter()
+        .map(|file| {
+            *file
+                .statistics
+                .as_ref()
+                .and_then(|statistics| statistics.num_rows.get_value())
+                .expect("an exact row count")
+        })
+        .collect();
+    rows.sort_unstable();
+    let full = usize::try_from(ROWS_PER_WRITE).expect("small");
+    assert_eq!(
+        rows,
+        vec![full - 1, full, full],
+        "the file the delete reaches counts its live rows"
     );
 }
 

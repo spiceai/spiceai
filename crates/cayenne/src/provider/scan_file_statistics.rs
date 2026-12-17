@@ -29,14 +29,14 @@ limitations under the License.
 //! upsert every row. [`ScanFileStatisticsFlights`] runs one collection per file
 //! identity and hands its answer to every caller that asked meanwhile.
 //!
-//! The statistics a footer read yields are adjusted for the file's position
-//! deletes, so they describe the deletion state at the moment of the read. Every
-//! change to that state clears the cache, and a collection that a clear overtook
-//! must not publish into the emptied cache. The registry therefore carries a
+//! The cache holds each file's statistics before any delete, read through a
+//! format that attaches none, so they do not depend on the deletes of the scan
+//! that collected them; each scan applies its own deletes to them. A clear (a
+//! schema change, a rewrite) must still keep a collection it overtook from
+//! publishing into the emptied cache. The registry therefore carries a
 //! generation that each clear advances, and publication checks it under the same
 //! lock the clear takes, so the two cannot interleave. A cached listing lends
-//! its statistics only while the generation it was built in is current, and
-//! only to a scan of the position deletes it was built for.
+//! its statistics only while the generation it was built in is current.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

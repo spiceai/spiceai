@@ -186,7 +186,9 @@ use super::deletion_strategy::{
 use super::memory_account::CayenneMemoryAccount;
 use super::staging_wal::PreparedStagedAppend;
 use super::utils::{bytes_key, i64_key};
-use super::vortex_format::PositionDeletionAccessPlanProvider;
+use super::vortex_format::{
+    PositionDeletionAccessPlanProvider, file_deletes, statistics_under_deletes,
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use vortex_datafusion::VortexAccessPlanProvider;
 use vortex_datafusion::VortexRuntimeAccessPlanProvider;
@@ -2294,19 +2296,6 @@ struct ColdTierBranch {
     max_sequence_column: Option<usize>,
 }
 
-/// `statistics` of the file `object` adjusted for the rows `format` hides, as
-/// its `infer_stats` adjusts a footer's. A format other than Vortex hides none.
-fn adjust_file_statistics_for_deletions(
-    format: &dyn FileFormat,
-    object: &ObjectMeta,
-    statistics: Statistics,
-) -> Statistics {
-    match format.downcast_ref::<VortexFormat>() {
-        Some(vortex) => vortex.adjust_statistics(object, statistics),
-        None => statistics,
-    }
-}
-
 /// Whether any tombstone in `deletion_snapshot` is newer than some of
 /// `cold_files` — the only case in which the cold branch needs a deletion
 /// filter (see [`ColdTierBranch`]).
@@ -2935,10 +2924,14 @@ struct CachedSnapshotListing {
     /// statistics of `files` were collected in. While it is current, the next
     /// listing reuses them for the files it still lists.
     statistics_generation: u64,
-    /// The position deletes the statistics of `files` describe the live rows
-    /// under. Every change to them installs a new map, so the next listing
-    /// reuses the statistics only for a scan of this same one.
+    /// The position deletes the statistics of `files` count the live rows
+    /// under. Every change to them installs a new map, so the listing answers
+    /// only a scan of this same one.
     positions: Arc<PositionBitmap>,
+    /// The statistics before deletes of each listed file a delete in
+    /// `positions` reaches; every other file's in `files` are those. The next
+    /// listing takes them and applies its own scan's deletes.
+    raw_statistics: HashMap<object_store::path::Path, Arc<Statistics>>,
 }
 
 impl ScanViewCache {
@@ -3366,12 +3359,14 @@ pub struct CayenneTableProvider {
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
     /// serve a short list. A hit skips object-store LIST and per-file
     /// footer/catalog fetches; the query still prunes with its own predicate.
-    /// A miss rebuilds it taking the statistics of every file it still lists
-    /// from the listing it replaces, while that listing's
-    /// [`CachedSnapshotListing::statistics_generation`] is current and the scan
-    /// reads its [`CachedSnapshotListing::positions`]. A refresh
-    /// only expires the listing ([`Self::listing_cache_epoch`]), so it stays the
-    /// next listing's statistics source; a statistics clear empties the slot.
+    /// A hit also needs the scan to read the listing's
+    /// [`CachedSnapshotListing::positions`]. A miss rebuilds it taking the
+    /// statistics before deletes of every file it still lists from the listing
+    /// it replaces, while that listing's
+    /// [`CachedSnapshotListing::statistics_generation`] is current, and applies
+    /// its scan's deletes. A refresh only expires the listing
+    /// ([`Self::listing_cache_epoch`]), so it stays the next listing's
+    /// statistics source; a statistics clear empties the slot.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
     /// Triggered seq-prefix bakes skipped in a row because another table's bake
     /// held the process-wide bake slot (see
@@ -6565,7 +6560,6 @@ struct ScanFileStatisticsRequest<'a> {
     state: &'a dyn Session,
     snapshot_id: &'a str,
     store: &'a Arc<dyn ObjectStore>,
-    format: &'a dyn FileFormat,
     part_file: &'a PartitionedFile,
     table_schema: &'a SchemaRef,
     schema_fingerprint: &'a Arc<SchemaFingerprint>,
@@ -41168,14 +41162,7 @@ impl CayenneTableProvider {
         ))?;
         let store = state.runtime_env().object_store(&table_url)?;
         let statistics = self
-            .collect_scan_file_statistics(
-                state,
-                snapshot_id,
-                &store,
-                self.context.file_format().as_ref(),
-                file,
-                &self.table_schema(),
-            )
+            .collect_scan_file_statistics(state, snapshot_id, &store, file, &self.table_schema())
             .await?;
         Ok(match statistics.num_rows {
             DFPrecision::Exact(rows) => Some(u64::try_from(rows).unwrap_or(u64::MAX)),
@@ -56789,12 +56776,19 @@ impl CayenneTableProvider {
             || self.listing_cache_epoch.load(Ordering::Acquire),
             |files| files.listing_epoch,
         );
+        // The position deletes this scan reads its files under: its capture's, or
+        // the live ones.
+        let positions = request.captured_files.map_or_else(
+            || self.pk_deletion_strategy.position_cache().load_full(),
+            |captured| Arc::clone(&captured.positions),
+        );
         if collect_stats
             && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.statistics_schema == request.file_statistics_schema
             && cached.snapshot_id == request.snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
+            && Arc::ptr_eq(&cached.positions, &positions)
             && request.captured_files.is_none_or(|captured| {
                 Arc::ptr_eq(&captured.files, &cached.files)
                     || cached
@@ -56834,42 +56828,39 @@ impl CayenneTableProvider {
         // matches as a cache entry does, by its object metadata and the
         // statistics schema, and only while no clear of the cache has happened
         // since that listing was built, so a statistic reused here is one the
-        // cache served, or would still serve had it kept it. Its statistics count
-        // the live rows under the position deletes that listing was built for,
-        // so only a scan of that same map reuses them: a delete, an upsert's
-        // deletes and a replica's reload of changed ones each install a new map.
-        // A subset capture lists a few files, which cost less to look up than a
-        // map of the whole listing.
+        // cache served, or would still serve had it kept it. It takes them before
+        // deletes, as the cache holds them, and applies this scan's own. A subset
+        // capture lists a few files, which cost less to look up than a map of the
+        // whole listing.
         let statistics_generation = self.scan_file_statistics_flights.generation();
-        let previous = self.cached_snapshot_listing.load_full();
-        let positions = request.captured_files.map_or_else(
-            || self.pk_deletion_strategy.position_cache().load_full(),
-            |captured| Arc::clone(&captured.positions),
-        );
         let publishes_statistics = request.captured_files.is_none_or(|captured| {
             Arc::ptr_eq(
                 &captured.positions,
                 &self.pk_deletion_strategy.position_cache().load(),
             )
         });
-        let previous = previous.filter(|cached| {
+        let previous = self.cached_snapshot_listing.load_full().filter(|cached| {
             collect_stats
-                && publishes_statistics
                 && request
                     .captured_files
                     .is_none_or(|captured| captured.whole_snapshot)
                 && cached.statistics_generation == statistics_generation
                 && cached.statistics_schema == request.file_statistics_schema
-                && Arc::ptr_eq(&cached.positions, &positions)
         });
-        let previous_files: HashMap<&object_store::path::Path, &PartitionedFile> =
-            previous.as_ref().map_or_else(HashMap::new, |cached| {
-                cached
-                    .files
-                    .iter()
-                    .map(|file| (&file.object_meta.location, file))
-                    .collect()
-            });
+        let previous_files: HashMap<
+            &object_store::path::Path,
+            (&PartitionedFile, Option<&Arc<Statistics>>),
+        > = previous.as_ref().map_or_else(HashMap::new, |cached| {
+            cached
+                .files
+                .iter()
+                .map(|file| {
+                    let location = &file.object_meta.location;
+                    (location, (file, cached.raw_statistics.get(location)))
+                })
+                .collect()
+        });
+        let raw_statistics = ParkingMutex::new(HashMap::new());
 
         let file_list: futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>> =
             if let Some(captured) = request.captured_files {
@@ -56881,38 +56872,40 @@ impl CayenneTableProvider {
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
+                if !collect_stats {
+                    let unknown = Statistics::new_unknown(&request.file_statistics_schema);
+                    return Ok(part_file.with_statistics(Arc::new(unknown)));
+                }
                 let previous_statistics = previous_files
                     .get(&part_file.object_meta.location)
-                    .filter(|previous| previous.object_meta == part_file.object_meta)
-                    .and_then(|previous| previous.statistics.clone());
-                let statistics = if let Some(statistics) = previous_statistics {
-                    statistics
-                } else if collect_stats && publishes_statistics {
-                    self.collect_scan_file_statistics(
-                        request.state,
-                        request.snapshot_id,
-                        &store,
-                        request.options.listing.format.as_ref(),
-                        &part_file,
-                        &request.file_statistics_schema,
-                    )
-                    .await?
-                } else if collect_stats {
-                    Arc::new(
-                        request
-                            .options
-                            .listing
-                            .format
-                            .infer_stats(
-                                request.state,
-                                &store,
-                                Arc::clone(&request.file_statistics_schema),
-                                &part_file.object_meta,
-                            )
-                            .await?,
-                    )
-                } else {
-                    Arc::new(Statistics::new_unknown(&request.file_statistics_schema))
+                    .filter(|(previous, _)| previous.object_meta == part_file.object_meta)
+                    .and_then(|(previous, raw)| {
+                        raw.cloned().or_else(|| previous.statistics.clone())
+                    });
+                let raw = match previous_statistics {
+                    Some(raw) => raw,
+                    None => {
+                        self.collect_scan_file_statistics(
+                            request.state,
+                            request.snapshot_id,
+                            &store,
+                            &part_file,
+                            &request.file_statistics_schema,
+                        )
+                        .await?
+                    }
+                };
+                let deletes = (!positions.is_empty())
+                    .then(|| file_deletes(&positions, part_file.object_meta.location.as_ref()))
+                    .flatten();
+                let statistics = match deletes {
+                    Some(deletes) => {
+                        raw_statistics
+                            .lock()
+                            .insert(part_file.object_meta.location.clone(), Arc::clone(&raw));
+                        Arc::new(statistics_under_deletes(Arc::unwrap_or_clone(raw), deletes))
+                    }
+                    None => raw,
                 };
                 Ok(part_file.with_statistics(statistics))
             })
@@ -56949,6 +56942,7 @@ impl CayenneTableProvider {
                             tagged: std::sync::OnceLock::new(),
                             statistics_generation,
                             positions,
+                            raw_statistics: raw_statistics.into_inner(),
                         })));
                 }
                 current = true;
@@ -56989,12 +56983,14 @@ impl CayenneTableProvider {
         (file_group, truncated)
     }
 
+    /// `part_file`'s statistics before any delete: the same whatever deletes a
+    /// scan reads the file under, so every scan shares them, and each adjusts
+    /// them for its own deletes.
     async fn collect_scan_file_statistics(
         &self,
         state: &dyn Session,
         snapshot_id: &str,
         store: &Arc<dyn ObjectStore>,
-        format: &dyn FileFormat,
         part_file: &PartitionedFile,
         table_schema: &SchemaRef,
     ) -> datafusion_common::Result<Arc<Statistics>> {
@@ -57023,7 +57019,6 @@ impl CayenneTableProvider {
             state,
             snapshot_id,
             store,
-            format,
             part_file,
             table_schema,
             schema_fingerprint: &schema_fingerprint,
@@ -57124,6 +57119,16 @@ impl CayenneTableProvider {
                     .await
                     .ok()
                     .flatten()
+                    // A row persisted by an earlier build counts the rows its
+                    // scan's deletes left, so it is taken only for a file no
+                    // delete reaches, read after the row.
+                    .filter(|_| {
+                        file_deletes(
+                            &self.pk_deletion_strategy.position_cache().load(),
+                            &file_path,
+                        )
+                        .is_none()
+                    })
                     .filter(|persisted| {
                         table_schema.as_ref() == self.table_schema().as_ref()
                             && persisted.file_size_bytes == file_size_bytes
@@ -57150,26 +57155,17 @@ impl CayenneTableProvider {
             && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
         {
             self.scan_file_statistics_flights.record_persisted_hit();
-            // A writer records its file's statistics with no deletion applied, so
-            // they are adjusted here as a footer read's are; a row a scan
-            // persisted was adjusted when that scan read the footer.
-            let statistics = if recorded_with_files {
-                Arc::new(adjust_file_statistics_for_deletions(
-                    request.format,
-                    &part_file.object_meta,
-                    Arc::unwrap_or_clone(restored.statistics),
-                ))
-            } else {
-                restored.statistics
-            };
+            let statistics = restored.statistics;
             self.publish_scan_file_statistics(request, &statistics);
             return Ok(statistics);
         }
 
         self.scan_file_statistics_flights.record_footer_read();
+        // The table's own format attaches no deletes, so its footer read gives
+        // the file's statistics before any.
         let statistics = Arc::new(
-            request
-                .format
+            self.context
+                .file_format()
                 .infer_stats(
                     request.state,
                     request.store,
@@ -110399,6 +110395,7 @@ mod tests {
     mod replica_read_deadline;
     mod retired_segment_release;
     mod scan_deletes_across_compaction;
+    mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;
     mod staged_files;
     mod staged_publish_drain;
