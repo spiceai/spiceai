@@ -492,29 +492,55 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 
 /// The instance this instance knows writes `dataset`, by instance ID.
 ///
-/// The status keeps a dataset's writer under the name the dataset loaded with, which the table
-/// serving `dataset` records ([`AcceleratedTable::dataset_name`]). So any name of that table
-/// (`public.events` for `events`) finds the writer of the table it names now, and a name of no
-/// loaded table finds only a writer kept under that exact name.
+/// The status keeps a dataset's writer under the name the dataset loaded with. The table that
+/// serves `dataset` records that name ([`AcceleratedTable::dataset_name`]), so any name of the
+/// table (`public.events` for `events`) finds the writer of the table it names now. Before a
+/// table serves the name (its load recorded the writer and has not registered the table yet),
+/// the writer kept under any name of the same table is found: never one of a table in another
+/// catalog or schema.
 fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
+    let status = df.runtime_status();
     let name = TableReference::parse_str(dataset);
-    let loaded_as = df
-        .get_table_sync(&name)
-        .and_then(|provider| {
-            spice_table::find_layer::<AcceleratedTable>(
-                provider.as_ref(),
-                spice_table::LayerWalk::Read,
-            )
+    let served = df.get_table_sync(&name).and_then(|provider| {
+        spice_table::find_layer::<AcceleratedTable>(provider.as_ref(), spice_table::LayerWalk::Read)
             .map(|table| table.dataset_name().clone())
-        })
-        .unwrap_or(name);
-    match df.runtime_status().dataset_writer(&loaded_as) {
+    });
+    let known = match served {
+        Some(loaded_as) => status.dataset_writer(&loaded_as),
+        None => names_of(&crate::datafusion::resolve_table_reference(name))
+            .iter()
+            .map(|other| status.dataset_writer(other))
+            .find(|known| !matches!(known, runtime_status::WriterKnown::Unknown))
+            .unwrap_or(runtime_status::WriterKnown::Unknown),
+    };
+    match known {
         runtime_status::WriterKnown::Shared(writer) => writer,
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
         runtime_status::WriterKnown::Unknown => None,
     }
+}
+
+/// Every name of `table`: in full; without its catalog when that is the default catalog; and
+/// without its schema too when that is the default schema. A shorter name resolves to the
+/// default catalog and schema, so it names `table` only when `table` is in them.
+fn names_of(table: &datafusion::common::ResolvedTableReference) -> Vec<TableReference> {
+    let mut names = vec![TableReference::full(
+        Arc::clone(&table.catalog),
+        Arc::clone(&table.schema),
+        Arc::clone(&table.table),
+    )];
+    if &*table.catalog == crate::datafusion::SPICE_DEFAULT_CATALOG {
+        names.push(TableReference::partial(
+            Arc::clone(&table.schema),
+            Arc::clone(&table.table),
+        ));
+        if &*table.schema == crate::datafusion::SPICE_DEFAULT_SCHEMA {
+            names.push(TableReference::bare(Arc::clone(&table.table)));
+        }
+    }
+    names
 }
 
 /// Where a batch of a dataset goes.
@@ -1419,25 +1445,44 @@ pub(crate) mod tests {
         }
     }
 
-    /// A dataset's writer is found under every name of the table that serves it, which records
-    /// the name the dataset loaded with; a name of no loaded table finds only a writer kept under
-    /// that exact name, and a name in another catalog none.
+    /// A dataset's writer is found under every name of its table, before the table loads (from
+    /// the writers kept under the table's names) and after (through the table, which records the
+    /// name the dataset loaded with); never under a name of a table in another catalog or schema.
     #[tokio::test]
     async fn a_writer_is_known_under_every_name_of_its_table() {
         let df = instance(&[], "w", "http://127.0.0.1:1").await;
-        // A dataset named `public.ev2`: its writer is found under its name, never under the same
-        // schema and table in another catalog, which names another table.
-        let (_, other) = tokio::sync::watch::channel(Some(Arc::<str>::from("w2")));
-        df.runtime_status()
-            .set_dataset_writer(&TableReference::partial("public", "ev2"), other);
-        assert_eq!(known_writer(&df, "public.ev2").as_deref(), Some("w2"));
-        assert_eq!(known_writer(&df, "foo.public.ev2"), None);
-        // `instance` keeps writer `w` for `ev`, whose table is not loaded yet.
-        assert_eq!(known_writer(&df, "ev").as_deref(), Some("w"));
-        for name in ["public.ev", "spice.public.ev"] {
+        let keep = |name: TableReference, writer: &str| {
+            let (_, watch) = tokio::sync::watch::channel(Some(Arc::<str>::from(writer)));
+            df.runtime_status().set_dataset_writer(&name, watch);
+        };
+        // Datasets named `public.ev2` and `other.t`, whose tables are not loaded.
+        keep(TableReference::partial("public", "ev2"), "w2");
+        keep(TableReference::partial("other", "t"), "x");
+        for (name, writer) in [
+            ("public.ev2", "w2"),
+            ("ev2", "w2"),
+            ("spice.public.ev2", "w2"),
+            ("other.t", "x"),
+            ("spice.other.t", "x"),
+        ] {
+            assert_eq!(known_writer(&df, name).as_deref(), Some(writer), "{name}");
+        }
+        for name in [
+            "foo.public.ev2",
+            "foo.other.t",
+            "t",
+            "public.t",
+            "spice.public.t",
+        ] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
+        // `instance` keeps writer `w` for `ev`: found under every name of its table before the
+        // table loads, and after.
+        let ev_names = ["ev", "public.ev", "spice.public.ev"];
+        for name in ev_names {
             assert_eq!(
-                known_writer(&df, name),
-                None,
+                known_writer(&df, name).as_deref(),
+                Some("w"),
                 "{name} before the table loads"
             );
         }
@@ -1450,6 +1495,9 @@ pub(crate) mod tests {
                     .expect("mem table should be created"),
             )
         };
+        // The table serving `spice.public.ev2` loaded as `ev`, as after an edit renamed `ev` and
+        // before the renamed definition's table replaces it: every name of the table finds the
+        // writer of the table that serves it, `w`.
         let mut builder = AcceleratedTable::builder(
             df.runtime_status(),
             TableReference::bare("ev"),
@@ -1465,22 +1513,24 @@ pub(crate) mod tests {
         let table = builder.build().await.expect("table should be built");
         df.ctx
             .register_table(
-                TableReference::full("spice", "public", "ev"),
+                TableReference::full("spice", "public", "ev2"),
                 Arc::new(table).table_provider(),
             )
             .expect("table should be registered");
-        for name in ["ev", "public.ev", "spice.public.ev"] {
+        for name in ["ev2", "public.ev2", "spice.public.ev2"] {
             assert_eq!(known_writer(&df, name).as_deref(), Some("w"), "{name}");
         }
-        for name in [
-            "other.ev",
-            "spice.other.ev",
-            "foo.public.ev",
-            "evs",
-            "public.evs",
-        ] {
-            assert_eq!(known_writer(&df, name), None, "{name}");
-        }
+        assert_eq!(known_writer(&df, "foo.public.ev2"), None);
+        // A stale writer kept under the exact name, naming this instance, does not make it the
+        // publisher of a table another writer's dataset serves: the inline append is not written.
+        let here = util::instance_id::instance_id().to_string();
+        keep(TableReference::full("spice", "public", "ev2"), &here);
+        assert_eq!(known_writer(&df, "spice.public.ev2").as_deref(), Some("w"));
+        let appended = append_inline_rows(&df, "spice.public.ev2", &[], None).await;
+        assert!(
+            matches!(appended, Ok(PublishOutcome::NotPublisher)),
+            "an inline append to a table another instance writes must not be written here"
+        );
     }
 
     /// A batch of a signal's records goes in format 2, which a publisher that reads only
