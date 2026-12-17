@@ -197,6 +197,52 @@ async fn a_listing_rebuilt_after_a_refresh_collects_only_new_files_statistics() 
     );
 }
 
+/// A listing's statistics count the live rows under the position deletes it
+/// was built for. Deletes installed without a statistics clear, as a keyed
+/// upsert's are, leave it nothing to lend: the next listing collects every
+/// file's statistics again.
+#[tokio::test]
+async fn a_listing_built_under_other_position_deletes_lends_no_statistics() {
+    use crate::provider::deletion_strategy::{PositionBitmap, PositionDeletionVector};
+    use roaring::RoaringBitmap;
+
+    let provider = placed("listing_statistics_positions").await;
+    for k in 0..3 {
+        append(&provider, k).await;
+    }
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3));
+    let listing = provider
+        .unexpired_snapshot_listing()
+        .expect("the scan stored its listing");
+    let first = listing.files[0].object_meta.location.to_string();
+    provider
+        .pk_deletion_strategy
+        .position_cache()
+        .store(Arc::new(PositionBitmap::from([(
+            first,
+            Arc::new(PositionDeletionVector::new(RoaringBitmap::from_iter([
+                0_u32,
+            ]))),
+        )])));
+
+    provider.scan_file_statistics.clear();
+    provider
+        .refresh_listing_table()
+        .await
+        .expect("refresh the listing");
+    let before = collected(&provider);
+    assert_eq!(
+        scan_sorted_ids(&provider).await.len(),
+        ids(3).len() - 1,
+        "the delete hides one row"
+    );
+    assert_eq!(
+        collected(&provider) - before,
+        3,
+        "every file's statistics are collected again"
+    );
+}
+
 /// A build that checked the listing-cache epoch before a statistics clear can
 /// store its listing after it. The next listing must not take that listing's
 /// statistics: the clear may have invalidated what they describe.

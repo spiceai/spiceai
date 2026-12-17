@@ -35,7 +35,8 @@ limitations under the License.
 //! must not publish into the emptied cache. The registry therefore carries a
 //! generation that each clear advances, and publication checks it under the same
 //! lock the clear takes, so the two cannot interleave. A cached listing lends
-//! its statistics only while the generation it was built in is current.
+//! its statistics only while the generation it was built in is current, and
+//! only to a scan of the position deletes it was built for.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

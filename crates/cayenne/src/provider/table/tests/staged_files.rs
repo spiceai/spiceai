@@ -2149,6 +2149,9 @@ async fn a_replica_following_an_append_collects_only_the_new_files_statistics() 
 /// queries answer from them agrees with the writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_following_a_delete_lends_no_statistics_from_before_it() {
+    use datafusion_common::ScalarValue;
+    use datafusion_common::stats::Precision;
+
     let ctx = SessionContext::new();
     let fixture = listing_statistics_fixture("replica_listing_delete", &ctx).await;
     let name = fixture.name;
@@ -2189,15 +2192,47 @@ async fn a_replica_following_a_delete_lends_no_statistics_from_before_it() {
         4,
         "the replica collects every file's statistics again"
     );
+    // File `k` holds ids `10 * k ..= 10 * k + 9`; its maximum, a bound the
+    // delete keeps, names it. The delete took one row from file 0 and one
+    // from file 3.
     let listing = replica
-        .answering_snapshot_listing()
+        .unexpired_snapshot_listing()
         .expect("the replica's scan stored its listing");
-    let counted: usize = listing
+    let mut counted: Vec<(i64, Precision<usize>)> = listing
         .files
         .iter()
-        .filter_map(|file| file.statistics.as_ref()?.num_rows.get_value().copied())
-        .sum();
-    assert_eq!(counted, 38, "the listing's row counts are the live rows");
+        .map(|file| {
+            let statistics = file.statistics.as_ref().expect("the file has statistics");
+            let Some(ScalarValue::Int64(Some(max))) =
+                statistics.column_statistics[0].max_value.get_value()
+            else {
+                panic!("the file has an id maximum");
+            };
+            (max / 10, statistics.num_rows)
+        })
+        .collect();
+    counted.sort_by_key(|(file, _)| *file);
+    assert_eq!(
+        counted,
+        vec![
+            (0, Precision::Exact(9)),
+            (1, Precision::Exact(10)),
+            (2, Precision::Exact(10)),
+            (3, Precision::Exact(9)),
+        ],
+        "each file's row count is its live rows"
+    );
+    assert_eq!(
+        rows_as_text(
+            &replica_ctx,
+            &replica,
+            name,
+            &format!("SELECT COUNT(*) AS n, MIN(id) AS lo, MAX(id) AS hi, SUM(value) AS total FROM {name}"),
+        )
+        .await,
+        "+----+----+----+-------+\n| n  | lo | hi | total |\n+----+----+----+-------+\n| 38 | 1  | 38 | 7410  |\n+----+----+----+-------+",
+        "the replica's aggregates count the live rows"
+    );
 
     for sql in [
         format!("SELECT COUNT(*), MIN(id), MAX(id), SUM(value) FROM {name}"),

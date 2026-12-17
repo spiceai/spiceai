@@ -398,18 +398,17 @@ impl PkDeletionStrategyWithCache {
         }
     }
 
-    /// Refresh this cache from a freshly-loaded source, and return whether its
-    /// position deletes changed.
+    /// Refresh this cache from a freshly-loaded source.
     ///
     /// Atomically swaps each `ArcSwap` cell to the snapshot held by `source`. Concurrent
     /// readers see either the old or the new value but never an in-between state.
-    /// Position deletes equal to the held ones keep their `Arc`, which a scan that
-    /// captured them compares with the live cache.
+    /// Position deletes equal to the held ones keep their `Arc`: scans and cached
+    /// listings tell by it whether the deletes changed.
     ///
     /// # Errors
     ///
     /// Returns an error if the strategies don't match (e.g., `Int64Pk` vs `RowConverterBased`).
-    pub fn refresh_from(&self, source: &Self, table_name: &str) -> Result<bool> {
+    pub fn refresh_from(&self, source: &Self, table_name: &str) -> Result<()> {
         match (self, source) {
             (
                 Self::PositionBased {
@@ -418,7 +417,10 @@ impl PkDeletionStrategyWithCache {
                 Self::PositionBased {
                     cached_deleted_row_ids: fresh,
                 },
-            ) => Ok(refresh_positions(existing, fresh)),
+            ) => {
+                refresh_positions(existing, fresh);
+                Ok(())
+            }
             (
                 Self::Int64Pk {
                     deletion_snapshot: existing,
@@ -430,7 +432,8 @@ impl PkDeletionStrategyWithCache {
                 },
             ) => {
                 existing.store(fresh.load_full());
-                Ok(refresh_positions(existing_positions, fresh_positions))
+                refresh_positions(existing_positions, fresh_positions);
+                Ok(())
             }
             (
                 Self::RowConverterBased {
@@ -443,7 +446,8 @@ impl PkDeletionStrategyWithCache {
                 },
             ) => {
                 existing.store(fresh.load_full());
-                Ok(refresh_positions(existing_positions, fresh_positions))
+                refresh_positions(existing_positions, fresh_positions);
+                Ok(())
             }
             _ => Err(Error::Internal {
                 table: table_name.to_string(),
@@ -457,9 +461,8 @@ impl PkDeletionStrategyWithCache {
     }
 }
 
-/// Adopt `fresh`'s position deletes unless they equal the held ones, and return
-/// whether they changed.
-fn refresh_positions(existing: &ArcSwap<PositionBitmap>, fresh: &ArcSwap<PositionBitmap>) -> bool {
+/// Adopt `fresh`'s position deletes unless they equal the held ones.
+fn refresh_positions(existing: &ArcSwap<PositionBitmap>, fresh: &ArcSwap<PositionBitmap>) {
     let fresh = fresh.load_full();
     let unchanged = {
         let held = existing.load();
@@ -473,7 +476,6 @@ fn refresh_positions(existing: &ArcSwap<PositionBitmap>, fresh: &ArcSwap<Positio
     if !unchanged {
         existing.store(fresh);
     }
-    !unchanged
 }
 
 #[cfg(test)]

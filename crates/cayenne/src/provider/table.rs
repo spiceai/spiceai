@@ -2935,6 +2935,10 @@ struct CachedSnapshotListing {
     /// statistics of `files` were collected in. While it is current, the next
     /// listing reuses them for the files it still lists.
     statistics_generation: u64,
+    /// The position deletes the statistics of `files` describe the live rows
+    /// under. Every change to them installs a new map, so the next listing
+    /// reuses the statistics only for a scan of this same one.
+    positions: Arc<PositionBitmap>,
 }
 
 impl ScanViewCache {
@@ -3364,7 +3368,8 @@ pub struct CayenneTableProvider {
     /// footer/catalog fetches; the query still prunes with its own predicate.
     /// A miss rebuilds it taking the statistics of every file it still lists
     /// from the listing it replaces, while that listing's
-    /// [`CachedSnapshotListing::statistics_generation`] is current. A refresh
+    /// [`CachedSnapshotListing::statistics_generation`] is current and the scan
+    /// reads its [`CachedSnapshotListing::positions`]. A refresh
     /// only expires the listing ([`Self::listing_cache_epoch`]), so it stays the
     /// next listing's statistics source; a statistics clear empties the slot.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
@@ -20383,27 +20388,13 @@ impl CayenneTableProvider {
         self.listing_cache_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// The cached snapshot listing while it answers scans: an expired one stays
-    /// in the slot only as the next listing's statistics source.
-    fn answering_snapshot_listing(&self) -> Option<Arc<CachedSnapshotListing>> {
+    /// The cached snapshot listing unless a refresh expired it: an expired one
+    /// stays in the slot only as the next listing's statistics source. Its
+    /// snapshot and directory generation are the caller's to check.
+    fn unexpired_snapshot_listing(&self) -> Option<Arc<CachedSnapshotListing>> {
         self.cached_snapshot_listing.load_full().filter(|cached| {
             cached.listing_epoch == self.listing_cache_epoch.load(Ordering::Acquire)
         })
-    }
-
-    /// Take an expired listing out of the slot, leaving one that answers.
-    fn take_expired_snapshot_listing(&self) -> Option<Arc<CachedSnapshotListing>> {
-        self.cached_snapshot_listing
-            .rcu(|slot| {
-                slot.as_ref()
-                    .filter(|cached| {
-                        cached.listing_epoch == self.listing_cache_epoch.load(Ordering::Acquire)
-                    })
-                    .cloned()
-            })
-            .filter(|cached| {
-                cached.listing_epoch != self.listing_cache_epoch.load(Ordering::Acquire)
-            })
     }
 
     pub(crate) fn clear_scan_file_statistics_cache(&self) {
@@ -44566,15 +44557,8 @@ impl CayenneTableProvider {
             message: format!("Failed to reload deletion vectors during refresh: {e}"),
         })?;
 
-        // Statistics adjusted for position deletes the reload changed no longer
-        // describe their files. Unchanged ones keep them, so the listing the
-        // refresh below expires lends them to the next listing.
-        if self
-            .pk_deletion_strategy
-            .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?
-        {
-            self.clear_scan_file_statistics_cache();
-        }
+        self.pk_deletion_strategy
+            .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
         self.record_reloaded_tombstones(&fresh_strategy);
         self.clear_cached_pk_keyset();
 
@@ -47928,7 +47912,7 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let files = if let Some(cached) = self.answering_snapshot_listing()
+        let files = if let Some(cached) = self.unexpired_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
@@ -48405,21 +48389,9 @@ impl CayenneTableProvider {
             return false;
         };
         let evicted = provider.evict_stale_scan_view(now);
-        // A table no scan view is kept for frees a listing a refresh expired: the
-        // statistics it lends wait for a query that may not come.
-        let expired = provider
-            .scan_view_cache
-            .latest_complete
-            .load()
-            .is_none()
-            .then(|| provider.take_expired_snapshot_listing())
-            .flatten();
         drop(provider);
         if let Some(evicted) = evicted {
             release_completed_scan_view(evicted);
-        }
-        if let Some(expired) = expired {
-            release_off_async_worker(expired);
         }
         true
     }
@@ -56818,7 +56790,7 @@ impl CayenneTableProvider {
             |files| files.listing_epoch,
         );
         if collect_stats
-            && let Some(cached) = self.answering_snapshot_listing()
+            && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.statistics_schema == request.file_statistics_schema
             && cached.snapshot_id == request.snapshot_id
             && cached.dir_generation == dir_generation
@@ -56862,15 +56834,18 @@ impl CayenneTableProvider {
         // matches as a cache entry does, by its object metadata and the
         // statistics schema, and only while no clear of the cache has happened
         // since that listing was built, so a statistic reused here is one the
-        // cache served, or would still serve had it kept it.
-        //
-        // The previous listing is loaded before the position deletes are
-        // compared: when this scan's are still the live ones after the load, that
-        // listing holds no statistics adjusted for a later delete. A subset
-        // capture lists a few files, which cost less to look up than a map of
-        // the whole listing.
+        // cache served, or would still serve had it kept it. Its statistics count
+        // the live rows under the position deletes that listing was built for,
+        // so only a scan of that same map reuses them: a delete, an upsert's
+        // deletes and a replica's reload of changed ones each install a new map.
+        // A subset capture lists a few files, which cost less to look up than a
+        // map of the whole listing.
         let statistics_generation = self.scan_file_statistics_flights.generation();
         let previous = self.cached_snapshot_listing.load_full();
+        let positions = request.captured_files.map_or_else(
+            || self.pk_deletion_strategy.position_cache().load_full(),
+            |captured| Arc::clone(&captured.positions),
+        );
         let publishes_statistics = request.captured_files.is_none_or(|captured| {
             Arc::ptr_eq(
                 &captured.positions,
@@ -56885,6 +56860,7 @@ impl CayenneTableProvider {
                     .is_none_or(|captured| captured.whole_snapshot)
                 && cached.statistics_generation == statistics_generation
                 && cached.statistics_schema == request.file_statistics_schema
+                && Arc::ptr_eq(&cached.positions, &positions)
         });
         let previous_files: HashMap<&object_store::path::Path, &PartitionedFile> =
             previous.as_ref().map_or_else(HashMap::new, |cached| {
@@ -56972,6 +56948,7 @@ impl CayenneTableProvider {
                                 .map(|captured| Arc::clone(&captured.files)),
                             tagged: std::sync::OnceLock::new(),
                             statistics_generation,
+                            positions,
                         })));
                 }
                 current = true;
@@ -80076,7 +80053,7 @@ mod tests {
             shared_listing(&view).is_none(),
             "a failed listing must not be stored in the view"
         );
-        assert!(provider.answering_snapshot_listing().is_none());
+        assert!(provider.unexpired_snapshot_listing().is_none());
 
         assert_eq!(lookup_value(&provider, &ctx, 7).await, vec![71]);
         assert!(
@@ -80353,7 +80330,7 @@ mod tests {
             "refresh_listing_table must not bump current_dir_generation"
         );
         assert!(
-            provider.answering_snapshot_listing().is_none(),
+            provider.unexpired_snapshot_listing().is_none(),
             "listing refresh must expire the snapshot listing cache"
         );
         assert_eq!(
