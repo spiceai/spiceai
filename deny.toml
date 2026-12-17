@@ -40,22 +40,6 @@ ignore = [
   # enabled only by cayenne's chDB oracle tests and benches; it is not linked into
   # `spiced`. Owner: cayenne.
   "RUSTSEC-2026-0258",
-  # The DuckDB fork pinned by this release (`duckdb` 1.4.4) pulls `calamine` 0.28
-  # and, through it, `zip` 4 for its Excel table function (`vtab-excel`, via
-  # `extensions-full`). Spice never registers that table function, so the parser
-  # is linked but unreachable. `libduckdb-sys` calls `zip` 6's `extract` only in
-  # its build script, to unpack a prebuilt `libduckdb` it downloads when built
-  # without `bundled`; Spice always builds DuckDB `bundled`, so that path never
-  # runs. The `calamine` (0.38) and `zip` (9) that Spice uses directly are on fixed
-  # releases. Owner: data components (DuckDB).
-  # `calamine` CFB/OLE2 parser panic and unbounded allocation.
-  "RUSTSEC-2026-0436",
-  # `zip` `extract`: SUID/SGID preservation, symlink targets outside the
-  # destination, permissions applied through symlinks, abort on a large symlink.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
-  "RUSTSEC-2026-0429",
   # `im` `OrdSet` insertion aliasing violation. Cayenne uses only `im::HashMap`,
   # never `OrdSet`. Owner: cayenne.
   "RUSTSEC-2023-0126",
