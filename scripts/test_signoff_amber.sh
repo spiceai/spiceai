@@ -644,16 +644,38 @@ else
   fp="$W/box/spiceai-signoff/target/debug/.fingerprint"
   mkdir -p "$fp/old-unit" "$fp/new-unit"
   touch -d '-2 hours' "$fp/old-unit/lib-old"; touch "$fp/new-unit/lib-new"
+  # The same in the layout cargo writes from Rust 1.100: a unit is
+  # build/<package>/<hash>/, its fingerprint in fingerprint/ beside its outputs
+  # in out/. Each fingerprint holds its 16-hex-digit hash, as cargo's do, so the
+  # upkeep sees whole units: the older one stays, outputs and all, and the one
+  # the unfinished build wrote loses its fingerprint, which leaves it a unit
+  # without a hash that the upkeep then evicts whole.
+  nb="$W/box/spiceai-signoff/target/debug/build"
+  old_unit="$nb/old-pkg/0123456789abcdef" new_unit="$nb/new-pkg/fedcba9876543210"
+  new_layout_unit() { # new_layout_unit DIR HASH PACKAGE: a unit as cargo 1.100 leaves it
+    mkdir -p "$1/fingerprint" "$1/out"
+    echo "$2" >"$1/fingerprint/lib-$3"
+    : >"$1/out/lib$3-$2.rlib"
+  }
+  new_layout_unit "$old_unit" 0123456789abcdef old_pkg
+  new_layout_unit "$new_unit" fedcba9876543210 new_pkg
+  touch -d '-2 hours' "$old_unit/fingerprint/lib-old_pkg" "$old_unit/out/libold_pkg-0123456789abcdef.rlib"
   date -u -d '-30 minutes' +%FT%TZ >"$W/box/.spiceai-signoff/building-since"
   # As in the repository: target/ is ignored, so the runner's clean keeps it.
   printf 'target/\n' >"$W/repo/.gitignore"
   s=$(commit_signoff 'exit 0'); runner R9 "$s"
   if [ -e "$fp/old-unit/lib-old" ] && [ ! -e "$fp/new-unit/lib-new" ]; then ok=0; else ok=1; fi
   check "an unfinished build's fingerprints are dropped, older ones kept" "$ok" "$(find "$fp" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R9/log")"
+  if [ -e "$old_unit/fingerprint/lib-old_pkg" ] && [ -e "$old_unit/out/libold_pkg-0123456789abcdef.rlib" ] \
+    && [ ! -e "$new_unit/fingerprint/lib-new_pkg" ] && [ ! -e "$new_unit/out/libnew_pkg-fedcba9876543210.rlib" ]; then ok=0; else ok=1; fi
+  check "…in cargo's 1.100 layout too" "$ok" "$(find "$nb" -type f | tr '\n' ' ')"
   check "…and a build that finished leaves no mark" "$(holds_not test -e "$W/box/.spiceai-signoff/building-since")" ""
   touch "$fp/new-unit/lib-new"
+  new_layout_unit "$new_unit" fedcba9876543210 new_pkg
   runner R10 "$s"
-  check "after a finished build, the next run drops nothing" "$(holds test -e "$fp/new-unit/lib-new")" "$(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
+  check "after a finished build, the next run drops nothing" \
+    "$(holds test -e "$fp/new-unit/lib-new" -a -e "$new_unit/fingerprint/lib-new_pkg" -a -e "$new_unit/out/libnew_pkg-fedcba9876543210.rlib")" \
+    "$(find "$nb" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
 
   # --- following: drops, silence, hangs, and a second follower -------------
   # live_run ID LINES DELAY [PAUSE_AFTER PAUSE]: a run in the box that appends
