@@ -4927,6 +4927,7 @@ pub struct CayenneTableProviderBuilder {
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
     index_persistence: IndexPersistence,
+    inline_deletion_vectors: InlineDeletionVectors,
     full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
     index_word_bits: Option<u32>,
     dataset_name: Option<Arc<str>>,
@@ -4944,6 +4945,17 @@ pub enum IndexPersistence {
     Disabled,
     #[default]
     Enabled,
+}
+
+/// Whether a table in the object-native location carries a small deletion
+/// vector in its metastore record instead of an object. Always `Small` at
+/// runtime; tests that exercise deletion-vector objects use `Never`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlineDeletionVectors {
+    #[default]
+    Small,
+    Never,
 }
 
 /// Resolves every configured lookup-index column before table creation/open,
@@ -5178,6 +5190,7 @@ struct CayenneTableProviderOpenOptions {
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
     index_persistence: IndexPersistence,
+    inline_deletion_vectors: InlineDeletionVectors,
     full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
     index_word_bits: Option<u32>,
     dataset_name: Option<Arc<str>>,
@@ -5319,6 +5332,7 @@ impl CayenneTableProviderBuilder {
             secondary_indexes: Vec::new(),
             automatic_index_columns: Vec::new(),
             index_persistence: IndexPersistence::default(),
+            inline_deletion_vectors: InlineDeletionVectors::default(),
             full_text_write: None,
             index_word_bits: None,
             dataset_name: None,
@@ -5518,6 +5532,14 @@ impl CayenneTableProviderBuilder {
         self
     }
 
+    /// Whether small deletion vectors are carried inline. Hidden, for testing.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_inline_deletion_vectors(mut self, inline: InlineDeletionVectors) -> Self {
+        self.inline_deletion_vectors = inline;
+        self
+    }
+
     /// Hash every secondary index key to a word of only `bits` bits, so that
     /// many keys share a word and every lookup returns other keys' rows as
     /// candidates. For tests that queries still return exact results: never
@@ -5552,6 +5574,7 @@ impl CayenneTableProviderBuilder {
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
             index_persistence: self.index_persistence,
+            inline_deletion_vectors: self.inline_deletion_vectors,
             full_text_write: self.full_text_write,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
@@ -5637,6 +5660,7 @@ impl CayenneTableProviderBuilder {
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
             index_persistence: self.index_persistence,
+            inline_deletion_vectors: self.inline_deletion_vectors,
             full_text_write: self.full_text_write,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
@@ -16557,6 +16581,7 @@ impl CayenneTableProvider {
             secondary_indexes,
             automatic_index_columns,
             index_persistence,
+            inline_deletion_vectors,
             full_text_write,
             index_word_bits,
             dataset_name,
@@ -16634,7 +16659,10 @@ impl CayenneTableProvider {
                     table: table_name.to_string(),
                     message,
                 })?
-                .with_writer_record(Arc::clone(&uncommitted_files));
+                .with_writer_record(Arc::clone(&uncommitted_files))
+                .with_inline_deletion_vectors(
+                    inline_deletion_vectors == InlineDeletionVectors::Small,
+                );
                 (
                     Some(crate::metadata::ObjectStoreConfig {
                         url: storage.url().clone(),
@@ -25881,6 +25909,9 @@ impl CayenneTableProvider {
         if removes_data_files {
             self.publish_current_snapshot_files_removed_under_held_fence();
         }
+        let inline_removal = file_delete
+            .as_ref()
+            .and_then(super::delete::PreparedDeletionPublish::inline_removal);
         if let Some(file_delete) = file_delete
             && let Err(error) = file_delete.publish()
         {
@@ -25893,6 +25924,8 @@ impl CayenneTableProvider {
                 self.table_metadata.table_name
             );
             self.mark_publication_outcome_unknown();
+        } else if let Some(removal) = inline_removal {
+            self.hide_inline_rows_of_key_delete(removal);
         }
         self.release_replaced_inlined_entries(awaiting_publish);
         if !inline_rewrite.is_empty() {
@@ -25952,6 +25985,29 @@ impl CayenneTableProvider {
     /// [`Self::bump_inlined_structural_epoch`] for any mutation that can change
     /// an already-materialized entry (rewrite, removal, tombstone, checkpoint,
     /// overwrite, recovery).
+    /// Hide from the inline view the rows a key delete just published hides: the
+    /// rows of `int64_pk` or `row_keys` at or below `delete_sequence`. A delete
+    /// whose key vectors name every key of its filter leaves the inline entries
+    /// unchanged instead of rewriting them, and the vectors hide those rows; this
+    /// takes them out of the cached view every scan, flush and keyset build reads,
+    /// as a published inline tombstone does. Call it after the delete's vectors
+    /// are published, so a full rebuild also hides them.
+    pub(crate) fn hide_inline_rows_of_key_delete(
+        &self,
+        super::delete::InlineRemoval {
+            delete_sequence,
+            int64_pk,
+            row_keys,
+        }: super::delete::InlineRemoval,
+    ) {
+        self.pending_tombstone_deltas
+            .lock()
+            .push(delete_sequence, int64_pk, row_keys);
+        // The push happens-before this `Release`, so a scan that loads the new
+        // generation also sees the removal.
+        self.bump_inlined_generation();
+    }
+
     fn bump_inlined_generation(&self) -> u64 {
         let previous = self.inlined_generation.fetch_add(1, Ordering::Release);
         // A pure inline append is baked into the captured ScanView's inlined
@@ -32384,7 +32440,31 @@ impl CayenneTableProvider {
             .min()
             .unwrap_or(i64::MAX);
         let cold_floor = Self::cold_snapshot_floor(catalog, table_id, cold_tier_enabled).await?;
-        Ok(protected_floor.min(current_floor).min(cold_floor))
+        let inline_floor = Self::inline_rows_floor(catalog, table_id).await?;
+        Ok(protected_floor
+            .min(current_floor)
+            .min(cold_floor)
+            .min(inline_floor))
+    }
+
+    /// The floor the inline rows set: one below the lowest sequence of an inline
+    /// entry, or `i64::MAX` with none.
+    ///
+    /// A key deletion vector hides an inline row at or below its own sequence, and
+    /// a key delete that names every key of its filter leaves the inline entries as
+    /// they were and relies on that (`hide_inline_rows_of_key_delete`). A vector at
+    /// or below this floor hides no inline row; one above it may, and reclaiming
+    /// it would bring that row back on the next load. Entries written after this
+    /// read take sequences above every vector that exists now.
+    async fn inline_rows_floor(
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+    ) -> CatalogResult<i64> {
+        Ok(catalog
+            .get_inlined_data_stats(table_id)
+            .await?
+            .min_sequence
+            .map_or(i64::MAX, |sequence| sequence.saturating_sub(1)))
     }
 
     /// Lowest commit sequence any live COLD-tier row holds; `i64::MAX` when the
@@ -32616,6 +32696,12 @@ impl CayenneTableProvider {
         // first; the loop below reads each one's outcome.
         let batched = self.delete_deletion_vector_objects(&orphaned).await;
         for df in &orphaned {
+            if df.is_inline() {
+                // Carried in the metastore record: dropping the row is the reclaim.
+                removed_ids.push(df.delete_file_id.clone());
+                record_row_removed(df);
+                continue;
+            }
             if df.path_is_relative {
                 // Relative paths are object-store keys, not local fs paths; the
                 // local unlink does not apply. Still drop the row so the loader
@@ -32859,7 +32945,10 @@ impl CayenneTableProvider {
                 .map(|file| std::path::Path::new(file.path.as_str())),
         );
         let mut by_location: HashMap<ObjectStorePath, String> = HashMap::new();
-        for file in files.iter().filter(|file| !file.path_is_relative) {
+        for file in files
+            .iter()
+            .filter(|file| !file.path_is_relative && !file.is_inline())
+        {
             if let Ok(Some(location)) = storage.resolve(&file.path) {
                 by_location.insert(location, file.path.clone());
             }
@@ -33032,7 +33121,29 @@ impl CayenneTableProvider {
                 return None;
             }
         };
-        let floor = protected_floor.min(current_floor).min(cold_floor);
+        let inline_floor = match Self::inline_rows_floor(self.catalog.as_ref(), table_id).await {
+            Ok(floor) => floor,
+            Err(e) => {
+                maintenance_metrics::track_maintenance(
+                    table_name,
+                    MaintenanceOp::OrphanDvSweep,
+                    MaintenanceOutcome::Failed,
+                );
+                tracing::warn!(
+                    table = self.table_metadata.table_name.as_str(),
+                    "Failed to read the recent small writes of accelerated dataset '{}', so \
+                     storage held by its deleted rows is not reclaimed this pass; the next \
+                     compaction or restart retries on its own and no data is lost. Cause: {e}. \
+                     See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    self.table_metadata.table_name
+                );
+                return None;
+            }
+        };
+        let floor = protected_floor
+            .min(current_floor)
+            .min(cold_floor)
+            .min(inline_floor);
 
         let orphaned = match self
             .catalog
@@ -38960,6 +39071,20 @@ impl CayenneTableProvider {
             });
 
         let _write_guard = self.write_lock_arc().lock_owned().await;
+        // Keep every vector that may hide an inline row (`inline_rows_floor`).
+        // Read under the write lock, so no delete adds an entry below it.
+        let cutoff = match Self::inline_rows_floor(self.catalog.as_ref(), table_id).await {
+            Ok(floor) => cutoff.min(floor),
+            Err(error) => {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    %error,
+                    "Could not read the inline rows; keeping every tombstone this pass"
+                );
+                return;
+            }
+        };
         if let Err(error) = self
             .catalog
             .clear_key_tombstones_at_or_below(table_id, cutoff)
@@ -41050,6 +41175,24 @@ impl CayenneTableProvider {
         // are gone, so a retained tombstone just probe-misses them.
         let cold_cap = self.cold_tombstone_prune_cap().await;
         let prune_cutoff = cold_cap.map_or(prefix_cutoff, |cap| prefix_cutoff.min(cap));
+        // Likewise a tombstone may hide an inline row a key-list delete left in
+        // place, so the prune stays below the oldest inline row
+        // (`inline_rows_floor`). Without the floor, the prune is withheld.
+        let (clean_prefix_holds, prune_cutoff) =
+            match Self::inline_rows_floor(self.catalog.as_ref(), &self.table_metadata.table_id)
+                .await
+            {
+                Ok(floor) => (clean_prefix_holds, prune_cutoff.min(floor)),
+                Err(error) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        %error,
+                        "Could not read the inline rows; keeping every tombstone this pass"
+                    );
+                    (false, prune_cutoff)
+                }
+            };
 
         // Publish the protected-set swap under the write fence, then (when the
         // clean-prefix invariant holds) prune the deletion index after releasing
@@ -47283,6 +47426,11 @@ impl CayenneTableProvider {
     ///    (`removed_rows == 0`, no inline copy ⇒ never matches a cached inline row)
     ///    is the case (1) above and likewise cannot hide a cached row.
     ///
+    /// 3. **A published key delete that left the inline entries as they were**
+    ///    ([`Self::hide_inline_rows_of_key_delete`]). Its key vectors name every
+    ///    key of its filter and hide the inline rows of those keys at or below its
+    ///    sequence; it enqueues them as a removal like (2).
+    ///
     /// A newly appended entry carries the highest sequence (above any deletion of
     /// the rows it replaces) and is correctly kept.
     async fn extend_inlined_cache_delta(
@@ -47676,6 +47824,28 @@ impl CayenneTableProvider {
         };
 
         let mut maps = InlinedDeletionMaps::default();
+        // A write of the scope reads its scope's unpublished key deletes as
+        // applied: once published, their vectors hide the inline rows of their
+        // keys at or below their sequence, and readers see that (#17073).
+        if view == InlinedViewFor::Writer {
+            for held in self.unpublished_key_deletes() {
+                let Some(sequence) = held.delete_sequence else {
+                    continue;
+                };
+                for &pk in &held.pk_i64 {
+                    maps.int64_pk
+                        .entry(pk)
+                        .and_modify(|current| *current = (*current).max(sequence))
+                        .or_insert(sequence);
+                }
+                for key in &held.row_keys {
+                    maps.row_keys
+                        .entry(key.clone())
+                        .and_modify(|current| *current = (*current).max(sequence))
+                        .or_insert(sequence);
+                }
+            }
+        }
         for delete in inlined_deletes {
             debug_assert!(
                 delete.published
@@ -61301,6 +61471,9 @@ pub(crate) struct UnpublishedKeyDeletes {
     pub(crate) kind: UnpublishedKeyDeleteKind,
     pub(crate) pk_i64: HashSet<i64>,
     pub(crate) row_keys: HashSet<Box<[u8]>>,
+    /// The sequence of a delete's key vectors, which hide the inline rows of
+    /// these keys at or below it once published; `None` when not known.
+    pub(crate) delete_sequence: Option<i64>,
 }
 
 impl UnpublishedKeyDeletes {
@@ -61310,6 +61483,7 @@ impl UnpublishedKeyDeletes {
             kind: UnpublishedKeyDeleteKind::Supersede,
             pk_i64: pk_i64.iter().copied().collect(),
             row_keys: row_keys.iter().cloned().collect(),
+            delete_sequence: None,
         }
     }
 
@@ -63961,6 +64135,7 @@ mod tests {
                     deletion_type: crate::metadata::DeletionType::KeyBased,
                     sequence_number: sequence,
                     reinsert_sequence: None,
+                    inline: None,
                 })
                 .await
                 .expect("record orphan delete file");
@@ -69790,6 +69965,7 @@ mod tests {
                 ipc_bytes: 64,
                 tombstone_ipc_bytes: INLINE_FLUSH_MAX_BYTES,
                 tombstone_entry_count: 1,
+                min_sequence: Some(1),
             }),
             Some(InlineMemtablePressure::Tombstones)
         );

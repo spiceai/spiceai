@@ -171,6 +171,23 @@ pub struct DvEntry {
     pub seq: i64,
     #[prost(int64, optional, tag = "9")]
     pub reinsert: Option<i64>,
+    /// The deletes themselves, for a vector carried in the record rather than in
+    /// an object at `path`. Only `AddInlineDeleteFiles` adds such an entry, so a
+    /// build that does not know inline vectors refuses the record instead of
+    /// looking for an object that was never written.
+    #[prost(message, optional, tag = "10")]
+    pub inline: Option<InlineDeletes>,
+}
+
+/// The deletes of a deletion vector carried in the record.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct InlineDeletes {
+    /// How `payload` is encoded: an [`InlineDeletesEncoding`] value, kept as
+    /// recorded. A reader refuses a value it does not know.
+    #[prost(enumeration = "InlineDeletesEncoding", tag = "1")]
+    pub encoding: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: Vec<u8>,
 }
 
 /// One cold-tier file (`cayenne_cold_tier_file`).
@@ -240,6 +257,21 @@ pub enum InlineEncoding {
     /// An Arrow IPC stream, zstd-compressed in independent frames behind a
     /// table of their lengths.
     ArrowIpcZstdFramed = 1,
+}
+
+/// How the `payload` of an inline deletion vector ([`InlineDeletes`]) is
+/// encoded. A later encoding takes the next value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum InlineDeletesEncoding {
+    /// No encoding recorded: a reader refuses the entry.
+    Unspecified = 0,
+    /// Row keys, distinct and in ascending byte order, each written as its
+    /// length (a varint) followed by its bytes.
+    SortedKeys = 1,
+    /// File-local row positions, distinct and ascending, each written as its
+    /// difference from the one before (a varint; the first from 0).
+    SortedPositions = 2,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -719,7 +751,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -833,6 +865,11 @@ pub mod action {
         /// does not know this action refuses the record rather than miss files.
         #[prost(message, tag = "46")]
         AddFilesFrom(super::SnapshotDelta),
+        /// `AddDeleteFiles` of deletion vectors whose deletes the entries carry
+        /// (`DvEntry::inline`) and which have no object. A build that does not
+        /// know this action refuses the record rather than miss deletes.
+        #[prost(message, tag = "47")]
+        AddInlineDeleteFiles(super::AddDeleteFiles),
     }
 }
 
@@ -875,7 +912,7 @@ impl Action {
             Kind::SetFileStats(a) => &a.table_id,
             Kind::SetGroup(a) => &a.table_id,
             Kind::RemoveGroups(a) => &a.table_id,
-            Kind::AddDeleteFiles(a) => &a.table_id,
+            Kind::AddDeleteFiles(a) | Kind::AddInlineDeleteFiles(a) => &a.table_id,
             Kind::RemoveDeleteFiles(a) => &a.table_id,
             Kind::SetTableStats(a) => &a.table_id,
             Kind::AddColdFiles(a) => &a.table_id,
@@ -948,6 +985,7 @@ impl Action {
                 Kind::SetSnapshotDelta(_) => "SetSnapshotDelta",
                 Kind::ForgetSnapshots(_) => "ForgetSnapshots",
                 Kind::AddFilesFrom(_) => "AddFilesFrom",
+                Kind::AddInlineDeleteFiles(_) => "AddInlineDeleteFiles",
             },
         }
     }
