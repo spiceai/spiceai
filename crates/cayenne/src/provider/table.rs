@@ -29928,8 +29928,8 @@ impl CayenneTableProvider {
     ///
     /// Runs after [`Self::with_position_deleted_files`]: every file a position
     /// deletion vector names stays, since the pass must retire every vector,
-    /// and the other files fill the runs left. When the named files alone take
-    /// every run, the pick is left alone.
+    /// and the other files fill the runs left, if any. When the named files
+    /// alone take more runs than one merge does, the pick is left alone.
     fn pick_within_one_merge<'a>(
         &self,
         mut candidate: CompactionCandidate<&'a str>,
@@ -29957,8 +29957,7 @@ impl CayenneTableProvider {
             .collect();
         let is_named = |path: &str| named.contains(file_name_of(path));
         let named_picked = candidate.paths.iter().filter(|path| is_named(path)).count();
-        let Some(mut others_left) = most_runs.checked_sub(named_picked).filter(|left| *left > 0)
-        else {
+        let Some(mut others_left) = most_runs.checked_sub(named_picked) else {
             return candidate;
         };
         let picked = candidate.paths.len();

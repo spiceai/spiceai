@@ -1319,6 +1319,55 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
+/// An append-only table sorted on `id` whose memory pool gives one merge room
+/// for `runs` sorted runs (half the pool over 8 MiB a run), and whose first
+/// small-file pass is due at `trigger_files` files. The pool holds 1 MiB more,
+/// so the few bytes other consumers keep reserved (a delete's state) leave a
+/// merge its `runs` instead of one fewer.
+async fn sorted_table_with_room_for_runs(
+    fixture: &common::TestFixture,
+    name: &str,
+    runs: usize,
+    trigger_files: usize,
+) -> Result<(Arc<CayenneTableProvider>, SessionContext, String), Box<dyn std::error::Error>> {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    const POOL_SLACK_BYTES: usize = 1024 * 1024;
+
+    let options = CreateTableOptions {
+        table_name: name.to_string(),
+        schema: pk_schema(),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path: fixture.data_store.base_path(name),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_trigger_files: trigger_files,
+            ..aggressive_sorted_compaction_config()
+        },
+    };
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(
+            runs * 2 * util::stream_utils::MERGE_RUN_WORKING_BYTES + POOL_SLACK_BYTES,
+        )))
+        .build_arc()?;
+    let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(catalog, Arc::clone(&runtime_env), options)
+            .await
+            .expect("create_table"),
+    );
+    let table_id = fixture.catalog.get_table(name).await?.table_id;
+    let ctx = SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new(),
+        Arc::clone(&runtime_env),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    Ok((table, ctx, table_id))
+}
+
 test_on_data_store!(sorted_small_file_pass_takes_the_runs_one_merge_takes);
 /// A pass over an append-only sorted table takes only as many small files as
 /// one merge of sorted runs takes, so it merges them instead of sorting every
@@ -1334,43 +1383,12 @@ test_on_data_store!(sorted_small_file_pass_takes_the_runs_one_merge_takes);
 async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-
     const RUNS_ONE_MERGE_TAKES: usize = 4;
     const WRITES: usize = 8;
     let name = "sorted_pass_within_one_merge";
     let schema = pk_schema();
-    let options = CreateTableOptions {
-        table_name: name.to_string(),
-        schema: Arc::clone(&schema),
-        primary_key: Vec::new(),
-        on_conflict: None,
-        base_path: fixture.data_store.base_path(name),
-        partition_column: None,
-        vortex_config: VortexConfig {
-            compaction_trigger_files: WRITES,
-            ..aggressive_sorted_compaction_config()
-        },
-    };
-    let runtime_env = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(
-            RUNS_ONE_MERGE_TAKES * 2 * util::stream_utils::MERGE_RUN_WORKING_BYTES,
-        )))
-        .build_arc()?;
-    let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
-    let table = Arc::new(
-        fixture
-            .data_store
-            .create(catalog, Arc::clone(&runtime_env), options)
-            .await
-            .expect("create_table"),
-    );
-    let ctx = SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new(),
-        Arc::clone(&runtime_env),
-    );
-    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let (table, ctx, _table_id) =
+        sorted_table_with_room_for_runs(&fixture, name, RUNS_ONE_MERGE_TAKES, WRITES).await?;
 
     let batch_rows: i64 = 1500;
     let writes = i64::try_from(WRITES).expect("fits");
@@ -1410,6 +1428,103 @@ async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
         "the files hold every id exactly once"
     );
     assert_eq!(count_rows(&ctx, name).await, batch_rows * writes);
+    Ok(())
+}
+
+test_on_data_store!(sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_merge);
+/// When the files position deletion vectors name take every run one merge
+/// takes, the pass takes those files alone: it must retire every vector, and
+/// any other file would push it past one merge into sorting every row.
+///
+/// The pool gives a merge room for 4 runs. 4 interleaved writes each lose one
+/// row to a delete, so a vector names each, and 4 more writes make the first
+/// pass due. The pass merges the 4 named files into 1 without the deleted
+/// rows, retires every vector, and leaves the 4 later files as they are.
+async fn sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_merge(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RUNS_ONE_MERGE_TAKES: usize = 4;
+    const WRITES: usize = 8;
+    let name = "sorted_pass_deleted_files_fill_merge";
+    let schema = pk_schema();
+    let (table, ctx, table_id) =
+        sorted_table_with_room_for_runs(&fixture, name, RUNS_ONE_MERGE_TAKES, WRITES).await?;
+
+    let batch_rows: i64 = 1500;
+    let writes = i64::try_from(WRITES).expect("fits");
+    let named = i64::try_from(RUNS_ONE_MERGE_TAKES).expect("fits");
+    let write_ids =
+        |write: i64| -> Vec<i64> { (0..batch_rows).map(|row| row * writes + write).collect() };
+    for write in 0..named {
+        common::insert_batch(&table, make_batch_from_ids(&schema, write_ids(write))).await?;
+    }
+    drain_in_flight_maintenance_bounded(&table, &fixture, name, "deleting").await?;
+    // Row 0 of each of the first writes: ids 0 through `named - 1`.
+    let plan = table
+        .delete_from(&ctx.state(), vec![col("id").lt(lit(named))])
+        .await?;
+    datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(
+        fixture
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await?
+            .len(),
+        RUNS_ONE_MERGE_TAKES,
+        "a position deletion vector names each of the first writes"
+    );
+    for write in named..writes {
+        common::insert_batch(&table, make_batch_from_ids(&schema, write_ids(write))).await?;
+    }
+
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, name, WRITES).await?
+    else {
+        panic!("the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
+    );
+
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    let mut by_rows: Vec<Vec<i64>> = file_ids.clone();
+    by_rows.sort_by_key(Vec::len);
+    let write_rows = usize::try_from(batch_rows).expect("fits");
+    let mut expected_rows = vec![write_rows; WRITES - RUNS_ONE_MERGE_TAKES];
+    expected_rows.push((write_rows - 1) * RUNS_ONE_MERGE_TAKES);
+    assert_eq!(
+        by_rows.iter().map(Vec::len).collect::<Vec<_>>(),
+        expected_rows,
+        "the pass merged the {RUNS_ONE_MERGE_TAKES} files the vectors name, and no other"
+    );
+    let mut merged_expected: Vec<i64> = (0..named)
+        .flat_map(write_ids)
+        .filter(|id| *id >= named)
+        .collect();
+    merged_expected.sort_unstable();
+    assert_eq!(
+        by_rows.last().expect("a merged file"),
+        &merged_expected,
+        "the merged file holds the named writes' rows, in `id` order, without the deleted ones"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "file {index} is not in `id` order");
+    }
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (named..batch_rows * writes).collect::<Vec<_>>(),
+        "the files hold every kept id exactly once"
+    );
+    assert_eq!(count_rows(&ctx, name).await, batch_rows * writes - named);
     Ok(())
 }
 
