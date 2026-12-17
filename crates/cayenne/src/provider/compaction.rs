@@ -2042,6 +2042,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_two_file_pick_still_merges_a_qualifying_small_tier() {
+        const MIB: u64 = 1024 * 1024;
+        let two = CompactionPickerConfig::new(2, 2, 256 * MIB);
+        assert!(
+            pick_candidates(entries(&[5 * MIB, 15 * MIB, 45 * MIB]), &two).is_some(),
+            "a qualifying Small tier merges something"
+        );
+    }
+
     /// Under sustained writes the Small tier can qualify again by the end of
     /// every pass. Mid goes first once it holds more files than Small, so its
     /// backlog stays bounded.
