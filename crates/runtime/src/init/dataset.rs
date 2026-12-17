@@ -313,25 +313,25 @@ impl Runtime {
     pub(crate) fn refuse_dataset(&self, ds: &Dataset, message: String) {
         self.status.update_dataset(
             &ds.name,
-            status::ComponentStatus::error_with_message(message.clone()),
+            status::ComponentStatus::error_with_message(message),
         );
-        self.dataset_loads.refuse(&ds.name, message);
+        self.dataset_loads.refuse(&ds.name);
     }
 
-    /// The error that refused the last load of the dataset the spicepod names `dataset`, when
-    /// no load of it is running ([`DatasetLoads::refusal`]), so it does not load until its
-    /// definition changes; or the error that its name is not one a dataset can take. A
-    /// definition rejected before any load is [`Self::rejects`].
+    /// Whether the last load of the dataset the spicepod names `dataset` was refused and no
+    /// load of it is running ([`DatasetLoads::refuses`]), so it does not load until its
+    /// definition changes; or its name is not one a dataset can take. A definition rejected
+    /// before any load is [`Self::rejects`].
     ///
     /// The refusal is kept apart from the dataset's status, which other components set
     /// `Ready` (a write to the table an edit left serving, a health check): that says nothing
     /// about whether the configuration its last load tried can load.
     ///
-    /// [`DatasetLoads::refusal`]: crate::init::dataset_loads::DatasetLoads::refusal
-    pub(crate) fn load_refusal(&self, dataset: &str) -> Option<String> {
+    /// [`DatasetLoads::refuses`]: crate::init::dataset_loads::DatasetLoads::refuses
+    pub(crate) fn load_refused(&self, dataset: &str) -> bool {
         match Dataset::parse_table_reference(dataset) {
-            Ok(name) => self.dataset_loads.refusal(&name),
-            Err(err) => Some(err.to_string()),
+            Ok(name) => self.dataset_loads.refuses(&name),
+            Err(_) => true,
         }
     }
 
@@ -339,17 +339,7 @@ impl Runtime {
     /// before any load, or names it with a name no dataset can take, so it never loads until
     /// it changes.
     pub(crate) fn rejects(&self, dataset: &str) -> bool {
-        self.rejection(dataset).is_some()
-    }
-
-    /// The error that rejected the definition the spicepod gives `dataset`, while
-    /// [`Self::rejects`] holds.
-    pub(crate) fn rejection(&self, dataset: &str) -> Option<String> {
-        self.dataset_loads.rejection(dataset).or_else(|| {
-            Dataset::parse_table_reference(dataset)
-                .err()
-                .map(|err| err.to_string())
-        })
+        self.dataset_loads.rejects(dataset) || Dataset::parse_table_reference(dataset).is_err()
     }
 
     /// Whether a load of the dataset the spicepod names `dataset` is still running that may
@@ -402,10 +392,8 @@ impl Runtime {
             return;
         };
 
-        let (valid_datasets, invalid_datasets) =
-            Arc::clone(&self).validate_datasets(&app, LogErrors(true));
-        self.refuse_invalid_datasets(&app, &valid_datasets, invalid_datasets)
-            .await;
+        let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
+        self.refuse_invalid_datasets(&app, &valid_datasets).await;
         // An apply can finish before startup reaches this lock. Only skip
         // registered or queued datasets that such an apply took over: an
         // arbitrary same-name catalog table is not this dataset's registration.
@@ -699,20 +687,9 @@ impl Runtime {
         app: &Arc<App>,
         log_errors: LogErrors,
     ) -> Vec<Arc<Dataset>> {
-        self.validate_datasets(app, log_errors).0
-    }
-
-    /// [`Self::get_valid_datasets`], with the error that rejected each dataset it leaves out,
-    /// by its spicepod name.
-    fn validate_datasets(
-        self: Arc<Self>,
-        app: &Arc<App>,
-        log_errors: LogErrors,
-    ) -> (Vec<Arc<Dataset>>, HashMap<String, String>) {
-        let mut valid = Vec::new();
-        let mut invalid = HashMap::new();
-        for (ds, spicepod_ds) in self.datasets_iter(app).zip(&app.datasets) {
-            match ds {
+        self.datasets_iter(app)
+            .zip(&app.datasets)
+            .filter_map(|(ds, spicepod_ds)| match ds {
                 Ok(ds) => {
                     warn_about_acceleration_block(
                         AcceleratedComponent::Dataset,
@@ -720,18 +697,17 @@ impl Runtime {
                         spicepod_ds.acceleration.as_ref(),
                         log_errors,
                     );
-                    valid.push(Arc::new(ds));
+                    Some(Arc::new(ds))
                 }
                 Err(e) => {
                     if log_errors.0 {
                         metrics::datasets::LOAD_ERROR.add(1, &[]);
                         tracing::error!(dataset = &spicepod_ds.name, "{e}");
                     }
-                    invalid.insert(spicepod_ds.name.clone(), e.to_string());
+                    None
                 }
-            }
-        }
-        (valid, invalid)
+            })
+            .collect()
     }
 
     /// Resolve the accelerated dataset named `table_ref` and, if a write carrying new
@@ -1132,31 +1108,17 @@ impl Runtime {
     /// an engine writes together with it then stop waiting for it. A load of
     /// the definition a rejected one replaces that is still running goes on, as
     /// it may yet register a table that keeps serving; the rejected definition
-    /// holds back no OpenTelemetry export meanwhile ([`Self::rejects`]). `invalid` is the
-    /// error that rejected each, by its spicepod name ([`Self::validate_datasets`]).
-    async fn refuse_invalid_datasets(
-        &self,
-        app: &App,
-        valid: &[Arc<Dataset>],
-        mut invalid: HashMap<String, String>,
-    ) {
+    /// holds back no OpenTelemetry export meanwhile ([`Self::refuses`]).
+    async fn refuse_invalid_datasets(&self, app: &App, valid: &[Arc<Dataset>]) {
         let opening: HashSet<&TableReference> = valid.iter().map(|ds| &ds.name).collect();
-        let mut rejected = HashMap::new();
+        let mut rejected = HashSet::new();
         for spicepod_ds in &app.datasets {
-            let parsed = Dataset::parse_table_reference(&spicepod_ds.name);
-            if parsed.as_ref().is_ok_and(|name| opening.contains(name)) {
+            let name = Dataset::parse_table_reference(&spicepod_ds.name).ok();
+            if name.as_ref().is_some_and(|name| opening.contains(name)) {
                 continue;
             }
             // Its definition does not load until it changes.
-            let cause = invalid.remove(&spicepod_ds.name).unwrap_or_else(|| match &parsed {
-                Err(err) => err.to_string(),
-                Ok(_) => format!(
-                    "Dataset '{}' has a definition that did not build; the error is logged where the Spicepod was applied.",
-                    spicepod_ds.name
-                ),
-            });
-            rejected.insert(spicepod_ds.name.clone(), cause);
-            let name = parsed.ok();
+            rejected.insert(spicepod_ds.name.clone());
             let Some(name) = name else {
                 continue;
             };
@@ -3202,12 +3164,10 @@ impl Runtime {
         current_app: &Arc<App>,
         new_app: &Arc<App>,
     ) -> HashSet<ResolvedTableReference> {
-        let (valid_datasets, invalid_datasets) =
-            Arc::clone(&self).validate_datasets(new_app, LogErrors(true));
+        let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
         let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
-        self.refuse_invalid_datasets(new_app, &valid_datasets, invalid_datasets)
-            .await;
+        self.refuse_invalid_datasets(new_app, &valid_datasets).await;
 
         // Only the datasets this diff loads or updates are initialized: `mode: file_create`
         // deletes the acceleration state on init, and an unchanged dataset keeps serving from
@@ -4257,7 +4217,7 @@ fn refuse_permanently(
         ds_name,
         status::ComponentStatus::error_with_message(err.to_string()),
     );
-    ds.runtime.dataset_loads.refuse(ds_name, err.to_string());
+    ds.runtime.dataset_loads.refuse(ds_name);
     metrics::datasets::LOAD_ERROR.add(1, &[]);
     error_spaced!(
         spaced_tracer,

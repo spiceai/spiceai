@@ -33,7 +33,7 @@ description: >
   so the invalid definition holds back no export. An export that no dataset
   can store names the first dataset of its signal that cannot store it: one
   without write access, with the fix, or one whose configuration cannot load,
-  with the error that refused it.
+  whose error Spice logs.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -436,7 +436,7 @@ steps:
     expect: { rows: [['6']] }
   # The datasets the edits added do not set `access: read_write`, and the
   # refused edit cannot load, so no dataset stores logs. The export is told
-  # the first of them, the refused edit, and the error that refused it.
+  # the first of them, the refused edit, whose error is logged above.
   - http:
       path: /v1/logs
       method: POST
@@ -445,7 +445,7 @@ steps:
     expect:
       status: 501
       json:
-        - { pointer: /message, matches: "^The OpenTelemetry logs dataset 'otel_spans' cannot load until its configuration changes, so this export was not stored\\. Cause: `columns:` keeps only the columns it lists, so 'span_name' must be one of " }
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'otel_spans' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
   - query: SELECT count(*) FROM otel_spans WHERE span_name IS NULL
     expect: { rows: [['0']] }
   # An edit the connector refuses for a reason the columns do not show (a
@@ -644,8 +644,9 @@ steps:
         - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_read_only' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s
   # The only logs dataset sets `time_column: timestamp` without
-  # `time_format: timestamptz`, so the acceleration refuses it. A logs export
-  # is refused as permanent, and told the error that refused the dataset.
+  # `time_format: timestamptz`, so the acceleration refuses it, and Spice logs
+  # why. A logs export is refused as permanent, and told which dataset to fix
+  # and where its error is.
   - edit-spicepod:
       spicepod:
         datasets:
@@ -653,6 +654,8 @@ steps:
           - { from: 'otlp:logs', name: logs_no_format, access: read_write, time_column: timestamp, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
   - assert-status: { dataset: logs_no_format, status: Error }
     eventually: 30s
+  - assert-log:
+      contains: ["Failed to setup the dataset logs_no_format \\(otlp\\)\\. `time_column` 'timestamp' in dataset 'logs_no_format' has data type 'Timestamp\\(ns, \"UTC\"\\)', but `time_format` is not set, so it defaults to 'timestamp'\\. Set `time_format` to `timestamptz`\\."]
   - http:
       path: /v1/logs
       method: POST
@@ -661,5 +664,5 @@ steps:
     expect:
       status: 501
       json:
-        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_no_format' cannot load until its configuration changes, so this export was not stored. Cause: Failed to setup the dataset logs_no_format (otlp). `time_column` 'timestamp' in dataset 'logs_no_format' has data type 'Timestamp(ns, \"UTC\")', but `time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`. See: https://spiceai.org/docs/reference/spicepod/datasets#time_format" }
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_no_format' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s

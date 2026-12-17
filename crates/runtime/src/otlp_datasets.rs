@@ -604,14 +604,17 @@ pub fn read_only_store_message(signal: OtlpSignal, dataset: &str) -> String {
 }
 
 /// What an export is told when a dataset of its signal is configured but none can store it,
-/// and `dataset` cannot load until its configuration changes. `cause` is the error that
-/// refused the configuration, which names its fix. The dataset's status is not pointed to: an
-/// edit that is refused leaves the table it replaced serving, and that table's status.
-/// `UNIMPLEMENTED`, as in [`no_store_message`].
+/// and `dataset` cannot load until its configuration changes. `UNIMPLEMENTED`, as in
+/// [`no_store_message`].
+///
+/// It points to the error Spice logged for the dataset, which every refusal of a
+/// configuration and every rejected definition is, and quotes none: that error can hold the
+/// Spicepod's raw values, which an exporter does not need. Nor does it point to the dataset's
+/// status, which a refused edit leaves as the table it replaced sets it.
 #[must_use]
-pub fn refused_store_message(signal: OtlpSignal, dataset: &str, cause: &str) -> String {
+pub fn refused_store_message(signal: OtlpSignal, dataset: &str) -> String {
     format!(
-        "The OpenTelemetry {} dataset '{dataset}' cannot load until its configuration changes, so this export was not stored. Cause: {cause}",
+        "The OpenTelemetry {} dataset '{dataset}' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: {OTLP_DOCS}",
         signal.name()
     )
 }
@@ -622,8 +625,8 @@ pub fn refused_store_message(signal: OtlpSignal, dataset: &str, cause: &str) -> 
 pub(crate) enum BlockedStore {
     /// The dataset, which does not set `access: read_write`.
     ReadOnly(String),
-    /// The dataset, whose configuration cannot load, and the error that refused it.
-    Configuration { dataset: String, cause: String },
+    /// The dataset, whose configuration cannot load.
+    Configuration(String),
 }
 
 impl BlockedStore {
@@ -631,7 +634,7 @@ impl BlockedStore {
     pub(crate) fn message(&self, signal: OtlpSignal) -> String {
         match self {
             Self::ReadOnly(dataset) => read_only_store_message(signal, dataset),
-            Self::Configuration { dataset, cause } => refused_store_message(signal, dataset, cause),
+            Self::Configuration(dataset) => refused_store_message(signal, dataset),
         }
     }
 }
@@ -959,7 +962,7 @@ impl StoreTarget {
 /// A dataset whose configuration was refused, by its connector ([`otlp_store_columns`], and
 /// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) or by
 /// the runtime (rejected before any load, [`Runtime::rejects`], or refused by a load that is
-/// no longer running, [`Runtime::load_refusal`]), never loads until the spicepod changes, and
+/// no longer running, [`Runtime::load_refused`]), never loads until the spicepod changes, and
 /// its error explains why, so it is not waited for: that would hold back every export of its
 /// signal ([`readiness`]). The exception is a rejected definition whose predecessor's load
 /// still runs and may register a table that stores the signal
@@ -1003,15 +1006,11 @@ pub(crate) async fn store_targets(
     datasets.sort_by_key(|(_, rejected)| *rejected);
     for (dataset, rejected) in datasets {
         let names_signal = dataset_signal(dataset) == Some(signal);
-        let refused = |cause: String| BlockedStore::Configuration {
-            dataset: dataset.name.clone(),
-            cause,
-        };
+        let refused = || BlockedStore::Configuration(dataset.name.clone());
         // A name no dataset can take never named a loaded table, whichever table it resolves to.
-        if let Err(err) = crate::component::dataset::Dataset::parse_table_reference(&dataset.name)
-        {
-            if names_signal && blocked.is_none() {
-                blocked = Some(refused(err.to_string()));
+        if crate::component::dataset::Dataset::parse_table_reference(&dataset.name).is_err() {
+            if names_signal {
+                blocked.get_or_insert_with(refused);
             }
             continue;
         }
@@ -1038,11 +1037,8 @@ pub(crate) async fn store_targets(
             if predecessor_loads {
                 tables.insert(resolved);
                 targets.push(StoreTarget::waiting(signal, table));
-            } else if names_signal
-                && blocked.is_none()
-                && let Some(cause) = runtime.rejection(&dataset.name)
-            {
-                blocked = Some(refused(cause));
+            } else if names_signal {
+                blocked.get_or_insert_with(refused);
             }
             continue;
         }
@@ -1054,9 +1050,8 @@ pub(crate) async fn store_targets(
         // Only `from: otlp:<signal>` keeps the columns `columns:` lists. A `sink` dataset with
         // the deprecated `otlp_metrics: all` takes every column, as it did before `columns:`
         // selected any.
-        // The error the connector refuses the dataset with, if it does.
-        let connector_refusal = match StoreAcceleration::of_spicepod(dataset) {
-            Err(err) => Some(err.to_string()),
+        let loads = match StoreAcceleration::of_spicepod(dataset) {
+            Err(_) => false,
             Ok(acceleration) if otlp => otlp_store_columns(
                 signal,
                 acceleration.as_ref(),
@@ -1064,17 +1059,16 @@ pub(crate) async fn store_targets(
                 embedded_column(&dataset.columns, &dataset.embeddings),
                 time_column,
             )
-            .err(),
+            .is_ok(),
             Ok(acceleration) => legacy_metrics_store_error(
                 param_is_set(dataset, RETIRED_LOGS_PARAM),
                 acceleration.as_ref(),
                 time_column,
-            ),
+            )
+            .is_none(),
         };
-        if let Some(cause) = connector_refusal {
-            if blocked.is_none() {
-                blocked = Some(refused(cause));
-            }
+        if !loads {
+            blocked.get_or_insert_with(refused);
             continue;
         }
         if !runtime_component::access::AccessMode::from(dataset.access.clone()).allows_write() {
@@ -1082,10 +1076,8 @@ pub(crate) async fn store_targets(
             blocked.get_or_insert_with(|| BlockedStore::ReadOnly(dataset.name.clone()));
             continue;
         }
-        if let Some(cause) = runtime.load_refusal(&dataset.name) {
-            if blocked.is_none() {
-                blocked = Some(refused(cause));
-            }
+        if runtime.load_refused(&dataset.name) {
+            blocked.get_or_insert_with(refused);
             continue;
         }
         // No table that stores the signal serves it yet: it is loading, or a table its
@@ -1878,12 +1870,8 @@ mod tests {
             "The OpenTelemetry logs dataset 'app_logs' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         assert_eq!(
-            BlockedStore::Configuration {
-                dataset: "spans".to_string(),
-                cause: missing_column_message("timestamp"),
-            }
-            .message(OtlpSignal::Traces),
-            "The OpenTelemetry traces dataset 'spans' cannot load until its configuration changes, so this export was not stored. Cause: `columns:` keeps only the columns it lists, so it must include 'timestamp'. See: https://spiceai.org/docs/components/data-connectors/otlp"
+            BlockedStore::Configuration("spans".to_string()).message(OtlpSignal::Traces),
+            "The OpenTelemetry traces dataset 'spans' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         // The metrics wording is the released one.
         assert_eq!(
