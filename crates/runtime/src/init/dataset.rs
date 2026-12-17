@@ -821,7 +821,8 @@ impl Runtime {
             error_spaced!(
                 spaced_tracer,
                 key = refusal_log_key(ds_name, &err.to_string()),
-                "Error initializing dataset {ds_name}. {err}"
+                "Error initializing dataset {}. {err}",
+                ds_name.to_quoted_string()
             );
             return PermanentDatasetFailureSnafu {
                 dataset: ds_name.clone(),
@@ -4198,9 +4199,11 @@ fn load_failure_log_key(dataset: &TableReference) -> String {
 /// cause is reported: the answer to an OpenTelemetry export the dataset cannot
 /// store points there. So only the same refusal of the same dataset, already
 /// logged within the interval, holds the line back: not another dataset with
-/// the same table name, nor a retriable failure of this one.
+/// the same table name, nor a retriable failure of this one. The dataset is
+/// named as SQL quotes it, as its line names it, since `app.events` and
+/// `"app.events"` are two datasets that display alike.
 fn refusal_log_key(dataset: &TableReference, refusal: &str) -> String {
-    format!("refused: {dataset}: {refusal}")
+    format!("refused: {}: {refusal}", dataset.to_quoted_string())
 }
 
 /// Whether `err`, ending a dataset's load retries, means the dataset will not
@@ -4242,7 +4245,8 @@ fn refuse_permanently(
     error_spaced!(
         spaced_tracer,
         key = refusal_log_key(ds_name, &err.to_string()),
-        "Refusing to load dataset {ds_name}. {err}"
+        "Refusing to load dataset {}. {err}",
+        ds_name.to_quoted_string()
     );
 
     PermanentDatasetFailureSnafu {
@@ -6520,8 +6524,14 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     let runtime = Arc::new(crate::Runtime::builder().build().await);
                     // `write_mode: write_back` without `refresh_mode: changes` is
                     // refused before the load starts, for two datasets that share
-                    // a table name, and the first is refused again.
-                    for name in ["app.refused", "audit.refused", "app.refused"] {
+                    // a table name, then for the first again, and for a dataset
+                    // whose quoted name displays as the first's.
+                    for name in [
+                        "app.refused",
+                        "audit.refused",
+                        "app.refused",
+                        "\"app.refused\"",
+                    ] {
                         let ds = accelerated_schema_only_dataset(&runtime, name, |dataset| {
                             if let Some(acceleration) = dataset.acceleration.as_mut() {
                                 acceleration.write_mode =
@@ -6564,9 +6574,10 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             [
                 count("Refusing to load dataset app.refused. "),
                 count("Refusing to load dataset audit.refused. "),
+                count("Refusing to load dataset \"app.refused\". "),
                 count("not_in_the_source_schema"),
             ],
-            [1, 1, 1],
+            [1, 1, 1, 1],
             "each refused configuration must log its refusal, once per interval: {lines:#?}"
         );
     }

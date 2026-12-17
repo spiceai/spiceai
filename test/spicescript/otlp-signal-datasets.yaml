@@ -33,7 +33,7 @@ description: >
   so the invalid definition holds back no export. An export that no dataset
   can store names the first dataset of its signal that cannot store it: one
   without write access, with the fix, or one whose configuration cannot load,
-  whose error Spice logs, even for two datasets with the same table name.
+  whose error Spice logs, even for datasets whose names display alike.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -666,13 +666,15 @@ steps:
       json:
         - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_no_format' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s
-  # Two datasets in different schemas share the table name `events`, and
-  # neither can load. Each export names its dataset, and the log has each
+  # Two datasets in different schemas share the table name `events`, a third
+  # is named `"app.events"`, which displays as the first, and none can load.
+  # Each export names the first dataset of its signal, and the log has each
   # dataset's error, which the answer points to.
   - edit-spicepod:
       spicepod:
         datasets:
           - { from: 'otlp:traces', name: app.events, access: read_write, columns: [{ name: span_name }], acceleration: { enabled: true, engine: cayenne } }
+          - { from: 'otlp:traces', name: '"app.events"', access: read_write, columns: [{ name: span_name }], acceleration: { enabled: true, engine: cayenne } }
           - { from: 'otlp:logs', name: audit.events, access: read_write, time_column: timestamp, time_format: timestamptz, columns: [{ name: body }], acceleration: { enabled: true, engine: cayenne } }
   - http:
       path: /v1/traces
@@ -698,3 +700,4 @@ steps:
       count:
         "Error initializing dataset app\\.events\\. .*`columns:` keeps only the columns it lists, so it must include 'timestamp'\\.": 1
         "Error initializing dataset audit\\.events\\. .*`columns:` keeps only the columns it lists, so it must include 'timestamp'\\.": 1
+        "Error initializing dataset \"app\\.events\"\\. .*`columns:` keeps only the columns it lists, so it must include 'timestamp'\\.": 1
