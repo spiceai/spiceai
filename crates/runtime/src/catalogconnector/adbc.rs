@@ -50,7 +50,7 @@ use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
 use futures::stream::{self, StreamExt};
 use runtime_datafusion::dialect::new_duckdb_dialect;
 use runtime_datafusion::function_support::{
-    deny_spice_functions_for_duckdb_table_providers, expression_support_for_engine,
+    deny_spice_functions_for_duckdb_table_providers, expression_support_for_adbc_driver,
 };
 use runtime_udfs_api::deny_spice_functions_for_table_providers;
 use snafu::prelude::*;
@@ -281,9 +281,10 @@ where
     let function_support = if driver_name == DUCKDB_DRIVER {
         deny_spice_functions_for_duckdb_table_providers()
     } else {
-        // Keep casts the engine evaluates differently from DataFusion local (#14482).
+        // Keep casts the engine evaluates differently from DataFusion local (#14482),
+        // and volatile calls `MySQL` would draw once per reference.
         let support = deny_spice_functions_for_table_providers();
-        match expression_support_for_engine(driver_name) {
+        match expression_support_for_adbc_driver(driver_name) {
             Some(gate) => runtime_udfs_api::and_expression_support(support, gate),
             None => support,
         }
