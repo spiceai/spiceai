@@ -7937,3 +7937,688 @@ async fn a_replica_stages_rows_and_the_writer_commits_them() {
         "the replica reads its batches once the writer commits them"
     );
 }
+
+/// Which request of a round's commit a test holds at the store: the upload of
+/// the record's own object, or the write of the log's head that names it.
+#[derive(Clone, Copy, Debug)]
+enum HeldAt {
+    RecordUpload,
+    HeadWrite,
+}
+
+/// A table that keeps small appends inline, whose log puts every record of
+/// more than 256 bytes in an object of its own, as a record that carries a
+/// batch's rows is, in a store whose requests a test holds and fails.
+struct StalledStore {
+    faults: Arc<object_store_sim::fault::FaultStore>,
+    fixture: Fixture,
+    ctx: SessionContext,
+}
+
+impl StalledStore {
+    async fn new(name: &'static str, config: VortexConfig) -> Self {
+        let ctx = SessionContext::new();
+        let faults = Arc::new(object_store_sim::fault::FaultStore::new(
+            Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+        ));
+        let fixture = Fixture::keeping_rows_inline_with(
+            name,
+            &ctx,
+            config,
+            Arc::clone(&faults) as Arc<dyn ObjectStore>,
+            NativeCatalogConfig {
+                log: object_store_occ::headlog::HeadLogConfig {
+                    spill_above_bytes: 256,
+                    ..object_store_occ::headlog::HeadLogConfig::default()
+                },
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await;
+        Self {
+            faults,
+            fixture,
+            ctx,
+        }
+    }
+
+    fn provider(&self) -> &CayenneTableProvider {
+        &self.fixture.provider
+    }
+
+    /// The operation `at` is, and whether a path is the one it writes.
+    fn request(at: HeldAt) -> (object_store_sim::Op, fn(&ObjectStorePath) -> bool) {
+        match at {
+            HeldAt::RecordUpload => (object_store_sim::Op::Create, |path| {
+                path.as_ref().contains("/records/")
+            }),
+            HeldAt::HeadWrite => (object_store_sim::Op::Cas, |path| {
+                path.as_ref().contains("/datasets/") && path.as_ref().ends_with("/head")
+            }),
+        }
+    }
+
+    /// Commit the batch encoded in `sent` from a task of its own, and return
+    /// once the store holds its commit at `at`.
+    async fn commit_held_at(&self, at: HeldAt, sent: &[u8]) -> HeldCommit {
+        let (op, is_it) = Self::request(at);
+        let last = self.faults.held_ids().into_iter().max();
+        self.faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Hold);
+        let answer = tokio::spawn({
+            let provider = self.provider().clone_for_write();
+            let sent = sent.to_vec();
+            async move { commit_encoded(&provider, &sent).await }
+        });
+        let request = soon("the store holds the commit", self.faults.wait_held(last)).await;
+        HeldCommit { request, answer }
+    }
+
+    /// Let `held` go on, and return its answer.
+    async fn release(&self, held: HeldCommit) -> Result<StagedCommit> {
+        self.faults
+            .deliver(held.request)
+            .await
+            .expect("the held request lands");
+        self.faults
+            .respond(held.request)
+            .expect("answer the held request");
+        soon("the released commit answers", held.answer)
+            .await
+            .expect("the commit's task")
+    }
+
+    /// The table's rows and its `count(*)`, as queries read them, each
+    /// without waiting for a held commit: from what the table keeps in
+    /// memory, then again with that read back in from its catalog.
+    async fn expect_rows(&self, ids: &[i64], when: &str) {
+        let expected = rows_of(ids.iter().copied());
+        for rebuilt in [false, true] {
+            if rebuilt {
+                self.provider().rebuild_scan_inputs_on_next_read();
+            }
+            let read = soon(
+                &format!("a query {when} answers (rebuilt: {rebuilt})"),
+                collect_id_value_pairs(&self.ctx, self.provider(), self.fixture.name),
+            )
+            .await;
+            assert_eq!(read, expected, "the rows {when} (rebuilt: {rebuilt})");
+            let count = soon(
+                &format!("a count {when} answers (rebuilt: {rebuilt})"),
+                self.count_star(),
+            )
+            .await;
+            assert_eq!(
+                count,
+                i64::try_from(expected.len()).expect("row count"),
+                "count(*) {when} (rebuilt: {rebuilt})"
+            );
+        }
+    }
+
+    /// `count(*)` as a query plans it: from the table's statistics while they
+    /// are exact.
+    async fn count_star(&self) -> i64 {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(self.provider().clone_for_write()))
+            .expect("register");
+        let counted = ctx
+            .sql("SELECT count(*) FROM t")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("count");
+        counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("an Int64 column")
+            .value(0)
+    }
+
+    /// The rows a restarted process reads.
+    async fn expect_rows_after_restart(&self, ids: &[i64]) {
+        let ctx = SessionContext::new();
+        let restarted = self.fixture.reopen(&ctx).await;
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &restarted, self.fixture.name).await,
+            rows_of(ids.iter().copied()),
+            "a restart reads the same rows"
+        );
+    }
+}
+
+/// A commit the store holds, and the task that waits for its answer.
+struct HeldCommit {
+    request: u64,
+    answer: tokio::task::JoinHandle<Result<StagedCommit>>,
+}
+
+/// `work`, which is expected not to wait for a held request.
+async fn soon<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), work)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for this: {what}"))
+}
+
+/// Queries that start while a round of batches carrying their rows commits
+/// answer from the rows committed before it, wherever the store holds the
+/// commit, and the round's rows appear once it commits, each once.
+async fn queries_answer_while_a_rows_commit_is_held(name: &'static str, at: HeldAt) {
+    let store = StalledStore::new(name, VortexConfig::default()).await;
+    let provider = store.provider();
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    store.expect_rows(&[1, 2], "before the held commit").await;
+    let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+
+    let held = store.commit_held_at(at, &a2).await;
+    store.expect_rows(&[1, 2], "while the commit is held").await;
+    assert!(
+        !held.answer.is_finished(),
+        "precondition: the commit is still held"
+    );
+    assert_eq!(
+        store.release(held).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+
+    let expected = [1, 2, 10, 11, 12];
+    store.expect_rows(&expected, "after the commit").await;
+    assert_eq!(
+        commit_encoded(provider, &a2).await.expect("resend a2"),
+        StagedCommit::AlreadyCommitted { position: 2 }
+    );
+    store.expect_rows(&expected, "after the resend").await;
+    store.expect_rows_after_restart(&expected).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_answer_while_the_head_write_of_a_rows_commit_is_held() {
+    queries_answer_while_a_rows_commit_is_held("staged_rows_held_head", HeldAt::HeadWrite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_answer_while_the_record_of_a_rows_commit_uploads() {
+    queries_answer_while_a_rows_commit_is_held("staged_rows_held_record", HeldAt::RecordUpload)
+        .await;
+}
+
+/// A round whose commit fails for good, after the store held it: queries
+/// answer from the rows committed before it all along, its rows never
+/// appear, and the batch sent again commits once.
+async fn a_held_rows_commit_that_fails_adds_no_rows(name: &'static str, at: HeldAt) {
+    let store = StalledStore::new(name, VortexConfig::default()).await;
+    let provider = store.provider();
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+
+    let held = store.commit_held_at(at, &a2).await;
+    // The held request and every retry of it fail: the commit and its two
+    // retries upload the record once each, and send its head three times.
+    let (op, is_it) = StalledStore::request(at);
+    let retries = match at {
+        HeldAt::RecordUpload => 2,
+        HeldAt::HeadWrite => 8,
+    };
+    let refused_before = store.faults.blocked().len();
+    for _ in 0..retries {
+        store
+            .faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Fail);
+    }
+    store.expect_rows(&[1, 2], "while the commit is held").await;
+    store
+        .faults
+        .drop_response(held.request)
+        .expect("fail the held request");
+    let error = soon("the failed commit answers", held.answer)
+        .await
+        .expect("the commit's task")
+        .expect_err("the store refused every attempt at the commit");
+    assert_eq!(
+        store.faults.blocked().len() - refused_before,
+        retries,
+        "precondition: every retry was refused, got: {error}"
+    );
+    store
+        .expect_rows(&[1, 2], &format!("after the commit failed ({error})"))
+        .await;
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)],
+        "the failed batch's position did not move"
+    );
+
+    assert_eq!(
+        commit_encoded(provider, &a2).await.expect("resend a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    let expected = [1, 2, 10, 11, 12];
+    store.expect_rows(&expected, "after the resend").await;
+    store.expect_rows_after_restart(&expected).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rows_commit_whose_head_write_fails_adds_no_rows() {
+    a_held_rows_commit_that_fails_adds_no_rows("staged_rows_failed_head", HeldAt::HeadWrite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rows_commit_whose_record_upload_fails_adds_no_rows() {
+    a_held_rows_commit_that_fails_adds_no_rows("staged_rows_failed_record", HeldAt::RecordUpload)
+        .await;
+}
+
+/// Between the commit of a round and the step that publishes its rows, the
+/// catalog holds entries no query may see yet: the rows of a round's batches
+/// appear together, in one step, with the table's count and its maintained
+/// aggregates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_round_appear_together_once_it_publishes() {
+    let store = StalledStore::new("staged_rows_unpublished", VortexConfig::default()).await;
+    let provider = store.provider();
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let sent = [
+        rows_batch(provider, &[10, 11], "b", 1, Some(STAGED_AT))
+            .await
+            .encode(),
+        rows_batch(provider, &[20], "c", 1, Some(STAGED_AT))
+            .await
+            .encode(),
+    ];
+
+    let publications = provider.hold_publications().await;
+    let commits = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move { commit_together(&provider, &sent).await }
+    });
+    soon("the round commits while its publish is held", async {
+        while inline_entries(provider).await.len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    store
+        .expect_rows(&[1, 2], "between the commit and its publish")
+        .await;
+    assert!(
+        !commits.is_finished(),
+        "no batch is answered as committed before its rows are visible"
+    );
+    drop(publications);
+    let answers = soon("the round publishes", commits)
+        .await
+        .expect("the commits' task");
+    assert_eq!(
+        answers
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .expect("both batches commit"),
+        vec![
+            StagedCommit::Committed { rows: 2 },
+            StagedCommit::Committed { rows: 1 }
+        ]
+    );
+    let expected = [1, 2, 10, 11, 20];
+    store.expect_rows(&expected, "after the publish").await;
+    store.expect_rows_after_restart(&expected).await;
+}
+
+/// The maintained aggregates serve the committed rows while a round's commit
+/// is held, and its rows once it commits, each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_maintained_aggregates_serve_committed_rows_while_a_rows_commit_is_held() {
+    let ctx = SessionContext::new();
+    let faults = Arc::new(object_store_sim::fault::FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+    ));
+    let fixture = Fixture::build(
+        "staged_rows_held_aggregates",
+        &ctx,
+        VortexConfig {
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+        Vec::new(),
+        vec![id_count_sum_spec()],
+    )
+    .await;
+    let store = StalledStore {
+        faults,
+        fixture,
+        ctx,
+    };
+    let provider = store.provider();
+    let aggregate = build_id_count_sum_aggregate_exec();
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("the aggregates start from the empty table");
+    let a1 = rows_batch(provider, &[10, 11], "a", 1, Some(STAGED_AT)).await;
+    provider.commit_staged_files(a1).await.expect("commit a1");
+    let before = vec![(10, 1, 100), (11, 1, 110)];
+    assert_eq!(
+        collect_id_count_sum(&poll_maintained_serve(provider, &aggregate).await),
+        before
+    );
+
+    let a2 = rows_batch(provider, &[10, 12], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+    let held = store.commit_held_at(HeldAt::HeadWrite, &a2).await;
+    assert_eq!(
+        collect_id_count_sum(&poll_maintained_serve(provider, &aggregate).await),
+        before,
+        "the aggregates serve no row of the held commit"
+    );
+    store
+        .expect_rows(&[10, 11], "while the commit is held")
+        .await;
+    store.release(held).await.expect("commit a2");
+    let after = vec![(10, 2, 200), (11, 1, 110), (12, 1, 120)];
+    soon("the aggregates take in the second batch", async {
+        while collect_id_count_sum(&poll_maintained_serve(provider, &aggregate).await) != after {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// How a compaction meets a round whose commit the store holds.
+#[derive(Clone, Copy, Debug)]
+enum Racing {
+    /// A full compaction that starts while the commit is held.
+    FullCompaction,
+    /// A small-file pass that has read and encoded its files when the commit
+    /// begins, and commits its snapshot after.
+    SmallFilePass,
+}
+
+/// A compaction that meets a held commit waits for it without keeping any
+/// query waiting, then replaces the table's snapshot: every row is read once
+/// before, during and after, also after a restart.
+async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racing, at: HeldAt) {
+    let store = StalledStore::new(
+        name,
+        VortexConfig {
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 4,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let provider = store.provider();
+    // The writes' own maintenance leaves the four files to the pass under test.
+    let no_pass = provider.hold_compaction().await;
+    let mut ids: Vec<i64> = Vec::new();
+    for first in [100_i64, 200, 300, 400] {
+        let batch = store.fixture.stage(&[first, first + 1]).await;
+        assert!(
+            !batch.files.is_empty(),
+            "precondition: the batch is staged as files"
+        );
+        store.fixture.commit(batch).await;
+        ids.extend([first, first + 1]);
+    }
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    provider.commit_staged_files(a1).await.expect("commit a1");
+    ids.extend([1, 2]);
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    drop(no_pass);
+    let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+    let replaced = provider.get_current_snapshot_id();
+
+    let store = Arc::new(store);
+    let (held, compacted) = match racing {
+        Racing::FullCompaction => {
+            let held = store.commit_held_at(at, &a2).await;
+            let compaction = tokio::spawn({
+                let provider = store.provider().clone_for_write();
+                async move { provider.force_full_compaction().await }
+            });
+            (held, compaction)
+        }
+        Racing::SmallFilePass => {
+            let (send, begun) = tokio::sync::oneshot::channel();
+            let racer = Arc::clone(&store);
+            let sent = a2.clone();
+            *store.provider().test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    let _ = send.send(racer.commit_held_at(at, &sent).await);
+                })
+            }));
+            let compaction = tokio::spawn({
+                let provider = store.provider().clone_for_write();
+                async move { provider.compact_current_snapshot_small_files().await }
+            });
+            let held = soon("the pass reaches its commit", begun)
+                .await
+                .expect("the hook sends the held commit");
+            (held, compaction)
+        }
+    };
+    // The compaction runs up to where it waits for the held commit.
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        store
+            .expect_rows(&ids, "while a compaction waits for the held commit")
+            .await;
+    }
+    assert!(
+        !compacted.is_finished() && !held.answer.is_finished(),
+        "precondition: both the commit and the compaction are under way"
+    );
+    assert_eq!(
+        store.release(held).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    ids.extend([10, 11, 12]);
+    let replaced_it = soon("the compaction finishes", compacted)
+        .await
+        .expect("the compaction's task")
+        .expect("the compaction runs");
+    let provider = store.provider();
+    assert!(
+        replaced_it && provider.get_current_snapshot_id() != replaced,
+        "{racing:?}: the compaction replaced the snapshot after the commit"
+    );
+    store.expect_rows(&ids, "after the compaction").await;
+    assert_eq!(
+        commit_encoded(provider, &a2).await.expect("resend a2"),
+        StagedCommit::AlreadyCommitted { position: 2 }
+    );
+    store.expect_rows_after_restart(&ids).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_compaction_races_a_rows_commit_whose_head_write_is_held() {
+    a_compaction_races_a_held_rows_commit(
+        "staged_rows_full_compaction",
+        Racing::FullCompaction,
+        HeldAt::HeadWrite,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_races_a_rows_commit_whose_record_is_held() {
+    a_compaction_races_a_held_rows_commit(
+        "staged_rows_small_file_pass",
+        Racing::SmallFilePass,
+        HeldAt::RecordUpload,
+    )
+    .await;
+}
+
+/// A delete that starts while a rows commit is outstanding waits for it,
+/// keeping no query waiting, then runs against what it committed: it deletes
+/// the matching rows of the commit as well as those committed before it, here
+/// every row of a data file among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_starts_during_a_held_rows_commit_runs_after_it() {
+    let store = StalledStore::new("staged_rows_delete_race", VortexConfig::default()).await;
+    let provider = store.provider();
+    let file = store.fixture.stage(&[100, 101]).await;
+    assert!(
+        !file.files.is_empty(),
+        "precondition: the batch is staged as files"
+    );
+    store.fixture.commit(file).await;
+    let a1 = rows_batch(provider, &[1, 102], "a", 1, Some(STAGED_AT)).await;
+    provider.commit_staged_files(a1).await.expect("commit a1");
+    let a2 = rows_batch(provider, &[2, 103], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+
+    let held = store.commit_held_at(HeldAt::HeadWrite, &a2).await;
+    let delete = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .delete_from(&ctx.state(), vec![col("id").gt_eq(lit_i64(100))])
+                .await
+                .expect("plan the delete");
+            let deleted = collect(plan, ctx.task_ctx())
+                .await
+                .expect("execute the delete");
+            deleted[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a count of deleted rows")
+                .value(0)
+        }
+    });
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        store
+            .expect_rows(&[1, 100, 101, 102], "while a delete waits for the commit")
+            .await;
+    }
+    assert!(
+        !delete.is_finished() && !held.answer.is_finished(),
+        "precondition: both the commit and the delete are under way"
+    );
+    assert_eq!(
+        store.release(held).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let deleted = soon("the delete finishes", delete)
+        .await
+        .expect("the delete's task");
+    assert_eq!(
+        deleted, 4,
+        "the delete removed the file's two rows and one inline row of each batch"
+    );
+    store.expect_rows(&[1, 2], "after the delete").await;
+    assert_eq!(
+        commit_encoded(provider, &a2).await.expect("resend a2"),
+        StagedCommit::AlreadyCommitted { position: 2 }
+    );
+    store.expect_rows_after_restart(&[1, 2]).await;
+}
+
+/// An inline flush that has encoded its file when a round's commit begins
+/// waits for the held commit without keeping any query waiting, then moves
+/// the entries it read to the file. The round's entry, committed meanwhile,
+/// stays inline, and every row is read once throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_flush_races_a_held_rows_commit() {
+    let store = Arc::new(
+        StalledStore::new(
+            "staged_rows_flush_race",
+            VortexConfig {
+                inline_flush_max_rows: 1_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await,
+    );
+    let provider = store.provider();
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    let a1_entry = entry_id(&a1);
+    provider.commit_staged_files(a1).await.expect("commit a1");
+    let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT)).await;
+    let a2_entry = entry_id(&a2);
+    let a2 = a2.encode();
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+
+    let mut encoding = provider.hold_inline_flush_encode().await;
+    let flush = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move {
+            let guard = provider.write_lock_arc().lock_owned().await;
+            let permit = provider.admit_write().expect("admit the flush");
+            permit
+                .within(provider.flush_inline_corpus(InlineFlushLocking::Owned(guard)))
+                .await
+        }
+    });
+    soon(
+        "the flush captures the inline entries",
+        encoding.wait_until_encoding(),
+    )
+    .await
+    .expect("the table is open");
+    let held = store.commit_held_at(HeldAt::HeadWrite, &a2).await;
+    drop(encoding);
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        store
+            .expect_rows(&[1, 2], "while a flush waits for the held commit")
+            .await;
+    }
+    assert!(
+        !flush.is_finished() && !held.answer.is_finished(),
+        "precondition: both the commit and the flush are under way"
+    );
+    assert_eq!(
+        store.release(held).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    let flushed = soon("the flush finishes", flush)
+        .await
+        .expect("the flush's task")
+        .expect("the flush runs");
+    assert_eq!(flushed.rows, 2, "the flush wrote the rows it captured");
+    let inline: Vec<String> = inline_entries(provider).await.into_keys().collect();
+    assert_eq!(
+        inline,
+        vec![a2_entry],
+        "the flush removed the entry it wrote ({a1_entry}) and no other"
+    );
+    let expected = [1, 2, 10, 11, 12];
+    store.expect_rows(&expected, "after the flush").await;
+    store.expect_rows_after_restart(&expected).await;
+}
