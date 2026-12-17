@@ -13830,7 +13830,7 @@
               "string",
               "null"
             ],
-            "description": "An SQL filter predicate to apply. Format: 'WHERE `where_cond`'."
+            "description": "A SQL predicate, without the `WHERE` keyword, that returned rows must match (e.g. `author = 'ann'`)."
           }
         }
       },
