@@ -1,0 +1,61 @@
+name: search-while-source-down
+duration: 105s
+description: >
+  A dataset with full-text and embedding search columns and a Cayenne file
+  acceleration already on disk is served from it when the runtime restarts
+  while its PostgreSQL source is down: `SELECT`, `text_search` and
+  `vector_search` answer what they answered before the restart. (The dataset
+  waits for its source instead, so no query reaches it until the source is
+  back.)
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-while-source-down
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings: [{ from: potion, row_id: [id] }]
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: { file: ../../seed/search-postgres.sql }
+  - start: { ready-timeout: 300s }
+  - query: SELECT id, body FROM docs
+    id: rows
+  - query: SELECT id FROM text_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 20
+    oracle-sql: SELECT id FROM docs WHERE fox > 0 AND body IS NOT NULL ORDER BY fox DESC, id LIMIT 20
+    id: text
+  - query: SELECT id FROM vector_search(docs, 'fox fox fox') ORDER BY _score DESC, id LIMIT 10
+    expect: {}
+    id: vector
+
+  # Restart with the source down.
+  - stop: {}
+  - stop-source: src
+  - start: { ready: false }
+  # Not vacuous: plain SQL is served from the acceleration.
+  - query: SELECT id, body FROM docs
+    expect: { same-as: rows }
+    eventually: 30s
+  - query: SELECT id FROM text_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 20
+    expect: { same-as: text }
+    eventually: 30s
+  - query: SELECT id FROM vector_search(docs, 'fox fox fox') ORDER BY _score DESC, id LIMIT 10
+    expect: { same-as: vector }
+    eventually: 30s
+  - start-source: src

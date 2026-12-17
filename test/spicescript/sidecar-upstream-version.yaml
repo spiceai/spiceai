@@ -1,0 +1,167 @@
+# A sidecar in front of an upstream on an older release. The sidecar always
+# runs the build under test; the upstream starts on the release `from:` names
+# and moves to the build under test at `upgrade`.
+#
+# The sidecar sends each SQL operator (`=`, `>`, `IS NULL`, ...) as a
+# `spice.operator.*` Substrait function, which an older upstream does not
+# know, so it refuses every plan with an operator in it and the sidecar
+# reports the actionable error; a plan without one (a scan, an aggregate, a
+# sort) it answers. Before it sends a lookup as a parameterized plan, the
+# sidecar asks the upstream (Flight `GetSqlInfo`) whether it takes one; an
+# older upstream does not, so the plan goes with its values inlined. That
+# finding stands for 10 minutes, so after the upgrade lookups stay inlined
+# until the sidecar is restarted and asks again.
+name: sidecar-upstream-version
+duration: 13s
+description: >
+  With the upstream on an older release, a sidecar on the build under test
+  answers aggregates, group-bys and top-k queries without an operator as
+  PostgreSQL does, and refuses a lookup, a filter or a join with the error
+  that names the dataset and says to upgrade the upstream or run with `--role
+  server`, sending lookups as inlined Substrait plans, never parameterized
+  ones. Once the upstream is upgraded, every query answers as PostgreSQL
+  does; lookups stay inlined until the sidecar is restarted, and then arrive
+  as parameterized plans.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  from: [2.3.x, 2.4.x]
+from: '${matrix.from}'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-upstream-version-upstream
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.customers', name: customers, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-upstream-version-app
+    # Every query reaches the upstream.
+    runtime:
+      caching: { sql_results: { enabled: false } }
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:customers
+        name: customers
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: customers
+        rows: 300
+        seed: 11
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: name, text: [4, 16] }
+          - { name: region, choice: [north, south, east, west], nulls: 0.1 }
+          - { name: tier, int: [1, 3], nulls: 0.2 }
+  - generate:
+      src:
+        table: orders
+        rows: 5000
+        seed: 12
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 320], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+          - { name: placed, date: ['2024-01-01', '2024-12-31'] }
+  - start: {}
+  - explain: SELECT status, count(*) AS n FROM orders GROUP BY status
+    contains: SubstraitExec
+
+  # The older upstream answers plans without an operator.
+  - query: SELECT count(*) AS n, count(customer_id) AS with_customer, sum(amount) AS total, min(placed) AS first_placed, max(placed) AS last_placed FROM orders
+  - query: SELECT status, count(*) AS n, sum(amount) AS total, max(amount) AS largest FROM orders GROUP BY status
+  - query: SELECT region, count(*) AS n FROM customers GROUP BY region
+  - query: SELECT id, amount FROM orders ORDER BY amount DESC, id ASC LIMIT 10
+  - query: SELECT id, region FROM customers ORDER BY region ASC NULLS FIRST, id DESC LIMIT 8
+
+  # It refuses one with an operator, and the sidecar says what to do. A
+  # lookup goes with its values inlined, never parameterized.
+  - mark-metrics: old
+    on: upstream
+  - query: SELECT id, status FROM orders WHERE id = 17
+    expect-error: "The upstream Spice runtime for dataset 'orders' does not support the required Substrait plan: "
+  - query: SELECT id, status FROM orders WHERE id = 4242
+    expect-error: "The upstream Spice runtime for dataset 'orders' does not support the required Substrait plan: "
+  - query: SELECT count(*) AS n FROM customers WHERE tier IS NULL
+    expect-error: "The upstream Spice runtime for dataset 'customers' does not support the required Substrait plan: "
+  - query: SELECT c.region, count(*) AS n FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region
+    expect-error: "The upstream Spice runtime for dataset 'customers, orders' does not support the required Substrait plan: "
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get, command: statement_substrait_plan }
+      increased-by: 4
+      since: old
+      timeout: 30s
+    on: upstream
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get, command: statement_substrait_plan_parameterized }
+      increased-at-most: 0
+      since: old
+    on: upstream
+
+  # Over HTTP the whole message reads as written.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT id, status FROM orders WHERE id = 17' }
+    expect: { status: 400, body-contains: 'The upstream Spice runtime for dataset ''orders'' does not support the required Substrait plan: Operation is not implemented or not supported. Substrait feature not supported: Unsupported function name: "spice.operator.equal". Upgrade the upstream runtime, or restart this runtime with `--role server` to use SQL federation.' }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM customers WHERE tier IS NULL' }
+    expect: { status: 400, body-contains: 'The upstream Spice runtime for dataset ''customers'' does not support the required Substrait plan: Operation is not implemented or not supported. Substrait feature not supported: Unsupported function name: "spice.operator.is_null". Upgrade the upstream runtime, or restart this runtime with `--role server` to use SQL federation.' }
+
+  # The upstream moves to the build under test over the same source. The
+  # sidecar keeps running: every query answers, and lookups stay inlined.
+  - upgrade: {}
+  - corpus: corpus/sidecar.sql
+    eventually: 30s
+  - mark-metrics: upgraded
+    on: upstream
+  - query: SELECT id, status FROM orders WHERE id = 17
+  - query: SELECT id, status FROM orders WHERE id = 4242
+  - query: SELECT id, status FROM orders WHERE id IN (3, 30, 300) ORDER BY id
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get, command: statement_substrait_plan }
+      increased-by: 3
+      since: upgraded
+      timeout: 30s
+    on: upstream
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get, command: statement_substrait_plan_parameterized }
+      increased-at-most: 0
+      since: upgraded
+    on: upstream
+
+  # A restarted sidecar asks again, and sends lookups parameterized.
+  - restart: {}
+    on: sidecar
+  - mark-metrics: asked
+    on: upstream
+  - query: SELECT id, status FROM orders WHERE id = 17
+  - query: SELECT id, status FROM orders WHERE id = 4242
+  - query: SELECT id, status FROM orders WHERE id IN (3, 30, 300) ORDER BY id
+  - query: SELECT id, status FROM orders WHERE id IN (4, 40, 400) ORDER BY id
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get, command: statement_substrait_plan_parameterized }
+      increased-by: 4
+      since: asked
+      timeout: 30s
+    on: upstream
+  - corpus: corpus/sidecar.sql

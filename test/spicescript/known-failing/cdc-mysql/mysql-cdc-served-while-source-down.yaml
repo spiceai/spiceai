@@ -1,0 +1,83 @@
+name: mysql-cdc-served-while-source-down
+duration: 223s
+description: >
+  A MySQL dataset with a Cayenne file acceleration already on disk is served
+  from it when the runtime restarts while MySQL is down or frozen, as
+  PostgreSQL datasets are: queries answer the rows it had before the restart,
+  the runtime is ready within 30 s, and the log says it serves the existing
+  acceleration. The `full` instance is the control; the `changes` instance
+  reads the binlog. (Under `changes` the dataset fails at connector
+  initialization, is not registered, and the runtime is not ready until MySQL
+  returns.)
+
+sources:
+  src: { kind: mysql }
+
+variants:
+  changes: {}
+  full: { datasets: { '*': { acceleration: { refresh_mode: full } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-served-while-source-down
+  datasets:
+    - from: mysql:busy
+      name: busy
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:idle
+      name: idle
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src:
+        - CREATE TABLE busy (id INT PRIMARY KEY, v INT NOT NULL)
+        - INSERT INTO busy WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n, n % 7 FROM s
+        - CREATE TABLE idle (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)
+        - INSERT INTO idle VALUES (1, 'one'), (2, 'two'), (3, 'three')
+  - start: {}
+  - query: SELECT * FROM busy
+    id: busy-loaded
+    eventually: 60s
+  - query: SELECT * FROM idle
+    id: idle-loaded
+    eventually: 60s
+
+  # Restart with MySQL stopped.
+  - stop: {}
+  - stop-source: src
+  - start: { ready: false }
+  - query: SELECT * FROM busy
+    expect: { same-as: busy-loaded }
+    eventually: 15s
+  - query: SELECT * FROM idle
+    expect: { same-as: idle-loaded }
+    eventually: 15s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+  - assert-log: { contains: ['Serving data from the existing acceleration for busy'] }
+    eventually: 30s
+  - start-source: src
+  - query: SELECT * FROM busy
+    eventually: 120s
+
+  # Restart with MySQL frozen: it accepts connections and never answers.
+  - stop: {}
+  - pause-source: src
+  - start: { ready: false }
+  - query: SELECT * FROM busy
+    expect: { same-as: busy-loaded }
+    eventually: 15s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+  - unpause-source: src
+  - query: SELECT * FROM busy
+    eventually: 120s

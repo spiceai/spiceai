@@ -1,0 +1,167 @@
+# A sidecar's accelerated `spice.ai:` datasets keep the existing fallback
+# policies, with the upstream as their source. `ready_state: on_registration`
+# answers from the upstream while the first load runs. `on_zero_results:
+# use_source` asks the upstream when the working set has no row for a query,
+# and an answer the upstream also finds empty stays empty. Without it an
+# empty local answer is final. A query that fails in the sidecar fails: the
+# sidecar does not retry it on the upstream. Each remote read is a Substrait
+# plan the upstream counts in `flight_requests`.
+name: sidecar-source-fallback
+duration: 19s
+description: >
+  Through a sidecar, a dataset ready on registration answers exact rows from
+  the upstream while its first load is still running; a working set scoped by
+  refresh_sql with on_zero_results use_source answers an out-of-scope query
+  with the upstream's exact rows over Substrait, and a query empty at the
+  source stays empty; without on_zero_results an out-of-scope query is empty
+  and sends nothing upstream; and a query that fails locally is not retried
+  on the upstream.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream: PostgreSQL accelerated into Cayenne, which --cluster
+# partitions across the executors, and one table read straight from
+# PostgreSQL through a view whose full scan takes 15 seconds: the scan sleeps
+# when it reaches order 1, so a read that skips that order is fast.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-source-fallback-upstream
+  datasets:
+    - from: 'postgres:public.orders'
+      name: orders
+      params: '${sources.src.params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id }
+    - from: 'postgres:public.slow_orders'
+      name: slow_orders
+      params: '${sources.src.params}'
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-source-fallback-app
+    runtime:
+      caching:
+        sql_results: { enabled: false }
+    datasets:
+      # Ready at once; its first load takes 15 seconds.
+      - from: spice.ai:slow_orders
+        name: slow_orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        ready_state: on_registration
+        acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      # Only the open orders, asking the upstream for anything else.
+      - from: spice.ai:orders
+        name: open_fallback
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration:
+          enabled: true
+          engine: cayenne
+          refresh_mode: full
+          refresh_sql: SELECT * FROM open_fallback WHERE status = 'open'
+          on_zero_results: use_source
+      # Only the open orders, and nothing else.
+      - from: spice.ai:orders
+        name: open_only
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration:
+          enabled: true
+          engine: cayenne
+          refresh_mode: full
+          refresh_sql: SELECT * FROM open_only WHERE status = 'open'
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 3000
+        seed: 15708
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 300], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+  - source-exec:
+      src: |
+        CREATE VIEW slow_orders AS SELECT * FROM orders WHERE id <> 1 OR (SELECT true FROM pg_sleep(15));
+  - start: {}
+
+  # ready_state: on_registration. While the first load runs the working set is
+  # empty, so the exact rows come from the upstream, as a Substrait plan.
+  - assert-status: { dataset: slow_orders, ready: true }
+    eventually: 10s
+  - mark-metrics: not-loaded
+    on: upstream
+  - query: SELECT id, customer_id, amount FROM slow_orders WHERE id BETWEEN 2000 AND 2010
+    oracle-sql: SELECT id, customer_id, amount FROM orders WHERE id BETWEEN 2000 AND 2010
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-by: 1, since: not-loaded, timeout: 30s }
+    on: upstream
+  - wait-metric: { name: flight_requests, labels: { command: statement_query }, increased-at-most: 0, since: not-loaded }
+    on: upstream
+  # The load was still running: the answer above did not come from it.
+  - assert-status: { dataset: slow_orders, status: Refreshing }
+  # Once loaded, the working set answers alone.
+  - assert-status: { dataset: slow_orders, status: Ready }
+    eventually: 90s
+  - mark-metrics: loaded
+    on: upstream
+  - query: SELECT id, customer_id, amount FROM slow_orders WHERE id BETWEEN 2000 AND 2010
+    oracle-sql: SELECT id, customer_id, amount FROM orders WHERE id BETWEEN 2000 AND 2010
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: loaded }
+    on: upstream
+
+  # The scoped working sets hold the open orders only.
+  - query: SELECT * FROM open_fallback WHERE status = 'open'
+    oracle-sql: SELECT * FROM orders WHERE status = 'open'
+  - query: SELECT * FROM open_only
+    oracle-sql: SELECT * FROM orders WHERE status = 'open'
+
+  # on_zero_results: use_source. In scope, the working set answers alone.
+  - mark-metrics: in-scope
+    on: upstream
+  - query: SELECT id, amount FROM open_fallback WHERE status = 'open' AND customer_id = 7
+    oracle-sql: SELECT id, amount FROM orders WHERE status = 'open' AND customer_id = 7
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: in-scope }
+    on: upstream
+  # Out of scope, the upstream answers with its exact rows, as Substrait.
+  - mark-metrics: out-of-scope
+    on: upstream
+  - query: SELECT id, customer_id, amount FROM open_fallback WHERE status = 'shipped'
+    oracle-sql: SELECT id, customer_id, amount FROM orders WHERE status = 'shipped'
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-by: 1, since: out-of-scope, timeout: 30s }
+    on: upstream
+  - wait-metric: { name: flight_requests, labels: { command: statement_query }, increased-at-most: 0, since: out-of-scope }
+    on: upstream
+  # Empty at the source too: the upstream is asked, and the answer stays empty.
+  - mark-metrics: empty-at-source
+    on: upstream
+  - query: SELECT id, amount FROM open_fallback WHERE status = 'cancelled'
+    oracle-sql: SELECT id, amount FROM orders WHERE status = 'cancelled'
+    expect-empty: true
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-by: 1, since: empty-at-source, timeout: 30s }
+    on: upstream
+
+  # Without on_zero_results, an empty local answer is final: nothing is sent.
+  - mark-metrics: no-fallback
+    on: upstream
+  - query: SELECT id, amount FROM open_only WHERE status = 'shipped'
+    oracle-sql: SELECT id, amount FROM orders WHERE false
+    expect-empty: true
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: no-fallback }
+    on: upstream
+
+  # A query that fails in the sidecar is an error, not a retry upstream.
+  - mark-metrics: local-error
+    on: upstream
+  - query: SELECT id, CAST(status AS integer) AS n FROM open_fallback WHERE status = 'open'
+    expect-error: true
+  - query: SELECT id, amount / (id - id) AS n FROM open_fallback WHERE status = 'open'
+    expect-error: true
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: local-error }
+    on: upstream

@@ -1,0 +1,70 @@
+# Known failing: a sidecar sends each read as a Substrait plan; an upstream
+# that federates the dataset to PostgreSQL writes that plan back as
+# PostgreSQL SQL. For some plan shapes that SQL is wrong, although the same
+# query sent to the upstream directly answers right:
+# - an OFFSET under ORDER BY … LIMIT is lost, so the answer has LIMIT + OFFSET
+#   rows, with no error (a wrong answer);
+# - a column alias under ORDER BY … LIMIT: "missing FROM-clause entry for
+#   table";
+# - an ORDER BY over a grouped count: "column "count(Int64(1))" does not
+#   exist".
+# Random queries through a sidecar find these in about a quarter of their
+# queries, and in every ternary logic partition (sidecar-random-queries.yaml
+# runs them over a Cayenne upstream, where they pass).
+# Move this script to test/spicescript/ once it passes.
+name: sidecar-substrait-federated-postgres
+duration: 5s
+description: >
+  Through a sidecar over an upstream that federates to PostgreSQL, OFFSET,
+  column aliases under ORDER BY … LIMIT, and ORDER BY over a grouped count
+  answer as PostgreSQL answers them, as they do on the upstream directly.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-substrait-federated-postgres-upstream
+  datasets:
+    - { from: 'postgres:public.u', name: u, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-substrait-federated-postgres-app
+    datasets:
+      - { from: 'spice.ai:u', name: u, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE u (id int PRIMARY KEY, t_id int, label text);
+        INSERT INTO u SELECT i, i % 7, CASE WHEN i % 5 = 0 THEN NULL ELSE 'l' || (i % 3) END
+        FROM generate_series(1, 50) i;
+  - start: {}
+  # The upstream answers each directly.
+  - query: &offset SELECT id FROM u WHERE id > 40 ORDER BY id LIMIT 3 OFFSET 2
+    on: upstream
+  - query: &offset_nested SELECT id FROM (SELECT id FROM u ORDER BY id LIMIT 3 OFFSET 2) AS r
+    on: upstream
+  - query: &alias SELECT id AS c1 FROM u ORDER BY id LIMIT 5
+    on: upstream
+  - query: &alias_nested SELECT * FROM (SELECT id AS c1, t_id AS c2, label AS c3 FROM u) AS r ORDER BY c1 LIMIT 4
+    on: upstream
+  - query: &count_order SELECT n FROM (SELECT t_id, count(*) AS n FROM u GROUP BY t_id) AS r ORDER BY n DESC, t_id LIMIT 2
+    on: upstream
+  - query: &count_column SELECT t_id, count(label) AS n FROM u GROUP BY t_id ORDER BY t_id
+    on: upstream
+  # Through the sidecar each fails: five rows for the two OFFSET queries, an
+  # error from PostgreSQL for the others.
+  - query: *offset
+  - query: *offset_nested
+  - query: *alias
+  - query: *alias_nested
+  - query: *count_order
+  - query: *count_column

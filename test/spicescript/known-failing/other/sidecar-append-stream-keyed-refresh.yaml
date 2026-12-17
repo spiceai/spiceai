@@ -1,0 +1,91 @@
+name: sidecar-append-stream-keyed-refresh
+duration: 127s
+description: >
+  A sidecar dataset reads an upstream append-refreshed dataset over its append
+  stream (`DoExchange`). Rows that a later upstream refresh appends, and a key
+  that it upserts, arrive at the sidecar without a re-subscribe, as they do in
+  the upstream. The `keyless` instance, whose upstream acceleration has no
+  primary key, is the control for the appended rows. (With a primary key the
+  upstream forwards no refresh appends, so the sidecar keeps the first
+  snapshot.)
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  keyed: {}
+  keyless: { datasets: { orders: { acceleration: { primary_key: null, on_conflict: null } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-append-stream-keyed-refresh-upstream
+  datasets:
+    - from: 'postgres:public.orders'
+      name: orders
+      params: '${sources.src.params}'
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        refresh_mode: append
+        refresh_check_interval: 1h
+        primary_key: id
+        on_conflict: { id: upsert }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-append-stream-keyed-refresh-app
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration: { enabled: true, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+  # The keyless control cannot apply the upsert, so its last answer differs.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, ts timestamptz NOT NULL, amount numeric(10, 2) NOT NULL);
+        INSERT INTO orders SELECT i, '2031-01-01 00:00Z'::timestamptz + i * interval '1 second', i * 1.25 FROM generate_series(1, 1000) i;
+  - start: {}
+  # The sidecar has the upstream's first snapshot.
+  - query: SELECT id, ts, amount FROM orders
+    eventually: 60s
+
+  # New rows at the source; an upstream refresh appends them.
+  - source-exec: { src: "INSERT INTO orders SELECT i, '2031-01-01 00:00Z'::timestamptz + i * interval '1 second', i * 1.25 FROM generate_series(1001, 1100) i" }
+  - refresh: orders
+    on: upstream
+  # Not vacuous: the upstream has them.
+  - query: SELECT count(*) AS n, max(id) AS last FROM orders
+    on: upstream
+    eventually: 30s
+  # The sidecar receives them over the stream.
+  - query: SELECT count(*) AS n, max(id) AS last FROM orders
+    eventually: 30s
+  - query: SELECT id, ts, amount FROM orders
+    eventually: 30s
+
+  # A newer version of an existing key; the upstream refresh upserts it.
+  - source-exec: { src: "UPDATE orders SET amount = 9999.99, ts = '2032-01-01 00:00Z' WHERE id = 7" }
+    only: keyed
+  - refresh: orders
+    on: upstream
+    only: keyed
+  - query: SELECT id, ts, amount FROM orders WHERE id = 7
+    on: upstream
+    eventually: 30s
+    only: keyed
+  - query: SELECT id, ts, amount FROM orders WHERE id = 7
+    eventually: 30s
+    only: keyed
+  - query: SELECT id, ts, amount FROM orders
+    eventually: 30s
+    only: keyed

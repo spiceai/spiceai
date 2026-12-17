@@ -1,0 +1,63 @@
+name: mysql-cdc-idle-table-ready
+duration: 192s
+description: >
+  Two MySQL `refresh_mode: changes` datasets read one database: `busy`, whose
+  table is written every 100 ms, and `idle`, whose table is never written. The
+  runtime is ready within 60 s, on a fresh start and on a restart that
+  resumes from the stored binlog position, and `idle` serves its rows. (`idle`
+  stays Refreshing and `/v1/ready` answers 503 until its own table changes.)
+
+sources:
+  src: { kind: mysql }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-idle-table-ready
+  datasets:
+    - from: mysql:busy
+      name: busy
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:idle
+      name: idle
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src:
+        - CREATE TABLE busy (id INT PRIMARY KEY, v INT NOT NULL)
+        - INSERT INTO busy WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n, 0 FROM s
+        - CREATE TABLE idle (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)
+        - INSERT INTO idle VALUES (1, 'one'), (2, 'two'), (3, 'three')
+  # Other tables of the database keep changing; `idle` never does.
+  - background:
+      id: writer
+      source-exec: { src: 'UPDATE busy SET v = v + 1 WHERE id = ${round} % 1000 + 1' }
+      every: 100ms
+
+  # A fresh start.
+  - start: { wait: false }
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 60s
+  - query: SELECT * FROM idle
+    eventually: 30s
+
+  # A restart that resumes from the stored binlog position.
+  - kill-spiced: {}
+  - start: { wait: false }
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 60s
+  - query: SELECT * FROM idle
+    eventually: 30s
+
+  # Not vacuous: the writer ran the whole time.
+  - stop-background: writer
+  - assert-status: { dataset: busy, status: Ready }
+    eventually: 30s

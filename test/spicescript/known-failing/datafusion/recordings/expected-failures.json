@@ -33,6 +33,24 @@
       "group": "datafusion"
     }
   ],
+  "negative-scale-decimal-filter": [
+    {
+      "run": "negative-scale-decimal-filter",
+      "who": "cayenne",
+      "key": "query: SELECT id FROM n WHERE v >= 0",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Query driver task ended unexpectedly: Query driver task ended unexpectedly",
+      "group": "datafusion"
+    },
+    {
+      "run": "negative-scale-decimal-filter",
+      "who": "cayenne",
+      "key": "query: SELECT id FROM n WHERE v < 100",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Query driver task ended unexpectedly: Query driver task ended unexpectedly",
+      "group": "datafusion"
+    }
+  ],
   "qualified-outer-reference": [
     {
       "run": "qualified-outer-reference",

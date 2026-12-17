@@ -1,0 +1,301 @@
+# A sidecar reads an upstream dataset that has a full-text index and
+# embeddings, but the sidecar has neither the index nor the model. It sends
+# `vector_search` and `text_search` over that dataset upstream as one
+# Substrait plan, with the filters, projection and limit; the upstream embeds
+# the query and searches its own indexes. `rrf` fuses the two answers in the
+# sidecar. A subquery in a filter is evaluated in the sidecar, so a search
+# cannot tell whether an upstream table the sidecar does not declare has
+# rows. An accelerated sidecar dataset is searched only through a local
+# index, never past its working set. A `from: spiceai:` embedding model calls
+# the upstream's `/v1/embeddings`.
+name: sidecar-search
+duration: 22s
+description: >
+  Through a sidecar with no model, vector_search and text_search on an
+  upstream dataset return the rows and scores the upstream returns, with
+  filters, projection and limit applied; rrf fuses them in the sidecar;
+  /v1/search delegates vector search; a filter subquery never reads an
+  upstream table the sidecar does not declare; an accelerated working set is
+  never searched past its rows; a spiceai embedding model embeds through the
+  upstream; and selecting the embedding column is refused, not answered wrong.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream: the documents accelerated with a full-text index and
+# embeddings, and two tables the sidecar must not learn about through search.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-search-upstream
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings: [{ from: potion, row_id: [id] }]
+    # The same documents with a full-text index and no embeddings: a sidecar
+    # cannot load a working set of a dataset with an embedding column.
+    - from: postgres:public.docs
+      name: docs_fts
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+    # Notes whose bodies all differ, so neither search ranks two alike and
+    # rrf's fused scores do not depend on how ties are ordered.
+    - from: postgres:public.notes
+      name: notes
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings: [{ from: potion, row_id: [id] }]
+    # Both have rows. The sidecar declares a table of its own named
+    # `secret_t`, which is empty, and does not declare `upstream_only` at all.
+    - { from: 'postgres:public.secret_t', name: secret_t, params: '${sources.src.params}' }
+    - { from: 'postgres:public.secret_t', name: upstream_only, params: '${sources.src.params}' }
+    - { from: 'postgres:public.empty_t', name: empty_t, params: '${sources.src.params}' }
+
+# The application's sidecar: no model of its own, the documents unaccelerated,
+# and a working set of them accelerated, scoped by refresh_sql.
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-search-app
+    embeddings:
+      - from: spiceai:potion
+        name: up_potion
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.http_port}' }
+    datasets:
+      - { from: 'spice.ai:docs', name: docs, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:notes', name: notes, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      - { from: 'spice.ai:empty_t', name: secret_t, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+      # The working set holds documents 1 to 20. One copy has its own
+      # full-text index; the other has none.
+      - from: spice.ai:docs_fts
+        name: docs_ws
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration:
+          enabled: true
+          refresh_sql: SELECT * FROM docs_ws WHERE id <= 20
+        columns:
+          - name: body
+            full_text_search: { enabled: true, row_id: [id] }
+      - from: spice.ai:docs_fts
+        name: docs_ws_noindex
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration:
+          enabled: true
+          refresh_sql: SELECT * FROM docs_ws_noindex WHERE id <= 20
+
+defaults:
+  # A cluster buckets each acceleration on this column (--cluster).
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: { file: seed/search-postgres.sql }
+  - source-exec:
+      src: |
+        CREATE TABLE secret_t (id int PRIMARY KEY);
+        INSERT INTO secret_t VALUES (1), (2), (3);
+        CREATE TABLE empty_t (id int PRIMARY KEY);
+        CREATE TABLE notes (id int PRIMARY KEY, body text);
+        INSERT INTO notes SELECT i, trim(repeat('fox ', i % 7 + 1) || repeat('dog ', i % 5) || 'word' || i)
+        FROM generate_series(1, 35) i;
+  - start: { ready-timeout: 300s }
+  - assert-log: { contains: 'Starting as a sidecar' }
+
+  # text_search through the sidecar: the rows and scores the upstream gives,
+  # and the rows PostgreSQL says contain the term. On a cluster the upstream's
+  # own text_search finds nothing (known-failing/cluster-sql/
+  # cluster-text-search.yaml), so these run on one upstream only.
+  - query: &text_rank SELECT id, _score FROM text_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 20
+    on: upstream
+    id: text_rank
+    expect: {}
+    cluster: false
+  - query: *text_rank
+    expect: { same-as: text_rank }
+    cluster: false
+  - query: SELECT id FROM text_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 20
+    oracle-sql: SELECT id FROM docs WHERE fox > 0 AND body IS NOT NULL ORDER BY fox DESC, id LIMIT 20
+    cluster: false
+  - query: SELECT id FROM text_search(docs, 'fox dog')
+    oracle-sql: SELECT id FROM docs WHERE (fox > 0 OR dog > 0) AND body IS NOT NULL
+    cluster: false
+  - query: SELECT id FROM text_search(docs, 'unicorn')
+    oracle-sql: SELECT id FROM docs WHERE false
+    expect-empty: true
+
+  # vector_search through the sidecar, which has no model: the upstream's
+  # rows and scores.
+  - query: &vector_rank SELECT id, _score FROM vector_search(docs, 'fox fox dog') ORDER BY _score DESC, id LIMIT 15
+    on: upstream
+    id: vector_rank
+    expect: {}
+  - query: *vector_rank
+    expect: { same-as: vector_rank }
+  - query: SELECT count(*) AS n FROM vector_search(docs, 'dog')
+    oracle-sql: SELECT count(*) FROM docs WHERE body IS NOT NULL
+  # One plan, sent upstream: the search runs there, not in the sidecar.
+  - explain: SELECT id, _score FROM vector_search(docs, 'fox') ORDER BY _score DESC LIMIT 5
+    contains: SubstraitExec
+  - explain: SELECT id, _score FROM text_search(docs, 'fox') ORDER BY _score DESC LIMIT 5
+    contains: SubstraitExec
+
+  # Filters, projection and limit apply (text_search on one upstream only, as
+  # above).
+  - query: &text_filtered SELECT id, fox FROM text_search(docs, 'fox') WHERE dog = 0 AND id < 60
+    on: upstream
+    id: text_filtered
+    oracle-sql: SELECT id, fox FROM docs WHERE fox > 0 AND dog = 0 AND id < 60 AND body IS NOT NULL
+    cluster: false
+  - query: *text_filtered
+    expect: { same-as: text_filtered }
+    cluster: false
+  - query: *text_filtered
+    oracle-sql: SELECT id, fox FROM docs WHERE fox > 0 AND dog = 0 AND id < 60 AND body IS NOT NULL
+    cluster: false
+  - query: SELECT count(*) AS n FROM text_search(docs, 'fox', limit => 5)
+    expect: { rows: [['5']] }
+    cluster: false
+  - query: &vector_filtered SELECT id FROM vector_search(docs, 'stone', limit => 10) WHERE fox >= 2 ORDER BY id
+    on: upstream
+    id: vector_filtered
+    expect: {}
+  - query: *vector_filtered
+    expect: { same-as: vector_filtered }
+  - query: SELECT count(*) AS n FROM vector_search(docs, 'stone', limit => 7)
+    expect: { rows: [['7']] }
+
+  # rrf fuses the two delegated searches in the sidecar: the upstream's
+  # fused scores, and exactly the documents either search finds. Over `docs`,
+  # whose bodies repeat, ties make the fused scores depend on the order of
+  # equal ranks, so scores are compared over `notes`.
+  - query: &fused SELECT id, _fused_score FROM rrf(text_search(notes, 'fox'), vector_search(notes, 'fox dog')) ORDER BY id
+    on: upstream
+    id: fused
+    expect: {}
+  - query: *fused
+    expect: { same-as: fused }
+  - query: &fused_top SELECT id, _fused_score FROM rrf(text_search(notes, 'fox'), vector_search(notes, 'fox dog'), limit => 5) ORDER BY _fused_score DESC, id
+    on: upstream
+    id: fused_top
+    expect: {}
+  - query: *fused_top
+    expect: { same-as: fused_top }
+  - explain: SELECT id FROM rrf(text_search(notes, 'fox'), vector_search(notes, 'fox dog'))
+    contains: SubstraitExec
+  - query: >-
+      SELECT id FROM rrf(text_search(docs, 'fox'), vector_search(docs, 'fox'))
+      EXCEPT SELECT id FROM (SELECT id FROM text_search(docs, 'fox') UNION SELECT id FROM vector_search(docs, 'fox')) u
+    expect-empty: true
+    expect: { rows: [] }
+  - query: >-
+      SELECT id FROM (SELECT id FROM text_search(docs, 'fox') UNION SELECT id FROM vector_search(docs, 'fox')) u
+      EXCEPT SELECT id FROM rrf(text_search(docs, 'fox'), vector_search(docs, 'fox'))
+    expect-empty: true
+    expect: { rows: [] }
+
+  # /v1/search on the sidecar runs vector search upstream.
+  - mark-metrics: before-search
+    on: upstream
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox fox dog", "limit": 3}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/dataset, equals: docs }
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get, command: statement_substrait_plan }
+      increased-by: 1
+      since: before-search
+      timeout: 30s
+    on: upstream
+
+  # A subquery in a search filter runs in the sidecar. Its own `secret_t` is
+  # empty, while the upstream's has rows; resolved upstream, these would
+  # answer with rows.
+  - query: SELECT count(*) AS n FROM vector_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM secret_t)
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) AS n FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM secret_t)
+    expect: { rows: [['0']] }
+  - query: SELECT id FROM text_search(docs, 'fox') WHERE id IN (SELECT id FROM secret_t)
+    oracle-sql: SELECT id FROM docs WHERE false
+    expect-empty: true
+  # The upstream's `secret_t` has rows. (On the upstream itself, a search
+  # with this filter fails: known-failing/other/search-exists-subquery.yaml.)
+  - query: SELECT count(*) AS n FROM secret_t
+    on: upstream
+    expect: { rows: [['3']] }
+  # A table only the upstream has is not found by the sidecar.
+  - query: SELECT count(*) AS n FROM vector_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM upstream_only)
+    expect-error: upstream_only
+  - query: SELECT count(*) AS n FROM text_search(docs, 'fox') WHERE id IN (SELECT id FROM spice.public.upstream_only)
+    expect-error: upstream_only
+
+  # An accelerated working set is searched only through its own index: the
+  # documents in it, never one past it.
+  - query: SELECT count(*) AS n FROM docs_ws
+    expect: { rows: [['20']] }
+    eventually: 60s
+  - query: SELECT id FROM text_search(docs_ws, 'fox')
+    oracle-sql: SELECT id FROM docs WHERE fox > 0 AND body IS NOT NULL AND id <= 20
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM docs_ws_noindex
+    expect: { rows: [['20']] }
+    eventually: 60s
+  # With no index of its own there is nothing to search: an error, not the
+  # upstream's index over the whole table.
+  - query: SELECT id FROM text_search(docs_ws_noindex, 'fox')
+    expect-error: does not have a full text search index
+  - query: SELECT id FROM text_search(docs_fts, 'fox')
+    on: upstream
+    oracle-sql: SELECT id FROM docs WHERE fox > 0 AND body IS NOT NULL
+    cluster: false
+
+  # A spiceai embedding model on the sidecar embeds through the upstream's
+  # /v1/embeddings, to the vector the upstream's own model gives.
+  - mark-metrics: before-embed
+    on: upstream
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "up_potion", "input": "fox"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data, length: 1 }
+        - { pointer: /data/0/embedding, type: array, length: '>=1' }
+  - query: &embedded SELECT embed('fox and dog', 'potion') AS e
+    on: upstream
+    id: embedded
+    expect: {}
+  - query: SELECT embed('fox and dog', 'up_potion') AS e
+    expect: { same-as: embedded }
+  - wait-metric:
+      name: http_requests
+      labels: { path: /v1/embeddings }
+      increased-by: 2
+      since: before-embed
+      timeout: 30s
+    on: upstream
+
+  # Known limit: the embedding column cannot cross to a sidecar. Asking for it
+  # is refused; it is never answered with other data.
+  - query: SELECT id, body_embedding FROM docs WHERE id = 1
+    expect-error: 'Unsupported cast type: Field { "body_embedding"'
+  - query: SELECT * FROM docs WHERE id = 1
+    expect-error: 'Unsupported cast type: Field { "body_embedding"'
+  # Without it, the same rows are served.
+  - query: SELECT id, body, fox, dog FROM docs WHERE id = 1

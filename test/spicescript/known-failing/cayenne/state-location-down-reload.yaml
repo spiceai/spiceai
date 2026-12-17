@@ -1,0 +1,76 @@
+name: state-location-down-reload
+duration: 419s
+description: >
+  With `runtime.params.cayenne_vnext` enabled, a Spicepod change to a
+  dataset's acceleration (a new `refresh_sql`) made while
+  `runtime.state.location` is down takes effect once the location is back:
+  in the `after-start` run the change arrives after the dataset is Ready, in
+  the `during-init` run while the dataset's first initialization at startup
+  fails. The `store-up` run, which makes the change with the location up, is
+  the control. (After `after-start` the dataset keeps serving its previous
+  definition; after `during-init` it never loads.)
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+matrix:
+  change: [store-up, after-start, during-init]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: state-location-down-reload
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+
+defaults:
+  expect: { oracle: src }
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items SELECT i, 'v' || i FROM generate_series(1, 100) i;"
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    eventually: 30s
+
+  # The location goes down after the dataset is Ready.
+  - stop-source: lake
+    when: { change: after-start }
+  # Or it is down while spiced starts, and the change arrives 2 s later,
+  # during the dataset's first initialization.
+  - kill-spiced: {}
+    when: { change: during-init }
+  - stop-source: lake
+    when: { change: during-init }
+  - start: { wait: false }
+    when: { change: during-init }
+  - sleep: 2s
+    when: { change: during-init }
+
+  - edit-spicepod:
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 10' } }
+  - sleep: 20s
+    when: { change: [after-start, during-init] }
+  - start-source: lake
+    when: { change: [after-start, during-init] }
+
+  - query: SELECT count(*) AS n FROM items
+    oracle-sql: SELECT count(*) AS n FROM items WHERE id <= 10
+    eventually: 180s

@@ -39,5 +39,55 @@
         "unread-groups"
       ]
     }
+  ],
+  "sidecar-substrait-federated-postgres": [
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT id FROM u WHERE id > 40 ORDER BY id LIMIT 3 OFFSET 2 #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 5 }",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT id FROM (SELECT id FROM u ORDER BY id LIMIT 3 OFFSET 2) AS r #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 5 }",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT id AS c1 FROM u ORDER BY id LIMIT 5 #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: missing FROM-clause entry for table \\\\\\\"u\\\\\\\"\\\\nSQL",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT * FROM (SELECT id AS c1, t_id AS c2, label AS c3 FROM u) AS r ORDER BY c1 LIMIT 4 #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: missing FROM-clause entry for table \\\\\\\"u\\\\\\\"\\\\nSQL",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT n FROM (SELECT t_id, count(*) AS n FROM u GROUP BY t_id) AS r ORDER BY n DESC, t_id LIMIT 2 #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: column \\\\\\\"count(Int64(1))\\\\\\\" does not exist\\\\nSQL",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT t_id, count(label) AS n FROM u GROUP BY t_id ORDER BY t_id #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: column \\\\\\\"count(public.u.label)\\\\\\\" does not exist",
+      "group": "sql-unparser"
+    }
   ]
 }

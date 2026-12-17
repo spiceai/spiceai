@@ -1,0 +1,37 @@
+# Known failing: a comparison between a decimal column with a negative scale
+# (PostgreSQL `numeric(5, -2)`, Arrow `Decimal128(5, -2)`) and a literal,
+# evaluated by DataFusion over an acceleration, panics with "attempt to divide
+# by zero" in datafusion/expr-common/src/casts.rs, and the query fails with
+# "Query driver task ended unexpectedly". Federated, PostgreSQL evaluates the
+# filter and it answers.
+# Move this script to test/spicescript/ once it passes.
+name: negative-scale-decimal-filter
+duration: 5s
+description: >
+  A filter on a decimal column with a negative scale returns the rows
+  PostgreSQL returns, when the column is accelerated into Cayenne.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: negative-scale-decimal-filter
+  datasets:
+    - { from: 'postgres:public.n', name: n, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE n (id int PRIMARY KEY, v numeric(5, -2)); INSERT INTO n VALUES (1, 12300), (2, -9999900), (3, NULL), (4, 0), (5, 9999900);" }
+  - start: {}
+  - query: SELECT count(*) AS n FROM n
+  # Fails on `cayenne`.
+  - query: SELECT id FROM n WHERE v >= 0
+  - query: SELECT id FROM n WHERE v < 100

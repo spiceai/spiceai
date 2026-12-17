@@ -1,0 +1,153 @@
+# A sidecar keeps its own SQL results cache in front of the upstream. A hit
+# answers from the sidecar alone, so the upstream counts no Flight `DoGet`
+# for it and the answer survives the upstream going down until the entry's
+# `item_ttl` runs out. The cache keeps its usual rules on a sidecar: a failed
+# query is never stored, `Cache-Control: no-cache` always asks the upstream,
+# an expired entry is not served stale unless `stale_while_revalidate_ttl`
+# says so, and `Spice-Cache-Key` keys its own entries.
+name: sidecar-local-cache
+duration: 35s
+description: >
+  A sidecar's results cache answers a repeated query MISS then HIT, with
+  exact rows over HTTP and Flight and no request to the upstream for a HIT;
+  with the upstream killed a HIT within item_ttl still returns the same rows,
+  while no-cache and an expired entry fail instead of serving stale rows; a
+  query that failed is not cached and is a MISS with the right rows once the
+  upstream is back; an expired entry is a MISS, never STALE, as
+  stale-while-revalidate is off unless configured; and Spice-Cache-Key gives
+  each key its own entry.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream: PostgreSQL accelerated into Cayenne, which --cluster
+# partitions across the executors. It requires no API key.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-local-cache-upstream
+  datasets:
+    - from: 'postgres:public.orders'
+      name: orders
+      params: '${sources.src.params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id }
+
+# The sidecar's own results cache. No stale-while-revalidate is configured.
+# The TTL leaves time for the steps from the first MISS to the HIT after the
+# upstream is killed.
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-local-cache-app
+    runtime:
+      caching:
+        sql_results:
+          enabled: true
+          item_ttl: 15s
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  # 3000 orders, 1000 of each status, so answers are known in advance.
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL, amount numeric(10, 2) NOT NULL);
+        INSERT INTO orders SELECT i, (ARRAY['open', 'shipped', 'returned'])[i % 3 + 1], i * 1.25 FROM generate_series(1, 3000) AS i;
+  - start: {}
+
+  # First a MISS that the upstream answers.
+  - mark-metrics: miss
+    on: upstream
+  - http: { path: /v1/sql, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1000' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-by: 1, since: miss, timeout: 30s }
+    on: upstream
+
+  # Then HITs, over HTTP and Flight, which make no request to the upstream.
+  - mark-metrics: hits
+    on: upstream
+  - http: { path: /v1/sql, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1000' }
+  - query: SELECT status, count(*) AS n FROM orders GROUP BY status
+    id: by-status
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: hits }
+    on: upstream
+
+  # The upstream goes down. Within item_ttl the entry still answers, exactly.
+  - kill-spiced: {}
+  - http: { path: /v1/sql, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1000' }
+  - query: SELECT status, count(*) AS n FROM orders GROUP BY status
+    expect: { same-as: by-status }
+
+  # no-cache asks the upstream, which is down: an error, not the cached rows.
+  - http:
+      path: /v1/sql
+      body: SELECT status, count(*) AS n FROM orders GROUP BY status
+      headers: { Cache-Control: no-cache }
+    expect: { status: 400, body-lacks: '"n":1000' }
+
+  # A query that fails is not cached: asked again, it fails again.
+  - http: { path: /v1/sql, body: "SELECT count(*) AS n FROM orders WHERE status = 'open'" }
+    expect: { status: 400, body-lacks: '"n":1000' }
+  - http: { path: /v1/sql, body: "SELECT count(*) AS n FROM orders WHERE status = 'open'" }
+    expect: { status: 400, body-lacks: '"n":1000', lacks-headers: [results-cache-status] }
+
+  # Once item_ttl has passed the entry is gone: the query fails, as the
+  # upstream is down, and is never served STALE. The repeated reads while
+  # waiting must not keep the entry alive.
+  - http: { path: /v1/sql, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 400, body-lacks: '"n":1000' }
+    eventually: 45s
+
+  # The upstream is back. The query that failed is a MISS, with the right rows.
+  - start: {}
+  - http: { path: /v1/sql, body: "SELECT count(*) AS n FROM orders WHERE status = 'open'" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1000' }
+    eventually: 60s
+  - http: { path: /v1/sql, body: "SELECT count(*) AS n FROM orders WHERE status = 'open'" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1000' }
+  - query: SELECT count(*) AS n FROM orders WHERE status = 'open'
+
+  # With the upstream up, an expired entry is a MISS again, never STALE: until
+  # it expires every read is a HIT, and stale-while-revalidate would turn the
+  # first read after expiry into a STALE and the next into a HIT.
+  - http: { path: /v1/sql, body: "SELECT count(*) AS n FROM orders WHERE status = 'open'" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1000' }
+    eventually: 45s
+
+  # A client-chosen cache key: its own entry, named in Vary, and a HIT under it
+  # makes no request to the upstream.
+  - http:
+      path: /v1/sql
+      body: SELECT sum(amount) AS total FROM orders
+      headers: { Spice-Cache-Key: sidecar-key }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"total":5626875' }
+  - mark-metrics: keyed
+    on: upstream
+  - http:
+      path: /v1/sql
+      body: SELECT sum(amount) AS total FROM orders
+      headers: { Spice-Cache-Key: sidecar-key }
+    expect: { status: 200, headers: { results-cache-status: HIT, vary: Spice-Cache-Key }, body-contains: '"total":5626875' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: keyed }
+    on: upstream
+  # Another query under the same key is its own MISS, and the first query's
+  # entry is still there.
+  - http:
+      path: /v1/sql
+      body: SELECT count(*) AS n FROM orders WHERE id = -1
+      headers: { Spice-Cache-Key: sidecar-key }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":0' }
+  - http:
+      path: /v1/sql
+      body: SELECT sum(amount) AS total FROM orders
+      headers: { Spice-Cache-Key: sidecar-key }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"total":5626875' }
+  - query: SELECT sum(amount) AS total FROM orders
