@@ -2360,6 +2360,12 @@ impl AcceleratedTable {
         &self.federated
     }
 
+    /// The name of the dataset this table was built for, as the dataset loaded with it.
+    #[must_use]
+    pub fn dataset_name(&self) -> &TableReference {
+        &self.dataset_name
+    }
+
     /// What the connector this table was built from holds ([`Builder::source_contract`]), when
     /// the runtime recorded one of type `T`.
     #[must_use]
