@@ -5768,8 +5768,37 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         after_sequence: i64,
         through_sequence: i64,
-        limit: usize,
+        max_bytes: usize,
     ) -> CatalogResult<Vec<InlinedData>> {
+        // The entries' sizes first, to find where the page ends, then the
+        // payloads of that page only.
+        let sizes = self
+            .metastore
+            .query_helper(
+                QueryParams {
+                    sql: r"
+                    SELECT sequence_number, length(data_ipc)
+                    FROM cayenne_inlined_data
+                    WHERE table_id = ?1 AND sequence_number > ?2 AND sequence_number <= ?3
+                    ORDER BY sequence_number
+                    ",
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Integer(after_sequence),
+                        MetastoreValue::Integer(through_sequence),
+                    ],
+                },
+                |row| Ok((row.get_i64(0)?, row.get_i64(1)?)),
+            )
+            .await?;
+        let Some(end) = crate::catalog::inlined_page_end(
+            sizes
+                .into_iter()
+                .map(|(sequence, bytes)| (sequence, usize::try_from(bytes).unwrap_or(0))),
+            max_bytes,
+        ) else {
+            return Ok(Vec::new());
+        };
         self.metastore
             .query_helper(
                 QueryParams {
@@ -5778,13 +5807,11 @@ impl MetadataCatalog for CayenneCatalog {
                     FROM cayenne_inlined_data
                     WHERE table_id = ?1 AND sequence_number > ?2 AND sequence_number <= ?3
                     ORDER BY sequence_number
-                    LIMIT ?4
                     ",
                     params: vec![
                         MetastoreValue::Text(table_id.to_string()),
                         MetastoreValue::Integer(after_sequence),
-                        MetastoreValue::Integer(through_sequence),
-                        MetastoreValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+                        MetastoreValue::Integer(end),
                     ],
                 },
                 |row| {

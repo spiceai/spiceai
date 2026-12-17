@@ -1209,10 +1209,10 @@ impl MetadataCatalog for FencedCatalog {
         table_id: &str,
         after_sequence: i64,
         through_sequence: i64,
-        limit: usize,
+        max_bytes: usize,
     ) -> CatalogResult<Vec<InlinedData>> {
         self.inner
-            .get_inlined_data_range(table_id, after_sequence, through_sequence, limit)
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
             .await
     }
 

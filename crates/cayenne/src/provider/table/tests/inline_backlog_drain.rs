@@ -260,6 +260,7 @@ async fn drains_in_counted_slices_at_open(location: Location) {
     let reopened = location
         .builder(runtime_env)
         .with_context(context)
+        .with_inline_backlog_drain()
         .open(NAME)
         .await
         .expect("the table opens over its inline backlog");
@@ -289,4 +290,25 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
         "every row once"
     );
+}
+
+#[test]
+fn a_page_of_inline_entries_ends_at_the_end_of_a_write() {
+    use crate::catalog::inlined_page_end;
+    // (sequence number, stored bytes): the write at 2 has two entries.
+    let entries = [(1, 10), (2, 10), (2, 10), (3, 10), (4, 10)];
+    assert_eq!(
+        inlined_page_end(entries, 15),
+        Some(2),
+        "every entry of the write that reaches the budget"
+    );
+    assert_eq!(inlined_page_end(entries, 30), Some(2));
+    assert_eq!(inlined_page_end(entries, 31), Some(3));
+    assert_eq!(inlined_page_end(entries, 0), Some(1), "at least one write");
+    assert_eq!(
+        inlined_page_end(entries, usize::MAX),
+        Some(4),
+        "the whole range"
+    );
+    assert_eq!(inlined_page_end([], 15), None);
 }

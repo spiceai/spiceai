@@ -1305,7 +1305,7 @@ const INLINE_FLUSH_SLICE_BYTES: usize = 1024 * 1024 * 1024;
 
 /// About how many stored bytes of inline entries such a flush reads from the
 /// catalog and decodes at a time.
-const INLINE_FLUSH_PAGE_BYTES: i64 = 16 * 1024 * 1024;
+const INLINE_FLUSH_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InlineMemtablePressure {
@@ -4913,6 +4913,7 @@ pub struct CayenneTableProviderBuilder {
     snapshot_dir_pins: Option<SnapshotDirPins>,
     partitioned_table_conflict_detection: Option<PkConflictDetection>,
     partition_key: Vec<super::partition_key::PartitionKeyField>,
+    drain_inline_backlog: bool,
 }
 
 /// Whether a table's secondary index runs persist as run files, so a
@@ -5172,6 +5173,8 @@ struct CayenneTableProviderOpenOptions {
     /// The partition key the table is opened with; empty for an unpartitioned
     /// table.
     partition_key: Vec<super::partition_key::PartitionKeyField>,
+    /// See [`CayenneTableProviderBuilder::with_inline_backlog_drain`].
+    drain_inline_backlog: bool,
     /// Whether the table existed before this open, so the orphan sweep runs as it
     /// opens: a table created now has nothing to sweep.
     existed: bool,
@@ -5303,7 +5306,20 @@ impl CayenneTableProviderBuilder {
             snapshot_dir_pins: None,
             partitioned_table_conflict_detection: None,
             partition_key: Vec::new(),
+            drain_inline_backlog: false,
         }
+    }
+
+    /// Before the table is returned, flush an inline corpus over its flush
+    /// caps a bounded slice at a time, so nothing reads it whole
+    /// ([`CayenneTableProvider::drain_inline_backlog_at_open`]). For the one
+    /// provider that writes a dataset: a table opened on demand, which may
+    /// open beside another provider of the same table, and one that serves
+    /// state restored from another writer do not flush at open.
+    #[must_use]
+    pub fn with_inline_backlog_drain(mut self) -> Self {
+        self.drain_inline_backlog = true;
+        self
     }
 
     /// Partition the table by `fields` in one table, as a table in the
@@ -5535,6 +5551,7 @@ impl CayenneTableProviderBuilder {
             taken_over,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
             partition_key: self.partition_key,
+            drain_inline_backlog: self.drain_inline_backlog,
             existed: true,
         };
 
@@ -5603,6 +5620,7 @@ impl CayenneTableProviderBuilder {
             taken_over,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
             partition_key: self.partition_key,
+            drain_inline_backlog: self.drain_inline_backlog,
             existed,
         };
 
@@ -16355,6 +16373,7 @@ impl CayenneTableProvider {
             taken_over,
             partitioned_table_conflict_detection,
             partition_key,
+            drain_inline_backlog,
             existed,
         } = options;
         // `_opening` holds the open's turn over its pins until this returns.
@@ -17117,6 +17136,12 @@ impl CayenneTableProvider {
             auto.size_at_open(table_bytes);
         }
 
+        if drain_inline_backlog {
+            // Boxed, so the flush's deep future does not deepen the future
+            // of every caller that awaits an open.
+            futures::FutureExt::boxed(provider.drain_inline_backlog_at_open()).await;
+        }
+
         // Startup replay for the orphaned-DV sweep. A publication that raises the
         // surviving-sequence floor and the in-memory signal that follows it cannot
         // be made atomic, so a crash in that gap loses the edge for good: the
@@ -17130,8 +17155,6 @@ impl CayenneTableProvider {
         // protected sequences, candidates), a fourth when the datalake tier is
         // enabled, one directory listing only when the manifest reads back empty,
         // and one `listing_fence` read acquisition across them.
-        provider.drain_inline_backlog_at_open().await?;
-
         provider.schedule_orphan_dv_sweep();
 
         // Startup replay for the durable retirement record: the files of
@@ -53091,24 +53114,20 @@ impl CayenneTableProvider {
         // the inline rows they hold. So it is admitted before it writes anything,
         // and a provider opened over this one's pins waits for it to end.
         //
-        // A flush that reads the corpus from the catalog takes a slice of it
-        // ([`Self::capture_inline_flush_slice`]), so this flushes until a flush
-        // finds nothing left to remove.
-        let permit = self.admit_write()?;
-        permit
-            .within(async {
-                let mut rows = 0_u64;
-                loop {
-                    let outcome = self
-                        .flush_inline_corpus(InlineFlushLocking::CallerHolds)
-                        .await?;
-                    rows = rows.saturating_add(outcome.rows);
-                    if !outcome.removed {
-                        return Ok(rows);
-                    }
-                }
-            })
-            .await
+        // A flush that reads the corpus from the catalog may take a slice of
+        // it ([`Self::capture_inline_flush_slice`]), so this flushes until a
+        // flush leaves no visible entry inline.
+        let mut rows = 0_u64;
+        loop {
+            let outcome = self
+                .admit_write()?
+                .within(self.flush_inline_corpus(InlineFlushLocking::CallerHolds))
+                .await?;
+            rows = rows.saturating_add(outcome.rows);
+            if !outcome.partial {
+                return Ok(rows);
+            }
+        }
     }
 
     /// Flush the inline corpus of a position-based table this instance writes
@@ -53120,67 +53139,62 @@ impl CayenneTableProvider {
     /// times its stored size, more than the process may hold. With no view
     /// cached at open, each flush takes a bounded slice
     /// ([`Self::capture_inline_flush_slice`]) and commits it, so a restart
-    /// during the drain keeps what it flushed.
-    async fn drain_inline_backlog_at_open(&self) -> Result<()> {
+    /// during the drain keeps what it flushed. A flush that fails leaves the
+    /// rest inline, where queries read it, and the table opens as it would
+    /// have without the drain.
+    async fn drain_inline_backlog_at_open(&self) {
         if !self.pk_deletion_strategy.is_position_based() || !self.writes_dataset() {
-            return Ok(());
+            return;
         }
+        let name = self.table_metadata.table_name.as_str();
         let started = Instant::now();
-        let mut slices = 0_u64;
-        let mut flushed_rows = 0_u64;
-        loop {
-            let stats = self
-                .catalog
-                .get_inlined_data_stats(&self.table_metadata.table_id)
-                .await?;
-            if inline_memtable_pressure_with_thresholds(
-                stats,
-                self.context.inline_flush_max_rows(),
-                self.context.inline_flush_max_segments(),
-                self.context.inline_flush_max_bytes(),
-            )
-            .is_none()
-            {
-                break;
+        let mut flushes = 0_u32;
+        let drained = async {
+            loop {
+                let stats = self
+                    .catalog
+                    .get_inlined_data_stats(&self.table_metadata.table_id)
+                    .await?;
+                if inline_memtable_pressure_with_thresholds(
+                    stats,
+                    self.context.inline_flush_max_rows(),
+                    self.context.inline_flush_max_segments(),
+                    self.context.inline_flush_max_bytes(),
+                )
+                .is_none()
+                {
+                    return Ok::<_, Error>(());
+                }
+                if flushes == 0 {
+                    tracing::info!(
+                        "Dataset '{name}': moving {} recently written rows ({} MiB) from its write buffer into data files before it serves queries.",
+                        stats.record_count,
+                        stats.ipc_bytes / (1024 * 1024),
+                    );
+                }
+                let _write_guard = self.write_lock.lock().await;
+                let outcome = self
+                    .admit_write()?
+                    .within(self.flush_inline_corpus(InlineFlushLocking::CallerHolds))
+                    .await?;
+                if !outcome.removed {
+                    return Ok(());
+                }
+                flushes = flushes.saturating_add(1);
             }
-            if slices == 0 {
-                tracing::info!(
-                    table = %self.table_metadata.table_name,
-                    rows = stats.record_count,
-                    stored_bytes = stats.ipc_bytes,
-                    "Flushing the inline rows of {} to files before it serves queries: {} rows ({} MiB stored) are over the inline flush limits",
-                    self.table_metadata.table_name,
-                    stats.record_count,
-                    stats.ipc_bytes / (1024 * 1024),
-                );
-            }
-            let _write_guard = self.write_lock.lock().await;
-            let outcome = self
-                .admit_write()?
-                .within(self.flush_inline_corpus(InlineFlushLocking::CallerHolds))
-                .await?;
-            if !outcome.removed {
-                break;
-            }
-            slices += 1;
-            flushed_rows = flushed_rows.saturating_add(outcome.rows);
-            tracing::debug!(
-                table = %self.table_metadata.table_name,
-                rows = outcome.rows,
-                "Flushed a slice of the inline rows before serving"
-            );
         }
-        if slices > 0 {
-            tracing::info!(
-                table = %self.table_metadata.table_name,
-                rows = flushed_rows,
-                slices,
-                "Flushed {flushed_rows} inline rows of {} to files in {:.1}s",
-                self.table_metadata.table_name,
+        .await;
+        match drained {
+            Err(error) => tracing::warn!(
+                "{}",
+                super::inline_flush::checkpoint_failed_warning(name, &error)
+            ),
+            Ok(()) if flushes > 0 => tracing::info!(
+                "Dataset '{name}': moved its recently written rows into data files in {:.1}s.",
                 started.elapsed().as_secs_f64(),
-            );
+            ),
+            Ok(()) => {}
         }
-        Ok(())
     }
 
     /// Flush the inline corpus to a Vortex file.
@@ -53323,6 +53337,7 @@ impl CayenneTableProvider {
         Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome {
             rows: 0,
             removed: true,
+            partial: capture.partial,
         }))
     }
 
@@ -53373,6 +53388,7 @@ impl CayenneTableProvider {
                 .collect(),
             tombstone_bytes,
             structural_epoch,
+            partial: false,
             _memory: None,
         })
     }
@@ -53388,14 +53404,20 @@ impl CayenneTableProvider {
     /// while the corpus is over its caps.
     ///
     /// `None` when the flush captures the view: on a primary-key table, whose
-    /// tombstones span entries; when the view is cached, so its rows cost
-    /// nothing more to hold; and while a write holds back entries it replaced.
+    /// tombstones span entries; when a cached view is current, or is brought
+    /// current by decoding only the entries appended since it was built, so
+    /// it costs little more to hold; and while a write holds back entries it
+    /// replaced.
     async fn capture_inline_flush_slice(
         &self,
         structural_epoch: u64,
     ) -> Result<Option<InlineFlushCapture>> {
+        let view_extends = {
+            let cached = self.inlined_cache.load();
+            cached.generation != u64::MAX && cached.structural_epoch == structural_epoch
+        };
         if !self.pk_deletion_strategy.is_position_based()
-            || self.try_read_inlined_view_cached().is_some()
+            || view_extends
             || !self.inlined_entries_awaiting_publish.lock().is_empty()
         {
             return Ok(None);
@@ -53409,10 +53431,6 @@ impl CayenneTableProvider {
         // not see them: they stay inline, as they would out of the view.
         let watermark = self.published_inlined_seq.load(Ordering::Acquire);
         let tombstone_delta_seq = self.pending_tombstone_deltas.lock().seq;
-        let stats = self.catalog.get_inlined_data_stats(table_id).await?;
-        let entry_bytes = (stats.ipc_bytes / stats.entry_count.max(1)).max(1);
-        let page_entries =
-            usize::try_from((INLINE_FLUSH_PAGE_BYTES / entry_bytes).max(1)).unwrap_or(1);
         let deletions = self.load_inlined_deletion_maps().await?;
         let memory = datafusion::execution::memory_pool::MemoryConsumer::new(format!(
             "cayenne_inline_flush:{}",
@@ -53423,29 +53441,26 @@ impl CayenneTableProvider {
         let mut entry_ids = Vec::new();
         let mut stored_rows = 0_i64;
         let mut view = Vec::new();
-        let mut complete = true;
+        let mut partial = false;
         let mut after_sequence = i64::MIN;
         // The sequence number of the last entry taken. The entries of one write
         // share its sequence number, and a slice takes a write whole.
         let mut last_taken = None;
         'pages: loop {
-            let mut page = self
+            // A page ends at a sequence boundary: it holds every entry of each
+            // write it holds.
+            let page = self
                 .catalog
-                .get_inlined_data_range(table_id, after_sequence, watermark, page_entries)
+                .get_inlined_data_range(
+                    table_id,
+                    after_sequence,
+                    watermark,
+                    INLINE_FLUSH_PAGE_BYTES,
+                )
                 .await?;
             let Some(last) = page.last().map(|entry| entry.sequence_number) else {
                 break;
             };
-            if page.len() == page_entries {
-                // The page may end among one write's entries: read that write
-                // whole.
-                page.retain(|entry| entry.sequence_number < last);
-                page.extend(
-                    self.catalog
-                        .get_inlined_data_range(table_id, last.saturating_sub(1), last, usize::MAX)
-                        .await?,
-                );
-            }
             after_sequence = last;
             for entry in self
                 .decode_and_filter_inlined_entries(page, deletions.clone())
@@ -53459,7 +53474,7 @@ impl CayenneTableProvider {
                     && memory.try_grow(bytes).is_ok();
                 if !fits {
                     if last_taken.is_some_and(|taken| taken != sequence) {
-                        complete = false;
+                        partial = true;
                         break 'pages;
                     }
                     // The oldest write, and the rest of a write the slice took
@@ -53484,7 +53499,7 @@ impl CayenneTableProvider {
         // The whole visible corpus fit: keep it as the view readers use, as
         // a flush that read the view does. Readers then serve these rows until
         // the flush publishes its file, even if it stops after its commit.
-        if complete {
+        if !partial {
             self.inlined_cache
                 .store(Arc::new(Self::assemble_inlined_cache(
                     generation,
@@ -53501,6 +53516,7 @@ impl CayenneTableProvider {
             tombstone_ids: Vec::new(),
             tombstone_bytes: 0,
             structural_epoch,
+            partial,
             _memory: Some(memory),
         }))
     }
@@ -53711,6 +53727,7 @@ impl CayenneTableProvider {
         Ok(InlineFlushOutcome {
             rows: u64::try_from(rows).unwrap_or(u64::MAX),
             removed: true,
+            partial: capture.partial,
         })
     }
 
@@ -60507,6 +60524,9 @@ pub(crate) struct InlineFlushOutcome {
     rows: u64,
     /// Whether it removed anything from the inline tables.
     removed: bool,
+    /// Whether it left visible entries inline for another flush
+    /// ([`InlineFlushCapture::partial`]).
+    partial: bool,
 }
 
 /// The inline corpus as an inline flush read it under `write_lock`.
@@ -60526,6 +60546,9 @@ struct InlineFlushCapture {
     /// The inline structural epoch at the capture. Every change to the corpus
     /// other than an append advances it.
     structural_epoch: u64,
+    /// Whether the capture left visible entries inline: a slice that stopped
+    /// before the end of the corpus.
+    partial: bool,
     /// The memory pool's reservation for `batches` when the flush decoded them
     /// itself ([`CayenneTableProvider::capture_inline_flush_slice`]), released
     /// with the capture.

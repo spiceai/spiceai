@@ -1154,13 +1154,13 @@ impl MetadataCatalog for Domain {
         table_id: &str,
         after_sequence: i64,
         through_sequence: i64,
-        limit: usize,
+        max_bytes: usize,
     ) -> CatalogResult<Vec<InlinedData>> {
         Ok(self.read().await?.get_inlined_data_range(
             table_id,
             after_sequence,
             through_sequence,
-            limit,
+            max_bytes,
         ))
     }
     async fn clear_inlined_data(&self, table_id: &str) -> CatalogResult<()> {

@@ -743,10 +743,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         after_sequence: i64,
         through_sequence: i64,
-        limit: usize,
+        max_bytes: usize,
     ) -> CatalogResult<Vec<InlinedData>> {
         self.for_table(table_id)
-            .get_inlined_data_range(table_id, after_sequence, through_sequence, limit)
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
             .await
     }
     async fn clear_inlined_data(&self, table_id: &str) -> CatalogResult<()> {

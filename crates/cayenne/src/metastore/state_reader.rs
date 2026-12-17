@@ -465,7 +465,7 @@ impl DatasetStateReader {
         table_id: &str,
         after_sequence: i64,
         through_sequence: i64,
-        limit: usize,
+        max_bytes: usize,
     ) -> Vec<InlinedData> {
         let mut page: Vec<_> = self
             .rows(table_id)
@@ -474,8 +474,12 @@ impl DatasetStateReader {
             .filter(|(_, r)| r.seq > after_sequence && r.seq <= through_sequence)
             .collect();
         page.sort_by_key(|(_, r)| r.seq);
-        page.truncate(limit);
+        let end = crate::catalog::inlined_page_end(
+            page.iter().map(|(_, r)| (r.seq, r.raw_payload.len())),
+            max_bytes,
+        );
         page.into_iter()
+            .filter(|(_, r)| end.is_some_and(|end| r.seq <= end))
             .map(|(id, r)| InlinedData {
                 inlined_id: id.clone(),
                 table_id: table_id.to_string(),
