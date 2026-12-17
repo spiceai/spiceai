@@ -53168,7 +53168,7 @@ impl CayenneTableProvider {
                     return Ok::<_, Error>(());
                 }
                 if flushes == 0 {
-                    tracing::info!(
+                    tracing::debug!(
                         "Dataset '{name}': moving {} recently written rows ({} MiB) from its write buffer into data files before it serves queries.",
                         stats.record_count,
                         stats.ipc_bytes / (1024 * 1024),
@@ -53192,7 +53192,7 @@ impl CayenneTableProvider {
                 "{}",
                 super::inline_flush::checkpoint_failed_warning(name, &error)
             ),
-            Ok(()) if flushes > 0 => tracing::info!(
+            Ok(()) if flushes > 0 => tracing::debug!(
                 "Dataset '{name}': moved its recently written rows into data files in {:.1}s.",
                 started.elapsed().as_secs_f64(),
             ),
