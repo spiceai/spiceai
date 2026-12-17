@@ -5591,7 +5591,7 @@ async fn inline_rows_commit_with_counters_only_under_their_datasets_keys() {
 
     let error = catalog
         .add_inlined_data_and_advance_counters_under(
-            std::slice::from_ref(&entry),
+            vec![entry.clone()],
             7,
             &[
                 (positions.as_str(), position.as_slice()),
@@ -5608,7 +5608,7 @@ async fn inline_rows_commit_with_counters_only_under_their_datasets_keys() {
     );
     let error = catalog
         .add_inlined_data_and_advance_counters_under(
-            &[],
+            Vec::new(),
             7,
             &[(positions.as_str(), position.as_slice())],
         )
@@ -5631,7 +5631,7 @@ async fn inline_rows_commit_with_counters_only_under_their_datasets_keys() {
     ];
     assert_eq!(
         catalog
-            .add_inlined_data_and_advance_counters_under(std::slice::from_ref(&entry), 7, &groups)
+            .add_inlined_data_and_advance_counters_under(vec![entry.clone()], 7, &groups)
             .await
             .expect("commit under the dataset's own keys"),
         None
@@ -5650,7 +5650,7 @@ async fn inline_rows_commit_with_counters_only_under_their_datasets_keys() {
     assert_eq!(
         catalog
             .add_inlined_data_and_advance_counters_under(
-                std::slice::from_ref(&entry),
+                vec![entry.clone()],
                 8,
                 &[(positions.as_str(), next.as_slice())],
             )
@@ -6771,6 +6771,182 @@ fn not_staged_as_rows(staged: Result<StagedBatch>) -> &'static str {
         Err(Error::StagedRowsUnsupported { reason, .. }) => reason,
         other => panic!("expected a batch refused as rows, got: {other:?}"),
     }
+}
+
+/// The stored payload of inline entry `id` of the table, as its catalog
+/// holds it, decoded to `(id, value)` rows.
+async fn inline_entry_rows(provider: &CayenneTableProvider, id: &str) -> Vec<(i64, i64)> {
+    let entry = provider
+        .catalog()
+        .get_inlined_data(provider.table_id())
+        .await
+        .expect("read the inline entries")
+        .into_iter()
+        .find(|entry| entry.inlined_id == id)
+        .expect("the catalog holds the entry");
+    let mut rows = Vec::new();
+    for batch in
+        crate::provider::table::deserialize_inlined_entry(&entry).expect("decode the entry")
+    {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("ids");
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("values");
+        rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// A table that writes its dataset keeps the rows of a batch it stages, and
+/// the batch's commit on that table takes them: nothing is decoded, and the
+/// entry the catalog holds is the payload the stager encoded, even when the
+/// copy the batch carries holds other rows of the same length. Taking them
+/// removes them, so a second copy of the batch is decoded, and is already
+/// committed. A copy that does not declare what was kept is decoded and
+/// judged by what it carries, and the batch itself still commits afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_its_writer_staged_commits_from_the_rows_the_stager_kept() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_own",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    let queue = &provider.staged_commits;
+    // A batch of files first, whose times date the batches of rows.
+    let a1 = stage_in_form(provider, &[&[1]], "a", 1, StageAs::Files)
+        .await
+        .expect("stage a1");
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!((queue.rows_decoded(), queue.own_rows_kept()), (0, 0));
+
+    // Two record batches of one stream: one entry, kept as it decodes.
+    let a2 = stage_in_form(provider, &[&[10], &[11, 12]], "a", 2, StageAs::Rows)
+        .await
+        .expect("stage a2");
+    let a2_entry = entry_id(&a2);
+    assert_eq!(queue.own_rows_kept(), 1, "the table keeps what it staged");
+    let a2 = a2.encode();
+    assert_eq!(
+        commit_encoded(provider, &a2).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    assert_eq!(
+        (queue.rows_decoded(), queue.own_rows_kept()),
+        (0, 0),
+        "the commit took the kept rows and decoded nothing"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12])
+    );
+    assert_eq!(
+        inline_entry_rows(provider, &a2_entry).await,
+        rows_of([10, 11, 12])
+    );
+    assert_eq!(
+        commit_encoded(provider, &a2).await.expect("send a2 again"),
+        StagedCommit::AlreadyCommitted { position: 2 }
+    );
+    assert_eq!(
+        queue.rows_decoded(),
+        1,
+        "a second copy finds nothing kept, so its rows are decoded"
+    );
+
+    // A copy whose bytes carry other rows of the same length: the commit
+    // records what the stager encoded, which is what the kept rows are.
+    let a3 = stage_in_form(provider, &[&[20, 21]], "a", 3, StageAs::Rows)
+        .await
+        .expect("stage a3");
+    let a3_entry = entry_id(&a3);
+    let mut other_rows = a3;
+    {
+        let rows = other_rows.inline.as_mut().expect("a3 carries its rows");
+        let other = crate::provider::table::serialize_batches_to_ipc(&[id_value_batch(
+            schema(),
+            &[90, 91],
+            &[900, 910],
+        )])
+        .expect("encode other rows");
+        assert_eq!(
+            (other.len(), rows.encoding),
+            (
+                rows.payload.len(),
+                crate::inline_payload::Encoding::ArrowIpc
+            ),
+            "precondition: the other rows encode to the same length"
+        );
+        rows.payload = other;
+    }
+    assert_eq!(
+        provider
+            .commit_staged_files(other_rows)
+            .await
+            .expect("commit a3"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(queue.rows_decoded(), 1, "a3 was taken as kept");
+    assert_eq!(
+        inline_entry_rows(provider, &a3_entry).await,
+        rows_of([20, 21]),
+        "the catalog holds the rows the stager encoded"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12, 20, 21]),
+        "and a scan reads the same rows"
+    );
+
+    // A copy that declares another row count than was kept is decoded, and
+    // refused for what it carries; the batch as staged commits after it.
+    let a4 = stage_in_form(provider, &[&[30, 31]], "a", 4, StageAs::Rows)
+        .await
+        .expect("stage a4");
+    let a4 = a4.encode();
+    let mut miscounted = StagedBatch::decode(&a4).expect("decode a4");
+    miscounted.rows = 3;
+    let error = provider
+        .commit_staged_files(miscounted)
+        .await
+        .expect_err("a copy that declares another row count is refused");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { reason, .. }
+            if reason.contains("it carries 2 row(s), not the 3 it declares")),
+        "refused for the rows it carries, got: {error}"
+    );
+    assert_eq!(
+        (queue.rows_decoded(), queue.own_rows_kept()),
+        (2, 0),
+        "what was kept under the id is dropped with the copy that did not match it"
+    );
+    assert_eq!(
+        commit_encoded(provider, &a4).await.expect("commit a4"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(queue.rows_decoded(), 3);
+    let expected = rows_of([1, 10, 11, 12, 20, 21, 30, 31]);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, name).await, expected);
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected,
+        "a restarted writer reads the same rows"
+    );
 }
 
 /// A small batch is staged carrying its rows, writing nothing to the store,

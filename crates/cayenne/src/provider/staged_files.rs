@@ -169,6 +169,16 @@ limitations under the License.
 //! refused. Its publisher decodes the rows before the batch queues, and takes
 //! them only for the dataset's current schema and within the limits its own
 //! inline tier puts on an append.
+//!
+//! The rows are encoded once, where the batch is staged. A table that writes
+//! its dataset keeps what it staged ([`OwnStagedRows`]): the batches the
+//! entry decodes to, their column statistics and the payload. When the batch
+//! commits on that table, the commit takes those, so nothing is decoded, no
+//! row is read again, and the record takes the stager's payload as it is. A
+//! batch another process staged, or one this table no longer keeps, is
+//! decoded once, when it arrives. The checks of what the dataset is when the
+//! batch commits (its schema, its limits, whether it keeps appends inline)
+//! run under the write lock either way.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -591,6 +601,7 @@ pub(crate) struct StagedCommitQueue {
     waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
     retirement: SliceRetirement,
     store_time: StoreTime,
+    own_rows: OwnStagedRows,
 }
 
 impl Default for StagedCommitQueue {
@@ -599,7 +610,101 @@ impl Default for StagedCommitQueue {
             waiting: parking_lot::Mutex::default(),
             retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
             store_time: StoreTime::default(),
+            own_rows: OwnStagedRows::default(),
         }
+    }
+}
+
+/// The most batches' rows a table keeps for its own commits
+/// ([`OwnStagedRows`]).
+const OWN_ROWS_MAX: usize = 16;
+
+/// The most bytes of rows and payloads a table keeps for its own commits
+/// ([`OwnStagedRows`]).
+const OWN_ROWS_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// What a table that writes its dataset staged as one batch's rows
+/// ([`CayenneTableProvider::stage_append`]), kept for the batch's commit on
+/// the same table.
+struct OwnRows {
+    /// The id of the inline entry the rows commit as.
+    entry_id: String,
+    /// What the entry stores, as the stager encoded it.
+    payload: Vec<u8>,
+    encoding: crate::inline_payload::Encoding,
+    /// The length of the Arrow IPC stream the payload holds.
+    ipc_len: usize,
+    /// The identity of the rows' schema.
+    schema: u64,
+    rows: u64,
+    /// What the payload decodes to: the batches it was encoded from.
+    batches: Vec<arrow::record_batch::RecordBatch>,
+    /// The rows' column statistics, as a decode of the payload computes them.
+    stats: Arc<ColumnStatsAccumulator>,
+    /// What the batches and the payload hold in memory.
+    bytes: usize,
+}
+
+/// The rows of the batches a table staged for itself and has not committed
+/// yet, oldest first, each under the id of its inline entry.
+///
+/// An id is minted when its batch is staged and names that batch alone, and
+/// the batch's bytes are made from exactly what is kept here, so a batch
+/// that arrives under a kept id and declares the same rows is that batch:
+/// its commit takes the kept payload in place of the copy the bytes carry,
+/// and the kept batches in place of a decode. Taking them removes them, so a
+/// second copy of the batch is decoded like any other.
+///
+/// Bounded by [`OWN_ROWS_MAX`] and [`OWN_ROWS_MAX_BYTES`]: a batch that never
+/// commits here (its writer changed before it was sent) is dropped once newer
+/// ones need its place, and a batch dropped before its commit is decoded.
+#[derive(Default)]
+struct OwnStagedRows {
+    kept: parking_lot::Mutex<std::collections::VecDeque<OwnRows>>,
+    /// For tests: how many batches' rows were decoded from their payload at
+    /// their commit, in place of being taken from here.
+    #[cfg(test)]
+    decoded: std::sync::atomic::AtomicU64,
+}
+
+impl OwnStagedRows {
+    /// Keep `rows`, dropping the oldest kept past the bounds. Rows past the
+    /// byte bound on their own are not kept.
+    fn keep(&self, rows: OwnRows) {
+        if rows.bytes > OWN_ROWS_MAX_BYTES {
+            return;
+        }
+        let mut kept = self.kept.lock();
+        kept.push_back(rows);
+        let mut bytes: usize = kept.iter().map(|rows| rows.bytes).sum();
+        while kept.len() > OWN_ROWS_MAX || bytes > OWN_ROWS_MAX_BYTES {
+            let Some(dropped) = kept.pop_front() else {
+                break;
+            };
+            bytes = bytes.saturating_sub(dropped.bytes);
+        }
+    }
+
+    /// The rows kept under `entry_id`, which are no longer kept, when they
+    /// are what a batch declares: `rows` rows of the schema `schema`, as a
+    /// stream of `ipc_len` bytes in `encoding`. Rows kept under the id that
+    /// are not are dropped.
+    fn take(
+        &self,
+        entry_id: &str,
+        encoding: crate::inline_payload::Encoding,
+        ipc_len: usize,
+        schema: u64,
+        rows: u64,
+    ) -> Option<OwnRows> {
+        let mut kept = self.kept.lock();
+        let at = kept.iter().position(|own| own.entry_id == entry_id)?;
+        kept.remove(at).filter(|own| {
+            own.encoding == encoding
+                && own.ipc_len == ipc_len
+                && own.schema == schema
+                && own.rows == rows
+        })
     }
 }
 
@@ -772,6 +877,21 @@ impl StagedCommitQueue {
         );
     }
 
+    /// For tests: how many batches' rows a commit decoded from their
+    /// payload, in place of taking what the table kept when it staged them.
+    #[cfg(test)]
+    pub(crate) fn rows_decoded(&self) -> u64 {
+        self.own_rows
+            .decoded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// For tests: how many batches' rows the table keeps for their commit.
+    #[cfg(test)]
+    pub(crate) fn own_rows_kept(&self) -> usize {
+        self.own_rows.kept.lock().len()
+    }
+
     /// For tests: move this writer's clock `by` ahead.
     #[cfg(test)]
     pub(crate) fn advance_slice_retirement_clock(&self, by: std::time::Duration) {
@@ -813,8 +933,9 @@ struct QueuedBatch {
     reply: Reply,
 }
 
-/// A batch's rows ([`StagedRows`]), decoded and checked when the batch
-/// arrived, before it queued for the write lock.
+/// A batch's rows ([`StagedRows`]), checked when the batch arrived, before
+/// it queued for the write lock: decoded then, unless the table kept them
+/// from staging the batch ([`OwnStagedRows`]).
 struct CheckedRows {
     /// The inline entry the rows commit as, under the id the batch carries.
     entry: InlinedData,
@@ -999,12 +1120,40 @@ fn decode_staged_rows(
             "it carries {held} row(s), not the {rows} it declares"
         ));
     }
+    let stats = staged_rows_stats(&batches, schema)?;
+    Ok((batches, stats))
+}
+
+/// The column statistics of a staged batch's rows, `batches` of `schema`:
+/// bounds and null counts, without distinct-value sketches, as an inline
+/// append's. The reason they cannot be computed otherwise.
+///
+/// CPU-bound: call it off the async runtime.
+fn staged_rows_stats(
+    batches: &[arrow::record_batch::RecordBatch],
+    schema: &arrow_schema::Schema,
+) -> std::result::Result<ColumnStatsAccumulator, String> {
     let stats = ColumnStatsAccumulator::new_with_ndv(schema, false)
         .map_err(|error| format!("the statistics of its rows cannot be computed: {error}"))?;
-    for batch in &batches {
+    for batch in batches {
         stats.update(batch);
     }
-    Ok((batches, stats))
+    Ok(stats)
+}
+
+/// What staging a batch's rows encoded
+/// ([`CayenneTableProvider::encode_staged_rows`]).
+struct EncodedRows {
+    /// What one inline entry stores for the rows.
+    stored: crate::inline_payload::Stored,
+    /// The length of the Arrow IPC stream it holds.
+    ipc_len: usize,
+    /// For a table that keeps what it stages ([`OwnStagedRows`]): the
+    /// batches the entry decodes to, and their column statistics.
+    own: Option<(
+        Vec<arrow::record_batch::RecordBatch>,
+        ColumnStatsAccumulator,
+    )>,
 }
 
 /// A commit's catalog error, for each batch it answers.
@@ -1437,7 +1586,14 @@ impl CayenneTableProvider {
                 reason: "the batch has no rows",
             }));
         }
-        let (payload, ipc_len) = match self.encode_staged_rows(buffer.batches()).await {
+        // A table that writes its dataset commits the batch itself: it keeps
+        // what the rows encode from for that commit.
+        let keeps = self.writes_dataset();
+        let EncodedRows {
+            stored: payload,
+            ipc_len,
+            own,
+        } = match self.encode_staged_rows(buffer.batches(), keeps).await {
             Ok(Some(encoded)) => encoded,
             Ok(None) => {
                 return Ok(Err(NotStagedAsRows {
@@ -1474,6 +1630,27 @@ impl CayenneTableProvider {
                 reason: NO_FRESH_STORE_TIME,
             }));
         };
+        let entry_id = uuid::Uuid::now_v7().to_string();
+        if let Some((batches, stats)) = own {
+            let bytes = batches
+                .iter()
+                .map(arrow::record_batch::RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                .saturating_add(payload.bytes.len());
+            self.staged_commits.own_rows.keep(OwnRows {
+                entry_id: entry_id.clone(),
+                // The batch's bytes carry a copy for a writer in another
+                // process; this one is what the commit here records.
+                payload: payload.bytes.clone(),
+                encoding: payload.encoding,
+                ipc_len,
+                schema: identity,
+                rows: rows as u64,
+                batches,
+                stats: Arc::new(stats),
+                bytes,
+            });
+        }
         Ok(Ok(StagedBatch {
             hold: None,
             id: id.clone(),
@@ -1484,7 +1661,7 @@ impl CayenneTableProvider {
             partition_spec: Vec::new(),
             written_not_before_ms: Some(fresh.max(known.swept.unwrap_or(fresh))),
             inline: Some(StagedRows {
-                entry_id: uuid::Uuid::now_v7().to_string(),
+                entry_id,
                 payload: payload.bytes,
                 encoding: payload.encoding,
                 ipc_len: ipc_len as u64,
@@ -1501,10 +1678,15 @@ impl CayenneTableProvider {
     /// its limits ([`Self::inline_tier_admits`]), or the dataset's partition
     /// key cannot be computed for one of them, which a flush of the tier
     /// needs.
+    ///
+    /// With `keeps`, also what the entry decodes to, the batches it was
+    /// encoded from, with their column statistics, computed as a decode of
+    /// the entry computes them ([`staged_rows_stats`]).
     async fn encode_staged_rows(
         &self,
         batches: &[arrow::record_batch::RecordBatch],
-    ) -> Result<Option<(crate::inline_payload::Stored, usize)>> {
+        keeps: bool,
+    ) -> Result<Option<EncodedRows>> {
         let rows = batches
             .iter()
             .map(arrow::record_batch::RecordBatch::num_rows)
@@ -1516,23 +1698,38 @@ impl CayenneTableProvider {
         // rayon's pool, not on the async task.
         let compresses = self.writes_object_native_formats();
         let batches = batches.to_vec();
+        let schema = self.table_schema();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rayon::spawn(move || {
             let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let stream = match batches.as_slice() {
-                    [] | [_] => super::table::serialize_batches_to_ipc(&batches),
-                    [first, ..] => arrow::compute::concat_batches(first.schema_ref(), &batches)
-                        .and_then(|coalesced| {
-                            super::table::serialize_batches_to_ipc(std::slice::from_ref(&coalesced))
-                        }),
-                }?;
+                // One record batch, as the entry decodes to.
+                let batches = match batches.as_slice() {
+                    [] | [_] => batches,
+                    [first, ..] => {
+                        vec![arrow::compute::concat_batches(
+                            first.schema_ref(),
+                            &batches,
+                        )?]
+                    }
+                };
+                let stream = super::table::serialize_batches_to_ipc(&batches)?;
                 let ipc_len = stream.len();
                 let stored = if compresses {
                     crate::inline_payload::compress(stream)
                 } else {
                     crate::inline_payload::Stored::raw(stream)
                 };
-                Ok::<_, arrow::error::ArrowError>((stored, ipc_len))
+                // Rows whose statistics cannot be computed are not kept:
+                // their commit decodes them and says why.
+                let own = keeps
+                    .then(|| staged_rows_stats(&batches, &schema).ok())
+                    .flatten()
+                    .map(|stats| (batches, stats));
+                Ok::<_, arrow::error::ArrowError>(EncodedRows {
+                    stored,
+                    ipc_len,
+                    own,
+                })
             }));
             let _ = tx.send(encoded);
         });
@@ -1542,10 +1739,10 @@ impl CayenneTableProvider {
                 message: "Failed to encode the rows of a staged batch: the encode task stopped before it finished; stage the batch again".to_string(),
             });
         };
-        let (stored, ipc_len) = encoded.map_err(|source| Error::Arrow { source })?;
+        let encoded = encoded.map_err(|source| Error::Arrow { source })?;
         Ok(self
-            .inline_tier_admits(rows, ipc_len)
-            .then_some((stored, ipc_len)))
+            .inline_tier_admits(rows, encoded.ipc_len)
+            .then_some(encoded))
     }
 
     /// Write `data` at its final keys in the table's directory, for
@@ -2137,6 +2334,9 @@ impl CayenneTableProvider {
     /// the inline entry they commit as, with their column statistics (bounds
     /// and null counts, as an inline append's).
     ///
+    /// Rows this table staged and still keeps ([`OwnStagedRows`]) are taken
+    /// as kept, with their payload and statistics: nothing is decoded.
+    ///
     /// The checks that depend on what the dataset is when the batch commits
     /// (its schema and its limits) run again under the write lock
     /// ([`Self::accept_staged_rows`]).
@@ -2189,6 +2389,18 @@ impl CayenneTableProvider {
                 reason: ROWS_OVER_LIMITS,
             }
         );
+        // What this table kept when it staged the batch: its payload stands
+        // in for the copy the batch carries, and its batches for a decode.
+        let (payload, kept) = match self.staged_commits.own_rows.take(
+            &entry_id,
+            encoding,
+            declared_len,
+            declared,
+            rows,
+        ) {
+            Some(own) => (own.payload, Some((own.batches, own.stats))),
+            None => (payload, None),
+        };
         let stream_len = crate::inline_payload::stream_len(encoding, &payload)
             .map_err(|error| refused(format!("its rows cannot be read: {error}")))?;
         if stream_len != declared_len {
@@ -2215,22 +2427,33 @@ impl CayenneTableProvider {
             sequence_number: 0,
             created_at: String::new(),
         };
-        // Decompressing, decoding and reading the rows for their statistics
-        // is CPU-bound: on rayon's pool, not on the async task.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        rayon::spawn(move || {
-            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                decode_staged_rows(&entry, &schema, declared, rows)
-            }));
-            let _ = tx.send(decoded.map(|decoded| (entry, decoded)));
-        });
-        let Ok(Ok((entry, decoded))) = rx.await else {
-            return Err(Error::Internal {
-                table: table.to_string(),
-                message: "Failed to decode the rows of a staged batch: the decode task stopped before it finished; send the batch again".to_string(),
+        let (entry, batches, stats) = if let Some((batches, stats)) = kept {
+            (entry, batches, stats)
+        } else {
+            #[cfg(test)]
+            self.staged_commits
+                .own_rows
+                .decoded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Decompressing, decoding and reading the rows for their
+            // statistics is CPU-bound: on rayon's pool, not on the async
+            // task.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rayon::spawn(move || {
+                let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_staged_rows(&entry, &schema, declared, rows)
+                }));
+                let _ = tx.send(decoded.map(|decoded| (entry, decoded)));
             });
+            let Ok(Ok((entry, decoded))) = rx.await else {
+                return Err(Error::Internal {
+                    table: table.to_string(),
+                    message: "Failed to decode the rows of a staged batch: the decode task stopped before it finished; send the batch again".to_string(),
+                });
+            };
+            let (batches, stats) = decoded.map_err(refused)?;
+            (entry, batches, Arc::new(stats))
         };
-        let (batches, stats) = decoded.map_err(refused)?;
         if !self.partition_keys_compute(&batches, row_count).await {
             return Err(refused(
                 "the dataset's partition key cannot be computed for one of its rows, so its rows cannot be kept without data files".to_string(),
@@ -2240,7 +2463,7 @@ impl CayenneTableProvider {
             entry,
             schema: declared,
             ipc_len: declared_len,
-            stats: Arc::new(stats),
+            stats,
         })
     }
 
@@ -2475,7 +2698,7 @@ impl CayenneTableProvider {
                         match rows.entry.take() {
                             Some(entry) => {
                                 let added = self
-                                    .commit_rows_at_slice_position(&entry, sequence, &position)
+                                    .commit_rows_at_slice_position(entry, sequence, &position)
                                     .await;
                                 if added.is_ok() {
                                     // In flight from here until the round
@@ -2800,7 +3023,7 @@ impl CayenneTableProvider {
     /// otherwise.
     async fn commit_rows_at_slice_position(
         &self,
-        entry: &InlinedData,
+        entry: InlinedData,
         sequence: i64,
         position: &SlicePosition<'_>,
     ) -> Result<()> {
@@ -2819,7 +3042,7 @@ impl CayenneTableProvider {
         let held = self
             .native_catalog()?
             .add_inlined_data_and_advance_counters_under(
-                std::slice::from_ref(entry),
+                vec![entry],
                 sequence,
                 &[
                     (

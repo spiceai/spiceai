@@ -1064,7 +1064,7 @@ impl ObjectNativeCatalog {
     /// empty, or the commit is not accepted.
     pub async fn add_inlined_data_and_advance_counters_under(
         &self,
-        data: &[crate::metadata::InlinedData],
+        data: Vec<crate::metadata::InlinedData>,
         sequence: i64,
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
@@ -1080,17 +1080,17 @@ impl ObjectNativeCatalog {
                 groups.first().map_or("", |(key, _)| key)
             )));
         }
-        let domain = self.for_table(&first.table_id);
+        let table_id = first.table_id.clone();
+        let domain = self.for_table(&table_id);
         for (key, _) in groups {
             if !Arc::ptr_eq(&domain, &self.for_key(key)) {
                 return Err(invalid(format!(
-                    "the counters under '{key}' are not kept in the log of table '{}', so they cannot commit with its inline rows",
-                    first.table_id
+                    "the counters under '{key}' are not kept in the log of table '{table_id}', so they cannot commit with its inline rows"
                 )));
             }
         }
         domain
-            .add_inlined_data_and_advance_counters(&first.table_id, data, sequence, groups)
+            .add_inlined_data_and_advance_counters(&table_id, data, sequence, groups)
             .await
     }
 

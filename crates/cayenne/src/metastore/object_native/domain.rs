@@ -1567,7 +1567,8 @@ impl Domain {
     /// without the entries, nor the entries without the counters, whatever
     /// other change of the same table commits meanwhile.
     ///
-    /// Each entry is added under the id it carries. When the table already
+    /// Each entry is added under the id it carries, and its payload goes
+    /// into the record as it is, without a copy. When the table already
     /// holds an entry under one of them, nothing commits and that id is
     /// returned: adding it again would hold its rows twice, which the state
     /// refuses and which would stop the log. The check and the commit hold
@@ -1579,7 +1580,7 @@ impl Domain {
     pub(super) async fn add_inlined_data_and_advance_counters(
         &self,
         table_id: &str,
-        data: &[InlinedData],
+        data: Vec<InlinedData>,
         sequence: i64,
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
@@ -1590,7 +1591,7 @@ impl Domain {
         inner.ensure_accepting()?;
         let table = inner.table(table_id)?;
         let mut ids = std::collections::BTreeSet::new();
-        for entry in data {
+        for entry in &data {
             if entry.table_id != table_id {
                 return Err(invalid("inline data table does not match commit table"));
             }
@@ -1613,8 +1614,8 @@ impl Domain {
             return Ok(Some(held.inlined_id.clone()));
         }
         let mut actions: Vec<Action> = data
-            .iter()
-            .map(|entry| actions::add_inlined(table_id, entry, &entry.inlined_id, sequence))
+            .into_iter()
+            .map(|entry| actions::add_inlined_owned(entry, sequence))
             .collect();
         for (key, counters) in groups {
             actions.extend(counter_actions(&inner.reader.state, key, counters)?);
@@ -3496,7 +3497,7 @@ mod tests {
             domain
                 .add_inlined_data_and_advance_counters(
                     ROWS_TABLE,
-                    &[inline_entry("e1", b"rows-1", 3)],
+                    vec![inline_entry("e1", b"rows-1", 3)],
                     7,
                     &groups,
                 )
@@ -3562,7 +3563,7 @@ mod tests {
             domain
                 .add_inlined_data_and_advance_counters(
                     ROWS_TABLE,
-                    &[inline_entry("e1", b"rows-1-again", 3)],
+                    vec![inline_entry("e1", b"rows-1-again", 3)],
                     8,
                     &later_groups,
                 )
@@ -3580,7 +3581,7 @@ mod tests {
             domain
                 .add_inlined_data_and_advance_counters(
                     ROWS_TABLE,
-                    &[inline_entry("e2", b"rows-2", 1)],
+                    vec![inline_entry("e2", b"rows-2", 1)],
                     8,
                     &later_groups,
                 )
@@ -3635,7 +3636,7 @@ mod tests {
                 domain
                     .add_inlined_data_and_advance_counters(
                         ROWS_TABLE,
-                        &[inline_entry(id, id.as_bytes(), 2)],
+                        vec![inline_entry(id, id.as_bytes(), 2)],
                         number,
                         &groups,
                     )
