@@ -6782,6 +6782,80 @@ async fn a_round_gives_the_write_lock_up_for_an_earlier_write_that_needs_it() {
     );
 }
 
+/// A round that queued for the write lock longer than it may give the lock up
+/// for still gives it up for an inline write before it whose scope has not
+/// published: the wait for the lock does not count against that bound, so the
+/// batch commits once the scope's write is published instead of being refused
+/// as soon as the round has the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_that_queued_long_for_the_write_lock_still_gives_it_up() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_long_queue",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    let bound = std::time::Duration::from_secs(3);
+    provider.staged_commits.set_earlier_writes_wait(bound);
+    let a1 = rows_batch(provider, &[10], "a", 1, Some(STAGED_AT))
+        .await
+        .encode();
+    let ((), after_commit) = crate::catalog::with_same_record_commits(insert_batch(
+        provider,
+        id_value_batch(schema(), &[1], &[10]),
+    ))
+    .await;
+    assert!(
+        provider.has_held_publishes(),
+        "precondition: the scope's write waits for its record to be published"
+    );
+
+    let held = provider.write_lock_arc().lock_owned().await;
+    let mut commit = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move { commit_encoded(&table, &a1).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !provider.staged_commits.holds_rows() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the batch queues for the write lock");
+    // The time the round queues is what is under test: longer than it may
+    // give the lock up for.
+    tokio::time::sleep(bound + std::time::Duration::from_millis(250)).await;
+    drop(held);
+    // Time for a round that does not wait to answer.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut commit).await;
+    assert!(
+        early.is_err(),
+        "the round gives the lock up for the scope's unpublished write, got: {early:?}"
+    );
+
+    after_commit
+        .commit_pending_for(provider.catalog().as_ref(), provider.table_id())
+        .await
+        .expect("commit the scope's record");
+    after_commit.run().await;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(30), commit)
+            .await
+            .expect("the batch commits once the scope's write is published")
+            .expect("the commit's task")
+            .expect("commit a1"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10])
+    );
+}
+
 /// A caller that holds the table's write lock with an inline write of its
 /// own not yet published, and commits a batch that carries its rows under
 /// that hold, is answered: the batch is not committed, as its rows would be

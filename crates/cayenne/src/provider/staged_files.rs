@@ -622,6 +622,8 @@ pub(crate) struct StagedCommitQueue {
     retirement: SliceRetirement,
     store_time: StoreTime,
     own_rows: OwnStagedRows,
+    /// [`EARLIER_WRITES_WAIT`], other than in tests that set it.
+    earlier_writes_wait: parking_lot::Mutex<std::time::Duration>,
 }
 
 impl Default for StagedCommitQueue {
@@ -631,14 +633,15 @@ impl Default for StagedCommitQueue {
             retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
             store_time: StoreTime::default(),
             own_rows: OwnStagedRows::default(),
+            earlier_writes_wait: parking_lot::Mutex::new(EARLIER_WRITES_WAIT),
         }
     }
 }
 
 /// How long a round with a batch that carries its rows gives the write lock
 /// up, in all, for inline writes before it that may need the lock to publish
-/// ([`CayenneTableProvider::commit_staged_files`]). Past it the round commits
-/// without those batches.
+/// ([`CayenneTableProvider::commit_staged_files`]), from when it first gives
+/// it up. Past it the round commits without those batches.
 const EARLIER_WRITES_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The most batches' rows a table keeps for its own commits
@@ -897,6 +900,13 @@ impl StagedCommitQueue {
         *self.retirement.delay.lock() = delay;
     }
 
+    /// For tests: give the write lock up for earlier inline writes for `wait`
+    /// in all, instead of [`EARLIER_WRITES_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn set_earlier_writes_wait(&self, wait: std::time::Duration) {
+        *self.earlier_writes_wait.lock() = wait;
+    }
+
     /// For tests: move the clock that judges whether a file time a stager
     /// read is still fresh ([`STAMP_REFRESH`]) `by` ahead.
     #[cfg(test)]
@@ -935,8 +945,13 @@ impl StagedCommitQueue {
         self.waiting.lock().push(batch);
     }
 
+    /// How long a round gives the write lock up for earlier inline writes.
+    fn earlier_writes_wait(&self) -> std::time::Duration {
+        *self.earlier_writes_wait.lock()
+    }
+
     /// Whether a batch that carries its rows waits.
-    fn holds_rows(&self) -> bool {
+    pub(crate) fn holds_rows(&self) -> bool {
         self.waiting
             .lock()
             .iter()
@@ -2072,16 +2087,19 @@ impl CayenneTableProvider {
                 // of a scope that has not sealed publishes only after the
                 // scope has written the table again, under this lock, so the
                 // round does not wait for it here: it gives the lock up until
-                // that scope has published or sealed, then takes it again.
+                // that scope has published or sealed, then takes it again. The
+                // bound counts from when it first gives the lock up: how long
+                // it waited for the lock says nothing of the scope.
+                let bound = table.staged_commits.earlier_writes_wait();
+                let mut gave_up: Option<Instant> = None;
                 while table.staged_commits.holds_rows()
-                    && waited.elapsed() < EARLIER_WRITES_WAIT
+                    && gave_up.is_none_or(|since| since.elapsed() < bound)
                     && !table.sealed_inline_writes_published().await
                 {
+                    let since = *gave_up.get_or_insert_with(Instant::now);
                     drop(write_guard);
                     table
-                        .wait_for_unsealed_inline_writes(
-                            EARLIER_WRITES_WAIT.saturating_sub(waited.elapsed()),
-                        )
+                        .wait_for_unsealed_inline_writes(bound.saturating_sub(since.elapsed()))
                         .await;
                     write_guard = Arc::clone(&write_lock).lock_owned().await;
                 }
