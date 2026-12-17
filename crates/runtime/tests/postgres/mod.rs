@@ -56,6 +56,8 @@ pub mod replication_type_change;
 #[cfg(feature = "postgres")]
 pub mod schema_inference;
 #[cfg(feature = "postgres")]
+pub mod source_stopped;
+#[cfg(feature = "postgres")]
 pub mod write_back;
 #[cfg(feature = "postgres")]
 pub mod write_back_delivery;
