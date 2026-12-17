@@ -496,9 +496,9 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 /// serves `dataset` records that name ([`AcceleratedTable::dataset_name`]), so any name of the
 /// table (`public.events` for `events`) finds the writer of the table it names now. Before a
 /// table serves the name (its load recorded the writer and has not registered the table yet),
-/// the writer kept under the name itself is found; failing that, the one every other name of
-/// the same table that keeps a writer agrees on, so a stale entry under another spelling is
-/// never taken over a disagreeing one. No name of a table in another catalog or schema counts.
+/// the writer is the one every name of the same table that keeps one agrees on, and none when
+/// they disagree: a stale entry under one spelling never sends a batch of the table to another
+/// writer than the rest name. No name of a table in another catalog or schema counts.
 fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
     let status = df.runtime_status();
     let name = TableReference::parse_str(dataset);
@@ -509,21 +509,13 @@ fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
     if let Some(loaded_as) = served {
         return writer_id(status.dataset_writer(&loaded_as));
     }
-    let exact = status.dataset_writer(&name);
-    if !matches!(exact, runtime_status::WriterKnown::Unknown) {
-        return writer_id(exact);
-    }
-    let mut others = names_of(&crate::datafusion::resolve_table_reference(name.clone()))
+    let mut known = names_of(&crate::datafusion::resolve_table_reference(name))
         .into_iter()
-        .filter(|other| *other != name)
         .map(|other| status.dataset_writer(&other))
         .filter(|known| !matches!(known, runtime_status::WriterKnown::Unknown))
         .map(writer_id);
-    let first = others.next()?;
-    others
-        .all(|other| other == first)
-        .then_some(first)
-        .flatten()
+    let first = known.next()?;
+    known.all(|other| other == first).then_some(first).flatten()
 }
 
 /// The instance `known` names as the writer, by instance ID: this instance when it alone writes.
@@ -1491,16 +1483,13 @@ pub(crate) mod tests {
         ] {
             assert_eq!(known_writer(&df, name), None, "{name}");
         }
-        // Before a table loads, the writer kept under the name itself wins over a stale one
-        // under another spelling of the table, and spellings that disagree name no writer.
+        // Before a table loads, spellings of the table that keep different writers name none,
+        // whichever spelling is asked: a stale entry never wins.
         keep(TableReference::bare("ev3"), "w3");
         keep(TableReference::full("spice", "public", "ev3"), "stale");
-        assert_eq!(known_writer(&df, "ev3").as_deref(), Some("w3"));
-        assert_eq!(
-            known_writer(&df, "spice.public.ev3").as_deref(),
-            Some("stale")
-        );
-        assert_eq!(known_writer(&df, "public.ev3"), None);
+        for name in ["ev3", "public.ev3", "spice.public.ev3"] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
         // A writer kept only under the full name is found under the shorter ones.
         keep(TableReference::full("spice", "public", "ev4"), "w4");
         for name in ["ev4", "public.ev4"] {
@@ -1511,8 +1500,7 @@ pub(crate) mod tests {
         let (_, unelected) = tokio::sync::watch::channel(None::<Arc<str>>);
         df.runtime_status()
             .set_dataset_writer(&TableReference::partial("public", "ev5"), unelected);
-        assert_eq!(known_writer(&df, "ev5").as_deref(), Some("w5"));
-        for name in ["public.ev5", "spice.public.ev5"] {
+        for name in ["ev5", "public.ev5", "spice.public.ev5"] {
             assert_eq!(known_writer(&df, name), None, "{name}");
         }
         // `instance` keeps writer `w` for `ev`: found under every name of its table before the
