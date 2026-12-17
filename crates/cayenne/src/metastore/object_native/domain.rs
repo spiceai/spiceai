@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
-    metadata::{CreateTableOptions, TableStatistics},
+    metadata::{CreateTableOptions, SnapshotFile, TableStatistics},
 };
 use arrow_schema::SchemaRef;
 use cayenne_metastore_actions::{Action, DatasetState, Kind, ObjRef, Record, proto};
@@ -57,6 +57,17 @@ impl Domain {
         let inner = self.inner.take().await;
         match &inner.head {
             Head::Writer(writer) if inner.stop.is_none() => Some(writer.state().head.lease),
+            _ => None,
+        }
+    }
+
+    /// The generation this process took the log over at and commits under,
+    /// while it writes the log: unlike [`Self::writer_generation`], not the
+    /// last head read, which may carry a later writer's generation.
+    pub(super) async fn own_generation(&self) -> Option<u64> {
+        let inner = self.inner.take().await;
+        match &inner.head {
+            Head::Writer(writer) if inner.stop.is_none() => Some(writer.generation()),
             _ => None,
         }
     }
@@ -393,12 +404,21 @@ impl Domain {
     /// The state for a read: as of the last change that returned, without
     /// waiting for one in progress ([`StateSlot::published`]). While nothing is
     /// published it waits for the state ([`Self::take_serving`]).
+    ///
+    /// The state is the committed one, unless the caller reads the buffered
+    /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        if let Some(published) = self.inner.published() {
+        let buffered = crate::catalog::reads_buffered();
+        let published = if buffered {
+            self.inner.published_buffered()
+        } else {
+            self.inner.published()
+        };
+        if let Some(published) = published {
             return Ok(published);
         }
         // A returned lease of a log that serves reads holds the state it published.
-        Ok(Arc::clone(&self.take_serving().await?.reader))
+        Ok(Arc::clone(self.take_serving().await?.state_for_read()))
     }
 
     /// Initialization owns its retry loop, so it must not wait inside a read
@@ -527,10 +547,12 @@ impl Domain {
     /// writer's published state does, so the read does not wait; a replica
     /// takes the state and follows the writer's commits first.
     async fn read_followed(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        if let Some(published) = self.inner.published_by_writer() {
+        if !crate::catalog::reads_buffered()
+            && let Some(published) = self.inner.published_by_writer()
+        {
             return Ok(published);
         }
-        Ok(Arc::clone(&self.take_followed().await?.reader))
+        Ok(Arc::clone(self.take_followed().await?.state_for_read()))
     }
 
     /// The state, after following the writer's commits on a replica. Waits for
@@ -656,9 +678,12 @@ impl Domain {
             reopens: tokio::sync::watch::Sender::new(0),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
+                lending: std::sync::atomic::AtomicBool::new(false),
+                immediate,
                 reserved: std::sync::atomic::AtomicBool::new(false),
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
+                published_buffered: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
                 reading_back: Mutex::new(None),
@@ -668,6 +693,8 @@ impl Domain {
                 between_role_and_state: Mutex::new(None),
                 #[cfg(test)]
                 after_writer_gate_open: Mutex::new(None),
+                #[cfg(test)]
+                in_commit_return: Mutex::new(None),
             }),
         })
     }
@@ -768,6 +795,7 @@ impl Inner {
         if !matches!(self.head, Head::Writer(_)) {
             return Ok(());
         }
+        self.fold_sealed_batches()?;
         // A staged checkpoint uploads beside the commits. Its floor is recorded
         // once the upload has finished, and publishes with the next commit;
         // until then no other checkpoint starts. The head lists a bounded number
@@ -789,37 +817,18 @@ impl Inner {
         };
         let floor = head.floor.max(self.staged_checkpoint);
         let listed = head.batches.iter().filter(|&&end| end > floor).count();
-        if at <= floor || listed < self.config.checkpoint_after_batches {
+        if at <= floor || listed < self.checkpoint_after_batches() {
             return Ok(());
-        }
-        // Fold the records up to `at` into the floor state in place. They leave
-        // `since_floor` even if the checkpoint does not land: the floor state now
-        // holds them, and a later checkpoint is at `at` or past it.
-        let folded = self
-            .since_floor
-            .partition_point(|(commit, _)| *commit <= at);
-        for (_, records) in self.since_floor.drain(..folded) {
-            for record in &records {
-                if let Err(error) = self.floor_state.apply_in_place(record) {
-                    // These records already applied to the live state from the
-                    // same floor, so the floor state no longer describes the log.
-                    self.stop = Some(Stop::Refused);
-                    tracing::error!(
-                        "{}",
-                        refused_change_message(&self.dataset, &error.to_string())
-                    );
-                    return Err(invalid(error));
-                }
-            }
         }
         // The floor state shares its structure with this copy, so the copy is
         // cheap. The encoding runs on a blocking thread inside the upload, and
         // re-encodes only the pages whose content changed since the last one.
         let state = self.floor_state.clone();
         let encoder = Arc::clone(&self.page_encoder);
+        let page_uploads = self.config.checkpoint_page_uploads;
         let staged = self
             .writer_mut()?
-            .stage_paged_checkpoint(at, move || {
+            .stage_paged_checkpoint(at, page_uploads, move || {
                 encoder
                     .lock()
                     .encode(&state)
@@ -857,6 +866,55 @@ impl Inner {
         }
         self.checkpoint_upload = Some((at, upload));
         Ok(())
+    }
+
+    /// Fold the records of every sealed batch into the floor state, the state
+    /// the next checkpoint encodes.
+    ///
+    /// This runs at each commit, whether or not a checkpoint is due or one is
+    /// uploading: the fold is on the commit's path and takes time with what the
+    /// records hold, so a batch at a time keeps it short, and no record is held
+    /// in memory past its batch. (The first commit after a log opens folds
+    /// every sealed batch the open replayed.) The records leave `since_floor`
+    /// whether or not
+    /// a checkpoint at this batch end lands: the floor state now holds them,
+    /// and a later checkpoint is at this batch end or past it. An upload in
+    /// flight encodes its own copy of the state, which this leaves as it was.
+    fn fold_sealed_batches(&mut self) -> CatalogResult<()> {
+        let Head::Writer(writer) = &self.head else {
+            return Ok(());
+        };
+        let Some(&at) = writer.state().head.batches.last() else {
+            return Ok(());
+        };
+        let folded = self
+            .since_floor
+            .partition_point(|(commit, _)| *commit <= at);
+        for (_, records) in self.since_floor.drain(..folded) {
+            for record in &records {
+                if let Err(error) = self.floor_state.apply_in_place(record) {
+                    // These records already applied to the live state from the
+                    // same floor, so the floor state no longer describes the log.
+                    self.stop = Some(Stop::Refused);
+                    tracing::error!(
+                        "{}",
+                        refused_change_message(&self.dataset, &error.to_string())
+                    );
+                    return Err(invalid(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many sealed batches the head lists before this catalog checkpoints:
+    /// its configured cadence, and never more than half of what the head can
+    /// list, so a log with a small batch index checkpoints before it fills.
+    fn checkpoint_after_batches(&self) -> usize {
+        self.config
+            .checkpoint_after_batches
+            .min(self.config.log.max_listed_batches / 2)
+            .max(1)
     }
 
     /// Wait for the checkpoint upload at `at`, then record its floor, which
@@ -1138,7 +1196,7 @@ impl Inner {
         };
         let applied = applied.map(|state| {
             self.revision += 1;
-            self.replace_state(state);
+            self.advance_state(state);
         });
         Ok((
             Record {
@@ -1166,8 +1224,61 @@ impl Inner {
             .sum()
     }
 
+    /// Make `state`, the state with the next record applied, the one this log
+    /// writes from. The state readers see stays as it is until the change
+    /// commits (see [`Self::committed_record`]).
+    fn advance_state(&mut self, state: DatasetState) {
+        if self.committed.is_none() {
+            self.committed = Some(Arc::clone(&self.reader));
+        }
+        self.reader = Arc::new(
+            DatasetStateReader::from_state(
+                state,
+                Arc::clone(&self.reader.store),
+                self.reader.prefix.clone(),
+            )
+            .with_anchor(self.reader.anchor.clone()),
+        );
+    }
+
+    /// The committed state, which reads that readers share are served from.
+    pub(super) fn readers_state(&self) -> &Arc<DatasetStateReader> {
+        self.committed.as_ref().unwrap_or(&self.reader)
+    }
+
+    /// The state a read of the current task is served: the buffered one inside
+    /// [`crate::catalog::read_buffered`], the committed one otherwise.
+    pub(super) fn state_for_read(&self) -> &Arc<DatasetStateReader> {
+        if crate::catalog::reads_buffered() {
+            &self.reader
+        } else {
+            self.readers_state()
+        }
+    }
+
+    /// A commit of `record` was accepted: apply it to the committed state too.
+    /// Once nothing applied here waits for a commit, the state is the
+    /// committed one again.
+    pub(super) fn committed_record(&mut self, record: &Record) {
+        if let Some(committed) = self.committed.as_mut()
+            && let Err(error) = Arc::make_mut(committed).state.apply(record)
+        {
+            // The record applied to the state with every buffered change, and
+            // the log holds it now, so the committed state can no longer be
+            // told apart: stop, as a refused record does, until reopened.
+            self.stop = Some(Stop::Refused);
+            let message = refused_change_message(&self.dataset, &error.to_string());
+            tracing::error!("{message}");
+            return;
+        }
+        if self.pending.is_empty() && self.in_flight.is_none() {
+            self.committed = None;
+        }
+    }
+
     /// Replace the state with `state`, read back from the log.
     fn replace_state(&mut self, state: DatasetState) {
+        self.committed = None;
         self.reader = Arc::new(
             DatasetStateReader::from_state(
                 state,
@@ -1236,9 +1347,19 @@ impl Domain {
                 seq: dv.seq,
             })
             .collect();
+        // A retired file keeps its row until its delete, so it is told apart.
+        let live = table.live_snapshots();
+        let unpublished = table
+            .files
+            .keys()
+            .filter(|(snapshot, _)| !live.contains(snapshot.as_ref()))
+            .map(|(_, path)| cayenne_metastore_actions::TableState::file_key(path))
+            .filter(|key| !table.retired.contains(key))
+            .collect();
         Ok(Some(super::CacheableFiles {
             data,
             deletions,
+            unpublished,
             retired: table.retired.iter().cloned().collect(),
         }))
     }
@@ -1308,6 +1429,59 @@ impl Domain {
             .collect()
     }
 
+    /// The counter `name` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], read by its name alone; `None` when
+    /// none was kept, or for the empty name, which is the value of
+    /// [`Self::set_sidecar_value`], not a counter.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let reader = self.read().await?;
+        reader
+            .state
+            .positions
+            .get(&(key.to_string(), name.to_string()))
+            .map(|value| {
+                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
+                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
+                })?;
+                Ok(i64::from_be_bytes(bytes))
+            })
+            .transpose()
+    }
+
+    /// Remove the counters `names` kept under `key`, in one commit (or in the
+    /// enclosing deferred record); a name with no counter is skipped, and so
+    /// is the empty name, which is the value of [`Self::set_sidecar_value`].
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub(super) async fn clear_sidecar_counters(
+        &self,
+        key: &str,
+        names: &[String],
+    ) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        let actions: Vec<Action> = names
+            .iter()
+            .filter(|name| {
+                !name.is_empty()
+                    && inner
+                        .reader
+                        .state
+                        .positions
+                        .contains_key(&(key.to_string(), (*name).clone()))
+            })
+            .map(|name| super::position(key, name, None))
+            .collect();
+        if actions.is_empty() && inner.stop.is_none() {
+            return Ok(());
+        }
+        inner.commit(actions).await
+    }
+
     /// Change the value under `key` and advance its counters in the same commit.
     /// # Errors
     /// Returns an error when a counter name is empty or the commit is not accepted.
@@ -1322,14 +1496,6 @@ impl Domain {
             ValueChange::Set(value) => Some(Some(value)),
             ValueChange::Remove => Some(None),
         };
-        let mut highest = std::collections::BTreeMap::<&str, i64>::new();
-        for (name, count) in counters {
-            if name.is_empty() {
-                return Err(invalid(format!("a counter under '{key}' has no name")));
-            }
-            let entry = highest.entry(name.as_str()).or_insert(*count);
-            *entry = (*entry).max(*count);
-        }
         let mut inner = self.inner.take().await;
         let mut actions = Vec::new();
         if let Some(value) = value
@@ -1349,30 +1515,48 @@ impl Domain {
                 },
             )));
         }
-        for (name, count) in highest {
-            let stored = inner
-                .reader
-                .state
-                .positions
-                .get(&(key.to_string(), name.to_string()))
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-                .map(i64::from_be_bytes);
-            if stored.is_some_and(|stored| stored >= count) {
-                continue;
-            }
-            actions.push(Action::new(Kind::AdvanceSourcePosition(
-                proto::AdvanceSourcePosition {
-                    source: key.to_string(),
-                    partition: name.to_string(),
-                    position: count.to_be_bytes().to_vec(),
-                    clear: false,
-                },
-            )));
-        }
+        actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         if actions.is_empty() && inner.stop.is_none() {
             return Ok(());
         }
         inner.commit(actions).await
+    }
+
+    /// Record `files`, all of `table_id`, in their snapshots' manifests and
+    /// advance the counters of each `(key, counters)` of `groups` as
+    /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
+    /// enclosing deferred record): the counters never commit without the
+    /// files, nor the files without the counters, whatever other change of
+    /// the same table commits meanwhile.
+    ///
+    /// Only files the table does not name yet are added. When one of `files`
+    /// is in any snapshot's manifest, or retired, nothing commits and its path
+    /// is returned: naming it again would count its rows twice or make a
+    /// retired file live, which the state refuses and which would stop the
+    /// log. The check and the commit hold the log, so no retirement lands in
+    /// between.
+    /// # Errors
+    /// Returns an error when a counter name is empty, the table is unknown, or
+    /// the commit is not accepted.
+    pub(super) async fn add_new_snapshot_files_and_advance_counters(
+        &self,
+        table_id: &str,
+        files: &[SnapshotFile],
+        groups: &[(&str, &[(String, i64)])],
+    ) -> CatalogResult<Option<String>> {
+        let mut inner = self.inner.take().await;
+        if let Some(named) = first_named_file(inner.table(table_id)?, files) {
+            return Ok(Some(named));
+        }
+        let mut actions = snapshot_file_actions_with(files, false);
+        for (key, counters) in groups {
+            actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        }
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        inner.commit(actions).await?;
+        Ok(None)
     }
 
     /// The bookkeeping value under `key`, recording `make()` first when there
@@ -1391,7 +1575,7 @@ impl Domain {
         if let Some(value) = inner.reader.state.positions.get(&position) {
             return Ok(Some(value.clone()));
         }
-        if !matches!(inner.head, Head::Writer(_)) {
+        if !matches!(inner.head, Head::Writer(_) | Head::Lent) {
             return Ok(None);
         }
         let value = make();
@@ -1518,9 +1702,16 @@ impl Domain {
         drop_statistics: bool,
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
-        if !inner.reader.state.tables.contains_key(table_id) {
+        let Some(name) = inner
+            .reader
+            .state
+            .tables
+            .get(table_id)
+            .map(|t| t.name.clone())
+        else {
             return Ok(());
-        }
+        };
+        refuse_stored_column_name(&inner.reader.get_table(&name).await?, schema)?;
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
         let reference = inner.blob(schema.as_bytes()).await?;
         let mut batch = vec![Action::new(Kind::SetSchema(proto::SetSchema {
@@ -1537,6 +1728,32 @@ impl Domain {
         inner.commit(batch).await
     }
 }
+
+/// Refuses `evolved` as the schema of `stored` when it adds a column named like
+/// the JSON key columns the table's data files store
+/// ([`crate::json_shred::added_stored_column_name`]): the files written before
+/// it would read their stored values for it instead of NULL. Every schema this
+/// metastore commits for an existing table passes here, whichever path widened
+/// it.
+fn refuse_stored_column_name(
+    stored: &crate::metadata::TableMetadata,
+    evolved: &arrow_schema::Schema,
+) -> CatalogResult<()> {
+    if !crate::metastore_layout::is_object_native_data_path(&stored.path) {
+        return Ok(());
+    }
+    match crate::json_shred::added_stored_column_name(&stored.schema, evolved) {
+        Some(column) => Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Cannot evolve the schema of table '{}' in place: {}",
+                stored.table_name,
+                crate::json_shred::stored_column_name_refusal(column)
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
 impl Inner {
     /// Reopen an existing table under `options`, then check its live snapshots'
     /// data files on disk, as the SQLite catalog does.
@@ -1615,7 +1832,7 @@ impl Inner {
         }
         // Replicas serve the writer's stored settings and schema. Taking the
         // writer lease reloads the dataset and applies this instance's options.
-        if !matches!(self.head, Head::Writer(_)) {
+        if !matches!(self.head, Head::Writer(_) | Head::Lent) {
             return Ok(stored.table_id);
         }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
@@ -1650,7 +1867,7 @@ impl Inner {
         // visible only once committed. A replica applies no change and commits
         // nothing, so it keeps the stored one; it takes the configured one when
         // it reopens as the writer.
-        if matches!(self.head, Head::Writer(_)) {
+        if matches!(self.head, Head::Writer(_) | Head::Lent) {
             stored.vortex_config.cdc_durability = new_vc.cdc_durability;
         }
         stored
@@ -1687,6 +1904,7 @@ impl Inner {
                 classify(&stored.schema, &options.schema, &context)
                 && options.vortex_config.schema_evolution.allows(&plan)
             {
+                refuse_stored_column_name(&stored, &plan.evolved_schema)?;
                 let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(
                     plan.evolved_schema.as_ref(),
                 )?;
@@ -1892,6 +2110,7 @@ impl Inner {
                         // history it replayed tells whether it did.
                         let message = self.stop_message(Stop::Unresolved);
                         self.drop_unconfirmed(message, carried_landed);
+                        self.hand_outcomes_to(&mut reopened);
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
                         // yet keeps the log stopped, so the next retry reopens
@@ -1959,6 +2178,15 @@ impl Inner {
                 // log's vote aborts and leaves it to this log. Only the reopen
                 // resolves prepared transactions from their decisions.
                 if !self.reader.state.prepared.is_empty() {
+                    return Ok(false);
+                }
+                // Changes buffered behind the attempt were answered with its
+                // unknown outcome, so their writers may check for them, find
+                // them absent and write them again. Resuming here would keep
+                // them buffered for the next commit to carry, so only the
+                // reopen, which keeps what committed and nothing buffered,
+                // resumes this log.
+                if !self.pending.is_empty() {
                     return Ok(false);
                 }
                 self.accepted(commit, unresolved.record).await;
@@ -2030,6 +2258,26 @@ impl Inner {
         Ok(())
     }
 
+    /// Give the changes' outcomes to `next`, the state that replaces this one,
+    /// failing every change still buffered, which `next` does not carry. The
+    /// ids keep counting from here, so a write still waiting on a change of
+    /// this state never takes a change of `next` for its own.
+    fn hand_outcomes_to(&mut self, next: &mut Self) {
+        let dropped: Vec<u64> = self
+            .pending
+            .drain(..)
+            .flat_map(|buffer| buffer.ids)
+            .collect();
+        self.outcomes.failed(
+            dropped,
+            &format!(
+                "{} read its state back from what committed, so a change that had not committed was not saved; retry it.",
+                subject(&self.dataset)
+            ),
+        );
+        next.outcomes = std::mem::take(&mut self.outcomes);
+    }
+
     /// Take the log over as its writer at `generation` (the head's next when
     /// `None`): the same open a writer does at startup, which raises the
     /// head's generation so the previous writer's next commit fails, then
@@ -2059,6 +2307,7 @@ impl Inner {
         // outcome is unknown can no longer land, and the history it replayed
         // tells whether it did.
         self.drop_unconfirmed(not_writer_message(&self.dataset), carried_landed);
+        self.hand_outcomes_to(&mut writer);
         *self = writer;
         self.resolve_decided_transactions().await
     }
@@ -2088,11 +2337,16 @@ impl Inner {
         let pending_message = unconfirmed
             .as_ref()
             .map_or(message, |unconfirmed| unconfirmed.message.clone());
+        // The writes waiting on those changes learn it too, each with the
+        // same error ([`super::group_commit::BufferOutcomes`]).
+        let mut dropped = Vec::new();
         for buffer in std::mem::take(&mut self.pending) {
+            dropped.extend(buffer.ids);
             for scope in buffer.scopes {
                 scope.dropped_by(&pending_message);
             }
         }
+        self.outcomes.failed(dropped, &pending_message);
         let Some(unconfirmed) = unconfirmed else {
             return;
         };
@@ -2196,7 +2450,7 @@ impl Inner {
             lease,
         };
         let stop = match head {
-            Head::Writer(_) => None,
+            Head::Writer(_) | Head::Lent => None,
             Head::Replica(_) => Some(Stop::Replica),
         };
         (
@@ -2227,6 +2481,9 @@ impl Inner {
                 page_encoder: new_page_encoder(),
                 checkpoint_upload: None,
                 pending: Vec::new(),
+                in_flight: None,
+                committed: None,
+                outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
             },
             opened,
@@ -2246,6 +2503,7 @@ impl Inner {
         match &self.head {
             Head::Writer(writer) => Ok(writer),
             Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
 
@@ -2253,6 +2511,7 @@ impl Inner {
         match &mut self.head {
             Head::Writer(writer) => Ok(writer),
             Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
 
@@ -2266,7 +2525,7 @@ impl Inner {
         &mut self,
         served: u64,
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
-        if matches!(self.head, Head::Writer(_)) {
+        if matches!(self.head, Head::Writer(_) | Head::Lent) {
             return self.confirm_writer_current(served).await;
         }
         let Head::Replica(reader) = &mut self.head else {
@@ -2295,6 +2554,8 @@ impl Inner {
                     return Err(error);
                 }
                 Arc::make_mut(&mut self.reader).state = state;
+                // A replica's state is what the writer committed.
+                self.committed = None;
             }
             Poll::Reopen => {
                 // The writer checkpointed past this replica's cursor and the
@@ -2429,10 +2690,108 @@ impl Inner {
     }
 }
 
+/// Only a caller that buffers takes the state while the head writer is lent
+/// ([`super::slot::StateSlot::take`]), so this is a bug if reached.
+fn lent_error(dataset: &str) -> CatalogError {
+    CatalogError::InvalidOperationNoSource {
+        message: format!(
+            "{} could not commit a change because another commit had its writer; retry the change.",
+            subject(dataset)
+        ),
+    }
+}
+
 fn replica_error(dataset: &str) -> CatalogError {
     CatalogError::InvalidOperationNoSource {
         message: replica_change_message(dataset),
     }
+}
+
+/// The actions that move each named counter under `key` up to its given value,
+/// keeping the larger of the stored and given values; none for a counter
+/// already at or past it.
+fn counter_actions(
+    state: &DatasetState,
+    key: &str,
+    counters: &[(String, i64)],
+) -> CatalogResult<Vec<Action>> {
+    let mut highest = std::collections::BTreeMap::<&str, i64>::new();
+    for (name, count) in counters {
+        if name.is_empty() {
+            return Err(invalid(format!("a counter under '{key}' has no name")));
+        }
+        let entry = highest.entry(name.as_str()).or_insert(*count);
+        *entry = (*entry).max(*count);
+    }
+    let mut actions = Vec::new();
+    for (name, count) in highest {
+        let stored = state
+            .positions
+            .get(&(key.to_string(), name.to_string()))
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(i64::from_be_bytes);
+        if stored.is_some_and(|stored| stored >= count) {
+            continue;
+        }
+        actions.push(Action::new(Kind::AdvanceSourcePosition(
+            proto::AdvanceSourcePosition {
+                source: key.to_string(),
+                partition: name.to_string(),
+                position: count.to_be_bytes().to_vec(),
+                clear: false,
+            },
+        )));
+    }
+    Ok(actions)
+}
+
+/// The actions that record `files` in their snapshots' manifests, one per
+/// `(table, snapshot)`, replacing rows a snapshot already names.
+/// The path of the first of `files` that `table` names already: in any
+/// snapshot's manifest, or retired.
+fn first_named_file(
+    table: &cayenne_metastore_actions::TableState,
+    files: &[SnapshotFile],
+) -> Option<String> {
+    if let Some(retired) = files.iter().find(|file| {
+        table
+            .retired
+            .contains(&cayenne_metastore_actions::TableState::file_key(
+                &file.file_path,
+            ))
+    }) {
+        return Some(retired.file_path.clone());
+    }
+    let declared: std::collections::HashSet<&str> =
+        files.iter().map(|file| file.file_path.as_str()).collect();
+    table
+        .files
+        .keys()
+        .find(|(_, path)| declared.contains(path.as_ref()))
+        .map(|(_, path)| path.to_string())
+}
+
+pub(super) fn snapshot_file_actions(files: &[SnapshotFile]) -> Vec<Action> {
+    snapshot_file_actions_with(files, true)
+}
+
+/// The actions that add `files` to their snapshots' manifests; with `upsert`
+/// false, the state refuses one a snapshot already names.
+fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Action> {
+    let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
+    for file in files {
+        match groups
+            .iter_mut()
+            .find(|(table, snapshot, _)| *table == file.table_id && *snapshot == file.snapshot_id)
+        {
+            Some((_, _, rows)) => rows.push(file.clone()),
+            None => groups.push((&file.table_id, &file.snapshot_id, vec![file.clone()])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, upsert))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2440,7 +2799,7 @@ mod tests {
     use super::super::unit::Units;
     use super::super::{LeaseSettings, WriteUnits};
     use super::{
-        Access, Arc, DatasetState, DatasetStateReader, Domain, NativeCatalogConfig, Reader,
+        Access, Arc, DatasetState, DatasetStateReader, Domain, Head, NativeCatalogConfig, Reader,
         replay_state,
     };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
@@ -2467,6 +2826,50 @@ mod tests {
             .positions
             .get(&(KEY.to_string(), String::new()))
             .cloned()
+    }
+
+    /// A panic while a group commit returns the head writer, after its
+    /// outcome is recorded, ends the writer's lending all the same: a write
+    /// that needs the writer still commits.
+    #[tokio::test]
+    async fn a_panic_while_a_commit_returns_the_writer_does_not_stall_the_log() {
+        use crate::catalog::MetadataCatalog;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            store,
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        *domain.inner.in_commit_return.lock() = Some(Box::new(|_| {
+            panic!("injected: a panic while the commit returns the writer");
+        }));
+        let flushed = crate::catalog::with_deferred_commits(async {
+            domain.set_sidecar_value(KEY, Some(b"1".to_vec())).await?;
+            domain.commit_pending().await
+        })
+        .await;
+        assert!(
+            flushed.is_err(),
+            "the commit's task panicked, so its caller is told: {flushed:?}"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            domain.set_sidecar_value(KEY, Some(b"2".to_vec())),
+        )
+        .await
+        .expect("a write that needs the head writer is not left waiting for it")
+        .expect("the write commits");
+        let reader = domain
+            .inner
+            .published()
+            .expect("the log publishes its state");
+        assert_eq!(value(&reader), Some(b"2".to_vec()));
     }
 
     /// The two instances' write units, kept alive while the test runs: a unit
@@ -2562,6 +2965,218 @@ mod tests {
             .expect("a leased log has a unit")
             .keep()
             .await;
+    }
+
+    /// A log of two-record batches, for the tests of what a commit folds.
+    async fn two_record_batches(
+        store: &Arc<dyn ObjectStore>,
+        checkpoint_after_batches: usize,
+        max_listed_batches: usize,
+    ) -> Arc<Domain> {
+        Arc::new(
+            Domain::create_with_config(
+                Arc::clone(store),
+                Path::from("catalog"),
+                NativeCatalogConfig {
+                    log: object_store_occ::headlog::HeadLogConfig {
+                        batch_max_records: 2,
+                        max_listed_batches,
+                        ..object_store_occ::headlog::HeadLogConfig::default()
+                    },
+                    checkpoint_after_batches,
+                    ..NativeCatalogConfig::default()
+                },
+                false,
+                None,
+                "",
+                None,
+            )
+            .await
+            .expect("create the log"),
+        )
+    }
+
+    /// Commit `value` under [`KEY`], then check what the commit left to fold:
+    /// exactly the records after the newest sealed batch, with the floor state
+    /// holding the value the last record of that batch wrote. `written` maps
+    /// each commit to its value, and gains this one. Returns the head's floor
+    /// and how many batches it lists.
+    async fn commit_and_check_the_fold(
+        domain: &Arc<Domain>,
+        value: u8,
+        written: &mut std::collections::BTreeMap<u64, Vec<u8>>,
+    ) -> (u64, usize) {
+        domain
+            .set_sidecar_value(KEY, Some(vec![value]))
+            .await
+            .expect("commit a record");
+        let inner = domain.inner.take().await;
+        let Head::Writer(writer) = &inner.head else {
+            panic!("the log's creator writes it");
+        };
+        let head = &writer.state().head;
+        written.insert(head.commit, vec![value]);
+        let folded_through = head.batches.last().copied().unwrap_or(head.floor);
+        let waiting: Vec<u64> = inner.since_floor.iter().map(|(at, _)| *at).collect();
+        assert_eq!(
+            waiting,
+            (folded_through + 1..=head.commit).collect::<Vec<_>>(),
+            "after value {value}: the records still to fold, with batches ending at {:?}",
+            head.batches
+        );
+        assert_eq!(
+            inner
+                .floor_state
+                .positions
+                .get(&(KEY.to_string(), String::new())),
+            written
+                .range(..=folded_through)
+                .next_back()
+                .map(|(_, value)| value),
+            "after value {value}: the floor state holds the records through commit {folded_through}"
+        );
+        (head.floor, head.batches.len())
+    }
+
+    /// The records of each sealed batch are folded into the checkpoint's state
+    /// when the batch seals, also while no checkpoint is due. A commit then
+    /// folds one batch of records, not every batch since the last checkpoint,
+    /// and no record is held in memory until the next one.
+    #[tokio::test]
+    async fn each_sealed_batch_is_folded_whether_or_not_a_checkpoint_is_due() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // No checkpoint comes due within the test.
+        let domain = two_record_batches(&store, usize::MAX, 1024).await;
+        let mut written = std::collections::BTreeMap::new();
+        let mut sealed_batches = 0;
+        for value in 0..24 {
+            let (floor, batches) = commit_and_check_the_fold(&domain, value, &mut written).await;
+            assert_eq!(floor, 0, "no checkpoint was recorded");
+            sealed_batches = batches;
+        }
+        assert!(
+            sealed_batches >= 8,
+            "the records sealed batches: {sealed_batches}"
+        );
+    }
+
+    /// Batches that seal while a checkpoint uploads are folded as they seal
+    /// too, and the checkpoint that upload publishes, with the ones after it,
+    /// reopens to the state the writer holds.
+    #[tokio::test]
+    async fn sealed_batches_are_folded_while_a_checkpoint_uploads() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+        let domain = two_record_batches(&store, 1, 1024).await;
+        requests.arm(
+            Op::Create,
+            |path| path.as_ref().contains("/pages/"),
+            Fault::Hold,
+        );
+        let mut written = std::collections::BTreeMap::new();
+        let mut next = 0;
+        // The first checkpoint's upload holds at its first page.
+        let held = loop {
+            commit_and_check_the_fold(&domain, next, &mut written).await;
+            next += 1;
+            assert!(next < 16, "no checkpoint upload reached a page");
+            if domain.inner.take().await.checkpoint_upload.is_some() {
+                break tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    requests.wait_held(None),
+                )
+                .await
+                .expect("the checkpoint upload reaches its first page");
+            }
+        };
+        let batches_when_held = {
+            let inner = domain.inner.take().await;
+            assert!(inner.checkpoint_upload.is_some(), "the upload is in flight");
+            let Head::Writer(writer) = &inner.head else {
+                panic!("the log's creator writes it");
+            };
+            writer.state().head.batches.len()
+        };
+        for _ in 0..12 {
+            let (floor, _) = commit_and_check_the_fold(&domain, next, &mut written).await;
+            next += 1;
+            assert_eq!(floor, 0, "the held checkpoint publishes no floor");
+        }
+        let batches_folded_during_the_upload = {
+            let inner = domain.inner.take().await;
+            let Head::Writer(writer) = &inner.head else {
+                panic!("the log's creator writes it");
+            };
+            writer.state().head.batches.len() - batches_when_held
+        };
+        assert!(
+            batches_folded_during_the_upload >= 4,
+            "batches sealed while the upload was held: {batches_folded_during_the_upload}"
+        );
+
+        requests.deliver(held).await.expect("the page lands");
+        requests.respond(held).expect("release its response");
+        let mut floor = 0;
+        for _ in 0..12 {
+            (floor, _) = commit_and_check_the_fold(&domain, next, &mut written).await;
+            next += 1;
+            // The upload's task finishes between commits.
+            tokio::task::yield_now().await;
+        }
+        assert!(floor > 0, "a checkpoint published its floor");
+
+        let last = written.values().next_back().cloned();
+        assert_eq!(
+            value(&domain.read().await.expect("the writer's state")),
+            last
+        );
+        let (reader, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        let floor = reader.state().head.floor;
+        assert!(floor > 0, "the log opens from a checkpoint");
+        let replayed = replay_state(opened).expect("replay the log");
+        // Each commit wrote its own value, so the checkpoint's root alone
+        // shows which commit's state it encodes.
+        assert_eq!(
+            replayed
+                .floor_state
+                .positions
+                .get(&(KEY.to_string(), String::new())),
+            written.get(&floor),
+            "the checkpoint at commit {floor} holds the state that commit left"
+        );
+        assert_eq!(
+            replayed
+                .state
+                .positions
+                .get(&(KEY.to_string(), String::new()))
+                .cloned(),
+            last,
+            "the checkpoint and the records after it replay to the writer's state"
+        );
+    }
+
+    /// A log whose head can list fewer batches than the default cadence waits
+    /// for still checkpoints before its batch index fills.
+    #[tokio::test]
+    async fn a_small_batch_index_checkpoints_before_it_fills() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let default_cadence = NativeCatalogConfig::default().checkpoint_after_batches;
+        assert!(default_cadence > 4, "the cadence exceeds the index below");
+        let domain = two_record_batches(&store, default_cadence, 4).await;
+        let mut written = std::collections::BTreeMap::new();
+        let mut floor = 0;
+        for value in 0..40 {
+            (floor, _) = commit_and_check_the_fold(&domain, value, &mut written).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(floor > 0, "a checkpoint published its floor");
     }
 
     /// Buffered commits publish joined into one record, whose steps run once

@@ -52,7 +52,6 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
@@ -959,7 +958,7 @@ pub struct Refresher {
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -979,6 +978,10 @@ pub struct Refresher {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; the checkpoint after it records the source
+    /// schema it read.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl std::fmt::Debug for Refresher {
@@ -1005,7 +1008,7 @@ impl Refresher {
         cpu_runtime: Option<Handle>,
         cdc_apply_runtime: Option<Handle>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -1045,6 +1048,7 @@ impl Refresher {
             data_update_publisher: None,
             initial_status: None,
             append_cursor_store: None,
+            source_schema_evolution: None,
         }
     }
 
@@ -1213,6 +1217,16 @@ impl Refresher {
     /// Set whether the acceleration uses S3 Express One Zone storage.
     pub fn with_s3_express_acceleration(&mut self, is_s3_express: bool) -> &mut Self {
         self.is_s3_express_acceleration = is_s3_express;
+        self
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    pub fn with_source_schema_evolution(
+        &mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> &mut Self {
+        self.source_schema_evolution = evolution;
         self
     }
 
@@ -1676,6 +1690,9 @@ impl Refresher {
             refresh_task_runner.with_engine_type_rewrites(self.engine_type_rewrites);
 
         refresh_task_runner =
+            refresh_task_runner.with_source_schema_evolution(self.source_schema_evolution.clone());
+
+        refresh_task_runner =
             refresh_task_runner.with_snapshot_refresh_state(self.snapshot_refresh_state.clone());
 
         refresh_task_runner =
@@ -1709,6 +1726,7 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let accelerator = Arc::clone(&self.accelerator);
+        let source_schema_evolution = self.source_schema_evolution.clone();
 
         let synchronize_with = self.synchronize_with.clone();
 
@@ -1952,6 +1970,21 @@ impl Refresher {
 
                         if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer {
                             let refresh_sql = refresh.read().await.sql.as_ref().map(RefreshSQL::to_sql);
+                            // Once a full refresh took a new source schema (evolving the table
+                            // to it), the checkpoint records that schema, as a restart would.
+                            let checkpoint_schema = match source_schema_evolution
+                                .as_ref()
+                                .and_then(super::refresh_task::SourceSchemaEvolution::adopted_schema)
+                            {
+                                Some(adopted_schema) => canonical_checkpoint_schema(
+                                    &accelerator.schema(),
+                                    &super::checkpoint_primary_key::with_acceleration_primary_key(
+                                        adopted_schema,
+                                        &accelerator,
+                                    ),
+                                ),
+                                None => Arc::clone(&checkpoint_schema),
+                            };
                             create_checkpoint_and_snapshot(
                                 checkpointer,
                                 snapshot_manager.as_ref(),
@@ -2945,7 +2978,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3264,7 +3297,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3370,7 +3403,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.caching(&Some(Arc::clone(&caching)));
@@ -3510,7 +3543,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.checkpointer(Some(MockCheckpointer::new_arc(
@@ -3708,7 +3741,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.set_initial_status(Some(status::ComponentStatus::Ready));
         refresher
@@ -3773,7 +3806,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
 
         refresher.with_refresh_completion(refresh_completion.clone());
@@ -3982,7 +4015,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4134,7 +4167,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4270,7 +4303,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4476,7 +4509,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());

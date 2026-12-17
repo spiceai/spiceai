@@ -39,7 +39,7 @@ use object_store::{
 };
 use object_store_cache::testing::{
     self, BlockHeat, BlockKey, BlockStore, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
-    StoreCounters, StoredMeta, Tuning,
+    StoreCounters, StoredMeta, Stream, Tuning,
 };
 use object_store_cache::{Cacheable, Error, NodeCache, NodeCacheConfig, Space, VolumeSpace};
 use parking_lot::Mutex;
@@ -111,7 +111,8 @@ impl BlockStore for FaultStore {
         key: &BlockKey,
         bytes: Bytes,
         meta: &StoredMeta,
-    ) -> object_store_cache::Result<()> {
+        stream: Stream,
+    ) -> object_store_cache::Result<bool> {
         self.puts_started.fetch_add(1, Ordering::SeqCst);
         if self.gate_puts.load(Ordering::SeqCst) {
             let released = self.release_puts.notified();
@@ -124,14 +125,14 @@ impl BlockStore for FaultStore {
         if !self.put_delay.is_zero() {
             tokio::time::sleep(self.put_delay).await;
         }
-        self.inner.put(key, bytes, meta).await
+        self.inner.put(key, bytes, meta, stream).await
     }
     async fn get(&self, key: &BlockKey) -> object_store_cache::Result<Option<Bytes>> {
         if self.slow_gets.load(Ordering::SeqCst) {
             tokio::time::sleep(self.get_delay).await;
         }
         if self.fail_gets.load(Ordering::SeqCst) {
-            return Err(injected("read", "slabs/slab-00000000.dat", "read"));
+            return Err(injected("read", "blocks/slabs/slab-00000000.dat", "read"));
         }
         self.inner.get(key).await
     }
@@ -152,7 +153,7 @@ impl BlockStore for FaultStore {
                 found: vec![None; reads.len()],
                 errors: vec![PartsError {
                     parts: reads.len(),
-                    error: injected("read", "slabs/slab-00000000.dat", "read"),
+                    error: injected("read", "blocks/slabs/slab-00000000.dat", "read"),
                 }],
             };
         }
@@ -166,7 +167,11 @@ impl BlockStore for FaultStore {
     }
     async fn remove_objects(&self, objects: &[ObjectKey]) -> object_store_cache::Result<u64> {
         if self.fail_remove.load(Ordering::SeqCst) {
-            return Err(injected("write", "slabs/slab-00000000.del", "tombstone"));
+            return Err(injected(
+                "write",
+                "blocks/slabs/slab-00000000.del",
+                "tombstone",
+            ));
         }
         self.inner.remove_objects(objects).await
     }
@@ -717,6 +722,7 @@ pub(crate) fn config(dir: &std::path::Path) -> NodeCacheConfig {
         budget_bytes: 1 << 30,
         volume: Arc::new(TestVolume::roomy()),
         in_container: false,
+        file_bytes: None,
     }
 }
 
@@ -760,9 +766,15 @@ pub(crate) async fn put(store: &TestStore, path: &str, bytes: &Bytes) {
         .expect("put");
 }
 
-/// The slab directory of the cache or slab store in `dir`.
+/// The slab directory of the slab store in `dir`; a cache's slab store is in
+/// its [`blocks_dir`].
 pub(crate) fn slab_dir(dir: &std::path::Path) -> PathBuf {
     dir.join(testing::SLAB_DIR)
+}
+
+/// The folder of the blocks in the cache directory `dir`.
+pub(crate) fn blocks_dir(dir: &std::path::Path) -> PathBuf {
+    dir.join(testing::BLOCKS_DIR)
 }
 
 /// Sorted names of the entries in `dir`.
