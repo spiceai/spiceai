@@ -545,7 +545,7 @@ and SlateDB all write data files this way.
   makes each compaction copy every file it does not rewrite, about one copy per
   file in the table, and the copies run one request at a time (a 128 MB copy
   measured P99 2.2 s on S3 Standard). Copied files lose their caches, and
-  position deletes do not survive a copy. None of Iceberg, Delta Lake,
+  each copy's position deletes must be pointed at it. None of Iceberg, Delta Lake,
   DuckLake, Lance, Hudi or Paimon keeps a folder per version.
 - *Alternative: keep staging and copying.* Correct, but each staged file adds a
   write-ahead file, a copy, two deletes and about eight sequential round trips,

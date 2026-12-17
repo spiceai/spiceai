@@ -109,6 +109,40 @@ fn whole_set(files: &[(String, u64)]) -> CompactionCandidate<&str> {
     }
 }
 
+/// The pick a small-file pass makes when its picker takes every file it is offered:
+/// the files whose position deletes have settled, or every file when fewer than two
+/// have, with the settled files whose deletes it retires.
+fn pass_pick<'a>(
+    provider: &CayenneTableProvider,
+    files: &'a [(String, u64)],
+) -> CompactionCandidate<&'a str> {
+    let unsettled = provider.unsettled_position_deleted_files_now();
+    let settled: Vec<(String, u64)> = files
+        .iter()
+        .filter(|(path, _)| !unsettled.contains(file_name_of(path)))
+        .cloned()
+        .collect();
+    let offered: HashSet<&str> = if settled.len() >= 2 {
+        settled.iter().map(|(path, _)| file_name_of(path)).collect()
+    } else {
+        files.iter().map(|(path, _)| file_name_of(path)).collect()
+    };
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: files
+            .iter()
+            .filter(|(path, _)| offered.contains(file_name_of(path)))
+            .map(|(path, _)| path.as_str())
+            .collect(),
+        total_bytes: files
+            .iter()
+            .filter(|(path, _)| offered.contains(file_name_of(path)))
+            .map(|(_, size)| *size)
+            .sum(),
+    };
+    provider.with_position_deleted_files(candidate, files, &unsettled)
+}
+
 /// An append that lands after a PK-less table's subset pass listed its files only adds
 /// files to the source snapshot, so the pass carries them into its snapshot instead of
 /// aborting: it commits, and every row — the appended ones included — stays visible,
@@ -356,7 +390,7 @@ async fn pk_less_subset_rewrite_commits_past_an_update_of_another_file_and_retri
         "an update of a file the pass merges aborts it"
     );
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert!(
         provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
         "nothing closes the subset rewrite after a pass lost to a delete"
@@ -396,7 +430,7 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_leaves_unsettled_files_out_of_t
     let (provider, _temp_dir, ctx) = four_files(NAME).await;
     settle_position_deletes_after(&provider, Duration::from_secs(3_600));
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert_eq!(
         candidate.paths.len(),
         4,
@@ -414,7 +448,7 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_leaves_unsettled_files_out_of_t
     assert_eq!(scan_sorted_ids(&provider).await, rows);
 
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert_eq!(
         candidate.paths.len(),
         3,
@@ -437,7 +471,7 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_leaves_unsettled_files_out_of_t
 
     settle_position_deletes_after(&provider, Duration::ZERO);
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert_eq!(
         candidate.paths.len(),
         listed.files.len(),
@@ -473,7 +507,7 @@ async fn pk_less_subset_pick_leaves_out_the_file_a_delete_just_named() {
     settle_position_deletes_after(&provider, Duration::from_secs(3_600));
     delete_ids(&provider, &ctx, 60, 70).await;
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert_eq!(
         candidate.paths.len(),
         3,
@@ -497,7 +531,7 @@ async fn pk_less_subset_pick_leaves_out_the_file_a_delete_just_named() {
     let reopened = reopen(&provider, NAME).await;
     settle_position_deletes_after(&reopened, Duration::from_secs(3_600));
     let listed = list_current(&reopened).await;
-    let candidate = reopened.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&reopened, &listed.files);
     assert_eq!(
         candidate.paths.len(),
         listed.files.len() - 1,
@@ -615,8 +649,7 @@ async fn pk_less_subset_passes_commit_and_ingest_flows_while_retention_deletes_a
             }
         }
         let listed = list_current(&provider).await;
-        let candidate =
-            provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+        let candidate = pass_pick(&provider, &listed.files);
         assert!(provider.can_subset_rewrite_current_small_files(&candidate, &listed.files));
         let (writer, before_scan) = (
             provider.clone_for_write(),
@@ -738,7 +771,11 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
         .filter(|(path, _)| file_name_of(path) != file_name_of(&unseen))
         .cloned()
         .collect();
-    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    let candidate = provider.with_position_deleted_files(
+        whole_set(&others),
+        &listed.files,
+        &provider.unsettled_position_deleted_files_now(),
+    );
     assert!(
         !candidate
             .paths
@@ -766,7 +803,11 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
         "the reload hides the deleted rows"
     );
 
-    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    let candidate = provider.with_position_deleted_files(
+        whole_set(&others),
+        &listed.files,
+        &provider.unsettled_position_deleted_files_now(),
+    );
     assert!(
         candidate
             .paths
@@ -818,7 +859,7 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
     );
 
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert!(
         !provider
             .rewrite_current_snapshot_small_file_subset(
@@ -839,7 +880,7 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
         "the reload hides the deleted rows"
     );
 
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert!(
         provider
             .rewrite_current_snapshot_small_file_subset(
@@ -899,7 +940,7 @@ async fn pk_less_subset_rewrite_commits_past_a_change_buffered_while_it_queued()
     let (provider, _temp_dir, _ctx) = four_files_and_a_delete(NAME).await;
     let held = buffer_a_change_while_the_pass_queues(&provider, true);
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     let committed = tokio::time::timeout(
         Duration::from_secs(20),
         provider.rewrite_current_snapshot_small_file_subset(
@@ -935,7 +976,7 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_a_change_awaits_its_commit
     let held = buffer_a_change_while_the_pass_queues(&provider, false);
 
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert!(
         !provider
             .rewrite_current_snapshot_small_file_subset(
@@ -996,7 +1037,7 @@ async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
     }));
 
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     let committed = tokio::time::timeout(
         Duration::from_secs(10),
         provider.rewrite_current_snapshot_small_file_subset(
@@ -1035,7 +1076,7 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_an_outcome_is_unknown() {
     provider.mark_publication_outcome_unknown();
 
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert!(
         !provider
             .rewrite_current_snapshot_small_file_subset(
@@ -1079,7 +1120,7 @@ async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
     );
 
     let listed = list_current(&provider).await;
-    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let candidate = pass_pick(&provider, &listed.files);
     assert!(
         !provider
             .rewrite_current_snapshot_small_file_subset(
@@ -1245,7 +1286,11 @@ async fn pk_less_table_subset_rewrite_takes_in_the_files_its_position_deletes_na
         .filter(|(path, _)| file_name_of(path) != deleted_name)
         .cloned()
         .collect();
-    let with = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    let with = provider.with_position_deleted_files(
+        whole_set(&others),
+        &listed.files,
+        &provider.unsettled_position_deleted_files_now(),
+    );
     assert_eq!(
         with.paths.len(),
         2,

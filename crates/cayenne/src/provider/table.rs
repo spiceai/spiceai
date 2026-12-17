@@ -4406,8 +4406,9 @@ pub struct CayenneTableProvider {
     subset_pass_shrank: Arc<AtomicBool>,
     /// For a table with no primary key: the length of each position deletion vector,
     /// by the name of the file it names, and when a pick last saw it change or a
-    /// subset pass lost to a change of it; `None` until then, as for a vector a pick
-    /// first sees ([`Self::with_position_deleted_files`]). Shared across writer clones.
+    /// subset pass lost to a change of it; a pick that first sees a vector counts it
+    /// as changed then ([`Self::unsettled_position_deleted_files_now`]). Shared across
+    /// writer clones.
     position_delete_changes: Arc<ParkingMutex<PositionDeleteChanges>>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
@@ -29256,9 +29257,11 @@ impl CayenneTableProvider {
     // Subset rewrite (P1 write-amp): when the picker selects a proper subset of
     // current-snapshot files, re-encode ONLY those and carry the un-picked
     // settled files into the new snapshot — see
-    // [`Self::rewrite_current_snapshot_small_file_subset`]. Falls back to full
-    // rewrite when position deletes, protected snapshots to fold, or the
-    // candidate covers every current file (no amp to save).
+    // [`Self::rewrite_current_snapshot_small_file_subset`]. Takes the full rewrite
+    // instead when the subset gate closes ([`subset_rewrite_eligibility`]): a
+    // primary-key table's position deletes, protected snapshots to fold, a layout
+    // the table keeps whole, or a keyed table's candidate covering every current
+    // file (no amp to save).
     #[doc(hidden)]
     pub async fn compact_current_snapshot_small_files(&self) -> Result<bool> {
         // Outcomes for this pass are reported under the `subset_current` kind,
@@ -29606,9 +29609,24 @@ impl CayenneTableProvider {
             }
             return Ok(false);
         }
-        // Recorded rather than propagated bare, as the listing's failure is: a
+        // A file whose position deletes changed lately is the likeliest to lose the pass
+        // to a delete during its encode, so the picker chooses among the other files
+        // first. Recorded rather than propagated bare, as the listing's failure is: a
         // partitioned table's selection reads its files' keys from the catalog.
-        let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+        let unsettled = self.unsettled_position_deleted_files_now();
+        let settled: Vec<(String, u64)> = if unsettled.is_empty() {
+            Vec::new()
+        } else {
+            files
+                .iter()
+                .filter(|(path, _)| !unsettled.contains(file_name_of(path)))
+                .cloned()
+                .collect()
+        };
+        let merge_set = match self
+            .settled_first_merge_set(&snapshot_id, &files, &settled, &cfg)
+            .await
+        {
             Ok(merge_set) => merge_set,
             Err(e) => {
                 maintenance_metrics::track_compaction(
@@ -29646,7 +29664,7 @@ impl CayenneTableProvider {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
-        let candidate = self.with_position_deleted_files(candidate, &files);
+        let candidate = self.with_position_deleted_files(candidate, &files, &unsettled);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -30007,27 +30025,20 @@ impl CayenneTableProvider {
     }
 
     /// For a table with no primary key: `candidate` with the files of `files` whose
-    /// position deletion vector has settled added, within a budget of their own the size
-    /// of the append-only merge budget ([`with_settled_vector_files`]), so the rewrite
-    /// drops the rows the vectors delete and retires them, and with every file whose vector has not settled left out,
-    /// unless that leaves fewer than two files to merge. A delete that lands on a
-    /// picked file during the encode aborts the pass, and one on any other file does
-    /// not. A vector has not settled while it changed, as a pick saw it, or a subset
-    /// pass lost to a change of it, within the settle time
-    /// ([`POSITION_DELETE_SETTLE_TIME`]): time-based retention deletes from the same
-    /// oldest files run after run. A vector a pick sees for the first time has just
-    /// changed, after a restart too. Each call records the vectors' lengths. Any other
-    /// table's candidate is returned as is.
+    /// position deletion vector has settled added (`unsettled` names the others), within
+    /// a budget of their own the size of the append-only merge budget
+    /// ([`with_settled_vector_files`]), so the rewrite drops the rows the vectors delete
+    /// and retires them. Any other table's candidate is returned as is.
     fn with_position_deleted_files<'a>(
         &self,
         candidate: CompactionCandidate<&'a str>,
         files: &'a [(String, u64)],
+        unsettled: &HashSet<String>,
     ) -> CompactionCandidate<&'a str> {
         if !self.pk_deletion_strategy.is_position_based() {
             return candidate;
         }
         let positions = self.pk_deletion_strategy.position_cache().load();
-        let unsettled = self.unsettled_position_deleted_files(&positions);
         if positions.is_empty() {
             return candidate;
         }
@@ -30037,36 +30048,55 @@ impl CayenneTableProvider {
             .map(file_name_of)
             .collect();
         let cfg = self.context.compaction_picker_config();
-        let mut candidate = with_settled_vector_files(
+        with_settled_vector_files(
             candidate,
             files,
             &named,
-            &unsettled,
+            unsettled,
             append_only_merge_bytes(&cfg.tiers),
             APPEND_ONLY_MERGE_MAX_FILES,
-        );
-        let settled: Vec<&str> = candidate
-            .paths
-            .iter()
-            .copied()
-            .filter(|path| !unsettled.contains(file_name_of(path)))
-            .collect();
-        if settled.len() >= 2 && settled.len() < candidate.paths.len() {
-            let sizes: HashMap<&str, u64> = files
-                .iter()
-                .map(|(path, size)| (path.as_str(), *size))
-                .collect();
-            candidate.total_bytes = settled
-                .iter()
-                .map(|path| sizes.get(path).copied().unwrap_or_default())
-                .sum();
-            candidate.paths = settled;
+        )
+    }
+
+    /// For a table with no primary key: the names of the files whose position deletion
+    /// vector has not settled; none for any other table. A delete that lands on a
+    /// picked file during the encode aborts the pass, and one on any other file does
+    /// not, so the picker chooses among the settled files first
+    /// ([`Self::settled_first_merge_set`]). A vector has not settled while it changed,
+    /// as a pick saw it, or a subset pass lost to a change of it, within the settle
+    /// time ([`POSITION_DELETE_SETTLE_TIME`]): time-based retention deletes from the
+    /// same oldest files run after run. A vector a pick sees for the first time has
+    /// just changed, after a restart too. Each call records the vectors' lengths.
+    fn unsettled_position_deleted_files_now(&self) -> HashSet<String> {
+        if !self.pk_deletion_strategy.is_position_based() {
+            return HashSet::new();
         }
-        candidate
+        self.unsettled_position_deleted_files(&self.pk_deletion_strategy.position_cache().load())
+    }
+
+    /// The small-file pass's merge set ([`Self::small_file_merge_set`]), chosen among
+    /// `settled`, the files of `files` whose position deletes have settled, when some
+    /// have not, so a file whose deletes have not settled neither joins a pick nor
+    /// counts toward its trigger. When fewer than two have settled, it is chosen among
+    /// all of `files`, so a table whose deletes touch every file still compacts.
+    async fn settled_first_merge_set<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        settled: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
+        let choose_among = if settled.len() >= 2 && settled.len() < files.len() {
+            settled
+        } else {
+            files
+        };
+        self.small_file_merge_set(snapshot_id, choose_among, cfg)
+            .await
     }
 
     /// The names of the files whose position deletion vector in `positions` has not
-    /// settled ([`Self::with_position_deleted_files`]). Records each vector's length,
+    /// settled ([`Self::unsettled_position_deleted_files_now`]). Records each vector's length,
     /// and forgets the files `positions` no longer names.
     fn unsettled_position_deleted_files(&self, positions: &PositionBitmap) -> HashSet<String> {
         let settle_time = self.position_delete_settle_time();

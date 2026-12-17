@@ -669,17 +669,9 @@ async fn a_keyed_table_without_a_primary_key_carries_an_unsettled_position_delet
         }
     };
     delete_id(deleted[0]).await;
-    let listed = table
-        .provider
-        .list_snapshot_files_with_sizes(&table.provider.get_current_snapshot_id())
-        .await
-        .expect("list the current snapshot");
-    let none = CompactionCandidate {
-        tier: crate::provider::compaction::Tier::Small,
-        paths: Vec::new(),
-        total_bytes: 0,
-    };
-    table.provider.with_position_deleted_files(none, &listed);
+    // A pick sees the first delete's vector before the second lands, so the second
+    // changes it.
+    table.provider.unsettled_position_deleted_files_now();
     delete_id(deleted[1]).await;
     let keys = usize::try_from(KEYS).expect("key count");
     let before = table.files().await;
@@ -858,5 +850,78 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
         values,
         vec![Some(1), Some(2), Some(3), None],
         "ORDER BY v with files grouped by statistics: {group_files_by_statistics}"
+    );
+}
+
+/// A small-file pick chooses among the files whose position deletes have settled
+/// first, grouped by key as the picker groups them. Key 0's first file has a new
+/// delete, so key 0 holds one settled file and is left whole, rather than that file
+/// re-encoded alone; key 1's two settled files merge.
+#[tokio::test]
+async fn a_key_whose_other_file_has_an_unsettled_delete_is_left_whole() {
+    let table = keyed_table(
+        "unsettled_key_left_whole",
+        Layout::Unordered,
+        Rows::AppendOnly,
+    )
+    .await;
+    *table.provider.test_position_delete_settle_time.lock() =
+        Some(std::time::Duration::from_secs(3_600));
+    table.insert_and_settle(&every_key()).await;
+    let ctx = SessionContext::new();
+    let delete = table
+        .provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("id").eq(datafusion_expr::lit(0_i64))],
+        )
+        .await
+        .expect("plan the delete");
+    datafusion::physical_plan::collect(delete, ctx.task_ctx())
+        .await
+        .expect("run the delete");
+    let deleted_from: Vec<String> = table
+        .provider
+        .pk_deletion_strategy()
+        .position_cache()
+        .load()
+        .keys()
+        .map(|location| file_name_of(location).to_string())
+        .collect();
+    assert_eq!(deleted_from.len(), 1, "fixture: one file holds the delete");
+
+    // Keys 0 and 1 gain a second file; no write starts a pass.
+    table
+        .provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    insert_batch(&table.provider, rows(&more_of(0..2, 50))).await;
+    table
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the write's maintenance runs");
+    let before = table.files().await;
+    assert!(
+        table
+            .provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass runs"),
+        "the pass commits"
+    );
+    let after = table.files().await;
+    let replaced = before.iter().filter(|name| !after.contains(name)).count();
+    let written = after.iter().filter(|name| !before.contains(name)).count();
+    assert_eq!(
+        (replaced, written),
+        (2, 1),
+        "the pass merged key 1's two files and nothing else: before {before:?}, after {after:?}"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|name| file_name_of(name) == deleted_from[0]),
+        "key 0's file with the delete stays"
     );
 }
