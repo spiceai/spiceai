@@ -97,6 +97,31 @@ pub(crate) fn infer_partitions_with_types_from_hive_file(
         .collect()
 }
 
+/// Infer the partitioning from the trailing `key=value` directories of a file outside
+/// `table_path_prefix`, such as a `schema_source_path` sample kept in the data's layout.
+///
+/// Returns `None` if the file is under the prefix or its parent directory is not `key=value`.
+pub(crate) fn infer_partitions_with_types_from_sample_outside(
+    table_path_prefix: &ListingTableUrl,
+    file: &ObjectMeta,
+) -> Option<Vec<(String, DataType)>> {
+    if strip_prefix(table_path_prefix, &file.location).is_some() {
+        return None;
+    }
+    let mut partitions = file
+        .location
+        .as_ref()
+        .rsplit(DELIMITER)
+        .skip(1) // the file itself
+        .map_while(|part| match part.split_once('=') {
+            Some((key, _)) if !key.is_empty() => Some((key.to_string(), DataType::Utf8)),
+            _ => None,
+        })
+        .collect_vec();
+    partitions.reverse();
+    (!partitions.is_empty()).then_some(partitions)
+}
+
 async fn list_max_10_files(
     state: &SessionState,
     table_path: &ListingTableUrl,
@@ -262,6 +287,37 @@ mod tests {
                 ("month".to_string(), DataType::Utf8)
             ]
         );
+    }
+
+    #[test]
+    fn test_infer_partitions_with_types_from_sample_outside() {
+        let table_url =
+            ListingTableUrl::parse("memory://bucket/data/").expect("Failed to parse table URL");
+        let utf8 = |name: &str| (name.to_string(), DataType::Utf8);
+        for (path, expected) in [
+            (
+                "schema-samples/events/year=2026/month=12/day=01/sample.jsonl.gz",
+                Some(vec![utf8("year"), utf8("month"), utf8("day")]),
+            ),
+            // Only the run of `key=value` directories next to the file counts.
+            (
+                "other/year=2026/samples/EventMonth=12/file.parquet",
+                Some(vec![utf8("EventMonth")]),
+            ),
+            ("other/year=2026/samples/file.parquet", None),
+            ("other/samples/key=value.parquet", None),
+            ("other/year=2026/=x/file.parquet", None),
+            ("sample.parquet", None),
+            // Files under the table path are handled by the in-layout rule.
+            ("data/year=2026/file.parquet", None),
+        ] {
+            let file = create_test_object_meta(path, 100);
+            assert_eq!(
+                infer_partitions_with_types_from_sample_outside(&table_url, &file),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[test]

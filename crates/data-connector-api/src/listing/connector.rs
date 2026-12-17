@@ -72,7 +72,7 @@ use crate::{
     ConnectorComponent, DataConnector, DataConnectorError, DataConnectorResult,
     listing::infer::{
         infer_partitions_with_types_from_files, infer_partitions_with_types_from_hive_file,
-        infer_partitions_with_types_prefix,
+        infer_partitions_with_types_from_sample_outside, infer_partitions_with_types_prefix,
     },
 };
 use app::App;
@@ -2108,7 +2108,19 @@ pub trait ListingTableConnector: DataConnector {
                             files.retain(|file| file.location != schema_file.location);
                         }
                         files.truncate(PARTITION_INFER_FILE_LIMIT);
-                        infer_partitions_with_types_from_files(&table_path, &files)
+                        // With no data files yet, a sample outside `table_path` in the same
+                        // layout names the partitions, so they do not change once data arrives.
+                        let sample_partitions = if files.is_empty() {
+                            schema_infer_meta.as_ref().and_then(|meta| {
+                                infer_partitions_with_types_from_sample_outside(&table_path, meta)
+                            })
+                        } else {
+                            None
+                        };
+                        match sample_partitions {
+                            Some(partitions) => Ok(partitions),
+                            None => infer_partitions_with_types_from_files(&table_path, &files),
+                        }
                     }
                     Err(e) => {
                         tracing::debug!(
