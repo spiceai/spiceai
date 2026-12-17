@@ -150,6 +150,21 @@ limitations under the License.
 //! a file a batch ahead of it names) stops its slice in that record: the
 //! slice's later batches are left out of it, so a slice's position never
 //! passes a batch that did not commit.
+//!
+//! A batch may carry its rows in place of files ([`StagedRows`]): the payload
+//! one entry of the dataset's inline tier stores, as an append that small
+//! stores its rows when it is written where it commits. It is a batch of its
+//! slice like any other: numbered with the slice's batches, committed in that
+//! order, at most once, in a record with the batches sent with it. Its commit
+//! adds the rows as an inline entry at a sequence of its own, in the record
+//! that advances its slice's position and file time, then makes the entry
+//! visible as an inline append's publish does. It names no file, so no store
+//! read tells when it was staged: it commits only with a stamp, which is
+//! recorded as its slice's file time and checked against the retirement mark
+//! as a file batch's is, so a late copy of a batch of a retired slice is
+//! refused. Its publisher decodes the rows before the batch queues, and takes
+//! them only for the dataset's current schema and within the limits its own
+//! inline tier puts on an append.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -163,14 +178,16 @@ use snafu::ensure;
 
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
-use super::table::{CayenneTableProvider, EncodeFanOut, record_cayenne_write_phase};
+use super::table::{
+    CayenneTableProvider, EncodeFanOut, InlineAppendSlot, record_cayenne_write_phase,
+};
 use super::uncommitted_files::UncommittedFiles;
 use super::{
     Error, Result, StagedAppendUnsupportedSnafu, StagedBatchConflictSnafu,
     StagedBatchNotPublisherSnafu, StagedBatchOutOfOrderSnafu, StagedBatchRefusedSnafu,
     StagedCommitStoppedSnafu,
 };
-use crate::metadata::{DictionaryColumn, PartitionSpecField, RecordedFileStatistics};
+use crate::metadata::{DictionaryColumn, InlinedData, PartitionSpecField, RecordedFileStatistics};
 use crate::metastore::object_native::ObjectNativeCatalog;
 
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
@@ -224,9 +241,9 @@ const _: () = assert!(SLICE_RETIREMENT_DELAY.as_secs() > 45 * 60 + STAMP_REFRESH
 /// For end-to-end tests that kill the publisher in the middle of a commit:
 /// `<point>:<number>:<secs>` holds the commit of every staged batch numbered
 /// `<number>` for `<secs>` seconds at `<point>`, `before_publish` (its files
-/// checked and held, its record not yet published) or `before_reply` (its
-/// record published, its outcome not yet returned), still holding the write
-/// lock. Not a setting: it acts only with [`TEST_HOOK_ENV`] `enabled` too;
+/// checked and held, or the rows it carries checked, its record not yet
+/// published) or `before_reply` (its record published, its outcome not yet
+/// returned), still holding the write lock. Not a setting: it acts only with [`TEST_HOOK_ENV`] `enabled` too;
 /// unset, or not of that form, nothing is held.
 const TEST_PAUSE_ENV: &str = "SPICE_TEST_STAGED_BATCH_PAUSE";
 
@@ -340,8 +357,9 @@ pub(crate) struct SlicePosition<'a> {
     number: i64,
     /// The rows of the batch, for its refusal.
     rows: u64,
-    /// When the store wrote the batch's newest file, recorded as its slice's
-    /// file time in the same commit; `None` for a batch of no files.
+    /// When the store wrote the batch's newest file, or the stamp of a batch
+    /// that carries its rows, recorded as its slice's file time in the same
+    /// commit; `None` for a batch of no rows.
     written_ms: Option<i64>,
 }
 
@@ -362,9 +380,43 @@ pub struct StagedFile {
     pub partition_values: Option<Vec<String>>,
 }
 
-/// The data files of a keyless append, written and not yet committed. Only
-/// [`CayenneTableProvider::commit_staged_files`] makes its rows part of the
-/// table.
+/// The rows of a small [`StagedBatch`], carried in place of data files: what
+/// one entry of the dataset's inline tier stores
+/// ([`crate::inline_payload`]). The batch's commit adds them as that entry.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StagedRows {
+    /// The id of the inline entry the rows commit as, unique to the batch.
+    pub entry_id: String,
+    /// The rows as the entry stores them: an Arrow IPC stream in the form
+    /// [`Self::encoding`] names.
+    pub payload: Vec<u8>,
+    /// How [`Self::payload`] is encoded.
+    pub encoding: crate::inline_payload::Encoding,
+    /// The length of the Arrow IPC stream the payload holds, which the inline
+    /// tier's limit on an entry's bytes judges.
+    pub ipc_len: u64,
+    /// The identity of the schema the rows were encoded under
+    /// ([`crate::stats::schema_identity`]). The rows commit only into a
+    /// dataset whose schema has the same identity.
+    pub schema: u64,
+}
+
+impl std::fmt::Debug for StagedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedRows")
+            .field("entry_id", &self.entry_id)
+            .field("payload_bytes", &self.payload.len())
+            .field("encoding", &self.encoding)
+            .field("ipc_len", &self.ipc_len)
+            .field("schema", &self.schema)
+            .finish()
+    }
+}
+
+/// The rows of a keyless append, written and not yet committed: as data
+/// files, or, for a small batch, as the rows themselves ([`StagedRows`]).
+/// Only [`CayenneTableProvider::commit_staged_files`] makes its rows part of
+/// the table.
 pub struct StagedBatch {
     /// Which batch of which slice this is.
     pub id: StagedBatchId,
@@ -372,7 +424,7 @@ pub struct StagedBatch {
     pub write_key: String,
     /// Every file of the batch, sorted by name.
     pub files: Vec<StagedFile>,
-    /// The rows the files hold.
+    /// The rows the files hold, or [`Self::inline`] does.
     pub rows: u64,
     /// The rows' NDV sketches, serialized as
     /// [`crate::hll::NdvSketches::serialize`] writes them; `None` when no
@@ -393,7 +445,15 @@ pub struct StagedBatch {
     /// retirement mark and the orphan sweep's age floor without reading the
     /// files. `None` from a build that does not stamp, or a stager that could
     /// not read the time: its publisher reads the files instead.
+    ///
+    /// For a batch that carries its rows ([`Self::inline`]): a time on the
+    /// store's clock no later than the store's time when the batch was
+    /// staged, and at most about [`STAMP_REFRESH`] earlier. Such a batch
+    /// commits only with one: no file dates it.
     pub written_not_before_ms: Option<i64>,
+    /// The batch's rows, when it carries them in place of files: it then
+    /// declares no file.
+    pub inline: Option<StagedRows>,
     /// The stager's hold on the files, until the batch is handed off.
     hold: Option<StagedHold>,
 }
@@ -406,6 +466,7 @@ impl std::fmt::Debug for StagedBatch {
             .field("files", &self.files.len())
             .field("rows", &self.rows)
             .field("written_not_before_ms", &self.written_not_before_ms)
+            .field("inline", &self.inline)
             .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
     }
@@ -452,6 +513,35 @@ struct CommitHold {
 impl Drop for CommitHold {
     fn drop(&mut self) {
         self.files.end_final_key_write(&self.write_key);
+    }
+}
+
+/// A round's obligation to publish the inline entries its record adds, from
+/// the record's commit until the entries are visible: dropped armed (the
+/// round's task stopped in between), it marks the table as one whose view may
+/// differ from its catalog, so the table is reloaded from what committed
+/// rather than serve an inline tier that misses a committed entry.
+struct InlinePublishGuard<'a> {
+    table: &'a CayenneTableProvider,
+    armed: bool,
+}
+
+impl<'a> InlinePublishGuard<'a> {
+    fn arm(table: &'a CayenneTableProvider, armed: bool) -> Self {
+        Self { table, armed }
+    }
+
+    /// The entries are published, or none committed.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InlinePublishGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.table.mark_publication_outcome_unknown();
+        }
     }
 }
 
@@ -680,7 +770,37 @@ struct QueuedBatch {
     sizes: Option<ArrivalSizes>,
     /// [`StagedBatch::written_not_before_ms`].
     written_not_before_ms: Option<i64>,
+    /// For a batch that carries its rows: the rows as checked when it
+    /// arrived, outside the write lock, or why they were refused
+    /// ([`CayenneTableProvider::check_staged_rows`]).
+    inline: Option<Result<CheckedRows>>,
     reply: Reply,
+}
+
+/// A batch's rows ([`StagedRows`]), decoded and checked when the batch
+/// arrived, before it queued for the write lock.
+struct CheckedRows {
+    /// The inline entry the rows commit as, under the id the batch carries.
+    entry: InlinedData,
+    /// The identity of the schema the rows decode to, which is the one the
+    /// batch declares.
+    schema: u64,
+    /// The length of the Arrow IPC stream the entry holds.
+    ipc_len: usize,
+    /// The rows' column statistics, for the maintenance their commit
+    /// schedules.
+    stats: Arc<ColumnStatsAccumulator>,
+}
+
+/// The rows of a batch accepted for a round's record.
+struct AcceptedRows {
+    /// The id of the inline entry the rows commit as.
+    entry_id: String,
+    /// The entry, until it is recorded.
+    entry: Option<InlinedData>,
+    /// Once recorded: the entry's sequence, registered as an inline append
+    /// in flight until its publish.
+    recorded: Option<(i64, InlineAppendSlot)>,
 }
 
 /// How many of one batch's file sizes are read at once.
@@ -756,12 +876,16 @@ struct AcceptedBatch {
     files: Vec<(String, u64)>,
     rows: u64,
     stats: Arc<ColumnStatsAccumulator>,
-    /// When the store wrote its files; `None` for a batch of no files.
+    /// When the store wrote its files, or the stamp of a batch that carries
+    /// its rows; `None` for a batch of no rows.
     written: Option<WrittenSpan>,
     /// Whether its files are deleted when it does not commit
     /// ([`discards_on_failure`]).
     discard_on_failure: bool,
-    _commit_hold: CommitHold,
+    /// Its rows, when it carries them in place of files.
+    inline: Option<Box<AcceptedRows>>,
+    /// `None` for a batch that carries its rows: it holds no file.
+    _commit_hold: Option<CommitHold>,
 }
 
 /// Whether a batch staged in this process, `stamped` or not, has its files
@@ -787,6 +911,59 @@ struct RecordedRound {
     /// When the record's commit returned, for the `staged_round_publish`
     /// phase; `None` when nothing was sent to commit.
     answer_started: Option<Instant>,
+}
+
+/// Why a batch that carries its rows conflicts with a dataset that does not
+/// keep an append of their size as rows: its inline tier's limits are lower
+/// than the batch's stager judged it by, or it now writes every append as
+/// data files.
+const ROWS_OVER_LIMITS: &str =
+    "its rows were staged without data files under the dataset's write-buffer limits";
+
+/// Why a batch that carries its rows conflicts with a dataset whose schema is
+/// not the one the rows were encoded under.
+const ROWS_OF_ANOTHER_SCHEMA: &str = "its rows are not for the dataset's current schema";
+
+/// Decode the rows `entry` stores, as a reader of the inline tier decodes an
+/// entry, and check that they are `rows` rows in batches of the schema whose
+/// identity is `declared`, which is `schema`'s. Returns them with their
+/// column statistics: bounds and null counts, without distinct-value
+/// sketches, as an inline append's. The reason the batch is refused
+/// otherwise.
+///
+/// CPU-bound: call it off the async runtime.
+fn decode_staged_rows(
+    entry: &InlinedData,
+    schema: &arrow_schema::Schema,
+    declared: u64,
+    rows: u64,
+) -> std::result::Result<
+    (
+        Vec<arrow::record_batch::RecordBatch>,
+        ColumnStatsAccumulator,
+    ),
+    String,
+> {
+    let batches = super::table::deserialize_inlined_entry(entry)
+        .map_err(|error| format!("its rows cannot be read: {error}"))?;
+    let mut held = 0_u64;
+    for batch in &batches {
+        if crate::stats::schema_identity(batch.schema_ref()) != Some(declared) {
+            return Err("its rows are not of the schema it declares".to_string());
+        }
+        held = held.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(u64::MAX));
+    }
+    if held != rows {
+        return Err(format!(
+            "it carries {held} row(s), not the {rows} it declares"
+        ));
+    }
+    let stats = ColumnStatsAccumulator::new_with_ndv(schema, false)
+        .map_err(|error| format!("the statistics of its rows cannot be computed: {error}"))?;
+    for batch in &batches {
+        stats.update(batch);
+    }
+    Ok((batches, stats))
 }
 
 /// A commit's catalog error, for each batch it answers.
@@ -853,7 +1030,10 @@ const STAGED_BATCH_FORMAT: u32 = 1;
 /// files are tagged under: a record without them commits its files untagged,
 /// which every scan reads. Tag 10 carries
 /// [`StagedBatch::written_not_before_ms`]: a record without it has its files
-/// read by its publisher.
+/// read by its publisher. Tag 11 carries [`StagedBatch::inline`], the rows of
+/// a batch that declares no file. A build that does not know the tag skips
+/// it, reads such a batch as rows declared without files, and refuses it,
+/// committing nothing: the batch's rows are counted in tag 5 as any batch's.
 #[derive(Clone, PartialEq, Message)]
 struct StagedBatchRecord {
     #[prost(uint32, tag = "1")]
@@ -874,6 +1054,24 @@ struct StagedBatchRecord {
     partition_spec: Vec<PartitionSpecFieldRecord>,
     #[prost(int64, optional, tag = "10")]
     written_not_before_ms: Option<i64>,
+    #[prost(message, optional, tag = "11")]
+    inline: Option<StagedRowsRecord>,
+}
+
+/// [`StagedRows`] on the wire. `encoding` is the entry's recorded
+/// `InlineEncoding` value ([`crate::inline_payload::Encoding::to_recorded`]).
+#[derive(Clone, PartialEq, Message)]
+struct StagedRowsRecord {
+    #[prost(string, tag = "1")]
+    entry_id: String,
+    #[prost(bytes = "vec", tag = "2")]
+    payload: Vec<u8>,
+    #[prost(int32, tag = "3")]
+    encoding: i32,
+    #[prost(uint64, tag = "4")]
+    ipc_len: u64,
+    #[prost(uint64, tag = "5")]
+    schema: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -945,6 +1143,7 @@ impl StagedBatch {
             ndv_sketches,
             partition_spec,
             written_not_before_ms,
+            inline,
             hold,
         } = self;
         drop(hold);
@@ -990,6 +1189,13 @@ impl StagedBatch {
                 })
                 .collect(),
             written_not_before_ms,
+            inline: inline.map(|rows| StagedRowsRecord {
+                entry_id: rows.entry_id,
+                payload: rows.payload,
+                encoding: rows.encoding.to_recorded(),
+                ipc_len: rows.ipc_len,
+                schema: rows.schema,
+            }),
         }
         .encode_to_vec()
     }
@@ -1056,6 +1262,13 @@ impl StagedBatch {
                 })
                 .collect(),
             written_not_before_ms: record.written_not_before_ms,
+            inline: record.inline.map(|rows| StagedRows {
+                entry_id: rows.entry_id,
+                payload: rows.payload,
+                encoding: crate::inline_payload::Encoding::from_recorded(rows.encoding),
+                ipc_len: rows.ipc_len,
+                schema: rows.schema,
+            }),
             hold: None,
         })
     }
@@ -1146,6 +1359,7 @@ impl CayenneTableProvider {
                 written_not_before_ms: known
                     .fresh(self.staged_commits.store_time.now())
                     .max(known.swept),
+                inline: None,
             });
         }
         // The write's observer recorded each file it closed, with its size and
@@ -1186,6 +1400,7 @@ impl CayenneTableProvider {
                 .map(super::partition_key::PartitionKey::spec)
                 .unwrap_or_default(),
             written_not_before_ms,
+            inline: None,
         })
     }
 
@@ -1250,6 +1465,7 @@ impl CayenneTableProvider {
             ndv_sketches,
             partition_spec,
             written_not_before_ms,
+            inline,
             hold,
         } = batch;
         // Until the batch is checked, a stager's hold ends whenever this
@@ -1278,10 +1494,18 @@ impl CayenneTableProvider {
         // that commits it does not wait on the store for it. Not when the
         // caller holds the lock: the batch then commits alone, under it. Not
         // for a stamped batch, whose files are not read.
-        let sizes = if held.is_none() && written_not_before_ms.is_none() {
+        let sizes = if held.is_none() && written_not_before_ms.is_none() && inline.is_none() {
             self.read_arrival_sizes(&files).await
         } else {
             None
+        };
+        // Decoded and checked before the batch queues, outside the write
+        // lock, so the round that commits it does not wait on the decode. A
+        // refusal is answered in its round, once the batch is known not to
+        // have committed.
+        let inline = match inline {
+            Some(staged) => Some(self.check_staged_rows(staged, rows).await),
+            None => None,
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
         let queued = QueuedBatch {
@@ -1296,6 +1520,7 @@ impl CayenneTableProvider {
             staged_here,
             sizes,
             written_not_before_ms,
+            inline,
             reply,
         };
         // The commit runs to its end in a task of its own, holding the write
@@ -1380,6 +1605,7 @@ impl CayenneTableProvider {
                     queued.staged_here,
                     queued.sizes.as_ref(),
                     queued.written_not_before_ms,
+                    queued.inline,
                 )
                 .await;
             record_cayenne_write_phase(self.table_name(), "staged_batch_check", batch_started);
@@ -1467,6 +1693,7 @@ impl CayenneTableProvider {
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
         written_not_before_ms: Option<i64>,
+        inline: Option<Result<CheckedRows>>,
     ) -> Checked {
         // Before anything is read or checked: a table that does not write the
         // dataset commits nothing, and its sender looks for the one that does.
@@ -1514,6 +1741,30 @@ impl CayenneTableProvider {
                 .fail(),
             );
         }
+        if let Some(checked_rows) = inline {
+            // A batch that carries its rows names no file: nothing of it is
+            // held, and nothing of it is deleted when it is refused.
+            drop(hold);
+            return match self
+                .accept_staged_rows(
+                    id,
+                    number,
+                    committed,
+                    write_key,
+                    &files,
+                    rows,
+                    written_not_before_ms,
+                    checked_rows,
+                )
+                .await
+            {
+                Ok(batch) => {
+                    round_positions.insert(batch.id.slice.clone(), number);
+                    Checked::Accepted(batch)
+                }
+                Err(error) => Checked::Answered(Err(error)),
+            };
+        }
         // Its tags are checked once it is known not to have committed, so a
         // resend of a committed batch is answered as one.
         let checked = match self.check_partition_tags(partition_spec, &files, rows) {
@@ -1555,10 +1806,10 @@ impl CayenneTableProvider {
         // This table now holds the files under the batch's key: from here
         // the batch's commit ends that hold, however it ends, even when its
         // task panics.
-        let commit_hold = CommitHold {
+        let commit_hold = Some(CommitHold {
             files: self.uncommitted_files_shared(),
             write_key: write_key.clone(),
-        };
+        });
         if let Some(hold) = hold {
             hold.hand_to(&self.uncommitted_files_shared(), &write_key);
         }
@@ -1596,24 +1847,266 @@ impl CayenneTableProvider {
             written,
             committed_position: committed,
             discard_on_failure: discards_on_failure(staged_here, written_not_before_ms.is_some()),
+            inline: None,
             _commit_hold: commit_hold,
+        })
+    }
+
+    /// Decode the rows a batch carries ([`StagedRows`]) and check them, when
+    /// the batch arrives and before it queues for the write lock: they are
+    /// within the limits this dataset's inline tier puts on an append
+    /// ([`Self::inline_tier_admits`]), judged from the batch's declaration
+    /// before anything is decompressed; the payload holds a stream of the
+    /// length declared; the dataset's schema is the one they were encoded
+    /// under; they decode, as a reader of the inline tier decodes an entry, to
+    /// the batch's rows in that schema; and this dataset's partition key
+    /// computes for each of them, as a flush of the inline tier needs. Returns
+    /// the inline entry they commit as, with their column statistics (bounds
+    /// and null counts, as an inline append's).
+    ///
+    /// The checks that depend on what the dataset is when the batch commits
+    /// (its schema and its limits) run again under the write lock
+    /// ([`Self::accept_staged_rows`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchConflict`] for rows over the dataset's limits or
+    /// encoded under another schema than the dataset's, which staging them
+    /// again resolves, and [`Error::StagedBatchRefused`] for rows that are
+    /// not what the batch declares or cannot be kept inline.
+    async fn check_staged_rows(&self, staged: StagedRows, rows: u64) -> Result<CheckedRows> {
+        let table = self.table_name();
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table,
+                rows,
+                reason,
+            }
+            .build()
+        };
+        let StagedRows {
+            entry_id,
+            payload,
+            encoding,
+            ipc_len,
+            schema: declared,
+        } = staged;
+        if entry_id.is_empty() {
+            return Err(refused(
+                "it carries rows without an id to commit them under".to_string(),
+            ));
+        }
+        let (Ok(record_count), Ok(row_count), Ok(declared_len)) = (
+            i64::try_from(rows),
+            usize::try_from(rows),
+            usize::try_from(ipc_len),
+        ) else {
+            return Err(refused(format!(
+                "it declares {rows} row(s) in {ipc_len} bytes, which is out of range"
+            )));
+        };
+        if rows == 0 {
+            return Err(refused("it carries rows and declares none".to_string()));
+        }
+        ensure!(
+            self.inline_tier_admits(row_count, declared_len),
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: ROWS_OVER_LIMITS,
+            }
+        );
+        let stream_len = crate::inline_payload::stream_len(encoding, &payload)
+            .map_err(|error| refused(format!("its rows cannot be read: {error}")))?;
+        if stream_len != declared_len {
+            return Err(refused(format!(
+                "its rows are a stream of {stream_len} bytes, not the {ipc_len} it declares"
+            )));
+        }
+        let schema = self.table_schema();
+        ensure!(
+            crate::stats::schema_identity(&schema) == Some(declared),
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: ROWS_OF_ANOTHER_SCHEMA,
+            }
+        );
+        let entry = InlinedData {
+            inlined_id: entry_id,
+            table_id: self.table_id().to_string(),
+            partition_key: None,
+            data_ipc: payload,
+            encoding,
+            record_count,
+            sequence_number: 0,
+            created_at: String::new(),
+        };
+        // Decompressing, decoding and reading the rows for their statistics
+        // is CPU-bound: on rayon's pool, not on the async task.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_staged_rows(&entry, &schema, declared, rows)
+            }));
+            let _ = tx.send(decoded.map(|decoded| (entry, decoded)));
+        });
+        let Ok(Ok((entry, decoded))) = rx.await else {
+            return Err(Error::Internal {
+                table: table.to_string(),
+                message: "Failed to decode the rows of a staged batch: the decode task stopped before it finished; send the batch again".to_string(),
+            });
+        };
+        let (batches, stats) = decoded.map_err(refused)?;
+        if !self.partition_keys_compute(&batches, row_count).await {
+            return Err(refused(
+                "the dataset's partition key cannot be computed for one of its rows, so its rows cannot be kept without data files".to_string(),
+            ));
+        }
+        Ok(CheckedRows {
+            entry,
+            schema: declared,
+            ipc_len: declared_len,
+            stats: Arc::new(stats),
+        })
+    }
+
+    /// Accept a batch that carries its rows for its round's record, under the
+    /// write lock, once its slice's position shows it has not committed:
+    /// the rows passed their checks when the batch arrived
+    /// ([`Self::check_staged_rows`]), the dataset still keeps an append of
+    /// their size inline and still has the schema they were encoded under,
+    /// and the batch carries a stamp no earlier than the dataset's retirement
+    /// mark.
+    ///
+    /// The stamp is what dates the batch: it names no file whose time the
+    /// store could tell. It is recorded as the slice's file time with the
+    /// batch's position, and checked against the mark as a file batch's file
+    /// time is ([`Self::check_written_after_retirement`]): the batch adds
+    /// rows, so a late copy of it, sent after its slice was retired and its
+    /// position dropped, must be refused, or it would add them twice.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of [`Self::check_staged_rows`];
+    /// [`Error::StagedBatchConflict`] when the dataset no longer keeps such
+    /// an append inline or its schema changed; [`Error::StagedBatchRefused`]
+    /// for a batch that declares files too, has no stamp, or is stamped
+    /// before the retirement mark.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one batch's declaration and its checked rows, passed through from its caller"
+    )]
+    async fn accept_staged_rows(
+        &self,
+        id: StagedBatchId,
+        number: u64,
+        committed_position: u64,
+        write_key: String,
+        files: &[StagedFile],
+        rows: u64,
+        written_not_before_ms: Option<i64>,
+        checked: Result<CheckedRows>,
+    ) -> Result<AcceptedBatch> {
+        let table = self.table_name();
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table,
+                rows,
+                reason,
+            }
+            .build()
+        };
+        if !files.is_empty() {
+            return Err(refused(format!(
+                "it carries its rows and declares {} file(s) too",
+                files.len()
+            )));
+        }
+        let CheckedRows {
+            entry,
+            schema,
+            ipc_len,
+            stats,
+        } = checked?;
+        // As the dataset is now, under the write lock: a table whose appends
+        // are written as data files takes none as rows.
+        ensure!(
+            self.append_inline_policy().can_inline()
+                && self.inline_tier_admits(usize::try_from(rows).unwrap_or(usize::MAX), ipc_len),
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: ROWS_OVER_LIMITS,
+            }
+        );
+        ensure!(
+            crate::stats::schema_identity(&self.table_schema()) == Some(schema),
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: ROWS_OF_ANOTHER_SCHEMA,
+            }
+        );
+        let Some(stamp) = written_not_before_ms else {
+            return Err(refused(
+                "it carries its rows without the store time they were staged at, so whether its slice was retired since cannot be told".to_string(),
+            ));
+        };
+        let written = Some(WrittenSpan {
+            oldest_ms: stamp,
+            newest_ms: stamp,
+        });
+        let retired_before = self.staged_slices_retired_before().await?;
+        Self::check_written_after_retirement(written, retired_before, "its rows are", &refused)?;
+        let Ok(position_number) = i64::try_from(number) else {
+            return Err(refused(format!(
+                "its batch number {number} is out of range"
+            )));
+        };
+        Ok(AcceptedBatch {
+            id,
+            committed_position,
+            position_number,
+            write_key,
+            files: Vec::new(),
+            rows,
+            stats,
+            written,
+            discard_on_failure: false,
+            inline: Some(Box::new(AcceptedRows {
+                entry_id: entry.inlined_id.clone(),
+                entry: Some(entry),
+                recorded: None,
+            })),
+            _commit_hold: None,
         })
     }
 
     /// Record every batch of `accepted`, in order, in one record of the
     /// dataset's log: each batch's files in the manifest of the snapshot
-    /// current now at a sequence of its own, drawn now, with its slice's
-    /// position advanced in the same record, then commit that record and make
-    /// the rows of the batches it holds visible. Runs under the write lock.
+    /// current now, or the rows it carries as an inline entry, at a sequence
+    /// of its own, drawn now, with its slice's position advanced in the same
+    /// record, then commit that record and make the rows of the batches it
+    /// holds visible. Runs under the write lock.
     ///
     /// Each batch is checked against the state with the batches ahead of it
     /// recorded, so a batch naming a file one of them names is refused. A
     /// batch that is not recorded stops its slice: the slice's later batches
     /// are left out of the record ([`Self::answer_skipped`]). When
     /// the record's commit fails, each batch with rows reads back whether its
-    /// files committed ([`Self::final_key_write_landed`]); one that did is
-    /// published as committed, so the table's rows never miss a commit its
-    /// catalog holds.
+    /// files or its inline entry committed ([`Self::staged_batch_landed`]);
+    /// one that did is published as committed, so the table's rows never miss
+    /// a commit its catalog holds.
+    ///
+    /// A round with a batch that carries its rows publishes inline entries,
+    /// so it takes its turn among the table's inline writes
+    /// ([`CayenneTableProvider::inline_publish_turn`]) first: an inline write
+    /// that drew a lower sequence and has not published yet publishes before
+    /// the round records anything. The round takes the visibility lock and
+    /// the listing fence only after that wait, as that write's publish takes
+    /// both, and publishes its own entries under them without taking them
+    /// again ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
     async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
         let mut recorded = RecordedRound::default();
         if accepted.is_empty() {
@@ -1621,6 +2114,13 @@ impl CayenneTableProvider {
         }
         let record_started = Instant::now();
         let key = self.staged_batches_key();
+        // Held until the round's inline entries are published, or it ends
+        // without any.
+        let _turn = if accepted.iter().any(|(_, batch)| batch.inline.is_some()) {
+            Some(self.inline_publish_turn().await)
+        } else {
+            None
+        };
         let _visibility = self.visibility_lock_arc().lock_owned().await;
         let _fence = self.lock_listing_fence_write_owned().await;
         // Drawn before anything is recorded, and outside the deferred scope:
@@ -1671,7 +2171,7 @@ impl CayenneTableProvider {
         let receipts = crate::catalog::CommitReceipts::default();
         receipts
             .within(crate::catalog::with_deferred_commits(async {
-                for (reply, batch) in accepted {
+                for (reply, mut batch) in accepted {
                     if let Some(refused) = stopped.get(&batch.id.slice) {
                         skipped.push((reply, batch, *refused));
                         continue;
@@ -1695,6 +2195,27 @@ impl CayenneTableProvider {
                                 .await
                                 .map_err(|source| Error::Catalog { source }),
                             Err(error) => Err(error),
+                        }
+                    } else if let Some(rows) = batch.inline.as_mut() {
+                        let sequence = next_sequence;
+                        next_sequence += 1;
+                        match rows.entry.take() {
+                            Some(entry) => {
+                                let added = self
+                                    .commit_rows_at_slice_position(&entry, sequence, &position)
+                                    .await;
+                                if added.is_ok() {
+                                    // In flight from here until the round
+                                    // publishes it.
+                                    rows.recorded =
+                                        Some((sequence, self.register_inline_append(sequence)));
+                                }
+                                added
+                            }
+                            None => Err(Error::Internal {
+                                table: self.table_name().to_string(),
+                                message: "a staged batch's rows were recorded twice".to_string(),
+                            }),
                         }
                     } else {
                         let sequence = next_sequence;
@@ -1735,6 +2256,13 @@ impl CayenneTableProvider {
             return recorded;
         }
         record_cayenne_write_phase(self.table_name(), "staged_round_record", record_started);
+        // From the commit of a record that adds inline entries until they are
+        // published: a round stopped in between would leave an entry the
+        // catalog holds out of the table's inline tier.
+        let inline_publish = InlinePublishGuard::arm(
+            self,
+            buffered.iter().any(|(_, batch, _)| batch.inline.is_some()),
+        );
         let commit_started = Instant::now();
         let flushed = receipts
             .within(self.catalog().commit_pending_for(self.table_id()))
@@ -1749,11 +2277,13 @@ impl CayenneTableProvider {
             };
             match landed {
                 Ok(()) => {
-                    self.uncommitted_files()
-                        .mark_final_key_write_committed(&batch.write_key);
-                    self.uncommitted_files()
-                        .end_final_key_write(&batch.write_key);
-                    self.record_current_snapshot_files_added(batch.files.len());
+                    if batch.inline.is_none() {
+                        self.uncommitted_files()
+                            .mark_final_key_write_committed(&batch.write_key);
+                        self.uncommitted_files()
+                            .end_final_key_write(&batch.write_key);
+                        self.record_current_snapshot_files_added(batch.files.len());
+                    }
                     published.push((reply, batch, reserved_delta));
                 }
                 Err(error) => recorded.answers.push((reply, Err(error))),
@@ -1781,10 +2311,26 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(_, batch, _)| batch.id.slice.as_str()),
         );
-        if published.iter().any(|(_, batch, _)| batch.rows > 0) {
+        if published
+            .iter()
+            .any(|(_, batch, _)| batch.rows > 0 && batch.inline.is_none())
+        {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }
+        // The inline entries the record added, in the order it added them,
+        // which is the order of their sequences.
+        let appended: Vec<(usize, i64, InlineAppendSlot)> = published
+            .iter_mut()
+            .filter_map(|(_, batch, _)| {
+                let rows = usize::try_from(batch.rows).unwrap_or(usize::MAX);
+                let (sequence, slot) = batch.inline.as_mut()?.recorded.take()?;
+                Some((rows, sequence, slot))
+            })
+            .collect();
+        self.publish_inline_appends_under_held_fence(appended).await;
+        inline_publish.disarm();
+        let appended_rows = published.iter().any(|(_, batch, _)| batch.inline.is_some());
         let retention = self.has_retention_delete_filters();
         for (reply, batch, reserved_delta) in published {
             if batch.rows > 0 {
@@ -1801,6 +2347,10 @@ impl CayenneTableProvider {
         }
         if retention {
             self.clear_cached_pk_keyset();
+        }
+        if appended_rows {
+            // As an inline append does once its rows are visible.
+            self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
         }
         recorded
     }
@@ -1853,8 +2403,10 @@ impl CayenneTableProvider {
 
     /// Whether `batch`, recorded in a record whose commit failed with
     /// `error`, committed: read back for a batch with rows, as a final-key
-    /// append reads its commit back. `Ok` when it did; the error to answer
-    /// otherwise, which leaves the batch's outcome to a resend.
+    /// append reads its commit back, from the manifest for a batch of files
+    /// and from the inline entries for a batch that carries its rows
+    /// ([`Self::inline_entry_committed`]). `Ok` when it did; the error to
+    /// answer otherwise, which leaves the batch's outcome to a resend.
     async fn staged_batch_landed(
         &self,
         current: &str,
@@ -1864,10 +2416,23 @@ impl CayenneTableProvider {
         if batch.rows == 0 {
             return Err(catalog_error(&error.to_string()));
         }
-        match self
-            .manifest_names_every_file(current, batch.files.iter().map(|(name, _)| name.as_str()))
-            .await
-        {
+        let landed = match &batch.inline {
+            Some(rows) => {
+                self.inline_entry_committed(
+                    &rows.entry_id,
+                    rows.recorded.as_ref().map(|(sequence, _)| *sequence),
+                )
+                .await
+            }
+            None => {
+                self.manifest_names_every_file(
+                    current,
+                    batch.files.iter().map(|(name, _)| name.as_str()),
+                )
+                .await
+            }
+        };
+        match landed {
             Ok(true) => {
                 tracing::warn!(
                     "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
@@ -1947,6 +2512,92 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Add `entry`, the rows a batch carries, to the table's inline entries
+    /// at `sequence`, and advance `position`'s slice to its number and its
+    /// file time to the batch's stamp, in one commit: a slice's position
+    /// never commits without the rows of its batch, nor the rows without the
+    /// position, as [`Self::commit_files_at_slice_position`] commits a batch
+    /// of files.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchRefused`], with nothing committed, for a batch
+    /// without a stamp, or when the table already holds an inline entry under
+    /// the batch's id: its rows are part of the dataset. The commit's error
+    /// otherwise.
+    async fn commit_rows_at_slice_position(
+        &self,
+        entry: &InlinedData,
+        sequence: i64,
+        position: &SlicePosition<'_>,
+    ) -> Result<()> {
+        // The slice's file time commits with its rows, so a retirement that
+        // drops the slice raises the mark past the batch's stamp.
+        let Some(written_ms) = position.written_ms else {
+            return StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: "it carries its rows without the store time they were staged at",
+            }
+            .fail();
+        };
+        let activity_key = self.staged_slice_activity_key();
+        let written = [(position.slice.to_string(), written_ms)];
+        let held = self
+            .native_catalog()?
+            .add_inlined_data_and_advance_counters_under(
+                std::slice::from_ref(entry),
+                sequence,
+                &[
+                    (
+                        position.key.as_str(),
+                        &[(position.slice.to_string(), position.number)],
+                    ),
+                    (activity_key.as_str(), written.as_slice()),
+                ],
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        match held {
+            None => Ok(()),
+            Some(_) => StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: "its rows are already part of the dataset",
+            }
+            .fail(),
+        }
+    }
+
+    /// Whether the record that added the inline entry `entry_id` at
+    /// `sequence` landed, read back from the catalog after its commit
+    /// reported a failure: the record commits whole, so it landed exactly
+    /// when the table holds the entry at that sequence. The read waits while
+    /// the dataset reads its state back after a commit whose outcome is
+    /// unknown, as [`Self::manifest_names_every_file`] does.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the outcome cannot be read within that time.
+    async fn inline_entry_committed(
+        &self,
+        entry_id: &str,
+        sequence: Option<i64>,
+    ) -> std::result::Result<bool, crate::catalog::CatalogError> {
+        let Some(sequence) = sequence else {
+            return Ok(false);
+        };
+        let table_id = self.table_id();
+        let committed = super::append_commit::once_readable(|| {
+            self.catalog()
+                .get_inlined_data_above_sequence(table_id, sequence.saturating_sub(1))
+        })
+        .await?;
+        Ok(committed
+            .iter()
+            .any(|entry| entry.inlined_id == entry_id && entry.sequence_number == sequence))
+    }
+
     /// The key under which the dataset's log keeps its slices' positions.
     fn staged_batches_key(&self) -> String {
         format!("{STAGED_BATCHES_KEY}/{}", self.table_name())
@@ -1978,20 +2629,25 @@ impl CayenneTableProvider {
     /// files (`written`) before `retired_before`, the dataset's retirement
     /// mark: its slice may have been retired, its position dropped, so the
     /// position cannot tell whether it committed. Its stager, if it still
-    /// waits, stages its rows again in a new slice. A batch of no files is not
-    /// refused: it adds no rows, so committing it again changes nothing read.
+    /// waits, stages its rows again in a new slice. A batch of no rows
+    /// (`written` is `None`) is not refused: it adds none, so committing it
+    /// again changes nothing read. A batch that carries its rows in place of
+    /// files adds rows as a file batch does, so its caller passes its stamp
+    /// as `written`. `subject` names what is dated: `its files are`, or
+    /// `its rows are`.
     fn check_written_after_retirement(
         written: Option<WrittenSpan>,
         retired_before: i64,
+        subject: &str,
         refused: &impl Fn(String) -> Error,
     ) -> Result<()> {
         let Some(written) = written else {
             return Ok(());
         };
         if written.oldest_ms < retired_before {
-            return Err(refused(
-                "its files are older than the newest file of a staged slice the dataset retired, so whether it committed is no longer known; stage its rows again in a new slice".to_string(),
-            ));
+            return Err(refused(format!(
+                "{subject} older than the newest file of a staged slice the dataset retired, so whether it committed is no longer known; stage its rows again in a new slice"
+            )));
         }
         Ok(())
     }
@@ -2399,7 +3055,12 @@ impl CayenneTableProvider {
             let written = self
                 .check_staged_files_written(&declared, sizes, written_not_before_ms, &refused)
                 .await?;
-            Self::check_written_after_retirement(written, retired_before, &refused)?;
+            Self::check_written_after_retirement(
+                written,
+                retired_before,
+                "its files are",
+                &refused,
+            )?;
             return Ok((Arc::new(stats), written));
         }
         // Staged elsewhere. A write of this process that holds the key holds
@@ -2428,7 +3089,7 @@ impl CayenneTableProvider {
         let written = self
             .check_staged_files_written(&declared, sizes, written_not_before_ms, &refused)
             .await?;
-        Self::check_written_after_retirement(written, retired_before, &refused)?;
+        Self::check_written_after_retirement(written, retired_before, "its files are", &refused)?;
         hold.keep();
         Ok((Arc::new(stats), written))
     }

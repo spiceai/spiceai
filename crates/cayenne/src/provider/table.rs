@@ -1700,7 +1700,7 @@ fn deserialize_ipc_to_batch(
 /// Decode an inline entry's stored payload ([`crate::inline_payload`]) to its
 /// batches, as the encoding the entry records: a raw IPC stream, or a
 /// compressed one.
-fn deserialize_inlined_entry(
+pub(super) fn deserialize_inlined_entry(
     entry: &InlinedData,
 ) -> std::result::Result<Vec<RecordBatch>, arrow::error::ArrowError> {
     deserialize_ipc_to_batch(&crate::inline_payload::ipc_stream(
@@ -45841,6 +45841,52 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Take the caller's turn in the order the table's inline writes publish
+    /// in, and wait until every write that took its turn earlier has
+    /// published or been abandoned: an inline entry is published only once
+    /// every entry of a lower sequence is, which the readers' inline cache
+    /// relies on. The turn ends when the returned value is dropped.
+    ///
+    /// Call it under the write lock, as the entries' sequences are drawn, and
+    /// before taking the visibility lock or the listing fence: an earlier
+    /// write's publish takes both.
+    pub(crate) async fn inline_publish_turn(&self) -> InlinePublishTurn {
+        let turn = PublishTurn::take(&self.publish_order);
+        turn.wait().await;
+        InlinePublishTurn { _turn: turn }
+    }
+
+    /// Register `sequence`, reserved for an inline entry about to commit, as
+    /// an inline append in flight until its publish
+    /// ([`Self::publish_inline_appends_under_held_fence`]).
+    pub(crate) fn register_inline_append(&self, sequence: i64) -> InlineAppendSlot {
+        InlineAppendSlot::register(&self.inline_appends_in_flight, sequence)
+    }
+
+    /// Make inline entries a committed record added visible, each `(rows,
+    /// sequence, slot)`, in sequence order, as an inline append's publish
+    /// does ([`InlinedWritePublish::run`]): one step under the scan fence.
+    /// The entries replace no row and hide none.
+    ///
+    /// For a caller that holds the visibility lock and the listing fence, and
+    /// this write's turn ([`Self::inline_publish_turn`]): the scan-state lock
+    /// is the only one taken here.
+    pub(crate) async fn publish_inline_appends_under_held_fence(
+        &self,
+        appended: Vec<(usize, i64, InlineAppendSlot)>,
+    ) {
+        if appended.is_empty() {
+            return;
+        }
+        let _view_guard = self.scan_state_lock.write().await;
+        for (rows, sequence, slot) in appended {
+            self.publish_inlined_mutation(rows, 0, Some(sequence));
+            slot.release();
+        }
+        // The rows were not fed to the maintained aggregates.
+        self.mark_maintained_aggregates_stale();
+    }
+
     /// Count a change of `scope` whose publish waits for the scope's commit,
     /// until the returned hold is released.
     pub(crate) fn hold_unpublished(&self, scope: u64, kind: UnpublishedKind) -> HeldPublish {
@@ -46187,6 +46233,19 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Whether the inline tier takes an append of `rows` rows whose Arrow IPC
+    /// stream is `ipc_len` bytes long as one entry: the table keeps rows
+    /// inline at all, and the append is within its caps on an entry's rows
+    /// and stream length.
+    pub(crate) fn inline_tier_admits(&self, rows: usize, ipc_len: usize) -> bool {
+        let inline_max_rows = self.context.inline_max_rows();
+        let inline_max_bytes = self.context.inline_max_bytes();
+        inline_max_rows != 0
+            && inline_max_bytes != 0
+            && rows <= inline_max_rows
+            && ipc_len <= inline_max_bytes
+    }
+
     /// Write small batches directly to the metastore, optionally atomically
     /// rewriting inline rows they replace. Returns `None` when the batches do
     /// not fit inline, and otherwise the write's publish, which makes its rows
@@ -46204,9 +46263,7 @@ impl CayenneTableProvider {
         if total_rows == 0 {
             return Ok(Some(InlinedWritePublish::nothing(self))); // nothing to write
         }
-        let inline_max_rows = self.context.inline_max_rows();
-        let inline_max_bytes = self.context.inline_max_bytes();
-        if inline_max_rows == 0 || inline_max_bytes == 0 || total_rows > inline_max_rows {
+        if !self.inline_tier_admits(total_rows, 0) {
             return Ok(None);
         }
         // A flush writes a partitioned table's inline rows to files by key, so
@@ -46266,7 +46323,7 @@ impl CayenneTableProvider {
             };
             (stored, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
         };
-        if ipc_len > inline_max_bytes {
+        if !self.inline_tier_admits(total_rows, ipc_len) {
             return Ok(None);
         }
         let stored_batches = may_extend_cache.then_some(stored);
@@ -60762,6 +60819,12 @@ impl Default for PublishOrder {
             ended: tokio::sync::watch::Sender::new((0, std::collections::BTreeSet::new())),
         }
     }
+}
+
+/// A write's turn to publish its inline entries, once every earlier turn has
+/// ended ([`CayenneTableProvider::inline_publish_turn`]); ends when dropped.
+pub(crate) struct InlinePublishTurn {
+    _turn: PublishTurn,
 }
 
 /// One write's turn to publish; ends when dropped, published or abandoned, so

@@ -320,6 +320,22 @@ pub fn ipc_stream(encoding: Encoding, payload: &[u8]) -> Result<Cow<'_, [u8]>, A
     Ok(Cow::Owned(stream))
 }
 
+/// The length of the IPC stream a stored payload holds, as [`ipc_stream`]
+/// would return it, without decompressing anything: the payload's own length
+/// for a raw stream, the length its frame table records for a compressed one.
+///
+/// # Errors
+///
+/// Returns an error when a compressed payload is truncated or inconsistent, or
+/// the entry records an encoding this build does not know.
+pub fn stream_len(encoding: Encoding, payload: &[u8]) -> Result<usize, ArrowError> {
+    match encoding {
+        Encoding::ArrowIpc => Ok(payload.len()),
+        Encoding::ArrowIpcZstdFramed => frame_table(payload).map(|(stream_len, _)| stream_len),
+        Encoding::Unrecognized(value) => Err(unrecognized(value)),
+    }
+}
+
 /// A compressed payload's frames, each with the length of the chunk it
 /// decompresses to.
 type FrameTable<'a> = Vec<(&'a [u8], usize)>;
