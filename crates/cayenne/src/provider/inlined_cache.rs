@@ -168,14 +168,6 @@ pub(crate) struct InlinedCache {
     pub(crate) view: Arc<Vec<Arc<InlinedViewEntry>>>,
 }
 
-impl InlinedViewEntry {
-    /// The memory the entry holds, as its charge counts it
-    /// ([`inline_entry_bytes`]).
-    pub(crate) fn bytes(&self) -> usize {
-        inline_entry_bytes(&self.batches, &self.envelope, &self.statistics)
-    }
-}
-
 /// The memory an inline view entry holds: its decoded `batches`, the stored
 /// payload its `envelope` keeps, and the values its `statistics` copy (a
 /// string column's bounds are copies of its smallest and largest strings).
@@ -265,7 +257,7 @@ mod tests {
         .expect("batch");
         let statistics = crate::provider::file_pruning::statistics_from_record_batches(
             &schema,
-            &[batch.clone()],
+            std::slice::from_ref(&batch),
         );
         let envelope = InlinedData {
             inlined_id: "entry".to_string(),
@@ -277,7 +269,7 @@ mod tests {
             sequence_number: 1,
             created_at: String::new(),
         };
-        let rows_and_payload = resident_bytes(&[batch.clone()]) + 100;
+        let rows_and_payload = resident_bytes(std::slice::from_ref(&batch)) + 100;
         // The minimum and the maximum are each a copy of one of the two
         // values, a megabyte apiece.
         let bytes = inline_entry_bytes(&[batch], &envelope, &statistics);

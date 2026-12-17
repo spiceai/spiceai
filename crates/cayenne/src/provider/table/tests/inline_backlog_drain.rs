@@ -304,7 +304,13 @@ async fn view_bytes(provider: &CayenneTableProvider) -> usize {
         .await
         .expect("the inline view")
         .iter()
-        .map(|entry| entry.bytes())
+        .map(|entry| {
+            crate::provider::inlined_cache::inline_entry_bytes(
+                &entry.batches,
+                &entry.envelope,
+                &entry.statistics,
+            )
+        })
         .sum()
 }
 

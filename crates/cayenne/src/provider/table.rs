@@ -46650,6 +46650,8 @@ impl CayenneTableProvider {
     }
 
     /// How many inline entries this table decoded, for its view or a flush.
+    #[doc(hidden)]
+    #[must_use]
     pub fn inline_entries_decoded(&self) -> u64 {
         self.inline_entries_decoded.load(Ordering::Relaxed)
     }
