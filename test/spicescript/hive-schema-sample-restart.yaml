@@ -1,0 +1,53 @@
+name: hive-schema-sample-restart
+duration: 30s
+description: >
+  An append-accelerated Hive-partitioned file dataset whose `schema_source_path`
+  sample sits outside its path in the same key=value layout, created while the
+  source has no data files, serves the partition columns from the start and
+  keeps loading new files across a restart. The sample's row is never data.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: hive-schema-sample-restart
+  datasets:
+    - from: 'file://${sources.lake.path}/events/'
+      name: events
+      time_column: event_ts
+      time_format: iso8601
+      params:
+        file_format: jsonl
+        hive_partitioning_enabled: true
+        schema_source_path: 'file://${sources.lake.path}/schema/events/year=2026/month=11/day=30/sample.jsonl'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+steps:
+  - source-exec:
+      lake: |
+        schema/events/year=2026/month=11/day=30/sample.jsonl: |
+          {"id":0,"event_ts":"2026-11-30T00:00:00Z","msg":"sample"}
+        events/README.txt: |
+          no data files yet
+  - start: {}
+  - query: SELECT id, year, month, day FROM events
+    expect-empty: true
+  - source-exec:
+      lake: |
+        events/year=2026/month=12/day=01/a.jsonl: |
+          {"id":1,"event_ts":"2026-12-01T00:00:01Z","msg":"a1"}
+          {"id":2,"event_ts":"2026-12-01T00:00:02Z","msg":"a2"}
+  - refresh: events
+  - query: SELECT id, year, month, day FROM events ORDER BY id
+    expect: { rows: [['1', '2026', '12', '01'], ['2', '2026', '12', '01']] }
+  - restart: {}
+  - source-exec:
+      lake: |
+        events/year=2026/month=12/day=02/b.jsonl: |
+          {"id":3,"event_ts":"2026-12-02T00:00:03Z","msg":"b3"}
+  - refresh: events
+  - query: SELECT id, year, month, day FROM events ORDER BY id
+    expect: { rows: [['1', '2026', '12', '01'], ['2', '2026', '12', '01'], ['3', '2026', '12', '02']] }
+  - assert-log: { lacks: ['Schema mismatch between remote table and acceleration'] }

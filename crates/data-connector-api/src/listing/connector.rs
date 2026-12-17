@@ -2094,6 +2094,13 @@ pub trait ListingTableConnector: DataConnector {
             {
                 // Infer from the data files under `table_path`. `schema_source_path` replaces
                 // only the file schema, so its file is skipped if it is under `table_path`.
+                // Until data files can be listed, a sample outside `table_path` in the same
+                // layout names the partitions, so they do not change once data arrives.
+                let sample_partitions = || {
+                    schema_infer_meta.as_ref().and_then(|meta| {
+                        infer_partitions_with_types_from_sample_outside(&table_path, meta)
+                    })
+                };
                 match list_matching_listing_files(
                     &ctx.state(),
                     &table_path,
@@ -2108,16 +2115,7 @@ pub trait ListingTableConnector: DataConnector {
                             files.retain(|file| file.location != schema_file.location);
                         }
                         files.truncate(PARTITION_INFER_FILE_LIMIT);
-                        // With no data files yet, a sample outside `table_path` in the same
-                        // layout names the partitions, so they do not change once data arrives.
-                        let sample_partitions = if files.is_empty() {
-                            schema_infer_meta.as_ref().and_then(|meta| {
-                                infer_partitions_with_types_from_sample_outside(&table_path, meta)
-                            })
-                        } else {
-                            None
-                        };
-                        match sample_partitions {
+                        match sample_partitions().filter(|_| files.is_empty()) {
                             Some(partitions) => Ok(partitions),
                             None => infer_partitions_with_types_from_files(&table_path, &files),
                         }
@@ -2127,7 +2125,7 @@ pub trait ListingTableConnector: DataConnector {
                             "Failed to list files for partition inference for {}: {e}",
                             sensitive_table_path.sanitized_url()
                         );
-                        Ok(Vec::new())
+                        Ok(sample_partitions().unwrap_or_default())
                     }
                 }
             } else {
