@@ -33,6 +33,7 @@ SECRET_FREE = "secret-free"
 # case-insensitively, so these are compared in lowercase.
 ALLOWED_ENVIRONMENTS = frozenset(
     {
+        "bench-snapshots",
         "ci",
         "github-publish",
         "github-publish-autoapprove",

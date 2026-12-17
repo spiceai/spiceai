@@ -662,19 +662,43 @@ test('bot_pr_evidence.sh update fails the run when the entry cannot be kept', ()
 // evidence on the same workload string.
 test('snapshot workflows key each branch, and its evidence, on one workload', () => {
   const read = (name) => readFileSync(fileURLToPath(new URL(`../workflows/${name}`, import.meta.url)), 'utf8');
+  // The benchmark job runs in the called workflow; the caller's push-snapshots job pushes.
   const bench = read('testoperator_run_bench_aws.yml');
-  assert.match(bench, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
-  assert.match(bench, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
-  assert.equal((bench.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
+  const benchCaller = read('testoperator_run_bench.yml');
+  const benchPushAt = benchCaller.search(/^ {2}push-snapshots:$/m);
+  assert.ok(benchPushAt >= 0, 'testoperator_run_bench.yml has the push-snapshots job');
+  const benchPush = benchCaller.slice(benchPushAt);
+  assert.match(benchPush, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
+  assert.match(benchPush, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
+  // The snapshot job runs the helpers from a copy of this run's commit, since it
+  // checks out the snapshot branch before it calls them.
+  assert.match(benchPush, /^\s*cp [^\n]*\.github\/scripts\/bot_pr_evidence\.sh [^\n]*\\\n[^\n]*"\$\{scripts\}\/"$/m);
+  assert.equal((benchPush.match(/bash "\$\{scripts\}\/bot_pr_evidence\.sh" (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   const cluster = read('testoperator_run_cluster_bench_aws.yml');
   assert.match(cluster, /^\s*BRANCH_NAME="testoperator-cluster-snapshot-update\/\$\{BRANCH_ID\}-\$\{slug\}-\$\{WORKLOAD_KEY\}"$/m);
   assert.match(cluster, /WORKLOAD="\$\{WORKLOAD\} queries=\$\{CB_SCENARIO_QUERY_FILE\}"/, 'scenario queries are part of the workload');
   assert.equal((cluster.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator cluster bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   // Runs that share a branch run one at a time, keyed on the same inputs as the branch.
   assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}-\$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}\n {6}cancel-in-progress: false$/m);
-  assert.match(bench, /^ {10}WL_POSTGRES_VERSION: \$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}$/m, 'the PostgreSQL source version is part of the workload');
-  assert.match(bench, /WORKLOAD="\$\{WORKLOAD\} postgres=\$\{WL_POSTGRES_VERSION\}"/);
+  assert.match(benchPush, /^ {10}WL_POSTGRES_VERSION: \$\{\{ contains\(github\.event\.inputs\.spicepod_path, 'postgres'\) && \(github\.event\.inputs\.postgres_version \|\| '16'\) \|\| '' \}\}$/m, 'the PostgreSQL source version is part of the workload');
+  assert.match(benchPush, /WORKLOAD="\$\{WORKLOAD\} postgres=\$\{WL_POSTGRES_VERSION\}"/);
   assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
+  // The push is keyed on the benchmark job's own group, read from the dispatch inputs.
+  const benchGroup = /^ {6}group: testoperator-bench-(.+)$/m.exec(bench);
+  assert.ok(benchGroup, 'testoperator_run_bench_aws.yml declares the benchmark concurrency group');
+  assert.ok(benchPush.includes(`    concurrency:\n      group: testoperator-bench-push-${benchGroup[1].replaceAll('inputs.', 'github.event.inputs.')}\n      cancel-in-progress: false\n`),
+    'push-snapshots is keyed on the same inputs as the benchmark job');
+  // An output or artifact name that differs between the two files reads as empty, and
+  // GitHub then skips push-snapshots in a green run.
+  assert.match(bench, /^ {4}outputs:\n(?: {6}#.*\n)* {6}snapshot_commit:\n {8}description: .*\n {8}value: \$\{\{ jobs\.run-bench\.outputs\.snapshot_commit \}\}$/m);
+  assert.match(bench, /^ {4}outputs:\n {6}snapshot_commit: \$\{\{ steps\.snapshot_commit\.outputs\.committed \}\}$/m);
+  assert.match(bench, /^ {8}id: snapshot_commit$/m);
+  assert.match(bench, /^ {10}echo "committed=true" >> "\$\{GITHUB_OUTPUT\}"$/m);
+  assert.match(benchPush, /^ {4}needs: run-bench\n {4}if: needs\.run-bench\.outputs\.snapshot_commit == 'true'$/m);
+  const uploaded = /uses: actions\/upload-artifact@.*\n {8}with:\n {10}name: (\S+)\n {10}path: \$\{\{ runner\.temp \}\}\/snapshots\/(\S+)$/m.exec(bench);
+  assert.ok(uploaded, 'the benchmark job uploads its snapshot bundle');
+  assert.ok(benchPush.includes(`          name: ${uploaded[1]}\n          path: \${{ runner.temp }}/snapshots\n`), 'push-snapshots downloads the artifact the benchmark job uploads');
+  assert.ok(benchPush.includes(`bundle="\${RUNNER_TEMP}/snapshots/${uploaded[2]}"`), 'push-snapshots reads the uploaded bundle');
   const schema = read('testoperator_run_schema_aws.yml');
   assert.match(schema, /^\s*BRANCH_NAME="testoperator-snapshot-update\/\$\{SLUG\}-\$\{SNAPSHOT_KEY\}"$/m);
   assert.match(schema, /SNAPSHOT_KEY="\$\(printf '%s' "\$\{SNAPSHOT_INPUTS\}" \| git hash-object --stdin/);

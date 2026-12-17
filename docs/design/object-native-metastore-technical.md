@@ -163,7 +163,8 @@ Internal constants, not head fields and not user settings:
 | B, K | Batch byte budget and record-count limit | 64 KiB, 64 records |
 | R | Largest record | 32 KiB; a record above 16 KiB stores its payload as an object |
 | M | Head content outside the window (fields, envelopes, the batch index at its largest, 1,024 entries) | Derived |
-| Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
+| Checkpoint cadence | Batches above the floor before the writer checkpoints | 8 |
+| Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
 | S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
@@ -306,8 +307,9 @@ lost record from one that never existed, because every number from the floor to
   [budgets](#protocol-constants). A sealer copies each record's original bytes.
 - **The floor moves only to a batch end,** so a batch is wholly retained or
   wholly reclaimable.
-- **A checkpoint bounds the batch index.** The writer checkpoints after each
-  sealed batch today, well before the index reaches its 1,024 entries.
+- **A checkpoint bounds the batch index.** The writer checkpoints once the
+  head lists eight sealed batches, or half of what it can list when that is
+  fewer, well before the index reaches its 1,024 entries.
 
 Model: `window-storage*`, `commits-commit-no-copy-2-exhaust`, `commits-commit-no-observed-2-exhaust`, `window-storage-no-exists-5-exhaust`, `window-storage-no-stable-cut-5-exhaust`, `window-storage-no-final-5-exhaust`, `window-storage-no-range-5-exhaust`.
 
@@ -383,8 +385,10 @@ The holder of a slot's unit also holds each member's own `leases/writer.json`,
 all or none, so instances that disagree on the grouping never both write one
 dataset: the one that finds a member's own lease held elsewhere releases its own
 and writes none of the unit (model: `write-units-grouping`).
-An instance asks for a unit by writing `<lease>-request.json` beside it, and the
-holder hands it over at a commit boundary, naming the requester in the lease.
+An instance asks for a unit by writing `<lease>-request.json` beside it, naming
+the holder it asks; only that holder answers, so a unit that moved since the
+requester read its holder stays put. The holder hands it over at a commit
+boundary, naming the requester in the lease.
 Every older writer's CAS is conditioned on an earlier version and fails; on
 re-reading the head, the generation tells it to stop. Nothing about ownership is
 checked at replay, and the old writer's unacknowledged buffer is discarded.
@@ -622,6 +626,23 @@ beside the commits, on a blocking thread, and one checkpoint uploads at a time:
 its floor is recorded at the first commit after the upload finishes, and a
 commit waits for it only once the head lists half its batch index (at most 32
 batches) above its floor.
+
+A checkpoint uploads every page that changed since the last one, and a table's
+write buffer is state: its entries hold the rows of appends not yet in data
+files, and a flush replaces them all every few dozen commits. A checkpoint after
+each batch would therefore write most buffered rows a second time, so the writer
+checkpoints after eight batches: one upload per 512 commits at the batch record
+limit. A log that opens replays the batches above its floor: eight in the steady
+state, and up to the 32 a commit lets an upload fall behind. A writer whose head
+can list fewer than sixteen batches checkpoints at half of what it can list, so
+the batch index never fills first. Each commit still folds the records of the
+batch it sealed into the state the next checkpoint encodes, also while a
+checkpoint uploads, so a commit folds one batch (the first after an open, every
+batch the open replayed) and no record is held in memory past its batch. The
+pages upload 32 at a time to an object store and two at a time to a
+local directory, which makes each page durable with a flush the device takes
+one at a time: more at once only form a queue that the next commit's own writes
+wait behind.
 
 #### Paged checkpoints
 
@@ -1170,7 +1191,8 @@ write, the object-native placement did not show the file. The same test counted
   `object_store` client does not expose it. With every write at its final key,
   no write needs a rename.
 - **Uploads that never commit** are orphans for the
-  [orphan sweep](#data-files-retirement-and-orphans).
+  [orphan sweep](#data-files-retirement-and-orphans), and so are multipart
+  uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
 
@@ -1585,10 +1607,46 @@ the cascade is not required).
   with the record and the lease alone (`data-files-intent`; with a fenced writer
   that keeps sweeping from its stale view, `data-files-retire`, and the control
   `data-files-retire-orphan-deletes-directly`), and the floor is a backstop.
-- **Unfinished multipart uploads are not aborted.** A listing does not show
-  them, they cost storage, and S3 Express directory buckets have no lifecycle
-  rule that would remove them
-  ([#16688](https://github.com/spiceai/spiceai/issues/16688)).
+- **Unfinished multipart uploads are aborted.** A write that stops between
+  starting a multipart upload and completing it (a crash, a kill, a lost
+  connection) leaves the upload's parts in the store. A listing of objects does
+  not show them, yet they cost storage until the upload is aborted
+  ([#16688](https://github.com/spiceai/spiceai/issues/16688)). After its
+  listing of objects, the sweep lists the dataset's unfinished uploads (on S3,
+  `ListMultipartUploads` under the table's prefix; in a local directory, the
+  `<key>#<n>` staging files with `n` ≥ 1, never the `#0` lock) and aborts each
+  that is older than the floor, measured from its start date on the store's
+  clock (in a local directory, the staging file's last write) to the head's
+  `LastModified`. It keeps an upload that a write of this process holds open:
+  every multipart upload is registered in the writer's record before its first
+  request and leaves it when its handle drops, completed or not, so a write
+  slower than the floor keeps its uploads. A single PUT is registered too,
+  while its caller awaits it, because a local directory stages it the same way
+  as a multipart upload, under a `<key>#<n>` name the listing returns. A
+  caller that drops a PUT or an upload's handle unfinished gives the write up,
+  and the sweep may abort what it left once that is older than the floor. Only
+  the instance that writes the table aborts: its write gate must be open before
+  each abort, and before its first, one read of the dataset's head must still
+  show this instance's lease generation.
+- **An abort needs no fence.** An abort can only make an upload fail to
+  complete: an upload that has completed is an object, which an abort leaves
+  whole (S3 answers `NoSuchUpload`, and the local abort removes only the
+  staging file). A commit names a file only after its upload completed, so no
+  abort can remove a committed file; the worst case is a write that fails and
+  retries. The model checks this with an abort by any process at any time,
+  lease or not (`data-files-retire-abort-uploads`; the control
+  `data-files-retire-abort-removes-object` lets an abort remove an upload that
+  completed). The checks only keep an instance from failing writes: the
+  writer's record keeps its own, and the gate and the head read keep it off
+  the uploads of an instance that has taken the table over, including when
+  its own clock stood still while its lease lapsed. A takeover that publishes
+  between the head read and an abort can still fail one of the new writer's
+  writes, which retries.
+- **Failures.** A store that cannot list or abort uploads (missing
+  `s3:ListBucketMultipartUploads` or `s3:AbortMultipartUpload`) gets one
+  warning per table naming the permissions, or a bucket lifecycle rule as the
+  alternative, and the rest of the sweep still runs. Memory mode has no
+  uploads.
 - **When it runs.** Once when the table opens, then at most once every 15
   minutes per table, after a commit or on the maintenance tick. It does not run
   while the table's state cannot be read, while a commit's outcome is unknown,

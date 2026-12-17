@@ -71,10 +71,6 @@ on:
         type: string
         required: false
         default: ''
-      profile_option:
-        type: string
-        required: false
-        default: ''
       query_overrides:
         type: string
         required: false
@@ -120,6 +116,14 @@ on:
         required: false
         default: ''
 
+    outputs:
+      # push-snapshots in testoperator_run_bench.yml runs only when this is 'true'. It then
+      # downloads the `benchmark-snapshots` artifact. Both names are part of the interface: a
+      # caller on another ref runs its own copy of that job against trunk's copy of this file.
+      snapshot_commit:
+        description: "`true` when run-bench committed changed snapshots and uploaded them as the benchmark-snapshots artifact."
+        value: ${{ jobs.run-bench.outputs.snapshot_commit }}
+
 # Every job declares its own token permissions; nothing is granted by default.
 permissions: {}
 
@@ -129,7 +133,7 @@ jobs:
     # The environment also holds the BigQuery workload identity federation settings (`BIGQUERY_*` secrets).
     environment: ci
     # Runs of one workload pinned to one spiced commit share a snapshot branch and
-    # its PR ("Upload benchmark snapshots to branch"), so they run one at a time: two
+    # its PR (the caller's push-snapshots job), so they run one at a time: two
     # at once could publish the PR's evidence out of order. The group names the
     # same inputs as the branch key; an unpinned run is keyed by its own run id. So
     # only duplicates share a group, and a pending duplicate GitHub replaces loses
@@ -141,10 +145,10 @@ jobs:
     name: Run benchmark e2e tests
     runs-on: ${{ inputs.runner_type }}
     permissions:
-      actions: write  # approves the held runs of its snapshot PR
-      contents: write  # pushes a snapshot branch
-      pull-requests: write  # and opens or auto-merges its PR
+      contents: read
       id-token: write  # RustFS credentials, Databricks access tokens, and Google Cloud access tokens for the BigQuery tests
+    outputs:
+      snapshot_commit: ${{ steps.snapshot_commit.outputs.committed }}
     timeout-minutes: 600
     services:
       mssql_tpch:
@@ -844,165 +848,32 @@ jobs:
           echo "Cleaning ${target} — ${summary:-empty}"
           mc rm --recursive --force "${target}" >/dev/null 2>&1 || true
 
-      - name: Install GH CLI
+      - name: Commit benchmark snapshots
+        id: snapshot_commit
+        # Writes nothing to the repository, so it runs with either CI role: the caller's
+        # push-snapshots job pushes the commit.
         if: steps.determine_update_snapshots.outputs.update_snapshots == 'always'
-        uses: $/.github/actions/install-gh-cli
-
-      - name: Upload benchmark snapshots to branch
-        # Writes to the repository: only with the full CI roles.
-        if: steps.determine_update_snapshots.outputs.update_snapshots == 'always' && steps.ci-role.outputs.full == 'true'
         run: |
-          git fetch --unshallow || true
-
-          # if the spiced commit is set, use that as the branch ID
-          if [ -n "${INPUT_SPICED_COMMIT}" ]; then
-            BRANCH_ID="${INPUT_SPICED_COMMIT}"
-          else
-            BRANCH_ID=${{ github.run_id }}
-          fi
-
-          # One branch, and one PR, per workload: query set, scale, Spicepod and the
-          # options that change the queries. The PR's evidence names the same
-          # workload, so another workload's snapshots never make it stale, and two
-          # workloads never share an evidence label (.github/scripts/pr_evidence.mjs).
-          WORKLOAD="${WL_QUERY_SET} sf${WL_SCALE_FACTOR} ${WL_SPICEPOD}"
-          if [ -n "${WL_LAYOUT}" ]; then WORKLOAD="${WORKLOAD} layout=${WL_LAYOUT}"; fi
-          if [ -n "${WL_SCENARIO}" ]; then WORKLOAD="${WORKLOAD} queries=${WL_SCENARIO}"; fi
-          if [ -n "${WL_OVERRIDES}" ]; then WORKLOAD="${WORKLOAD} overrides=${WL_OVERRIDES}"; fi
-          if [ -n "${WL_POSTGRES_VERSION}" ]; then WORKLOAD="${WORKLOAD} postgres=${WL_POSTGRES_VERSION}"; fi
-          WORKLOAD_KEY="$(printf '%s' "${WORKLOAD}" | git hash-object --stdin | cut -c1-12)"
-          BASE_BRANCH="testoperator-snapshot-update/${BRANCH_ID}-${WORKLOAD_KEY}"
-          BRANCH_NAME="${BASE_BRANCH}"
-
-          git config --global user.name 'Spice Benchmark Snapshot Update Bot'
-          git config --global user.email 'spiceaibot@spice.ai'
-          git checkout -b "${BRANCH_NAME}"
           git add '*.snap'
           if git diff --cached --quiet; then
             echo "No changes to commit"
-          else
-            git commit -m "fix: Update ${INPUT_QUERY_SET} benchmark snapshots for ${INPUT_SPICEPOD_PATH}"
-            SNAPSHOT_COMMIT="$(git rev-parse HEAD)"
-
-            # Every run of one workload dispatched for one spiced commit pushes
-            # to the same branch, so the push can lose in two ways that say
-            # nothing about the benchmark:
-            # - another run pushed first ("fetch first", or any rejection after
-            #   which the branch tip has moved): move this run's snapshot
-            #   commit onto the new tip and push again;
-            # - the branch's PR is already in the merge queue (GH006: queued
-            #   branches cannot be updated): carry on in the next branch,
-            #   <base>-2, <base>-3, ..., which gets its own PR.
-            # Any other rejection fails the step.
-            remote_tip() { git ls-remote --heads origin "refs/heads/$1" | cut -f1; }
-            suffix=1
-            pushed=false
-            for attempt in 1 2 3 4 5 6 7 8; do
-              git checkout -B "${BRANCH_NAME}" "${SNAPSHOT_COMMIT}"
-              tip_before="$(remote_tip "${BRANCH_NAME}")"
-              if [ -n "${tip_before}" ]; then
-                # Move only the snapshot commit. Runs for one spiced commit can
-                # check out different trunk heads, and `git pull --rebase` would
-                # also replay every trunk commit between them onto the branch
-                # as new commits, putting unrelated source changes in the PR.
-                git fetch origin "refs/heads/${BRANCH_NAME}"
-                if ! git rebase --onto FETCH_HEAD "${SNAPSHOT_COMMIT}^"; then
-                  git rebase --abort || true
-                  echo "::error::This run's snapshots conflict with snapshots another run already pushed to ${BRANCH_NAME}; resolve the .snap conflict on that branch by hand."
-                  exit 1
-                fi
-              fi
-              # Non-interactive: a credential helper on the runner can otherwise intercept
-              # this push and block on a prompt forever. See
-              # scripts/check_ci_git_push_noninteractive.py.
-              if push_log="$(git -c credential.helper='' -c credential.interactive=false \
-                push origin "${BRANCH_NAME}" 2>&1)"; then
-                echo "${push_log}"
-                pushed=true
-                break
-              fi
-              echo "${push_log}"
-              # GH006 is any protected-branch rejection; only the merge-queue lock
-              # moves the snapshots to the next branch.
-              if grep -q 'GH006' <<<"${push_log}" && grep -q 'queued for merging' <<<"${push_log}"; then
-                suffix=$((suffix + 1))
-                echo "::notice::${BRANCH_NAME} is locked by the merge queue; pushing these snapshots to ${BASE_BRANCH}-${suffix} instead."
-                BRANCH_NAME="${BASE_BRANCH}-${suffix}"
-              elif grep -qE 'fetch first|non-fast-forward' <<<"${push_log}" \
-                || [ "$(remote_tip "${BRANCH_NAME}")" != "${tip_before}" ]; then
-                echo "::notice::Another run pushed to ${BRANCH_NAME} first (attempt ${attempt}); rebasing onto it and pushing again."
-                # Jittered, so runs that collided do not retry in lockstep.
-                if [ "${attempt}" -lt 8 ]; then sleep $((RANDOM % 5 + 1)); fi
-              else
-                # A new branch from a release-branch commit is refused on every
-                # attempt (GitHub times out checking it for workflow changes);
-                # keep the snapshots as an artifact and say so.
-                printf '%s\n' "${push_log}" >"${RUNNER_TEMP}/snapshot-push.log"
-                if bash .github/scripts/save_unpushable_snapshots.sh \
-                  "${RUNNER_TEMP}/snapshot-push.log" "${BRANCH_NAME}" "${GITHUB_REF_NAME}"; then
-                  exit 1
-                fi
-                echo "::error::Pushing the benchmark snapshots to ${BRANCH_NAME} was rejected for a reason other than a concurrent push or a queued branch; see the git output above."
-                exit 1
-              fi
-            done
-            if [ "${pushed}" != true ]; then
-              echo "::error::The benchmark snapshots were not pushed after 8 attempts; the last branch tried was ${BRANCH_NAME}."
-              exit 1
-            fi
-
-            PR_URL="$(gh pr list --head "${BRANCH_NAME}" --state open --json url --jq .[].url)"
-            if [[ -n "${PR_URL}" ]]; then
-              echo "PR already exists -> ${PR_URL}"
-              # Before the held runs are released below, so Attestation reads the new evidence.
-              bash .github/scripts/bot_pr_evidence.sh update "${PR_URL}" "testoperator run bench ${WORKLOAD}"
-            else
-              BODY=$(cat <<EOF
-          Automated benchmark snapshot update from workflow run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
-
-          **Query set:** \`${INPUT_QUERY_SET}\`
-          **Spicepod:** \`${INPUT_SPICEPOD_PATH}\`
-          **Profile:** \`${INPUT_PROFILE_OPTION}\`
-          EOF
-          )
-              # Target the branch the run was dispatched on. enforce-pull-with-spice, a required
-              # check, fails a PR without both a kind/ and an area/ label.
-              BODY="$(printf '%s\n\n%s' "${BODY}" "$(bash .github/scripts/bot_pr_evidence.sh section "testoperator run bench ${WORKLOAD}")")"
-              gh pr create --title "fix: Update ${INPUT_QUERY_SET} benchmark snapshots for ${INPUT_SPICEPOD_PATH}" --body "${BODY}" --base "${GITHUB_REF_NAME}" --head "${BRANCH_NAME}" --label kind/bug --label area/tests
-              # Auto-merge only into trunk: on an unprotected feature branch
-              # --auto merges immediately, before the branch owner can review
-              # the snapshots.
-              if [ "${GITHUB_REF_NAME}" = "trunk" ]; then
-                gh pr merge --squash --auto "${BRANCH_NAME}"
-              fi
-            fi
-            # Release the pull_request runs GitHub holds on a GITHUB_TOKEN push (see the script).
-            bash .github/scripts/approve_bot_pr_runs.sh "${BRANCH_NAME}" "$(git rev-parse HEAD)"
+            exit 0
           fi
+          git -c user.name='Spice Benchmark Snapshot Update Bot' -c user.email='spiceaibot@spice.ai' \
+            commit -m "fix: Update ${QUERY_SET} benchmark snapshots for ${SPICEPOD}"
+          # The bundle holds only the snapshot commit; its parent is the commit push-snapshots checks out.
+          mkdir -p "${RUNNER_TEMP}/snapshots"
+          git bundle create "${RUNNER_TEMP}/snapshots/snapshots.bundle" HEAD~1..HEAD
+          echo "committed=true" >> "${GITHUB_OUTPUT}"
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          WL_QUERY_SET: ${{ inputs.query_set }}
-          WL_SCALE_FACTOR: ${{ inputs.scale_factor }}
-          WL_SPICEPOD: ${{ inputs.spicepod_path }}
-          WL_LAYOUT: ${{ inputs.layout }}
-          WL_SCENARIO: ${{ inputs.scenario_query_file }}
-          WL_OVERRIDES: ${{ inputs.query_overrides }}
-          WL_POSTGRES_VERSION: ${{ contains(inputs.spicepod_path, 'postgres') && (inputs.postgres_version || '16') || '' }}
-          # Never fall back to an interactive prompt; fail fast if auth is rejected.
-          GIT_TERMINAL_PROMPT: '0'
-          GCM_INTERACTIVE: 'never'
-          INPUT_SPICED_COMMIT: ${{ inputs.spiced_commit }}
-          INPUT_QUERY_SET: ${{ inputs.query_set }}
-          INPUT_SPICEPOD_PATH: ${{ inputs.spicepod_path }}
-          INPUT_PROFILE_OPTION: ${{ inputs.profile_option || 'release' }}
+          QUERY_SET: ${{ inputs.query_set }}
+          SPICEPOD: ${{ inputs.spicepod_path }}
 
-      - name: Upload snapshots GitHub refused to push
-        # save_unpushable_snapshots.sh leaves the snapshot commit here when
-        # GitHub will not let GITHUB_TOKEN create the snapshot branch.
-        if: ${{ failure() }}
+      - name: Upload the snapshot commit
+        if: steps.snapshot_commit.outputs.committed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unpushed-snapshots
-          path: ${{ runner.temp }}/unpushed-snapshots/
-          if-no-files-found: ignore
+          name: benchmark-snapshots
+          path: ${{ runner.temp }}/snapshots/snapshots.bundle
+          if-no-files-found: error
           retention-days: 14

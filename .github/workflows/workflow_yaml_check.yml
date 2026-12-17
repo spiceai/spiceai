@@ -73,6 +73,13 @@ on:
       - '**/*.dockerfile'
       - '**/Containerfile*'
       - '**/*.containerfile'
+      - '.github/scripts/verify_demo_datasets.py'
+      - '.github/scripts/test_verify_demo_datasets.py'
+      # A new reference to the demo bucket anywhere in these must be pinned.
+      - 'crates/**'
+      - 'test/**'
+      - 'deploy/**'
+      - '.agents/**'
   push:
     branches:
       - trunk
@@ -138,6 +145,13 @@ on:
       - '**/*.dockerfile'
       - '**/Containerfile*'
       - '**/*.containerfile'
+      - '.github/scripts/verify_demo_datasets.py'
+      - '.github/scripts/test_verify_demo_datasets.py'
+      # A new reference to the demo bucket anywhere in these must be pinned.
+      - 'crates/**'
+      - 'test/**'
+      - 'deploy/**'
+      - '.agents/**'
   workflow_dispatch:
 
 concurrency:
@@ -206,6 +220,7 @@ jobs:
           python .github/scripts/test_trunk_builds.py -v
           python .github/scripts/test_record_release_digests.py -v
           python scripts/test_libduckdb.py -v
+          python .github/scripts/test_verify_demo_datasets.py -v
 
       - name: Validate GitHub Actions definitions
         run: python .github/scripts/check_workflow_yaml.py
@@ -214,6 +229,12 @@ jobs:
       # static.rust-lang.org; see .github/ci-cache/README.md.
       - name: Check the CI cache pins
         run: python .github/scripts/check_ci_cache_pins.py
+
+      # Every reference under the demo bucket's pinned prefixes must be covered by a
+      # pinned dataset, or CI would load it unverified, and nothing may name a retired
+      # (permanently empty) bucket; see .github/ci-cache/README.md.
+      - name: Check the demo dataset pins
+        run: python .github/scripts/verify_demo_datasets.py lint
 
       # `check_workflow_yaml.py` above encodes the failures this repository has
       # actually been bitten by, cell by cell, each one added after an incident.
