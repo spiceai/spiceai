@@ -840,6 +840,29 @@ impl ObjectNativeCatalog {
             }
         });
     }
+    /// The manifest rows of each of `snapshot_ids` (a scan's current and
+    /// protected snapshots) and the table's full-text index runs, read from one
+    /// committed view of the table's log.
+    pub(crate) async fn local_text_snapshot(
+        &self,
+        table_id: &str,
+        snapshot_ids: &[&str],
+    ) -> CatalogResult<super::LocalTextSnapshot> {
+        let reader = self.for_table(table_id).read().await?;
+        if !reader.state.tables.contains_key(table_id) {
+            return Err(crate::catalog::CatalogError::TableNotFound {
+                table_name: table_id.to_owned(),
+            });
+        }
+        Ok(super::LocalTextSnapshot {
+            files: snapshot_ids
+                .iter()
+                .flat_map(|snapshot_id| reader.get_snapshot_files(table_id, snapshot_id))
+                .collect(),
+            runs: reader.list_index_runs(table_id),
+        })
+    }
+
     /// Whether a transaction across datasets is prepared, and not yet resolved,
     /// with `table_id` in its footprint: its commit would add the files its
     /// `Prepare` names, so nothing may reclaim them meanwhile.
@@ -850,6 +873,48 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+    pub(crate) async fn publish_compacted_current(
+        &self,
+        table_id: &str,
+        replaced_snapshot_id: &str,
+        new_snapshot_id: &str,
+        clear: Option<(i64, &[String])>,
+        index: &super::CompactionIndex,
+        read_files: Option<&[String]>,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .publish_compacted_current(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                clear,
+                Some(index),
+                read_files,
+            )
+            .await
+    }
+
+    pub(crate) async fn publish_compacted_groups(
+        &self,
+        table_id: &str,
+        old_snapshot_ids: &[String],
+        new_snapshot_id: &str,
+        new_sequence_number: i64,
+        files: &[crate::metadata::SnapshotFile],
+        run: &crate::metadata::IndexRunRecord,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .publish_compacted_groups(
+                table_id,
+                old_snapshot_ids,
+                new_snapshot_id,
+                new_sequence_number,
+                Some(files),
+                Some(run),
+            )
+            .await
+    }
+
     /// Register a lookup-index run over the data files `files`, persisted at
     /// `run_key` (relative to the table's directory), unless one of them is
     /// gone or the file is retired. `in_flight` names the files this

@@ -31,6 +31,8 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+mod native_fts_demo;
+
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -4855,6 +4857,11 @@ pub(crate) struct InlinedOverwritePublish {
 pub struct PreparedAppendSnapshotPublish {
     snapshot_id: String,
     listing_table: Arc<ListingTable>,
+}
+
+struct PreparedCompactionManifest {
+    listed: Vec<(String, u64)>,
+    index: Option<crate::metastore::object_native::CompactionIndex>,
 }
 
 /// What a full-snapshot rewrite materialized, and therefore exactly what its
@@ -10553,6 +10560,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         scope: &RewriteScope,
         cold_cap: Option<i64>,
+        index: Option<&crate::metastore::object_native::CompactionIndex>,
         read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         let clear_through = Self::rewrite_tombstone_clear_bound(scope, cold_cap);
@@ -10583,6 +10591,7 @@ impl CayenneTableProvider {
         // with the conservative `[0, current sequence]` range.
         if self.data_in_object_native_location()
             && self.uncommitted_files.holds_snapshot(new_snapshot_id)
+            && index.is_none()
         {
             self.upsert_snapshot_manifest_from_files(
                 new_snapshot_id,
@@ -10599,6 +10608,7 @@ impl CayenneTableProvider {
                 new_snapshot_id,
                 scope,
                 clear_through,
+                index,
                 read_files,
             )
             .await;
@@ -10625,47 +10635,47 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         scope: &RewriteScope,
         clear_through: Option<i64>,
+        index: Option<&crate::metastore::object_native::CompactionIndex>,
         read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
-        match scope {
-            RewriteScope::AllTombstonesFoldedSnapshots { folded } => {
-                let folded_ids: Vec<String> = folded.iter().cloned().collect();
-                self.catalog
-                    .commit_compaction_fenced(
-                        &self.table_metadata.table_id,
-                        replaced_snapshot_id,
-                        new_snapshot_id,
-                        // Position tombstones are file-path scoped, not
-                        // sequence-tagged, so they cannot be carried past a
-                        // rewrite that rewrote their file away — an unbounded
-                        // cutoff clears every one, exactly as
-                        // `commit_compaction` does. Only the protected-snapshot
-                        // clear is narrowed to `folded`, and the tombstone clear
-                        // to the datalake cap when the table has datalake files.
-                        clear_through.unwrap_or(i64::MAX),
-                        &folded_ids,
-                        read_files,
-                    )
-                    .await
-            }
-            RewriteScope::Fenced { cutoff, folded } => {
-                let folded_ids: Vec<String> = folded.iter().cloned().collect();
-                // The durable clear takes the same cold cap as the in-memory prune
-                // that follows the commit: a tombstone that may still mask a
-                // superseded cold row must survive a restart too, and the reload
-                // sees only what this commit leaves.
-                self.catalog
-                    .commit_compaction_fenced(
-                        &self.table_metadata.table_id,
-                        replaced_snapshot_id,
-                        new_snapshot_id,
-                        clear_through.unwrap_or(*cutoff),
-                        &folded_ids,
-                        read_files,
-                    )
-                    .await
-            }
+        let (cutoff, folded) = match scope {
+            // Position tombstones are file-path scoped, not sequence-tagged, so
+            // they cannot be carried past a rewrite that rewrote their file
+            // away: an unbounded cutoff clears every one. Only the
+            // protected-snapshot clear is narrowed to `folded`, and the
+            // tombstone clear to the datalake cap when the table has datalake
+            // files.
+            RewriteScope::AllTombstonesFoldedSnapshots { folded } => (i64::MAX, folded),
+            // The durable clear takes the same cold cap as the in-memory prune
+            // that follows the commit: a tombstone that may still mask a
+            // superseded cold row must survive a restart too.
+            RewriteScope::Fenced { cutoff, folded } => (*cutoff, folded),
+        };
+        let cutoff = clear_through.unwrap_or(cutoff);
+        let folded_ids: Vec<String> = folded.iter().cloned().collect();
+        if let Some(index) = index {
+            return self
+                .full_text_catalog()?
+                .publish_compacted_current(
+                    self.table_id(),
+                    replaced_snapshot_id,
+                    new_snapshot_id,
+                    Some((cutoff, &folded_ids)),
+                    index,
+                    read_files,
+                )
+                .await;
         }
+        self.catalog
+            .commit_compaction_fenced(
+                self.table_id(),
+                replaced_snapshot_id,
+                new_snapshot_id,
+                cutoff,
+                &folded_ids,
+                read_files,
+            )
+            .await
     }
 
     /// Publish an overwrite's new snapshot to the in-memory state as a SINGLE
@@ -18069,7 +18079,6 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
-            observe_full_text,
             max_shards,
             sorted_input,
         } = policy;
@@ -18437,7 +18446,7 @@ impl CayenneTableProvider {
                 },
             ));
         }
-        if observe_full_text && let Some(config) = &self.full_text_write {
+        if let Some(config) = &self.full_text_write {
             observers.push(config.observer(
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
@@ -30454,6 +30463,10 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
+        let full_text_run = self
+            .stage_compaction_full_text_run(&new_snapshot_id)
+            .await?;
+
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. Position
         //    deletes, which name only picked files, are retired with the flip.
@@ -30519,17 +30532,10 @@ impl CayenneTableProvider {
             )?
         };
 
-        // Author the new snapshot's manifest BEFORE the commit, so the
-        // publish-before-clear invariant holds when the post-commit prune drops
-        // the old current snapshot's rows (a crash between commit and prune then
-        // leaves the new file set already recorded). This subset rewrite carries
-        // exactly `source_snapshot_id`'s live files forward (unpicked hardlinks +
-        // the re-encoded candidate), so its true range is the merged commit-seq
-        // range over `source_snapshot_id`; fall back to the conservative
-        // `[0, current table sequence]` when the source manifest is unavailable,
-        // which keeps the output always bake-eligible (`min = 0`). Best-effort:
-        // a manifest failure must not fail the compaction, so log and continue —
-        // the scan still resolves files from the directory listing.
+        // The replacement manifest carries unpicked files in place along with
+        // the rewritten files. Use the source's commit-sequence range, or a
+        // conservative range when it is unavailable. An indexed replacement
+        // publishes the manifest and run in the record that flips the pointer.
         let source_ids = [source_snapshot_id.to_string()];
         let (merged_min, merged_max) = self
             .merged_sequence_range_over_snapshots(&source_ids)
@@ -30538,29 +30544,33 @@ impl CayenneTableProvider {
         // The number of files the new snapshot holds, and of those below the mid
         // tier's bound, when the manifest listed them.
         let mut new_snapshot_files = None;
+        let mut full_text_index = None;
         let mut new_snapshot_eligible = None;
         let manifest_authored = match self
-            .upsert_snapshot_manifest_carrying(
+            .prepare_current_compaction_manifest(
                 &new_snapshot_id,
                 ManifestSequenceTag::Uniform {
                     min: merged_min,
                     max: merged_max,
                 },
                 carried,
+                full_text_run,
             )
             .await
         {
-            Ok(listed) => {
-                new_snapshot_files = Some(listed.len());
+            Ok(manifest) => {
+                new_snapshot_files = Some(manifest.listed.len());
                 let tiers = self.context.compaction_picker_config().tiers;
                 new_snapshot_eligible = Some(
-                    listed
+                    manifest
+                        .listed
                         .iter()
                         .filter(|(_, size)| {
                             super::compaction::Tier::classify(*size, &tiers).is_some()
                         })
                         .count(),
                 );
+                full_text_index = manifest.index;
                 true
             }
             // A table in the object-native location scans only its manifest, so
@@ -30703,18 +30713,18 @@ impl CayenneTableProvider {
                         folded: std::collections::HashSet::new(),
                     },
                     None,
+                    full_text_index.as_ref(),
                     fenced_files,
                 )
                 .await
             } else {
-                self.catalog
-                    .set_current_snapshot(
-                        &self.table_metadata.table_id,
-                        source_snapshot_id,
-                        &new_snapshot_id,
-                        fenced_files,
-                    )
-                    .await
+                self.publish_current_subset_compaction(
+                    source_snapshot_id,
+                    &new_snapshot_id,
+                    full_text_index.as_ref(),
+                    fenced_files,
+                )
+                .await
             };
             if let Err(e) = committed
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
@@ -30746,6 +30756,7 @@ impl CayenneTableProvider {
                 return Err(Error::Catalog { source: e });
             }
 
+            self.uncommitted_files.forget(&new_snapshot_id);
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             outcome.disarm();
@@ -36591,19 +36602,9 @@ impl CayenneTableProvider {
             &self.pk_deletion_strategy,
         )?;
 
-        // Manifest snapshot model (phase 1c): record the new snapshot's COMPLETE
-        // data-file set BEFORE the commit clears this table's tombstones.
-        // `commit_snapshot_rewrite` drops the delete file / insert record /
-        // snapshot-sequence rows this rewrite folded in, in one transaction, so
-        // the manifest must be durable first to honour the publish-before-clear
-        // invariant (a new file set is published before the old deletions are
-        // cleared). The prune (`prune_snapshot_manifest_to`) is deferred to
-        // AFTER the commit succeeds, so a failed commit leaves the still-current
-        // OLD snapshot's manifest rows intact (only harmless orphan rows for the
-        // abandoned new snapshot remain, which the next successful prune
-        // removes). Best-effort: a manifest failure must not resurrect deleted
-        // rows or lose the rewrite, so log and continue — the scan still reads
-        // the directory until the manifest becomes the file source.
+        // The replacement's files must be named when the pointer flips and
+        // the commit clears the tombstones that the rewrite materialized.
+        // An indexed replacement publishes its manifest and run in that record.
         //
         // Merged range: this rewrite materializes the FULL visible stream
         // (`visible_file_stream_for_rewrite` = the whole `scan`, i.e. the current
@@ -36655,17 +36656,22 @@ impl CayenneTableProvider {
             }
         }
 
-        let manifest_listed = match self
-            .upsert_snapshot_manifest_from_files(
+        let full_text_run = self
+            .stage_compaction_full_text_run(&new_snapshot_id)
+            .await?;
+        let (manifest_listed, full_text_index) = match self
+            .prepare_current_compaction_manifest(
                 &new_snapshot_id,
                 ManifestSequenceTag::Uniform {
                     min: merged_min,
                     max: merged_max,
                 },
+                Vec::new(),
+                full_text_run,
             )
             .await
         {
-            Ok(files) => Some(files),
+            Ok(manifest) => (Some(manifest.listed), manifest.index),
             // A table in the object-native location scans only its manifest, so
             // its compaction does not commit a snapshot the manifest lacks.
             Err(error) if self.data_in_object_native_location() => {
@@ -36682,7 +36688,7 @@ impl CayenneTableProvider {
                     "Failed to populate snapshot manifest before compaction commit; \
                      scan falls back to directory listing"
                 );
-                None
+                (None, None)
             }
         };
 
@@ -36846,6 +36852,7 @@ impl CayenneTableProvider {
                     &new_snapshot_id,
                     &scope,
                     cold_cap,
+                    full_text_index.as_ref(),
                     read_files.as_deref(),
                 )
                 .await
@@ -36917,6 +36924,7 @@ impl CayenneTableProvider {
                 }
                 return Err(Error::Catalog { source: e });
             }
+            self.uncommitted_files.forget(&new_snapshot_id);
             #[cfg(test)]
             self.run_test_post_catalog_commit_hook().await;
 
@@ -40011,14 +40019,16 @@ impl CayenneTableProvider {
         // --- Phase 3: CAS commit. ---
         let phase2_rewrite_ms = phase2_start.elapsed().as_millis();
         let phase3_start = std::time::Instant::now();
+        let full_text_run = self
+            .stage_compaction_full_text_run(&new_snapshot_id)
+            .await?;
         let swapped = match self
-            .catalog
-            .swap_protected_snapshots(
-                &self.table_metadata.table_id,
+            .publish_protected_compaction(
                 &old_ids,
                 &new_snapshot_id,
                 fence_max_delete_seq,
                 manifest.as_deref(),
+                full_text_run.as_ref(),
             )
             .await
         {
@@ -40993,14 +41003,16 @@ impl CayenneTableProvider {
             .await?;
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
+        let full_text_run = self
+            .stage_compaction_full_text_run(&new_snapshot_id)
+            .await?;
         let swapped = match self
-            .catalog
-            .swap_protected_snapshots(
-                &self.table_metadata.table_id,
+            .publish_protected_compaction(
                 &old_ids,
                 &new_snapshot_id,
                 fence_max_delete_seq,
                 manifest.as_deref(),
+                full_text_run.as_ref(),
             )
             .await
         {
@@ -41550,6 +41562,120 @@ impl CayenneTableProvider {
         if !paths.is_empty() {
             super::fadvise_tier::evict_clean_files(paths).await;
         }
+    }
+
+    fn full_text_catalog(
+        &self,
+    ) -> CatalogResult<&crate::metastore::object_native::ObjectNativeCatalog> {
+        self.catalog
+            .as_any()
+            .downcast_ref()
+            .ok_or_else(|| CatalogError::InvalidOperationNoSource {
+                message: "Full-text run publication requires the object-native catalog".to_owned(),
+            })
+    }
+
+    async fn stage_compaction_full_text_run(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<crate::metadata::IndexRunRecord>> {
+        let Some(config) = &self.full_text_write else {
+            return Ok(None);
+        };
+        // Carried files are absent from the writer's record. Their physical
+        // addresses are unchanged and remain covered by their existing runs.
+        let files = self.uncommitted_files.files(snapshot_id);
+        if files.is_empty() {
+            return Ok(None);
+        }
+        match self
+            .stage_observed_full_text_run(config, snapshot_id, snapshot_id, &files)
+            .await
+        {
+            Ok(run) => Ok(Some(run)),
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(snapshot_id).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn prepare_current_compaction_manifest(
+        &self,
+        snapshot_id: &str,
+        tag: ManifestSequenceTag,
+        carried: Vec<SnapshotFile>,
+        run: Option<crate::metadata::IndexRunRecord>,
+    ) -> CatalogResult<PreparedCompactionManifest> {
+        let (listed, rows) = self
+            .snapshot_manifest_rows(snapshot_id, tag, carried)
+            .await?;
+        let index = if let Some(run) = run {
+            Some(crate::metastore::object_native::CompactionIndex { files: rows, run })
+        } else {
+            self.record_snapshot_manifest(snapshot_id, &rows).await?;
+            None
+        };
+        Ok(PreparedCompactionManifest { listed, index })
+    }
+
+    async fn publish_current_subset_compaction(
+        &self,
+        source_snapshot_id: &str,
+        new_snapshot_id: &str,
+        index: Option<&crate::metastore::object_native::CompactionIndex>,
+        read_files: Option<&[String]>,
+    ) -> CatalogResult<()> {
+        if let Some(index) = index {
+            return self
+                .full_text_catalog()?
+                .publish_compacted_current(
+                    self.table_id(),
+                    source_snapshot_id,
+                    new_snapshot_id,
+                    None,
+                    index,
+                    read_files,
+                )
+                .await;
+        }
+        self.catalog
+            .set_current_snapshot(
+                self.table_id(),
+                source_snapshot_id,
+                new_snapshot_id,
+                read_files,
+            )
+            .await
+    }
+
+    async fn publish_protected_compaction(
+        &self,
+        inputs: &[String],
+        snapshot_id: &str,
+        sequence: i64,
+        files: Option<&[SnapshotFile]>,
+        run: Option<&crate::metadata::IndexRunRecord>,
+    ) -> CatalogResult<bool> {
+        if let Some(run) = run {
+            let files = files.ok_or_else(|| CatalogError::InvalidOperationNoSource {
+                message: "A compacted full-text run requires a replacement manifest".to_owned(),
+            })?;
+            return self
+                .full_text_catalog()?
+                .publish_compacted_groups(
+                    self.table_id(),
+                    inputs,
+                    snapshot_id,
+                    sequence,
+                    files,
+                    run,
+                )
+                .await;
+        }
+        self.catalog
+            .swap_protected_snapshots(self.table_id(), inputs, snapshot_id, sequence, files)
+            .await
     }
 
     async fn cleanup_failed_compaction_snapshot(&self, new_snapshot_id: &str) {
@@ -66424,6 +66550,7 @@ mod tests {
                 &RewriteScope::AllTombstonesFoldedSnapshots {
                     folded: folded.clone(),
                 },
+                None,
                 None,
                 None,
             )
