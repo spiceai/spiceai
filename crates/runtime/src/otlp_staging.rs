@@ -1209,10 +1209,7 @@ mod tests {
 
         stager.queue(export(&stager, 2));
         let arrived = tokio::time::Instant::now();
-        assert_eq!(
-            stager.late_at(),
-            Some(arrived + Duration::from_millis(400))
-        );
+        assert_eq!(stager.late_at(), Some(arrived + Duration::from_millis(400)));
         // One average staging time is the wait behind a busy first lane.
         tokio::time::advance(Duration::from_millis(399)).await;
         assert_eq!(take_second(&mut own), None);
