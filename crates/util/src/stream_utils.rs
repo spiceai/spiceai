@@ -254,6 +254,24 @@ pub fn write_sort_bytes(context: &TaskContext) -> usize {
         .saturating_add(WRITE_SORT_WORKING_BYTES)
 }
 
+/// The largest write input measured to size its sort's reservation (see
+/// [`write_sort_bytes_for`]); a larger input reserves [`write_sort_bytes`] and
+/// spills past it.
+pub const MAX_MEASURED_WRITE_SORT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The memory a write's sort reserves when its input is known to hold
+/// `input_bytes` in memory: [`write_sort_bytes`] plus the input, so the sort
+/// keeps all of it in memory instead of spilling it. An unknown size (`None`)
+/// reserves [`write_sort_bytes`].
+#[must_use]
+pub fn write_sort_bytes_for(context: &TaskContext, input_bytes: Option<u64>) -> usize {
+    let input = input_bytes
+        .map_or(0, |bytes| bytes.min(MAX_MEASURED_WRITE_SORT_BYTES))
+        .try_into()
+        .unwrap_or(usize::MAX);
+    write_sort_bytes(context).saturating_add(input)
+}
+
 /// How many of its widest input batch a sort needs to hold at once to make
 /// progress: the batch and its sorted copy while sorting it, then the heads of
 /// two runs while merging.

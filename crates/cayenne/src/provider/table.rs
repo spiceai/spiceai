@@ -17698,14 +17698,17 @@ impl CayenneTableProvider {
     /// partway through; it spills within the reservation, going past it only
     /// to hold a batch wider than the reservation (see
     /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
-    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
+    fn reserve_write_sort(
+        &self,
+        input_bytes: Option<u64>,
+    ) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
             util::session_state::session_config(),
             super::compaction::compaction_runtime_env()
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
         .task_ctx();
-        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
+        let bytes = util::stream_utils::write_sort_bytes_for(&task_ctx, input_bytes);
         let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
         match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
             Ok(sort) => Ok(Some(sort)),
@@ -17888,11 +17891,25 @@ impl CayenneTableProvider {
 
         // A delta of a table with `cayenne_sort_columns` is written sorted when
         // its sort's memory can be reserved now (see
-        // [`Self::reserve_write_sort`]).
+        // [`Self::reserve_write_sort`]). The sort holds every row of its input,
+        // so an input up to `MAX_MEASURED_WRITE_SORT_BYTES` is measured first
+        // (reading it ahead holds nothing the sort would not) and the sort
+        // reserves room for all of it rather than spilling it to disk.
         let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
-        let write_sort = match self.sorted_file_order(&write_schema) {
-            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
-            _ => None,
+        let sort_order = self
+            .sorted_file_order(&write_schema)
+            .filter(|_| is_delta);
+        let (stream, sort_input_bytes) = match sort_order {
+            Some(_) => {
+                measure_small_input(stream, util::stream_utils::MAX_MEASURED_WRITE_SORT_BYTES).await
+            }
+            None => (stream, None),
+        };
+        let write_sort = match sort_order {
+            Some(order) => self
+                .reserve_write_sort(sort_input_bytes)?
+                .map(|sort| (order, sort)),
+            None => None,
         };
 
         // Bound aggregate encode concurrency across all tables. Per-table
@@ -29356,6 +29373,7 @@ impl CayenneTableProvider {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
+        let candidate = self.pick_within_one_merge(candidate, &files);
         let candidate = self.with_position_deleted_files(candidate, &files);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
@@ -29885,6 +29903,55 @@ impl CayenneTableProvider {
         self.subset_rewrite_closed_by_position_deletes()
             || self.subset_rewrite_breaks_the_table_order()
             || !self.protected_snapshots.load().is_empty()
+    }
+
+    /// Trim a pass's pick so a table written in sorted runs compacts it with
+    /// one merge.
+    ///
+    /// The rewrite merges the picked files as sorted runs only up to
+    /// [`super::sorted_runs::MAX_REWRITE_SORTED_RUNS`] runs, and only as many
+    /// as the compaction pool's free memory gives each run's working batch
+    /// ([`util::stream_utils::max_merge_runs`]). Past either, the pass scans
+    /// the pick unordered and sorts every row, which costs far more memory and
+    /// CPU and fails where the pool cannot hold the sort. A staged batch is a
+    /// run of its own, so a busy table picks hundreds. Each picked file is at
+    /// most one run, so keeping the first files up to that limit keeps the
+    /// pass a merge; the files left over are picked by a later pass, which
+    /// then merges the runs this pass wrote.
+    fn pick_within_one_merge<'a>(
+        &self,
+        mut candidate: CompactionCandidate<&'a str>,
+        files: &[(String, u64)],
+    ) -> CompactionCandidate<&'a str> {
+        let order = self.subset_rewrite_order();
+        if !self.rewrite_writes_sorted_runs(&order)
+            || self.sorted_file_order(&self.table_schema()).is_none()
+        {
+            return candidate;
+        }
+        let ctx = self.create_compaction_session_context();
+        let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
+            util::stream_utils::max_merge_runs(ctx.runtime_env().memory_pool.as_ref()),
+        );
+        if candidate.paths.len() <= most_runs {
+            return candidate;
+        }
+        let picked = candidate.paths.len();
+        candidate.paths.truncate(most_runs);
+        let kept: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        candidate.total_bytes = files
+            .iter()
+            .filter(|(path, _)| kept.contains(path.as_str()))
+            .map(|(_, size)| *size)
+            .sum();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            picked,
+            kept = most_runs,
+            "Trimmed a small-file pass to the sorted runs one merge takes"
+        );
+        candidate
     }
 
     /// Re-encode only the picker's small-file subset and carry the remaining

@@ -37,9 +37,11 @@ limitations under the License.
 //!
 //! The first lane takes whatever is waiting whenever it has room. The others
 //! open with the load: one takes a batch only when what is waiting fills at
-//! least half a batch (the lanes before it fall behind), so they never stage
-//! a small batch, and a light load is staged by one lane, in batches as large
-//! as it allows.
+//! least half a batch, or when the oldest export waiting has waited as long
+//! as the dataset's recent batches took to stage (either way the lanes before
+//! it fall behind). A light load is staged by one lane, in batches as large
+//! as it allows; a load the open lanes do not keep up with opens another
+//! before a half-full batch builds, so its exports do not wait behind them.
 //! Across its lanes a dataset keeps at most [`IN_FLIGHT`] batches staging or
 //! sent and not yet answered. Exports that arrive while no lane may take
 //! them wait for a later batch, so under load a batch holds what arrived
@@ -80,7 +82,7 @@ limitations under the License.
 //! another instance's takeover resolve well within it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -96,11 +98,12 @@ use crate::opentelemetry_logs::LOGS_STORE_SCHEMA;
 use crate::staged_ingest::{self, Sent};
 
 /// The most lanes a logs dataset opens. Lanes past the first stage only
-/// batches at least half full, so more of them stage more rows at once
-/// without making batches small: with eight lanes that each took whatever was waiting,
-/// three instances staging to one writer made batches so small that its
-/// commit rounds took half the rows per second.
-const MAX_LANES: usize = 4;
+/// batches at least half full, or exports the open lanes left waiting longer
+/// than a batch takes to stage ([`may_take`]), so more of them stage more
+/// rows at once without making batches small: with eight lanes that each took
+/// whatever was waiting, three instances staging to one writer made batches so
+/// small that its commit rounds took half the rows per second.
+const MAX_LANES: usize = 8;
 
 /// The batches a logs dataset keeps staging or sent and not yet answered,
 /// across its lanes. Each counts against the commits its writer keeps
@@ -126,8 +129,9 @@ const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
 const DEPTH: usize = 4;
 
 /// A lane's batch holds at most this many rows, unless one export alone has
-/// more.
-const FLUSH_ROWS: usize = 131_072;
+/// more. Under load the byte bound ([`FLUSH_BYTES`]) is usually reached first:
+/// a larger batch is fewer files to stage, commit, and compact per row.
+const FLUSH_ROWS: usize = 524_288;
 
 /// A lane's batch holds at most this many bytes of rows in memory, unless one
 /// export alone has more.
@@ -211,6 +215,8 @@ struct Export {
     stored: oneshot::Sender<Result<(), String>>,
     /// Its place among the exports a stager keeps, until it is answered.
     _place: OwnedSemaphorePermit,
+    /// When it was queued.
+    arrived: tokio::time::Instant,
 }
 
 /// A dataset's lanes, and the exports waiting for them: see the module
@@ -226,6 +232,37 @@ struct Stager {
     /// One permit per batch staging or sent and not yet answered
     /// ([`IN_FLIGHT`]).
     turns: Arc<Semaphore>,
+    /// A moving average of how long the dataset's recent batches took to
+    /// stage, in microseconds; 0 before the first.
+    stage_micros: AtomicU64,
+}
+
+impl Stager {
+    /// When the oldest export waiting has waited as long as a batch takes to
+    /// stage, so the lanes open are falling behind; `None` while no export
+    /// waits or no batch has been staged yet.
+    fn late_at(&self) -> Option<tokio::time::Instant> {
+        let stage = self.stage_micros.load(Ordering::Relaxed);
+        if stage == 0 {
+            return None;
+        }
+        let oldest = self.waiting.lock().exports.front()?.arrived;
+        Some(oldest + Duration::from_micros(stage))
+    }
+
+    /// Records that a batch took `took` to stage.
+    fn staged_in(&self, took: Duration) {
+        let took = u64::try_from(took.as_micros()).unwrap_or(u64::MAX).max(1);
+        let _ = self
+            .stage_micros
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |average| {
+                Some(if average == 0 {
+                    took
+                } else {
+                    average.saturating_mul(7).saturating_add(took) / 8
+                })
+            });
+    }
 }
 
 /// One of a dataset's [`IN_FLIGHT`] batches, held from staging until the
@@ -282,6 +319,7 @@ pub(crate) async fn store_export(
         bytes,
         stored,
         _place: place,
+        arrived: tokio::time::Instant::now(),
     });
     match answer.await {
         Ok(Ok(())) => Ok(()),
@@ -336,6 +374,7 @@ fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
         changed: Notify::new(),
         places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
         turns: Arc::new(Semaphore::new(IN_FLIGHT)),
+        stage_micros: AtomicU64::new(0),
     });
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
@@ -450,12 +489,26 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
             state.start_staging(exports, turn);
             continue;
         }
+        // A lane past the first also looks again once the exports waiting
+        // grow late ([`may_take`]), which no change announces.
+        let late_at = (room && state.index > 0)
+            .then(|| state.stager.late_at())
+            .flatten();
         tokio::select! {
             biased;
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
             batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
             () = changed.as_mut(), if room => {}
+            () = sleep_until_late(late_at), if late_at.is_some() => {}
         }
+    }
+}
+
+/// Sleeps until `late_at`; never, without one.
+async fn sleep_until_late(late_at: Option<tokio::time::Instant>) {
+    match late_at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -478,11 +531,14 @@ fn batch_of<'a>(exports: impl Iterator<Item = &'a Export>) -> (usize, usize, usi
 
 /// Whether lane `lane` takes a batch of `rows` rows and `bytes` bytes now:
 /// one with its `own` exports (of a slice given up) always; otherwise the
-/// first lane any, and the others only one at least half full, by rows or by
-/// bytes. While exports are at most half a batch each, a batch that stops at
-/// a bound is more than half full.
-fn may_take(lane: usize, own: bool, rows: usize, bytes: usize) -> bool {
-    own || lane == 0 || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
+/// first lane any, and the others one at least half full, by rows or by
+/// bytes, or one whose oldest export is `late`: it has waited as long as a
+/// batch takes to stage, so the lanes open are not keeping up and a lane
+/// more opens with the load before a half-full batch builds. While exports
+/// are at most half a batch each, a batch that stops at a bound is more than
+/// half full.
+fn may_take(lane: usize, own: bool, late: bool, rows: usize, bytes: usize) -> bool {
+    own || lane == 0 || late || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
 }
 
 /// Lane `lane`'s next batch, with its [`Turn`]: its `own` exports (of a slice
@@ -494,9 +550,15 @@ fn take(
     lane: usize,
     own: &mut VecDeque<Export>,
 ) -> Option<(Vec<Export>, Turn)> {
+    let stage = stager.stage_micros.load(Ordering::Relaxed);
     let mut waiting = stager.waiting.lock();
+    let late = stage > 0
+        && waiting
+            .exports
+            .front()
+            .is_some_and(|oldest| oldest.arrived.elapsed() >= Duration::from_micros(stage));
     let (count, rows, bytes) = batch_of(own.iter().chain(waiting.exports.iter()));
-    if count == 0 || !may_take(lane, !own.is_empty(), rows, bytes) {
+    if count == 0 || !may_take(lane, !own.is_empty(), late, rows, bytes) {
         return None;
     }
     // Under the lock, so the batch it is taken for is not taken by another
@@ -596,7 +658,9 @@ impl Lane {
             .collect();
         let df = Arc::clone(&self.df);
         let dataset = self.dataset.clone();
+        let stager = Arc::clone(&self.stager);
         let task = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
             let data: datafusion::execution::SendableRecordBatchStream =
                 Box::pin(RecordBatchStreamAdapter::new(
                     Arc::clone(&LOGS_STORE_SCHEMA),
@@ -606,7 +670,7 @@ impl Lane {
                             .map(Ok::<_, datafusion::error::DataFusionError>),
                     ),
                 ));
-            tokio::time::timeout(
+            let staged = tokio::time::timeout(
                 STAGE_DEADLINE,
                 staged_ingest::stage(&df, &dataset, data, &slice, number),
             )
@@ -616,7 +680,11 @@ impl Lane {
                     "staging took longer than {}s",
                     STAGE_DEADLINE.as_secs()
                 ))
-            })
+            });
+            if staged.is_ok() {
+                stager.staged_in(started.elapsed());
+            }
+            staged
         });
         self.staging = Some(Staging {
             generation: self.generation,
@@ -885,6 +953,7 @@ mod tests {
             changed: Notify::new(),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
             turns: Arc::new(Semaphore::new(IN_FLIGHT)),
+        stage_micros: AtomicU64::new(0),
         })
     }
 
@@ -903,6 +972,7 @@ mod tests {
             _place: Arc::clone(&stager.places)
                 .try_acquire_owned()
                 .expect("a place"),
+            arrived: tokio::time::Instant::now(),
         }
     }
 
