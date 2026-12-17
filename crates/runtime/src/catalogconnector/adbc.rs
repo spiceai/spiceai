@@ -50,7 +50,8 @@ use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
 use futures::stream::{self, StreamExt};
 use runtime_datafusion::dialect::new_duckdb_dialect;
 use runtime_datafusion::function_support::{
-    deny_spice_functions_for_duckdb_table_providers, expression_support_for_adbc_driver,
+    and_adbc_volatile_call_gate, deny_spice_functions_for_duckdb_table_providers,
+    expression_support_for_engine,
 };
 use runtime_udfs_api::deny_spice_functions_for_table_providers;
 use snafu::prelude::*;
@@ -286,17 +287,20 @@ where
     let function_support = if driver_name == DUCKDB_DRIVER {
         deny_spice_functions_for_duckdb_table_providers()
     } else {
-        // Keep casts the engine evaluates differently from DataFusion local (#14482),
-        // and volatile calls `MySQL` would draw once per reference.
+        // Keep casts the engine evaluates differently from DataFusion local (#14482).
         let support = deny_spice_functions_for_table_providers();
-        match expression_support_for_adbc_driver(driver_name, driver_path) {
+        match expression_support_for_engine(driver_name) {
             Some(gate) => runtime_udfs_api::and_expression_support(support, gate),
             None => support,
         }
     };
     AdbcTableFactory::new(pool)
         .with_federation_enabled(federation_enabled)
-        .with_function_support(function_support)
+        .with_function_support(and_adbc_volatile_call_gate(
+            function_support,
+            driver_name,
+            driver_path,
+        ))
 }
 
 /// Returns the dialect used for tables discovered through an ADBC catalog.

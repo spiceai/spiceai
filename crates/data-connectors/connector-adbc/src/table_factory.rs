@@ -32,8 +32,8 @@ use datafusion_table_providers::sql::db_connection_pool::adbcpool::ADBCPool;
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use runtime_datafusion::dialect::{new_bigquery_dialect, new_duckdb_dialect};
 use runtime_datafusion::function_support::{
-    deny_spice_functions_for_bigquery_table_providers,
-    deny_spice_functions_for_duckdb_table_providers, expression_support_for_adbc_driver,
+    and_adbc_volatile_call_gate, deny_spice_functions_for_bigquery_table_providers,
+    deny_spice_functions_for_duckdb_table_providers, expression_support_for_engine,
 };
 use runtime_datafusion::optimizer_rule::{JsonGetNullCheckRewrite, RegexpMatchNullCheckRewrite};
 use runtime_udfs_api::deny_spice_functions_for_table_providers;
@@ -64,23 +64,28 @@ pub(crate) fn dialect_for_driver(driver_name: &str) -> Option<Arc<dyn Dialect + 
 /// driver where one exists: a `postgresql` or `mysql` driver reaches an engine
 /// that rounds a fractional-to-integer cast `DataFusion` truncates, and the
 /// cast has to stay local on this route as on the engine's own connector
-/// (issue #14482). A `mysql` driver's gate keeps volatile calls local as well.
+/// (issue #14482).
+///
+/// [`and_adbc_volatile_call_gate`] decides on both ADBC routes which drivers are sent
+/// volatile calls.
 ///
 /// `BigQuery` and `DuckDB` install their dialects (see [`dialect_for_driver`]),
 /// so they take the policy written for that dialect: the functions it renders
 /// natively, the built-ins it must not be handed, and the expression gate,
 /// which for `DuckDB` also keeps a decimal `avg` local (issue #14492).
 fn function_support_for_driver(driver_name: &str, driver_path: Option<&str>) -> FunctionSupport {
-    match driver_name {
-        BIGQUERY_DRIVER => return deny_spice_functions_for_bigquery_table_providers(),
-        DUCKDB_DRIVER => return deny_spice_functions_for_duckdb_table_providers(),
-        _ => {}
-    }
-    let support = deny_spice_functions_for_table_providers();
-    match expression_support_for_adbc_driver(driver_name, driver_path) {
-        Some(gate) => runtime_udfs_api::and_expression_support(support, gate),
-        None => support,
-    }
+    let support = match driver_name {
+        BIGQUERY_DRIVER => deny_spice_functions_for_bigquery_table_providers(),
+        DUCKDB_DRIVER => deny_spice_functions_for_duckdb_table_providers(),
+        _ => {
+            let support = deny_spice_functions_for_table_providers();
+            match expression_support_for_engine(driver_name) {
+                Some(gate) => runtime_udfs_api::and_expression_support(support, gate),
+                None => support,
+            }
+        }
+    };
+    and_adbc_volatile_call_gate(support, driver_name, driver_path)
 }
 
 fn pre_federation_optimizer_rules_for_driver(

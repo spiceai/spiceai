@@ -2912,67 +2912,80 @@ mod function_support_tests {
         );
     }
 
-    /// `MySQL` merges a derived table into the query that reads it and draws a
-    /// volatile call once per reference, and the generic dialect an ADBC driver gets
-    /// places a row limit where it does not stop that. `SELECT r AS s, r AS u FROM
-    /// (SELECT uuid() AS r FROM t LIMIT 3)` then returns rows whose `s` and `u`
-    /// differ, so the call must stay local on both routes, however the driver is
-    /// named.
+    /// An ADBC driver is sent a volatile call only where its engine is known to compute
+    /// the call once per row: an engine that merges a derived table, such as `MySQL`,
+    /// shows two values of one call in a row. The driver name is a label, so with a
+    /// library path it counts only when the file agrees.
     #[tokio::test]
-    async fn a_volatile_call_stays_local_on_every_mysql_driver() {
-        use datafusion::prelude::{cast, random, uuid};
+    async fn a_volatile_call_stays_local_unless_the_adbc_engine_is_known() {
+        use datafusion::prelude::{random, uuid};
+        const MYSQL: Option<&str> = Some("/opt/adbc/libadbc_driver_mysql.so");
         let repeatable = col("id") + lit(1);
-        for driver in [
-            "mysql",
-            "MySQL",
-            "mariadb",
-            "/opt/adbc/libadbc_driver_mysql.so",
-            r"C:\adbc\adbc_driver_MariaDB.dll",
+        for (driver, path, stays_local) in [
+            ("mysql", None, true),
+            ("MySQL", None, true),
+            ("mariadb", None, true),
+            ("sqlite", None, true),
+            ("snowflake", None, true),
+            ("bigquery", None, true),
+            ("warehouse", None, true),
+            ("/opt/adbc/libadbc_driver_mysql.so", None, true),
+            // The library is another engine's.
+            ("warehouse", MYSQL, true),
+            ("bigquery", MYSQL, true),
+            ("postgresql", MYSQL, true),
+            ("duckdb", MYSQL, true),
+            // A manifest, a driver name and a directory do not show which library is loaded.
+            ("postgresql", Some("/opt/adbc/postgresql.toml"), true),
+            (
+                "postgresql",
+                Some("/opt/adbc/libadbc_driver_postgresql.toml"),
+                true,
+            ),
+            ("postgresql", Some("adbc_driver_postgresql"), true),
+            (
+                "postgresql",
+                Some("/opt/libadbc_driver_postgresql.so/libother.so"),
+                true,
+            ),
+            ("postgresql", None, false),
+            (
+                "postgresql",
+                Some("/opt/adbc/libadbc_driver_postgresql.so"),
+                false,
+            ),
+            (
+                "postgresql",
+                Some("/opt/adbc/libadbc_driver_postgresql.dylib"),
+                false,
+            ),
+            (
+                "postgresql",
+                Some(r"C:\adbc\adbc_driver_postgresql.dll"),
+                false,
+            ),
+            ("duckdb", None, false),
+            ("duckdb", Some("/opt/duckdb/libduckdb.dylib"), false),
         ] {
-            for expr in [
-                uuid(),
-                random(),
-                random() + lit(1.0_f64),
-                cast(lit(1.5_f64), DataType::Int64),
-            ] {
-                assert!(
-                    !federates(driver, expr.clone()).await,
-                    "{expr} must stay local on the dataset route of {driver}"
-                );
-                assert!(
-                    !federates_via_catalog(driver, expr.clone()).await,
-                    "{expr} must stay local on the catalog route of {driver}"
-                );
-            }
-            assert!(
-                federates(driver, repeatable.clone()).await
-                    && federates_via_catalog(driver, repeatable.clone()).await,
-                "{repeatable} must keep federating to {driver}"
-            );
-        }
-        // The directory a driver is installed in does not name its engine.
-        for driver in ["postgresql", "/opt/mysql/libadbc_driver_postgresql.so"] {
-            assert!(
-                federates(driver, random()).await && federates_via_catalog(driver, random()).await,
-                "{driver} computes a volatile output once, so it must keep the pushdown"
-            );
-        }
-        // With a library path, the driver name is a label that need not name the engine.
-        for (path, stays_local) in [
-            ("/opt/adbc/libadbc_driver_mysql.so", true),
-            ("/opt/mysql/libadbc_driver_postgresql.so", false),
-        ] {
-            let dataset = stub_table_provider_at(true, "warehouse", Some(path)).await;
-            let catalog = stub_catalog_table_provider_at(true, "warehouse", Some(path)).await;
-            for provider in [&dataset, &catalog] {
-                assert_eq!(
-                    !provider_federates(provider, uuid()),
-                    stays_local,
-                    "a volatile call through a driver labelled 'warehouse' at {path}"
-                );
+            let dataset = stub_table_provider_at(true, driver, path).await;
+            let catalog = stub_catalog_table_provider_at(true, driver, path).await;
+            for (route, provider) in [("dataset", &dataset), ("catalog", &catalog)] {
+                for call in [random(), random().lt(lit(0.1_f64))] {
+                    assert_eq!(
+                        !provider_federates(provider, call.clone()),
+                        stays_local,
+                        "{call} on the {route} route of '{driver}' at {path:?}"
+                    );
+                }
+                if stays_local {
+                    assert!(
+                        !provider_federates(provider, uuid()),
+                        "uuid() on the {route} route of '{driver}' at {path:?}"
+                    );
+                }
                 assert!(
                     provider_federates(provider, repeatable.clone()),
-                    "{repeatable} must keep federating to {path}"
+                    "{repeatable} must keep federating on the {route} route of '{driver}' at {path:?}"
                 );
             }
         }
