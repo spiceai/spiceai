@@ -20,11 +20,12 @@ use std::{
 };
 
 use super::SampleFrom;
+use crate::utils::{MAX_TOOL_RESULT_BYTES, result_too_large, rows_memory_size};
 use arrow::{
-    array::{RecordBatch, UInt32Array},
+    array::{ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array},
     compute::{concat_batches, take_record_batch},
 };
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, DataType, SchemaRef};
 use datafusion::common::TableReference;
 use futures::StreamExt;
 use runtime_query_engine::query_engine::{QueryEngine, QueryRequest};
@@ -61,11 +62,14 @@ pub const MAX_RANDOM_SAMPLE_SCAN_ROWS: usize = 1_000_000;
 /// A uniform random sample of the rows offered to it, held as one-row batches (Algorithm R).
 ///
 /// Each kept row is copied out of its batch, so the sample holds only its own rows, not the
-/// batches they were read in.
+/// batches they were read in, and the memory the sample holds is counted against
+/// [`MAX_TOOL_RESULT_BYTES`], as a read of the same rows into a result would be.
 struct Reservoir {
     capacity: usize,
     offered: usize,
-    rows: Vec<RecordBatch>,
+    /// Each kept row, with the memory it holds.
+    rows: Vec<(RecordBatch, usize)>,
+    retained: usize,
 }
 
 impl Reservoir {
@@ -74,10 +78,14 @@ impl Reservoir {
             capacity,
             offered: 0,
             rows: Vec::with_capacity(capacity),
+            retained: 0,
         }
     }
 
-    fn offer(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
+    fn offer(
+        &mut self,
+        batch: &RecordBatch,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.capacity == 0 {
             return Ok(());
         }
@@ -96,10 +104,21 @@ impl Reservoir {
             let index = UInt32Array::from(vec![u32::try_from(row).map_err(|_| {
                 ArrowError::ComputeError("batch has more than u32::MAX rows".to_string())
             })?]);
-            let copied = take_record_batch(batch, &index)?;
+            let copied = compact_views(take_record_batch(batch, &index)?);
+            let size = rows_memory_size(&copied);
             match slot {
-                None => self.rows.push(copied),
-                Some(j) => self.rows[j] = copied,
+                None => self.rows.push((copied, size)),
+                Some(j) => {
+                    self.retained -= self.rows[j].1;
+                    self.rows[j] = (copied, size);
+                }
+            }
+            self.retained += size;
+            if self.retained > MAX_TOOL_RESULT_BYTES {
+                return Err(result_too_large(
+                    MAX_TOOL_RESULT_BYTES,
+                    "Request fewer rows.",
+                ));
             }
             self.offered += 1;
         }
@@ -112,8 +131,37 @@ impl Reservoir {
             let j = rand::random_range(0..=i);
             self.rows.swap(i, j);
         }
-        concat_batches(schema, self.rows.iter())
+        concat_batches(schema, self.rows.iter().map(|(row, _)| row))
     }
+}
+
+/// `batch` with the values of its string and binary view columns moved into buffers of their
+/// own. A view column otherwise keeps every buffer of the batch it was read in, however few of
+/// its values are used.
+fn compact_views(batch: RecordBatch) -> RecordBatch {
+    let schema = batch.schema();
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| match column.data_type() {
+            DataType::Utf8View => column
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .map_or_else(
+                    || Arc::clone(column),
+                    |array| Arc::new(array.gc()) as ArrayRef,
+                ),
+            DataType::BinaryView => column
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .map_or_else(
+                    || Arc::clone(column),
+                    |array| Arc::new(array.gc()) as ArrayRef,
+                ),
+            _ => Arc::clone(column),
+        })
+        .collect();
+    RecordBatch::try_new(schema, columns).unwrap_or(batch)
 }
 
 impl SampleFrom for RandomSampleParams {
@@ -152,7 +200,7 @@ impl SampleFrom for RandomSampleParams {
 mod tests {
     use super::*;
     use crate::builtin::sample::SampleTableMethod;
-    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::array::{ArrayRef, Int64Array, StringArray, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::{datasource::MemTable, execution::context::SessionContext};
     use runtime_query_engine::session::QuerySession;
@@ -268,5 +316,39 @@ mod tests {
             .parse_args(r#"{"dataset":"t","limit":2,"seed":1}"#)
             .expect_err("`seed` is not an argument");
         assert!(err.to_string().contains("unknown field `seed`"), "{err}");
+    }
+
+    #[test]
+    fn a_sample_of_wide_rows_past_the_result_budget_is_refused() {
+        // 100 rows of 200 kB each: a sample of all of them holds 20 MB, over the 16 MiB budget.
+        let wide = "x".repeat(200_000);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(vec![wide.as_str(); 100])) as ArrayRef],
+        )
+        .expect("test batch should be valid");
+        let err = Reservoir::new(100)
+            .offer(&batch)
+            .expect_err("the sample is over budget");
+        assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
+    }
+
+    #[test]
+    fn a_kept_view_row_does_not_hold_the_batch_it_came_from() {
+        let big = "y".repeat(1_000_000);
+        let values: Vec<String> = (0..20).map(|i| format!("{big}{i}")).collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Utf8View,
+                false,
+            )])),
+            vec![Arc::new(StringViewArray::from_iter_values(values)) as ArrayRef],
+        )
+        .expect("test batch should be valid");
+        let mut reservoir = Reservoir::new(1);
+        reservoir.offer(&batch).expect("one row fits");
+        // Within a few KiB of the one row's 1 MB, not 20 MB.
+        assert!(reservoir.retained < 2_000_000, "{}", reservoir.retained);
     }
 }

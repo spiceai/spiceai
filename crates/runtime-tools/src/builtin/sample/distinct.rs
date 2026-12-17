@@ -175,7 +175,7 @@ impl DistinctColumnsParams {
 /// The values to surface, as `(column, value)` pairs: each column's first value, then each
 /// one's second, and so on, until there are `n`.
 fn round_robin(values: &[ArrayRef], n: usize) -> Vec<(usize, usize)> {
-    let mut picks = Vec::with_capacity(n);
+    let mut picks = Vec::with_capacity(n.min(values.iter().map(|v| v.len()).sum()));
     let longest = values.iter().map(|v| v.len()).max().unwrap_or(0);
     for value_idx in 0..longest {
         for (column_idx, column_values) in values.iter().enumerate() {
@@ -304,28 +304,33 @@ impl SampleFrom for DistinctColumnsParams {
                 .try_collect()
                 .await?;
 
-            let mut lookups = Vec::with_capacity(n);
-            for (column_idx, value_idx) in round_robin(&values, n) {
-                let value = ScalarValue::try_from_array(&values[column_idx], value_idx)?;
-                lookups.push((distinct_fields[column_idx].name().clone(), value));
-            }
-            let mut fetches = Vec::with_capacity(lookups.len());
-            for (column, value) in lookups {
-                let df = Arc::clone(&df);
-                let tbl_quoted = tbl_quoted.clone();
-                let projection = projection.clone();
-                fetches.push(async move {
-                    Self::row_with_value(df, &tbl_quoted, &projection, &column, value).await
-                });
-            }
-            let found: Vec<Option<RecordBatch>> = futures::stream::iter(fetches)
-                .buffered(MAX_CONCURRENT_COLUMNS_SCANS)
-                .try_collect()
-                .await?;
-
+            // One lookup per distinct value, in the order to surface them. Several can return the
+            // same row, so they are run a few at a time, until `n` rows are collected or the
+            // values are all looked up, rather than stopping after the first `n`.
+            let mut candidates = round_robin(&values, usize::MAX).into_iter();
             let mut rows = DistinctRows::new(&output_schema, n);
-            for row in found.iter().flatten() {
-                rows.extend(row);
+            while !rows.is_full() {
+                let mut fetches = Vec::new();
+                for (column_idx, value_idx) in candidates.by_ref().take(n - rows.rows.len()) {
+                    let value = ScalarValue::try_from_array(&values[column_idx], value_idx)?;
+                    let column = distinct_fields[column_idx].name().clone();
+                    let df = Arc::clone(&df);
+                    let tbl_quoted = tbl_quoted.clone();
+                    let projection = projection.clone();
+                    fetches.push(async move {
+                        Self::row_with_value(df, &tbl_quoted, &projection, &column, value).await
+                    });
+                }
+                if fetches.is_empty() {
+                    break;
+                }
+                let found: Vec<Option<RecordBatch>> = futures::stream::iter(fetches)
+                    .buffered(MAX_CONCURRENT_COLUMNS_SCANS)
+                    .try_collect()
+                    .await?;
+                for row in found.iter().flatten() {
+                    rows.extend(row);
+                }
             }
             for batch in &filler {
                 rows.extend(batch);
@@ -526,6 +531,49 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("is not a column of `orders`"), "{message}");
         assert!(message.contains("`order_id`, `status`"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn values_whose_rows_repeat_do_not_use_up_the_limit() {
+        // Twenty rows (1, 'a') first, then (2, 'b') and (3, 'c'): the first three values looked
+        // up all return (1, 'a') or (2, 'b'), yet three distinct rows exist and fit the limit.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let mut ids = vec![1_i64; 20];
+        let mut tags = vec!["a"; 20];
+        ids.extend([2, 3]);
+        tags.extend(["b", "c"]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)) as ArrayRef,
+                Arc::new(StringArray::from(tags)) as ArrayRef,
+            ],
+        )
+        .expect("test batch should be valid");
+        let df = session_with("dups", vec![vec![batch]]);
+
+        let sample = DistinctColumnsParams {
+            tbl: "dups".to_string(),
+            limit: 3,
+            cols: None,
+        }
+        .sample(df)
+        .await
+        .expect("sampling should succeed");
+
+        let mut rows = pairs(&sample);
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                (1, Some("a".to_string())),
+                (2, Some("b".to_string())),
+                (3, Some("c".to_string())),
+            ]
+        );
     }
 
     #[test]

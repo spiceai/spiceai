@@ -105,7 +105,10 @@ pub fn write_to_json_string(
 /// times on its way to the caller, so its size multiplies into peak memory.
 pub const MAX_TOOL_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
-fn result_too_large(max_bytes: usize, fix: &str) -> Box<dyn std::error::Error + Send + Sync> {
+pub(crate) fn result_too_large(
+    max_bytes: usize,
+    fix: &str,
+) -> Box<dyn std::error::Error + Send + Sync> {
     let limit = if max_bytes >= 1024 * 1024 {
         format!("{} MiB", max_bytes / (1024 * 1024))
     } else {
@@ -135,7 +138,7 @@ pub async fn collect_batches_bounded(
 
 /// Memory that the rows of `batch` take. A batch sliced from a larger batch shares its buffers,
 /// and `get_array_memory_size` counts those buffers in full.
-fn rows_memory_size(batch: &RecordBatch) -> usize {
+pub(crate) fn rows_memory_size(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()
