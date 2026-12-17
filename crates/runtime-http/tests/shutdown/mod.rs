@@ -14,11 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use app::AppBuilder;
 use runtime::Runtime;
@@ -26,11 +22,8 @@ use spicepod::{component::dataset::Dataset, param::Params};
 use tokio::time::sleep;
 
 use crate::{
-    configure_test_datafusion, init_tracing,
-    utils::{
-        free_ports, register_test_connectors, runtime_ready_check_with_timeout,
-        test_request_context,
-    },
+    configure_test_datafusion, init_tracing, start_servers_on_free_ports,
+    utils::{register_test_connectors, runtime_ready_check_with_timeout, test_request_context},
 };
 
 pub fn get_s3_dataset(s3_uri: &str, name: &str) -> Dataset {
@@ -44,63 +37,6 @@ pub fn get_s3_dataset(s3_uri: &str, name: &str) -> Dataset {
         .collect(),
     ));
     dataset
-}
-
-const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-
-/// Starts the runtime's HTTP and Flight servers on ports the operating system
-/// reports free, waits until the HTTP server answers `/health`, and returns its
-/// port.
-///
-/// Both tests measure how long shutdown waits for an in-flight HTTP query, so
-/// the HTTP server must be serving before the query is sent. A server that
-/// failed to bind (its port taken by another process) leaves nothing in flight,
-/// and shutdown would return at once; this returns that bind error instead.
-async fn start_servers(rt: &Arc<Runtime>) -> Result<u16, anyhow::Error> {
-    let [http_port, flight_port] = free_ports();
-    tracing::debug!("Ports: http: {http_port}, flight: {flight_port}");
-
-    let api_config = runtime::config::Config::new()
-        .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-        .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
-
-    let servers_rt = Arc::clone(rt);
-    let mut servers = tokio::spawn(async move {
-        Box::pin(servers_rt.start_servers(api_config, None, runtime::auth::EndpointAuth::no_auth()))
-            .await
-    });
-
-    // The deadline covers each request too: a listener that accepts a connection
-    // and never answers would otherwise hold a single `/health` request forever.
-    let health_url = format!("http://{LOCALHOST}:{http_port}/health");
-    let serving = async {
-        while reqwest::get(&health_url).await.is_err() {
-            sleep(Duration::from_millis(100)).await;
-        }
-    };
-    tokio::select! {
-        // A bind error ends the server task at once; report it before any answer
-        // on that port, which would come from another process.
-        biased;
-        outcome = &mut servers => {
-            return match outcome? {
-                Ok(()) => Err(anyhow::anyhow!(
-                    "The runtime's servers stopped before the test sent its query"
-                )),
-                Err(e) => Err(anyhow::anyhow!("The runtime's servers failed to start: {e}")),
-            };
-        }
-        answered = tokio::time::timeout(Duration::from_secs(10), serving) => {
-            if answered.is_err() {
-                servers.abort();
-                anyhow::bail!(
-                    "The HTTP server on port {http_port} did not answer /health within 10 seconds"
-                );
-            }
-        }
-    }
-
-    Ok(http_port)
 }
 
 /// Test that the `shutdown_timeout` parameter is correctly applied:
@@ -137,7 +73,7 @@ async fn runtime_shutdown_timeout_force() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check_with_timeout(rt.as_ref(), Duration::from_secs(30)).await;
-            let http_port = start_servers(&rt).await?;
+            let http_port = start_servers_on_free_ports(&rt).await?;
 
             // Simulate a long running HTTP query
             let addr = format!("127.0.0.1:{http_port}");
@@ -208,7 +144,7 @@ async fn runtime_shutdown_timeout_grace() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check_with_timeout(rt.as_ref(), Duration::from_secs(30)).await;
-            let http_port = start_servers(&rt).await?;
+            let http_port = start_servers_on_free_ports(&rt).await?;
 
             let start_time = std::time::Instant::now();
 
