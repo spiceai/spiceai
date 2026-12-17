@@ -783,3 +783,86 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
         "ORDER BY v with files grouped by statistics: {group_files_by_statistics}"
     );
 }
+
+/// A merge of protected runs that together hold more keys than its write keeps
+/// files open writes each key once. Read in parallel, the runs interleave every
+/// key they hold, and once the rows held for keys with no open file pass the
+/// write's bound, each key would land as a file per visit: the merge would
+/// leave more files than it read, the fan-out it exists to collapse.
+#[tokio::test]
+async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once() {
+    let table = keyed_table(
+        "protected_merge_key_groups",
+        Layout::Unordered,
+        Rows::PrimaryKey,
+    )
+    .await;
+    // Below one key's rows in one run, so a key that finds no open file is
+    // written out the next time any row arrives for another key.
+    table
+        .provider
+        .test_max_buffered_partition_bytes
+        .store(4 * 1024, Ordering::Relaxed);
+    let runs = table
+        .provider
+        .context
+        .compaction_trigger_protected_snapshots()
+        .max(2);
+    let mut expected = Vec::new();
+    for run in 0..runs {
+        // Each run writes its keys starting at a different one, so the runs
+        // list their files, and a parallel read meets their keys, in different
+        // orders.
+        let run_i64 = i64::try_from(run).expect("run index");
+        let shift = run_i64 * KEYS / i64::try_from(runs).expect("run count");
+        let ids: Vec<i64> = (0..KEYS)
+            .map(|slot| (slot + shift) % KEYS)
+            .flat_map(|key| {
+                (0..ROWS_PER_KEY).map(move |i| 20_000_000 * (run_i64 + 1) + i * KEYS + key)
+            })
+            .collect();
+        expected.extend_from_slice(&ids);
+        let sequence = table
+            .provider
+            .reserve_sequences_local(1)
+            .await
+            .expect("a sequence for the run");
+        table
+            .provider
+            .seed_protected_snapshot_at_sequence(single_batch_stream(rows(&ids)), sequence, 1, None)
+            .await
+            .expect("seed a protected run");
+    }
+    let protected = |provider: &CayenneTableProvider| -> Vec<String> {
+        provider.protected_snapshots.load().keys().cloned().collect()
+    };
+    assert_eq!(protected(&table.provider).len(), runs, "premise: one protected run per seed");
+
+    assert!(
+        table
+            .provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("the merge runs"),
+        "premise: the runs fill a tier, so the merge commits"
+    );
+    let merged = protected(&table.provider);
+    assert_eq!(merged.len(), 1, "the merge folded every run into one: {merged:?}");
+    let files = table
+        .provider
+        .list_snapshot_files_with_sizes(&merged[0])
+        .await
+        .expect("list the merged run");
+    assert_eq!(
+        files.len(),
+        usize::try_from(KEYS).expect("key count"),
+        "one file per key, each below the target size: {files:?}"
+    );
+
+    expected.sort_unstable();
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
+    );
+}

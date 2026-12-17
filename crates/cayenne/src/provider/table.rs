@@ -3810,6 +3810,11 @@ pub struct CayenneTableProvider {
     /// Consumed on first fire.
     #[cfg(test)]
     test_after_inline_populate_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only bound on the rows a partitioned write holds for keys with no
+    /// open file, in place of [`MAX_BUFFERED_PARTITION_BYTES`] when nonzero, so a
+    /// test can reach the bound with a few rows.
+    #[cfg(test)]
+    pub(crate) test_max_buffered_partition_bytes: Arc<AtomicUsize>,
     /// Test-only probe of the writer-concurrent full rewrite's capture, so a test
     /// can order a staged write's publish against it. Consumed on first fire.
     #[cfg(test)]
@@ -17033,6 +17038,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_max_buffered_partition_bytes: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_post_capture_hook: Arc::new(ParkingMutex::new(None)),
@@ -19720,6 +19727,18 @@ impl CayenneTableProvider {
         }
     }
 
+    /// [`MAX_BUFFERED_PARTITION_BYTES`], or a test's bound in its place.
+    fn max_buffered_partition_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            let bytes = self.test_max_buffered_partition_bytes.load(Ordering::Relaxed);
+            if bytes > 0 {
+                return bytes;
+            }
+        }
+        MAX_BUFFERED_PARTITION_BYTES
+    }
+
     /// The intra-write shard configuration this write earns, or `None` for a
     /// single serial writer. Shared by [`Self::write_shard_format`] (default
     /// encoding) and the delta-encoding strategy-override path
@@ -19764,7 +19783,7 @@ impl CayenneTableProvider {
                 ),
                 max_partition_encoders: self
                     .partition_encoder_ceiling(session_target_partitions, fan_out),
-                max_buffered_partition_bytes: MAX_BUFFERED_PARTITION_BYTES,
+                max_buffered_partition_bytes: self.max_buffered_partition_bytes(),
                 ..WriteShardConfig::default()
             });
         }
@@ -20116,6 +20135,8 @@ impl CayenneTableProvider {
             test_after_delete_commit_hook: Arc::clone(&self.test_after_delete_commit_hook),
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::clone(&self.test_after_inline_populate_hook),
+            #[cfg(test)]
+            test_max_buffered_partition_bytes: Arc::clone(&self.test_max_buffered_partition_bytes),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::clone(&self.test_rewrite_capture_probe),
             #[cfg(test)]
