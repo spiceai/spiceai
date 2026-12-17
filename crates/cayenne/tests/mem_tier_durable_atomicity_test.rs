@@ -178,6 +178,7 @@ fn vector(table_id: &str, path: &str, sequence_number: i64) -> DeleteFile {
         deletion_type: DeletionType::KeyBased,
         sequence_number,
         reinsert_sequence: None,
+        inline: None,
     }
 }
 

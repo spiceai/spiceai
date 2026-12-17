@@ -4584,8 +4584,9 @@ mod tests {
         }
     }
 
-    /// Native-provider identity, schema masking and an opaque intervening layer
-    /// decide whether a completed scan can be planned again.
+    /// Native-provider identity, a plan bound through a metadata layer before a
+    /// widening, and an opaque intervening layer decide whether a completed scan can
+    /// be planned again.
     #[tokio::test]
     async fn native_replanning_requires_one_exact_provider_and_current_bound_fields() {
         use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
@@ -4736,8 +4737,8 @@ mod tests {
             .await
             .expect("live widening");
         assert!(
-            crate::datafusion::plan_matches_scanned_tables(&masked),
-            "metadata layer still advertises its stored schema"
+            !crate::datafusion::plan_matches_scanned_tables(&masked),
+            "the metadata layer advertises the widened schema of the table beneath it"
         );
         assert!(
             !crate::datafusion::plan_matches_current_scans(&masked, Some(&engine)),
@@ -4760,6 +4761,15 @@ mod tests {
         };
         assert!(fresh_scan_matches(&fresh, &raw, Some(&marker)));
         assert!(!fresh_scan_matches(&masked, &raw, Some(&marker)));
+        let rebound = state
+            .create_logical_plan("SELECT k FROM wrapped")
+            .await
+            .expect("binding through the metadata layer after the widening");
+        assert!(
+            crate::datafusion::plan_matches_current_scans(&rebound, Some(&engine)),
+            "a query bound after the widening reads the widened type through the metadata layer"
+        );
+        assert!(fresh_scan_matches(&rebound, &raw, Some(&marker)));
         let foreign: Arc<dyn TableProvider> = Arc::new(
             datafusion::datasource::MemTable::try_new(raw.schema(), vec![vec![]])
                 .expect("same schema, different provider"),

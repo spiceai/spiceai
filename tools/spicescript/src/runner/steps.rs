@@ -1134,13 +1134,17 @@ async fn run_step(
         Action::StopBackground {
             id,
             allow,
+            known,
             expect_samples,
             writer,
         } => {
             if let Some(outcome) = finish_http_background(instance, id).await {
                 ensure!(
-                    allow.is_empty() && expect_samples.is_none() && writer.is_none(),
-                    "`allow`, `expect-samples` and `writer` apply to a looping background, and '{id}' is an `http` request"
+                    allow.is_empty()
+                        && known.is_empty()
+                        && expect_samples.is_none()
+                        && writer.is_none(),
+                    "`allow`, `known`, `expect-samples` and `writer` apply to a looping background, and '{id}' is an `http` request"
                 );
                 let shown = outcome?;
                 return Ok(format!(
@@ -1152,6 +1156,7 @@ async fn run_step(
                 instance,
                 id,
                 allow,
+                known,
                 expect_samples.as_ref(),
                 writer.as_deref(),
                 sources,

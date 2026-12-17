@@ -300,6 +300,10 @@ impl DatasetStateReader {
                 deletion_type: DeletionType::default(),
                 sequence_number: d.seq,
                 reinsert_sequence: d.reinsert,
+                inline: d
+                    .inline
+                    .as_ref()
+                    .and_then(super::actions::inline_deletes_from),
             })
             .collect()
     }
@@ -528,6 +532,7 @@ impl DatasetStateReader {
                 .values()
                 .map(|r| count(r.raw_payload.len()))
                 .collect::<CatalogResult<Vec<_>>>()?)?,
+            min_sequence: t.inlined_data.values().map(|r| r.seq).min(),
         })
     }
     pub(crate) fn get_inlined_deletes(&self, table_id: &str) -> Vec<InlinedDelete> {

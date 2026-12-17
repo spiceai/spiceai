@@ -1,0 +1,69 @@
+# Known failing (#17338): while the state location does not answer, a query of
+# an object-native dataset answers HTTP 400 and `/v1/ready` stays 200.
+name: object-native-location-down-status
+duration: 95s
+description: >
+  An instance whose shared state location stops answering cannot serve its
+  object-native Cayenne datasets: each query fails with "the shared state
+  location ... did not respond ... Retry once the location responds". That is
+  a temporary server-side condition, so HTTP answers 503 Service Unavailable
+  (retryable), and `/v1/ready` answers 503 so Kubernetes stops routing to the
+  instance until the location answers again. Once the location answers, the
+  dataset serves the source's rows again.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 1ms }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-location-down-status
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id integer PRIMARY KEY, v text);
+        INSERT INTO items SELECT i, 'v' || i FROM generate_series(1, 1000) AS i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    eventually: 60s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+
+  - source-exec: { lake: proxy-disable }
+  # The path under test ran: the query fails because the location is down.
+  - query: SELECT count(*) AS n FROM items
+    expect-error: "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds."
+    eventually: 30s
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: "SELECT count(*) AS n FROM items" }
+    expect: { status: 503, body-contains: "did not respond" }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    eventually: 30s
+
+  - source-exec: { lake: proxy-enable }
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM items
+    eventually: 60s

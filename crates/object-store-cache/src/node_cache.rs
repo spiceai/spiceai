@@ -232,6 +232,11 @@ pub struct NodeCacheConfig {
     /// found a container runtime): the free space the cache leaves on it has
     /// no maximum ([`volume_floor_bytes`]).
     pub in_container: bool,
+    /// The size in bytes of each new slab file of both write streams, a
+    /// multiple of 4 KiB from one entry up to an eighth of `budget_bytes`;
+    /// `None`: [`slab_bytes`] of the budget. Files already on disk keep their
+    /// size.
+    pub file_bytes: Option<u64>,
 }
 
 impl NodeCacheConfig {
@@ -244,6 +249,7 @@ impl NodeCacheConfig {
             budget_bytes,
             volume: Arc::new(Statvfs),
             in_container: false,
+            file_bytes: None,
         }
     }
 }
@@ -1575,7 +1581,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let layout = slab_layout(config.budget_bytes, &tuning);
+        let layout = slab_layout(&config, &tuning);
         let store = SlabStore::open_with_layout(&blocks, layout).await?;
         #[cfg(feature = "test-util")]
         {
@@ -3785,6 +3791,18 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
                 .to_string(),
         }
     );
+    if let Some(bytes) = config.file_bytes {
+        ensure!(
+            bytes >= entry_len(tuning.block_bytes)
+                && bytes <= config.budget_bytes / 8
+                && bytes % HEADER_LEN as u64 == 0,
+            InvalidConfigSnafu {
+                reason: format!(
+                    "a slab file of {bytes} bytes must hold one entry, be at most an eighth of the budget (a reclaim frees a whole file), and be a multiple of 4 KiB"
+                ),
+            }
+        );
+    }
     #[cfg(any(test, feature = "test-util"))]
     validate_streams(config, tuning)?;
     ensure!(
@@ -3827,13 +3845,16 @@ fn validate_streams(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     Ok(())
 }
 
-/// Each stream's slab size: [`slab_bytes`] of the budget, unless a test
-/// overrides it.
+/// Each stream's slab size: `config.file_bytes`, else [`slab_bytes`] of the
+/// budget, unless a test overrides it.
 #[cfg(unix)]
-fn slab_layout(budget: u64, tuning: &Tuning) -> crate::block_store::slab::Layout {
+fn slab_layout(config: &NodeCacheConfig, tuning: &Tuning) -> crate::block_store::slab::Layout {
     use crate::block_store::slab::Layout;
     let block = tuning.block_bytes;
-    let default = slab_bytes(budget, block);
+    let default = config.file_bytes.map_or_else(
+        || slab_bytes(config.budget_bytes, block),
+        |bytes| aligned_slab_bytes(bytes, block),
+    );
     #[cfg(any(test, feature = "test-util"))]
     {
         let upload_slab_bytes = tuning
@@ -3854,13 +3875,19 @@ fn slab_layout(budget: u64, tuning: &Tuning) -> crate::block_store::slab::Layout
     }
 }
 
+/// The size in bytes of each slab file a cache of `budget_bytes` uses when
+/// `NodeCacheConfig::file_bytes` is unset.
+#[must_use]
+pub fn default_file_bytes(budget_bytes: u64) -> u64 {
+    slab_bytes(budget_bytes, BLOCK_BYTES)
+}
+
 /// The slab size of each write stream: [`SLAB_BYTES`], at most an eighth of
 /// `budget`, at least one entry of `block_bytes`. Both streams' active slabs
 /// count against the budget and cannot be reclaimed while written, so a
 /// budget under 128 MiB takes an eighth, as that leaves six sealed slabs to
 /// reclaim from. Slabs already on disk keep their size: only new slabs take
 /// a new one.
-#[cfg(unix)]
 fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
     aligned_slab_bytes(SLAB_BYTES.min(budget / 8), block_bytes)
 }
@@ -3868,12 +3895,10 @@ fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
 /// The same at every budget, so nodes with different volumes evict alike. A
 /// reclaim frees a whole slab: a small one costs few hot blocks, and more
 /// files.
-#[cfg(unix)]
 const SLAB_BYTES: u64 = 16 << 20;
 
 /// `bytes` down to a whole number of 4 KiB pages, at least one entry of
 /// `block_bytes`.
-#[cfg(unix)]
 fn aligned_slab_bytes(bytes: u64, block_bytes: u64) -> u64 {
     let aligned = bytes - bytes % HEADER_LEN as u64;
     aligned.max(entry_len(block_bytes))
@@ -4231,6 +4256,7 @@ mod tests {
             budget_bytes: 64 * MIB,
             volume: Arc::clone(&volume) as Arc<dyn VolumeSpace>,
             in_container: false,
+            file_bytes: None,
         };
         let dir = config.dir.clone();
         let tuning = Tuning {

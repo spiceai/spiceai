@@ -112,6 +112,7 @@ fn roomy_config(dir: &std::path::Path, budget: u64) -> NodeCacheConfig {
         budget_bytes: budget,
         volume: Arc::new(TestVolume::roomy()),
         in_container: false,
+        file_bytes: None,
     }
 }
 
@@ -133,6 +134,7 @@ async fn open_on(
         budget_bytes: budget,
         volume,
         in_container: false,
+        file_bytes: None,
     };
     let tuning = Tuning {
         block_bytes: block,
@@ -512,6 +514,7 @@ async fn opened_cache_keeps_the_floor_free() {
                 budget_bytes: TIB,
                 volume: Arc::new(TestVolume::new(1 << 40, 200 * GIB)),
                 in_container,
+                file_bytes: None,
             },
             roomy(),
         )
@@ -2135,6 +2138,7 @@ async fn open_flaky(dir: &std::path::Path, volume: &Arc<TestVolume>) -> Arc<Node
             budget_bytes: 1 << 30,
             volume: Arc::clone(volume) as Arc<dyn VolumeSpace>,
             in_container: false,
+            file_bytes: None,
         },
         Tuning {
             budget_check_interval: Duration::from_millis(10),

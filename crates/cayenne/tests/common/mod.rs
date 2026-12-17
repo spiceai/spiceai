@@ -426,12 +426,15 @@ impl FixtureDataStore {
             &object_store::client::ReqwestConnector::default(),
             &options,
         )?;
+        // Two uploads a page, so a listing of more continues over several
+        // pages, as one of over 1,000 does in production.
         let uploads = Arc::new(
             object_store_occ::unfinished_uploads::S3UnfinishedUploads::new(
                 Arc::clone(&store),
                 client,
                 "us-east-1",
-            ),
+            )
+            .with_page_size(std::num::NonZeroU16::new(2).ok_or("a page of two")?),
         );
         let root = format!("cayenne-test/{}", uuid::Uuid::now_v7().simple());
         Ok(ObjectNativeLocation::new(store, &bucket, &root).with_uploads(uploads))
@@ -918,10 +921,23 @@ impl TestFixture {
     pub async fn object_native_through(
         wrap: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>,
     ) -> Result<(Self, Arc<dyn object_store::ObjectStore>), Box<dyn std::error::Error>> {
+        Self::object_native_through_uploads(wrap, |uploads| uploads).await
+    }
+
+    /// [`Self::object_native_through`], with the location's unfinished
+    /// uploads, where its store can list them, reached through
+    /// `wrap_uploads(uploads)`.
+    pub async fn object_native_through_uploads(
+        wrap: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>,
+        wrap_uploads: impl FnOnce(
+            Arc<dyn object_store_occ::UnfinishedUploads>,
+        ) -> Arc<dyn object_store_occ::UnfinishedUploads>,
+    ) -> Result<(Self, Arc<dyn object_store::ObjectStore>), Box<dyn std::error::Error>> {
         let temp_dir = Arc::new(TempDir::new()?);
         let mut location = FixtureDataStore::location_from_env(temp_dir.path())?;
         let raw = Arc::clone(&location.store);
         location.store = wrap(Arc::clone(&raw));
+        location.uploads = location.uploads.map(wrap_uploads);
         let fixture = Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await?;
         Ok((fixture, raw))
     }

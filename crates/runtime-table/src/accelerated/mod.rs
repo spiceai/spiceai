@@ -110,6 +110,35 @@ pub use snapshots::SnapshotCreationConfig;
 /// view's even before its plan is built.
 pub const VIEW_FEDERATED_SOURCE: &str = "view";
 
+/// The kind of component an acceleration serves, which decides where its status is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComponentKind {
+    Dataset,
+    View,
+}
+
+impl ComponentKind {
+    fn of_source(federated_source: &str) -> Self {
+        if federated_source == VIEW_FEDERATED_SOURCE {
+            Self::View
+        } else {
+            Self::Dataset
+        }
+    }
+
+    fn update_status(
+        self,
+        runtime_status: &status::RuntimeStatus,
+        name: &TableReference,
+        component_status: status::ComponentStatus,
+    ) {
+        match self {
+            Self::Dataset => runtime_status.update_dataset(name, component_status),
+            Self::View => runtime_status.update_view(name, component_status),
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(
@@ -615,6 +644,7 @@ async fn wait_for_writer_load(
     refresher: Arc<refresh::Refresher>,
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
+    kind: ComponentKind,
 ) {
     while !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
@@ -630,17 +660,23 @@ async fn wait_for_writer_load(
     // resolved, even when that happens during the catch-up.
     let mut source_pending = refresher.source_pending();
     refresher.prepare_replica_indexes();
+    let mark_ready = || {
+        refresher.set_initial_load_completed(true);
+        kind.update_status(
+            &runtime_status,
+            &dataset_name,
+            status::ComponentStatus::Ready,
+        );
+    };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
-        refresher.set_initial_load_completed(true);
-        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        mark_ready();
         revision
     } else {
         // Nothing outside the acceleration to keep in step yet: Cayenne's own
         // replica view refresh follows the head, at its idle cadence when no
         // query runs. Readiness does not wait on the source.
-        refresher.set_initial_load_completed(true);
-        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        mark_ready();
         // Only indexes layered over a deferred source can attach later; follow
         // them once that source resolves to a real provider.
         if !source_pending || !refresher.resolve_deferred_source().await {
@@ -841,6 +877,9 @@ pub struct Builder {
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the refresh sink.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves.
+    source_schema_evolution: Option<refresh_task::SourceSchemaEvolution>,
     acceleration_layout: Option<runtime_acceleration::snapshot::AccelerationLayout>,
     cluster_role: Option<ClusterRole>,
     /// The acceleration is shared with other instances through one location;
@@ -916,6 +955,7 @@ impl Builder {
             acceleration_layout: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            source_schema_evolution: None,
             cluster_role: None,
             shared: None,
             accelerator_write_mutex: Arc::new(
@@ -1328,6 +1368,16 @@ impl Builder {
         self
     }
 
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves, as a restart would.
+    pub fn source_schema_evolution(
+        &mut self,
+        evolution: refresh_task::SourceSchemaEvolution,
+    ) -> &mut Self {
+        self.source_schema_evolution = Some(evolution);
+        self
+    }
+
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector`, `Refresher` and `CachingAccelerationScanExec`.
     pub fn accelerator_write_mutex(
@@ -1576,6 +1626,7 @@ impl Builder {
                 .last_updated_at()
                 .map_or(AtomicI64::new(0), AtomicI64::new),
         );
+        let kind = ComponentKind::of_source(&self.federated_source);
         let mut refresher = refresh::Refresher::new(
             Arc::clone(&self.runtime_status),
             self.dataset_name.clone(),
@@ -1621,6 +1672,7 @@ impl Builder {
 
         refresher.with_s3_express_acceleration(self.is_s3_express_acceleration);
         refresher.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresher.with_source_schema_evolution(self.source_schema_evolution);
         refresher.with_cdc_param_overrides(self.cdc_param_overrides);
         refresher.with_data_update_publisher(self.data_update_publisher);
 
@@ -1767,6 +1819,7 @@ impl Builder {
                     Arc::clone(&refresher),
                     Arc::clone(&self.runtime_status),
                     self.dataset_name.clone(),
+                    kind,
                 )));
             }
             Some(SharedAcceleration::Writer { initial_load, .. }) => {
