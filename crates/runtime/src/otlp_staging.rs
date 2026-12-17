@@ -557,14 +557,14 @@ fn batch_of<'a>(exports: impl Iterator<Item = &'a Export>) -> (usize, usize, usi
 /// Whether lane `lane` takes a batch of `rows` rows and `bytes` bytes now:
 /// one with its `own` exports (of a slice given up) always; otherwise the
 /// first lane any, and the others one at least half full, by rows or by
-/// bytes, or one whose oldest export is `late`: it has waited
+/// bytes, or one whose oldest export is `overdue`: it has waited
 /// [`LATE_AFTER_STAGES`] batches' staging time, so the lanes open are not
 /// keeping up and a lane
 /// more opens with the load before a half-full batch builds. While exports
 /// are at most half a batch each, a batch that stops at a bound is more than
 /// half full.
-fn may_take(lane: usize, own: bool, late: bool, rows: usize, bytes: usize) -> bool {
-    own || lane == 0 || late || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
+fn may_take(lane: usize, own: bool, overdue: bool, rows: usize, bytes: usize) -> bool {
+    own || lane == 0 || overdue || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
 }
 
 /// Lane `lane`'s next batch, with its [`Turn`]: its `own` exports (of a slice
@@ -578,14 +578,14 @@ fn take(
 ) -> Option<(Vec<Export>, Turn)> {
     let late_after = stager.late_after();
     let mut waiting = stager.waiting.lock();
-    let late = late_after.is_some_and(|after| {
+    let overdue = late_after.is_some_and(|after| {
         waiting
             .exports
             .front()
             .is_some_and(|oldest| oldest.arrived.elapsed() >= after)
     });
     let (count, rows, bytes) = batch_of(own.iter().chain(waiting.exports.iter()));
-    if count == 0 || !may_take(lane, !own.is_empty(), late, rows, bytes) {
+    if count == 0 || !may_take(lane, !own.is_empty(), overdue, rows, bytes) {
         return None;
     }
     // Under the lock, so the batch it is taken for is not taken by another
@@ -697,7 +697,7 @@ impl Lane {
                             .map(Ok::<_, datafusion::error::DataFusionError>),
                     ),
                 ));
-            let staged = tokio::time::timeout(
+            let result = tokio::time::timeout(
                 STAGE_DEADLINE,
                 staged_ingest::stage(&df, &dataset, data, &slice, number),
             )
@@ -708,10 +708,10 @@ impl Lane {
                     STAGE_DEADLINE.as_secs()
                 ))
             });
-            if staged.is_ok() {
+            if result.is_ok() {
                 stager.staged_in(started.elapsed());
             }
-            staged
+            result
         });
         self.staging = Some(Staging {
             generation: self.generation,
