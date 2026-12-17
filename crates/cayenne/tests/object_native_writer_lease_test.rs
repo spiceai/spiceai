@@ -53,18 +53,21 @@ struct RecordedUploads {
 
 #[async_trait::async_trait]
 impl object_store_occ::UnfinishedUploads for RecordedUploads {
-    async fn list(
+    fn list(
         &self,
         prefix: &Path,
-    ) -> object_store::Result<Vec<object_store_occ::UnfinishedUpload>> {
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store_occ::UnfinishedUpload>>
+    {
         self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self
+        let listed: Vec<_> = self
             .listed
             .lock()
             .iter()
             .filter(|upload| upload.location.prefix_matches(prefix))
             .cloned()
-            .collect())
+            .map(Ok)
+            .collect();
+        futures::StreamExt::boxed(futures::stream::iter(listed))
     }
 
     async fn abort(&self, upload: &object_store_occ::UnfinishedUpload) -> object_store::Result<()> {
@@ -1601,10 +1604,7 @@ async fn only_the_writer_aborts_unfinished_uploads_after_a_takeover() {
         vec![(left.to_string(), "left".to_string())],
         "B, the writer, aborts the upload: {swept:?}"
     );
-    assert_eq!(
-        swept.aborted_uploads,
-        vec!["left-unfinished.vortex".to_string()]
-    );
+    assert_eq!(swept.aborted_uploads, 1, "{swept:?}");
     assert_eq!(b.count_and_sum().await, expected(1..=300));
 }
 

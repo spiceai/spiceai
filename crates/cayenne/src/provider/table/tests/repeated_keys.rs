@@ -698,12 +698,11 @@ async fn an_overwrite_repeating_keys_publishes_one_snapshot() {
 /// rows or the table's statistics. A key-deletion table keeps its statistics
 /// exact, since its superseded copies leave its files.
 ///
-/// The counts are answered from statistics in a key-deletion table, right after
-/// the write and once it is reopened. The string `MIN`/`MAX` scan in both: the
-/// files' Vortex footers record a string column's bounds byte-bounded and so
-/// inexact, and the statistics Cayenne persists from them stay inexact. The
-/// check that they scan fails if those bounds become exact, which is the cue to
-/// expect statistics for them too.
+/// The counts and the string `MIN`/`MAX` are answered from statistics in a
+/// key-deletion table, right after the write and once it is reopened: Vortex
+/// records a string column's file bounds exactly when they fit its default byte
+/// bound, as these short values do. A position-deletion table keeps superseded
+/// copies in its files, so its string `MIN`/`MAX` scan.
 #[tokio::test(flavor = "multi_thread")]
 async fn aggregates_after_an_overwrite_repeating_keys_ignore_superseded_copies() {
     let mut failures = Vec::new();
@@ -749,10 +748,11 @@ async fn aggregates_after_an_overwrite_repeating_keys_ignore_superseded_copies()
             .expect("format")
             .to_string();
             let from_statistics = plan.contains("PlaceholderRowExec");
-            if from_statistics {
+            let expect_statistics = mode == DeletionMode::Key;
+            if from_statistics != expect_statistics {
                 failures.push(format!(
-                    "{mode:?} {stage}: answered the string MIN/MAX from statistics, so their \
-                     bounds are exact; expect statistics for them here"
+                    "{mode:?} {stage}: string MIN/MAX answered from statistics: \
+                     {from_statistics}, expected {expect_statistics}"
                 ));
             }
             let counts = ctx

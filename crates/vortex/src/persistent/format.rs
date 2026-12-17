@@ -1418,7 +1418,8 @@ pub fn bounds_account_for_nan(stats: &StatsSet, dtype: &DType) -> bool {
 /// Vortex footer statistics are the only min/max a Vortex file carries, and Vortex
 /// defines an `Inexact` min as at most the true min and an `Inexact` max as at
 /// least the true max (a truncated string max is rounded up). Footer bounds of
-/// string and binary columns are always `Inexact`. `FilePruner` reads only `Exact`
+/// string and binary columns are `Exact` when they fit the default byte bound and
+/// `Inexact` when truncated. `FilePruner` reads only `Exact`
 /// bounds, because `DataFusion` treats `Inexact` as an estimate, so it would never
 /// prune on those columns. A bound wider than the data only keeps more files.
 ///

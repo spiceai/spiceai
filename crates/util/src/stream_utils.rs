@@ -93,6 +93,23 @@ pub fn sort_stream(
     )
 }
 
+/// [`sort_stream`] by an `ordering` the caller built, so its columns are
+/// resolved by schema index rather than by name.
+///
+/// # Errors
+///
+/// Returns an error if the sort execution fails.
+pub fn sort_stream_by(
+    stream: SendableRecordBatchStream,
+    ordering: LexOrdering,
+    context: &Arc<TaskContext>,
+) -> Result<SendableRecordBatchStream> {
+    execute_stream(
+        sort_plan_by(stream_plan(stream), ordering, context)?,
+        Arc::clone(context),
+    )
+}
+
 /// Wrap `stream` as a one-partition, bounded `ExecutionPlan` that yields it, so
 /// plan operators (repartitioning, projection, [`sort_plan`]) can be layered on
 /// top. The plan executes once.
@@ -138,6 +155,20 @@ pub fn sort_plan(
     let Some(ordering) = build_lex_ordering(&input.schema(), sort_columns) else {
         return Ok(input);
     };
+    sort_plan_by(input, ordering, context)
+}
+
+/// [`sort_plan`] by an `ordering` the caller built, so its columns are resolved
+/// by schema index rather than by name.
+///
+/// # Errors
+///
+/// Returns an error if the repartitioning cannot be built.
+pub fn sort_plan_by(
+    input: Arc<dyn ExecutionPlan>,
+    ordering: LexOrdering,
+    context: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let already_ordered = input
         .properties()
         .equivalence_properties()
@@ -153,15 +184,13 @@ pub fn sort_plan(
     } else if partitions > 1 && partitions <= max_sort_partitions(context) {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using a DataFusion SortExec per partition and SortPreservingMergeExec",
-            sort_columns
+            "Sorting data by {ordering} using a DataFusion SortExec per partition and SortPreservingMergeExec"
         );
         Arc::new(SortExec::new(ordering.clone(), input).with_preserve_partitioning(true))
     } else {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using one DataFusion SortExec",
-            sort_columns
+            "Sorting data by {ordering} using one DataFusion SortExec"
         );
         let input: Arc<dyn ExecutionPlan> = if partitions > 1 {
             Arc::new(CoalescePartitionsExec::new(input))
