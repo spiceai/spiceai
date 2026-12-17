@@ -1587,6 +1587,89 @@ pub(crate) mod tests {
         ));
     }
 
+    /// An inline append is written by the instance that writes the table, under every name of
+    /// the table: each spelling's rows are stored, in order.
+    #[tokio::test]
+    async fn an_inline_append_is_written_under_every_name_of_its_table() {
+        let df = instance(&["--allow-insecure-connections"], "w", "http://127.0.0.1:1").await;
+        let here = util::instance_id::instance_id().to_string();
+        let local = TableReference::bare("local");
+        let (_, writer) = tokio::sync::watch::channel(Some(Arc::<str>::from(here.as_str())));
+        df.runtime_status().set_dataset_writer(&local, writer);
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("x", arrow::datatypes::DataType::Int64, true),
+        ]));
+        let mem = || -> Arc<dyn datafusion::datasource::TableProvider> {
+            Arc::new(
+                datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("mem table should be created"),
+            )
+        };
+        let mut builder = AcceleratedTable::builder(
+            df.runtime_status(),
+            local.clone(),
+            Arc::new(crate::federated::FederatedTable::new_unchecked(mem())),
+            "test".to_string(),
+            mem(),
+            crate::accelerated::refresh::Refresh::new(
+                crate::component::dataset::acceleration::RefreshMode::Disabled,
+            ),
+            tokio::runtime::Handle::current(),
+        );
+        builder.write_to_accelerator_only();
+        builder.initial_load_complete(true);
+        let table = builder.build().await.expect("table should be built");
+        df.ctx
+            .register_table(
+                TableReference::full("spice", "public", "local"),
+                Arc::new(table).table_provider(),
+            )
+            .expect("table should be registered");
+        df.mark_dataset_writable(&local)
+            .expect("table should be marked writable");
+        for (value, name) in [
+            (1_i64, "local"),
+            (2, "public.local"),
+            (3, "spice.public.local"),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::Int64Array::from(vec![value]))],
+            )
+            .expect("batch should be built");
+            let encoded = encode_inline_rows(&batch, usize::MAX).expect("rows should encode");
+            assert_eq!(encoded.len(), 1);
+            assert!(
+                matches!(
+                    append_inline_rows(&df, name, &encoded[0], None).await,
+                    Ok(PublishOutcome::Committed { rows: 1 })
+                ),
+                "{name}: the writer stores the append"
+            );
+        }
+        let stored = df
+            .ctx
+            .sql("SELECT x FROM spice.public.local ORDER BY x")
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should run");
+        let values: Vec<i64> = stored
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("x is Int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(values, vec![1, 2, 3]);
+    }
+
     /// A batch of a signal's records goes in format 2, which a publisher that reads only
     /// format 1 refuses before committing anything, rather than commit it unchecked; the
     /// publisher reads back the signal it was sent, and refuses a request whose format and
