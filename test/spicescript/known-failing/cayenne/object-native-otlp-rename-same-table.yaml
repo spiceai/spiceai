@@ -1,4 +1,5 @@
 name: object-native-otlp-rename-same-table
+duration: 34s
 tags: []
 description: >
   A Cayenne file logs dataset renamed by an edit to another name for the same

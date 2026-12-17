@@ -953,6 +953,16 @@
       "may-pass": true
     }
   ],
+  "object-native-otlp-rename-same-table": [
+    {
+      "run": "object-native-otlp-rename-same-table",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e…",
+      "group": "cayenne"
+    }
+  ],
   "object-native-otlp-staged-file-create": [
     {
       "run": "object-native-otlp-staged-file-create",
