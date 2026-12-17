@@ -1368,11 +1368,13 @@ fn inlined_view_stats<'a>(entries: impl IntoIterator<Item = &'a InlinedData>) ->
         })
 }
 
-/// What decoding `entry` allocates at most, beside the stored payload it
-/// reads: its rows, about as long as the Arrow IPC stream it stores; the rows
-/// a deletion filter keeps, copied while the decoded ones are still held; and,
-/// for a compressed payload, the stream decompressed to read them. Read from
-/// the entry's header, before it is decoded.
+/// What decoding `entry` allocates, beside the stored payload it reads: its
+/// rows, about as long as the Arrow IPC stream it stores; the rows a deletion
+/// filter keeps, copied while the decoded ones are still held; and, for a
+/// compressed payload, the stream decompressed to read them. Read from the
+/// entry's header, before it is decoded. The statistics built from the rows
+/// are not in it: an entry whose statistics copy large values holds more,
+/// which its charge counts before it joins a view.
 fn inline_entry_decode_bytes(entry: &InlinedData) -> usize {
     let stream = crate::inline_payload::ipc_stream_len(entry.encoding, &entry.data_ipc)
         .unwrap_or(entry.data_ipc.len());
@@ -47135,8 +47137,8 @@ impl CayenneTableProvider {
     ///
     /// `payload` is the entries' stored bytes, already reserved; each entry's
     /// charge takes its own from it. A page's decode is reserved at what it
-    /// allocates at most ([`inline_entry_decode_bytes`]), read from each
-    /// entry's header, and the reservation goes with the decode, so a caller
+    /// allocates ([`inline_entry_decode_bytes`]), read from each entry's
+    /// header, and the reservation goes with the decode, so a caller
     /// that stops waiting cannot hand it to another reader while the decode
     /// still allocates. An entry that holds more than its page's reservation
     /// (a widened schema, or statistics that copy large values) joins the view

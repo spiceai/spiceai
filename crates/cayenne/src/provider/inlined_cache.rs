@@ -247,6 +247,50 @@ mod tests {
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
 
+    #[test]
+    fn an_entrys_bytes_count_the_large_values_its_statistics_copy() {
+        const VALUE_BYTES: usize = 1024 * 1024;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec![
+                "a".repeat(VALUE_BYTES),
+                "b".repeat(VALUE_BYTES),
+            ]))],
+        )
+        .expect("batch");
+        let statistics = crate::provider::file_pruning::statistics_from_record_batches(
+            &schema,
+            &[batch.clone()],
+        );
+        let envelope = InlinedData {
+            inlined_id: "entry".to_string(),
+            table_id: "table".to_string(),
+            partition_key: None,
+            data_ipc: vec![0; 100],
+            encoding: crate::inline_payload::Encoding::ArrowIpc,
+            record_count: 2,
+            sequence_number: 1,
+            created_at: String::new(),
+        };
+        let rows_and_payload = resident_bytes(&[batch.clone()]) + 100;
+        // The minimum and the maximum are each a copy of one of the two
+        // values, a megabyte apiece.
+        let bytes = inline_entry_bytes(&[batch], &envelope, &statistics);
+        assert!(
+            bytes >= rows_and_payload + 2 * VALUE_BYTES,
+            "the bounds' copies are counted: {bytes} bytes, rows and payload {rows_and_payload}"
+        );
+        assert!(
+            bytes < rows_and_payload + 3 * VALUE_BYTES,
+            "each value is counted once per copy: {bytes} bytes"
+        );
+    }
+
     /// Two columns and eight rows: enough buffers that a per-reference sum and a
     /// per-allocation sum are far apart, small enough to reason about by hand.
     fn fixture() -> RecordBatch {
