@@ -1,0 +1,60 @@
+name: append-same-time-large
+duration: 22s
+description: >
+  An append refresh with a `time_column` finishes when each load's 300,000
+  rows share one time value. Each refresh compares the stored rows at the
+  high-water mark (the whole previous load) with the incoming rows; this must
+  not compare every pair of rows. After the initial load, a load of 300,000
+  rows at a later time and a refresh with no new rows each finish, and the
+  acceleration then holds every source row once.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  # The spicepod as written: a Cayenne file acceleration with the SQLite metastore.
+  cayenne-file: {}
+  # The same, with the object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-same-time-large
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      # No refresh schedule: only the `refresh` steps below append.
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_check_interval: 1h
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id integer, ts timestamp, v bigint);
+        INSERT INTO events SELECT i, TIMESTAMP '2024-01-01 00:00:00', i * 7 FROM generate_series(1, 300000) i;
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM events
+    eventually: 60s
+
+  # A second load whose rows share a later time value.
+  - source-exec:
+      src: INSERT INTO events SELECT i, TIMESTAMP '2024-01-02 00:00:00', i * 7 FROM generate_series(300001, 600000) i
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM events
+  - query: SELECT ts, count(*) AS n FROM events GROUP BY ts
+
+  # A refresh with no new rows: the stored rows at the mark are the whole
+  # second load, and none of them is appended again.
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM events
+  - query: SELECT ts, count(*) AS n FROM events GROUP BY ts

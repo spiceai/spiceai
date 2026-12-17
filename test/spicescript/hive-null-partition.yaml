@@ -5,14 +5,21 @@ description: >
   `__HIVE_DEFAULT_PARTITION__` directory with NULL in the partition column,
   which is nullable, federated and in a Cayenne file acceleration
   (apache/datafusion#26310). The expected rows follow Hive's definition of the
-  marker.
+  marker. With `schema_source_path`, the partition columns still come from the
+  data layout under the dataset path: h2 reads its file schema from a file
+  outside that path, and h3 from a file in a directory under it that is not a
+  `key=value` partition (`_schema/`). Both get `year` and no `_schema` column.
 
 sources:
   lake: { kind: files }
 
 variants:
   federated: {}
-  cayenne: { datasets: { h: { acceleration: { enabled: true, engine: cayenne, mode: file } } } }
+  cayenne:
+    datasets:
+      h: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      h2: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      h3: { acceleration: { enabled: true, engine: cayenne, mode: file } }
 
 spicepod:
   version: v1
@@ -22,6 +29,21 @@ spicepod:
     - from: 'file://${sources.lake.path}/h/'
       name: h
       params: { file_format: parquet, hive_partitioning_enabled: true }
+    # The file schema comes from a file outside the dataset path.
+    - from: 'file://${sources.lake.path}/h/'
+      name: h2
+      params:
+        file_format: parquet
+        hive_partitioning_enabled: true
+        schema_source_path: 'file://${sources.lake.path}/schema/part-00000.parquet'
+    # The same partitions under `h3/`, whose file schema comes from a file in a
+    # directory under the dataset path that is not a `key=value` partition.
+    - from: 'file://${sources.lake.path}/h3/'
+      name: h3
+      params:
+        file_format: parquet
+        hive_partitioning_enabled: true
+        schema_source_path: 'file://${sources.lake.path}/h3/_schema/part-00000.parquet'
 
 steps:
   - generate:
@@ -36,6 +58,31 @@ steps:
         rows: 2
         seed: 2
         columns: [{ name: id, sequence: 100 }]
+  # The files that h2 and h3 read their file schema from: the same `id` column.
+  - generate:
+      lake:
+        table: schema
+        rows: 1
+        seed: 3
+        columns: [{ name: id, sequence: 1000 }]
+  - generate:
+      lake:
+        table: h3/year=2024
+        rows: 3
+        seed: 1
+        columns: [{ name: id, sequence: 1 }]
+  - generate:
+      lake:
+        table: h3/year=__HIVE_DEFAULT_PARTITION__
+        rows: 2
+        seed: 2
+        columns: [{ name: id, sequence: 100 }]
+  - generate:
+      lake:
+        table: h3/_schema
+        rows: 1
+        seed: 3
+        columns: [{ name: id, sequence: 1000 }]
   - start: {}
   - query: SELECT count(*) AS n FROM h
     expect: { rows: [['5']] }
@@ -49,3 +96,14 @@ steps:
     expect: { rows: [['3', '2024', '2024']] }
   - query: SELECT is_nullable FROM information_schema.columns WHERE table_name = 'h' AND column_name = 'year'
     expect: { rows: [['YES']] }
+
+  # Both datasets get the partition column from their data files, and h3 no
+  # column named after the directory that holds its schema file.
+  - query: SELECT column_name FROM information_schema.columns WHERE table_name = 'h2' ORDER BY ordinal_position
+    expect: { rows: [['id'], ['year']] }
+  - query: SELECT column_name FROM information_schema.columns WHERE table_name = 'h3' ORDER BY ordinal_position
+    expect: { rows: [['id'], ['year']] }
+  - query: SELECT year, count(*) AS n FROM h2 GROUP BY year
+    expect: { rows: [['2024', '3'], [null, '2']] }
+  - query: SELECT year, count(*) AS n FROM h3 GROUP BY year
+    expect: { rows: [['2024', '3'], [null, '2']] }

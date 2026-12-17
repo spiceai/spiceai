@@ -1,0 +1,99 @@
+name: cayenne-schema-change-advice
+duration: 6s
+description: >
+  The advice Spice gives when a Cayenne `mode: file_update` change-stream
+  dataset without acceleration snapshots cannot take a new source schema
+  matches what a restart does. p is partitioned and set to add new columns:
+  a column added on its change stream is refused, and the error says a
+  `file_update` restart recreates the table only when a dataset checkpoint
+  records the schema, and does not offer `mode: memory`, which Cayenne refuses
+  with `partition_by`. t gets a column while Spice is stopped: after the
+  restart it keeps its old schema, and the warning does not tell it to set
+  `mode: file_update`, which it already has.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  cayenne: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-schema-change-advice
+  datasets:
+    - from: postgres:public.p
+      name: p
+      params: ${sources.src.params}
+      # Without a policy that evolves the schema, the change stream keeps the
+      # old schema and never reaches the refusal.
+      on_schema_change: append_new_columns
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file_update
+        refresh_mode: changes
+        primary_key: id
+        partition_by: [g]
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file_update
+        refresh_mode: changes
+        primary_key: id
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE p (id integer PRIMARY KEY, g text NOT NULL, v integer);
+        INSERT INTO p SELECT i, (ARRAY['a', 'b', 'c'])[1 + i % 3], i FROM generate_series(1, 100) i;
+        CREATE TABLE t (id integer PRIMARY KEY, v integer);
+        INSERT INTO t SELECT i, i FROM generate_series(1, 100) i;
+  - start: {}
+  - query: SELECT * FROM p
+    eventually: 60s
+  - query: SELECT * FROM t
+    eventually: 60s
+
+  # A column added on p's change stream: the partitioned table cannot evolve
+  # its schema in place, so it refuses the change.
+  - source-exec:
+      src: |
+        ALTER TABLE p ADD COLUMN note text;
+        INSERT INTO p VALUES (101, 'a', 101, 'new');
+  - assert-status:
+      dataset: p
+      status: Error
+      message-contains: only when a dataset checkpoint records the schema
+    eventually: 90s
+  - assert-log:
+      contains: ['only when a dataset checkpoint records the schema the restart compares against']
+      lacks: ['`mode: memory`']
+  # The refused batch is not applied: p keeps the rows it held before it.
+  - query: SELECT id, g, v FROM p
+    oracle-sql: SELECT id, g, v FROM p WHERE id <= 100
+
+  # A column added to t while Spice is stopped: the restart reopens the stored
+  # table, which keeps the schema it was built with.
+  - stop: {}
+  - source-exec:
+      src: |
+        ALTER TABLE t ADD COLUMN note text;
+        INSERT INTO t VALUES (101, 101, 'new');
+  # p refuses its change again after the restart, so Spice does not become ready.
+  - start: { ready: false }
+  - assert-log:
+      contains: ["Dataset 't' keeps the schema its existing acceleration was built with"]
+      lacks: ['`mode: file_update` to rebuild']
+    eventually: 60s
+  - query: SELECT column_name FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position
+    expect: { rows: [['id'], ['v']] }
+    eventually: 60s
+  - query: SELECT id, v FROM t
+    eventually: 60s

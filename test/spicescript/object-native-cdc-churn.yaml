@@ -1,5 +1,5 @@
 name: object-native-cdc-churn
-duration: 295s
+duration: 424s
 tags: [long]
 description: >
   A PostgreSQL CDC dataset whose data is in an S3 state location (#16131) keeps
@@ -7,9 +7,13 @@ description: >
   fixed rate (#16133): sampled every 10 s they stay under a bound, the data
   files and deletion vectors stay within their bounds afterwards, the table
   still matches the source, and Cayenne never falls back to rewriting the whole
-  snapshot. Before the churn, the datasets go through the same steps as in
-  postgres-cdc-parity.yaml, whose `object-native-s3` variant this is, so the
-  churn starts from the files those steps leave.
+  snapshot. The churn also inserts rows, and a low compaction trigger makes
+  compaction rewrite the table while those appends commit: the appends commit
+  past the rewrites, with no write conflict on the change stream and no append
+  sent to commit into another snapshot. Before the churn, the datasets go
+  through the same steps as in postgres-cdc-parity.yaml, whose
+  `object-native-s3` variant this is, so the churn starts from the files those
+  steps leave.
 
 sources:
   src: { kind: postgres }
@@ -34,6 +38,13 @@ spicepod:
         refresh_mode: changes
         primary_key: o_id
         on_conflict: { o_id: upsert }
+        params:
+          # The default for a table with a primary key, named because the
+          # appends below must commit past the rewrites of key-delete tables.
+          cayenne_deletion_mode: key
+          # A low trigger, so subset and full compaction rewrites run while
+          # the churn appends.
+          cayenne_compaction_trigger_files: '4'
     - from: postgres:public.customers
       name: customers
       params: ${sources.src.params}
@@ -186,10 +197,19 @@ steps:
   # the ledger records: a retired file is deleted only after the one-hour data
   # file retention, so every file the churn retires is still stored when the
   # samples are taken.
+  # The churn also inserts new keys, so appends commit while compaction
+  # rewrites the table.
   - background:
       id: churn
-      source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991" }
+      source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991; INSERT INTO orders (o_id, o_custkey, o_status, o_note) SELECT 3000000 + ${round} * 100 + i, 1 + i % 500, 'C', 'churn ' || ${round} FROM generate_series(1, 50) AS i" }
       every: 1s
+  # Compaction commits rewrites while the churn runs.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      # Only orders changes during the churn.
+      labels: { outcome: committed }
+      increases: true
+      timeout: 120s
   - sample-objects:
       source: lake
       prefix: state/cayenne/v1/datasets/orders-
@@ -207,3 +227,8 @@ steps:
   # churn leaves more than this bound; the ledger expects that until #17073.
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
   - assert-log: { lacks: ['falling back to full snapshot rewrite'] }
+  - assert-status: { dataset: orders, status: Ready }
+  - assert-log:
+      lacks:
+        - 'was asked to commit them to snapshot'
+        - 'Transaction write conflict on table'

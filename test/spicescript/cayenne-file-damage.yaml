@@ -1,0 +1,85 @@
+name: cayenne-file-damage
+duration: 6s
+description: >
+  A local file-mode Cayenne acceleration whose `.vortex` data file is damaged
+  while Spice is stopped, without a change to its size, is found damaged when
+  Spice starts again: Spice logs a WARN that names the file and reloads the
+  full-refresh dataset from the source, so its answers equal the source's.
+  With `cayenne_integrity_checksums: 'false'`, Spice records no digests and
+  does not check the files, so it logs no such WARN.
+
+sources:
+  src: { kind: postgres }
+  # Not a data source: the `sqlite3` CLI's `fsdir` and `writefile` damage a
+  # data file in place, keeping its size.
+  disk: { kind: sqlite }
+
+variants:
+  cayenne-file: {}
+  no-checksums: { datasets: { facts: { acceleration: { params: { cayenne_integrity_checksums: 'false' } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-file-damage
+  datasets:
+    # No refresh schedule, and `refresh_on_startup: auto`: a start that finds
+    # undamaged data files serves them rather than reading the source again.
+    - from: postgres:public.facts
+      name: facts
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        params:
+          # Rows go to a data file, not the metastore.
+          cayenne_inline_max_rows: '0'
+          cayenne_file_path: '${instance.dir}/data'
+
+defaults:
+  expect: { oracle: src }
+  # no-checksums serves the damaged file, so its answers are not compared.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE facts (id integer PRIMARY KEY, v bigint, s text);
+        INSERT INTO facts SELECT i, (i * 7919) % 100003, 's' || (i % 97) FROM generate_series(1, 10000) i;
+  - start: {}
+  - query: SELECT count(*) AS n, sum(v) AS s FROM facts
+    eventually: 60s
+  - stop: {}
+
+  # Overwrite 64 bytes in the middle of the first data file; its size stays
+  # the same.
+  - source-query:
+      disk: SELECT count(*) > 0 AS found FROM fsdir('${instance.dir}/data') WHERE name LIKE '%.vortex'
+    expect: { rows: [['1']] }
+  - source-exec:
+      disk: |
+        SELECT writefile(name, unhex(
+            hex(substr(data, 1, length(data) / 2))
+            || replace(hex(zeroblob(64)), '00', 'A5')
+            || hex(substr(data, length(data) / 2 + 65))))
+        FROM (SELECT name, data FROM fsdir('${instance.dir}/data') WHERE name LIKE '%.vortex' ORDER BY name LIMIT 1);
+
+  - start: {}
+  # The damaged file is named, and the dataset is reloaded from the source.
+  - assert-log:
+      contains: ["WARN .*Dataset 'facts'.*do not match the content digest recorded when they were written.*\\.vortex"]
+    only: cayenne-file
+  - query: SELECT count(*) AS n, sum(v) AS s FROM facts
+    eventually: 60s
+    only: cayenne-file
+  - query: SELECT * FROM facts
+    only: cayenne-file
+  - assert-status: { dataset: facts, status: Ready }
+    only: cayenne-file
+  # Without digests, nothing checks the file's contents.
+  - assert-log:
+      lacks: ['content digest recorded when they were written']
+    only: no-checksums
