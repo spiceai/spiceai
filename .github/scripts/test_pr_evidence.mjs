@@ -673,11 +673,33 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.ok(benchPushAt >= 0, 'testoperator_run_bench.yml has the push-snapshots job');
   const benchPush = benchCaller.slice(benchPushAt);
   assert.match(benchPush, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
-  // The branch names the run's ref, trunk included, right after the id is first set and
-  // with no later change to it: two refs on one branch would share one PR, whose base is
-  // only one of them, and trunk's merges by itself.
-  assert.match(benchPush, /^ {10}BRANCH_ID="\$\{SPICED_COMMIT:-\$\{GITHUB_RUN_ID\}\}"\n(?: {10}#.*\n)+ {10}BRANCH_ID="\$\(printf '%s' "\$\{GITHUB_REF\}" \| git hash-object --stdin \| cut -c1-12\)-\$\{BRANCH_ID\}"$/m);
-  assert.equal((benchPush.match(/\bBRANCH_ID=/g) ?? []).length, 2, 'nothing sets BRANCH_ID after the ref is added');
+  // Run the step's own lines that build the branch name. Two refs on one branch would
+  // share one PR, whose base is only one of them, and trunk's merges by itself.
+  const naming = /^ {6}- name: Push benchmark snapshots to branch\n {8}run: \|\n((?:(?: {10}.*)?\n)*? {10}BRANCH_NAME="\$\{BASE_BRANCH\}"\n)/m.exec(benchPush);
+  assert.ok(naming, 'the push step names its branch before it uses it');
+  const branchFor = (env) => {
+    const { status, stdout, stderr } = spawnSync('bash', ['-e', '-c', `${naming[1]}printf '%s' "\${BRANCH_NAME}"`], {
+      env: {
+        PATH: process.env.PATH, GITHUB_REF: 'refs/heads/trunk', GITHUB_RUN_ID: '111', SPICED_COMMIT: FIRST,
+        WL_QUERY_SET: 'tpch', WL_SCALE_FACTOR: '1', WL_SPICEPOD: 'federated/duckdb.yaml', WL_LAYOUT: '',
+        WL_SCENARIO: '', WL_OVERRIDES: '', WL_POSTGRES_VERSION: '', ...env,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(status, 0, stderr);
+    return stdout;
+  };
+  const named = [
+    {}, { GITHUB_REF: 'refs/heads/feature' }, { GITHUB_REF: 'refs/tags/feature' }, { GITHUB_REF: 'refs/heads/release/2.5' },
+    { SPICED_COMMIT: SECOND }, { SPICED_COMMIT: '' }, { SPICED_COMMIT: '', GITHUB_RUN_ID: '222' },
+    { WL_SPICEPOD: 'federated/postgres.yaml', WL_POSTGRES_VERSION: '16' }, { WL_SPICEPOD: 'federated/postgres.yaml', WL_POSTGRES_VERSION: '17' },
+  ].map(branchFor);
+  for (const name of named) assert.match(name, /^testoperator-snapshot-update\/[0-9a-f]{12}-(?:[0-9a-f]{40}|\d+)-[0-9a-f]{12}$/);
+  assert.equal(new Set(named).size, named.length, 'each ref, pinned commit, unpinned run and workload has its own branch');
+  assert.equal(branchFor({ GITHUB_RUN_ID: '222' }), named[0], 'runs of one workload and commit on one ref share a branch');
+  // Nothing else is pushed: later the name changes only to the next branch, when the merge queue locks this one.
+  assert.deepEqual([...benchPush.matchAll(/^\s*BRANCH_NAME=(.*)$/gm)].map((match) => match[1]), ['"${BASE_BRANCH}"', '"${BASE_BRANCH}-${suffix}"']);
+  assert.deepEqual([...benchPush.matchAll(/\bpush origin (\S+)/g)].map((match) => match[1]), ['"${BRANCH_NAME}"']);
   assert.match(benchPush, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
   // The snapshot job runs the helpers from a copy of this run's commit, since it
   // checks out the snapshot branch before it calls them.
