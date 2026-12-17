@@ -461,20 +461,25 @@ impl PkDeletionStrategyWithCache {
     }
 }
 
-/// Adopt `fresh`'s position deletes unless they equal the held ones.
+/// Adopt `fresh`'s position deletes, keeping the held vector of every file whose
+/// deletes are unchanged, and the held map when no file's changed: a cached
+/// listing tells by them which files' statistics it applied the same deletes to.
 fn refresh_positions(existing: &ArcSwap<PositionBitmap>, fresh: &ArcSwap<PositionBitmap>) {
     let fresh = fresh.load_full();
-    let unchanged = {
-        let held = existing.load();
-        held.len() == fresh.len()
-            && held.iter().all(|(location, vector)| {
-                fresh.get(location).is_some_and(|other| {
-                    Arc::ptr_eq(vector, other) || vector.row_ids == other.row_ids
-                })
-            })
-    };
-    if !unchanged {
-        existing.store(fresh);
+    let held = existing.load_full();
+    let mut changed = held.len() != fresh.len();
+    let merged: PositionBitmap = fresh
+        .iter()
+        .map(|(location, vector)| {
+            let kept = held
+                .get(location)
+                .filter(|held| Arc::ptr_eq(held, vector) || held.row_ids == vector.row_ids);
+            changed |= kept.is_none();
+            (location.clone(), Arc::clone(kept.unwrap_or(vector)))
+        })
+        .collect();
+    if changed {
+        existing.store(Arc::new(merged));
     }
 }
 

@@ -114,6 +114,46 @@ fn collected(provider: &CayenneTableProvider) -> u64 {
     counters.persisted_hits + counters.footer_reads
 }
 
+/// The exact row count of each file the cached listing lists, smallest first.
+fn listed_row_counts(provider: &CayenneTableProvider) -> Vec<usize> {
+    let listing = provider
+        .cached_snapshot_listing
+        .load_full()
+        .expect("a scan stored its listing");
+    let mut rows: Vec<usize> = listing
+        .files
+        .iter()
+        .map(|file| {
+            *file
+                .statistics
+                .as_ref()
+                .and_then(|statistics| statistics.num_rows.get_value())
+                .expect("an exact row count")
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// Deletes the rows with `ids`.
+async fn delete_ids(provider: &CayenneTableProvider, ids: &[i64]) {
+    let ctx = SessionContext::new();
+    let predicate = ids
+        .iter()
+        .map(|id| col("id").eq(lit_i64(*id)))
+        .reduce(Expr::or)
+        .expect("ids to delete");
+    let delete = provider
+        .delete_from(&ctx.state(), vec![predicate])
+        .await
+        .expect("delete plan");
+    collect(delete, ctx.task_ctx())
+        .await
+        .expect("execute the delete");
+}
+
+const FULL: usize = ROWS_PER_WRITE as usize;
+
 #[tokio::test]
 async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_files_statistics() {
     let provider = placed("listing_statistics_carry").await;
@@ -241,25 +281,9 @@ async fn a_listing_under_new_position_deletes_applies_them_to_the_statistics_it_
         0,
         "the listing takes every file's statistics from the previous one"
     );
-    let listing = provider
-        .unexpired_snapshot_listing()
-        .expect("the scan stored its listing");
-    let mut rows: Vec<usize> = listing
-        .files
-        .iter()
-        .map(|file| {
-            *file
-                .statistics
-                .as_ref()
-                .and_then(|statistics| statistics.num_rows.get_value())
-                .expect("an exact row count")
-        })
-        .collect();
-    rows.sort_unstable();
-    let full = usize::try_from(ROWS_PER_WRITE).expect("small");
     assert_eq!(
-        rows,
-        vec![full - 1, full, full],
+        listed_row_counts(&provider),
+        vec![FULL - 1, FULL, FULL],
         "the file the delete reaches counts its live rows"
     );
 }
@@ -276,14 +300,7 @@ async fn a_listing_after_a_position_delete_collects_no_statistics() {
     assert_eq!(scan_sorted_ids(&provider).await, ids(3));
 
     provider.scan_file_statistics.clear();
-    let ctx = SessionContext::new();
-    let delete = provider
-        .delete_from(&ctx.state(), vec![col("id").eq(lit_i64(0))])
-        .await
-        .expect("delete plan");
-    collect(delete, ctx.task_ctx())
-        .await
-        .expect("execute the delete");
+    delete_ids(&provider, &[0]).await;
     let before = collected(&provider);
     assert_eq!(scan_sorted_ids(&provider).await, ids(3)[1..].to_vec());
     assert_eq!(
@@ -291,26 +308,129 @@ async fn a_listing_after_a_position_delete_collects_no_statistics() {
         0,
         "the delete keeps every file's statistics"
     );
-    let listing = provider
-        .unexpired_snapshot_listing()
-        .expect("the scan stored its listing");
-    let mut rows: Vec<usize> = listing
-        .files
+    assert_eq!(
+        listed_row_counts(&provider),
+        vec![FULL - 1, FULL, FULL],
+        "the file the delete reaches counts its live rows"
+    );
+}
+
+/// An append that lands while a cold listing is built leaves that listing
+/// unable to answer a later scan, but its statistics are still its files'. At
+/// a steady append rate a cold build over many files may never finish between
+/// two commits, so it is kept to lend them: the next listing collects only the
+/// appended file's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_an_append_overtakes_still_lends_its_statistics() {
+    let provider = placed("listing_statistics_overtaken").await;
+    for k in 0..4 {
+        append(&provider, k).await;
+    }
+    provider.clear_scan_file_statistics_cache();
+    let writer = provider.clone_for_write();
+    *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            append(&writer, 4).await;
+        })
+    }));
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        ids(4),
+        "the overtaken listing answers the scan that built it"
+    );
+
+    provider.scan_file_statistics.clear();
+    let before = collected(&provider);
+    assert_eq!(scan_sorted_ids(&provider).await, ids(5));
+    assert_eq!(
+        collected(&provider) - before,
+        1,
+        "only the appended file's statistics are collected"
+    );
+}
+
+/// A listing that applied a file's deletion vector lends the applied
+/// statistics to a listing of the same vector, and the statistics before
+/// deletes to a listing of a new one: a rebuild under the same deletes counts
+/// the same live rows, a second delete one fewer, and no file is collected
+/// again.
+#[tokio::test]
+async fn a_listing_applies_each_files_deletes_once_across_rebuilds() {
+    let provider = placed("listing_statistics_rebuilds").await;
+    for k in 0..3 {
+        append(&provider, k).await;
+    }
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3));
+    delete_ids(&provider, &[0]).await;
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3)[1..].to_vec());
+    assert_eq!(listed_row_counts(&provider), vec![FULL - 1, FULL, FULL]);
+
+    provider.scan_file_statistics.clear();
+    let before = collected(&provider);
+    provider
+        .refresh_listing_table()
+        .await
+        .expect("refresh the listing");
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3)[1..].to_vec());
+    assert_eq!(
+        listed_row_counts(&provider),
+        vec![FULL - 1, FULL, FULL],
+        "a rebuild under the same deletes applies them once"
+    );
+
+    delete_ids(&provider, &[1]).await;
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3)[2..].to_vec());
+    assert_eq!(
+        listed_row_counts(&provider),
+        vec![FULL - 2, FULL, FULL],
+        "a second delete is applied to the statistics before deletes"
+    );
+    assert_eq!(
+        collected(&provider) - before,
+        0,
+        "no file's statistics are collected again"
+    );
+}
+
+/// With two rows deleted from every file, a `LIMIT` that a file's count before
+/// deletes would satisfy from fewer files still returns that many live rows.
+#[tokio::test]
+async fn a_limit_returns_live_rows_from_files_with_deletes() {
+    let provider = placed("listing_statistics_limit").await;
+    for k in 0..3 {
+        append(&provider, k).await;
+    }
+    let deleted: Vec<i64> = (0..3)
+        .flat_map(|k| [k * ROWS_PER_WRITE, k * ROWS_PER_WRITE + 1])
+        .collect();
+    delete_ids(&provider, &deleted).await;
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register t");
+    let wanted = FULL - 1;
+    let batches = ctx
+        .sql(&format!("SELECT id FROM t LIMIT {wanted}"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("rows");
+    let ids: Vec<i64> = batches
         .iter()
-        .map(|file| {
-            *file
-                .statistics
-                .as_ref()
-                .and_then(|statistics| statistics.num_rows.get_value())
-                .expect("an exact row count")
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64")
+                .values()
+                .to_vec()
         })
         .collect();
-    rows.sort_unstable();
-    let full = usize::try_from(ROWS_PER_WRITE).expect("small");
-    assert_eq!(
-        rows,
-        vec![full - 1, full, full],
-        "the file the delete reaches counts its live rows"
+    assert_eq!(ids.len(), wanted, "the LIMIT is met with live rows");
+    assert!(
+        ids.iter().all(|id| !deleted.contains(id)),
+        "no deleted row is returned"
     );
 }
 

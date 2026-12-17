@@ -774,7 +774,7 @@ impl VortexFormat {
     /// `statistics` of the file `object`, adjusted by this format's access plan
     /// provider for the rows it hides, as `infer_stats` adjusts a footer's.
     #[must_use]
-    pub fn adjust_statistics(&self, object: &ObjectMeta, statistics: Statistics) -> Statistics {
+    fn adjust_statistics(&self, object: &ObjectMeta, statistics: Statistics) -> Statistics {
         match self.access_plan_provider.as_ref() {
             Some(provider) => provider.adjust_statistics(object, statistics),
             None => statistics,

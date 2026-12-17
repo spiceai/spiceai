@@ -1444,10 +1444,8 @@ pub(crate) struct CapturedSnapshotFiles {
     /// The position deletes as they stood when `files` was captured, which a
     /// scan of these files applies instead of the live cache: a compaction that
     /// commits after the capture clears that cache while the scan still reads
-    /// these files. Statistics adjusted for them reach the shared caches only
-    /// while they are still the live vectors; the pending-deletes gate on
-    /// exact statistics keeps `COUNT(*)` and the `LIMIT` early stop correct
-    /// when an older adjustment gets there anyway.
+    /// these files. A listing built from these files applies them to each
+    /// file's statistics before deletes, which are all the shared caches hold.
     /// Held past the live cache only by the cached scan view and running scans.
     positions: Arc<PositionBitmap>,
     /// Whether `files` is the snapshot's whole file set. Only a whole one may
@@ -2926,12 +2924,19 @@ struct CachedSnapshotListing {
     statistics_generation: u64,
     /// The position deletes the statistics of `files` count the live rows
     /// under. Every change to them installs a new map, so the listing answers
-    /// only a scan of this same one.
-    positions: Arc<PositionBitmap>,
-    /// The statistics before deletes of each listed file a delete in
-    /// `positions` reaches; every other file's in `files` are those. The next
-    /// listing takes them and applies its own scan's deletes.
-    raw_statistics: HashMap<object_store::path::Path, Arc<Statistics>>,
+    /// only a scan of this same one. Held weakly: it is an identity, and the
+    /// listing keeps no retired deletes in memory.
+    positions: std::sync::Weak<PositionBitmap>,
+    /// For each listed file a delete in `positions` reaches: its statistics
+    /// before deletes, and the deletion vector `files` applies to them, held
+    /// weakly as an identity. Every other file's statistics in `files` are its
+    /// statistics before deletes. The next listing takes the statistics before
+    /// deletes, and the applied ones as they are for a file whose vector is the
+    /// same one.
+    raw_statistics: HashMap<
+        object_store::path::Path,
+        (Arc<Statistics>, std::sync::Weak<PositionDeletionVector>),
+    >,
 }
 
 impl ScanViewCache {
@@ -3364,9 +3369,13 @@ pub struct CayenneTableProvider {
     /// statistics before deletes of every file it still lists from the listing
     /// it replaces, while that listing's
     /// [`CachedSnapshotListing::statistics_generation`] is current, and applies
-    /// its scan's deletes. A refresh only expires the listing
-    /// ([`Self::listing_cache_epoch`]), so it stays the next listing's
-    /// statistics source; a statistics clear empties the slot.
+    /// its scan's deletes. A refresh or a removal of files only expires the
+    /// listing ([`Self::listing_cache_epoch`]), and a build an append overtook
+    /// is kept unless a newer listing is, so the slot stays the next listing's
+    /// statistics source; a statistics clear empties it. An idle table keeps
+    /// this one listing: its files' statistics, and the statistics before
+    /// deletes of the files a delete reaches. It holds the deletes themselves
+    /// only weakly.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
     /// Triggered seq-prefix bakes skipped in a row because another table's bake
     /// held the process-wide bake slot (see
@@ -20393,7 +20402,7 @@ impl CayenneTableProvider {
 
     pub(crate) fn clear_scan_file_statistics_cache(&self) {
         // Advancing the generation with the cache emptied keeps a collection that
-        // started before this clear — and may have read the deletions it is
+        // started before this clear — and may have read what it is
         // invalidating — from publishing into the cache afterwards.
         self.scan_file_statistics_flights
             .invalidate(|| self.scan_file_statistics.clear());
@@ -20405,10 +20414,12 @@ impl CayenneTableProvider {
 
     /// Discard cached views before physically removing their captured files.
     /// The caller holds both `write_lock` and `listing_fence.write()`, serializing
-    /// this generation advance with schema evolution. Cache misses wait for the
+    /// this epoch advance with schema evolution. Cache misses wait for the
     /// listing fence, so their captures see the files remaining after retention.
+    /// The files that stay keep their statistics, which no other file's removal
+    /// changes; the listing that names the removed ones expires.
     pub(crate) fn invalidate_scan_views_before_file_removal(&self) {
-        self.clear_scan_file_statistics_cache();
+        self.expire_cached_snapshot_listing();
         self.notify_scan_input_change();
         drop(self.structural_version.begin_mutation());
     }
@@ -56777,7 +56788,7 @@ impl CayenneTableProvider {
             && cached.snapshot_id == request.snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
-            && Arc::ptr_eq(&cached.positions, &positions)
+            && std::ptr::eq(cached.positions.as_ptr(), Arc::as_ptr(&positions))
             && request.captured_files.is_none_or(|captured| {
                 Arc::ptr_eq(&captured.files, &cached.files)
                     || cached
@@ -56822,7 +56833,7 @@ impl CayenneTableProvider {
         // capture lists a few files, which cost less to look up than a map of the
         // whole listing.
         let statistics_generation = self.scan_file_statistics_flights.generation();
-        let publishes_statistics = request.captured_files.is_none_or(|captured| {
+        let reads_live_deletes = request.captured_files.is_none_or(|captured| {
             Arc::ptr_eq(
                 &captured.positions,
                 &self.pk_deletion_strategy.position_cache().load(),
@@ -56838,7 +56849,10 @@ impl CayenneTableProvider {
         });
         let previous_files: HashMap<
             &object_store::path::Path,
-            (&PartitionedFile, Option<&Arc<Statistics>>),
+            (
+                &PartitionedFile,
+                Option<&(Arc<Statistics>, std::sync::Weak<PositionDeletionVector>)>,
+            ),
         > = previous.as_ref().map_or_else(HashMap::new, |cached| {
             cached
                 .files
@@ -56865,15 +56879,29 @@ impl CayenneTableProvider {
                     let unknown = Statistics::new_unknown(&request.file_statistics_schema);
                     return Ok(part_file.with_statistics(Arc::new(unknown)));
                 }
-                let previous_statistics = previous_files
+                let deletes = (!positions.is_empty())
+                    .then(|| file_deletes(&positions, part_file.object_meta.location.as_ref()))
+                    .flatten();
+                // The previous listing's statistics before deletes, and its applied
+                // ones too when it applied this same deletion vector.
+                let lent = previous_files
                     .get(&part_file.object_meta.location)
                     .filter(|(previous, _)| previous.object_meta == part_file.object_meta)
-                    .and_then(|(previous, raw)| {
-                        raw.cloned().or_else(|| previous.statistics.clone())
+                    .and_then(|(previous, raw)| match raw {
+                        Some((raw, applied)) => {
+                            let same = deletes.is_some_and(|deletes| {
+                                std::ptr::eq(applied.as_ptr(), Arc::as_ptr(deletes))
+                            });
+                            Some((
+                                Arc::clone(raw),
+                                same.then(|| previous.statistics.clone()).flatten(),
+                            ))
+                        }
+                        None => previous.statistics.clone().map(|raw| (raw, None)),
                     });
-                let raw = match previous_statistics {
-                    Some(raw) => raw,
-                    None => {
+                let (raw, applied) = match lent {
+                    Some(lent) => lent,
+                    None => (
                         self.collect_scan_file_statistics(
                             request.state,
                             request.snapshot_id,
@@ -56881,18 +56909,19 @@ impl CayenneTableProvider {
                             &part_file,
                             &request.file_statistics_schema,
                         )
-                        .await?
-                    }
+                        .await?,
+                        None,
+                    ),
                 };
-                let deletes = (!positions.is_empty())
-                    .then(|| file_deletes(&positions, part_file.object_meta.location.as_ref()))
-                    .flatten();
                 let statistics = match deletes {
                     Some(deletes) => {
-                        raw_statistics
-                            .lock()
-                            .insert(part_file.object_meta.location.clone(), Arc::clone(&raw));
-                        Arc::new(statistics_under_deletes(Arc::unwrap_or_clone(raw), deletes))
+                        raw_statistics.lock().insert(
+                            part_file.object_meta.location.clone(),
+                            (Arc::clone(&raw), Arc::downgrade(deletes)),
+                        );
+                        applied.unwrap_or_else(|| {
+                            Arc::new(statistics_under_deletes((*raw).clone(), deletes))
+                        })
                     }
                     None => raw,
                 };
@@ -56910,31 +56939,49 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_post_snapshot_list_hook().await;
         let mut current = false;
-        if collect_stats && !truncated && publishes_statistics {
+        if collect_stats && !truncated {
             let gen_after = self.current_dir_generation.load(Ordering::Acquire);
             let epoch_after = self.listing_cache_epoch.load(Ordering::Acquire);
-            if gen_after == dir_generation && epoch_after == listing_epoch {
-                if request
+            // Current for its own capture; it answers the table's later scans too
+            // when that capture reads the live deletes.
+            current = gen_after == dir_generation && epoch_after == listing_epoch;
+            let answers = current && reads_live_deletes;
+            // A build an append or a refresh overtook answers no later scan: its
+            // generation and epoch are past. Its statistics are still its files',
+            // so it is kept to lend them, unless the slot holds a newer listing:
+            // at a steady append rate a cold build over many files may never
+            // finish between two commits.
+            let lends = self.scan_file_statistics_flights.generation() == statistics_generation;
+            if (answers || lends)
+                && request
                     .captured_files
                     .is_none_or(|captured| captured.whole_snapshot)
-                {
-                    self.cached_snapshot_listing
-                        .store(Some(Arc::new(CachedSnapshotListing {
-                            statistics_schema: Arc::clone(&request.file_statistics_schema),
-                            snapshot_id: request.snapshot_id.to_string(),
-                            dir_generation,
-                            listing_epoch,
-                            files: Arc::clone(&files),
-                            source_files: request
-                                .captured_files
-                                .map(|captured| Arc::clone(&captured.files)),
-                            tagged: std::sync::OnceLock::new(),
-                            statistics_generation,
-                            positions,
-                            raw_statistics: raw_statistics.into_inner(),
-                        })));
-                }
-                current = true;
+            {
+                let listing = Arc::new(CachedSnapshotListing {
+                    statistics_schema: Arc::clone(&request.file_statistics_schema),
+                    snapshot_id: request.snapshot_id.to_string(),
+                    dir_generation,
+                    listing_epoch,
+                    files: Arc::clone(&files),
+                    source_files: request
+                        .captured_files
+                        .map(|captured| Arc::clone(&captured.files)),
+                    tagged: std::sync::OnceLock::new(),
+                    statistics_generation,
+                    positions: Arc::downgrade(&positions),
+                    raw_statistics: raw_statistics.into_inner(),
+                });
+                self.cached_snapshot_listing.rcu(|slot| match slot {
+                    Some(held)
+                        if !answers
+                            && held.statistics_generation == statistics_generation
+                            && held.dir_generation >= dir_generation
+                            && held.listing_epoch >= listing_epoch =>
+                    {
+                        Some(Arc::clone(held))
+                    }
+                    _ => Some(Arc::clone(&listing)),
+                });
             }
         }
         Ok((files, current))
@@ -57258,12 +57305,11 @@ impl CayenneTableProvider {
     /// collection holding the persistence lock.
     ///
     /// The task writes under that lock, and only while the schema and the cache
-    /// generation are still the ones the statistics were collected under. The
-    /// footer statistics are adjusted for the file's position deletes as they
-    /// stood at the read; a cache clear since then means that state may have
-    /// changed, so persisting this answer would hand it to the next collection —
-    /// the row is left for a collection that starts after the clear. A schema
-    /// evolved since would read the blob against columns it no longer describes.
+    /// generation are still the ones the statistics were collected under: a
+    /// clear since then (a schema change, say) leaves the row for
+    /// a collection that starts after it, and a schema evolved since would read
+    /// the blob against columns it no longer describes. The row holds the file's
+    /// statistics before deletes, as the footer read gives them.
     fn persist_scan_file_statistics(
         &self,
         row: SnapshotFileStatistics,
@@ -57304,8 +57350,9 @@ impl CayenneTableProvider {
     }
 
     /// Cache a collected file's statistics, unless a cache clear began after the
-    /// collection did: the clear may have invalidated the deletions they were
-    /// adjusted for, and the collections that start after it compute afresh.
+    /// collection did: the clear may have invalidated what they were collected
+    /// against (the schema), and the collections that start after it compute
+    /// afresh.
     fn publish_scan_file_statistics(
         &self,
         request: &ScanFileStatisticsRequest<'_>,
@@ -80053,12 +80100,12 @@ mod tests {
     }
 
     /// A listing whose build a listing-cache invalidation overtook still answers
-    /// the scan that built it, but is not stored for the view's later scans.
+    /// the scan that built it, but no later scan: the view does not keep it, and
+    /// the slot keeps it only to lend its statistics.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn listing_overtaken_by_an_invalidation_is_not_stored() {
+    async fn listing_overtaken_by_an_invalidation_answers_no_later_scan() {
         let (provider, ctx, _dir) = unlisted_shared_listing_table("shared_listing_overtaken").await;
         let builds = snapshot_listing_builds(&provider);
-        let built_in = provider.listing_cache_epoch.load(Ordering::Acquire);
 
         let invalidating = Arc::clone(&provider);
         *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
@@ -80077,11 +80124,8 @@ mod tests {
             "a listing an invalidation overtook must not be stored in the view"
         );
         assert!(
-            provider
-                .cached_snapshot_listing
-                .load_full()
-                .is_none_or(|cached| cached.listing_epoch != built_in),
-            "a listing an invalidation overtook must not be stored in the slot"
+            provider.unexpired_snapshot_listing().is_none(),
+            "a listing an invalidation overtook answers no later scan"
         );
     }
 
@@ -80389,7 +80433,6 @@ mod tests {
         // that LIST is in flight, as a refresh does to a listing that sampled the
         // epoch before it.
         provider.expire_cached_snapshot_listing();
-        let listed_in = provider.listing_cache_epoch.load(Ordering::Acquire);
 
         let extra = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -80446,11 +80489,8 @@ mod tests {
             "refresh_listing_table must not bump current_dir_generation"
         );
         assert!(
-            provider
-                .cached_snapshot_listing
-                .load_full()
-                .is_none_or(|cached| cached.listing_epoch != listed_in),
-            "an overlapping LIST must not re-store the pre-refresh file set"
+            provider.unexpired_snapshot_listing().is_none(),
+            "the pre-refresh file set an overlapping LIST built answers no later scan"
         );
         assert_eq!(
             query_pk_i64(
@@ -110385,6 +110425,7 @@ mod tests {
     mod scan_deletes_across_compaction;
     mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;
+    mod sqlite_listing_statistics;
     mod staged_files;
     mod staged_publish_drain;
     mod update_visibility;

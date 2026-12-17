@@ -21,9 +21,9 @@ limitations under the License.
 //! first scan reads the rows it captured, so it must count them, not the rows
 //! the delete left.
 //!
-//! A statistics clear follows the delete, as a schema change makes one, so the
-//! new scan collects on its own instead of joining the collection the old scan
-//! is held in.
+//! Whether the new scan collects on its own, after a statistics clear such as a
+//! schema change makes, or joins the collection the old scan is held in, each
+//! scan counts its own rows.
 
 use super::*;
 use arrow::array::Int64Array;
@@ -69,11 +69,13 @@ fn session(
     ctx
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scan_counts_the_rows_it_captured_when_a_delete_overtakes_its_file_statistics() {
+/// Runs the old scan until it is held publishing its first file's statistics,
+/// deletes a row in each file, and runs the new scan, clearing the statistics
+/// first when `clear`. Returns the old and new scans' counts.
+async fn counts_across_a_delete(name: &str, clear: bool) -> (i64, i64) {
     let runtime = SessionContext::new();
     let (provider, _dir) = create_cayenne_table_with_config(
-        "statistics_overtaken_by_delete",
+        name,
         schema(),
         VortexConfig {
             inline_max_rows: 0,
@@ -120,23 +122,51 @@ async fn a_scan_counts_the_rows_it_captured_when_a_delete_overtakes_its_file_sta
     collect(delete, runtime.task_ctx())
         .await
         .expect("execute the delete");
-    provider.clear_scan_file_statistics_cache();
     let new = session(&provider, &runtime, 8);
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), count_rows(&new))
+    let new_count = if clear {
+        provider.clear_scan_file_statistics_cache();
+        let count = tokio::time::timeout(Duration::from_secs(30), count_rows(&new))
             .await
-            .expect("the new scan does not wait for the old one"),
-        18,
-        "the new scan counts the rows the delete left"
-    );
+            .expect("the new scan does not wait for the old one");
+        let _ = release_tx.send(());
+        count
+    } else {
+        let joined = provider.scan_file_statistics_counters().joined_in_flight;
+        let new_scan = tokio::spawn(async move { count_rows(&new).await });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while provider.scan_file_statistics_counters().joined_in_flight == joined {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the new scan joins the old scan's collection");
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(30), new_scan)
+            .await
+            .expect("the new scan finishes")
+            .expect("the new scan does not panic")
+    };
+    let old_count = tokio::time::timeout(Duration::from_secs(30), old_scan)
+        .await
+        .expect("the old scan finishes")
+        .expect("the old scan does not panic");
+    (old_count, new_count)
+}
 
-    let _ = release_tx.send(());
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_counts_the_rows_it_captured_when_a_delete_overtakes_its_file_statistics() {
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), old_scan)
-            .await
-            .expect("the old scan finishes")
-            .expect("the old scan does not panic"),
-        20,
-        "the old scan counts the rows it captured"
+        counts_across_a_delete("statistics_overtaken_by_delete", true).await,
+        (20, 18),
+        "the old scan counts the rows it captured, the new one the rows the delete left"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_sharing_a_collection_across_a_delete_each_count_their_own_rows() {
+    assert_eq!(
+        counts_across_a_delete("statistics_shared_across_delete", false).await,
+        (20, 18),
+        "the old scan counts the rows it captured, the new one the rows the delete left"
     );
 }
