@@ -101,6 +101,7 @@ REQUIREMENTS = {
     "test/object_store_occ/requirements.txt": (".github/workflows/object_store_wal.yml",),
     ".github/requirements/check_jsonschema.txt": (".github/workflows/generate_json_schema.yml",),
     ".github/requirements/sqlite_adbc.txt": (".github/actions/setup-sqlite-adbc/action.yml",),
+    ".github/requirements/searchbench_seed.txt": (".github/workflows/searchbench_seed_data.yml",),
 }
 # The DuckLake bootstrap writes a catalog spiced reads with the DuckDB release
 # test/duckdb_versions.json lists last, so it must pin that duckdb.
