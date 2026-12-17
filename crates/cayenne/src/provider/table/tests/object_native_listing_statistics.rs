@@ -264,6 +264,56 @@ async fn a_listing_under_new_position_deletes_applies_them_to_the_statistics_it_
     );
 }
 
+/// A position delete changes which rows a file holds, not its statistics before
+/// deletes, so it keeps them: the next listing collects none, applies the
+/// delete to the one it reaches, and counts the rows the delete left.
+#[tokio::test]
+async fn a_listing_after_a_position_delete_collects_no_statistics() {
+    let provider = placed("listing_statistics_delete").await;
+    for k in 0..3 {
+        append(&provider, k).await;
+    }
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3));
+
+    provider.scan_file_statistics.clear();
+    let ctx = SessionContext::new();
+    let delete = provider
+        .delete_from(&ctx.state(), vec![col("id").eq(lit_i64(0))])
+        .await
+        .expect("delete plan");
+    collect(delete, ctx.task_ctx())
+        .await
+        .expect("execute the delete");
+    let before = collected(&provider);
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3)[1..].to_vec());
+    assert_eq!(
+        collected(&provider) - before,
+        0,
+        "the delete keeps every file's statistics"
+    );
+    let listing = provider
+        .unexpired_snapshot_listing()
+        .expect("the scan stored its listing");
+    let mut rows: Vec<usize> = listing
+        .files
+        .iter()
+        .map(|file| {
+            *file
+                .statistics
+                .as_ref()
+                .and_then(|statistics| statistics.num_rows.get_value())
+                .expect("an exact row count")
+        })
+        .collect();
+    rows.sort_unstable();
+    let full = usize::try_from(ROWS_PER_WRITE).expect("small");
+    assert_eq!(
+        rows,
+        vec![full - 1, full, full],
+        "the file the delete reaches counts its live rows"
+    );
+}
+
 /// A build that checked the listing-cache epoch before a statistics clear can
 /// store its listing after it. The next listing must not take that listing's
 /// statistics: the clear may have invalidated what they describe.

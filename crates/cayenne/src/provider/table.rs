@@ -42488,13 +42488,12 @@ impl CayenneTableProvider {
             if file_deleted > 0 {
                 self.clear_cached_pk_keyset();
             }
-            if self.pk_deletion_strategy.is_position_based() {
-                // The sink published each file's whole deletion vector under the
-                // write lock. Reloading the cache now, without it, could overwrite a
-                // vector a later delete published, and the delete after that would
-                // build its vector from the stale bitmap and replace the newer row.
-                self.clear_scan_file_statistics_cache();
-            } else {
+            // The sink published each file's whole deletion vector under the
+            // write lock. Reloading the cache now, without it, could overwrite a
+            // vector a later delete published, and the delete after that would
+            // build its vector from the stale bitmap and replace the newer row.
+            // The files' statistics are cached before deletes, so they stay.
+            if !self.pk_deletion_strategy.is_position_based() {
                 self.refresh_deletion_cache().await?;
             }
         }
@@ -44654,16 +44653,6 @@ impl CayenneTableProvider {
         // every participating partition's fence across one barrier window.
         let _fence = self.listing_fence.write().await;
         self.refresh_listing_table_under_held_fence().await
-    }
-
-    /// Drop every entry in [`Self::scan_file_statistics`].
-    ///
-    /// Calls must follow any operation that adds, removes, or updates
-    /// position-based deletion vectors so the next stats-driven query (e.g.
-    /// `COUNT(*)`) reinvokes `infer_stats`, which in turn reapplies the
-    /// `VortexAccessPlanProvider` and observes the fresh deletion bitmap.
-    pub(crate) fn invalidate_scan_file_statistics(&self) {
-        self.clear_scan_file_statistics_cache();
     }
 
     /// Refresh the listing table, ASSUMING the caller already holds
@@ -61379,7 +61368,6 @@ impl CayenneTableProvider {
             .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         if deleted > 0 {
             self.clear_cached_pk_keyset();
-            self.clear_scan_file_statistics_cache();
         }
         Ok(deleted)
     }
