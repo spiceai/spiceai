@@ -16,12 +16,12 @@ limitations under the License.
 
 //! A table in the object-native location scans from its manifest, and the
 //! first scan after its file set changes, or after a refresh expires the
-//! listing, as a replica's reload of the writer's commits does, rebuilds the
-//! listing. The rebuild
-//! takes the statistics of every file it still lists from the previous
-//! listing, so it collects only the new files' statistics, however few of the
-//! others the per-file statistics cache still holds: an LRU smaller than the
-//! table evicts every entry on an in-order pass, as these tests do at once.
+//! listing, rebuilds the listing. The rebuild takes the statistics of every
+//! file it still lists from the previous listing, so it collects only the new
+//! files' statistics, however few of the others the per-file statistics cache
+//! still holds: an LRU smaller than the table evicts every entry on an in-order
+//! pass, as these tests do at once. The replica tests in `staged_files` follow
+//! the writer through the same refresh.
 
 use super::*;
 use crate::metadata::ObjectStoreConfig;
@@ -171,9 +171,9 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
     );
 }
 
-/// A replica reloads the writer's commits through a listing refresh, which
-/// expires the cached listing. The rebuild after it still takes the statistics
-/// of every file it already listed from the expired listing.
+/// A listing refresh (maintenance, a primary-key inline flush, a replica's
+/// reload) expires the cached listing. The rebuild after it still takes the
+/// statistics of every file it already listed from the expired listing.
 #[tokio::test]
 async fn a_listing_rebuilt_after_a_refresh_collects_only_new_files_statistics() {
     let provider = placed("listing_statistics_refresh").await;

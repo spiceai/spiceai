@@ -20383,6 +20383,29 @@ impl CayenneTableProvider {
         self.listing_cache_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// The cached snapshot listing while it answers scans: an expired one stays
+    /// in the slot only as the next listing's statistics source.
+    fn answering_snapshot_listing(&self) -> Option<Arc<CachedSnapshotListing>> {
+        self.cached_snapshot_listing.load_full().filter(|cached| {
+            cached.listing_epoch == self.listing_cache_epoch.load(Ordering::Acquire)
+        })
+    }
+
+    /// Take an expired listing out of the slot, leaving one that answers.
+    fn take_expired_snapshot_listing(&self) -> Option<Arc<CachedSnapshotListing>> {
+        self.cached_snapshot_listing
+            .rcu(|slot| {
+                slot.as_ref()
+                    .filter(|cached| {
+                        cached.listing_epoch == self.listing_cache_epoch.load(Ordering::Acquire)
+                    })
+                    .cloned()
+            })
+            .filter(|cached| {
+                cached.listing_epoch != self.listing_cache_epoch.load(Ordering::Acquire)
+            })
+    }
+
     pub(crate) fn clear_scan_file_statistics_cache(&self) {
         // Advancing the generation with the cache emptied keeps a collection that
         // started before this clear — and may have read the deletions it is
@@ -20390,6 +20413,8 @@ impl CayenneTableProvider {
         self.scan_file_statistics_flights
             .invalidate(|| self.scan_file_statistics.clear());
         self.expire_cached_snapshot_listing();
+        // Only frees the listing: the generation already keeps it from lending
+        // statistics, and the epoch from answering.
         self.cached_snapshot_listing.store(None);
     }
 
@@ -44541,8 +44566,15 @@ impl CayenneTableProvider {
             message: format!("Failed to reload deletion vectors during refresh: {e}"),
         })?;
 
-        self.pk_deletion_strategy
-            .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        // Statistics adjusted for position deletes the reload changed no longer
+        // describe their files. Unchanged ones keep them, so the listing the
+        // refresh below expires lends them to the next listing.
+        if self
+            .pk_deletion_strategy
+            .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?
+        {
+            self.clear_scan_file_statistics_cache();
+        }
         self.record_reloaded_tombstones(&fresh_strategy);
         self.clear_cached_pk_keyset();
 
@@ -44702,7 +44734,7 @@ impl CayenneTableProvider {
         );
 
         // Invalidate the list-files cache for the snapshot directory so the next
-        // scan discovers newly written files. Drop the in-process snapshot listing
+        // scan discovers newly written files. Expire the in-process snapshot listing
         // cache too: this path can add files without bumping
         // `current_dir_generation` (position-based checkpoint, schema evolution),
         // so a generation-keyed hit would serve the pre-refresh file set.
@@ -47896,7 +47928,7 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let files = if let Some(cached) = self.cached_snapshot_listing.load_full()
+        let files = if let Some(cached) = self.answering_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
@@ -48373,9 +48405,21 @@ impl CayenneTableProvider {
             return false;
         };
         let evicted = provider.evict_stale_scan_view(now);
+        // A table no scan view is kept for frees a listing a refresh expired: the
+        // statistics it lends wait for a query that may not come.
+        let expired = provider
+            .scan_view_cache
+            .latest_complete
+            .load()
+            .is_none()
+            .then(|| provider.take_expired_snapshot_listing())
+            .flatten();
         drop(provider);
         if let Some(evicted) = evicted {
             release_completed_scan_view(evicted);
+        }
+        if let Some(expired) = expired {
+            release_off_async_worker(expired);
         }
         true
     }
@@ -56774,14 +56818,11 @@ impl CayenneTableProvider {
             |files| files.listing_epoch,
         );
         if collect_stats
-            && let Some(cached) = self.cached_snapshot_listing.load_full()
+            && let Some(cached) = self.answering_snapshot_listing()
             && cached.statistics_schema == request.file_statistics_schema
             && cached.snapshot_id == request.snapshot_id
             && cached.dir_generation == dir_generation
-            // An expired listing stays in the slot only as a statistics source:
-            // it answers no scan, whatever epoch the scan's capture sampled.
             && cached.listing_epoch == listing_epoch
-            && listing_epoch == self.listing_cache_epoch.load(Ordering::Acquire)
             && request.captured_files.is_none_or(|captured| {
                 Arc::ptr_eq(&captured.files, &cached.files)
                     || cached
@@ -79686,17 +79727,6 @@ mod tests {
         provider.test_listing.builds.load(Ordering::Relaxed)
     }
 
-    /// The cached snapshot listing, if it still answers scans: an expired one
-    /// stays in the slot only as the next listing's statistics source.
-    fn answering_listing(provider: &CayenneTableProvider) -> Option<Arc<CachedSnapshotListing>> {
-        provider
-            .cached_snapshot_listing
-            .load_full()
-            .filter(|cached| {
-                cached.listing_epoch == provider.listing_cache_epoch.load(Ordering::Acquire)
-            })
-    }
-
     fn shared_listing_requests(provider: &CayenneTableProvider) -> u64 {
         provider
             .test_listing
@@ -80046,7 +80076,7 @@ mod tests {
             shared_listing(&view).is_none(),
             "a failed listing must not be stored in the view"
         );
-        assert!(answering_listing(&provider).is_none());
+        assert!(provider.answering_snapshot_listing().is_none());
 
         assert_eq!(lookup_value(&provider, &ctx, 7).await, vec![71]);
         assert!(
@@ -80067,6 +80097,7 @@ mod tests {
     async fn listing_overtaken_by_an_invalidation_is_not_stored() {
         let (provider, ctx, _dir) = unlisted_shared_listing_table("shared_listing_overtaken").await;
         let builds = snapshot_listing_builds(&provider);
+        let built_in = provider.listing_cache_epoch.load(Ordering::Acquire);
 
         let invalidating = Arc::clone(&provider);
         *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
@@ -80084,7 +80115,13 @@ mod tests {
             shared_listing(&latest_scan_view(&provider)).is_none(),
             "a listing an invalidation overtook must not be stored in the view"
         );
-        assert!(answering_listing(&provider).is_none());
+        assert!(
+            provider
+                .cached_snapshot_listing
+                .load_full()
+                .is_none_or(|cached| cached.listing_epoch != built_in),
+            "a listing an invalidation overtook must not be stored in the slot"
+        );
     }
 
     /// A write that changes what a scan sees without changing the snapshot's files
@@ -80316,7 +80353,7 @@ mod tests {
             "refresh_listing_table must not bump current_dir_generation"
         );
         assert!(
-            answering_listing(&provider).is_none(),
+            provider.answering_snapshot_listing().is_none(),
             "listing refresh must expire the snapshot listing cache"
         );
         assert_eq!(
@@ -80391,6 +80428,7 @@ mod tests {
         // that LIST is in flight, as a refresh does to a listing that sampled the
         // epoch before it.
         provider.expire_cached_snapshot_listing();
+        let listed_in = provider.listing_cache_epoch.load(Ordering::Acquire);
 
         let extra = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -80447,7 +80485,10 @@ mod tests {
             "refresh_listing_table must not bump current_dir_generation"
         );
         assert!(
-            answering_listing(&provider).is_none(),
+            provider
+                .cached_snapshot_listing
+                .load_full()
+                .is_none_or(|cached| cached.listing_epoch != listed_in),
             "an overlapping LIST must not re-store the pre-refresh file set"
         );
         assert_eq!(
