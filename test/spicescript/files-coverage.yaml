@@ -32,6 +32,9 @@ spicepod:
     - from: 'file://${sources.lake.path}/u/'
       name: u
       params: { file_format: '${matrix.format}' }
+    - from: 'file://${sources.lake.path}/tagged/'
+      name: tagged
+      params: { file_format: '${matrix.format}' }
 
 defaults:
   expect: { oracle: ref }
@@ -92,6 +95,18 @@ steps:
           - { name: t_id, int: [1, 440] }
           - { name: label, choice: [red, blue, green] }
     mirror: ref
+  - generate:
+      lake:
+        table: tagged
+        rows: 100000
+        seed: 33
+        primary-key: id
+        format: '${matrix.format}'
+        files: 4
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: label, choice: [violet, red, blue, green, amber] }
+    mirror: ref
   - start: {}
   - corpus: corpus/queries-extended.sql
   - tlp: { table: t, seed: 2, queries: 200, depth: 3, aggregate: d, oracle: ref, avoid: [not] }
@@ -113,3 +128,13 @@ steps:
     expect: { rows: [['0']] }
   # The same rewrite over an anti join that keeps rows still counts them.
   - query: SELECT count(*), count(id) FROM t WHERE s NOT IN (SELECT s FROM t WHERE s IS NOT NULL AND id <= 5)
+  # Each arm of a UNION ALL tags its rows with its own constant, and the sort ranks
+  # by that tag first. The arms' partitions share one TopK threshold, so a sort key
+  # that loses the tag lets the arm holding every row discard the distinct labels
+  # that rank above them (apache/datafusion#26454). `tagged` is large enough that
+  # the arm reading it fills its TopK before the distinct labels are known.
+  - query: >-
+      SELECT label, priority FROM (
+        SELECT label, 1 AS priority FROM (SELECT DISTINCT label FROM tagged) AS labels
+        UNION ALL SELECT label, 2 AS priority FROM tagged
+      ) AS ranked ORDER BY priority, label LIMIT 8
