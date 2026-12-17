@@ -661,7 +661,11 @@ test('bot_pr_evidence.sh update fails the run when the entry cannot be kept', ()
 // another's entry stale. The snapshot workflows key the branch and name the
 // evidence on the same workload string.
 test('snapshot workflows key each branch, and its evidence, on one workload', () => {
-  const read = (name) => readFileSync(fileURLToPath(new URL(`../workflows/${name}`, import.meta.url)), 'utf8');
+  const filesRead = new Set();
+  const read = (name) => {
+    filesRead.add(name);
+    return readFileSync(fileURLToPath(new URL(`../workflows/${name}`, import.meta.url)), 'utf8');
+  };
   // The benchmark job runs in the called workflow; the caller's push-snapshots job pushes.
   const bench = read('testoperator_run_bench_aws.yml');
   const benchCaller = read('testoperator_run_bench.yml');
@@ -697,6 +701,9 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.match(benchPush, /^ {4}needs: run-bench\n {4}if: needs\.run-bench\.outputs\.snapshot_commit == 'true'$/m);
   const uploaded = /uses: actions\/upload-artifact@.*\n {8}with:\n {10}name: (\S+)\n {10}path: \$\{\{ runner\.temp \}\}\/snapshots\/(\S+)$/m.exec(bench);
   assert.ok(uploaded, 'the benchmark job uploads its snapshot bundle');
+  // A caller on another ref runs its own push-snapshots job against trunk's called
+  // workflow, so renaming either one in both files here still breaks that caller.
+  assert.deepEqual(uploaded.slice(1), ['benchmark-snapshots', 'snapshots.bundle'], 'the artifact and bundle keep the names callers on other refs read');
   assert.ok(benchPush.includes(`          name: ${uploaded[1]}\n          path: \${{ runner.temp }}/snapshots\n`), 'push-snapshots downloads the artifact the benchmark job uploads');
   assert.ok(benchPush.includes(`bundle="\${RUNNER_TEMP}/snapshots/${uploaded[2]}"`), 'push-snapshots reads the uploaded bundle');
   const schema = read('testoperator_run_schema_aws.yml');
@@ -754,6 +761,14 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
       assert.match(withBlock[1], new RegExp(`^ {6}${name}: \\$\\{\\{ (?:github\\.event\\.)?inputs\\.${name} \\}\\}$`, 'm'),
         `${callerName} forwards ${name}, part of ${calleeName}'s snapshot key`);
     }
+  }
+  // Both triggers of the workflow that runs this test list every file read above, so
+  // a change to one half of a caller and its called workflow cannot skip the test.
+  const pathLists = [...read('attestation_script_test.yml').matchAll(/^ {4}paths:\n((?: {6}- .*\n)+)/gm)].map((match) => match[1]);
+  assert.equal(pathLists.length, 2, 'attestation_script_test.yml filters pull_request and push by path');
+  for (const list of pathLists) {
+    const missing = [...filesRead].filter((name) => !list.includes(`- '.github/workflows/${name}'\n`));
+    assert.deepEqual(missing, [], 'attestation_script_test.yml runs on a change to every workflow this test reads');
   }
 });
 
