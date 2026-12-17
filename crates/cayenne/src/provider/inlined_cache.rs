@@ -22,6 +22,7 @@ limitations under the License.
 use crate::metadata::InlinedData;
 use arrow::record_batch::RecordBatch;
 use arrow_tools::batch_bytes::RetainedBytes;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_common::Statistics;
 use std::sync::Arc;
 
@@ -56,6 +57,42 @@ pub(crate) struct InlinedViewEntry {
     pub(crate) batches: Vec<RecordBatch>,
     /// Conservative min/max over the decoded IPC batches (pre-tombstone filter).
     pub(crate) statistics: Arc<Statistics>,
+    /// The entry's charge in the query memory pool: its decoded `batches` and
+    /// the stored payload `envelope` keeps ([`DecodedInlinedEntry::bytes`]).
+    /// It lives as long as the entry does, so every view, extension, flush
+    /// capture and scan that shares the entry keeps its bytes counted, and
+    /// the last one to drop it returns them.
+    pub(crate) _memory: Arc<MemoryReservation>,
+}
+
+/// An inline entry decoded and filtered, before the query memory pool counts
+/// it: [`Self::charged`] makes it an [`InlinedViewEntry`] once its
+/// [`Self::bytes`] are reserved.
+pub(crate) struct DecodedInlinedEntry {
+    /// See [`InlinedViewEntry::envelope`].
+    pub(crate) envelope: Arc<InlinedData>,
+    /// See [`InlinedViewEntry::batches`].
+    pub(crate) batches: Vec<RecordBatch>,
+    /// See [`InlinedViewEntry::statistics`].
+    pub(crate) statistics: Arc<Statistics>,
+}
+
+impl DecodedInlinedEntry {
+    /// The memory the entry holds: its decoded batches, and the stored payload
+    /// its envelope keeps.
+    pub(crate) fn bytes(&self) -> usize {
+        resident_bytes(&self.batches).saturating_add(self.envelope.data_ipc.len())
+    }
+
+    /// The view entry, holding `memory` as its charge.
+    pub(crate) fn charged(self, memory: MemoryReservation) -> InlinedViewEntry {
+        InlinedViewEntry {
+            envelope: self.envelope,
+            batches: self.batches,
+            statistics: self.statistics,
+            _memory: Arc::new(memory),
+        }
+    }
 }
 
 /// Cached result of [`CayenneTableProvider::read_inlined_batches`] and

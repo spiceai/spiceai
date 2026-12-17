@@ -74,35 +74,63 @@ fn config(inline_flush_max_bytes: i64) -> VortexConfig {
     }
 }
 
-/// A greedy pool that records the largest reservation an inline flush held.
-#[derive(Debug)]
-struct FlushPeakPool {
-    inner: GreedyMemoryPool,
-    flush_peak: AtomicUsize,
+/// What one kind of inline reservation holds in a pool, now and at most.
+#[derive(Debug, Default)]
+struct Held {
+    now: AtomicUsize,
+    peak: AtomicUsize,
 }
 
-impl FlushPeakPool {
-    fn record(&self, reservation: &MemoryReservation, additional: usize) {
-        if reservation
-            .consumer()
-            .name()
-            .starts_with("cayenne_inline_flush:")
-        {
-            self.flush_peak
-                .fetch_max(reservation.size() + additional, Ordering::Relaxed);
+impl Held {
+    fn grow(&self, bytes: usize) {
+        let now = self.now.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    fn shrink(&self, bytes: usize) {
+        self.now.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn now(&self) -> usize {
+        self.now.load(Ordering::Relaxed)
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
+/// A greedy pool that records what inline flushes and inline views hold in
+/// it, by the consumer each reserves under.
+#[derive(Debug)]
+struct InlinePool {
+    inner: GreedyMemoryPool,
+    flush: Held,
+    view: Held,
+}
+
+impl InlinePool {
+    fn held(&self, reservation: &MemoryReservation) -> Option<&Held> {
+        let name = reservation.consumer().name();
+        if name.starts_with("cayenne_inline_flush:") {
+            Some(&self.flush)
+        } else if name.starts_with("cayenne_inline_cache:") {
+            Some(&self.view)
+        } else {
+            None
         }
     }
 }
 
-impl std::fmt::Display for FlushPeakPool {
+impl std::fmt::Display for InlinePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FlushPeakPool({})", self.inner)
+        write!(f, "InlinePool({})", self.inner)
     }
 }
 
-impl MemoryPool for FlushPeakPool {
+impl MemoryPool for InlinePool {
     fn name(&self) -> &'static str {
-        "FlushPeakPool"
+        "InlinePool"
     }
 
     fn register(&self, consumer: &MemoryConsumer) {
@@ -115,16 +143,23 @@ impl MemoryPool for FlushPeakPool {
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
         self.inner.grow(reservation, additional);
-        self.record(reservation, additional);
+        if let Some(held) = self.held(reservation) {
+            held.grow(additional);
+        }
     }
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.inner.shrink(reservation, shrink);
+        if let Some(held) = self.held(reservation) {
+            held.shrink(shrink);
+        }
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
         self.inner.try_grow(reservation, additional)?;
-        self.record(reservation, additional);
+        if let Some(held) = self.held(reservation) {
+            held.grow(additional);
+        }
         Ok(())
     }
 
@@ -214,20 +249,7 @@ async fn an_object_native_inline_backlog_over_the_memory_pool_drains_in_counted_
 /// Writes the backlog through a table with an unbounded pool and inline caps,
 /// and returns that table, its id and its inline stats.
 async fn write_backlog(location: &Location) -> (CayenneTableProvider, String, InlinedDataStats) {
-    let ctx = SessionContext::new();
-    let provider = location
-        .builder(ctx.runtime_env())
-        .create(CreateTableOptions {
-            table_name: NAME.to_string(),
-            schema: schema(),
-            primary_key: vec![],
-            on_conflict: None,
-            base_path: location.base_path.clone(),
-            partition_column: None,
-            vortex_config: config(i64::MAX),
-        })
-        .await
-        .expect("table created");
+    let provider = create_table(location, SessionContext::new().runtime_env(), i64::MAX).await;
     for entry in 0..ENTRIES {
         insert_batch(&provider, entry_batch(entry)).await;
     }
@@ -252,12 +274,55 @@ async fn write_backlog(location: &Location) -> (CayenneTableProvider, String, In
     (provider, table_id, backlog)
 }
 
-/// A runtime whose memory pool is [`POOL_BYTES`], with the pool that records
-/// the largest inline flush reservation.
-fn small_pool() -> (Arc<FlushPeakPool>, Arc<RuntimeEnv>) {
-    let pool = Arc::new(FlushPeakPool {
-        inner: GreedyMemoryPool::new(POOL_BYTES),
-        flush_peak: AtomicUsize::new(0),
+/// The table, created in `location` with `runtime_env` and the inline flush
+/// cap `inline_flush_max_bytes`.
+async fn create_table(
+    location: &Location,
+    runtime_env: Arc<RuntimeEnv>,
+    inline_flush_max_bytes: i64,
+) -> CayenneTableProvider {
+    location
+        .builder(runtime_env)
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: schema(),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: location.base_path.clone(),
+            partition_column: None,
+            vortex_config: config(inline_flush_max_bytes),
+        })
+        .await
+        .expect("table created")
+}
+
+/// The bytes the cached inline view holds: each entry's decoded rows and the
+/// stored payload it keeps.
+async fn view_bytes(provider: &CayenneTableProvider) -> usize {
+    provider
+        .cached_inlined_view()
+        .await
+        .expect("the inline view")
+        .iter()
+        .map(|entry| {
+            crate::provider::inlined_cache::resident_bytes(&entry.batches)
+                + entry.envelope.data_ipc.len()
+        })
+        .sum()
+}
+
+/// A runtime whose memory pool is [`POOL_BYTES`].
+fn small_pool() -> (Arc<InlinePool>, Arc<RuntimeEnv>) {
+    pool_of(POOL_BYTES)
+}
+
+/// A runtime whose memory pool is `bytes`, with the pool that records what
+/// inline flushes and views hold in it.
+fn pool_of(bytes: usize) -> (Arc<InlinePool>, Arc<RuntimeEnv>) {
+    let pool = Arc::new(InlinePool {
+        inner: GreedyMemoryPool::new(bytes),
+        flush: Held::default(),
+        view: Held::default(),
     });
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
@@ -294,7 +359,7 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         0,
         "the open never decoded the whole corpus into the inline view"
     );
-    let flush_peak = pool.flush_peak.load(Ordering::Relaxed);
+    let flush_peak = pool.flush.peak();
     assert!(
         flush_peak > 0 && flush_peak <= POOL_BYTES,
         "each flush held at most the pool, counted in it: peak {flush_peak} bytes"
@@ -350,7 +415,7 @@ async fn checkpoint_flushes_the_whole_backlog(location: Location) {
         backlog.record_count,
         "the checkpoint reports every row it flushed"
     );
-    let flush_peak = pool.flush_peak.load(Ordering::Relaxed);
+    let flush_peak = pool.flush.peak();
     assert!(
         flush_peak > 0 && flush_peak <= POOL_BYTES,
         "each flush held at most the pool, counted in it: peak {flush_peak} bytes"
@@ -381,4 +446,409 @@ fn a_page_of_inline_entries_ends_at_the_end_of_a_write() {
         "the whole range"
     );
     assert_eq!(inlined_page_end([], 15), None);
+}
+
+/// A provider that serves the table without draining it at open, as a replica
+/// does, or as a writer does when its drain fails.
+async fn open_without_drain(
+    location: &Location,
+    runtime_env: Arc<RuntimeEnv>,
+    inline_flush_max_bytes: i64,
+) -> CayenneTableProvider {
+    let context = CayenneContext::new(
+        &config(inline_flush_max_bytes),
+        Arc::clone(&runtime_env),
+        NAME,
+    );
+    location
+        .builder(runtime_env)
+        .with_context(context)
+        .open(NAME)
+        .await
+        .expect("the table opens over its inline backlog")
+}
+
+async fn try_scan_ids(provider: &CayenneTableProvider) -> DataFusionResult<Vec<RecordBatch>> {
+    let ctx = SessionContext::new();
+    let plan = provider
+        .scan(&ctx.state(), Some(&vec![0]), &[], None)
+        .await?;
+    datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_of_an_undrained_inline_backlog_over_the_memory_pool_fails_naming_the_dataset() {
+    scan_of_backlog_over_pool_fails(Location::sqlite().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_native_scan_of_an_undrained_inline_backlog_over_the_memory_pool_fails_naming_the_dataset()
+ {
+    scan_of_backlog_over_pool_fails(Location::object_native().await).await;
+}
+
+/// Regression test for #17599 on the paths that do not drain: the scan reads
+/// the inline view only into memory the pool grants, and fails, naming the
+/// dataset and its backlog, when the backlog does not fit, instead of
+/// decoding it whole outside the pool.
+async fn scan_of_backlog_over_pool_fails(location: Location) {
+    let (_writer, table_id, backlog) = write_backlog(&location).await;
+    let (pool, runtime_env) = small_pool();
+    let reopened = open_without_drain(&location, runtime_env, FLUSH_MAX_BYTES).await;
+
+    let error = try_scan_ids(&reopened)
+        .await
+        .expect_err("the backlog's view does not fit in the pool");
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error.find_root(),
+            datafusion_common::DataFusionError::ResourcesExhausted(_)
+        ) && message.contains(&format!(
+            "Failed to read dataset '{NAME}' (cayenne): its write buffer holds {} recently written rows",
+            backlog.record_count
+        )),
+        "the scan fails as out of query memory, naming the dataset and its backlog: {message}"
+    );
+    assert_eq!(
+        (reopened.inline_cache_resident_bytes(), pool.reserved()),
+        (0, 0),
+        "the failed read caches nothing and returns what it reserved"
+    );
+    let left = location
+        .catalog
+        .get_inlined_data_stats(&table_id)
+        .await
+        .expect("inline stats");
+    assert_eq!(
+        (left.record_count, left.entry_count),
+        (backlog.record_count, backlog.entry_count),
+        "the failed read leaves the backlog inline for the writer to flush"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undrained_inline_backlog_that_fits_the_pool_is_read_into_memory_the_pool_counts() {
+    backlog_that_fits_is_counted(Location::sqlite().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_native_undrained_inline_backlog_that_fits_the_pool_is_read_into_memory_the_pool_counts()
+ {
+    backlog_that_fits_is_counted(Location::object_native().await).await;
+}
+
+/// With room in the pool, the backlog's view is built, every row is served
+/// once, and the view holds its reservation while it is cached.
+async fn backlog_that_fits_is_counted(location: Location) {
+    let (_writer, _table_id, backlog) = write_backlog(&location).await;
+    let (pool, runtime_env) = pool_of(256 * 1024 * 1024);
+    let reopened = open_without_drain(&location, runtime_env, FLUSH_MAX_BYTES).await;
+
+    assert_eq!(
+        scan_sorted_ids(&reopened).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once"
+    );
+    let held = view_bytes(&reopened).await;
+    let stored = usize::try_from(backlog.ipc_bytes).expect("fits usize");
+    assert!(
+        held > stored,
+        "premise: the view holds decoded rows beside the {stored} stored bytes: {held} bytes"
+    );
+    assert_eq!(
+        pool.view.now(),
+        held,
+        "the pool counts every byte the cached view holds"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_tier_within_its_flush_caps_is_read_as_before_whatever_the_pool() {
+    let location = Location::sqlite().await;
+    let (_writer, _table_id, _backlog) = write_backlog(&location).await;
+    let (pool, runtime_env) = small_pool();
+    // Caps the tier is within: what a running table holds between flushes.
+    let reopened = open_without_drain(&location, runtime_env, i64::MAX).await;
+
+    assert_eq!(
+        scan_sorted_ids(&reopened).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once"
+    );
+    let held = view_bytes(&reopened).await;
+    assert!(
+        held > POOL_BYTES,
+        "premise: the view holds more than the pool: {held} bytes"
+    );
+    assert_eq!(
+        pool.view.now(),
+        held,
+        "a view within its caps is read whatever the pool holds, and the pool counts it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_counts_an_inline_view_as_appends_extend_it() {
+    let location = Location::sqlite().await;
+    let (pool, runtime_env) = pool_of(1024 * 1024 * 1024);
+    let provider = create_table(&location, runtime_env, i64::MAX).await;
+    for entry in 0..ENTRIES / 2 {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    let read = view_bytes(&provider).await;
+    assert!(read > 0, "premise: the read built a view");
+    assert_eq!(
+        pool.view.now(),
+        read,
+        "the pool counts the view a read built"
+    );
+    for entry in ENTRIES / 2..ENTRIES {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once"
+    );
+    let extended = view_bytes(&provider).await;
+    assert!(
+        extended > read,
+        "premise: the appends extended the view: {read} -> {extended} bytes"
+    );
+    assert_eq!(
+        pool.view.now(),
+        extended,
+        "the pool counts the rows the appends added to the view"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_rows_a_planned_scan_holds_stay_counted_after_a_flush_replaces_them() {
+    let location = Location::sqlite().await;
+    let (pool, runtime_env) = pool_of(1024 * 1024 * 1024);
+    let provider = create_table(&location, runtime_env, i64::MAX).await;
+    for entry in 0..ENTRIES / 4 {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    let ctx = SessionContext::new();
+    // Planned, not run: the plan holds the inline rows it will read.
+    let reader = provider
+        .scan(&ctx.state(), Some(&vec![0]), &[], None)
+        .await
+        .expect("the scan is planned");
+    let held = view_bytes(&provider).await;
+    assert!(held > 0, "premise: the scan holds rows");
+
+    provider
+        .checkpoint_inlined_data()
+        .await
+        .expect("the flush moves every row into a file");
+    assert!(
+        provider
+            .cached_inlined_view()
+            .await
+            .expect("the inline view")
+            .is_empty(),
+        "premise: the flush emptied the cached view"
+    );
+    // A scan after the flush replaces the table's cached scan input, so only
+    // the planned scan holds the flushed rows now.
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..ENTRIES / 4 * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once, from the flushed file"
+    );
+    assert_eq!(
+        pool.view.now(),
+        held,
+        "the rows a planned scan still holds stay counted"
+    );
+    let rows = datafusion::physical_plan::collect(Arc::clone(&reader), ctx.task_ctx())
+        .await
+        .expect("the planned scan runs")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum::<usize>();
+    assert_eq!(
+        rows,
+        usize::try_from(ENTRIES / 4 * ROWS_PER_ENTRY).expect("fits usize"),
+        "the planned scan reads the rows it holds"
+    );
+    drop(reader);
+    assert_eq!(pool.view.now(), 0, "the last holder returns them");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_flushes_stopped_reads_its_inline_view_only_into_memory_the_pool_grants() {
+    let location = Location::sqlite().await;
+    let (pool, runtime_env) = small_pool();
+    let provider = create_table(&location, runtime_env, FLUSH_MAX_BYTES).await;
+    // A read before the appends caches the view they extend, so the read
+    // after them extends it with what they added rather than rebuilding it.
+    assert!(
+        try_scan_ids(&provider)
+            .await
+            .expect("the empty table reads")
+            .iter()
+            .all(|batch| batch.num_rows() == 0),
+        "premise: the table starts empty"
+    );
+    // The first flush stops while it encodes its file, before it changes the
+    // inline tier, so no flush moves the appends that follow: a writer whose
+    // flushes stopped.
+    let hold = provider.hold_inline_flush_encode().await;
+    for entry in 0..ENTRIES {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    let backlog = location
+        .catalog
+        .get_inlined_data_stats(provider.table_id())
+        .await
+        .expect("inline stats");
+    assert!(
+        backlog.ipc_bytes > 4 * FLUSH_MAX_BYTES
+            && backlog.ipc_bytes > i64::try_from(POOL_BYTES).expect("fits i64"),
+        "premise: the appends left more than four flush caps and the pool inline: {} bytes",
+        backlog.ipc_bytes
+    );
+
+    let error = try_scan_ids(&provider)
+        .await
+        .expect_err("the view of the appends does not fit in the pool");
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error.find_root(),
+            datafusion_common::DataFusionError::ResourcesExhausted(_)
+        ) && message.contains(&format!("Failed to read dataset '{NAME}' (cayenne)")),
+        "the scan fails as out of query memory, naming the dataset: {message}"
+    );
+    assert!(
+        pool.view.peak() <= POOL_BYTES,
+        "the view never held more than the pool: peak {} bytes",
+        pool.view.peak()
+    );
+
+    // Once flushes run again, they move the appends into files and the table
+    // serves every row.
+    drop(hold);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Ok(batches) = try_scan_ids(&provider).await {
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(
+                ids,
+                (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+                "every row once"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the flushes did not bring the inline tier back within the pool"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Regression test for #17599 on entries that compress: the read reserves
+/// what a page decodes into, read from each entry's header, before it decodes
+/// it, so a backlog whose stored payload fits but whose rows do not is refused
+/// after decoding at most what the pool holds, not all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_of_an_inline_backlog_that_compresses_reserves_its_rows_before_it_decodes_them() {
+    let location = Location::object_native().await;
+    let (_writer, _table_id, backlog) = write_backlog(&location).await;
+    let entry_bytes = usize::try_from(arrow_tools::batch_bytes::RetainedBytes::of(&[entry_batch(
+        0,
+    )]))
+    .expect("fits usize");
+    let stored = usize::try_from(backlog.ipc_bytes).expect("fits usize");
+    // Room for the stored payload and the rows of four entries.
+    let fitting_entries = 4;
+    let pool_bytes = stored + fitting_entries * entry_bytes;
+    let (pool, runtime_env) = pool_of(pool_bytes);
+    assert!(
+        backlog.ipc_bytes > 4 * FLUSH_MAX_BYTES
+            && stored * 4 < usize::try_from(ENTRIES).expect("fits usize") * entry_bytes,
+        "premise: the backlog is past four flush caps and decodes into over four times \
+         its {stored} stored bytes"
+    );
+    let reopened = open_without_drain(&location, runtime_env, FLUSH_MAX_BYTES).await;
+
+    let error = try_scan_ids(&reopened)
+        .await
+        .expect_err("the backlog's rows do not fit in the pool");
+    assert!(
+        matches!(
+            error.find_root(),
+            datafusion_common::DataFusionError::ResourcesExhausted(_)
+        ),
+        "the scan fails as out of query memory: {error}"
+    );
+    let decoded = reopened.inline_entries_decoded();
+    assert!(
+        decoded <= u64::try_from(fitting_entries).expect("fits u64"),
+        "the read decoded at most what the pool holds before it was refused, not the \
+         backlog's {ENTRIES} entries: {decoded} decoded"
+    );
+    assert_eq!(
+        (pool.view.now(), pool.view.peak() <= pool_bytes),
+        (0, true),
+        "the refused read returns what it reserved, and never held more than the pool"
+    );
+}
+
+/// A read the pool grants some pages of and then refuses: the pages it
+/// decoded join the view charged, the refusal returns every charge, and the
+/// pool never holds more than its size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_the_pool_refuses_part_way_returns_what_it_decoded() {
+    let location = Location::sqlite().await;
+    let (_writer, _table_id, backlog) = write_backlog(&location).await;
+    let stored = usize::try_from(backlog.ipc_bytes).expect("fits usize");
+    // The stored payload, and room to decode about half the backlog's rows.
+    let pool_bytes = stored + 12 * 1024 * 1024;
+    let (pool, runtime_env) = pool_of(pool_bytes);
+    let reopened = open_without_drain(&location, runtime_env, FLUSH_MAX_BYTES).await;
+
+    let error = try_scan_ids(&reopened)
+        .await
+        .expect_err("the backlog's rows do not fit in the pool");
+    assert!(
+        matches!(
+            error.find_root(),
+            datafusion_common::DataFusionError::ResourcesExhausted(_)
+        ),
+        "the scan fails as out of query memory: {error}"
+    );
+    let decoded = reopened.inline_entries_decoded();
+    assert!(
+        decoded > 0 && decoded < u64::try_from(ENTRIES).expect("fits u64"),
+        "premise: the pool granted some of the backlog's pages and refused the rest: \
+         {decoded} of {ENTRIES} entries decoded"
+    );
+    assert!(
+        pool.view.peak() > stored && pool.view.peak() <= pool_bytes,
+        "the decoded pages were charged, within the pool: peak {} of {pool_bytes} bytes",
+        pool.view.peak()
+    );
+    assert_eq!(
+        (pool.view.now(), reopened.inline_cache_resident_bytes()),
+        (0, 0),
+        "the refused read returns every charge and caches nothing"
+    );
 }
