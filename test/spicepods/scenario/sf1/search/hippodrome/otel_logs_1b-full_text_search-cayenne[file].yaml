@@ -12,7 +12,7 @@ name: hippodrome-otel_logs_1b-cayenne[file]-fts
 # Compare with `otel_logs_1b-cayenne[file].yaml`, which has no index.
 #
 # Data: the first 997,785,600 rows of searchbench's `otel_logs` corpus, at
-# `s3://benchmarks/searchbench/otel_logs_1b/part_000.parquet` in the store that the
+# `s3://artifacts/searchbench/otel_logs_1b/part_000.parquet` in the store that the
 # `S3_*` secrets name (locally, `testoperator object-store`).
 # It is all of `s3://public-pme/text_bench/part_000.parquet` (about 41 GB).
 runtime:
@@ -21,7 +21,7 @@ runtime:
       enabled: false
 
 datasets:
-  - from: s3://benchmarks/searchbench/otel_logs_1b/part_000.parquet
+  - from: s3://artifacts/searchbench/otel_logs_1b/part_000.parquet
     name: otel_logs_raw
     params:
       file_format: parquet

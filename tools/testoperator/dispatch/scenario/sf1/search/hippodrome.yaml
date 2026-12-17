@@ -1,7 +1,7 @@
 # Log search latency: the 57 Hippodrome queries of searchbench, run with `testoperator run bench`
 # and the scenario query file `search/hippodrome.yaml`. Each size has a Cayenne arm with no
 # full-text index and one with it. The data is read from
-# `s3://benchmarks/searchbench/otel_logs_<size>/`, which `.github/workflows/searchbench_seed_data.yml`
+# `s3://artifacts/searchbench/otel_logs_<size>/`, which `.github/workflows/searchbench_seed_data.yml`
 # writes. Add a size here after its explain snapshots are committed.
 tests:
   bench:

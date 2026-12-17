@@ -5,13 +5,13 @@
 searchbench (https://github.com/quickwit-oss/searchbench) keeps its corpus in a public S3 bucket.
 `part_000.parquet` is about 41 GB, so this reads only the row groups it needs. The spicepods in
 test/spicepods/scenario/sf1/search/hippodrome/ read each slice from
-`s3://benchmarks/searchbench/otel_logs_<size>/part_000.parquet`. Locally, start that store with
-`testoperator object-store --env-file s3.env` and upload the slice, for example:
+`s3://artifacts/searchbench/otel_logs_<size>/part_000.parquet`. Locally, start that store with
+`testoperator object-store --bucket artifacts --env-file s3.env` and upload the slice, for example:
 
     scripts/searchbench_slice_otel_logs.py --rows 1000000 --out otel_logs_1m.parquet
     source s3.env
     AWS_ACCESS_KEY_ID=$S3_KEY AWS_SECRET_ACCESS_KEY=$S3_SECRET aws --endpoint-url $S3_ENDPOINT \
-        s3 cp otel_logs_1m.parquet s3://benchmarks/searchbench/otel_logs_1m/part_000.parquet
+        s3 cp otel_logs_1m.parquet s3://artifacts/searchbench/otel_logs_1m/part_000.parquet
 
 The 1B size is all of `part_000.parquet`; copy it to the bucket as it is.
 """

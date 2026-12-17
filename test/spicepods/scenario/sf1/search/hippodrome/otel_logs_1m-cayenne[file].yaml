@@ -14,7 +14,7 @@ name: hippodrome-otel_logs_1m-cayenne[file]-no_fts
 # `otel_logs_1m-full_text_search-cayenne[file].yaml`, which answers `text_match` from the index.
 #
 # Data: the first 1,000,000 rows of searchbench's `otel_logs` corpus, at
-# `s3://benchmarks/searchbench/otel_logs_1m/part_000.parquet` in the store that the
+# `s3://artifacts/searchbench/otel_logs_1m/part_000.parquet` in the store that the
 # `S3_*` secrets name (locally, `testoperator object-store`).
 # `scripts/searchbench_slice_otel_logs.py --rows 1000000` writes it.
 runtime:
@@ -23,7 +23,7 @@ runtime:
       enabled: false
 
 datasets:
-  - from: s3://benchmarks/searchbench/otel_logs_1m/part_000.parquet
+  - from: s3://artifacts/searchbench/otel_logs_1m/part_000.parquet
     name: otel_logs_raw
     params:
       file_format: parquet

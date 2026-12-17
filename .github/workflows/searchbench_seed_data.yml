@@ -1,9 +1,12 @@
 name: Seed searchbench otel_logs data
 
 # Copies the `otel_logs` corpus of searchbench (https://github.com/quickwit-oss/searchbench) into
-# the CI object store, at `benchmarks/searchbench/otel_logs_<size>/part_000.parquet`, where the
+# the CI object store, at `artifacts/searchbench/otel_logs_<size>/part_000.parquet`, where the
 # Hippodrome spicepods in test/spicepods/scenario/sf1/search/hippodrome/ read it. The 1m, 10m and
 # 100m sizes are the first rows of the public `part_000.parquet`; 1b is all of that file.
+#
+# The data is in the `artifacts` bucket because the CI object store grants this repository write
+# access there, but not under `benchmarks/searchbench`.
 #
 # Run it once per size, and again only to replace a size. Existing objects are kept unless
 # `overwrite` is set.
@@ -91,7 +94,7 @@ jobs:
           done
 
           for size in "${requested[@]}"; do
-            target="spice-minio/benchmarks/searchbench/otel_logs_${size}/part_000.parquet"
+            target="spice-minio/artifacts/searchbench/otel_logs_${size}/part_000.parquet"
             if [[ "$OVERWRITE" != true ]] && mc stat "$target" >/dev/null 2>&1; then
               echo "::notice::$target exists ($(object_size "$target") bytes); kept. Set overwrite to replace it."
               continue
