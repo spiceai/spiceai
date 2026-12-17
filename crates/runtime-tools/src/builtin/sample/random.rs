@@ -20,12 +20,9 @@ use std::{
 };
 
 use super::SampleFrom;
-use crate::utils::{MAX_TOOL_RESULT_BYTES, result_too_large, rows_memory_size};
-use arrow::{
-    array::{ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array},
-    compute::{concat_batches, take_record_batch},
-};
-use arrow_schema::{ArrowError, DataType, SchemaRef};
+use crate::utils::{MAX_TOOL_RESULT_BYTES, copy_row, result_too_large, rows_memory_size};
+use arrow::{array::RecordBatch, compute::concat_batches};
+use arrow_schema::{ArrowError, SchemaRef};
 use datafusion::common::TableReference;
 use futures::StreamExt;
 use runtime_query_engine::query_engine::{QueryEngine, QueryRequest};
@@ -101,10 +98,7 @@ impl Reservoir {
                 }
                 Some(j)
             };
-            let index = UInt32Array::from(vec![u32::try_from(row).map_err(|_| {
-                ArrowError::ComputeError("batch has more than u32::MAX rows".to_string())
-            })?]);
-            let copied = compact_views(take_record_batch(batch, &index)?);
+            let copied = copy_row(batch, row)?;
             let size = rows_memory_size(&copied);
             match slot {
                 None => self.rows.push((copied, size)),
@@ -133,35 +127,6 @@ impl Reservoir {
         }
         concat_batches(schema, self.rows.iter().map(|(row, _)| row))
     }
-}
-
-/// `batch` with the values of its string and binary view columns moved into buffers of their
-/// own. A view column otherwise keeps every buffer of the batch it was read in, however few of
-/// its values are used.
-fn compact_views(batch: RecordBatch) -> RecordBatch {
-    let schema = batch.schema();
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| match column.data_type() {
-            DataType::Utf8View => column
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .map_or_else(
-                    || Arc::clone(column),
-                    |array| Arc::new(array.gc()) as ArrayRef,
-                ),
-            DataType::BinaryView => column
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .map_or_else(
-                    || Arc::clone(column),
-                    |array| Arc::new(array.gc()) as ArrayRef,
-                ),
-            _ => Arc::clone(column),
-        })
-        .collect();
-    RecordBatch::try_new(schema, columns).unwrap_or(batch)
 }
 
 impl SampleFrom for RandomSampleParams {

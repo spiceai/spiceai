@@ -21,6 +21,7 @@ use datafusion::common::TableReference;
 use datafusion::common::{ParamValues, ScalarValue, metadata::ScalarAndMetadata};
 use itertools::Itertools;
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::{
     fmt::{Display, Formatter},
     sync::Arc,
@@ -37,7 +38,9 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use super::SampleFrom;
-use crate::utils::{MAX_TOOL_RESULT_BYTES, collect_batches_bounded};
+use crate::utils::{
+    MAX_TOOL_RESULT_BYTES, collect_batches_bounded, copy_row, result_too_large, rows_memory_size,
+};
 
 // Max columns for parallel distinct sampling per tool call
 const MAX_CONCURRENT_COLUMNS_SCANS: usize = 5;
@@ -165,10 +168,13 @@ impl DistinctColumnsParams {
         };
         let stream = df.execute_query(request).await?;
         let batches = collect_batches_bounded(stream, MAX_TOOL_RESULT_BYTES).await?;
-        Ok(batches
-            .into_iter()
+        // The row is copied out, so it holds its own memory and not the buffers it was read in.
+        batches
+            .iter()
             .find(|batch| batch.num_rows() > 0)
-            .map(|batch| batch.slice(0, 1)))
+            .map(|batch| copy_row(batch, 0))
+            .transpose()
+            .boxed()
     }
 }
 
@@ -192,29 +198,34 @@ fn round_robin(values: &[ArrayRef], n: usize) -> Vec<(usize, usize)> {
 
 /// Collects distinct whole rows, up to a limit. Rows are compared by every column, so a row
 /// that surfaces values of two columns is returned once.
+///
+/// Each kept row is a copy that holds only its own memory, and that memory, with the keys used
+/// to tell rows apart, is counted against [`MAX_TOOL_RESULT_BYTES`] across all the rows kept,
+/// as a read of the same rows into a result would be.
 struct DistinctRows {
     limit: usize,
-    // `None` when the schema has a type rows cannot be encoded for; rows are then kept as given.
+    // Set from the first batch. `None` when the schema has a type rows cannot be encoded for;
+    // rows are then kept as given.
     converter: Option<RowConverter>,
-    seen: HashSet<Box<[u8]>>,
+    converter_ready: bool,
+    // Two keyed hashes of each row's encoding, in place of the encoding, which is as large as
+    // the row: a collision needs both to match, one chance in 2^128.
+    hashers: (RandomState, RandomState),
+    seen: HashSet<(u64, u64)>,
     rows: Vec<RecordBatch>,
+    retained: usize,
 }
 
 impl DistinctRows {
-    fn new(schema: &Schema, limit: usize) -> Self {
-        let converter = RowConverter::new(
-            schema
-                .fields()
-                .iter()
-                .map(|f| SortField::new(f.data_type().clone()))
-                .collect(),
-        )
-        .ok();
+    fn new(limit: usize) -> Self {
         Self {
             limit,
-            converter,
+            converter: None,
+            converter_ready: false,
+            hashers: (RandomState::new(), RandomState::new()),
             seen: HashSet::new(),
-            rows: Vec::with_capacity(limit),
+            rows: Vec::with_capacity(limit.min(1024)),
+            retained: 0,
         }
     }
 
@@ -222,21 +233,53 @@ impl DistinctRows {
         self.rows.len() >= self.limit
     }
 
-    /// Adds each row of `batch` not already collected, until the limit.
-    fn extend(&mut self, batch: &RecordBatch) {
+    /// Adds each row of `batch` not already collected, until the limit. Fails once the rows
+    /// kept hold more than [`MAX_TOOL_RESULT_BYTES`].
+    fn extend(
+        &mut self,
+        batch: &RecordBatch,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self.converter_ready {
+            self.converter_ready = true;
+            self.converter = RowConverter::new(
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| SortField::new(f.data_type().clone()))
+                    .collect(),
+            )
+            .ok();
+        }
         for row in 0..batch.num_rows() {
             if self.is_full() {
-                return;
+                return Ok(());
             }
-            let row = batch.slice(row, 1);
+            let mut key_bytes = 0;
             if let Some(converter) = &self.converter
-                && let Ok(encoded) = converter.convert_columns(row.columns())
-                && !self.seen.insert(encoded.row(0).as_ref().into())
+                && let Ok(encoded) = converter.convert_columns(batch.slice(row, 1).columns())
             {
-                continue;
+                let encoded = encoded.row(0);
+                let key = (
+                    self.hashers.0.hash_one(encoded.as_ref()),
+                    self.hashers.1.hash_one(encoded.as_ref()),
+                );
+                key_bytes = size_of::<(u64, u64)>();
+                if !self.seen.insert(key) {
+                    continue;
+                }
             }
-            self.rows.push(row);
+            let copied = copy_row(batch, row)?;
+            self.retained += rows_memory_size(&copied) + key_bytes;
+            if self.retained > MAX_TOOL_RESULT_BYTES {
+                return Err(result_too_large(
+                    MAX_TOOL_RESULT_BYTES,
+                    "Request fewer rows.",
+                ));
+            }
+            self.rows.push(copied);
         }
+        Ok(())
     }
 }
 
@@ -272,19 +315,14 @@ impl SampleFrom for DistinctColumnsParams {
         let current_span = Span::current();
 
         async {
-            // Rows to fill the sample with once the distinct values are surfaced: twice `n`, as
-            // up to `n` of them can be rows a value lookup already returned. Their schema is
-            // the one every query below returns, as they all select `projection`.
-            let filler_limit = n.saturating_mul(2);
-            let filler_stream = df
-                .execute_query(QueryRequest::new(format!(
-                    "SELECT {projection} FROM {tbl_quoted} LIMIT {filler_limit}"
-                )))
-                .await?;
-            let output_schema = filler_stream.schema();
-            let filler = collect_batches_bounded(filler_stream, MAX_TOOL_RESULT_BYTES).await?;
             if n == 0 {
-                return Ok(RecordBatch::new_empty(output_schema));
+                // No rows are wanted; the query is only run for the schema of its result.
+                let stream = df
+                    .execute_query(QueryRequest::new(format!(
+                        "SELECT {projection} FROM {tbl_quoted} LIMIT 0"
+                    )))
+                    .await?;
+                return Ok(RecordBatch::new_empty(stream.schema()));
             }
 
             let column_max_bytes = MAX_TOOL_RESULT_BYTES / distinct_fields.len().max(1);
@@ -305,10 +343,11 @@ impl SampleFrom for DistinctColumnsParams {
                 .await?;
 
             // One lookup per distinct value, in the order to surface them. Several can return the
-            // same row, so they are run a few at a time, until `n` rows are collected or the
-            // values are all looked up, rather than stopping after the first `n`.
+            // same row, so they are run a few at a time, and each result is taken as it arrives,
+            // until `n` rows are collected or the values are all looked up, rather than stopping
+            // after the first `n` lookups.
             let mut candidates = round_robin(&values, usize::MAX).into_iter();
-            let mut rows = DistinctRows::new(&output_schema, n);
+            let mut rows = DistinctRows::new(n);
             while !rows.is_full() {
                 let mut fetches = Vec::new();
                 for (column_idx, value_idx) in candidates.by_ref().take(n - rows.rows.len()) {
@@ -324,16 +363,39 @@ impl SampleFrom for DistinctColumnsParams {
                 if fetches.is_empty() {
                     break;
                 }
-                let found: Vec<Option<RecordBatch>> = futures::stream::iter(fetches)
-                    .buffered(MAX_CONCURRENT_COLUMNS_SCANS)
-                    .try_collect()
-                    .await?;
-                for row in found.iter().flatten() {
-                    rows.extend(row);
+                let mut found =
+                    futures::stream::iter(fetches).buffered(MAX_CONCURRENT_COLUMNS_SCANS);
+                while let Some(row) = found.next().await {
+                    if let Some(row) = row? {
+                        rows.extend(&row)?;
+                    }
+                    if rows.is_full() {
+                        break;
+                    }
                 }
             }
-            for batch in &filler {
-                rows.extend(batch);
+            drop(values);
+
+            // Rows to fill the sample with once the distinct values are surfaced: twice `n`, as
+            // up to `n` of them can be rows a value lookup already returned. They are read as
+            // far as the sample needs, and every row returned has the schema of this query, as
+            // the lookups select the same `projection`.
+            if rows.is_full()
+                && let Some(first) = rows.rows.first()
+            {
+                return concat_batches(&first.schema(), rows.rows.iter()).boxed();
+            }
+            let filler_limit = n.saturating_mul(2);
+            let mut filler = df
+                .execute_query(QueryRequest::new(format!(
+                    "SELECT {projection} FROM {tbl_quoted} LIMIT {filler_limit}"
+                )))
+                .await?;
+            let output_schema = filler.schema();
+            while !rows.is_full()
+                && let Some(batch) = filler.next().await
+            {
+                rows.extend(&batch?)?;
             }
             concat_batches(&output_schema, rows.rows.iter()).boxed()
         }
@@ -574,6 +636,43 @@ mod tests {
                 (3, Some("c".to_string())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn rows_past_the_result_budget_in_all_are_refused() {
+        // Ten rows of 3 MB each, every `k` distinct: each lookup returns a row under the 16 MiB
+        // budget, but the ten together hold 30 MB, so the sample is refused rather than built.
+        let wide: Vec<String> = (0..10)
+            .map(|i| format!("{}{i}", "z".repeat(3_000_000)))
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("pad", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((0..10).collect::<Vec<i64>>())) as ArrayRef,
+                Arc::new(StringArray::from(wide)) as ArrayRef,
+            ],
+        )
+        .expect("test batch should be valid");
+        let df = session_with("wide", vec![vec![batch]]);
+
+        let params = |limit| DistinctColumnsParams {
+            tbl: "wide".to_string(),
+            limit,
+            cols: Some(vec!["k".to_string()]),
+        };
+        let err = params(10)
+            .sample(Arc::clone(&df))
+            .await
+            .expect_err("the rows together are over budget");
+        assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
+
+        // Fewer rows fit.
+        let sample = params(4).sample(df).await.expect("four rows fit");
+        assert_eq!(sample.num_rows(), 4);
     }
 
     #[test]

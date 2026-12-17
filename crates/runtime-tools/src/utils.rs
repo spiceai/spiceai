@@ -16,13 +16,16 @@ limitations under the License.
 
 #![allow(clippy::missing_errors_doc)]
 
-use arrow::array::RecordBatch;
+use arrow::array::{ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
+use arrow::compute::take_record_batch;
 use arrow_json::writer::JsonArray;
+use arrow_schema::{ArrowError, DataType};
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 
 pub fn parameters<T: JsonSchema + Serialize>() -> Option<Value> {
     match serde_json::to_value(schema_for!(T)) {
@@ -37,6 +40,7 @@ pub fn parameters<T: JsonSchema + Serialize>() -> Option<Value> {
 /// [`parameters`], closed to arguments it does not declare (`additionalProperties: false`), for a
 /// parameters type that cannot use `#[serde(deny_unknown_fields)]` (a type another one
 /// flattens). Its tool rejects undeclared arguments with [`reject_unknown_arguments`].
+#[must_use]
 pub fn closed_parameters<T: JsonSchema + Serialize>() -> Option<Value> {
     let mut schema = parameters::<T>()?;
     if let Some(object) = schema.as_object_mut() {
@@ -57,6 +61,12 @@ pub fn reject_unknown_arguments(
     arg: &str,
     aliases: &[&str],
 ) -> Result<(), String> {
+    fn quote<'a>(names: impl Iterator<Item = &'a str>) -> String {
+        names
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
     let Some(properties) = schema
         .and_then(|schema| schema.get("properties"))
         .and_then(Value::as_object)
@@ -74,12 +84,6 @@ pub fn reject_unknown_arguments(
         .collect();
     if unknown.is_empty() {
         return Ok(());
-    }
-    fn quote<'a>(names: impl Iterator<Item = &'a str>) -> String {
-        names
-            .map(|name| format!("`{name}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
     Err(format!(
         "Tool `{tool}` does not take the argument(s) {unknown}, so it was not run. Its arguments are {known}.",
@@ -148,6 +152,44 @@ pub(crate) fn rows_memory_size(batch: &RecordBatch) -> usize {
                 .unwrap_or_else(|_| c.get_array_memory_size())
         })
         .sum()
+}
+
+/// Row `row` of `batch`, copied into a batch of its own: it holds only that row's memory, not
+/// the buffers of the batch it was read in.
+pub(crate) fn copy_row(batch: &RecordBatch, row: usize) -> Result<RecordBatch, ArrowError> {
+    let index = UInt32Array::from(vec![u32::try_from(row).map_err(|_| {
+        ArrowError::ComputeError("batch has more than u32::MAX rows".to_string())
+    })?]);
+    Ok(compact_views(take_record_batch(batch, &index)?))
+}
+
+/// `batch` with the values of its string and binary view columns moved into buffers of their
+/// own. A view column otherwise keeps every buffer of the batch it was read in, however few of
+/// its values are used.
+pub(crate) fn compact_views(batch: RecordBatch) -> RecordBatch {
+    let schema = batch.schema();
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| match column.data_type() {
+            DataType::Utf8View => column
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .map_or_else(
+                    || Arc::clone(column),
+                    |array| Arc::new(array.gc()) as ArrayRef,
+                ),
+            DataType::BinaryView => column
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .map_or_else(
+                    || Arc::clone(column),
+                    |array| Arc::new(array.gc()) as ArrayRef,
+                ),
+            _ => Arc::clone(column),
+        })
+        .collect();
+    RecordBatch::try_new(schema, columns).unwrap_or(batch)
 }
 
 #[cfg(test)]
