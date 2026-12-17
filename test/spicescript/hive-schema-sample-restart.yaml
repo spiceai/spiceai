@@ -34,6 +34,8 @@ steps:
   - start: {}
   - query: SELECT id, year, month, day FROM events
     expect-empty: true
+  - assert-log:
+      contains: ["Dataset 'events' has no data files yet, so its Hive partition columns \\(year, month, day\\) come from the folders of its `schema_source_path` file"]
   - source-exec:
       lake: |
         events/year=2026/month=12/day=01/a.jsonl: |

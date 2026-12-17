@@ -97,10 +97,11 @@ pub(crate) fn infer_partitions_with_types_from_hive_file(
         .collect()
 }
 
-/// Infer the partitioning from the trailing `key=value` directories of a file outside
+/// Infer the partitioning from the `key=value` parent directories of a file outside
 /// `table_path_prefix`, such as a `schema_source_path` sample kept in the data's layout.
 ///
-/// Returns `None` if the file is under the prefix or its parent directory is not `key=value`.
+/// Returns `None` if the file is under the prefix, has no `key=value` parent directory, or has
+/// a `key=value` directory above a plain one, which leaves the layout ambiguous.
 pub(crate) fn infer_partitions_with_types_from_sample_outside(
     table_path_prefix: &ListingTableUrl,
     file: &ObjectMeta,
@@ -108,18 +109,31 @@ pub(crate) fn infer_partitions_with_types_from_sample_outside(
     if strip_prefix(table_path_prefix, &file.location).is_some() {
         return None;
     }
-    let mut partitions = file
-        .location
-        .as_ref()
-        .rsplit(DELIMITER)
-        .skip(1) // the file itself
-        .map_while(|part| match part.split_once('=') {
-            Some((key, _)) if !key.is_empty() => Some((key.to_string(), DataType::Utf8)),
-            _ => None,
-        })
+    let partition_column = |part: &str| match part.split_once('=') {
+        Some((key, _)) if !key.is_empty() => Some((key.to_string(), DataType::Utf8)),
+        _ => None,
+    };
+    let mut directories = file.location.as_ref().rsplit(DELIMITER).skip(1); // the file itself
+    let mut partitions = directories
+        .by_ref()
+        .map_while(partition_column)
         .collect_vec();
+    if partitions.is_empty() || directories.any(|part| part.contains('=')) {
+        return None;
+    }
     partitions.reverse();
-    (!partitions.is_empty()).then_some(partitions)
+    Some(partitions)
+}
+
+/// The log line for a dataset whose Hive partition columns come from its schema sample.
+pub(crate) fn sample_partitions_message(
+    dataset: &impl std::fmt::Display,
+    partitions: &[(String, DataType)],
+) -> String {
+    format!(
+        "Dataset '{dataset}' has no data files yet, so its Hive partition columns ({}) come from the folders of its `schema_source_path` file. Data files must use the same `key=value` layout; files outside it are not read.",
+        partitions.iter().map(|(name, _)| name.as_str()).join(", ")
+    )
 }
 
 async fn list_max_10_files(
@@ -299,11 +313,9 @@ mod tests {
                 "schema-samples/events/year=2026/month=12/day=01/sample.jsonl.gz",
                 Some(vec![utf8("year"), utf8("month"), utf8("day")]),
             ),
-            // Only the run of `key=value` directories next to the file counts.
-            (
-                "other/year=2026/samples/EventMonth=12/file.parquet",
-                Some(vec![utf8("EventMonth")]),
-            ),
+            // A `key=value` directory above a plain one leaves the layout ambiguous.
+            ("other/year=2026/samples/EventMonth=12/file.parquet", None),
+            ("env=prod/samples/year=2026/file.parquet", None),
             ("other/year=2026/samples/file.parquet", None),
             ("other/samples/key=value.parquet", None),
             ("other/year=2026/=x/file.parquet", None),
@@ -318,6 +330,15 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn test_sample_partitions_message() {
+        let partitions = ["year", "month", "day"].map(|name| (name.to_string(), DataType::Utf8));
+        assert_eq!(
+            sample_partitions_message(&"events", &partitions),
+            "Dataset 'events' has no data files yet, so its Hive partition columns (year, month, day) come from the folders of its `schema_source_path` file. Data files must use the same `key=value` layout; files outside it are not read."
+        );
     }
 
     #[test]

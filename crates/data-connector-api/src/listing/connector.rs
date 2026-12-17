@@ -73,6 +73,7 @@ use crate::{
     listing::infer::{
         infer_partitions_with_types_from_files, infer_partitions_with_types_from_hive_file,
         infer_partitions_with_types_from_sample_outside, infer_partitions_with_types_prefix,
+        sample_partitions_message,
     },
 };
 use app::App;
@@ -2094,13 +2095,6 @@ pub trait ListingTableConnector: DataConnector {
             {
                 // Infer from the data files under `table_path`. `schema_source_path` replaces
                 // only the file schema, so its file is skipped if it is under `table_path`.
-                // Until data files can be listed, a sample outside `table_path` in the same
-                // layout names the partitions, so they do not change once data arrives.
-                let sample_partitions = || {
-                    schema_infer_meta.as_ref().and_then(|meta| {
-                        infer_partitions_with_types_from_sample_outside(&table_path, meta)
-                    })
-                };
                 match list_matching_listing_files(
                     &ctx.state(),
                     &table_path,
@@ -2115,8 +2109,22 @@ pub trait ListingTableConnector: DataConnector {
                             files.retain(|file| file.location != schema_file.location);
                         }
                         files.truncate(PARTITION_INFER_FILE_LIMIT);
-                        match sample_partitions().filter(|_| files.is_empty()) {
-                            Some(partitions) => Ok(partitions),
+                        // With no data files yet, a sample outside `table_path` in the same
+                        // layout names the partitions, so they do not change once data arrives.
+                        let sample_partitions = schema_infer_meta
+                            .as_ref()
+                            .filter(|_| files.is_empty())
+                            .and_then(|meta| {
+                                infer_partitions_with_types_from_sample_outside(&table_path, meta)
+                            });
+                        match sample_partitions {
+                            Some(partitions) => {
+                                tracing::info!(
+                                    "{}",
+                                    sample_partitions_message(&dataset.name, &partitions)
+                                );
+                                Ok(partitions)
+                            }
                             None => infer_partitions_with_types_from_files(&table_path, &files),
                         }
                     }
@@ -2125,7 +2133,7 @@ pub trait ListingTableConnector: DataConnector {
                             "Failed to list files for partition inference for {}: {e}",
                             sensitive_table_path.sanitized_url()
                         );
-                        Ok(sample_partitions().unwrap_or_default())
+                        Ok(Vec::new())
                     }
                 }
             } else {
