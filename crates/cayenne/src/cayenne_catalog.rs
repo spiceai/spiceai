@@ -1158,12 +1158,13 @@ impl CayenneCatalog {
         table_id: &str,
         replaced: ReplacedSnapshot<'_>,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
     ) -> CatalogResult<()> {
-        // Validate all interpolated UUIDs (table id, new snapshot id, and every
-        // protected snapshot id) to prevent SQL injection. `cutoff` is an i64 and
-        // is interpolated as a bare integer literal (no injection surface).
+        // Validate all interpolated UUIDs (table id, new snapshot id, every
+        // protected snapshot id and every listed delete file id) to prevent SQL
+        // injection. A cutoff is an i64 and is interpolated as a bare integer
+        // literal (no injection surface).
         for (name, value) in [("table_id", table_id), ("new_snapshot_id", new_snapshot_id)] {
             if uuid::Uuid::parse_str(value).is_err() {
                 return Err(CatalogError::InvalidOperationNoSource {
@@ -1176,6 +1177,15 @@ impl CayenneCatalog {
                 return Err(CatalogError::InvalidOperationNoSource {
                     message: format!("protected snapshot id is not a valid UUID: {id}"),
                 });
+            }
+        }
+        if let crate::catalog::TombstoneClear::DeleteFiles { retire, relink } = clear {
+            for id in retire.iter().chain(relink.iter().map(|(id, _)| id)) {
+                if uuid::Uuid::parse_str(id).is_err() {
+                    return Err(CatalogError::InvalidOperationNoSource {
+                        message: format!("delete file id is not a valid UUID: {id}"),
+                    });
+                }
             }
         }
         replaced.ensure_in_txn(&*txn, table_id).await?;
@@ -1232,11 +1242,40 @@ impl CayenneCatalog {
             )
         };
 
+        let tombstone_delete = match clear {
+            crate::catalog::TombstoneClear::Through(cutoff) => format!(
+                "DELETE FROM cayenne_delete_file \
+                   WHERE table_id = {table_id_literal} AND sequence_number <= {cutoff}; \
+                 DELETE FROM cayenne_insert_record \
+                   WHERE table_id = {insert_record_table_id_literal} AND sequence_number <= {cutoff}; "
+            ),
+            crate::catalog::TombstoneClear::DeleteFiles { retire, relink } => {
+                let retire_statement = (!retire.is_empty()).then(|| {
+                    format!(
+                        "DELETE FROM cayenne_delete_file \
+                           WHERE table_id = {table_id_literal} AND delete_file_id IN ({}); ",
+                        retire
+                            .iter()
+                            .map(|id| sql_text_literal(id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                });
+                retire_statement
+                    .into_iter()
+                    .chain(relink.iter().map(|(id, data_file_path)| {
+                        format!(
+                            "UPDATE cayenne_delete_file SET source_data_file_path = {} \
+                               WHERE table_id = {table_id_literal} AND delete_file_id = {}; ",
+                            sql_text_literal(data_file_path),
+                            sql_text_literal(id)
+                        )
+                    }))
+                    .collect::<String>()
+            }
+        };
         let batch_sql = format!(
-            "DELETE FROM cayenne_delete_file \
-               WHERE table_id = {table_id_literal} AND sequence_number <= {cutoff}; \
-             DELETE FROM cayenne_insert_record \
-               WHERE table_id = {insert_record_table_id_literal} AND sequence_number <= {cutoff}; \
+            "{tombstone_delete}\
              {snapshot_sequence_delete}\
              UPDATE cayenne_table SET current_snapshot_id = {new_snapshot_id_literal} \
                WHERE table_id = {table_id_literal};"
@@ -4442,7 +4481,7 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
@@ -4471,7 +4510,7 @@ impl MetadataCatalog for CayenneCatalog {
                         read_files,
                     },
                     new_snapshot_id,
-                    cutoff,
+                    clear,
                     protected_snapshot_ids_to_clear,
                 )
                 .await
@@ -11815,7 +11854,7 @@ mod tests {
                 &table_id,
                 &compacted_from,
                 &uuid::Uuid::now_v7().to_string(),
-                i64::MAX,
+                crate::catalog::TombstoneClear::Through(i64::MAX),
                 &[],
                 None,
             )
@@ -11889,6 +11928,106 @@ mod tests {
     /// Helper used by the `commit_compaction_in_txn` tests: create a table and
     /// attach a delete file to it so the `in_txn` variant has metadata to clear
     /// and a snapshot pointer to advance.
+    /// A subset compaction commit retires the delete files it applied by id and
+    /// points the ones it keeps at their data files' links, with the snapshot flip:
+    /// a delete file it does not name stays as it was.
+    #[tokio::test]
+    async fn commit_compaction_fenced_retires_and_relinks_the_listed_delete_files() {
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_commit_compaction_retire_by_id_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let table_id =
+            setup_table_with_delete_file(&catalog, "compaction_retire_by_id", &base_path).await;
+        let source = current_snapshot_id(&catalog, &table_id).await;
+        for name in ["merged", "carried", "elsewhere"] {
+            catalog
+                .add_delete_file(DeleteFile {
+                    delete_file_id: String::new(),
+                    table_id: table_id.clone(),
+                    source_data_file_path: Some(format!("t/{source}/{name}.vortex")),
+                    path: format!("/tmp/delete_{name}.arrow"),
+                    path_is_relative: false,
+                    format: "arrow_ipc".to_string(),
+                    delete_count: 2,
+                    file_size_bytes: 64,
+                    deletion_type: DeletionType::PositionBased,
+                    sequence_number: 2,
+                    reinsert_sequence: None,
+                })
+                .await
+                .expect("Failed to add delete file");
+        }
+        let id_of = |rows: &[DeleteFile], name: &str| -> String {
+            rows.iter()
+                .find(|row| {
+                    row.source_data_file_path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with(&format!("/{name}.vortex")))
+                })
+                .map(|row| row.delete_file_id.clone())
+                .expect("the delete row")
+        };
+        let before = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("Failed to get delete files");
+        let new_snapshot_id = uuid::Uuid::now_v7().to_string();
+        let carried_link = format!("t/{new_snapshot_id}/carried.vortex");
+        catalog
+            .commit_compaction_fenced(
+                &table_id,
+                &source,
+                &new_snapshot_id,
+                crate::catalog::TombstoneClear::DeleteFiles {
+                    retire: &[id_of(&before, "merged")],
+                    relink: &[(id_of(&before, "carried"), carried_link.clone())],
+                },
+                &[],
+                None,
+            )
+            .await
+            .expect("commit_compaction_fenced failed");
+
+        let mut after: Vec<(String, Option<String>)> = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("Failed to get delete files after compaction")
+            .into_iter()
+            .map(|row| (row.delete_file_id, row.source_data_file_path))
+            .collect();
+        after.sort();
+        let mut expected: Vec<(String, Option<String>)> = before
+            .iter()
+            .filter(|row| row.delete_file_id != id_of(&before, "merged"))
+            .map(|row| {
+                let path = if row.delete_file_id == id_of(&before, "carried") {
+                    Some(carried_link.clone())
+                } else {
+                    row.source_data_file_path.clone()
+                };
+                (row.delete_file_id.clone(), path)
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(
+            after, expected,
+            "only the merged file's row is retired and only the carried file's row relinked"
+        );
+        assert_eq!(
+            current_snapshot_id(&catalog, &table_id).await,
+            new_snapshot_id
+        );
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
     async fn setup_table_with_delete_file(
         catalog: &CayenneCatalog,
         table_name: &str,
@@ -13067,7 +13206,7 @@ mod tests {
                     read_files: None,
                 },
                 &new_snapshot_id,
-                i64::MAX,
+                crate::catalog::TombstoneClear::Through(i64::MAX),
                 &folded,
             )
             .await

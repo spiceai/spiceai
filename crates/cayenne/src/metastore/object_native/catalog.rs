@@ -514,7 +514,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
@@ -523,7 +523,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 table_id,
                 replaced_snapshot_id,
                 new_snapshot_id,
-                cutoff,
+                clear,
                 protected_snapshot_ids_to_clear,
                 read_files,
             )

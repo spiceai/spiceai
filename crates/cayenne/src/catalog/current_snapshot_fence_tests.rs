@@ -420,7 +420,14 @@ async fn replace(
         }
         Rewrite::FencedCompaction => {
             catalog
-                .commit_compaction_fenced(table_id, replaced, replacement, i64::MAX, &[], read)
+                .commit_compaction_fenced(
+                    table_id,
+                    replaced,
+                    replacement,
+                    crate::catalog::TombstoneClear::Through(i64::MAX),
+                    &[],
+                    read,
+                )
                 .await
         }
         Rewrite::Datalake => {
@@ -1040,5 +1047,131 @@ async fn object_native_datalake_move_holds_an_inline_entry_off_until_it_lands() 
         move_state_race(Metastore::ObjectNative, Planted::InlineEntry).await,
         (false, "ok".to_string(), "ok".to_string(), true, true),
         "{MOVE_STATE_RACE}"
+    );
+}
+
+/// Adds a position delete of two rows of each of `merged.vortex` and
+/// `carried.vortex`, and returns the delete files' ids, in that order.
+async fn add_position_deletes(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> [String; 2] {
+    let names = ["merged.vortex", "carried.vortex"];
+    for name in names {
+        catalog
+            .add_delete_file(crate::metadata::DeleteFile {
+                delete_file_id: String::new(),
+                table_id: table_id.to_string(),
+                source_data_file_path: Some(name.to_string()),
+                path: format!("{name}.deletes.arrow"),
+                path_is_relative: true,
+                format: "arrow_ipc".to_string(),
+                delete_count: 2,
+                file_size_bytes: 64,
+                deletion_type: crate::metadata::DeletionType::PositionBased,
+                sequence_number: 1,
+                reinsert_sequence: None,
+            })
+            .await
+            .expect("add the delete file");
+    }
+    let rows = catalog
+        .get_table_delete_files(table_id)
+        .await
+        .expect("read the delete files");
+    names.map(|name| {
+        rows.iter()
+            .find(|row| row.source_data_file_path.as_deref() == Some(name))
+            .map(|row| row.delete_file_id.clone())
+            .expect("the delete file's row")
+    })
+}
+
+/// The data files the table's delete files name, sorted.
+async fn delete_files_of(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> Vec<String> {
+    let mut named: Vec<String> = catalog
+        .get_table_delete_files(table_id)
+        .await
+        .expect("read the delete files")
+        .into_iter()
+        .filter_map(|row| row.source_data_file_path)
+        .collect();
+    named.sort();
+    named
+}
+
+/// A subset compaction commit retires the delete files it applied, by id, and leaves
+/// every other delete file in place. Returns the data files the remaining delete
+/// files name, and whether the table serves the compaction.
+async fn retire_by_id(metastore: Metastore) -> (Vec<String>, bool) {
+    let (catalog, table_id, _dir) = open(metastore).await;
+    let [merged, _carried] = add_position_deletes(&catalog, &table_id).await;
+    let source = current_snapshot(&catalog).await;
+    let compacted = uuid::Uuid::now_v7().to_string();
+    catalog
+        .commit_compaction_fenced(
+            &table_id,
+            &source,
+            &compacted,
+            super::TombstoneClear::DeleteFiles {
+                retire: &[merged],
+                relink: &[],
+            },
+            &[],
+            None,
+        )
+        .await
+        .expect("the compaction commits");
+    (
+        delete_files_of(&catalog, &table_id).await,
+        current_snapshot(&catalog).await == compacted,
+    )
+}
+
+#[tokio::test]
+async fn sqlite_compaction_retires_only_the_delete_files_it_lists() {
+    assert_eq!(
+        retire_by_id(Metastore::Sqlite).await,
+        (vec!["carried.vortex".to_string()], true)
+    );
+}
+
+#[tokio::test]
+async fn object_native_compaction_retires_only_the_delete_files_it_lists() {
+    assert_eq!(
+        retire_by_id(Metastore::ObjectNative).await,
+        (vec!["carried.vortex".to_string()], true)
+    );
+}
+
+/// The object-native metastore keeps data files flat, so a compaction carries each
+/// file at its key: a commit that would relink a delete file is refused, and changes
+/// nothing.
+#[tokio::test]
+async fn object_native_compaction_refuses_to_relink_a_delete_file() {
+    let (catalog, table_id, _dir) = open(Metastore::ObjectNative).await;
+    let [merged, carried] = add_position_deletes(&catalog, &table_id).await;
+    let source = current_snapshot(&catalog).await;
+    let result = catalog
+        .commit_compaction_fenced(
+            &table_id,
+            &source,
+            &uuid::Uuid::now_v7().to_string(),
+            super::TombstoneClear::DeleteFiles {
+                retire: &[merged],
+                relink: &[(carried, "elsewhere.vortex".to_string())],
+            },
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        (
+            matches!(result, Err(CatalogError::InvalidOperationNoSource { .. })),
+            current_snapshot(&catalog).await == source,
+            delete_files_of(&catalog, &table_id).await,
+        ),
+        (
+            true,
+            true,
+            vec!["carried.vortex".to_string(), "merged.vortex".to_string()]
+        )
     );
 }

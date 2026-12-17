@@ -473,12 +473,12 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
     datafusion::physical_plan::collect(delete, ctx.task_ctx())
         .await
         .expect("run the delete");
-    // As after a subset pass that lost to a delete landing during its encode:
-    // while a deletion vector is pending, every small-file pass rewrites the
-    // table whole ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
+    // While the deletion vector is pending, every small-file pass rewrites the table
+    // whole, as on a table whose position deletes close the subset rewrite
+    // ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
     table
         .provider
-        .subset_rewrite_lost_to_delete
+        .test_subset_rewrite_closed
         .store(true, Ordering::Release);
     let qualify = files_that_qualify(&table.provider);
     let keys = usize::try_from(KEYS).expect("key count");
@@ -627,6 +627,146 @@ async fn a_keyed_table_without_a_primary_key_retires_a_position_delete_with_its_
         ),
         (expected, 0),
         "the reopened table reads the same rows and holds no vector"
+    );
+}
+
+/// In the object-native location a carried file keeps its key, and so does its
+/// position delete. Deletes keep landing on key 5's file, as retention's do on the
+/// oldest files, so its vector has not settled: a pass merges key 0's two files and
+/// carries key 5's file with its deletes. The catalog rows stay as they were, and a
+/// reopen reads the same rows and the same vector.
+#[tokio::test]
+async fn a_keyed_table_without_a_primary_key_carries_an_unsettled_position_delete_past_its_subset_merge()
+ {
+    let table = keyed_table(
+        "position_deletes_carried",
+        Layout::Unordered,
+        Rows::AppendOnly,
+    )
+    .await;
+    *table.provider.test_position_delete_settle_time.lock() =
+        Some(std::time::Duration::from_secs(3_600));
+    let first = every_key();
+    table.insert_and_settle(&first).await;
+    let ctx = SessionContext::new();
+    // Two ids of key 5, deleted one after the other, with a pick seeing the vector
+    // between them.
+    let deleted = [5_i64, 5 + KEYS];
+    let delete_id = |id: i64| {
+        let provider = table.provider.clone_for_write();
+        let ctx = ctx.clone();
+        async move {
+            let delete = provider
+                .delete_from(
+                    &ctx.state(),
+                    vec![datafusion_expr::col("id").eq(datafusion_expr::lit(id))],
+                )
+                .await
+                .expect("plan the delete");
+            datafusion::physical_plan::collect(delete, ctx.task_ctx())
+                .await
+                .expect("run the delete");
+        }
+    };
+    delete_id(deleted[0]).await;
+    let listed = table
+        .provider
+        .list_snapshot_files_with_sizes(&table.provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot");
+    let none = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: Vec::new(),
+        total_bytes: 0,
+    };
+    table.provider.with_position_deleted_files(none, &listed);
+    delete_id(deleted[1]).await;
+    let keys = usize::try_from(KEYS).expect("key count");
+    let before = table.files().await;
+    let rows_before = table
+        .provider
+        .catalog()
+        .get_table_delete_files(&table.provider.table_metadata.table_id)
+        .await
+        .expect("read the delete rows");
+    assert_eq!(
+        (before.len(), rows_before.is_empty()),
+        (keys, false),
+        "premise: one file per key, and the deletes' rows"
+    );
+
+    // Key 0 gains a second file.
+    let second = more_of(0..1, 50);
+    table.insert_and_settle(&second).await;
+    let after = table.files().await;
+    let kept = before.iter().filter(|name| after.contains(name)).count();
+    let written = after.iter().filter(|name| !before.contains(name)).count();
+    assert_eq!(
+        (
+            table.provider.last_small_file_compact_path(),
+            after.len(),
+            kept,
+            written,
+        ),
+        (LastSmallFileCompactPath::Subset, keys, keys - 1, 1),
+        "the pass merged key 0's two files and left every other file, key 5's among them: before {before:?}, after {after:?}"
+    );
+    let rows_after = table
+        .provider
+        .catalog()
+        .get_table_delete_files(&table.provider.table_metadata.table_id)
+        .await
+        .expect("read the delete rows");
+    assert_eq!(
+        rows_after
+            .iter()
+            .map(|row| (
+                row.delete_file_id.as_str(),
+                row.source_data_file_path.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        rows_before
+            .iter()
+            .map(|row| (
+                row.delete_file_id.as_str(),
+                row.source_data_file_path.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        "the delete rows stay as they were"
+    );
+
+    // Expected rows come from the generated ids, never from the table.
+    let mut expected: Vec<i64> = first
+        .into_iter()
+        .chain(second)
+        .filter(|id| !deleted.contains(id))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        (
+            scan_sorted_ids(&table.provider).await,
+            table
+                .provider
+                .pk_deletion_strategy()
+                .position_cache()
+                .load()
+                .len(),
+        ),
+        (expected.clone(), 1),
+        "every row once, the deleted ones gone, their vector kept"
+    );
+    let reopened = table.reopen().await;
+    assert_eq!(
+        (
+            scan_sorted_ids(&reopened).await,
+            reopened
+                .pk_deletion_strategy()
+                .position_cache()
+                .load()
+                .len(),
+        ),
+        (expected, 1),
+        "the reopened table reads the same rows and the same vector"
     );
 }
 

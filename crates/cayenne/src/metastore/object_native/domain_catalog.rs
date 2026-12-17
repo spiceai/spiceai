@@ -574,7 +574,7 @@ impl MetadataCatalog for Domain {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
@@ -582,6 +582,20 @@ impl MetadataCatalog for Domain {
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
         for id in protected_snapshot_ids_to_clear {
             validate_uuid("protected snapshot id", id)?;
+        }
+        if let crate::catalog::TombstoneClear::DeleteFiles { retire, relink } = clear {
+            // Data files here are flat, so a rewrite keeps every file it carries at
+            // its key and never relinks a delete file.
+            if !relink.is_empty() {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: "the object-native catalog keeps data files flat; a compaction \
+                              commit relinks no delete file"
+                        .to_string(),
+                });
+            }
+            for id in retire {
+                validate_uuid("delete file id", id)?;
+            }
         }
         let mut inner = self.inner.take().await;
         inner.check_snapshot(table_id, replaced_snapshot_id).await?;
@@ -605,19 +619,31 @@ impl MetadataCatalog for Domain {
                 missing,
             });
         }
-        inner
-            .commit(vec![
+        let mut changes = match clear {
+            crate::catalog::TombstoneClear::Through(cutoff) => vec![
                 actions::remove_delete_files(table_id, proto::Select::All, &[], Some(cutoff)),
                 actions::clear_insert_records(table_id, Some(cutoff)),
-                actions::remove_groups(
+            ],
+            crate::catalog::TombstoneClear::DeleteFiles { retire: [], .. } => Vec::new(),
+            crate::catalog::TombstoneClear::DeleteFiles { retire, .. } => {
+                vec![actions::remove_delete_files(
                     table_id,
                     proto::Select::Listed,
-                    protected_snapshot_ids_to_clear,
-                    true,
-                ),
-                actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
-            ])
-            .await
+                    retire,
+                    None,
+                )]
+            }
+        };
+        changes.extend([
+            actions::remove_groups(
+                table_id,
+                proto::Select::Listed,
+                protected_snapshot_ids_to_clear,
+                true,
+            ),
+            actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
+        ]);
+        inner.commit(changes).await
     }
     async fn swap_protected_snapshots(
         &self,
