@@ -30438,8 +30438,11 @@ impl CayenneTableProvider {
                 // next pass takes in the file the row names. The catalog serves a
                 // change another write buffered before its record commits, and is
                 // unsafe to serve while a write's outcome is unknown, so the reload
-                // waits for sealed changes to publish (they need no lock) and runs
-                // only once neither remains.
+                // runs only once neither remains. A sealed change waits only for its
+                // commit and then publishes under `visibility_lock`, so the pass
+                // releases that lock while it waits for such changes, keeping
+                // `write_lock` so no scope adds one, and takes it again after, in
+                // the order writers take the two.
                 Ok(_) => {
                     tracing::debug!(
                         target: "cayenne::compaction",
@@ -30448,7 +30451,16 @@ impl CayenneTableProvider {
                     );
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
+                    let Some(PositionRewriteGuards {
+                        _write: write,
+                        _visibility: visibility,
+                    }) = writer_guards
+                    else {
+                        return Ok(false);
+                    };
+                    drop(visibility);
                     self.wait_for_sealed_publishes().await;
+                    let _visibility = self.visibility_lock_arc().lock_owned().await;
                     if self.inline_changes_unpublished_by_others()
                         || self.refuses_work_until_reload()
                     {
@@ -30461,18 +30473,15 @@ impl CayenneTableProvider {
                     self.mark_maintained_aggregates_stale();
                     self.clear_scan_file_statistics_cache();
                     self.notify_scan_input_change();
+                    drop(write);
                     return Ok(false);
                 }
+                // The commit cannot tell which deletes it would clear, so the pass
+                // fails with the catalog's error rather than report a race.
                 Err(error) => {
-                    tracing::debug!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        %error,
-                        "Aborting subset small-file rewrite: could not list the table's deletes"
-                    );
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
-                    return Ok(false);
+                    return Err(Error::Catalog { source: error });
                 }
             }
         } else {
@@ -45843,7 +45852,8 @@ impl CayenneTableProvider {
 
     /// Under `write_lock`, wait for the unpublished changes of sealed scopes
     /// to publish, so an inline flush under constant grouped writes is not
-    /// deferred forever. No scope adds a change while the lock is held. Returns
+    /// deferred forever. No scope adds a change while the lock is held. The
+    /// caller must not hold `visibility_lock`, which each publish takes. Returns
     /// at once when a scope that may still write holds a change, or a staged
     /// tombstone is unpublished: the flush defers then, as before.
     async fn wait_for_sealed_publishes(&self) {

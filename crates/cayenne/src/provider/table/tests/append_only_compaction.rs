@@ -575,6 +575,71 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_a_change_awaits_its_commit
     drop(held.lock().take());
 }
 
+/// A pass that meets a delete the in-memory vectors lack, while another write's
+/// sealed change waits for its publish, which takes `visibility_lock` as a grouped
+/// write's does: the pass releases that lock while it waits, so the change publishes,
+/// and the pass reloads the table's deletes, well before the drain timeout.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
+    const NAME: &str = "pk_less_subset_sealed_change";
+    const OTHER_SCOPE: u64 = u64::MAX - 1;
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(Arc::clone(&before));
+
+    let table = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let write = table.write_lock_arc().lock_owned().await;
+                let _ = locked.send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let held =
+                    table.hold_unpublished(OTHER_SCOPE, super::super::UnpublishedKind::Publish);
+                table.seal_unpublished(OTHER_SCOPE);
+                let visibility = table.visibility_lock_arc();
+                drop(write);
+                // The change publishes under `visibility_lock`, once the pass that
+                // took it lets it go.
+                while visibility.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let _publishing = visibility.lock().await;
+                held.release();
+            });
+            is_locked.await.expect("the hook's task takes the lock");
+        })
+    }));
+
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let committed = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        ),
+    )
+    .await
+    .expect("the pass does not hold the lock the change publishes under")
+    .expect("the subset rewrite runs");
+    assert!(!committed, "the pass aborts");
+    assert!(
+        !Arc::ptr_eq(&cache.load_full(), &before),
+        "the pass reloads the table's deletes"
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[10..150, 155..200]),
+        "the reload hides the deleted rows"
+    );
+}
+
 /// A pass that meets a delete the in-memory vectors lack, while an earlier write's
 /// outcome is unknown, neither commits nor reloads the table's deletes: until the
 /// table reloads, the catalog may hold a change no reader should see yet.
