@@ -21,14 +21,16 @@ use std::{
 };
 
 use app::AppBuilder;
-use rand::RngExt;
 use runtime::Runtime;
 use spicepod::{component::dataset::Dataset, param::Params};
 use tokio::time::sleep;
 
 use crate::{
     configure_test_datafusion, init_tracing,
-    utils::{register_test_connectors, runtime_ready_check_with_timeout, test_request_context},
+    utils::{
+        free_ports, register_test_connectors, runtime_ready_check_with_timeout,
+        test_request_context, wait_until_true,
+    },
 };
 
 pub fn get_s3_dataset(s3_uri: &str, name: &str) -> Dataset {
@@ -46,6 +48,54 @@ pub fn get_s3_dataset(s3_uri: &str, name: &str) -> Dataset {
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+/// Starts the runtime's HTTP and Flight servers on ports the operating system
+/// reports free, waits until the HTTP server answers `/health`, and returns its
+/// port.
+///
+/// Both tests measure how long shutdown waits for an in-flight HTTP query, so
+/// the HTTP server must be serving before the query is sent. A server that
+/// failed to bind (its port taken by another process) leaves nothing in flight,
+/// and shutdown would return at once; this returns that bind error instead.
+async fn start_servers(rt: &Arc<Runtime>) -> Result<u16, anyhow::Error> {
+    let [http_port, flight_port] = free_ports();
+    tracing::debug!("Ports: http: {http_port}, flight: {flight_port}");
+
+    let api_config = runtime::config::Config::new()
+        .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
+        .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
+
+    let servers_rt = Arc::clone(rt);
+    let servers = tokio::spawn(async move {
+        Box::pin(servers_rt.start_servers(api_config, None, runtime::auth::EndpointAuth::no_auth()))
+            .await
+    });
+
+    let health_url = format!("http://{LOCALHOST}:{http_port}/health");
+    let health_url = health_url.as_str();
+    let servers_ref = &servers;
+    let answered = wait_until_true(Duration::from_secs(10), move || async move {
+        servers_ref.is_finished() || reqwest::get(health_url).await.is_ok()
+    })
+    .await;
+
+    if servers.is_finished() {
+        return match servers.await? {
+            Ok(()) => Err(anyhow::anyhow!(
+                "The runtime's servers stopped before the test sent its query"
+            )),
+            Err(e) => Err(anyhow::anyhow!(
+                "The runtime's servers failed to start: {e}"
+            )),
+        };
+    }
+    anyhow::ensure!(
+        answered,
+        "The HTTP server on port {http_port} did not answer /health within 10 seconds"
+    );
+
+    Ok(http_port)
+}
+
 /// Test that the `shutdown_timeout` parameter is correctly applied:
 /// 1. The runtime shutdown waits for 5 seconds for a long-running HTTP operation to complete.
 /// 2. The runtime shutdown is forced after 5 seconds.
@@ -56,19 +106,6 @@ async fn runtime_shutdown_timeout_force() -> Result<(), anyhow::Error> {
 
     test_request_context()
         .scope(async {
-
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-            let metrics_port: u16 = http_port + 2;
-
-            tracing::debug!(
-                "Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}"
-            );
-
-            let api_config = runtime::config::Config::new()
-                .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-                .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
 
             let app = AppBuilder::new("lineitem")
                 .with_dataset(get_s3_dataset(
@@ -83,13 +120,7 @@ async fn runtime_shutdown_timeout_force() -> Result<(), anyhow::Error> {
                 .with_app(app)
                 .build()
                 .await);
-            let start_servers_rt = Arc::clone(&rt);
             let load_components_rt = Arc::clone(&rt);
-
-             // Start the servers
-            tokio::spawn(async move {
-                Box::pin(start_servers_rt.start_servers(api_config, None, runtime::auth::EndpointAuth::no_auth())).await
-            });
 
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
@@ -99,6 +130,7 @@ async fn runtime_shutdown_timeout_force() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check_with_timeout(rt.as_ref(), Duration::from_secs(30)).await;
+            let http_port = start_servers(&rt).await?;
 
             // Simulate a long running HTTP query
             let addr = format!("127.0.0.1:{http_port}");
@@ -146,19 +178,6 @@ async fn runtime_shutdown_timeout_grace() -> Result<(), anyhow::Error> {
     test_request_context()
         .scope(async {
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-            let metrics_port: u16 = http_port + 2;
-
-            tracing::debug!(
-                "Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}"
-            );
-
-            let api_config = runtime::config::Config::new()
-                .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-                .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
-
             let app = AppBuilder::new("lineitem")
                 .with_dataset(get_s3_dataset(
                     "s3://spice-datasets-gjezag77s0hu/tpch_sf100/lineitem.parquet",
@@ -172,13 +191,7 @@ async fn runtime_shutdown_timeout_grace() -> Result<(), anyhow::Error> {
                 .with_app(app)
                 .build()
                 .await);
-            let start_servers_rt = Arc::clone(&rt);
             let load_components_rt = Arc::clone(&rt);
-
-             // Start the servers
-             tokio::spawn(async move {
-                Box::pin(start_servers_rt.start_servers(api_config, None, runtime::auth::EndpointAuth::no_auth())).await
-            });
 
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
@@ -188,6 +201,7 @@ async fn runtime_shutdown_timeout_grace() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check_with_timeout(rt.as_ref(), Duration::from_secs(30)).await;
+            let http_port = start_servers(&rt).await?;
 
             let start_time = std::time::Instant::now();
 
