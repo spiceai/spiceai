@@ -8830,9 +8830,11 @@ fn picked_position_delete_lengths<'a>(
 }
 
 /// `candidate` with the files of `files` whose position deletion vector has settled
-/// (`vectors` names the file and `unsettled` does not) added, smallest first: the
-/// smallest always, so each pass retires at least one settled file's deletes, and
-/// each next one while the pick stays within `max_bytes` and `max_files`.
+/// (`vectors` names the file and `unsettled` does not) added, smallest first, against
+/// a budget of their own (`max_bytes`, `max_files`), so the small files a pass merges
+/// never crowd out the deletes it retires: the smallest always, so each pass retires
+/// at least one settled file's deletes, and each next one while the files added stay
+/// within the budget.
 fn with_settled_vector_files<'a>(
     mut candidate: CompactionCandidate<&'a str>,
     files: &'a [(String, u64)],
@@ -8851,13 +8853,15 @@ fn with_settled_vector_files<'a>(
         .map(|(path, size)| (path.as_str(), *size))
         .collect();
     settled.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let mut added_bytes: u64 = 0;
     for (added, (path, size)) in settled.into_iter().enumerate() {
-        let total = candidate.total_bytes.saturating_add(size);
-        if added > 0 && (total > max_bytes || candidate.paths.len() >= max_files) {
+        let bytes = added_bytes.saturating_add(size);
+        if added > 0 && (bytes > max_bytes || added >= max_files) {
             break;
         }
         candidate.paths.push(path);
-        candidate.total_bytes = total;
+        candidate.total_bytes = candidate.total_bytes.saturating_add(size);
+        added_bytes = bytes;
     }
     candidate
 }
@@ -8892,8 +8896,8 @@ struct SubsetCommitDeletes {
 /// (`applied`); a row of a file the new snapshot carries stays when the vectors in
 /// memory hold it (`held`), and with `relink` (the source and new snapshot ids)
 /// names the file's link in the new snapshot's folder. A row of any other file,
-/// such as a cold-tier file or one retention unlinked, stays as it is: the commit
-/// changes only the rows it lists. `None` when a picked or carried file's row is
+/// such as a cold-tier file or one retention unlinked, or of no file, stays as it
+/// is: the commit changes only the rows it lists. `None` when a picked or carried file's row is
 /// not one the scan applied or memory holds: the vectors in memory differ from the
 /// catalog.
 fn split_subset_delete_rows(
@@ -8906,7 +8910,9 @@ fn split_subset_delete_rows(
 ) -> Option<SubsetCommitDeletes> {
     let mut split = SubsetCommitDeletes::default();
     for row in rows {
-        let source = row.source_data_file_path.as_deref()?;
+        let Some(source) = row.source_data_file_path.as_deref() else {
+            continue;
+        };
         let name = file_name_of(source);
         if picked.contains(name) {
             if !vectors_cover_delete_row(&row, applied) {
@@ -8970,11 +8976,11 @@ fn vectors_cover_delete_row(
 /// files do not share.
 ///
 /// `append_only` is a table with no primary key, whose only deletes are position
-/// deletes; its subset commit retires those of the files it picks and carries the
-/// rest with their files. Its subset commit carries the files appended during the
-/// encode and holds writers off only for the commit, while the full rewrite holds
-/// them off for the whole encode. So for such a table a candidate covering every current file
-/// still takes the subset rewrite: it is the full rewrite without the stall.
+/// deletes. Its subset commit retires those of the files it picks, carries the rest
+/// with their files, and carries the files appended during the encode. It holds
+/// writers off only for the commit, while the full rewrite holds them off for the
+/// whole encode, so for such a table a candidate covering every current file still
+/// takes the subset rewrite: it is the full rewrite without the stall.
 #[must_use]
 const fn subset_rewrite_eligibility(
     file_scoped_tombstones: bool,
@@ -29919,9 +29925,9 @@ impl CayenneTableProvider {
     }
 
     /// For a table with no primary key: `candidate` with the files of `files` whose
-    /// position deletion vector has settled added within the append-only merge budget
-    /// ([`with_settled_vector_files`]), so the rewrite drops the rows the vectors delete
-    /// and retires them, and with every file whose vector has not settled left out,
+    /// position deletion vector has settled added, within a budget of their own the size
+    /// of the append-only merge budget ([`with_settled_vector_files`]), so the rewrite
+    /// drops the rows the vectors delete and retires them, and with every file whose vector has not settled left out,
     /// unless that leaves fewer than two files to merge. A delete that lands on a
     /// picked file during the encode aborts the pass, and one on any other file does
     /// not. A vector has not settled while it changed, as a pick saw it, or a subset
@@ -30188,8 +30194,8 @@ impl CayenneTableProvider {
         let flat = self.data_in_object_native_location();
         let is_s3 = self.data_in_store();
         // The picked files are captured with the position deletes as they stood at
-        // the capture: the scan applies them, and the commit below aborts if any of
-        // the source snapshot's position deletes changed since.
+        // the capture: the scan applies them, and the commit below aborts if a
+        // picked file's position deletes changed since.
         let (source_picked, mut carried) = if flat {
             self.committed_rows_named(source_snapshot_id, &picked_list, &unpicked)
                 .await?
@@ -30356,9 +30362,9 @@ impl CayenneTableProvider {
         };
 
         // A table with no primary key changes its files only by appends and by position
-        // deletes, which name the files this pass picked and which the commit re-checks, so
-        // the commit below carries the files appended during the encode instead of aborting
-        // on them.
+        // deletes. The commit below re-checks the deletes of the files this pass picked and
+        // carries the others with their files, and it carries the files appended during
+        // the encode instead of aborting on them.
         let append_only = self.pk_deletion_strategy.is_position_based();
         // Its merge encodes on one writer, as the full rewrite does. A fan-out merge of files
         // that each filled a writer's first roll — the common shape once a table has been
@@ -64844,9 +64850,10 @@ mod tests {
         assert!(!subset_rewrite_eligibility(false, false, 1, 10, 10, true));
     }
 
-    /// Settled vector files join a pick smallest first while it stays within the
-    /// budget, and the smallest always, so every pass retires some deletes; a picked
-    /// or unsettled file never joins.
+    /// Settled vector files join a pick smallest first while the files added stay
+    /// within their own budget, however full the pick already is, and the smallest
+    /// always, so every pass retires some deletes; a picked or unsettled file never
+    /// joins.
     #[test]
     fn settled_vector_files_join_a_pick_within_the_merge_budget() {
         let files: Vec<(String, u64)> = [("a", 10), ("b", 40), ("c", 30), ("d", 20), ("e", 5)]
@@ -64858,10 +64865,11 @@ mod tests {
             .collect();
         let unsettled: HashSet<String> = HashSet::from(["e.vortex".to_string()]);
         let pick = |max_bytes, max_files| {
+            // The small files the pass merges already fill any budget.
             let candidate = CompactionCandidate {
                 tier: crate::provider::compaction::Tier::Small,
                 paths: vec![files[0].0.as_str()],
-                total_bytes: files[0].1,
+                total_bytes: 1_000_000,
             };
             let picked = with_settled_vector_files(
                 candidate, &files, &vectors, &unsettled, max_bytes, max_files,
@@ -64869,12 +64877,79 @@ mod tests {
             let names: Vec<&str> = picked.paths.iter().map(|path| file_name_of(path)).collect();
             (names, picked.total_bytes)
         };
-        assert_eq!(pick(60, 10), (vec!["a.vortex", "d.vortex", "c.vortex"], 60));
-        assert_eq!(pick(5, 10), (vec!["a.vortex", "d.vortex"], 30));
-        assert_eq!(pick(1_000, 2), (vec!["a.vortex", "d.vortex"], 30));
+        assert_eq!(
+            pick(50, 10),
+            (vec!["a.vortex", "d.vortex", "c.vortex"], 1_000_050)
+        );
+        assert_eq!(pick(5, 10), (vec!["a.vortex", "d.vortex"], 1_000_020));
+        assert_eq!(
+            pick(1_000, 2),
+            (vec!["a.vortex", "d.vortex", "c.vortex"], 1_000_050)
+        );
         assert_eq!(
             pick(1_000, 10),
-            (vec!["a.vortex", "d.vortex", "c.vortex", "b.vortex"], 100)
+            (
+                vec!["a.vortex", "d.vortex", "c.vortex", "b.vortex"],
+                1_000_090
+            )
+        );
+    }
+
+    /// A subset commit retires the rows of the files it merged and keeps those of the
+    /// files it carries; a row of any other file, or of no file, it leaves as it is. A
+    /// merged file's row recording more than the scan applied, or a carried file's row
+    /// memory lacks, refuses the commit.
+    #[test]
+    fn a_subset_commit_lists_only_the_rows_of_files_it_merges_or_carries() {
+        let row = |id: &str, source: Option<&str>, delete_count: i64| crate::metadata::DeleteFile {
+            delete_file_id: id.to_string(),
+            table_id: "t".to_string(),
+            source_data_file_path: source.map(str::to_string),
+            path: format!("{id}.arrow"),
+            path_is_relative: true,
+            format: "arrow_ipc".to_string(),
+            delete_count,
+            file_size_bytes: 0,
+            deletion_type: crate::metadata::DeletionType::PositionBased,
+            sequence_number: 0,
+            reinsert_sequence: None,
+        };
+        let rows = || {
+            vec![
+                row("merged", Some("base/t/s1/p.vortex"), 3),
+                row("carried", Some("base/t/s1/c.vortex"), 2),
+                row("cold", Some("cold/gone.vortex"), 5),
+                row("no-file", None, 1),
+            ]
+        };
+        let picked: HashSet<&str> = HashSet::from(["p.vortex"]);
+        let applied: HashMap<&str, u64> = HashMap::from([("p.vortex", 3)]);
+        let carried: HashSet<&str> = HashSet::from(["c.vortex"]);
+        let held: HashMap<&str, u64> = HashMap::from([("p.vortex", 3), ("c.vortex", 2)]);
+        let split = |rows| {
+            split_subset_delete_rows(rows, &picked, &applied, &carried, &held, Some(("s1", "s2")))
+        };
+
+        let taken = split(rows()).expect("every row of a merged or carried file is accounted for");
+        let retired: Vec<&str> = taken
+            .retired
+            .iter()
+            .map(|row| row.delete_file_id.as_str())
+            .collect();
+        assert_eq!(retired, ["merged"]);
+        assert_eq!(
+            taken.relinked,
+            [("carried".to_string(), "base/t/s2/c.vortex".to_string())]
+        );
+
+        let mut unapplied = rows();
+        unapplied[0].delete_count = 4;
+        assert!(split(unapplied).is_none(), "a merged file's newer delete");
+        let mut unheld = rows();
+        unheld[1].delete_count = 3;
+        assert!(
+            split(unheld).is_none(),
+            "a carried file's delete memory lacks"
         );
     }
 
