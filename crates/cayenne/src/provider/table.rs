@@ -8776,9 +8776,11 @@ fn position_deletes_all_picked(positions: &PositionBitmap, files: &[PartitionedF
 }
 
 /// Whether the subset scan applied the position delete `row` records. `applied` maps
-/// each file the scan read a vector for, by file name, to that vector's length. A
-/// table with no primary key writes each file's whole vector, so the row a vector was
-/// read from never records more positions than the vector holds.
+/// each file the scan read a vector for, by file name, to that vector's length. It
+/// compares counts, not positions, which holds because a table with no primary key
+/// writes each file's whole vector: every new vector of a file is a superset of the
+/// one it replaces, so the row a vector was read from never records more positions
+/// than the vector holds, and a row recording more names a newer vector.
 fn scan_applied_delete_row(
     row: &crate::metadata::DeleteFile,
     applied: &HashMap<&str, u64>,
@@ -29992,7 +29994,9 @@ impl CayenneTableProvider {
     ///
     /// Callers must hold `compaction_lock` and satisfy
     /// [`Self::can_subset_rewrite_current_small_files`]. Returns `Ok(false)` when
-    /// a concurrent append races the encode (generation fence).
+    /// the pass aborts: a concurrent append races the encode (generation fence), a
+    /// delete or a replacement lands during it, or the catalog holds a delete the
+    /// scan did not apply, which reloads the table's deletes when that is safe.
     ///
     /// `source_snapshot_id` and `generation_before` are the snapshot pointer and
     /// [`Self::current_dir_generation`] the caller sampled BEFORE listing
@@ -30431,19 +30435,30 @@ impl CayenneTableProvider {
                 // its catalog's, and clearing the row would drop a delete the scan
                 // did not apply. With writers held, no delete publishes a vector
                 // meanwhile, so the vectors are reloaded from the catalog, and the
-                // next pass takes in the file the row names.
+                // next pass takes in the file the row names. The catalog serves a
+                // change another write buffered before its record commits, and is
+                // unsafe to serve while a write's outcome is unknown, so the reload
+                // waits for sealed changes to publish (they need no lock) and runs
+                // only once neither remains.
                 Ok(_) => {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
-                        "Aborting subset small-file rewrite: the catalog holds a delete it did not read; reloading the table's deletes"
+                        "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
                     );
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
+                    self.wait_for_sealed_publishes().await;
+                    if self.inline_changes_unpublished_by_others()
+                        || self.refuses_work_until_reload()
+                    {
+                        return Ok(false);
+                    }
                     self.refresh_deletion_cache()
                         .await
                         .map_err(|source| Error::Catalog { source })?;
                     // Scans recapture their view, so they apply the reloaded deletes.
+                    self.mark_maintained_aggregates_stale();
                     self.clear_scan_file_statistics_cache();
                     self.notify_scan_input_change();
                     return Ok(false);
@@ -30745,22 +30760,14 @@ impl CayenneTableProvider {
                 return Ok(None);
             }
             let write = self.write_lock_arc().lock_owned().await;
-            if !self.has_inflight_staging_appends_pinned_to_their_snapshot()
-                && !self.inline_changes_unpublished_by_others()
-            {
+            if !self.has_inflight_staging_appends_pinned_to_their_snapshot() {
                 break write;
             }
             drop(write);
-            // An append reserved, or a change buffered with its publish held until
-            // its record commits, between the wait and the lock: let it publish,
-            // within the same deadline. The catalog already serves such a change, so
-            // the deletes this pass reads with the lock held would include one not
-            // yet durable. One the wait does not count is this task's own scope's,
-            // which publishes only after this pass returns.
-            if Instant::now() >= deadline
-                || !(self.staging_appends_pinned_inflight_by_others()
-                    || self.inline_changes_unpublished_by_others())
-            {
+            // An append reserved between the wait and the lock: let it publish,
+            // within the same deadline. One the wait does not count is this
+            // task's own scope's, which publishes only after this pass returns.
+            if Instant::now() >= deadline || !self.staging_appends_pinned_inflight_by_others() {
                 tracing::debug!(
                     target: "cayenne::compaction",
                     table,
@@ -30774,17 +30781,6 @@ impl CayenneTableProvider {
             _write: write,
             _visibility: visibility,
         };
-        // A write that could not learn whether its commit landed leaves the
-        // catalog's state unsafe to serve until the table reloads, so this pass
-        // neither commits nor reloads deletes from it.
-        if self.refuses_work_until_reload() {
-            tracing::debug!(
-                target: "cayenne::compaction",
-                table,
-                "Aborting subset small-file rewrite: an earlier write's outcome is unknown"
-            );
-            return Ok(None);
-        }
         let positions_now = self.pk_deletion_strategy.position_cache().load_full();
         let positions_unchanged = Arc::ptr_eq(&positions_now, positions_at_capture)
             || (positions_now.is_empty() && positions_at_capture.is_empty());

@@ -475,6 +475,106 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
     assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
 }
 
+/// Installs a hook that holds `write_lock` while the pass drains the writes in flight
+/// and queues on the lock, then registers another scope's change with its publish
+/// held (sealed when `sealed`) and releases the lock: the change is buffered after the
+/// pass's drain and before it takes the lock. The held publish lands in the returned
+/// slot, to release once the pass ends.
+fn buffer_a_change_while_the_pass_queues(
+    provider: &CayenneTableProvider,
+    sealed: bool,
+) -> Arc<ParkingMutex<Option<super::super::HeldPublish>>> {
+    const OTHER_SCOPE: u64 = u64::MAX - 1;
+    let slot: Arc<ParkingMutex<Option<super::super::HeldPublish>>> = Arc::default();
+    let out = Arc::clone(&slot);
+    let table = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let write = table.write_lock_arc().lock_owned().await;
+                let _ = locked.send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let held =
+                    table.hold_unpublished(OTHER_SCOPE, super::super::UnpublishedKind::Publish);
+                if sealed {
+                    table.seal_unpublished(OTHER_SCOPE);
+                }
+                *out.lock() = Some(held);
+                drop(write);
+            });
+            is_locked.await.expect("the hook's task takes the lock");
+        })
+    }));
+    slot
+}
+
+/// A change another write buffers with its publish held, while the pass waits for
+/// `write_lock`, does not stop the pass: under steady grouped ingest such a change is
+/// nearly always pending, and it adds no delete row for the pass to retire.
+#[tokio::test]
+async fn pk_less_subset_rewrite_commits_past_a_change_buffered_while_it_queued() {
+    const NAME: &str = "pk_less_subset_buffered_change";
+    let (provider, _temp_dir, _ctx) = four_files_and_a_delete(NAME).await;
+    let held = buffer_a_change_while_the_pass_queues(&provider, true);
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    let committed = tokio::time::timeout(
+        Duration::from_secs(20),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        ),
+    )
+    .await
+    .expect("the pass does not wait out the buffered change")
+    .expect("the subset rewrite runs");
+    assert!(held.lock().is_some(), "fixture: the change was buffered");
+    assert!(committed, "the pass commits while the change is held");
+    drop(held.lock().take());
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..200).collect::<Vec<i64>>()
+    );
+}
+
+/// A pass that meets a delete the in-memory vectors lack, while another write's
+/// change waits for its record to commit, does not reload the table's deletes: the
+/// catalog serves that change before it is durable.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_nothing_while_a_change_awaits_its_commit() {
+    const NAME: &str = "pk_less_subset_change_awaits_commit";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(Arc::clone(&before));
+    let held = buffer_a_change_while_the_pass_queues(&provider, false);
+
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts"
+    );
+    assert!(held.lock().is_some(), "fixture: the change was buffered");
+    assert!(
+        Arc::ptr_eq(&cache.load_full(), &before),
+        "the deletes in memory are unchanged"
+    );
+    drop(held.lock().take());
+}
+
 /// A pass that meets a delete the in-memory vectors lack, while an earlier write's
 /// outcome is unknown, neither commits nor reloads the table's deletes: until the
 /// table reloads, the catalog may hold a change no reader should see yet.
