@@ -185,7 +185,7 @@ jobs:
       # Several steps below call apt-get directly (GH CLI, postgresql-client,
       # git, unzip). This removes the runner image's git-core PPA, whose
       # outages otherwise fail `apt-get install git` with exit 100, and gives
-      # the Ubuntu archives mirror failover.
+      # the Ubuntu archive and security hosts mirror failover.
       - name: Configure apt mirrors
         uses: ./.github/actions/configure-apt
 
