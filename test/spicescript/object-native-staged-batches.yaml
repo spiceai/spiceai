@@ -1,0 +1,216 @@
+name: object-native-staged-batches
+duration: 36s
+tags: []
+description: >
+  Two instances share one state location in a RustFS bucket. A writes
+  (publishes) a keyless dataset; B serves it as a replica. B stages batches of
+  rows as data files in the shared location, through a test-only hook, and
+  sends each batch's declaration to A in the `Publish` RPC of the
+  internal `PublisherService`, at the internal address A's writer lease names;
+  A commits it. Both instances run with `runtime.params.cayenne_vnext:
+  enabled` and `--allow-insecure-connections` (no cluster mTLS), so A,
+  a server, serves `PublisherService` in plaintext on its
+  internal port (`--node-bind-address`, a loopback port of its own). Both
+  instances then read the source's rows and each committed batch's rows
+  exactly once. A batch whose first answer A loses (a test fault) is reported
+  with an unknown outcome, and sent again it is answered as already committed
+  and adds nothing. A batch sent before its slice's predecessor is answered
+  as out of order, with its reason, and adds nothing; an empty batch commits, advancing its
+  slice, so the batch after it commits. With A killed, a batch B sends is not
+  sent; once B takes the dataset over, it answers for the batches A committed
+  from the positions in the log, and commits the next one itself.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+variants:
+  # A drops the answer to the first batch it commits (a test fault).
+  a: { env: { SPICE_TEST_STAGED_BATCH_DROP_REPLIES: '1' } }
+  # B serves the test hook that stages a batch and sends it.
+  b: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-staged-batches
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  # A keyless dataset: its appends need no check against its rows, so they
+  # can be staged anywhere.
+  datasets:
+    - from: postgres:public.ev
+      name: ev
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  # The instances work together, so they run side by side.
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE ev (id bigint, v bigint);
+        INSERT INTO ev VALUES (1, 10), (2, 20);
+    only: a
+  - start: {}
+    only: a
+  - &source_rows
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20']] }
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - <<: *source_rows
+    only: b
+  - assert-status: { dataset: ev, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - assert-status: { dataset: ev, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: b
+
+  # A serves `PublisherService` on its loopback internal port.
+  - assert-log:
+      contains: "Serving staged batches from other instances in plaintext on internal port 127\\.0\\.0\\.1:[0-9]+, because `--allow-insecure-connections` is set"
+    only: a
+
+  # Batch 1 of slice `s`: A commits it and loses its answer, so B cannot tell
+  # whether it committed. Sent again, the one batch is already committed.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 1, "sends": 3, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(10 AS BIGINT), CAST(100 AS BIGINT)), (11, 110), (12, 120))"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes, length: 3 }
+        - { pointer: /outcomes/0/outcome, equals: outcome_unknown }
+        # A's answer, dropped by A's test fault: the batch crossed A's
+        # internal port. A's instance ID ends in its index.
+        - { pointer: /outcomes/0/cause, matches: "^its writer '[^']+-0' answered: .*the reply to a committed staged batch was dropped for a test" }
+        - { pointer: /outcomes/1, equals: { outcome: already_committed, position: 1 } }
+        - { pointer: /outcomes/2, equals: { outcome: already_committed, position: 1 } }
+    only: b
+  - &after_batch_1
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20'], ['10', '100'], ['11', '110'], ['12', '120']] }
+    eventually: 30s
+    only: a
+  - <<: *after_batch_1
+    only: b
+
+  # Batch 3 before batch 2: out of order, naming why, and nothing is added.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes, length: 1 }
+        - { pointer: /outcomes/0/outcome, equals: out_of_order }
+        - { pointer: /outcomes/0/position, equals: 1 }
+        - { pointer: /outcomes/0/reason, matches: "batch 3 of staged slice 's' to dataset 'ev': the slice has committed through batch 1" }
+    only: b
+  - <<: *after_batch_1
+    only: b
+
+  # Batch 2 holds no rows: it commits, advancing the slice, so batch 3
+  # commits next.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "sql": "SELECT CAST(1 AS BIGINT) AS id, CAST(1 AS BIGINT) AS v WHERE false"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: committed, rows: 0 } }
+    only: b
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "sends": 2, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: committed, rows: 1 } }
+        - { pointer: /outcomes/1, equals: { outcome: already_committed, position: 3 } }
+    only: b
+  - &after_batch_3
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20'], ['10', '100'], ['11', '110'], ['12', '120'], ['30', '300']] }
+    eventually: 30s
+    only: a
+  - <<: *after_batch_3
+    only: b
+
+  # A stops without handing writing over: B's batch reaches no instance.
+  - kill-spiced: {}
+    only: a
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 4, "sql": "SELECT CAST(40 AS BIGINT) AS id, CAST(400 AS BIGINT) AS v"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0/outcome, equals: not_sent }
+        - { pointer: /outcomes/0/cause, matches: "^connecting to its writer '[^']+-0' at 'http://127\\.0\\.0\\.1:[0-9]+' failed: " }
+    only: b
+  - <<: *after_batch_3
+    only: b
+
+  # Once A's lease lapses B writes the dataset. It reads the slice's position
+  # from the log: batch 3 is already committed, and batch 4 commits here.
+  - assert-status: { dataset: ev, fields: { writer: '${instances.b.id}' } }
+    eventually: 120s
+    only: b
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: already_committed, position: 3 } }
+    eventually: 60s
+    only: b
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 4, "sql": "SELECT CAST(40 AS BIGINT) AS id, CAST(400 AS BIGINT) AS v"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: committed, rows: 1 } }
+    only: b
+  - query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20'], ['10', '100'], ['11', '110'], ['12', '120'], ['30', '300'], ['40', '400']] }
+    only: b

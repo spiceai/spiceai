@@ -170,6 +170,16 @@ async fn float_comparisons_with_nan_keep_the_rows_datafusion_keeps() {
             let oracle = Arc::new(
                 MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).expect("oracle"),
             );
+            // The oracle's answer depends only on the type and the layout, so it
+            // is computed once and compared with every table state below.
+            let mut cases = Vec::new();
+            for sql in lookups(&data_type) {
+                let expected = rendered(&query(&oracle, "t", &sql).await);
+                if sql.contains("\"K\" = arrow_cast(CAST('NaN'") {
+                    nan_rows_compared += expected.len();
+                }
+                cases.push((sql, expected));
+            }
             for mode in ["file", "memory"] {
                 let name = format!(
                     "nan_{layout}_{}_{mode}",
@@ -194,13 +204,9 @@ async fn float_comparisons_with_nan_keep_the_rows_datafusion_keeps() {
                     ));
                 }
                 for (state, table) in &tables {
-                    for sql in lookups(&data_type) {
-                        let expected = rendered(&query(&oracle, "t", &sql).await);
-                        if sql.contains("\"K\" = arrow_cast(CAST('NaN'") {
-                            nan_rows_compared += expected.len();
-                        }
-                        let got = rendered(&query(table, "t", &sql).await);
-                        if got != expected {
+                    for (sql, expected) in &cases {
+                        let got = rendered(&query(table, "t", sql).await);
+                        if got != *expected {
                             mismatches.push(format!(
                                 "{data_type}, {layout}, {mode} mode, {state}: {sql}: {} rows, expected {}{}",
                                 got.len(),

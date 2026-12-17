@@ -627,8 +627,12 @@ impl CayenneAccelerator {
                     }
                 }
                 // One client for the location.
-                let (store, prefix, identity) =
-                    runtime_state_location::build_unmetered_object_store(
+                let runtime_state_location::LocationStore {
+                    store,
+                    prefix,
+                    identity,
+                    unfinished_uploads,
+                } = runtime_state_location::build_unmetered_object_store(
                         Arc::clone(&secrets),
                         tokio::runtime::Handle::current(),
                         &location,
@@ -670,6 +674,7 @@ impl CayenneAccelerator {
                 };
                 let config = cayenne::metastore::object_native::NativeCatalogConfig {
                     access,
+                    checkpoint_page_uploads: checkpoint_page_uploads(&location.location),
                     ..cayenne::metastore::object_native::NativeCatalogConfig::default()
                 };
                 let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_units(
@@ -682,6 +687,10 @@ impl CayenneAccelerator {
                     .await
                     .map_err(|error| open_failure(&location.location, instance_local, error))?;
                 let native = native.with_data_store(data_store);
+                let native = match unfinished_uploads {
+                    Some(uploads) => native.with_unfinished_uploads(uploads),
+                    None => native,
+                };
                 // The node disk cache reads data files through the meter, so the
                 // data requests measured are the cache's misses.
                 let native = match cayenne::disk_cache::process_disk_cache_or_open()
@@ -1010,15 +1019,16 @@ impl CayenneAccelerator {
                 return Ok(false);
             }
             let location = object_native_location(source)?;
-            let (store, prefix, _) = runtime_state_location::build_unmetered_object_store(
-                source.secrets(),
-                tokio::runtime::Handle::current(),
-                &location,
-                runtime_state_location::StateFeature::CayenneMetastore,
-            )
-            .await
-            .boxed()
-            .context(AccelerationInitializationFailedSnafu)?;
+            let runtime_state_location::LocationStore { store, prefix, .. } =
+                runtime_state_location::build_unmetered_object_store(
+                    source.secrets(),
+                    tokio::runtime::Handle::current(),
+                    &location,
+                    runtime_state_location::StateFeature::CayenneMetastore,
+                )
+                .await
+                .boxed()
+                .context(AccelerationInitializationFailedSnafu)?;
             let head = object_store::path::Path::parse(&prefix)
                 .boxed()
                 .context(AccelerationInitializationFailedSnafu)?
@@ -1176,6 +1186,18 @@ pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<
         params: None,
         source: StateSource::RuntimeState,
     })
+}
+
+/// How many of a checkpoint's pages the catalog at `location` uploads at once:
+/// fewer to a local directory, whose durable writes the device takes one at a
+/// time, than to an object store.
+fn checkpoint_page_uploads(location: &str) -> usize {
+    let local = url::Url::parse(location).is_ok_and(|location| location.scheme() == "file");
+    if local {
+        cayenne::metastore::object_native::LOCAL_CHECKPOINT_PAGE_UPLOADS
+    } else {
+        cayenne::metastore::object_native::NativeCatalogConfig::default().checkpoint_page_uploads
+    }
 }
 
 /// The error of a failure to open the object-native catalog at `location`: one that names
@@ -1501,6 +1523,28 @@ fn ignored_obsolete_param_message(dataset: &str, param: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A catalog in a local directory uploads few checkpoint pages at once, on
+    /// either form of a `file` location; one in an object store keeps the
+    /// catalog's default.
+    #[test]
+    fn a_local_location_uploads_few_checkpoint_pages_at_once() {
+        let object_store = cayenne::metastore::object_native::NativeCatalogConfig::default()
+            .checkpoint_page_uploads;
+        assert_eq!(object_store, 32);
+        for (location, expected) in [
+            ("file:///var/lib/spice/state/", 2),
+            ("file://localhost/var/lib/spice/state", 2),
+            ("s3://bucket/state/", object_store),
+            (
+                "abfss://container@account.dfs.core.windows.net/state/",
+                object_store,
+            ),
+            ("gs://bucket/state/", object_store),
+        ] {
+            assert_eq!(checkpoint_page_uploads(location), expected, "{location}");
+        }
+    }
 
     /// A missing bucket, rejected credentials and a denied identity each name the
     /// `runtime.state` setting to fix,
