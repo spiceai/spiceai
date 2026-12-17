@@ -16,7 +16,7 @@ All criteria must be met for the connector to be considered Beta, with exception
 | Databricks (mode: spark_connect) | ✅           | @Sevenannn      |
 | Databricks (mode: sql_warehouse) | ✅           | @lukekim        |
 | Debezium                         | ➖           |                 |
-| Delta Lake                       | ✅           | @Sevenannn      |
+| Delta Lake                       | ✅           | @Sevenannn (confirmed 2026-12-17) |
 | Dremio                           | ✅           | @Sevenannn      |
 | DuckDB                           | ✅           | @peasee         |
 | DuckLake                         | ✅           | @sgrebnov       |
@@ -28,7 +28,7 @@ All criteria must be met for the connector to be considered Beta, with exception
 | Git                              | ✅           | @lukekim        |
 | GitHub                           | ✅           | @peasee         |
 | Glue                             | ✅           | @lukekim        |
-| GraphQL                          | ✅           | @peasee         |
+| GraphQL                          | ✅           | @peasee (confirmed 2026-12-17) |
 | HTTP/HTTPS                       | ✅           | @lukekim        |
 | Hugging Face                     | ➖           |                 |
 | Iceberg                          | ✅           | @phillipleblanc |

@@ -16,11 +16,11 @@ All criteria must be met for the connector to be considered Stable, with excepti
 | Databricks (mode: spark_connect) | ✅              | @lukekim        |
 | Databricks (mode: sql_warehouse) | ✅              | @lukekim        |
 | Debezium                         | ➖              |                 |
-| Delta Lake                       | ✅              | @Sevenannn      |
+| Delta Lake                       | ✅              | @Sevenannn (confirmed 2026-12-17) |
 | Dremio                           | ✅              | @Sevenannn      |
 | DuckDB                           | ✅              | @peasee         |
 | DuckLake                         | ➖              |                 |
-| DynamoDB                         | ✅              | @krinart        |
+| DynamoDB                         | ✅              | @krinart (confirmed 2026-12-17) |
 | File                             | ✅              | @ewgenius       |
 | FlightSQL                        | ✅              | @lukekim        |
 | FTP/SFTP                         | ➖              |                 |

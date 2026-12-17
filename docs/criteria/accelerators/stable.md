@@ -9,7 +9,7 @@ All criteria must be met for the accelerator to be considered Stable, with excep
 | Accelerator             | Stable Quality | DRI Sign-off |
 | ----------------------- | -------------- | ------------ |
 | Arrow                   | ✅              | @peasee      |
-| Cayenne                 | ✅              | @peasee      |
+| Cayenne                 | ✅              | @peasee (confirmed 2026-12-17) |
 | DuckDB                  | ✅              | @peasee      |
 | SQLite                  | ➖              |              |
 | PostgreSQL<sup>\*</sup> | ➖              |              |
