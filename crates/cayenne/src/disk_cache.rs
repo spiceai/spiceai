@@ -419,7 +419,7 @@ fn quarantine_warning(dir: &str, dropped: u64, total: u64) -> Option<String> {
     (dropped > 0).then(|| {
         let dir = blocks_dir(dir);
         format!(
-            "The Cayenne warm tier dropped {dropped} of {total} files in '{dir}' at startup because they failed their checks, so their data will be read from the object store again. See: {CAYENNE_DOCS}"
+            "The Cayenne warm tier dropped {dropped} of {total} files in '{dir}' at startup because they failed their checks. Check the disk that holds '{dir}'. See: {CAYENNE_DOCS}"
         )
     })
 }
@@ -431,14 +431,9 @@ fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<Strin
         let root = dir;
         let dir = blocks_dir(dir);
         let cause = cause.unwrap_or("unknown");
-        let (files, them, it) = if count == 1 {
-            ("file", "that file", "it")
-        } else {
-            ("files", "those files", "them")
-        };
+        let files = if count == 1 { "file" } else { "files" };
         format!(
-            "The Cayenne warm tier failed to write the index of {count} {files} in '{dir}' at startup, so it serves {them} from a scan of {its} contents, and every start scans {it} again, which takes longer. Check the disk that holds '{root}'. Cause: {cause}. See: {CAYENNE_DOCS}",
-            its = if count == 1 { "its" } else { "their" },
+            "The Cayenne warm tier failed to write the index of {count} {files} in '{dir}' at startup, so every start takes longer. Check the disk that holds '{root}'. Cause: {cause}. See: {CAYENNE_DOCS}",
         )
     })
 }
@@ -446,14 +441,14 @@ fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<Strin
 /// The WARN for a close that failed with `cause`.
 fn close_failure_warning(dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier at '{dir}' failed to close cleanly, so the next start rescans its last file and takes longer. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' did not close cleanly, so the next start takes longer. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN for a close that did not finish within `waited`.
 fn close_timeout_warning(dir: &str, waited: Duration) -> String {
     format!(
-        "The Cayenne warm tier at '{dir}' failed to close within {:.1} s of shutdown, so the next start rescans its last file and takes longer. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier at '{dir}' did not close within {:.1} s of shutdown, so the next start takes longer. See: {CAYENNE_DOCS}",
         waited.as_secs_f64()
     )
 }
@@ -510,7 +505,7 @@ fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
     let cause = cause.unwrap_or(UNVERIFIED_RANGE);
     let errors = if count == 1 { "error" } else { "errors" };
     format!(
-        "The Cayenne warm tier at '{dir}' had {count} {errors} in the last minute (reading, storing or removing blocks), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' had {count} {errors} in the last minute. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -531,7 +526,7 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
         String::new()
     };
     Some(format!(
-        "The Cayenne warm tier at '{dir}' had {errors} {errors_word} (reading, storing or removing blocks) and {timeouts} {reads_word} that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' had {errors} {errors_word} and {timeouts} {reads_word} that timed out in the last minute. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
     ))
 }
 
@@ -539,7 +534,7 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
 /// an eviction could not be made durable.
 fn turned_off_warning(location: &str, dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' serves nothing until restart because a removal could not be saved, so reads of that location's data not in memory go to the object store. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is off until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -691,7 +686,7 @@ fn reconcile_warning_due(last: &mut Option<Instant>, now: Instant) -> bool {
 /// not read the files the committed state names, for `cause`.
 fn reconcile_warning(dataset: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier failed to read the committed files of dataset '{dataset}', so it does not remove the files the dataset no longer uses until a later attempt succeeds; query results are unchanged. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier failed to read the committed files of dataset '{dataset}', so it keeps files the dataset no longer uses until a later attempt succeeds. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -832,7 +827,7 @@ mod tests {
     fn reconcile_warnings_name_the_dataset_and_come_once_a_minute() {
         assert_eq!(
             reconcile_warning("orders", "the head is unreadable"),
-            "The Cayenne warm tier failed to read the committed files of dataset 'orders', so it does not remove the files the dataset no longer uses until a later attempt succeeds; query results are unchanged. Cause: the head is unreadable. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier failed to read the committed files of dataset 'orders', so it keeps files the dataset no longer uses until a later attempt succeeds. Cause: the head is unreadable. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         let now = Instant::now();
         let mut last = None;
@@ -847,7 +842,7 @@ mod tests {
     fn close_timeout_warning_names_the_dir_and_the_wait() {
         assert_eq!(
             close_timeout_warning("/data/warm", Duration::from_millis(1500)),
-            "The Cayenne warm tier at '/data/warm' failed to close within 1.5 s of shutdown, so the next start rescans its last file and takes longer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' did not close within 1.5 s of shutdown, so the next start takes longer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -856,7 +851,7 @@ mod tests {
         assert_eq!(
             quarantine_warning("/data/warm", 2, 7).as_deref(),
             Some(
-                "The Cayenne warm tier dropped 2 of 7 files in '/data/warm/blocks' at startup because they failed their checks, so their data will be read from the object store again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier dropped 2 of 7 files in '/data/warm/blocks' at startup because they failed their checks. Check the disk that holds '/data/warm/blocks'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(quarantine_warning("/data/warm", 0, 7), None);
@@ -867,13 +862,13 @@ mod tests {
         assert_eq!(
             unindexed_warning("/data/warm", 1, Some("disk full")).as_deref(),
             Some(
-                "The Cayenne warm tier failed to write the index of 1 file in '/data/warm/blocks' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier failed to write the index of 1 file in '/data/warm/blocks' at startup, so every start takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(
             unindexed_warning("/data/warm", 3, Some("disk full")).as_deref(),
             Some(
-                "The Cayenne warm tier failed to write the index of 3 files in '/data/warm/blocks' at startup, so it serves those files from a scan of their contents, and every start scans them again, which takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier failed to write the index of 3 files in '/data/warm/blocks' at startup, so every start takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(unindexed_warning("/data/warm", 0, Some("disk full")), None);
@@ -883,7 +878,7 @@ mod tests {
     fn close_failure_warning_names_the_dir_the_cause_and_the_docs() {
         assert_eq!(
             close_failure_warning("/data/warm", "disk full"),
-            "The Cayenne warm tier at '/data/warm' failed to close cleanly, so the next start rescans its last file and takes longer. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' did not close cleanly, so the next start takes longer. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -891,11 +886,11 @@ mod tests {
     fn errors_warning_names_the_dir_the_count_and_the_cause() {
         assert_eq!(
             errors_warning("/data/warm", 3, Some("Failed to read warm tier file x")),
-            "The Cayenne warm tier at '/data/warm' had 3 errors in the last minute (reading, storing or removing blocks), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' had 3 errors in the last minute. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
             errors_warning("/data/warm", 1, None),
-            "The Cayenne warm tier at '/data/warm' had 1 error in the last minute (reading, storing or removing blocks), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: a byte range in the warm tier did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' had 1 error in the last minute. Check the disk that holds '/data/warm'. Last cause: a byte range in the warm tier did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -916,13 +911,13 @@ mod tests {
         assert_eq!(
             minute_warning(dir, 0, 5, None).as_deref(),
             Some(
-                "The Cayenne warm tier at '/data/warm' had 0 errors (reading, storing or removing blocks) and 5 block reads that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier at '/data/warm' had 0 errors and 5 block reads that timed out in the last minute. Check the disk that holds '/data/warm'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(
             minute_warning(dir, 1, 1, Some("Failed to read warm tier file x")).as_deref(),
             Some(
-                "The Cayenne warm tier at '/data/warm' had 1 error (reading, storing or removing blocks) and 1 block read that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier at '/data/warm' had 1 error and 1 block read that timed out in the last minute. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
     }
@@ -935,7 +930,7 @@ mod tests {
                 "/srv/.spice/data/warm",
                 "Failed to write tombstone: No space left on device (os error 28)"
             ),
-            "The Cayenne warm tier for 's3://bucket/state/' serves nothing until restart because a removal could not be saved, so reads of that location's data not in memory go to the object store. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier for 's3://bucket/state/' is off until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }

@@ -19,7 +19,7 @@ sources:
 # as they do on a dataset larger than memory: `cache-off` reads every miss
 # from the store, `disk-cache` from the warm tier, and `segment-2g` holds the
 # whole working set in memory. The arms other than `disk-cache` set the warm
-# tier's size to 0, so it holds nothing.
+# tier's size to 0, so it is off.
 variants:
   cache-off:
     spicepod:
@@ -85,9 +85,9 @@ steps:
         INSERT INTO kv SELECT i, (i * 7919) % 1000, (i * 2654435761) % 1000000007, md5(i::text) FROM generate_series(1::bigint, 2000000::bigint) i;
         ANALYZE kv;
   - start: {}
-  - assert-log: { contains: ["The Cayenne warm tier for 's3://[^']+' holds up to [0-9.]+ [MGT]iB at '[^']+'"] }
+  - assert-log: { contains: ["The Cayenne warm tier for 's3://[^']+' uses up to [0-9.]+ [MGT]iB at '[^']+'"] }
     only: disk-cache
-  - assert-log: { lacks: ['The Cayenne warm tier for .* holds up to'] }
+  - assert-log: { lacks: ['The Cayenne warm tier for .* uses up to'] }
     except: disk-cache
   - query: SELECT count(*) AS n, sum(v) AS sv, count(DISTINCT grp) AS g, min(s) AS lo, max(s) AS hi FROM kv
   - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/kv-, contains: .vortex, min: 4 }

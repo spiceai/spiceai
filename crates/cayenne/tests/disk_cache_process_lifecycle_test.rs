@@ -406,13 +406,13 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier dropped 1 of 2 files in '{}' at startup because they failed their checks, so their data will be read from the object store again. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
-        dir.path().join("blocks").display()
+        "WARN cayenne::disk_cache: The Cayenne warm tier dropped 1 of 2 files in '{blocks}' at startup because they failed their checks. Check the disk that holds '{blocks}'. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        blocks = dir.path().join("blocks").display()
     );
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
     let idx = slabs.join("slab-00000001.idx");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '{root}'. Cause: Failed to write warm tier file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so every start takes longer. Check the disk that holds '{root}'. Cause: Failed to write warm tier file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         dir = dir.path().join("blocks").display(),
         root = dir.path().display(),
         idx = idx.display(),
@@ -508,7 +508,7 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let failed = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' failed to close cleanly, so the next start rescans its last file and takes longer. Cause: ",
+        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' did not close cleanly, so the next start takes longer. Cause: ",
         dir.path().display()
     );
     assert_eq!(output.matches(&failed).count(), 1, "{output}");

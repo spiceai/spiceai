@@ -125,7 +125,7 @@ Non-goals for v1:
 | **Free space a whole slab at a time, the slab worth least per byte by a read-frequency estimate** | Per-block LRU or W-TinyLFU (`moka`) | Slabs can only be freed whole, so per-block verdicts would be advice. Frequency and LRU were within noise (refetch ratio 1.127 against 1.125, spread 0.013; prototype harness) | [Budget and freeing space](#budget-and-freeing-space) |
 | **Admit every block a read fetches** | A scan rule that streams large reads past the warm tier | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB warm tier, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and freeing space](#budget-and-freeing-space) |
 | **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | |
-| **On by default, no switch** | Off by default behind a switch, as first shipped in #16893 | A switch is one more decision for every user; a size of `0` already makes the warm tier hold nothing, and one that cannot hold data reports capacity `0` | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
+| **On by default, no switch** | Off by default behind a switch, as first shipped in #16893 | A switch is one more decision for every user; a size of `0` already turns the warm tier off, and one that cannot hold data reports capacity `0` | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## How it works
 
@@ -331,17 +331,17 @@ per byte.
 
 #### Sizing
 
-`cayenne_warm_tier_mb`, when set, is the budget on any mount; `0` makes the
-warm tier hold nothing. Otherwise:
+`cayenne_warm_tier_mb`, when set, is the budget on any mount; `0` turns the
+warm tier off. Otherwise:
 
 | Where the warm directory is | Nothing set | `cayenne_warm_tier_path` set, no size |
 |---|---|---|
 | Not in a container | Half the volume | The whole volume less the reserve |
 | In a container, on a volume of its own | Half the volume | The whole volume less the reserve |
 | In a container, on its root filesystem or an `emptyDir`, storage limit declared | Half of the limit | Half of the limit |
-| The same, no storage limit declared | Holds nothing | An eighth of memory, clamped to 2–16 GiB |
+| The same, no storage limit declared | Off | An eighth of memory, clamped to 2–16 GiB |
 | Volume size unreadable | An eighth of memory, clamped to 2–16 GiB | An eighth of memory, clamped to 2–16 GiB |
-| In-memory or network filesystem | Holds nothing | Holds nothing |
+| In-memory or network filesystem | Off | Off |
 
 A container sees the node's disk, not its own storage limit, so on its root
 filesystem or an `emptyDir` the budget comes from the limit the deployment
@@ -459,8 +459,8 @@ never a failed query or a wrong row.
 
 | Failure | What happens |
 |---|---|
-| Directory unwritable, locked by another warm tier in this or another process, or unreadable at open | The warm tier holds nothing for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
-| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | The warm tier holds nothing for the run, one WARN even for the default: the volume may be in memory or remote |
+| Directory unwritable, locked by another warm tier in this or another process, or unreadable at open | The warm tier is off for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
+| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | The warm tier is off for the run, one WARN even for the default: the volume may be in memory or remote |
 | Directory unwritable or deleted while running | Entry writes fail and are counted; reads go to the store |
 | Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims |
 | Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_tier_errors{operation="read_timeout"}` |
@@ -739,7 +739,7 @@ sized from that volume. On the container's root filesystem (`/` when it is
 Kubernetes `emptyDir`, both the node's disk, the warm tier takes half of the
 storage limit `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES` declares (a positive
 number of bytes; unset, empty, `0` or not a number declares none); with no
-limit declared the default holds nothing with one INFO line, and a path
+limit declared the default warm tier is off with one INFO line, and a path
 without a size gets the eighth of memory. The limit never raises or caps a
 configured size. In-memory
 filesystems (tmpfs, ramfs) and network or remote filesystems (NFS, SMB, Ceph,
@@ -748,7 +748,7 @@ Lustre, 9p, virtiofs, and FUSE, `fuse` or `fuse.<subtype>` such as
 warm tier was configured explicitly. Detection reads `/proc/self/mountinfo` and is
 Linux-only: on other platforms no filesystem is refused and the size comes
 from the volume. On Linux, when it cannot tell the directory's filesystem
-type, the warm tier holds nothing, with a WARN. A
+type, the warm tier is off, with a WARN. A
 container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 `/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
 `/` counts as the container's root only when it is an image filesystem, so a
