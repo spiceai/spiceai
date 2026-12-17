@@ -118,6 +118,16 @@ pub enum StageBatchAs {
     Files,
 }
 
+/// The largest batch a table stages carrying its rows
+/// ([`AcceleratedStore::staged_rows_bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedRowsBound {
+    /// The most rows.
+    pub max_rows: usize,
+    /// The most bytes of rows in memory.
+    pub max_bytes: usize,
+}
+
 /// A batch [`AcceleratedStore::stage_batch`] staged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedBatch {
@@ -158,6 +168,12 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// [`Self::publish_staged_batch`]; a table that does not is written
     /// directly. No default, so every implementation answers for itself.
     fn stages_batches(&self) -> bool;
+
+    /// The largest batch [`Self::stage_batch`] stages carrying its rows when
+    /// the engine picks the form; `None` when it stages every batch as data
+    /// files. A batch within the bound may still be written as files. No
+    /// default, so every implementation answers for itself.
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound>;
 
     /// Stages `data` for the dataset's publisher to commit, as batch `number`
     /// (from 1) of the stager's `slice`, and returns the batch, encoded for

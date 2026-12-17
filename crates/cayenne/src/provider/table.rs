@@ -46246,6 +46246,19 @@ impl CayenneTableProvider {
             && ipc_len <= inline_max_bytes
     }
 
+    /// The most rows, and the most bytes of rows in memory, of an append the
+    /// inline tier may take as one entry: its caps on an entry's rows, on what
+    /// an append's admission buffers, and on an entry's stream. `None` for a
+    /// table that keeps no rows inline.
+    pub(crate) fn inline_append_bound(&self) -> Option<(usize, usize)> {
+        let rows = self.context.inline_max_rows();
+        let bytes = self
+            .context
+            .inline_max_buffer_bytes()
+            .min(self.context.inline_max_bytes());
+        (rows != 0 && bytes != 0).then_some((rows, bytes))
+    }
+
     /// A buffer that takes an append's batches while they are within what the
     /// inline tier reads to judge an append: the caps an append's admission
     /// buffers its stream under before it encodes anything.

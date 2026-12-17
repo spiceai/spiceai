@@ -30,10 +30,22 @@ limitations under the License.
 //! restarted instance never reuses one) whose batches it numbers from 1. It
 //! takes every export waiting, up to [`FLUSH_ROWS`] rows and [`FLUSH_BYTES`]
 //! bytes, and stages them as one batch, then sends that batch to the
-//! dataset's writer from a task of its own. While earlier batches are sent
-//! and committed, a lane stages its next one: it keeps up to [`DEPTH`]
-//! batches staging or sent and not yet answered, and stages one at a time,
-//! in number order.
+//! dataset's writer from a task of its own.
+//!
+//! A small batch is staged carrying its rows, which takes no time to speak
+//! of, and its writer commits the batches sent together in one record. So a
+//! lane keeps one small batch in flight: while a batch of its slice is sent
+//! and not yet answered, it takes its next one only when that batch cannot
+//! carry its rows, because it is over what the dataset stages as rows
+//! ([`staged_ingest::staged_rows_bound`]) or the dataset stages none
+//! ([`starts_batch`]). Otherwise it waits for its batches to be answered,
+//! then takes everything that waited meanwhile as one batch: the exports
+//! that arrive during a commit share the next one, instead of each being
+//! sent alone and committed behind its predecessor. A batch too large to
+//! carry its rows is written as data files, which takes long enough for the
+//! lane to stage it while earlier batches are sent and committed: it then
+//! keeps up to [`DEPTH`] batches staging or sent and not yet answered, and
+//! stages one at a time, in number order.
 //!
 //! The first lane takes whatever is waiting whenever it has room. The others
 //! open with the load: one takes a batch only when what is waiting fills at
@@ -91,6 +103,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
+use data_accelerator_api::{StageBatchAs, StagedBatchForm, StagedRowsBound};
+
 use crate::datafusion::DataFusion;
 use crate::opentelemetry_logs::LOGS_STORE_SCHEMA;
 use crate::staged_ingest::{self, Sent};
@@ -115,8 +129,16 @@ const _: () = assert!(3 * IN_FLIGHT <= staged_ingest::PUBLISHER_MAX_WAITING_COMM
 /// of every slice until a later batch of the lane has been answered out of
 /// order, or for at most `<millis>` milliseconds, so a later batch reaches
 /// the writer ahead of it. Once the lane has seen a batch out of order, the
-/// batch is not held. Not a setting.
+/// batch is not held. Only a batch staged as data files is held: a lane
+/// sends no later batch while one that carries its rows is unanswered, so
+/// holding that one could only run out its time. Not a setting.
 const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
+
+/// For tests: `files` stages every batch of every lane as data files, so the
+/// lanes keep several batches in flight whatever their size, and `rows`
+/// stages every batch carrying its rows, failing the exports of one that
+/// cannot. Unset, the engine picks each batch's form. Not a setting.
+const FORM_ENV: &str = "SPICE_TEST_OTLP_STAGING_FORM";
 
 /// Enough for a lane to stage its next batch while its earlier ones wait for
 /// a writer whose commits are grouped: one in the group being recorded, one
@@ -173,6 +195,28 @@ fn parse_hold_send(value: &str) -> Option<(u64, Duration)> {
     ))
 }
 
+fn parse_form(value: &str) -> Option<StageBatchAs> {
+    match value {
+        "files" => Some(StageBatchAs::Files),
+        "rows" => Some(StageBatchAs::Rows),
+        _ => None,
+    }
+}
+
+/// [`FORM_ENV`]: the form the lanes stage their batches in; the engine's
+/// choice when unset.
+static FORM: LazyLock<StageBatchAs> = LazyLock::new(|| {
+    let Ok(value) = std::env::var(FORM_ENV) else {
+        return StageBatchAs::EngineChoice;
+    };
+    parse_form(&value).unwrap_or_else(|| {
+        tracing::warn!(
+            "Ignoring `{FORM_ENV}={value}`, so the engine picks the form of each staged batch: it takes `files` or `rows`, and is for tests only."
+        );
+        StageBatchAs::EngineChoice
+    })
+});
+
 static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     let value = std::env::var(HOLD_SEND_ENV).ok()?;
     let hold = parse_hold_send(&value);
@@ -192,6 +236,7 @@ static STAGERS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Stager>>>> =
 /// Reads the test settings now, so they are logged at startup.
 pub(crate) fn check_settings() {
     LazyLock::force(&HOLD_SEND);
+    LazyLock::force(&FORM);
 }
 
 /// Whether this instance stores `table`'s exports through staged batches:
@@ -388,7 +433,7 @@ struct Staging {
     /// sent.
     started: tokio::time::Instant,
     exports: Vec<Export>,
-    task: JoinHandle<Result<Vec<u8>, String>>,
+    task: JoinHandle<Result<data_accelerator_api::StagedBatch, String>>,
     turn: Turn,
 }
 
@@ -446,9 +491,18 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
         tokio::pin!(changed);
         changed.as_mut().enable();
         let room = state.has_room();
-        if room && let Some((exports, turn)) = state.take_batch() {
-            state.start_staging(exports, turn);
-            continue;
+        if room {
+            // Only a lane with batches unanswered needs it: one with none
+            // takes whatever waits.
+            let carried = if state.in_flight.is_empty() {
+                None
+            } else {
+                state.carried_rows_bound().await
+            };
+            if let Some((exports, turn)) = state.take_batch(carried) {
+                state.start_staging(exports, turn);
+                continue;
+            }
         }
         tokio::select! {
             biased;
@@ -485,6 +539,25 @@ fn may_take(lane: usize, own: bool, rows: usize, bytes: usize) -> bool {
     own || lane == 0 || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
 }
 
+/// Whether a lane with `unanswered` batches sent and not yet answered starts
+/// staging a batch of `rows` rows and `bytes` bytes now. With none unanswered
+/// it does. With some, only a batch that cannot carry its rows, whose
+/// staging writes data files: one past `carried`, the largest batch the
+/// dataset stages as rows, or any batch when it stages none (`None`), and
+/// while fewer than [`DEPTH`] are unanswered. A batch that can carry its
+/// rows waits for the lane's batches to be answered, and by then holds
+/// everything that waited with it.
+fn starts_batch(
+    unanswered: usize,
+    rows: usize,
+    bytes: usize,
+    carried: Option<StagedRowsBound>,
+) -> bool {
+    let carries_rows =
+        carried.is_some_and(|bound| rows <= bound.max_rows && bytes <= bound.max_bytes);
+    unanswered == 0 || (unanswered < DEPTH && !carries_rows)
+}
+
 /// Lane `lane`'s next batch, with its [`Turn`]: its `own` exports (of a slice
 /// given up) first, then those waiting in `stager`, in order, as
 /// [`batch_of`] takes them. `None` when no export waits, the lane does not
@@ -494,9 +567,21 @@ fn take(
     lane: usize,
     own: &mut VecDeque<Export>,
 ) -> Option<(Vec<Export>, Turn)> {
+    take_if(stager, lane, own, |_, _| true)
+}
+
+/// [`take`], when `starts` also accepts the batch's rows and bytes
+/// ([`starts_batch`]); judged under the queue's lock, with the batch the
+/// lane would take.
+fn take_if(
+    stager: &Arc<Stager>,
+    lane: usize,
+    own: &mut VecDeque<Export>,
+    starts: impl FnOnce(usize, usize) -> bool,
+) -> Option<(Vec<Export>, Turn)> {
     let mut waiting = stager.waiting.lock();
     let (count, rows, bytes) = batch_of(own.iter().chain(waiting.exports.iter()));
-    if count == 0 || !may_take(lane, !own.is_empty(), rows, bytes) {
+    if count == 0 || !may_take(lane, !own.is_empty(), rows, bytes) || !starts(rows, bytes) {
         return None;
     }
     // Under the lock, so the batch it is taken for is not taken by another
@@ -537,7 +622,9 @@ async fn front_outcome(in_flight: &mut VecDeque<InFlight>) -> Outcome {
 }
 
 /// The staged batch, once `staging` ends; never, while none is staging.
-async fn staged_batch(staging: &mut Option<Staging>) -> Result<Vec<u8>, String> {
+async fn staged_batch(
+    staging: &mut Option<Staging>,
+) -> Result<data_accelerator_api::StagedBatch, String> {
     match staging.as_mut() {
         Some(batch) => (&mut batch.task)
             .await
@@ -548,13 +635,32 @@ async fn staged_batch(staging: &mut Option<Staging>) -> Result<Vec<u8>, String> 
 
 impl Lane {
     /// Whether the lane may stage another batch: one at a time, and at most
-    /// [`DEPTH`] staging or sent and not yet answered.
+    /// [`DEPTH`] staging or sent and not yet answered. Which batch it then
+    /// takes also depends on the batch ([`starts_batch`]).
     fn has_room(&self) -> bool {
         self.staging.is_none() && self.in_flight.len() < DEPTH
     }
 
-    fn take_batch(&mut self) -> Option<(Vec<Export>, Turn)> {
-        take(&self.stager, self.index, &mut self.waiting)
+    /// The largest batch the lane's dataset stages carrying its rows, as the
+    /// lanes stage them ([`FORM`]): none when a test stages every batch as
+    /// data files.
+    async fn carried_rows_bound(&self) -> Option<StagedRowsBound> {
+        if *FORM == StageBatchAs::Files {
+            return None;
+        }
+        staged_ingest::staged_rows_bound(&self.df, &self.dataset).await
+    }
+
+    /// The lane's next batch, when it starts one now: `carried` is the
+    /// largest batch its dataset stages as rows ([`starts_batch`]).
+    fn take_batch(&mut self, carried: Option<StagedRowsBound>) -> Option<(Vec<Export>, Turn)> {
+        let unanswered = self.in_flight.len();
+        take_if(
+            &self.stager,
+            self.index,
+            &mut self.waiting,
+            |rows, bytes| starts_batch(unanswered, rows, bytes, carried),
+        )
     }
 
     fn slice(&self) -> String {
@@ -608,7 +714,7 @@ impl Lane {
                 ));
             tokio::time::timeout(
                 STAGE_DEADLINE,
-                staged_ingest::stage(&df, &dataset, data, &slice, number),
+                staged_ingest::stage_as(&df, &dataset, data, &slice, number, *FORM),
             )
             .await
             .unwrap_or_else(|_| {
@@ -630,7 +736,7 @@ impl Lane {
 
     /// The batch being staged has been: send it, unless its slice was given
     /// up meanwhile.
-    fn sent_staged(&mut self, staged: Result<Vec<u8>, String>) {
+    fn sent_staged(&mut self, staged: Result<data_accelerator_api::StagedBatch, String>) {
         let Some(Staging {
             generation,
             number,
@@ -662,6 +768,16 @@ impl Lane {
         self.next = number + 1;
         self.last_staged = Some(started);
         let slice = self.slice();
+        let form = staged.form;
+        let staged = staged.bytes;
+        tracing::debug!(
+            "Staged batch {number} of staged slice '{slice}' of dataset '{}' {}",
+            self.dataset,
+            match form {
+                StagedBatchForm::Rows => "carrying its rows",
+                StagedBatchForm::Files => "as data files",
+            }
+        );
         if !self.in_flight.is_empty() && !self.logged_overlap {
             self.logged_overlap = true;
             tracing::debug!(
@@ -671,7 +787,7 @@ impl Lane {
             );
         }
         let out_of_order = Arc::clone(&self.logged_out_of_order);
-        let held = HOLD_SEND.filter(|(held, _)| *held == number);
+        let held = HOLD_SEND.filter(|(held, _)| *held == number && form == StagedBatchForm::Files);
         let df = Arc::clone(&self.df);
         let dataset = self.dataset.clone();
         let committed = self.committed.subscribe();
@@ -962,7 +1078,7 @@ mod tests {
         let sent = tokio::time::Instant::now();
         lane.last_staged = Some(sent);
         stager.queue(export(&stager, 1));
-        let (exports, turn) = lane.take_batch().expect("a batch");
+        let (exports, turn) = lane.take_batch(None).expect("a batch");
         lane.start_staging(exports, turn);
         let attempt = staged_batch(&mut lane.staging).await;
         assert!(
@@ -1119,6 +1235,150 @@ mod tests {
             take(&stager, 1, &mut own).map(|(exports, _turn)| taken(&exports)),
             Some(vec![FLUSH_ROWS])
         );
+    }
+
+    /// The largest batch the tests' dataset stages carrying its rows.
+    const CARRIED: StagedRowsBound = StagedRowsBound {
+        max_rows: 1_000,
+        max_bytes: 10_000,
+    };
+
+    /// With no batch unanswered a lane starts any batch. With one unanswered
+    /// it starts only a batch that cannot carry its rows: one past the bound
+    /// by rows or by bytes, or any batch of a dataset that stages none as
+    /// rows. A batch at the bound still carries its rows, so it waits. With
+    /// [`DEPTH`] unanswered it starts none.
+    #[test]
+    fn a_lane_starts_a_batch_that_carries_its_rows_only_with_none_unanswered() {
+        let small = (1, 1);
+        let at_the_bound = (CARRIED.max_rows, CARRIED.max_bytes);
+        let past_the_rows = (CARRIED.max_rows + 1, 1);
+        let past_the_bytes = (1, CARRIED.max_bytes + 1);
+        let started = |unanswered: usize, carried: Option<StagedRowsBound>| {
+            [small, at_the_bound, past_the_rows, past_the_bytes]
+                .map(|(rows, bytes)| starts_batch(unanswered, rows, bytes, carried))
+        };
+        assert_eq!(started(0, Some(CARRIED)), [true, true, true, true]);
+        assert_eq!(started(0, None), [true, true, true, true]);
+        for unanswered in 1..DEPTH {
+            assert_eq!(
+                started(unanswered, Some(CARRIED)),
+                [false, false, true, true],
+                "with {unanswered} batch(es) unanswered"
+            );
+            assert_eq!(
+                started(unanswered, None),
+                [true, true, true, true],
+                "a dataset that stages no rows, with {unanswered} batch(es) unanswered"
+            );
+        }
+        assert_eq!(started(DEPTH, Some(CARRIED)), [false, false, false, false]);
+        assert_eq!(started(DEPTH, None), [false, false, false, false]);
+    }
+
+    /// A lane on `stager` whose dataset does not exist: for what it takes.
+    async fn idle_lane(stager: &Arc<Stager>) -> Lane {
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        Lane {
+            df,
+            dataset: "no_such_dataset".to_string(),
+            index: 0,
+            stager: Arc::clone(stager),
+            generation: 0,
+            next: 1,
+            committed: watch::Sender::new(0),
+            waiting: VecDeque::new(),
+            staging: None,
+            in_flight: VecDeque::new(),
+            logged_overlap: false,
+            logged_out_of_order: Arc::new(AtomicBool::new(false)),
+            last_staged: None,
+        }
+    }
+
+    /// A batch of `lane` sent and never answered.
+    fn unanswered(lane: &mut Lane, stager: &Arc<Stager>) {
+        stager.queue(export(stager, 1));
+        let (exports, turn) = take(stager, 0, &mut VecDeque::new()).expect("a turn is free");
+        let number = lane.next;
+        lane.next += 1;
+        lane.in_flight.push_back(InFlight {
+            number,
+            exports,
+            sending: tokio::spawn(std::future::pending()),
+            _turn: turn,
+        });
+    }
+
+    /// While a batch of its slice is unanswered, a lane leaves the exports
+    /// that can ride as rows waiting, however many arrive, and takes all of
+    /// them as one batch once its batches are answered. A batch too large to
+    /// carry its rows it takes at once, up to [`DEPTH`] unanswered; and every
+    /// batch, when its dataset stages none as rows.
+    #[tokio::test]
+    async fn a_lane_keeps_one_small_batch_in_flight_and_then_takes_all_that_waited() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let took = |lane: &mut Lane, carried| {
+            lane.take_batch(carried)
+                .map(|(exports, _turn)| taken(&exports))
+        };
+
+        unanswered(&mut lane, &stager);
+        stager.queue(export(&stager, 10));
+        assert_eq!(took(&mut lane, Some(CARRIED)), None);
+        stager.queue(export(&stager, 20));
+        stager.queue(export(&stager, 30));
+        assert_eq!(
+            took(&mut lane, Some(CARRIED)),
+            None,
+            "exports that arrive while a batch is unanswered wait with the first"
+        );
+        assert_eq!(stager.waiting.lock().rows, 60, "nothing was taken");
+        lane.in_flight.clear();
+        assert_eq!(
+            took(&mut lane, Some(CARRIED)),
+            Some(vec![10, 20, 30]),
+            "once its batches are answered the lane takes all that waited, as one batch"
+        );
+
+        // A batch past what the dataset stages as rows is written as data
+        // files: the lane stages it while earlier batches are unanswered.
+        unanswered(&mut lane, &stager);
+        stager.queue(export(&stager, CARRIED.max_rows + 1));
+        assert_eq!(
+            took(&mut lane, Some(CARRIED)),
+            Some(vec![CARRIED.max_rows + 1])
+        );
+        // A dataset that stages no batch as rows: every batch is files.
+        stager.queue(export(&stager, 1));
+        assert_eq!(took(&mut lane, None), Some(vec![1]));
+        while lane.in_flight.len() < DEPTH {
+            unanswered(&mut lane, &stager);
+        }
+        stager.queue(export(&stager, CARRIED.max_rows + 1));
+        assert_eq!(
+            took(&mut lane, Some(CARRIED)),
+            None,
+            "no batch is taken with DEPTH unanswered"
+        );
+        assert_eq!(took(&mut lane, None), None);
+    }
+
+    /// The lanes' form for a test: `files` or `rows`, nothing else.
+    #[test]
+    fn the_lanes_form_for_a_test_is_files_or_rows() {
+        assert_eq!(parse_form("files"), Some(StageBatchAs::Files));
+        assert_eq!(parse_form("rows"), Some(StageBatchAs::Rows));
+        assert_eq!(parse_form("engine"), None);
+        assert_eq!(parse_form(""), None);
     }
 
     /// The deadline the tests give a batch, far below [`RESEND_DEADLINE`].

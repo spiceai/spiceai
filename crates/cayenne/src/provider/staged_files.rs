@@ -397,6 +397,18 @@ pub enum StageAs {
     Files,
 }
 
+/// The largest batch a table stages carrying its rows
+/// ([`CayenneTableProvider::staged_rows_bound`]). A batch within it may
+/// still be staged as data files, when nothing dates its rows or they do not
+/// fit a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedRowsBound {
+    /// The most rows.
+    pub max_rows: usize,
+    /// The most bytes of rows in memory.
+    pub max_bytes: usize,
+}
+
 /// A batch [`CayenneTableProvider::stage_rows`] did not stage as rows: its
 /// stream, with the batches read from it ahead of the rest, and why.
 struct NotStagedAsRows {
@@ -1347,6 +1359,25 @@ impl CayenneTableProvider {
             }
             Err(NotStagedAsRows { data, .. }) => self.stage_append_files(data, id).await,
         }
+    }
+
+    /// The largest batch [`Self::stage_append`] stages carrying its rows: the
+    /// inline tier's limits on an append. `None` for a table none of whose
+    /// batches carries its rows: one that stages no batch, keeps no rows
+    /// inline, or writes every append as data files
+    /// ([`Self::append_inline_policy`]). A stager that keeps several batches
+    /// in flight reads it to tell the batches that are staged as files
+    /// whatever happens.
+    #[must_use]
+    pub fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
+        if !self.stages_files() || !self.append_inline_policy().can_inline() {
+            return None;
+        }
+        self.inline_append_bound()
+            .map(|(max_rows, max_bytes)| StagedRowsBound {
+                max_rows,
+                max_bytes,
+            })
     }
 
     /// Stage `data` as batch `id` carrying its rows, when it can

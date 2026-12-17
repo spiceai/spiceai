@@ -60,7 +60,9 @@ use arrow::error::ArrowError;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use cache::Caching;
-use data_accelerator_api::{AcceleratedStore, PublishOutcome, StageBatchAs, StagedBatch};
+use data_accelerator_api::{
+    AcceleratedStore, PublishOutcome, StageBatchAs, StagedBatch, StagedRowsBound,
+};
 use datafusion::common::TableReference;
 use runtime_proto::{
     PublishAlreadyCommitted, PublishCommitted, PublishConflict, PublishNotPublisher,
@@ -677,10 +679,26 @@ pub async fn stage(
         .map(|staged| staged.bytes)
 }
 
+/// The largest batch of `dataset` this instance stages carrying its rows when
+/// the engine picks the form ([`stage`]): its engine's bound, with at most
+/// [`MAX_STAGED_ROWS_BYTES`] of rows. `None` when every batch of it is staged
+/// as data files, or the dataset is not loaded here.
+pub(crate) async fn staged_rows_bound(df: &DataFusion, dataset: &str) -> Option<StagedRowsBound> {
+    let bound = staging_store(df, dataset).await.ok()?.staged_rows_bound()?;
+    Some(StagedRowsBound {
+        max_rows: bound.max_rows,
+        max_bytes: bound.max_bytes.min(MAX_STAGED_ROWS_BYTES),
+    })
+}
+
 /// [`stage`], in the form `stage_as` names; returns the batch with the form
 /// it was staged in. A batch carries its rows only when they fit one
 /// [`RPC`] request ([`MAX_STAGED_ROWS_BYTES`]).
-async fn stage_as(
+///
+/// # Errors
+///
+/// Returns the reason the batch could not be staged, or not in that form.
+pub(crate) async fn stage_as(
     df: &DataFusion,
     dataset: &str,
     data: datafusion::execution::SendableRecordBatchStream,

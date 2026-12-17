@@ -74,7 +74,7 @@ pub use planning::{
 };
 pub use store::{
     AcceleratedStore, EngineTransaction, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch,
-    StagedBatchForm, TransactionCommitError,
+    StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 
 pub mod keep_first;

@@ -28,7 +28,7 @@ use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vo
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
     AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
-    StagedAppend, StagedBatch, StagedBatchForm, TransactionCommitError,
+    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -88,6 +88,13 @@ impl AcceleratedStore for CayenneStore {
 
     fn stages_batches(&self) -> bool {
         self.0.stages_files()
+    }
+
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
+        self.0.staged_rows_bound().map(|bound| StagedRowsBound {
+            max_rows: bound.max_rows,
+            max_bytes: bound.max_bytes,
+        })
     }
 
     async fn stage_batch(
