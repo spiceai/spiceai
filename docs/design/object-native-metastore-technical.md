@@ -385,8 +385,10 @@ The holder of a slot's unit also holds each member's own `leases/writer.json`,
 all or none, so instances that disagree on the grouping never both write one
 dataset: the one that finds a member's own lease held elsewhere releases its own
 and writes none of the unit (model: `write-units-grouping`).
-An instance asks for a unit by writing `<lease>-request.json` beside it, and the
-holder hands it over at a commit boundary, naming the requester in the lease.
+An instance asks for a unit by writing `<lease>-request.json` beside it, naming
+the holder it asks; only that holder answers, so a unit that moved since the
+requester read its holder stays put. The holder hands it over at a commit
+boundary, naming the requester in the lease.
 Every older writer's CAS is conditioned on an earlier version and fails; on
 re-reading the head, the generation tells it to stop. Nothing about ownership is
 checked at replay, and the old writer's unacknowledged buffer is discarded.
@@ -474,6 +476,59 @@ source follows three rules:
 - *replay after takeover:* PostgreSQL resumes from the committed position; SQS
   redelivers undeleted messages, so the new holder skips files the log already
   records.
+
+The name registry is a unit of its own, never balanced, and only its holder
+registers a dataset. Instances started together with one Spicepod all load
+each dataset, and the holder creates it. So an instance that loads a dataset
+the registry does not name waits while the registry still gains datasets, and
+one renewal period after the last one, for up to four lease durations. When the
+registry stays the same that long, or keeps changing longer, the holder may not
+load the dataset at all. That happens in a rolling
+update that adds a dataset, while the holder still runs the previous Spicepod.
+So the instance asks for the registry with a handoff request, repeated each
+lease duration, naming the holder it last read. The holder hands the registry
+over at its next renewal, at a commit boundary; a request naming a holder that
+has since handed it on is ignored, and the next one names the new holder. The instance then opens every dataset registered meanwhile
+and creates the dataset under its own lease. After four lease durations without
+the dataset, the registry, or a dataset newly registered within the first four,
+the load fails with an error that names the holder.
+
+Each request has its own id. When the instance stops waiting, also when the
+wait is cancelled, it withdraws every request it wrote that may still be
+stored, and a graceful shutdown retries a withdrawal that failed. So no holder
+later hands the registry to an instance that no longer asks for it, with two
+exceptions. A request another instance writes between the withdrawal's read
+and its delete is deleted too, and its requester asks again a lease duration
+later. A request whose write lands after the withdrawal's read is left, as is
+the request of an instance that stops without a graceful shutdown. A holder
+that reads such a request hands the registry to that instance, and when it
+does not take it, the registry's lease lapses a lease duration later. Only the
+holder a request names answers it, and it deletes the request it answered.
+Each failed delete can cost one more lease duration.
+Balancing requests have the same bound.
+
+A create's registration commits only while the registry still names no folder
+for the dataset, and holds exactly the bookkeeping the create moved into its
+log. Both are checked against the state the commit applies to. A create on an
+instance that no longer holds the registry is fenced by the registry head's
+generation, and the instance starts the create again in a new folder, since the
+log it created keeps its own, waiting for the dataset or the registry. A create
+that began before the registry changed writer can also resume after its instance
+holds the registry again. It then finds the dataset registered and opens that
+copy, as a create that loses the race does. Either way, and whenever the create
+fails after creating its log, that log stays unnamed: its write unit stops
+counting it and hands its lease back, so the folder ages, and a later open
+reclaims it. The `registry-create` run moves the registry between two instances,
+up to three times, while either creates the dataset, in a rolling update and
+with one Spicepod on both. A registered folder is never replaced, and every
+serving instance reads it. Its control `registry-create-unconditional` registers
+without the check and replaces the folder the other instance registered (model:
+`registry-create`, `registry-create-unconditional`; the handoff itself:
+`standby-handoff`, `standby-handoff-three`). The integration test
+`a_create_resumed_after_the_registry_moved_away_and_back_opens_the_registered_copy`
+replays that schedule through the catalog, and
+`a_create_fenced_by_a_registry_handoff_starts_again_in_a_new_folder` the one
+where the other instance does not load the dataset.
 
 A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
@@ -1189,7 +1244,8 @@ write, the object-native placement did not show the file. The same test counted
   `object_store` client does not expose it. With every write at its final key,
   no write needs a rename.
 - **Uploads that never commit** are orphans for the
-  [orphan sweep](#data-files-retirement-and-orphans).
+  [orphan sweep](#data-files-retirement-and-orphans), and so are multipart
+  uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
 
@@ -1604,10 +1660,66 @@ the cascade is not required).
   with the record and the lease alone (`data-files-intent`; with a fenced writer
   that keeps sweeping from its stale view, `data-files-retire`, and the control
   `data-files-retire-orphan-deletes-directly`), and the floor is a backstop.
-- **Unfinished multipart uploads are not aborted.** A listing does not show
-  them, they cost storage, and S3 Express directory buckets have no lifecycle
-  rule that would remove them
-  ([#16688](https://github.com/spiceai/spiceai/issues/16688)).
+- **Unfinished multipart uploads are aborted.** A write that stops between
+  starting a multipart upload and completing it (a crash, a kill, a lost
+  connection) leaves the upload's parts in the store. A listing of objects
+  does not show them, yet they cost storage until the upload is aborted
+  ([#16688](https://github.com/spiceai/spiceai/issues/16688)). After its
+  listing of objects, the sweep lists the dataset's unfinished uploads (on S3,
+  `ListMultipartUploads` under the table's prefix; in a local directory, the
+  `<key>#<n>` staging files with `n` ≥ 1, never the `#0` lock) and aborts each
+  that is older than the floor, measured from its start date on the store's
+  clock (in a local directory, the staging file's last write) to the head's
+  `LastModified`. It keeps an upload that a write of this process holds open:
+  every multipart upload is registered in the writer's record before its first
+  request and leaves it when its handle drops, completed or not, so a write
+  slower than the floor keeps its uploads. A single PUT is registered too,
+  while its caller awaits it, because a local directory stages it the same way
+  as a multipart upload, under a `<key>#<n>` name the listing returns. A
+  caller that drops a PUT or an upload's handle unfinished gives the write up,
+  and the sweep may abort what it left once that is older than the floor. Only
+  the instance that writes the table aborts: its write gate must be open
+  before each abort, and before its first, one read of the dataset's head must
+  still show this instance's lease generation. The sweep takes the uploads as
+  the store lists them, a page of `ListMultipartUploads` or one local
+  directory at a time, and aborts each before it lists the next page, so it
+  holds one page (locally, one directory's uploads and the paths of the
+  directories still to read) and a count of what it aborted, however large the
+  backlog. A directory bucket's page continues by key alone; a truncated page
+  with no key marker, or one that repeats the last, stops the pass with an
+  error rather than skipping the rest.
+- **A stopped write aborts its own uploads.** An upload handle dropped before
+  it completed or was aborted (a write that failed, or a refresh a graceful
+  shutdown cancelled) aborts the upload from a task, and the upload stays open
+  in the writer's record until that abort ends. An upload counts for the
+  shutdown's wait until it completes, is aborted, or that abort ends. A
+  graceful shutdown waits, after the runtime has stopped its writes and before
+  the catalogs close, for every upload of this process to end, for at most 10
+  seconds; it aborts nothing itself, so a write still running keeps its
+  uploads. An upload still open at the bound, or left by a process that was
+  killed, is the sweep's, once it is older than the floor. This is an abort by
+  the uploading process of an upload whose completion it never saw, which the
+  model's abort by any process at any time already covers
+  (`data-files-retire-abort-uploads`).
+- **An abort needs no fence.** An abort can only make an upload fail to
+  complete: an upload that has completed is an object, which an abort leaves
+  whole (S3 answers `NoSuchUpload`, and the local abort removes only the
+  staging file). A commit names a file only after its upload completed, so no
+  abort can remove a committed file; the worst case is a write that fails and
+  retries. The model checks this with an abort by any process at any time,
+  lease or not (`data-files-retire-abort-uploads`; the control
+  `data-files-retire-abort-removes-object` lets an abort remove an upload that
+  completed). The checks only keep an instance from failing writes: the
+  writer's record keeps its own, and the gate and the head read keep it off
+  the uploads of an instance that has taken the table over, including when
+  its own clock stood still while its lease lapsed. A takeover that publishes
+  between the head read and an abort can still fail one of the new writer's
+  writes, which retries.
+- **Failures.** A store that cannot list or abort uploads (missing
+  `s3:ListBucketMultipartUploads` or `s3:AbortMultipartUpload`) gets one
+  warning per table naming the permissions, or a bucket lifecycle rule as the
+  alternative, and the rest of the sweep still runs. Memory mode has no
+  uploads.
 - **When it runs.** Once when the table opens, then at most once every 15
   minutes per table, after a commit or on the maintenance tick. It does not run
   while the table's state cannot be read, while a commit's outcome is unknown,

@@ -2695,7 +2695,9 @@ impl CayenneAccelerator {
             })
     }
 
-    fn get_unsupported_type_action(source: &dyn AccelerationSource) -> UnsupportedTypeAction {
+    pub(crate) fn get_unsupported_type_action(
+        source: &dyn AccelerationSource,
+    ) -> UnsupportedTypeAction {
         // Check if unsupported_type_action is specified in acceleration params
         if let Some(acceleration) = source.acceleration()
             && let Some(action_str) = acceleration
@@ -4002,21 +4004,23 @@ impl CayenneAccelerator {
             vortex_config,
         };
 
-        let native_text = if placed
-            && table_options.base_path.starts_with("file://")
-            && layout == PartitionLayout::Unpartitioned
-            && !source.allows_write()
-            && acceleration
-                .and_then(|config| config.refresh_mode)
-                .unwrap_or(RefreshMode::Full)
-                == RefreshMode::Full
-            && !table_options.vortex_config.cold_tier_enabled()
-        {
+        // Every table in the object-native location (`placed`) keeps its
+        // full-text index as runs beside its data, whatever its refresh mode,
+        // layout, access or store. The runtime makes the same choice
+        // (`Dataset::uses_native_full_text`) and then builds no other index, so
+        // the two must agree: a dataset-level or column `engine` names an
+        // external engine instead.
+        let native_text = if placed {
             let app = source.app();
             app.datasets
                 .iter()
                 .find(|dataset| dataset.name == source.name().to_string())
-                .filter(|dataset| dataset.full_text_search.is_none())
+                .filter(|dataset| {
+                    dataset
+                        .full_text_search
+                        .as_ref()
+                        .is_none_or(|store| !store.enabled || store.engine.is_none())
+                })
                 .and_then(|dataset| {
                     let mut fields = dataset.columns.iter().filter(|column| {
                         column
@@ -6721,6 +6725,22 @@ impl DataAccelerator for CayenneAccelerator {
     }
 
     async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The runtime has stopped the writes by now (a cancelled refresh drops
+        // its uploads, which abort themselves), so the parts they sent are
+        // released before the process exits rather than left for the orphan
+        // sweep and its age floor. Bounded: an upload still open at the bound
+        // is left to the sweep.
+        let open = cayenne::dataset_storage::wait_for_open_uploads(
+            cayenne::dataset_storage::OPEN_UPLOADS_AT_SHUTDOWN,
+        )
+        .await;
+        if open > 0 {
+            tracing::debug!(
+                open,
+                "Cayenne accelerator shutdown: multipart uploads still open after {:?}; the orphan sweep aborts them once they are older than its age floor",
+                cayenne::dataset_storage::OPEN_UPLOADS_AT_SHUTDOWN
+            );
+        }
         tracing::debug!("Cayenne accelerator shutdown: starting catalog shutdown");
         let result = self.shutdown_catalogs().await;
         // After the catalogs close, so the next instance never opens a
