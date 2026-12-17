@@ -405,8 +405,13 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   an error naming the writer. The runtime is told this instance stopped
   writing only if no renewal lands within one more lease duration. The holder
   renews from the moment it takes the lease, while its logs still load, so a
-  load that outlasts the lease does not lapse it; a renewal that leaves less
-  than a renewal period renews again at once.
+  load that outlasts the lease does not lapse it (`standby-slow-load`; the
+  `standby-slow-load-renew-after-load` control renews only after the takeover,
+  and a healthy holder loses its lease). Each renewal is due a renewal period
+  after the previous one started, however long that one took, and at once when
+  it leaves less than a period. A renewal moves the gate's deadline only once
+  the unit's lease and every member's own lease are renewed; writes already
+  open move to it as it lands, without waiting for a commit in flight.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
@@ -459,10 +464,12 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
 - **Lease timing affects availability only.** A standby that takes the lease
   early, while the holder still renews, makes two instances ingest briefly, but
   the generation in the head fences the old one, and no safety property breaks.
-  After the holder fails, some instance is ingesting again within the lease
-  duration.
+  After the holder fails, some instance takes the lease within the lease
+  duration, and ingests once its logs load. A holder whose logs load for longer
+  than the lease keeps the lease meanwhile, so no standby takes over a slow
+  load.
 
-Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`.
+Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`, `standby-slow-load`, `standby-slow-load-renew-after-load` (renewal while the logs load, above).
 
 ### Instances sharing a location
 

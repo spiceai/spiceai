@@ -413,6 +413,8 @@ is a `stronger-property` run, `standby-partition-current` is a
 | `standby-no-generation` | Takeover acquires the lease object and reads the head without raising its generation: a paused writer resumes and its stale-generation commit is accepted; two instances also commit under one head generation |
 | `standby-early-acquire` | A standby acquires before expiry while the holder renews: two instances hold unexpired leases (and a healthy holder loses its lease). `standby-early-safety` shows the generation in the head still prevents stale commits and double application |
 | `standby-no-renew` | The holder never renews: a healthy holder loses its lease; availability also fails when the standby pauses |
+| `standby-slow-load` | A new holder loads its logs for any number of ticks before it takes the head over, renewing meanwhile: it keeps its lease, and safety holds. Availability then waits for the load, so the lease-duration bound is not checked |
+| `standby-slow-load-renew-after-load` | The slow-load holder renews only after its takeover: a load that outlasts the lease lets a healthy holder lose its lease |
 | `standby-local-files` | Leave committed data files on the committing instance's disk: a standby read or a takeover needs a file it cannot read |
 | `write-units-grouping-groups-unopened` | Group a dataset that never opens: the unit never completes and no instance writes the dataset that opens |
 | `write-units-grouping-partial-own-lease` | Take a unit's members' own leases one by one and keep those taken: an instance holding one dataset's own lease and the unit's holder holding another's each wait for the other, and a dataset that opens is never written |

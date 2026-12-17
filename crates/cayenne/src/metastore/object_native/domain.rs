@@ -184,8 +184,9 @@ impl Domain {
         }
     }
 
-    /// Record this log as a member of its unit, which renews the unit's lease
-    /// from now on and opens its data writes once every member is written.
+    /// Record this log as a member of its unit, whose keeper renews the unit's
+    /// lease from now on and opens its data writes once every member is
+    /// written.
     pub(super) async fn join_unit(self: &Arc<Self>) {
         if let Some(unit) = &self.unit {
             unit.join(self).await;
