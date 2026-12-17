@@ -125,7 +125,7 @@ steps:
   - &zero-log
     assert-log:
       contains:
-        - "INFO .*The Cayenne warm tier for 's3://[^']+' is off: `runtime\\.params\\.cayenne_warm_tier_mb` is 0\\. Set it above 0, or remove it, to use the warm tier\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
+        - "INFO .*The Cayenne warm tier for 's3://[^']+' is off: `runtime\\.params\\.cayenne_warm_tier_mb` is 0\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
       lacks: ['The Cayenne warm tier for .* uses up to', 'WARN .*The Cayenne warm tier']
     only: zero-size
   - &zero-capacity

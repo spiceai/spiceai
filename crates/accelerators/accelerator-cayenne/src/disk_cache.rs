@@ -462,19 +462,20 @@ fn disk_cache_decision(
     let configured_mb = params.get(CAYENNE_WARM_TIER_MB_PARAM);
     let configured_path = params.get(CAYENNE_WARM_TIER_PATH_PARAM);
     // Where the warm tier does not apply it is silent, unless a setting of it
-    // was given: that setting has no effect. A size of `0` alone asks for no
-    // warm tier, which is what happens.
-    let zero_size_alone = configured_path.is_none()
-        && configured_mb.is_some_and(|raw| raw.trim().parse::<u64>() == Ok(0));
-    let not_applicable = |message: &dyn Fn(&str, &str) -> String| match disk_cache_settings_given(
-        configured_mb.is_some() && !zero_size_alone,
-        configured_path.is_some(),
-    ) {
-        None => DiskCacheDecision::NotApplicable,
-        Some((subject, remove)) => DiskCacheDecision::NotApplicableWarning(format!(
-            "The Cayenne warm tier is off: {} See: {CAYENNE_DOCS}",
-            message(&subject, &remove)
-        )),
+    // was given: that setting has no effect. A size of `0` asks for no warm
+    // tier, which is what happens, so it is silent even with the path set.
+    let zero_size = configured_mb.is_some_and(|raw| raw.trim().parse::<u64>() == Ok(0));
+    let not_applicable = |message: &dyn Fn(&str, &str) -> String| {
+        if zero_size {
+            return DiskCacheDecision::NotApplicable;
+        }
+        match disk_cache_settings_given(configured_mb.is_some(), configured_path.is_some()) {
+            None => DiskCacheDecision::NotApplicable,
+            Some((subject, remove)) => DiskCacheDecision::NotApplicableWarning(format!(
+                "The Cayenne warm tier is off: {} See: {CAYENNE_DOCS}",
+                message(&subject, &remove)
+            )),
+        }
     };
     // An invalid value is reported by the accelerator, which refuses it.
     if !matches!(cayenne::vnext_enabled(params), Ok(true)) {
@@ -524,13 +525,7 @@ fn disk_cache_decision(
         None if dir_configured => DiskCacheBudget::MostOfVolume,
         None => DiskCacheBudget::HalfOfVolume,
         Some(raw) => match raw.trim().parse::<u64>() {
-            // The path cannot be honoured: a WARN.
-            Ok(0) if dir_configured => {
-                return DiskCacheDecision::HoldsNothing {
-                    message: disk_cache_path_with_zero_message(&location),
-                    warn: true,
-                };
-            }
+            // A size of `0` turns the warm tier off, with or without the path.
             Ok(0) => {
                 return DiskCacheDecision::HoldsNothing {
                     message: disk_cache_zero_size_message(&location),
@@ -630,18 +625,11 @@ fn disk_cache_empty_path_message(location: &str) -> String {
     )
 }
 
-/// The WARN line for `runtime.params.cayenne_warm_tier_path` set while
-/// `runtime.params.cayenne_warm_tier_mb` is `0`.
-fn disk_cache_path_with_zero_message(location: &str) -> String {
-    format!(
-        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0. Set `{CAYENNE_WARM_TIER_MB_PARAM}` above 0 to use the warm tier, or remove `{CAYENNE_WARM_TIER_PATH_PARAM}`. See: {CAYENNE_DOCS}"
-    )
-}
-
-/// The INFO line for `runtime.params.cayenne_warm_tier_mb` set to `0`.
+/// The INFO line for `runtime.params.cayenne_warm_tier_mb` set to `0`, with
+/// or without `runtime.params.cayenne_warm_tier_path`.
 fn disk_cache_zero_size_message(location: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0. Set it above 0, or remove it, to use the warm tier. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' is off: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -2003,63 +1991,31 @@ mod test {
         }
     }
 
-    /// Where the warm tier does not apply, a size of `0` alone asks for what
-    /// happens anyway and is silent; with the path also set, the path has no
-    /// effect and gets the WARN.
+    /// Where the warm tier does not apply, a size of `0` asks for what
+    /// happens anyway and is silent, with or without the path.
     #[test]
-    fn size_zero_alone_is_silent_where_the_warm_tier_does_not_apply() {
+    fn size_zero_is_silent_where_the_warm_tier_does_not_apply() {
         type Case<'a> = (
             &'a str,
             bool,
             Option<&'a RuntimeState>,
             Option<&'a ClusterRole>,
-            String,
         );
         let s3 = state("s3://bucket/state/");
         let file = state("file:///srv/state/");
-        let both =
-            "`runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` are set, but";
-        let remove = "remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`.";
         let cases: [Case; 4] = [
-            (
-                "cayenne_vnext not enabled",
-                false,
-                Some(&s3),
-                None,
-                format!(
-                    "{both} the warm tier needs `runtime.params.cayenne_vnext: enabled`. Enable `cayenne_vnext`, or {remove}"
-                ),
-            ),
+            ("cayenne_vnext not enabled", false, Some(&s3), None),
             (
                 "cluster role",
                 true,
                 Some(&s3),
                 Some(&ClusterRole::Executor),
-                format!(
-                    "{both} the warm tier does not apply to a cluster scheduler or executor. Remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`."
-                ),
             ),
-            (
-                "no location",
-                true,
-                None,
-                None,
-                format!(
-                    "{both} `runtime.state.location` is not set. Set `runtime.state.location` to an `s3://` location, or {remove}"
-                ),
-            ),
-            (
-                "location not s3://",
-                true,
-                Some(&file),
-                None,
-                format!(
-                    "{both} `runtime.state.location` 'file:///srv/state/' is not an `s3://` location. Move `runtime.state.location` to S3, or {remove}"
-                ),
-            ),
+            ("no location", true, None, None),
+            ("location not s3://", true, Some(&file), None),
         ];
         let path = (CAYENNE_WARM_TIER_PATH_PARAM, "/mnt/nvme/spice");
-        for (reason, vnext, state, role, warning) in cases {
+        for (reason, vnext, state, role) in cases {
             for zero in ["0", " 0 "] {
                 let mut entries = vec![(CAYENNE_WARM_TIER_MB_PARAM, zero)];
                 if vnext {
@@ -2072,8 +2028,8 @@ mod test {
                 );
                 entries.push(path);
                 assert_eq!(
-                    not_in_use(decide(&entries, state, role)),
-                    format!("The Cayenne warm tier is off: {warning}{SEE}"),
+                    decide(&entries, state, role),
+                    DiskCacheDecision::NotApplicable,
                     "{reason}, size {zero:?} and the path"
                 );
             }
@@ -2101,8 +2057,8 @@ mod test {
     }
 
     /// A size of `0` makes a warm tier that is off: an INFO line,
-    /// logged when the first object-native catalog is created. With the path
-    /// set as well, the path cannot be honoured: a WARN.
+    /// logged when the first object-native catalog is created, with or
+    /// without the path.
     #[test]
     fn size_zero_holds_nothing() {
         let s3 = state("s3://bucket/state/");
@@ -2115,7 +2071,7 @@ mod test {
                 )),
                 (
                     format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0. Set it above 0, or remove it, to use the warm tier.{SEE}"
+                        "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
                     ),
                     false
                 ),
@@ -2134,9 +2090,9 @@ mod test {
             )),
             (
                 format!(
-                    "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0. Set `cayenne_warm_tier_mb` above 0 to use the warm tier, or remove `cayenne_warm_tier_path`.{SEE}"
+                    "The Cayenne warm tier for 's3://bucket/state/' is off: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
                 ),
-                true
+                false
             )
         );
     }
