@@ -490,8 +490,10 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
             continue;
         }
         // A lane past the first also looks again once the exports waiting
-        // grow late ([`may_take`]), which no change announces.
-        let late_at = (room && state.index > 0)
+        // grow late ([`may_take`]), which no change announces. Only while a
+        // turn is free: with every turn held a late lane could take nothing,
+        // and a turn's end announces itself.
+        let late_at = (room && state.index > 0 && state.stager.turns.available_permits() > 0)
             .then(|| state.stager.late_at())
             .flatten();
         tokio::select! {
