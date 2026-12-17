@@ -577,18 +577,9 @@ fn starts_batch(
 /// Lane `lane`'s next batch, with its [`Turn`]: its `own` exports (of a slice
 /// given up) first, then those waiting in `stager`, in order, as
 /// [`batch_of`] takes them. `None` when no export waits, the lane does not
-/// take the batch ([`may_take`]), or every turn is held.
-fn take(
-    stager: &Arc<Stager>,
-    lane: usize,
-    own: &mut VecDeque<Export>,
-) -> Option<(Vec<Export>, Turn)> {
-    take_if(stager, lane, own, |_, _| true)
-}
-
-/// [`take`], when `starts` also accepts the batch's rows and bytes
-/// ([`starts_batch`]); judged under the queue's lock, with the batch the
-/// lane would take.
+/// take the batch ([`may_take`]), `starts` does not accept its rows and bytes
+/// ([`starts_batch`]), or every turn is held. Judged under the queue's lock,
+/// with the batch the lane would take.
 fn take_if(
     stager: &Arc<Stager>,
     lane: usize,
@@ -1092,6 +1083,15 @@ mod tests {
                 .try_acquire_owned()
                 .expect("a place"),
         }
+    }
+
+    /// Lane `lane`'s next batch ([`take_if`]), whatever its rows and bytes.
+    fn take(
+        stager: &Arc<Stager>,
+        lane: usize,
+        own: &mut VecDeque<Export>,
+    ) -> Option<(Vec<Export>, Turn)> {
+        take_if(stager, lane, own, |_, _| true)
     }
 
     /// The rows of each export a take answered.
