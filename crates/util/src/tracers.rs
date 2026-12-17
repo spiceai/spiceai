@@ -72,14 +72,15 @@ pub struct SpacedTracer {
     pub interval: Duration,
 }
 
-/// When each key was last logged, in two generations: the keys logged since `rotated`, and
-/// those logged in the generation before it. Older keys are dropped: they limit nothing.
+/// When each key was last logged, by generation: fixed spans of one interval counted from
+/// `epoch`. `current` holds the keys logged in generation `generation`, and `previous` those
+/// of the one before it. A key of an older generation was logged more than an interval ago,
+/// so it limits nothing, and is dropped.
 struct Logged {
     current: HashMap<String, Instant>,
     previous: HashMap<String, Instant>,
-    rotated: Instant,
-    /// When the newest key of `current` was logged.
-    newest: Instant,
+    epoch: Instant,
+    generation: u128,
 }
 
 impl Logged {
@@ -87,32 +88,36 @@ impl Logged {
     /// and if so, records it as logged at `now`. Also returns the keys it dropped, for the
     /// caller to free once the lock is released.
     ///
-    /// At most once an interval it starts a new generation and drops the oldest. Every key in
-    /// that one was logged before `rotated`, an interval or more before `now`, so it logs
-    /// again just as a key never seen does: dropping it changes no answer. When the newest key
-    /// of the current one is that old too, as after a quiet spell, it drops both.
+    /// Every call that reaches a later generation drops the keys of the generations two or
+    /// more behind it: each was logged before the previous generation began, more than an
+    /// interval before `now`, so it logs again just as a key never seen does, and dropping it
+    /// changes no answer.
     fn admit(
         &mut self,
         key: &str,
         now: Instant,
         interval: Duration,
     ) -> (bool, [HashMap<String, Instant>; 2]) {
+        let mut dropped: [HashMap<String, Instant>; 2] = Default::default();
+        // With no interval, every line is logged, and no key limits one.
+        if interval.is_zero() {
+            return (true, dropped);
+        }
+        let generation = now.saturating_duration_since(self.epoch).as_nanos() / interval.as_nanos();
+        if generation > self.generation {
+            dropped[0] = std::mem::take(&mut self.previous);
+            if generation == self.generation + 1 {
+                self.previous = std::mem::take(&mut self.current);
+            } else {
+                dropped[1] = std::mem::take(&mut self.current);
+            }
+            self.generation = generation;
+        }
         let last = self.current.get(key).or_else(|| self.previous.get(key));
         if last.is_some_and(|last| now.saturating_duration_since(*last) < interval) {
-            return (false, Default::default());
-        }
-        let mut dropped: [HashMap<String, Instant>; 2] = Default::default();
-        if now.saturating_duration_since(self.rotated) >= interval {
-            dropped[0] = std::mem::take(&mut self.previous);
-            if now.saturating_duration_since(self.newest) >= interval {
-                dropped[1] = std::mem::take(&mut self.current);
-            } else {
-                self.previous = std::mem::take(&mut self.current);
-            }
-            self.rotated = now;
+            return (false, dropped);
         }
         self.current.insert(key.to_string(), now);
-        self.newest = self.newest.max(now);
         (true, dropped)
     }
 }
@@ -128,8 +133,8 @@ impl SpacedTracer {
             logged: Mutex::new(Logged {
                 current: HashMap::new(),
                 previous: HashMap::new(),
-                rotated: start,
-                newest: start,
+                epoch: start,
+                generation: 0,
             }),
             interval,
         }
@@ -238,16 +243,34 @@ mod tests {
         // An interval on, each key logs again once its own interval has passed, and a key
         // from the generation before still limits its lines.
         assert!(tracer.admits_at("a", at(15)));
-        assert!(!tracer.admits_at("late", at(20)));
         assert!(tracer.admits_at("refusal 7", at(20)));
+        assert!(!tracer.admits_at("late", at(28)));
 
-        // Another interval on, the keys of the oldest generation are dropped.
+        // Two intervals on, the keys of the first are dropped, though one logged late in it
+        // still limited its lines a moment before.
         assert!(tracer.admits_at("b", at(30)));
         assert_eq!(tracer.held(), 3);
         assert!(!tracer.admits_at("refusal 7", at(31)));
 
-        // After a quiet spell, the first key logged drops every key logged before it.
-        assert!(tracer.admits_at("c", at(300)));
+        // After a quiet spell, the first call drops every key logged before it.
+        for i in 0..1_000 {
+            assert!(tracer.admits_at(&format!("burst {i}"), at(300)));
+        }
+        assert_eq!(tracer.held(), 1_000);
+        // A call that logs nothing drops them too: the burst goes at 331 s, two generations
+        // on, as the call holds `c` back.
+        assert!(tracer.admits_at("c", at(320)));
+        assert!(!tracer.admits_at("c", at(331)));
         assert_eq!(tracer.held(), 1);
+    }
+
+    /// With no interval, every line is logged and no key is held.
+    #[test]
+    fn a_spaced_tracer_without_an_interval_logs_every_line() {
+        let start = Instant::now();
+        let tracer = SpacedTracer::started_at(Duration::ZERO, start);
+        assert!(tracer.admits_at("a", start));
+        assert!(tracer.admits_at("a", start));
+        assert_eq!(tracer.held(), 0);
     }
 }
