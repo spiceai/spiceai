@@ -1236,9 +1236,10 @@ struct TestHookRequest {
     /// SQL whose rows are the batch; its columns are the dataset's.
     sql: String,
     /// The form to stage each batch in: `rows` (the batch carries its rows;
-    /// staging fails, and the request with it, for a batch that cannot) or
-    /// `files` (its rows are written as data files). Absent, the engine
-    /// picks, as it does for the batches of an ingest path.
+    /// staging fails, and the request with it, for a batch that cannot;
+    /// see [`test_hook_stage`] for how its rows are dated) or `files` (its
+    /// rows are written as data files). Absent, the engine picks, as it does
+    /// for the batches of an ingest path.
     #[serde(default)]
     form: Option<TestHookForm>,
     /// How many times to send the one staged batch.
@@ -1317,26 +1318,11 @@ pub async fn test_hook(body: axum::body::Bytes) -> axum::response::Response {
             Err(error) => bad_request(error),
         };
     }
-    let data = match df.ctx.sql(&request.sql).await {
-        Ok(frame) => match frame.execute_stream().await {
-            Ok(data) => data,
-            Err(error) => return bad_request(error.to_string()),
-        },
-        Err(error) => return bad_request(error.to_string()),
-    };
-    let staged = match stage_as(
-        &df,
-        &request.dataset,
-        data,
-        &request.slice,
-        request.number,
-        request.stage_as(),
-    )
-    .await
-    {
-        Ok(staged) => staged,
-        Err(error) => return bad_request(error),
-    };
+    let staged =
+        match test_hook_stage(&df, &request, &request.sql, &request.slice, request.number).await {
+            Ok(staged) => staged,
+            Err(error) => return bad_request(error),
+        };
     let form = staged.form.name();
     let batch = staged.bytes;
     let mut outcomes = Vec::with_capacity(request.sends);
@@ -1369,6 +1355,40 @@ pub async fn test_hook(body: axum::body::Bytes) -> axum::response::Response {
     .into_response()
 }
 
+/// Stage the rows of `sql` as batch `number` of `slice`, in the form the
+/// request names. The engine dates a batch that carries its rows by a time of
+/// the store this instance read moments ago, which the ingest path's earlier
+/// batches give it and a test's first batch has not. So when a batch asked
+/// for as `rows` is not staged, the same rows are staged once as data files,
+/// in a batch that is never sent, which reads that time, and the batch is
+/// staged again; what then keeps it from carrying its rows is the error.
+async fn test_hook_stage(
+    df: &DataFusion,
+    request: &TestHookRequest,
+    sql: &str,
+    slice: &str,
+    number: u64,
+) -> std::result::Result<StagedBatch, String> {
+    let stage = |form: StageBatchAs| async move {
+        let data = df
+            .ctx
+            .sql(sql)
+            .await
+            .map_err(|error| error.to_string())?
+            .execute_stream()
+            .await
+            .map_err(|error| error.to_string())?;
+        stage_as(df, &request.dataset, data, slice, number, form).await
+    };
+    let form = request.stage_as();
+    let staged = stage(form).await;
+    if staged.is_ok() || form != StageBatchAs::Rows {
+        return staged;
+    }
+    stage(StageBatchAs::Files).await?;
+    stage(form).await
+}
+
 /// The test hook's load ([`TestHookRequest::senders`]): stage every batch,
 /// then send each slice's batches in order from a task per slice, all slices
 /// at once. Answers the count of batches staged in each form (`forms`), the
@@ -1388,23 +1408,7 @@ async fn test_hook_load(
                 .sql
                 .replace("{sender}", &sender.to_string())
                 .replace("{batch}", &number.to_string());
-            let data = df
-                .ctx
-                .sql(&sql)
-                .await
-                .map_err(|error| error.to_string())?
-                .execute_stream()
-                .await
-                .map_err(|error| error.to_string())?;
-            let staged = stage_as(
-                df,
-                &request.dataset,
-                data,
-                &slice,
-                number,
-                request.stage_as(),
-            )
-            .await?;
+            let staged = test_hook_stage(df, request, &sql, &slice, number).await?;
             *forms.entry(staged.form.name()).or_default() += 1;
             batches.push(staged.bytes);
         }

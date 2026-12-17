@@ -5,12 +5,17 @@ description: >
   Four instances share one state location in a RustFS bucket, as in
   object-native-staged-batches.yaml: A writes (publishes) a keyless dataset,
   and B, C and D serve it as replicas. B, C and D each stage batches of rows
-  through the test-only hook and send them to A's internal
-  `PublisherService` at the same time, two slices each, every slice sending
-  its five batches in order, so A commits batches of several stagers and
-  slices while others wait for its write lock and commit together. Every
-  batch is answered as committed, and every instance then reads the source's
-  rows and each batch's rows exactly once.
+  through the test-only hook, as data files or carried by the batch (`form`),
+  and send them to A's internal `PublisherService` at the same time, two
+  slices each, every slice sending its five batches in order, so A commits
+  batches of several stagers and slices while others wait for its write lock
+  and commit together. Every batch is answered as committed, and every
+  instance then reads the source's rows and each batch's rows exactly once.
+
+matrix:
+  # How the stagers stage a batch's rows: written as data files that the
+  # batch declares, or carried by the batch.
+  form: [files, rows]
 
 sources:
   src: { kind: postgres, shared: true }
@@ -81,6 +86,9 @@ steps:
       contains: "Serving staged batches from other instances in plaintext"
     only: [a, b, c, d]
 
+  # A batch carries its rows only in the dataset's schema, whose columns are
+  # nullable. The `(NULL, NULL)` each batch's SQL filters out makes its
+  # columns nullable too: literals alone are not.
   # B, C and D send at once: slices `<instance>-1` and `<instance>-2`, five
   # batches each. Batch n of slice s of B holds the row
   # (1000000 + 1000 s + n, n); C's ids start at 2000000, D's at 3000000.
@@ -88,11 +96,12 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "b", "number": 1, "senders": 2, "batches": 5, "sql": "SELECT CAST(1000000 + 1000 * {sender} + {batch} AS BIGINT) AS id, CAST({batch} AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "b", "number": 1, "senders": 2, "batches": 5, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(1000000 + 1000 * {sender} + {batch} AS BIGINT), CAST({batch} AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
       background: send-b
     expect: &all_committed
       status: 200
       json:
+        - { pointer: /forms, equals: { '${matrix.form}': 10 } }
         - { pointer: /outcomes, equals: { committed: 10 } }
         - { pointer: /latencies_ms, length: 10 }
     only: b
@@ -100,7 +109,7 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "c", "number": 1, "senders": 2, "batches": 5, "sql": "SELECT CAST(2000000 + 1000 * {sender} + {batch} AS BIGINT) AS id, CAST({batch} AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "c", "number": 1, "senders": 2, "batches": 5, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(2000000 + 1000 * {sender} + {batch} AS BIGINT), CAST({batch} AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
       background: send-c
     expect: *all_committed
     only: c
@@ -108,7 +117,7 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "d", "number": 1, "senders": 2, "batches": 5, "sql": "SELECT CAST(3000000 + 1000 * {sender} + {batch} AS BIGINT) AS id, CAST({batch} AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "d", "number": 1, "senders": 2, "batches": 5, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(3000000 + 1000 * {sender} + {batch} AS BIGINT), CAST({batch} AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
       background: send-d
     expect: *all_committed
     only: d

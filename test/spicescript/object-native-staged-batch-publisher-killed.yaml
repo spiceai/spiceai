@@ -4,19 +4,23 @@ tags: []
 description: >
   Two instances share one state location in a RustFS bucket, as in
   object-native-staged-batches.yaml: A writes (publishes) a keyless dataset,
-  and B stages batches of rows and sends them to A over A's internal
-  `PublisherService`. A is killed (SIGKILL) while it commits batch 2 of
-  B's slice, held there by a test fault: before its record is published
-  (`before_publish`), or after its record is published and before it answers
-  (`before_reply`). B's send has an unknown outcome. B sends the same batch
-  again until it gets a definite answer: once B takes the dataset over, the
-  batch commits there (`before_publish`), or is already committed, as the
-  log's slice position says (`before_reply`). Each batch's rows are then in
-  the dataset exactly once, on B and on A restarted as a replica.
+  and B stages batches of rows, as data files or carried by the batch
+  (`form`), and sends them to A over A's internal `PublisherService`. A is
+  killed (SIGKILL) while it commits batch 2 of B's slice, held there by a test
+  fault: before its record is published (`before_publish`), or after its
+  record is published and before it answers (`before_reply`). B's send has an
+  unknown outcome. B sends the same batch again until it gets a definite
+  answer: once B takes the dataset over, the batch commits there
+  (`before_publish`), or is already committed, as the log's slice position
+  says (`before_reply`). Each batch's rows are then in the dataset exactly
+  once, on B and on A restarted as a replica.
 
 matrix:
   # Where A holds its commit of batch 2 until it is killed.
   point: [before_publish, before_reply]
+  # How B stages a batch's rows: written as data files that the batch
+  # declares, or carried by the batch.
+  form: [files, rows]
 
 sources:
   src: { kind: postgres, shared: true }
@@ -88,15 +92,19 @@ steps:
     eventually: 30s
     only: b
 
+  # A batch carries its rows only in the dataset's schema, whose columns are
+  # nullable. The `(NULL, NULL)` each batch's SQL filters out makes its
+  # columns nullable too: literals alone are not.
   # Batch 1 commits on A as usual: A holds only batch 2.
   - http:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 1, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(10 AS BIGINT), CAST(100 AS BIGINT)), (11, 110), (12, 120))"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 1, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(10 AS BIGINT), CAST(100 AS BIGINT)), (11, 110), (12, 120), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0, equals: { outcome: committed, rows: 3 } }
     only: b
   - &after_batch_1
@@ -115,11 +123,12 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 2, "resend_until_definite_secs": 240, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210))"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "form": "${matrix.form}", "resend_until_definite_secs": 240, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
       background: send-2
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes, length: 1 }
         - { pointer: /outcomes/0/outcome, equals: outcome_unknown }
         # A died with the batch sent. A's instance ID ends in its index.
@@ -132,11 +141,12 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 2, "resend_until_definite_secs": 240, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210))"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "form": "${matrix.form}", "resend_until_definite_secs": 240, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
       background: send-2
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes, length: 1 }
         - { pointer: /outcomes/0/outcome, equals: outcome_unknown }
         - { pointer: /outcomes/0/cause, matches: "^its writer '[^']+-0' answered: " }
@@ -176,20 +186,22 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 2, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210))"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0, equals: { outcome: already_committed, position: 2 } }
     only: b
   - http:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 3, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(30 AS BIGINT), CAST(300 AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0, equals: { outcome: committed, rows: 1 } }
     only: b
   - &after_batch_3
