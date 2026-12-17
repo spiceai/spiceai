@@ -3600,10 +3600,18 @@ impl MetadataCatalog for CayenneCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         const MAX_PARAMS: usize = 32_000;
         const PARAMS_PER_DELETE_FILE: usize = 10;
 
+        if !removed_files.is_empty() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "Cannot remove data files of table_id '{table_id}' in a delete commit: the SQLite metastore keeps no retirement record"
+                ),
+            });
+        }
         ensure_raw_inline_entries(&updated_data)?;
 
         for delete_file in &delete_files {
@@ -10499,6 +10507,7 @@ mod tests {
                 }],
                 Vec::new(),
                 Vec::new(),
+                crate::catalog::RemovedDataFiles::default(),
             )
             .await
             .expect_err("missing inline rewrite target must abort the transaction");
