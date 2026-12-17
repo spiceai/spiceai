@@ -662,7 +662,11 @@ async fn wait_for_writer_load(
     refresher.prepare_replica_indexes();
     let mark_ready = || {
         refresher.set_initial_load_completed(true);
-        kind.update_status(&runtime_status, &dataset_name, status::ComponentStatus::Ready);
+        kind.update_status(
+            &runtime_status,
+            &dataset_name,
+            status::ComponentStatus::Ready,
+        );
     };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
