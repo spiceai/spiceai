@@ -622,8 +622,9 @@ pub fn refused_store_message(signal: OtlpSignal, dataset: &str) -> String {
 /// A dataset whose Spicepod names a signal but that stores none of its exports until the
 /// Spicepod changes ([`store_targets`]).
 ///
-/// Each names the dataset as SQL quotes it, as the line Spice logs for its refused
-/// configuration does, or by its Spicepod name when that is not one a dataset can take.
+/// Each names the dataset as the line Spice logged for it does: as SQL quotes it, as every
+/// OpenTelemetry message does, or by its Spicepod spelling for a definition rejected before
+/// it loads or a name no dataset can take, whose line names it so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlockedStore {
     /// The dataset, which does not set `access: read_write`.
@@ -647,6 +648,7 @@ impl BlockedStore {
 #[must_use]
 pub fn not_writable_message(signal: OtlpSignal, table: &TableReference) -> String {
     let name = signal.name();
+    let table = table.to_quoted_string();
     format!(
         "Dataset '{table}' has no write access, so it stores no OpenTelemetry {name}. Set `access: read_write` on it to store them. See: {OTLP_DOCS}"
     )
@@ -657,8 +659,9 @@ pub fn not_writable_message(signal: OtlpSignal, table: &TableReference) -> Strin
 #[must_use]
 pub fn not_ready_message(signal: OtlpSignal, table: &TableReference) -> String {
     format!(
-        "The OpenTelemetry {} dataset '{table}' is not loaded yet, so this export was not stored; retry the export",
-        signal.name()
+        "The OpenTelemetry {} dataset '{}' is not loaded yet, so this export was not stored; retry the export",
+        signal.name(),
+        table.to_quoted_string()
     )
 }
 
@@ -667,8 +670,9 @@ pub fn not_ready_message(signal: OtlpSignal, table: &TableReference) -> String {
 #[must_use]
 pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
     format!(
-        "The OpenTelemetry {} dataset '{table}' failed to load, so this export was not stored. Fix the dataset, whose status names the cause, and retry the export. See: {OTLP_DOCS}",
-        signal.name()
+        "The OpenTelemetry {} dataset '{}' failed to load, so this export was not stored. Fix the dataset, whose status names the cause, and retry the export. See: {OTLP_DOCS}",
+        signal.name(),
+        table.to_quoted_string()
     )
 }
 
@@ -676,7 +680,8 @@ pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String
 #[must_use]
 pub fn refused_while_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
     format!(
-        "Dataset '{table}' failed to load, so OpenTelemetry {} exports are refused until it loads, and none of the signal's datasets misses one. Its status names the cause. See: {OTLP_DOCS}",
+        "Dataset '{}' failed to load, so OpenTelemetry {} exports are refused until it loads, and none of the signal's datasets misses one. Its status names the cause. See: {OTLP_DOCS}",
+        table.to_quoted_string(),
         signal.name()
     )
 }
@@ -741,8 +746,9 @@ pub(crate) async fn loaded_targets(
             failed: false,
         } => {
             tracing::debug!(
-                "OpenTelemetry export refused: {} dataset '{table}' is not loaded yet",
-                signal.name()
+                "OpenTelemetry export refused: {} dataset '{}' is not loaded yet",
+                signal.name(),
+                table.to_quoted_string()
             );
             Err(not_ready_message(signal, &table))
         }
@@ -786,7 +792,7 @@ pub(crate) async fn with_table_columns(
                 format!(
                     "Failed to read the columns of the OpenTelemetry {} dataset '{}', so this export was not stored; retry the export. Cause: {error}",
                     signal.name(),
-                    target.table
+                    target.table.to_quoted_string()
                 )
             })?;
         let same_columns = table_schema
@@ -803,7 +809,7 @@ pub(crate) async fn with_table_columns(
                     format!(
                         "The OpenTelemetry {} dataset '{}' cannot store this export, so it was not stored: {cause}. See: {OTLP_DOCS}",
                         signal.name(),
-                        target.table
+                        target.table.to_quoted_string()
                     )
                 })?;
             resolved.push(kept);
@@ -1041,7 +1047,7 @@ pub(crate) async fn store_targets(
                 tables.insert(resolved);
                 targets.push(StoreTarget::waiting(signal, table));
             } else if names_signal {
-                blocked.get_or_insert_with(refused);
+                blocked.get_or_insert_with(|| BlockedStore::Configuration(dataset.name.clone()));
             }
             continue;
         }
@@ -1241,7 +1247,7 @@ impl SignalStore {
             let projected = target.project(batches).map_err(|error| {
                 Status::internal(format!(
                     "Failed to select the columns of the OpenTelemetry {name} dataset '{}': {error}",
-                    target.table
+                    target.table.to_quoted_string()
                 ))
             })?;
             let stages = match df.as_ref() {
@@ -1279,7 +1285,8 @@ impl SignalStore {
                 .await
                 {
                     tracing::warn!(
-                        "Failed to store OpenTelemetry {name} in dataset '{table}' through a staged batch, so the export was refused and the exporter will retry it. Cause: {}",
+                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the export was refused and the exporter will retry it. Cause: {}",
+                        table.to_quoted_string(),
                         status.message()
                     );
                     return Err(status);
@@ -1315,11 +1322,12 @@ impl SignalStore {
                     .map_err(|e| e.to_string()),
             };
             if let Err(e) = written {
+                let dataset = table.to_quoted_string();
                 tracing::warn!(
-                    "Failed to write OpenTelemetry {name} to dataset '{table}', so the export was refused and the exporter will retry it. Cause: {e}"
+                    "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {e}"
                 );
                 return Err(Status::unavailable(format!(
-                    "Failed to write to the OpenTelemetry {name} dataset '{table}'; retry the export"
+                    "Failed to write to the OpenTelemetry {name} dataset '{dataset}'; retry the export"
                 )));
             }
             self.written.add(

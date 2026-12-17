@@ -656,6 +656,7 @@ steps:
     eventually: 30s
   - assert-log:
       contains: ["Failed to setup the dataset logs_no_format \\(otlp\\)\\. `time_column` 'timestamp' in dataset 'logs_no_format' has data type 'Timestamp\\(ns, \"UTC\"\\)', but `time_format` is not set, so it defaults to 'timestamp'\\. Set `time_format` to `timestamptz`\\."]
+    eventually: 30s
   - http:
       path: /v1/logs
       method: POST
@@ -701,3 +702,23 @@ steps:
         "Error initializing dataset app\\.events\\. .*`columns:` keeps only the columns it lists, so it must include 'timestamp'\\.": 1
         "Error initializing dataset audit\\.events\\. .*`columns:` keeps only the columns it lists, so it must include 'timestamp'\\.": 1
         "Error initializing dataset \"app\\.events\"\\. .*`columns:` keeps only the columns it lists, so it must include 'timestamp'\\.": 1
+    eventually: 30s
+  # A definition Spice rejects before it loads is logged under its Spicepod
+  # spelling, and the export names it so.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { from: 'otlp:logs', name: Audit.Late, access: read_write, check_availability_interval: soon, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+  - assert-log:
+      contains: ["Invalid dataset defined in Spicepod: Error parsing check_availability_interval as duration: Invalid input: soon dataset=\"Audit\\.Late\""]
+    eventually: 30s
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000012000000000","body":{"stringValue":"late"}}]}]}]}'
+    expect:
+      status: 501
+      json:
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'Audit.Late' cannot load until its configuration changes, so this export was not stored. Fix the configuration error Spice logged for the dataset. See: https://spiceai.org/docs/components/data-connectors/otlp" }
+    eventually: 30s

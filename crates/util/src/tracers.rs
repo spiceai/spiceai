@@ -78,6 +78,8 @@ struct Logged {
     current: HashMap<String, Instant>,
     previous: HashMap<String, Instant>,
     rotated: Instant,
+    /// When the newest key of `current` was logged.
+    newest: Instant,
 }
 
 impl Logged {
@@ -87,23 +89,30 @@ impl Logged {
     ///
     /// At most once an interval it starts a new generation and drops the oldest. Every key in
     /// that one was logged before `rotated`, an interval or more before `now`, so it logs
-    /// again just as a key never seen does: dropping it changes no answer.
+    /// again just as a key never seen does: dropping it changes no answer. When the newest key
+    /// of the current one is that old too, as after a quiet spell, it drops both.
     fn admit(
         &mut self,
         key: &str,
         now: Instant,
         interval: Duration,
-    ) -> (bool, HashMap<String, Instant>) {
+    ) -> (bool, [HashMap<String, Instant>; 2]) {
         let last = self.current.get(key).or_else(|| self.previous.get(key));
         if last.is_some_and(|last| now.saturating_duration_since(*last) < interval) {
-            return (false, HashMap::new());
+            return (false, Default::default());
         }
-        let mut dropped = HashMap::new();
+        let mut dropped: [HashMap<String, Instant>; 2] = Default::default();
         if now.saturating_duration_since(self.rotated) >= interval {
-            dropped = std::mem::replace(&mut self.previous, std::mem::take(&mut self.current));
+            dropped[0] = std::mem::take(&mut self.previous);
+            if now.saturating_duration_since(self.newest) >= interval {
+                dropped[1] = std::mem::take(&mut self.current);
+            } else {
+                self.previous = std::mem::take(&mut self.current);
+            }
             self.rotated = now;
         }
         self.current.insert(key.to_string(), now);
+        self.newest = self.newest.max(now);
         (true, dropped)
     }
 }
@@ -111,11 +120,16 @@ impl Logged {
 impl SpacedTracer {
     #[must_use]
     pub fn new(interval: Duration) -> Self {
+        Self::started_at(interval, Instant::now())
+    }
+
+    fn started_at(interval: Duration, start: Instant) -> Self {
         SpacedTracer {
             logged: Mutex::new(Logged {
                 current: HashMap::new(),
                 previous: HashMap::new(),
-                rotated: Instant::now(),
+                rotated: start,
+                newest: start,
             }),
             interval,
         }
@@ -210,8 +224,8 @@ mod tests {
     #[test]
     fn a_spaced_tracer_holds_only_the_keys_it_still_limits() {
         let interval = Duration::from_secs(15);
-        let tracer = SpacedTracer::new(interval);
         let start = Instant::now();
+        let tracer = SpacedTracer::started_at(interval, start);
         let at = |seconds| start + Duration::from_secs(seconds);
         assert!(tracer.admits_at("a", start));
         assert!(!tracer.admits_at("a", at(14)));
@@ -231,5 +245,9 @@ mod tests {
         assert!(tracer.admits_at("b", at(30)));
         assert_eq!(tracer.held(), 3);
         assert!(!tracer.admits_at("refusal 7", at(31)));
+
+        // After a quiet spell, the first key logged drops every key logged before it.
+        assert!(tracer.admits_at("c", at(300)));
+        assert_eq!(tracer.held(), 1);
     }
 }
