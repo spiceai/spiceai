@@ -770,7 +770,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -1013,9 +1013,65 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use prost::Message;
 
-    use super::{DictionaryColumn, DictionaryColumns, RecordedStats};
+    use super::{Action, DictionaryColumn, DictionaryColumns, RecordedStats};
+
+    /// The tags in `text`'s `prost` attributes whose name is `attribute`
+    /// (`tag` or `tags`), in this file's source.
+    fn source_tags(text: &str, attribute: &str) -> BTreeSet<u32> {
+        let marker = format!("{attribute} = \"");
+        text.match_indices(&marker)
+            .flat_map(|(at, _)| {
+                let rest = &text[at + marker.len()..];
+                let list = &rest[..rest.find('"').expect("a closing quote")];
+                list.split(',')
+                    .map(|tag| tag.trim().parse::<u32>().expect("a numeric tag"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// An action's kind decodes at exactly the tags its variants declare: the
+    /// oneof field lists each variant's tag and no other. A variant missing
+    /// from the list decodes as an empty action and is refused; a listed tag
+    /// with no variant panics the decoder. A record holding a retired or
+    /// unknown tag decodes with no kind.
+    #[test]
+    fn an_action_decodes_at_exactly_its_variants_tags() {
+        let source = include_str!("proto.rs");
+        let action = &source[source.find("pub struct Action {").expect("Action")..];
+        let listed = source_tags(&action[..action.find("pub kind").expect("kind")], "tags");
+        let module = &source[source.find("pub mod action {").expect("the action module")..];
+        let declared = source_tags(&module[..module.find("\n}\n").expect("its end")], "tag");
+        assert_eq!(listed, declared, "the oneof lists its variants' tags");
+
+        for tag in 1..=64_u32 {
+            // An empty message at field `tag`, length-delimited.
+            let mut bytes = Vec::new();
+            prost::encoding::encode_key(
+                tag,
+                prost::encoding::WireType::LengthDelimited,
+                &mut bytes,
+            );
+            bytes.push(0);
+            let decoded = std::panic::catch_unwind(|| Action::decode(bytes.as_slice()))
+                .unwrap_or_else(|_| panic!("decoding tag {tag} panics"))
+                .unwrap_or_else(|error| panic!("decoding tag {tag}: {error}"));
+            match decoded.kind {
+                Some(_) => {
+                    assert!(declared.contains(&tag), "tag {tag} decodes to a kind");
+                    let (again, _) =
+                        prost::encoding::decode_key(&mut decoded.encode_to_vec().as_slice())
+                            .expect("a key");
+                    assert_eq!(again, tag, "tag {tag} encodes back at its tag");
+                }
+                None => assert!(!declared.contains(&tag), "tag {tag} decodes to no kind"),
+            }
+        }
+    }
 
     /// [`RecordedStats`] as a build that predates its dictionary columns reads it.
     #[derive(Clone, PartialEq, Eq, prost::Message)]

@@ -233,9 +233,10 @@ impl TableState {
         delete_file_key(&self.path, self.path_is_relative, &dv.path, dv.relative)
     }
 
-    /// The keys of every file the table's state references: the data files of
-    /// the live snapshots, every deletion vector, and every blob stored under
-    /// the table ([`Self::blob_keys`]).
+    /// The keys of every object the table's state references: the data files
+    /// of the live snapshots, every deletion vector stored as an object (an
+    /// inline one has none), and every blob stored under the table
+    /// ([`Self::blob_keys`]).
     #[must_use]
     pub fn live_keys(&self) -> BTreeSet<String> {
         let live = self.live_snapshots();

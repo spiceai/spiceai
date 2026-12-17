@@ -692,6 +692,11 @@ impl MetadataCatalog for Domain {
                 snapshot_manifest_action(table_id, new_snapshot_id, manifest.files, false)
             })
             .transpose()?;
+        // Checked before the statistics go up, so a refused run leaves no
+        // blob behind.
+        let full_text_run = full_text_run
+            .map(|run| super::publish::full_text_run_action(table_id, run))
+            .transpose()?;
         // Stored before taking the log's state, so the commit does not wait
         // for the uploads.
         let statistics = match table_statistics {
@@ -707,9 +712,7 @@ impl MetadataCatalog for Domain {
         // After the flip, so the record checks the new snapshot's files against
         // the files it retires.
         batch.extend(manifest);
-        if let Some(run) = full_text_run {
-            batch.push(super::publish::full_text_run_action(table_id, run)?);
-        }
+        batch.extend(full_text_run);
         if let Some(data) = inlined {
             batch.push(actions::add_inlined(
                 table_id,
