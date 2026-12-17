@@ -32,14 +32,15 @@ jobs:
   run-schema:
     # The service principal's federation policy trusts this environment's subject.
     environment: ci
-    # Runs with the same inputs (ref, Spicepod, spiced commit or the ref's head, and
-    # minimum table count) share a snapshot branch and its PR ("Upload schema
-    # snapshots to branch"), so they run one at a time: two at once could publish
-    # the PR's evidence out of order. The group is the same string the branch key
-    # hashes, so only duplicates share it, and a pending duplicate GitHub replaces
-    # loses nothing.
+    # Runs with the same inputs (ref, Spicepod, pinned spiced commit, and minimum
+    # table count) share a snapshot branch and its PR ("Upload schema snapshots to
+    # branch"), so they run one at a time: two at once could publish the PR's
+    # evidence out of order. The group is the same string the branch key hashes.
+    # The ref's head commit is not an input: scheduled runs on a branch must reuse
+    # one PR as the branch moves, not open a new PR for each commit. A pending run
+    # that GitHub replaces is older than the run that replaces it.
     concurrency:
-      group: testoperator-schema-${{ github.ref_name }}|${{ github.event.inputs.spicepod_path }}|${{ github.event.inputs.spiced_commit || github.sha }}|${{ github.event.inputs.min_tables }}
+      group: testoperator-schema-${{ github.ref_name }}|${{ github.event.inputs.spicepod_path }}|${{ github.event.inputs.spiced_commit }}|${{ github.event.inputs.min_tables }}
       cancel-in-progress: false
     name: Run schema tests
     runs-on: ${{ github.event.inputs.runner_type }}
@@ -412,7 +413,9 @@ jobs:
           # snapshots drift keeps updating its own open PR, and a trunk run
           # never shares a branch with a release run of the same connector. A
           # run-scoped name would make the "is a PR already open" check below
-          # unreachable, opening a new PR on every run.
+          # unreachable, opening a new PR on every run. A key that names the
+          # branch's head commit does the same on a scheduled run, because the
+          # head moves between runs.
           SLUG="$(printf '%s' '${{ github.ref_name }}/${{ github.event.inputs.spicepod_path }}' \
             | sed -e 's/\.[Yy][Aa][Mm][Ll]$//' -e 's/[^A-Za-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' \
             | tr '[:upper:]' '[:lower:]')"
@@ -482,7 +485,7 @@ jobs:
           bash .github/scripts/approve_bot_pr_runs.sh "${BRANCH_NAME}" "$(git rev-parse HEAD)"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SNAPSHOT_INPUTS: ${{ github.ref_name }}|${{ github.event.inputs.spicepod_path }}|${{ github.event.inputs.spiced_commit || github.sha }}|${{ github.event.inputs.min_tables }}
+          SNAPSHOT_INPUTS: ${{ github.ref_name }}|${{ github.event.inputs.spicepod_path }}|${{ github.event.inputs.spiced_commit }}|${{ github.event.inputs.min_tables }}
           # Never fall back to an interactive prompt; fail fast if auth is rejected.
           GIT_TERMINAL_PROMPT: '0'
           GCM_INTERACTIVE: 'never'

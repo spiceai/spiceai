@@ -683,6 +683,10 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.match(schema, /SNAPSHOT_KEY="\$\(printf '%s' "\$\{SNAPSHOT_INPUTS\}" \| git hash-object --stdin/);
   const schemaInputs = /^ {10}SNAPSHOT_INPUTS: (.+)$/m.exec(schema);
   assert.ok(schemaInputs, 'the schema upload step names its branch-key inputs');
+  // Scheduled runs pin no spiced commit. A key that falls back to the moving head
+  // gives each run its own branch, so each run opens a new PR for the same drift.
+  assert.doesNotMatch(schemaInputs[1], /github\.(sha|run_id|run_number)/,
+    'the schema branch key does not change from one scheduled run to the next');
   assert.ok(schema.includes(`    concurrency:\n      group: testoperator-schema-${schemaInputs[1]}\n      cancel-in-progress: false\n`),
     'the schema concurrency group is the same string the branch key hashes');
   assert.equal((schema.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{\{ github\.event\.inputs\.spicepod_path \}\}"/g) ?? []).length, 2);
