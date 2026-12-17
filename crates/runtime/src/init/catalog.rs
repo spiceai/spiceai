@@ -119,7 +119,7 @@ impl Runtime {
                     metrics::catalogs::LOAD_ERROR.add(1, &[]);
                     return Err(RetryError::permanent(err));
                 }
-                warn_spaced!(spaced_tracer, "{err}");
+                warn_spaced!(spaced_tracer, key = catalog.name.as_str(), "{err}");
                 return Err(RetryError::transient(err));
             }
 
