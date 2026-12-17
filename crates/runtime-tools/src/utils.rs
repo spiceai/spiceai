@@ -17,8 +17,8 @@ limitations under the License.
 #![allow(clippy::missing_errors_doc)]
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryViewArray, GenericListArray, RecordBatch, StringViewArray,
-    StructArray, UInt32Array,
+    Array, ArrayRef, AsArray, BinaryViewArray, FixedSizeListArray, GenericListArray, MapArray,
+    RecordBatch, StringViewArray, StructArray, UInt32Array,
 };
 use arrow::compute::take_record_batch;
 use arrow_json::writer::JsonArray;
@@ -214,6 +214,28 @@ fn compact_array(array: &ArrayRef) -> ArrayRef {
             )
             .map_or_else(|_| Arc::clone(array), |a| Arc::new(a) as ArrayRef)
         }
+        DataType::FixedSizeList(field, size) => {
+            let list = array.as_fixed_size_list();
+            FixedSizeListArray::try_new(
+                Arc::clone(field),
+                *size,
+                compact_array(list.values()),
+                list.nulls().cloned(),
+            )
+            .map_or_else(|_| Arc::clone(array), |a| Arc::new(a) as ArrayRef)
+        }
+        DataType::Map(field, ordered) => {
+            let map = array.as_map();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            MapArray::try_new(
+                Arc::clone(field),
+                map.offsets().clone(),
+                compact_array(&entries).as_struct().clone(),
+                map.nulls().cloned(),
+                *ordered,
+            )
+            .map_or_else(|_| Arc::clone(array), |a| Arc::new(a) as ArrayRef)
+        }
         _ => Arc::clone(array),
     }
 }
@@ -265,16 +287,25 @@ mod tests {
             vec![Arc::clone(&strings)],
             None,
         ));
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let fixed: ArrayRef = Arc::new(arrow::array::FixedSizeListArray::new(
+            Arc::clone(&item),
+            1,
+            Arc::clone(&strings),
+            None,
+        ));
         let schema = Arc::new(Schema::new(vec![
             Field::new("s", DataType::Utf8View, false),
             Field::new("n", nested.data_type().clone(), false),
+            Field::new("f", fixed.data_type().clone(), false),
         ]));
-        let batch = RecordBatch::try_new(schema, vec![strings, nested]).expect("valid batch");
+        let batch =
+            RecordBatch::try_new(schema, vec![strings, nested, fixed]).expect("valid batch");
 
         let copied = copy_row(&batch, 3).expect("row 3 copies");
         let size = copied_row_size(&copied);
-        // The row's two 1 MB values, not the batch's 40 MB, and not just their 16-byte views.
-        assert!((2_000_000..2_100_000).contains(&size), "{size}");
+        // The row's three 1 MB values, not the batch's 60 MB, and not just their 16-byte views.
+        assert!((3_000_000..3_100_000).contains(&size), "{size}");
     }
 
     #[test]
