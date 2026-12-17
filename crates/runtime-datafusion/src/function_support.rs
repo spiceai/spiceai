@@ -280,7 +280,10 @@ pub fn bigquery_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) 
 /// answered differently through ADBC or ODBC than through the engine's own
 /// connector (issue #14482). `SQLite` is keyed for a different reason: it has
 /// no date, time or interval types, so its gate also keeps every temporal value
-/// local ([`sqlite_driver_can_evaluate_expression`]). `None` for an engine with
+/// local ([`sqlite_driver_can_evaluate_expression`]). `MySQL` also keeps a
+/// volatile call such as `uuid()` local: it merges a derived table into the query
+/// that reads it and draws the call once per reference, and the generic dialect an
+/// ADBC `mysql` driver gets does not say so. `None` for an engine with
 /// no such shape, or one this crate has no gate for, which keeps the plain
 /// policy.
 #[must_use]
@@ -291,7 +294,9 @@ pub fn expression_support_for_engine(engine: &str) -> Option<ExpressionSupport> 
         "postgres" | "postgresql" => {
             Some(Arc::new(crate::dialect::postgres_can_evaluate_expression))
         }
-        "mysql" => Some(Arc::new(crate::dialect::mysql_can_evaluate_expression)),
+        "mysql" => Some(Arc::new(|expr: &Expr, scope: Option<&DFSchema>| {
+            !expr.is_volatile_node() && crate::dialect::mysql_can_evaluate_expression(expr, scope)
+        })),
         "sqlite" => Some(Arc::new(sqlite_driver_can_evaluate_expression)),
         // Documented to round a fractional value cast into an integer, like the
         // engines above; the gate costs them only the cast's pushdown.

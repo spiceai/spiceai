@@ -2907,6 +2907,32 @@ mod function_support_tests {
         );
     }
 
+    /// `MySQL` merges a derived table into the query that reads it and draws a
+    /// volatile call once per reference, and the generic dialect a `mysql` driver
+    /// gets places a row limit where it does not stop that. `SELECT r AS s, r AS u
+    /// FROM (SELECT uuid() AS r FROM t LIMIT 3)` then returns rows whose `s` and `u`
+    /// differ, so the call must stay local on both routes.
+    #[tokio::test]
+    async fn a_volatile_call_stays_local_on_the_mysql_driver() {
+        use datafusion::prelude::{random, uuid};
+        for expr in [uuid(), random(), random() + lit(1.0_f64)] {
+            assert!(
+                !federates("mysql", expr.clone()).await,
+                "{expr} must stay local on the dataset route"
+            );
+            assert!(
+                !federates_via_catalog("mysql", expr.clone()).await,
+                "{expr} must stay local on the catalog route"
+            );
+        }
+        let repeatable = col("id") + lit(1);
+        assert!(
+            federates("mysql", repeatable.clone()).await
+                && federates_via_catalog("mysql", repeatable.clone()).await,
+            "{repeatable} must keep federating"
+        );
+    }
+
     /// Regression test for #14753 and #14754: the generic dialect renders a
     /// timestamp or date literal as `CAST('…' AS TIMESTAMP)`, which `SQLite`
     /// evaluates to the year as an integer — so a filter against it selected
