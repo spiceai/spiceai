@@ -93,6 +93,11 @@ pub enum Error {
     #[snafu(display("URL is missing a host"))]
     MissingHost,
 
+    #[snafu(display(
+        "The S3 endpoint '{url}' has no port. Use an http:// or https:// endpoint, or add the port."
+    ))]
+    MissingS3EndpointPort { url: String },
+
     #[snafu(display("Path must contain 'v1' segment"))]
     MissingV1Segment,
 
@@ -496,15 +501,17 @@ fn s3_endpoint_error(error: Error, connector_component: ConnectorComponent) -> s
 pub(crate) async fn verify_s3_endpoint(endpoint: &str) -> Result<()> {
     let url = Url::parse(endpoint).context(UrlParseSnafu)?;
     let host = url.host_str().context(MissingHostSnafu)?;
-    let port = url.port().unwrap_or_else(|| {
-        if url.scheme() == "http" {
-            80
-        } else if url.scheme() == "https" {
-            443
-        } else {
-            0
+    let port = match (url.port(), url.scheme()) {
+        (Some(port), _) => port,
+        (None, "http") => 80,
+        (None, "https") => 443,
+        (None, _) => {
+            return MissingS3EndpointPortSnafu {
+                url: endpoint.to_string(),
+            }
+            .fail();
         }
-    });
+    };
 
     verify_ns_lookup_and_tcp_connect(host, port)
         .await
@@ -1454,7 +1461,7 @@ mod tests {
             .into_spec();
         let component = ConnectorComponent::from(&Arc::new(catalog));
 
-        for endpoint in ["not a url", "file:///warehouse"] {
+        for endpoint in ["not a url", "file:///warehouse", "s3://minio"] {
             let error = verify_s3_endpoint(endpoint)
                 .await
                 .expect_err("an invalid S3 endpoint should fail validation");
