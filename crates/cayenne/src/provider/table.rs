@@ -2945,6 +2945,10 @@ struct CachedSnapshotListing {
     /// The tag index of `files` for a table with a partition key, built by the
     /// first scan that prunes by the key.
     tagged: std::sync::OnceLock<super::partition_key::TaggedListing>,
+    /// The generation of [`CayenneTableProvider::scan_file_statistics`] the
+    /// statistics of `files` were collected in. While it is current, the next
+    /// listing reuses them for the files it still lists.
+    statistics_generation: u64,
 }
 
 impl ScanViewCache {
@@ -3372,6 +3376,9 @@ pub struct CayenneTableProvider {
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
     /// serve a short list. A hit skips object-store LIST and per-file
     /// footer/catalog fetches; the query still prunes with its own predicate.
+    /// A miss rebuilds it taking the statistics of every file it still lists
+    /// from the listing it replaces, while that listing's
+    /// [`CachedSnapshotListing::statistics_generation`] is current.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
     /// Triggered seq-prefix bakes skipped in a row because another table's bake
     /// held the process-wide bake slot (see
@@ -57080,12 +57087,48 @@ impl CayenneTableProvider {
                 .meta_fetch_concurrency,
         );
 
+        // The statistics the previous listing carries. An append adds files
+        // without changing a listed one, and a compaction of a flat table names
+        // the files it does not merge under their keys. So this listing takes
+        // the statistics of every file the previous one still lists from it,
+        // not from `scan_file_statistics`: an in-order pass over more files than
+        // that LRU holds evicts each entry before the next pass reads it. A file
+        // matches as a cache entry does, by its object metadata and the
+        // statistics schema, and only while no clear of the cache has happened
+        // since that listing was built, so a statistic reused here is one the
+        // cache served, or would still serve had it kept it.
+        //
+        // The previous listing is loaded before the position deletes are
+        // compared: when this scan's are still the live ones after the load, that
+        // listing holds no statistics adjusted for a later delete. A subset
+        // capture lists a few files, which cost less to look up than a map of
+        // the whole listing.
+        let statistics_generation = self.scan_file_statistics_flights.generation();
+        let previous = self.cached_snapshot_listing.load_full();
         let publishes_statistics = request.captured_files.is_none_or(|captured| {
             Arc::ptr_eq(
                 &captured.positions,
                 &self.pk_deletion_strategy.position_cache().load(),
             )
         });
+        let previous = previous.filter(|cached| {
+            collect_stats
+                && publishes_statistics
+                && request
+                    .captured_files
+                    .is_none_or(|captured| captured.whole_snapshot)
+                && cached.statistics_generation == statistics_generation
+                && cached.statistics_schema == request.file_statistics_schema
+        });
+        let previous_files: HashMap<&object_store::path::Path, &PartitionedFile> =
+            previous.as_ref().map_or_else(HashMap::new, |cached| {
+                cached
+                    .files
+                    .iter()
+                    .map(|file| (&file.object_meta.location, file))
+                    .collect()
+            });
+
         let file_list: futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>> =
             if let Some(captured) = request.captured_files {
                 stream::iter(captured.files.iter().cloned().map(Ok)).boxed()
@@ -57096,7 +57139,13 @@ impl CayenneTableProvider {
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
-                let statistics = if collect_stats && publishes_statistics {
+                let previous_statistics = previous_files
+                    .get(&part_file.object_meta.location)
+                    .filter(|previous| previous.object_meta == part_file.object_meta)
+                    .and_then(|previous| previous.statistics.clone());
+                let statistics = if let Some(statistics) = previous_statistics {
+                    statistics
+                } else if collect_stats && publishes_statistics {
                     self.collect_scan_file_statistics(
                         request.state,
                         request.snapshot_id,
@@ -57156,6 +57205,7 @@ impl CayenneTableProvider {
                                 .captured_files
                                 .map(|captured| Arc::clone(&captured.files)),
                             tagged: std::sync::OnceLock::new(),
+                            statistics_generation,
                         })));
                 }
                 current = true;
@@ -80347,6 +80397,42 @@ mod tests {
             snapshot_listing_builds(&provider),
             builds,
             "a new view of unchanged files must not rebuild their listing"
+        );
+    }
+
+    /// The listing an append forces takes the statistics of the files it still
+    /// lists from the snapshot's previous listing, so it collects only the
+    /// appended file's, even when `scan_file_statistics` no longer holds the
+    /// others: an LRU smaller than the table evicts every entry on an in-order
+    /// pass, as the eviction here does at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_after_an_append_collects_only_the_appended_files_statistics() {
+        let (provider, ctx, _dir) = shared_listing_table("statistics_after_append", 0).await;
+        for start in [0, 100, 200] {
+            insert_batch_with_context(
+                &ctx,
+                &provider,
+                id_value_batch_for_range(provider.table_schema(), start, 100),
+            )
+            .await;
+        }
+        assert_eq!(lookup_value(&provider, &ctx, 7).await, vec![70]);
+        provider.scan_file_statistics.clear();
+        let before = provider.scan_file_statistics_counters();
+
+        insert_batch_with_context(
+            &ctx,
+            &provider,
+            id_value_batch_for_range(provider.table_schema(), 300, 100),
+        )
+        .await;
+        assert_eq!(lookup_value(&provider, &ctx, 307).await, vec![3_070]);
+        assert_eq!(lookup_value(&provider, &ctx, 7).await, vec![70]);
+        let after = provider.scan_file_statistics_counters();
+        assert_eq!(
+            after.persisted_hits + after.footer_reads - before.persisted_hits - before.footer_reads,
+            1,
+            "only the appended file's statistics are collected: {after:?}"
         );
     }
 
@@ -110547,6 +110633,7 @@ mod tests {
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
+    mod object_native_listing_statistics;
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
