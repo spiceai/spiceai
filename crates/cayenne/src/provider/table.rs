@@ -41,7 +41,9 @@ use super::delete::{
     DeletionVectorWriter, FileBasedDeletionSink, InsertRecordHandling, Int64PkDeletionFilterExec,
     KeyBasedDeletionFilterExec,
 };
-use super::inlined_cache::{self, InlinedCache, InlinedDurableCommit, InlinedViewEntry};
+use super::inlined_cache::{
+    self, InlinedCache, InlinedDurableCommit, InlinedViewEntry, VisibleInlineRows,
+};
 use super::maintenance::{
     OutstandingLiveRowsDelta, PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT, PostWriteMaintenance,
     PostWriteMaintenanceHold, PostWriteMaintenanceState, PublishedLiveRowsDelta, QueuedStatistics,
@@ -84,7 +86,7 @@ use crate::catalog::{
     CatalogError, CatalogResult, ColdTombstoneKeep, DatalakeMoveRead, MemTierDurableCommit,
     MetadataCatalog, SnapshotSequenceCommit,
 };
-use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan};
+use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan, JsonKeyRows, JsonKeyRowsSource};
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
     CreateTableOptions, DictionaryColumn, InlinedData, InlinedDataStats, InlinedDelete,
@@ -19118,7 +19120,7 @@ impl CayenneTableProvider {
         // `/health`, and paid per table on every tick.
         let Ok((bytes, count)) = tokio::task::spawn_blocking(move || {
             (
-                inlined_cache::resident_bytes(cache.batches()),
+                inlined_cache::resident_bytes(cache.batches(), cache.json_keys()),
                 cache.batches().count(),
             )
         })
@@ -19151,8 +19153,10 @@ impl CayenneTableProvider {
     #[doc(hidden)]
     #[must_use]
     pub fn inline_cache_resident_bytes(&self) -> u64 {
+        let cache = self.inlined_cache.load();
         u64::try_from(inlined_cache::resident_bytes(
-            self.inlined_cache.load().batches(),
+            cache.batches(),
+            cache.json_keys(),
         ))
         .unwrap_or(u64::MAX)
     }
@@ -47493,19 +47497,30 @@ impl CayenneTableProvider {
         removal: &InlinedDeletionMaps,
         captured: Option<&PkDeletionSnapshot>,
     ) -> Result<InlinedViewEntry> {
-        let mut filtered_batches = Vec::with_capacity(entry.batches.len());
-        for batch in &entry.batches {
-            if let Some(filtered) = self.filter_inlined_batch_against(
-                batch.clone(),
+        let mut batches = Vec::with_capacity(entry.batches.len());
+        let mut json_keys = Vec::with_capacity(entry.batches.len());
+        for (batch, batch_keys) in entry.batches.iter().zip(&entry.json_keys) {
+            match self.inlined_rows_left(
+                batch,
                 entry.envelope.sequence_number,
                 removal,
                 captured,
             )? {
-                filtered_batches.push(filtered);
+                InlinedRowsLeft::NoRows => {}
+                InlinedRowsLeft::All => {
+                    batches.push(batch.clone());
+                    json_keys.push(Arc::clone(batch_keys));
+                }
+                InlinedRowsLeft::Only(selected) => {
+                    let visible = arrow::compute::filter_record_batch(batch, &selected)?;
+                    json_keys.push(Arc::new(batch_keys.of_selected_rows(&selected, &visible)?));
+                    batches.push(visible);
+                }
             }
         }
         Ok(InlinedViewEntry {
-            batches: filtered_batches,
+            batches,
+            json_keys,
             envelope: Arc::clone(&entry.envelope),
             statistics: Arc::clone(&entry.statistics),
         })
@@ -47647,6 +47662,7 @@ impl CayenneTableProvider {
             }
         }
         Ok(InlinedViewEntry {
+            json_keys: filtered_batches.iter().map(|_| Arc::default()).collect(),
             batches: filtered_batches,
             envelope: Arc::new(entry),
             statistics,
@@ -47823,12 +47839,32 @@ impl CayenneTableProvider {
         inlined_deletions: &InlinedDeletionMaps,
         captured: Option<&PkDeletionSnapshot>,
     ) -> Result<Option<RecordBatch>> {
-        if batch.num_rows() == 0 || self.pk_deletion_strategy.is_position_based() {
-            return Ok((batch.num_rows() > 0).then_some(batch));
+        match self.inlined_rows_left(&batch, data_sequence, inlined_deletions, captured)? {
+            InlinedRowsLeft::All => Ok(Some(batch)),
+            InlinedRowsLeft::NoRows => Ok(None),
+            InlinedRowsLeft::Only(selected) => Ok(Some(arrow::compute::filter_record_batch(
+                &batch, &selected,
+            )?)),
+        }
+    }
+
+    /// Which rows of `batch` [`Self::filter_inlined_batch_against`] returns.
+    fn inlined_rows_left(
+        &self,
+        batch: &RecordBatch,
+        data_sequence: i64,
+        inlined_deletions: &InlinedDeletionMaps,
+        captured: Option<&PkDeletionSnapshot>,
+    ) -> Result<InlinedRowsLeft> {
+        if batch.num_rows() == 0 {
+            return Ok(InlinedRowsLeft::NoRows);
+        }
+        if self.pk_deletion_strategy.is_position_based() {
+            return Ok(InlinedRowsLeft::All);
         }
 
         let Some(pk_indices) = self.primary_key_indices()? else {
-            return Ok(Some(batch));
+            return Ok(InlinedRowsLeft::All);
         };
 
         let mut keep_mask = Vec::with_capacity(batch.num_rows());
@@ -47880,14 +47916,14 @@ impl CayenneTableProvider {
                         .int64_deleted_key_range()
                         .is_none_or(|(del_lo, del_hi)| batch_hi < del_lo || batch_lo > del_hi);
                     if file_disjoint && inline_disjoint {
-                        return Ok(Some(batch));
+                        return Ok(InlinedRowsLeft::All);
                     }
                 }
 
                 if pk_array.null_count() > 0 {
                     return Err(Error::DataValidation {
                         table: self.table_metadata.table_name.clone(),
-                        message: null_primary_key_message(&batch, std::slice::from_ref(&pk_index)),
+                        message: null_primary_key_message(batch, std::slice::from_ref(&pk_index)),
                     });
                 }
                 // Column sweep (see `DeletionIndex::get_batch`): bulk PK slice
@@ -47951,13 +47987,13 @@ impl CayenneTableProvider {
                     && !deleted_row_keys.has_deletions()
                     && inlined_deletions.row_keys.is_empty()
                 {
-                    return Ok(Some(batch));
+                    return Ok(InlinedRowsLeft::All);
                 }
 
                 if pk_has_nulls {
                     return Err(Error::DataValidation {
                         table: self.table_metadata.table_name.clone(),
-                        message: null_primary_key_message(&batch, &pk_indices),
+                        message: null_primary_key_message(batch, &pk_indices),
                     });
                 }
 
@@ -47995,14 +48031,13 @@ impl CayenneTableProvider {
         }
 
         if keep_mask.iter().all(|keep| *keep) {
-            return Ok(Some(batch));
+            return Ok(InlinedRowsLeft::All);
         }
         if keep_mask.iter().all(|keep| !*keep) {
-            return Ok(None);
+            return Ok(InlinedRowsLeft::NoRows);
         }
 
-        let filter = arrow::array::BooleanArray::from(keep_mask);
-        Ok(Some(arrow::compute::filter_record_batch(&batch, &filter)?))
+        Ok(InlinedRowsLeft::Only(BooleanArray::from(keep_mask)))
     }
 
     /// Merge the file-side `PkDeletionSnapshot` with the UNION of every captured
@@ -49387,6 +49422,7 @@ impl CayenneTableProvider {
             pruning_predicate,
             &self.table_schema(),
         )
+        .map(|visible| visible.into_iter().map(|visible| visible.rows).collect())
     }
 
     /// `pruned_inlined_batches` over a PRECOMPUTED removal map — the scan path
@@ -49405,7 +49441,7 @@ impl CayenneTableProvider {
         captured: Option<&PkDeletionSnapshot>,
         pruning_predicate: Option<&Arc<dyn PhysicalExpr>>,
         schema: &SchemaRef,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<Vec<VisibleInlineRows>> {
         if view.is_empty() {
             return Ok(Vec::new());
         }
@@ -49415,28 +49451,37 @@ impl CayenneTableProvider {
             super::file_pruning::statistics_may_match(&stats, schema, predicate)
         });
 
-        let mut batches = Vec::new();
+        let mut visible = Vec::new();
         for (index, entry) in view.iter().enumerate() {
             if may_match.as_ref().is_some_and(|keep| !keep[index]) {
                 continue;
             }
-            let visible = if let Some(removal) = removal {
-                self.apply_tombstone_removal_to_entry(entry, removal, captured)?
-            } else if entry.batches.is_empty() {
-                continue;
-            } else {
-                // `entry: &Arc<InlinedViewEntry>` here; deref past the Arc so
-                // this stays a plain `InlinedViewEntry` like the other arm.
-                (**entry).clone()
-            };
-
-            if visible.batches.is_empty() {
-                continue;
+            for (batch, json_keys) in entry.batches.iter().zip(&entry.json_keys) {
+                let left = match removal {
+                    Some(removal) => self.inlined_rows_left(
+                        batch,
+                        entry.envelope.sequence_number,
+                        removal,
+                        captured,
+                    )?,
+                    None => InlinedRowsLeft::All,
+                };
+                let (rows, selected_from) = match left {
+                    InlinedRowsLeft::NoRows => continue,
+                    InlinedRowsLeft::All => (batch.clone(), None),
+                    InlinedRowsLeft::Only(selected) => (
+                        arrow::compute::filter_record_batch(batch, &selected)?,
+                        Some((batch.clone(), selected)),
+                    ),
+                };
+                visible.push(VisibleInlineRows {
+                    rows,
+                    selected_from,
+                    json_keys: Arc::clone(json_keys),
+                });
             }
-
-            batches.extend(visible.batches);
         }
-        Ok(batches)
+        Ok(visible)
     }
 
     fn visible_mem_tier_batches(
@@ -53377,8 +53422,9 @@ impl CayenneTableProvider {
     }
 
     /// Shared tail of the mem-tier scan plan: apply the effective projection,
-    /// append `json_keys` computed from each batch's JSON columns, and wrap the
-    /// visible batches in a `MemorySourceConfig` exec.
+    /// then a scan of the visible batches that computes `json_keys` from each
+    /// batch's JSON columns as it reads them. Nothing keeps them for the next
+    /// query: what the tier holds is counted against its memory limit.
     fn finish_mem_tier_scan_plan(
         &self,
         visible_batches: Vec<RecordBatch>,
@@ -53408,44 +53454,31 @@ impl CayenneTableProvider {
             json_shred::schema_with_json_keys(&proj_schema, None, json_keys)?
         };
 
-        let projected_batches: Vec<RecordBatch> = visible_batches
-            .into_iter()
-            .map(|batch| {
-                let projected = if let Some(proj) = effective_projection {
-                    batch.project(proj).map_err(|e| {
-                        datafusion_common::DataFusionError::Execution(format!(
-                            "Failed to project in-memory CDC tier batch for table {}: {e}",
-                            self.table_metadata.table_name
-                        ))
-                    })?
-                } else {
-                    batch.clone()
-                };
-                // No-op cheap reschema when the projection has no string/binary
-                // columns; casts Utf8/Binary -> view otherwise.
-                let projected =
-                    arrow_tools::record_batch::try_cast_to(projected, Arc::clone(&proj_schema))
-                        .map_err(|e| {
-                            datafusion_common::DataFusionError::Execution(format!(
-                                "Failed to cast in-memory CDC tier batch to view read schema for table {}: {e}",
-                                self.table_metadata.table_name
-                            ))
-                        })?;
-                if json_keys.is_empty() {
-                    return Ok(projected);
-                }
-                json_shred::with_json_key_columns(
-                    &batch,
-                    &projected,
-                    json_keys,
-                    &output_schema,
-                )
-            })
-            .collect::<datafusion_common::Result<Vec<_>>>()?;
-
-        if projected_batches.is_empty() {
+        if visible_batches.is_empty() {
             return Ok(None);
         }
+        let project = |rows: &RecordBatch| -> datafusion_common::Result<RecordBatch> {
+            let projected = if let Some(proj) = effective_projection {
+                rows.project(proj).map_err(|e| {
+                    datafusion_common::DataFusionError::Execution(format!(
+                        "Failed to project in-memory CDC tier batch for table {}: {e}",
+                        self.table_metadata.table_name
+                    ))
+                })?
+            } else {
+                rows.clone()
+            };
+            // No-op cheap reschema when the projection has no string/binary
+            // columns; casts Utf8/Binary -> view otherwise.
+            arrow_tools::record_batch::try_cast_to(projected, Arc::clone(&proj_schema)).map_err(
+                |e| {
+                    datafusion_common::DataFusionError::Execution(format!(
+                        "Failed to cast in-memory CDC tier batch to view read schema for table {}: {e}",
+                        self.table_metadata.table_name
+                    ))
+                },
+            )
+        };
 
         // Fan the in-RAM batches across `target_partitions` so DataFusion
         // morsel-parallelizes the mem-tier scan instead of pinning it to one
@@ -53454,13 +53487,54 @@ impl CayenneTableProvider {
         // in `scan()` is gated off when scan filters are present). Correctness is
         // unaffected: every batch lands in exactly one partition, so the union of
         // partitions is the identical row set.
-        let partitions = Self::partition_memory_batches(projected_batches, target_partitions);
+        if !json_keys.is_empty() {
+            let batches = visible_batches
+                .into_iter()
+                .map(|rows| {
+                    Ok(JsonKeyRows {
+                        projected: project(&rows)?,
+                        rows,
+                        visible: None,
+                        kept: None,
+                    })
+                })
+                .collect::<datafusion_common::Result<Vec<_>>>()?;
+            return Ok(Some(Self::json_key_rows_exec(
+                batches,
+                target_partitions,
+                json_keys,
+                output_schema,
+            )));
+        }
+        let batches = visible_batches
+            .iter()
+            .map(project)
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let partitions = Self::partition_memory_batches(batches, target_partitions);
         Ok(Some(
             datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
                 &partitions,
                 output_schema,
                 None,
             )?,
+        ))
+    }
+
+    /// A scan of `batches`, spread over up to `target_partitions` partitions,
+    /// that computes `json_keys` as it reads them.
+    fn json_key_rows_exec(
+        batches: Vec<JsonKeyRows>,
+        target_partitions: usize,
+        json_keys: &[JsonKeyColumn],
+        schema: SchemaRef,
+    ) -> Arc<dyn ExecutionPlan> {
+        let partitions = Self::partition_by_rows(
+            batches,
+            |batch| batch.projected.num_rows(),
+            target_partitions,
+        );
+        datafusion::datasource::source::DataSourceExec::from_data_source(JsonKeyRowsSource::new(
+            partitions, json_keys, schema,
         ))
     }
 
@@ -53479,6 +53553,16 @@ impl CayenneTableProvider {
         batches: Vec<RecordBatch>,
         target_partitions: usize,
     ) -> Vec<Vec<RecordBatch>> {
+        Self::partition_by_rows(batches, RecordBatch::num_rows, target_partitions)
+    }
+
+    /// [`Self::partition_memory_batches`] for batches of which `rows` says how
+    /// many rows each holds.
+    fn partition_by_rows<B>(
+        batches: Vec<B>,
+        rows: impl Fn(&B) -> usize,
+        target_partitions: usize,
+    ) -> Vec<Vec<B>> {
         // Don't fan a trivially small tier across cores — the scheduling +
         // partial-aggregate merge overhead would dominate the saved scan time.
         const MIN_ROWS_PER_PARTITION: usize = 8192;
@@ -53489,21 +53573,21 @@ impl CayenneTableProvider {
         if n <= 1 {
             return vec![batches];
         }
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let total_rows: usize = batches.iter().map(&rows).sum();
         let effective_n = n.min((total_rows / MIN_ROWS_PER_PARTITION).max(1));
         if effective_n <= 1 {
             return vec![batches];
         }
         let mut sizes = vec![0usize; effective_n];
-        let mut partitions: Vec<Vec<RecordBatch>> = (0..effective_n).map(|_| Vec::new()).collect();
+        let mut partitions: Vec<Vec<B>> = (0..effective_n).map(|_| Vec::new()).collect();
         for batch in batches {
             // Assign to the currently least-loaded partition (greedy balance).
             let min_idx = sizes
                 .iter()
                 .enumerate()
-                .min_by_key(|&(_, &rows)| rows)
+                .min_by_key(|&(_, &size)| size)
                 .map_or(0, |(idx, _)| idx);
-            sizes[min_idx] = sizes[min_idx].saturating_add(batch.num_rows());
+            sizes[min_idx] = sizes[min_idx].saturating_add(rows(&batch));
             partitions[min_idx].push(batch);
         }
         partitions
@@ -59876,68 +59960,77 @@ impl CayenneTableProvider {
                 json_shred::schema_with_json_keys(&proj_schema, None, json_keys)?
             };
 
-            let projected_batches: Vec<RecordBatch> = inlined_batches
-                .into_iter()
-                .map(|batch| {
-                    let projected = if let Some(ref proj) = effective_projection {
-                        batch.project(proj).map_err(|e| {
-                            datafusion_common::DataFusionError::Execution(format!(
-                                "Failed to project inlined batch for table {}: {e}",
-                                self.table_metadata.table_name
-                            ))
-                        })?
-                    } else {
-                        batch.clone()
-                    };
-                    // No-op cheap reschema when the projection has no
-                    // string/binary columns; casts Utf8/Binary -> view otherwise.
-                    let projected = arrow_tools::record_batch::try_cast_to(
-                        projected,
-                        Arc::clone(&proj_schema),
-                    )
-                    .map_err(|e| {
+            let project = |rows: &RecordBatch| -> datafusion_common::Result<RecordBatch> {
+                let projected = if let Some(ref proj) = effective_projection {
+                    rows.project(proj).map_err(|e| {
+                        datafusion_common::DataFusionError::Execution(format!(
+                            "Failed to project inlined batch for table {}: {e}",
+                            self.table_metadata.table_name
+                        ))
+                    })?
+                } else {
+                    rows.clone()
+                };
+                // No-op cheap reschema when the projection has no
+                // string/binary columns; casts Utf8/Binary -> view otherwise.
+                arrow_tools::record_batch::try_cast_to(projected, Arc::clone(&proj_schema)).map_err(
+                    |e| {
                         datafusion_common::DataFusionError::Execution(format!(
                             "Failed to cast inlined batch to view read schema for table {}: {e}",
                             self.table_metadata.table_name
                         ))
-                    })?;
-                    if json_keys.is_empty() {
-                        return Ok(projected);
-                    }
-                    json_shred::with_json_key_columns(&batch, &projected, json_keys, &output_schema)
-                })
-                .collect::<datafusion_common::Result<Vec<_>>>()?;
-
-            if projected_batches.is_empty() {
-                None
+                    },
+                )
+            };
+            // Fan the inline corpus across cores (same rationale as the
+            // mem-tier branch): a single-partition MemorySource pins the scan
+            // to one core, and the round-robin repartition in `scan()` is
+            // gated off whenever scan filters are present. One partition for a
+            // selective scan; see `memory_branch_partitions`.
+            let inline_exec: Arc<dyn ExecutionPlan> = if json_keys.is_empty() {
+                let batches = inlined_batches
+                    .iter()
+                    .map(|visible| project(&visible.rows))
+                    .collect::<datafusion_common::Result<Vec<_>>>()?;
+                datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                    &Self::partition_memory_batches(batches, memory_branch_partitions),
+                    output_schema,
+                    None,
+                )?
             } else {
-                // Fan the inline corpus across cores (same rationale as the
-                // mem-tier branch): a single-partition MemorySource pins the scan
-                // to one core, and the round-robin repartition in `scan()` is
-                // gated off whenever scan filters are present.
-                let inline_partitions = Self::partition_memory_batches(
-                    projected_batches,
-                    // One partition for a selective scan; see
-                    // `memory_branch_partitions`.
+                let batches = inlined_batches
+                    .into_iter()
+                    .map(|visible| {
+                        let projected = project(&visible.rows)?;
+                        let (rows, selected) = match visible.selected_from {
+                            Some((whole, selected)) => (whole, Some(selected)),
+                            None => (visible.rows, None),
+                        };
+                        Ok(JsonKeyRows {
+                            projected,
+                            rows,
+                            visible: selected,
+                            kept: Some(visible.json_keys),
+                        })
+                    })
+                    .collect::<datafusion_common::Result<Vec<_>>>()?;
+                Self::json_key_rows_exec(
+                    batches,
                     memory_branch_partitions,
-                );
-                let inline_exec: Arc<dyn ExecutionPlan> =
-                    datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-                        &inline_partitions,
-                        output_schema,
-                        None,
-                    )?;
-                // Pre-filter the inline branch with the query's scan filters so
-                // the post-scan FilterExec can be pushed away (this MemoryExec
-                // does not support filter pushdown on its own). The user filters
-                // are evaluated by a real FilterExec, so every returned inline
-                // row matches the predicate — correct under active inline CDC.
-                Some(self.wrap_memory_branch_with_scan_filters(
-                    inline_exec,
-                    filters,
-                    state.execution_props(),
-                ))
-            }
+                    json_keys,
+                    output_schema,
+                )
+            };
+            // Pre-filter the inline branch with the query's scan filters so
+            // the post-scan FilterExec can be pushed away (this MemoryExec
+            // does not support filter pushdown on its own). The user filters
+            // are evaluated by a real FilterExec, so every returned inline
+            // row matches the predicate — correct under active inline CDC.
+            Some(self.wrap_memory_branch_with_scan_filters(
+                inline_exec,
+                filters,
+                state.execution_props(),
+            ))
         };
 
         // Build a MemoryExec for the in-memory CDC tier from the view's precomputed
@@ -60921,6 +61014,14 @@ impl InlineAppendSlot {
     fn release(self) {
         self.in_flight.lock().remove(&self.sequence);
     }
+}
+
+/// Which rows of a batch of inline rows the table's deletes leave.
+enum InlinedRowsLeft {
+    All,
+    NoRows,
+    /// The rows this selects, which are neither all of them nor none.
+    Only(BooleanArray),
 }
 
 /// The inline cache an append's publish judged it may extend with the
@@ -110781,6 +110882,7 @@ mod tests {
     mod final_key_append_compaction;
     mod grouped_inline_checkpoint;
     mod grouped_write_publish;
+    mod inline_json_keys;
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;

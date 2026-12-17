@@ -909,9 +909,8 @@ fn relation_rows(
             }
             return Some(RelationRows::Matching(applied));
         }
-        return source
-            .downcast_ref::<datafusion::datasource::memory::MemorySourceConfig>()
-            .map(|_| RelationRows::Matching(applied.clone()));
+        return crate::json_shred::reads_memory(source.as_ref())
+            .then(|| RelationRows::Matching(applied.clone()));
     }
     if let Some(filter) = plan.downcast_ref::<datafusion_physical_plan::filter::FilterExec>() {
         let mut applied = applied.clone();
