@@ -3677,9 +3677,9 @@ mod tests {
         }
 
         /// A standby that takes a log over while each renewal takes longer
-        /// than a renewal period loads the log at its own pace: renewals run
-        /// beside the load, not between its reads. The load's own conditional
-        /// writes, each as slow as a renewal, take about two lease durations.
+        /// than a renewal period loads the log at its own pace, as renewals run
+        /// beside the load rather than between its reads, and opens its writes
+        /// once the renewal in flight as the load ends lands.
         #[tokio::test]
         async fn a_takeover_loads_at_its_own_pace_while_slow_renewals_run() {
             const LEASE: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -3705,7 +3705,7 @@ mod tests {
                 .path
                 .clone();
             slow.slow_log_reads(READ);
-            slow.slow_conditional_writes(LEASE * 2 / 5);
+            slow.slow_lease_writes(LEASE * 2 / 5);
             drop(first);
             // A renewal already in flight may still land once.
             tokio::time::sleep(LEASE / 2).await;
@@ -3725,22 +3725,25 @@ mod tests {
             })
             .await;
             let elapsed = start.elapsed();
-            assert!(
-                loaded.is_ok() && elapsed < 3 * LEASE,
-                "the log loaded in {elapsed:?}: {}",
-                logs.text()
-            );
-            // The writes open once the renewal in flight lands, not after
-            // further renewals.
+            // The renewal in flight as the load ends opens the writes as it
+            // lands: count the renewals that land before.
             let opened = tokio::time::timeout(LEASE, async {
+                let mut last = lease_version(&memory, &lease).await;
+                let mut renewals = 0_usize;
                 while !standby.data_writes.allows() {
+                    let version = lease_version(&memory, &lease).await;
+                    if version != last {
+                        renewals += 1;
+                        last = version;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
+                renewals
             })
             .await;
             assert!(
-                opened.is_ok(),
-                "the writes did not open within a lease of the load: {}",
+                loaded.is_ok() && elapsed < LEASE / 2 && matches!(opened, Ok(0)),
+                "the log loaded in {elapsed:?}, and {opened:?} renewals landed before its writes opened: {}",
                 logs.text()
             );
         }
@@ -3749,7 +3752,8 @@ mod tests {
         /// first read of a log after the next lease write: a log that loads
         /// slowly after its lease is taken; lease reads are never delayed.
         /// Once [`Self::slow_conditional_writes`] is called, it delays every
-        /// conditional write too, and once [`Self::slow_log_reads`] is called,
+        /// conditional write too, once [`Self::slow_lease_writes`] is called,
+        /// every lease write, and once [`Self::slow_log_reads`] is called,
         /// every read of a log.
         #[derive(Debug)]
         struct SlowLoad {
@@ -3759,6 +3763,8 @@ mod tests {
             state: std::sync::atomic::AtomicU8,
             /// How long each conditional write waits, in milliseconds.
             write_delay_ms: std::sync::atomic::AtomicU64,
+            /// How long each lease write waits, in milliseconds.
+            lease_write_delay_ms: std::sync::atomic::AtomicU64,
             /// How long each read of a log waits, in milliseconds.
             read_delay_ms: std::sync::atomic::AtomicU64,
         }
@@ -3770,6 +3776,7 @@ mod tests {
                     delay,
                     state: std::sync::atomic::AtomicU8::new(0),
                     write_delay_ms: std::sync::atomic::AtomicU64::new(0),
+                    lease_write_delay_ms: std::sync::atomic::AtomicU64::new(0),
                     read_delay_ms: std::sync::atomic::AtomicU64::new(0),
                 }
             }
@@ -3785,6 +3792,12 @@ mod tests {
                 );
             }
 
+            fn slow_lease_writes(&self, delay: std::time::Duration) {
+                self.lease_write_delay_ms.store(
+                    u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
             fn slow_log_reads(&self, delay: std::time::Duration) {
                 self.read_delay_ms.store(
                     u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -3815,6 +3828,13 @@ mod tests {
                     .load(std::sync::atomic::Ordering::SeqCst);
                 if write_delay_ms > 0 && !matches!(opts.mode, object_store::PutMode::Overwrite) {
                     tokio::time::sleep(std::time::Duration::from_millis(write_delay_ms)).await;
+                }
+                let lease_write_delay_ms = self
+                    .lease_write_delay_ms
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if lease_write_delay_ms > 0 && Self::is_lease(location) {
+                    tokio::time::sleep(std::time::Duration::from_millis(lease_write_delay_ms))
+                        .await;
                 }
                 let put = self.inner.put_opts(location, payload, opts).await;
                 if Self::is_lease(location) && put.is_ok() {
