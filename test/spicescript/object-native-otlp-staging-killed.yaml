@@ -5,8 +5,10 @@ description: >
   As object-native-otlp-staging.yaml: A writes an OTLP logs dataset, and B
   and C store the exports they take through staged batches sent to A
   (`runtime.params.cayenne_vnext: enabled`). B stages every batch as data
-  files, so each of its lanes keeps several batches in flight, and C stages
-  every batch carrying its rows, one in flight a lane (test controls).
+  files (a test control), so each of its lanes keeps several batches in
+  flight; C's small batches carry their rows, one in flight a lane, once the
+  instance that writes the dataset has answered that it commits such a
+  batch, or once C writes it.
   `kill: publisher`: A is killed (SIGKILL) while B and C take exports;
   their batches wait, are sent again until another instance takes writing
   over, and every export is acknowledged once its batch, and every batch
@@ -25,7 +27,7 @@ sources:
 variants:
   a: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
   b: { env: { SPICE_TEST_OTLP_STAGING_FORM: files, SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
-  c: { env: { SPICE_TEST_OTLP_STAGING_FORM: rows, SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  c: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
 
 spicepod:
   version: v1
@@ -102,15 +104,13 @@ steps:
   - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
     when: { kill: publisher }
     only: b
-  # B's batches were data files, and C's carried their rows.
+  # B's batches were data files, and batches of C carried their rows.
   - assert-log:
       contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files"
       lacks: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
     when: { kill: publisher }
     only: b
-  - assert-log:
-      contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
-      lacks: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files"
+  - assert-log: { contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows" }
     when: { kill: publisher }
     only: c
   - &publisher_rows

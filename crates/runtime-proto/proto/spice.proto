@@ -592,6 +592,11 @@ message PublishReply {
         // against the dataset as it is now, it may commit.
         PublishConflict conflict = 7;
     }
+    // Set by a publisher that commits a staged batch of the dataset that
+    // carries its rows in place of data files. A sender stages such a batch
+    // for another instance only after that instance has answered with this
+    // set; a publisher that does not know the field leaves it unset.
+    bool takes_staged_rows = 8;
 }
 
 message PublishCommitted {

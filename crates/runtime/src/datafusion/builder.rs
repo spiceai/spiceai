@@ -1211,6 +1211,7 @@ impl DataFusionBuilder {
             staged_commit_admission: Arc::new(tokio::sync::Semaphore::new(
                 crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS,
             )),
+            staged_rows_writers: crate::staged_ingest::RowsWriters::default(),
             write_stats_notify: tokio::sync::Notify::new(),
             accelerated_tables: TokioRwLock::new(HashSet::new()),
             snapshot_notifications: Arc::new(

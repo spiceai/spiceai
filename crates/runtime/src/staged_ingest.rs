@@ -131,6 +131,95 @@ pub enum Sent {
     Conflict { reason: String },
 }
 
+/// What another instance answered a change with.
+#[derive(Debug)]
+struct Answer {
+    sent: Sent,
+    /// Whether its reply says it commits a staged batch that carries its
+    /// rows (`PublishReply.takes_staged_rows`).
+    takes_staged_rows: bool,
+}
+
+/// The other instances this one has seen answer that they commit a staged
+/// batch that carries its rows, by dataset: the writer a batch of the
+/// dataset may carry its rows to.
+///
+/// A batch that carries its rows is one a writer built before such batches
+/// existed reads as a batch with rows and no files, and refuses. So this
+/// instance stages rows for another instance only once that instance has
+/// said, in its own answer to a staged batch of the dataset, that it commits
+/// them: an instance that does not know the field never says so. What is
+/// known is the answer of one instance about one dataset. When another
+/// instance writes the dataset, or the same one answers without saying so,
+/// it is forgotten, and batches are staged as data files until the writer
+/// says so again. This instance takes its own batches: it commits them with
+/// the engine that staged them.
+#[derive(Default)]
+pub(crate) struct RowsWriters(parking_lot::Mutex<std::collections::HashMap<String, String>>);
+
+impl RowsWriters {
+    /// `writer` answered a staged batch of `dataset`, and said whether it
+    /// commits one that carries its rows.
+    fn answered(&self, dataset: &str, writer: &str, takes_rows: bool) {
+        let mut writers = self.0.lock();
+        if takes_rows {
+            writers.insert(dataset.to_string(), writer.to_string());
+        } else {
+            writers.remove(dataset);
+        }
+    }
+
+    /// Whether `writer`, which writes `dataset` now, is the instance last
+    /// seen to commit a batch that carries its rows. What another instance
+    /// answered is forgotten.
+    fn takes_rows(&self, dataset: &str, writer: &str) -> bool {
+        let mut writers = self.0.lock();
+        match writers.get(dataset) {
+            Some(seen) if seen == writer => true,
+            Some(_) => {
+                writers.remove(dataset);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Forget what `dataset`'s writer answered.
+    fn forget(&self, dataset: &str) {
+        self.0.lock().remove(dataset);
+    }
+}
+
+/// Whether a batch of `dataset` staged now may carry its rows to the
+/// instance that writes the dataset ([`RowsWriters`]): this instance writes
+/// it, or the instance that does has said it commits such a batch. Not while
+/// no writer is known.
+fn writer_takes_staged_rows(df: &DataFusion, dataset: &str) -> bool {
+    match known_writer(df, dataset) {
+        Some(writer) if writer == util::instance_id::instance_id() => true,
+        Some(writer) => df.staged_rows_writers.takes_rows(dataset, &writer),
+        None => false,
+    }
+}
+
+/// The form a batch is staged in when `asked` for and the dataset's writer
+/// takes a batch that carries its rows or not: the engine's choice becomes
+/// data files for a writer not known to take rows. A form asked for by name
+/// is kept.
+fn staged_form(asked: StageBatchAs, writer_takes_rows: bool) -> StageBatchAs {
+    match asked {
+        StageBatchAs::EngineChoice if !writer_takes_rows => StageBatchAs::Files,
+        asked => asked,
+    }
+}
+
+/// `dataset`'s writer refused a batch that carried its rows: whatever it
+/// answered before, batches are staged as data files until it says again
+/// that it commits such a batch.
+pub(crate) fn staged_rows_refused(df: &DataFusion, dataset: &str) {
+    df.staged_rows_writers.forget(dataset);
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     /// Nothing reached a publisher: the batch did not commit, and may be sent
@@ -343,10 +432,18 @@ pub(crate) async fn handle_commit(
             let _permit = permit;
             let batch = match change {
                 Change::StagedFiles(batch) => batch,
-                Change::InlineRows(rows) => return append_inline_rows(&df, &dataset, &rows).await,
+                Change::InlineRows(rows) => {
+                    return append_inline_rows(&df, &dataset, &rows)
+                        .await
+                        .map(|outcome| (outcome, false));
+                }
             };
             match staging_store(&df, &dataset).await {
                 Ok(store) => {
+                    // Said with every answer to a staged batch, so a sender
+                    // learns it from the first: this instance commits a
+                    // batch of the dataset that carries its rows.
+                    let takes_staged_rows = store.staged_rows_bound().is_some();
                     let outcome = store
                         .publish_staged_batch(&batch)
                         .await
@@ -358,10 +455,12 @@ pub(crate) async fn handle_commit(
                     ) {
                         forget_cached_reads(&df, &dataset).await;
                     }
-                    outcome
+                    outcome.map(|outcome| (outcome, takes_staged_rows))
                 }
                 Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
-                Err(StoreLookup::Unsupported(reason)) => Ok(PublishOutcome::Refused { reason }),
+                Err(StoreLookup::Unsupported(reason)) => {
+                    Ok((PublishOutcome::Refused { reason }, false))
+                }
             }
         }
     };
@@ -369,7 +468,7 @@ pub(crate) async fn handle_commit(
     // disabled`), queries run on the runtime spiced started on, and so does
     // the commit.
     let query_runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
-    let outcome = query_runtime.spawn(commit).await.map_err(|error| {
+    let (outcome, takes_staged_rows) = query_runtime.spawn(commit).await.map_err(|error| {
         Status::internal(format!(
             "the commit of a staged batch of dataset '{}' stopped: {error}",
             request.dataset
@@ -397,6 +496,7 @@ pub(crate) async fn handle_commit(
     Ok(PublishReply {
         format: FORMAT,
         outcome: Some(outcome),
+        takes_staged_rows,
     })
 }
 
@@ -534,7 +634,8 @@ pub(crate) async fn append_at(
             tls.clone(),
             Change::InlineRows(rows),
         )
-        .await;
+        .await
+        .map(|answer| answer.sent);
         match sent {
             Ok(Sent::Committed { rows }) => committed += rows,
             Ok(Sent::Refused { reason }) => {
@@ -662,7 +763,9 @@ fn cluster_channel(
 /// Stage `data` as batch `number` of `slice` of `dataset` on this instance,
 /// for its publisher to commit; returns the encoded batch. The engine picks
 /// the batch's form: a small batch carries its rows, and any other is written
-/// as data files.
+/// as data files. Every batch is written as data files while the dataset's
+/// writer is not known to commit one that carries its rows
+/// ([`RowsWriters`]).
 ///
 /// # Errors
 ///
@@ -682,8 +785,12 @@ pub async fn stage(
 /// The largest batch of `dataset` this instance stages carrying its rows when
 /// the engine picks the form ([`stage`]): its engine's bound, with at most
 /// [`MAX_STAGED_ROWS_BYTES`] of rows. `None` when every batch of it is staged
-/// as data files, or the dataset is not loaded here.
+/// as data files: its engine stages none as rows, its writer is not known to
+/// commit one ([`RowsWriters`]), or the dataset is not loaded here.
 pub(crate) async fn staged_rows_bound(df: &DataFusion, dataset: &str) -> Option<StagedRowsBound> {
+    if !writer_takes_staged_rows(df, dataset) {
+        return None;
+    }
     let bound = staging_store(df, dataset).await.ok()?.staged_rows_bound()?;
     Some(StagedRowsBound {
         max_rows: bound.max_rows,
@@ -712,6 +819,7 @@ pub(crate) async fn stage_as(
             return Err(cause);
         }
     };
+    let stage_as = staged_form(stage_as, writer_takes_staged_rows(df, dataset));
     store
         .stage_batch(data, slice, number, stage_as, MAX_STAGED_ROWS_BYTES)
         .await
@@ -729,7 +837,21 @@ pub(crate) async fn stage_as(
 pub async fn send(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> {
     match find_publisher(df, dataset)? {
         Destination::Here => commit_here(df, dataset, batch).await,
-        Destination::At { id, endpoint, tls } => send_to(dataset, &id, &endpoint, tls, batch).await,
+        Destination::At { id, endpoint, tls } => {
+            let answer = send_change_to(
+                dataset,
+                &id,
+                &endpoint,
+                tls,
+                Change::StagedFiles(batch.to_vec()),
+            )
+            .await?;
+            // Each answer of the writer says whether it commits a batch
+            // that carries its rows.
+            df.staged_rows_writers
+                .answered(dataset, &id, answer.takes_staged_rows);
+            Ok(answer.sent)
+        }
     }
 }
 
@@ -804,6 +926,7 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
     }
 }
 
+#[cfg(test)]
 async fn send_to(
     dataset: &str,
     id: &str,
@@ -811,7 +934,9 @@ async fn send_to(
     tls: Option<tonic::transport::ClientTlsConfig>,
     batch: &[u8],
 ) -> Result<Sent> {
-    send_change_to(dataset, id, url, tls, Change::StagedFiles(batch.to_vec())).await
+    send_change_to(dataset, id, url, tls, Change::StagedFiles(batch.to_vec()))
+        .await
+        .map(|answer| answer.sent)
 }
 
 async fn send_change_to(
@@ -820,7 +945,7 @@ async fn send_change_to(
     url: &str,
     tls: Option<tonic::transport::ClientTlsConfig>,
     change: Change,
-) -> Result<Sent> {
+) -> Result<Answer> {
     let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
@@ -873,14 +998,24 @@ async fn send_change_to(
     // From here on the batch may reach the publisher.
     let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
         Ok(Ok(reply)) => reply.into_inner(),
-        Ok(Err(status)) => return classify_status(&status, dataset, id),
+        // A status says nothing of what the writer commits.
+        Ok(Err(status)) => {
+            return classify_status(&status, dataset, id).map(|sent| Answer {
+                sent,
+                takes_staged_rows: false,
+            });
+        }
         Err(_) => {
             return Err(unknown(format!(
                 "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
             )));
         }
     };
-    classify_reply(reply, dataset, id)
+    let takes_staged_rows = reply.takes_staged_rows;
+    classify_reply(reply, dataset, id).map(|sent| Answer {
+        sent,
+        takes_staged_rows,
+    })
 }
 
 /// The outcome a publisher's reply states.
@@ -1388,7 +1523,126 @@ pub(crate) mod tests {
         PublishReply {
             format: FORMAT,
             outcome,
+            takes_staged_rows: false,
         }
+    }
+
+    /// A batch carries its rows to another instance only once that instance
+    /// has answered that it commits such a batch: not while no writer is
+    /// known or the writer has said nothing, and not once another instance
+    /// writes the dataset or the writer answers without saying so. This
+    /// instance takes its own.
+    #[tokio::test]
+    async fn rows_go_to_another_instance_only_once_it_says_it_commits_them() {
+        let own = util::instance_id::instance_id();
+        let here = instance(&["--allow-insecure-connections"], own, "http://unused").await;
+        assert!(
+            writer_takes_staged_rows(&here, "ev"),
+            "this instance commits what it stages"
+        );
+        assert!(
+            !writer_takes_staged_rows(&here, "no_writer_known"),
+            "no batch carries its rows while no writer is known"
+        );
+
+        let elsewhere = |writer: &'static str| async move {
+            instance(&["--allow-insecure-connections"], writer, "http://unused").await
+        };
+        let to_a = elsewhere("writer-a").await;
+        assert!(
+            !writer_takes_staged_rows(&to_a, "ev"),
+            "a writer that has said nothing is sent data files"
+        );
+        to_a.staged_rows_writers.answered("ev", "writer-a", true);
+        assert!(writer_takes_staged_rows(&to_a, "ev"));
+        assert!(
+            !to_a.staged_rows_writers.takes_rows("other", "writer-a"),
+            "what a writer said of one dataset says nothing of another"
+        );
+        // The writer refuses a batch of rows: forgotten until it says again.
+        staged_rows_refused(&to_a, "ev");
+        assert!(!writer_takes_staged_rows(&to_a, "ev"));
+        to_a.staged_rows_writers.answered("ev", "writer-a", true);
+        assert!(writer_takes_staged_rows(&to_a, "ev"));
+        // The same instance answers without saying so, as a build that does
+        // not know the field does.
+        to_a.staged_rows_writers.answered("ev", "writer-a", false);
+        assert!(!writer_takes_staged_rows(&to_a, "ev"));
+
+        // Another instance writes the dataset: what the first said is
+        // forgotten, also once the first writes it again.
+        let writers = RowsWriters::default();
+        writers.answered("logs", "writer-a", true);
+        assert!(writers.takes_rows("logs", "writer-a"));
+        assert!(!writers.takes_rows("logs", "writer-b"));
+        assert!(
+            !writers.takes_rows("logs", "writer-a"),
+            "a writer says so again after another wrote the dataset"
+        );
+        writers.answered("logs", "writer-b", true);
+        assert!(writers.takes_rows("logs", "writer-b"));
+        writers.forget("logs");
+        assert!(!writers.takes_rows("logs", "writer-b"));
+
+        // The engine's choice becomes data files for a writer not known to
+        // take rows; a form asked for by name is kept.
+        assert_eq!(
+            [
+                staged_form(StageBatchAs::EngineChoice, false),
+                staged_form(StageBatchAs::EngineChoice, true),
+                staged_form(StageBatchAs::Rows, false),
+                staged_form(StageBatchAs::Files, true),
+            ],
+            [
+                StageBatchAs::Files,
+                StageBatchAs::EngineChoice,
+                StageBatchAs::Rows,
+                StageBatchAs::Files,
+            ]
+        );
+    }
+
+    /// The reply of a build from before `takes_staged_rows`: its format and
+    /// outcome only.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ReplyBeforeStagedRows {
+        #[prost(uint32, tag = "1")]
+        format: u32,
+        #[prost(message, optional, tag = "2")]
+        committed: Option<PublishCommitted>,
+    }
+
+    /// A reply from a build that does not know `takes_staged_rows` reads as
+    /// one that does not take rows, and that build reads this build's reply,
+    /// with the field set, as the outcome it states.
+    #[test]
+    fn a_reply_without_the_field_says_its_writer_takes_no_rows() {
+        use prost::Message;
+        let older = ReplyBeforeStagedRows {
+            format: FORMAT,
+            committed: Some(PublishCommitted { rows: 3 }),
+        }
+        .encode_to_vec();
+        let read = PublishReply::decode(older.as_slice()).expect("read the older reply");
+        assert!(!read.takes_staged_rows);
+        assert_eq!(
+            classify_reply(read, "t", "a").expect("committed"),
+            Sent::Committed { rows: 3 }
+        );
+
+        let newer = PublishReply {
+            format: FORMAT,
+            outcome: Some(ReplyOutcome::Committed(PublishCommitted { rows: 3 })),
+            takes_staged_rows: true,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ReplyBeforeStagedRows::decode(newer.as_slice()).expect("an older build reads it"),
+            ReplyBeforeStagedRows {
+                format: FORMAT,
+                committed: Some(PublishCommitted { rows: 3 }),
+            }
+        );
     }
 
     #[test]
@@ -1470,6 +1724,7 @@ pub(crate) mod tests {
                 PublishReply {
                     format: FORMAT + 1,
                     outcome: Some(ReplyOutcome::Committed(PublishCommitted { rows: 1 })),
+                    takes_staged_rows: false,
                 },
                 "t",
                 "a"

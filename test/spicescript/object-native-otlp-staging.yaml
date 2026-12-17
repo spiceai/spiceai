@@ -8,18 +8,19 @@ description: >
   (`runtime.params.cayenne_vnext: enabled`): A commits its own, and B and C,
   which do not write the dataset, send theirs to A. A lane keeps one batch
   that carries its rows in flight, and several that are written as data
-  files, staging the next while earlier ones commit; a small batch carries
-  its rows unless a test control says otherwise. B stages every batch as
-  data files (a test control) and holds the first send of each slice's batch
-  2 (a test fault) until a later batch has reached A ahead of it: A answers
-  that batch as out of order, and it is sent again behind it. A second load
-  starts on B and C once batch 2 is held, so a later batch forms on B even
-  when every export of the first load waits in it. C stages every batch
-  carrying its rows (a test control), so each of its batches is answered
-  before its lane sends the next. All three take exports at once, and each
-  answers an export only once the batch carrying it is committed, so once
-  every export is answered each instance reads exactly the records
-  acknowledged: no record lost, none twice.
+  files, staging the next while earlier ones commit. A small batch carries
+  its rows once its stager holds a time of the store to date it by and,
+  when another instance writes the dataset, once that instance has answered
+  that it commits such a batch: A's and C's batches do, after their first.
+  B stages every batch as data files (a test control) and holds the first
+  send of each slice's batch 2 (a test fault) until a later batch has
+  reached A ahead of it: A answers that batch as out of order, and it is
+  sent again behind it. A second load starts on B and C once batch 2 is
+  held, so a later batch forms on B even when every export of the first
+  load waits in it. All three take exports at once, and each answers an
+  export only once the batch carrying it is committed, so once every export
+  is answered each instance reads exactly the records acknowledged: no
+  record lost, none twice.
 
 sources:
   lake: { kind: rustfs }
@@ -29,9 +30,9 @@ variants:
   # B stages every batch as data files, so its lanes keep several in flight,
   # and holds the first send of batch 2.
   b: { env: { SPICE_TEST_OTLP_STAGING_FORM: files, SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:60000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
-  # C stages every batch carrying its rows: an export whose batch could not
-  # carry them would fail.
-  c: { env: { SPICE_TEST_OTLP_STAGING_FORM: rows, SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  # C's lanes pick each batch's form: data files until A has answered that
+  # it commits a batch that carries its rows, then rows for a small batch.
+  c: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
 
 spicepod:
   version: v1
@@ -133,9 +134,7 @@ steps:
   # it overtook both) had not committed.
   - assert-log: { contains: "Batch ([3-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' reached its writer before batch [12] of the slice committed, so it is sent again behind it" }
     only: b
-  # C's batches carried their rows, each answered before the next was sent:
-  # none was sent while an earlier one waited.
-  - assert-log:
-      contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
-      lacks: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files|Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while"
-    only: c
+  # A, which commits its own batches, and C, once A had answered that it
+  # commits such a batch, staged batches that carried their rows.
+  - assert-log: { contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows" }
+    only: [a, c]
