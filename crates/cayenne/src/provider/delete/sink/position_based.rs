@@ -21,7 +21,10 @@ limitations under the License.
 //! row exclusion during Vortex scans.
 
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
-use super::{CayenneDeletionSink, DeleteScanTable, PreparedDeletionCache, PreparedDeletionPublish};
+use super::{
+    CayenneDeletionSink, CommittedManifest, DeleteScanTable, PreparedDeletionCache,
+    PreparedDeletionPublish,
+};
 use crate::provider::Error;
 use crate::provider::deletion_strategy::PositionDeletionVector;
 use crate::provider::utils::convert_to_u64_box;
@@ -87,8 +90,9 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<u64> {
-        let row_ids = self.scan_filtered_rows_position_based(ctx, tables).await?;
-        self.persist_position_based_deletions(row_ids).await
+        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        self.persist_position_based_deletions_removing(row_ids, removable.as_ref())
+            .await
     }
 
     /// [`Self::delete_filtered_rows_position_based`] up to its catalog commit: the
@@ -99,17 +103,35 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
-        let row_ids = self.scan_filtered_rows_position_based(ctx, tables).await?;
-        self.prepare_position_based_deletions(row_ids).await
+        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        self.prepare_position_based_deletions(row_ids, removable.as_ref())
+            .await
+    }
+
+    /// The current snapshot's manifest when a delete of `main`, the table's main
+    /// scan source, may take files out of it whole: the table has no primary key,
+    /// its catalog keeps the record that holds a removed file until no reader can
+    /// still use it, `main` reads the snapshot's committed files, the sink has
+    /// the table, whose scans the removal is published to, and the delete
+    /// commits its own change, so it can publish the removal under the fences it
+    /// took before that commit.
+    fn removable_manifest(&self, main: &DeleteScanTable) -> Option<Arc<CommittedManifest>> {
+        (self.pk_deletion_strategy.is_position_based()
+            && self.catalog.keeps_retirement_record()
+            && self.owner.is_some()
+            && !crate::catalog::commits_deferred())
+        .then(|| main.committed_manifest().map(Arc::clone))
+        .flatten()
     }
 
     /// The file-local positions of the rows the filter matches in `tables`, per
-    /// data file, leaving out rows a deletion vector already hides.
+    /// data file, leaving out rows a deletion vector already hides, with the
+    /// files of the current snapshot the delete may take out whole.
     async fn scan_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
-    ) -> crate::provider::Result<HashMap<String, Vec<u64>>> {
+    ) -> crate::provider::Result<(HashMap<String, Vec<u64>>, Option<RemovableFiles>)> {
         let table_name = &self.table_metadata.table_name;
 
         if self.filters.is_empty() {
@@ -121,11 +143,19 @@ impl CayenneDeletionSink {
         }
 
         let mut per_file_row_ids: HashMap<String, Vec<u64>> = HashMap::new();
+        // The main source comes first; only its snapshot is the current one.
+        let mut removable = tables
+            .first()
+            .and_then(|main| self.removable_manifest(main))
+            .map(|manifest| RemovableFiles {
+                manifest,
+                row_counts: HashMap::new(),
+            });
 
         // Plan the filter once - all tables share the same schema.
         let position_filter = self.position_filter()?;
 
-        for table in tables {
+        for (table_index, table) in tables.iter().enumerate() {
             let table_scan_start = std::time::Instant::now();
 
             // Future optimization: prune the files by the partition-only filters of
@@ -186,7 +216,7 @@ impl CayenneDeletionSink {
             let mut table_files_scanned: usize = 0;
 
             while let Some((file_path, result)) = stream.next().await {
-                let row_ids = result?;
+                let (row_ids, row_count) = result?;
 
                 table_files_scanned += 1;
                 table_rows_matched += row_ids.len();
@@ -197,6 +227,11 @@ impl CayenneDeletionSink {
                         new_deletions = row_ids.len(),
                         "File has rows matching deletion filter"
                     );
+                    if table_index == 0
+                        && let Some(removable) = &mut removable
+                    {
+                        removable.row_counts.insert(file_path.clone(), row_count);
+                    }
                     per_file_row_ids.insert(file_path, row_ids);
                 }
             }
@@ -212,7 +247,7 @@ impl CayenneDeletionSink {
 
         if per_file_row_ids.is_empty() {
             tracing::debug!("No new deletions to persist");
-            return Ok(per_file_row_ids);
+            return Ok((per_file_row_ids, None));
         }
 
         let total_new_deletions: usize = per_file_row_ids.values().map(std::vec::Vec::len).sum();
@@ -223,7 +258,7 @@ impl CayenneDeletionSink {
             "Position-based delete: persisting deletions"
         );
 
-        Ok(per_file_row_ids)
+        Ok((per_file_row_ids, removable))
     }
 
     /// Delete rows by hash-probing key columns against a set of matched keys.
@@ -360,7 +395,7 @@ impl CayenneDeletionSink {
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         vortex_filter: Option<&vortex::expr::Expression>,
-    ) -> crate::provider::Result<Vec<u64>> {
+    ) -> crate::provider::Result<(Vec<u64>, u64)> {
         let table_name = &self.table_metadata.table_name;
 
         // Get existing deletions for this file to exclude from scan
@@ -390,6 +425,7 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
+        let row_count = vxf.row_count();
 
         // Build the scan with row_idx() projection only - no data columns read.
         let mut scan_builder = vxf
@@ -459,7 +495,7 @@ impl CayenneDeletionSink {
             new_row_ids.extend_from_slice(row_indices.values());
         }
 
-        Ok(new_row_ids)
+        Ok((new_row_ids, row_count))
     }
 
     /// Splits the delete's filters on `AND` into the conjuncts each file's Vortex scan
@@ -542,7 +578,7 @@ impl CayenneDeletionSink {
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         filter: &DataFusionPositionFilter,
-    ) -> crate::provider::Result<Vec<u64>> {
+    ) -> crate::provider::Result<(Vec<u64>, u64)> {
         use vortex::dtype::Nullability;
         use vortex::expr::{get_item, pack, root};
 
@@ -573,6 +609,7 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
+        let row_count = vxf.row_count();
 
         // The filter's columns, then each row's file-local position under a name no
         // column of the table has.
@@ -692,7 +729,7 @@ impl CayenneDeletionSink {
             matching_positions.extend_from_slice(positions.values());
         }
 
-        Ok(matching_positions)
+        Ok((matching_positions, row_count))
     }
 
     /// Scan a single Vortex file and find rows whose key columns match `matched_keys`.
@@ -1018,44 +1055,97 @@ impl CayenneDeletionSink {
         &self,
         row_ids: HashMap<String, Vec<u64>>,
     ) -> crate::provider::Result<u64> {
-        let Some(mut prepared) = self.prepare_position_based_deletions(row_ids).await? else {
+        self.persist_position_based_deletions_removing(row_ids, None)
+            .await
+    }
+
+    /// [`Self::persist_position_based_deletions`], taking the files of
+    /// `removable` the delete leaves no row in out of the current snapshot
+    /// instead of writing their vectors.
+    async fn persist_position_based_deletions_removing(
+        &self,
+        row_ids: HashMap<String, Vec<u64>>,
+        removable: Option<&RemovableFiles>,
+    ) -> crate::provider::Result<u64> {
+        let Some(mut prepared) = self
+            .prepare_position_based_deletions(row_ids, removable)
+            .await?
+        else {
             return Ok(0);
         };
         let replaced = if prepared.replaces_earlier_deletion_vectors() {
-            self.position_deletion_vectors_replaced_by(prepared.delete_files())
+            self.position_deletion_vectors_replaced_by(&prepared)
                 .await?
         } else {
             Vec::new()
         };
         let delete_files = prepared.delete_files().to_vec();
+        let removed_files = prepared.removed_data_files().clone();
+        // Held from before the commit through the publish when the delete takes
+        // data files out of the snapshot (see `lock_delete_publish`).
+        let removal = match &self.owner {
+            Some(table) if !removed_files.is_empty() => {
+                Some((table, table.lock_delete_publish().await))
+            }
+            _ => None,
+        };
         prepared.catalog_commit_started(
             &self.catalog,
             &self.table_metadata.table_id,
             self.publication_outcome_unknown.as_ref(),
         );
-        let committed = if replaced.is_empty() {
-            self.catalog.add_delete_files(delete_files).await
-        } else {
-            self.catalog
-                .commit_delete_files_with_inlined_rewrite(
-                    delete_files,
-                    &self.table_metadata.table_id,
-                    Vec::new(),
-                    Vec::new(),
-                    replaced
-                        .iter()
-                        .map(|row| row.delete_file_id.clone())
-                        .collect(),
-                )
-                .await
+        let commit = async {
+            if replaced.is_empty() && removed_files.is_empty() {
+                self.catalog.add_delete_files(delete_files).await
+            } else {
+                self.catalog
+                    .commit_delete_files_with_inlined_rewrite(
+                        delete_files,
+                        &self.table_metadata.table_id,
+                        Vec::new(),
+                        Vec::new(),
+                        replaced
+                            .iter()
+                            .map(|row| row.delete_file_id.clone())
+                            .collect(),
+                        removed_files,
+                    )
+                    .await
+            }
         };
-        if committed.is_err() {
-            prepared.catalog_commit_returned_error();
-        }
-        committed?;
+        // Declared after the fences, so it drops before them.
+        let committed = match &removal {
+            Some((table, fences)) => table
+                .commit_file_removing_delete(fences, commit)
+                .await
+                .map(Some),
+            None => commit.await.map(|()| None).map_err(Into::into),
+        };
+        let outcome = match committed {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                prepared.catalog_commit_returned_error();
+                return Err(error);
+            }
+        };
         prepared.mark_catalog_committed();
+        #[cfg(test)]
+        if let Some(table) = &self.owner {
+            table.run_test_after_delete_commit_hook().await;
+        }
         let deleted = prepared.deleted_count();
-        prepared.publish()?;
+        match &removal {
+            Some((table, fences)) => table.publish_delete_under_fences(
+                fences,
+                Some(prepared),
+                &crate::provider::on_conflict::InlinedDataRewrite::default(),
+                &crate::provider::table::HeldInlinedEntries::default(),
+            ),
+            None => prepared.publish()?,
+        }
+        if let Some(outcome) = outcome {
+            outcome.disarm();
+        }
         self.remove_replaced_deletion_vector_files(replaced);
         Ok(deleted)
     }
@@ -1066,9 +1156,14 @@ impl CayenneDeletionSink {
     ///
     /// The written files are removed if the returned publish is dropped before
     /// [`PreparedDeletionPublish::mark_catalog_committed`].
+    ///
+    /// A file of `removable` the delete leaves no row in gets no vector: the
+    /// publish names it as removed from the current snapshot, and the caller's
+    /// commit takes it out together with its earlier vectors.
     pub(super) async fn prepare_position_based_deletions(
         &self,
         row_ids: HashMap<String, Vec<u64>>,
+        removable: Option<&RemovableFiles>,
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
         let table_name = &self.table_metadata.table_name;
 
@@ -1095,6 +1190,7 @@ impl CayenneDeletionSink {
         let mut new_deletion_count: usize = 0;
         let mut specs: Vec<DeletionVectorWriteSpec> = Vec::new();
         let mut cache_updates: HashMap<String, Arc<PositionDeletionVector>> = HashMap::new();
+        let mut removed = RemovedFiles::default();
 
         for (file_path, incoming_row_ids) in row_ids.iter().filter(|(_, ids)| !ids.is_empty()) {
             // Take an immutable snapshot of the existing deletion vector so we
@@ -1149,6 +1245,13 @@ impl CayenneDeletionSink {
                 });
             updated_bitmap.extend(unique_new_row_ids.iter().copied());
 
+            if let Some(removable) = removable
+                && let Some(manifest_path) = removable.emptied(file_path, updated_bitmap.len())
+            {
+                removed.add(removable, file_path, manifest_path);
+                continue;
+            }
+
             // RoaringBitmap::iter yields strictly-increasing values, so the writer
             // can skip its sort/dedup pass — see `position_delete_redundant_walks` bench.
             let combined_ids: Vec<u64> = updated_bitmap.iter().map(u64::from).collect();
@@ -1163,11 +1266,15 @@ impl CayenneDeletionSink {
             );
         }
 
-        if specs.is_empty() {
+        if specs.is_empty() && removed.is_empty() {
             return Ok(None);
         }
 
-        let results = writer.write(specs).await?;
+        let results = if specs.is_empty() {
+            Vec::new()
+        } else {
+            writer.write(specs).await?
+        };
         let delete_files = results
             .iter()
             .map(|result| result.delete_file.clone())
@@ -1179,7 +1286,9 @@ impl CayenneDeletionSink {
             delete_files,
             publish: PreparedDeletionCache::Positions {
                 vectors: cache_updates,
+                removed: removed.cache_keys,
             },
+            removed_data_files: removed.manifest,
             deleted_count: convert_to_u64_box(new_deletion_count, "new deletion count").map_err(
                 |e| Error::Internal {
                     table: table_name.clone(),
@@ -1202,6 +1311,49 @@ impl CayenneDeletionSink {
             });
         }
         Ok(Some(prepared))
+    }
+}
+
+/// The files of the table's current snapshot a position delete may take out of
+/// it whole, instead of writing a vector that hides every row they hold.
+pub(super) struct RemovableFiles {
+    manifest: Arc<CommittedManifest>,
+    /// How many rows each file the delete matched holds, by its location.
+    row_counts: HashMap<String, u64>,
+}
+
+impl RemovableFiles {
+    /// The manifest path of the file at `location` when `deleted` positions,
+    /// the ones a delete leaves deleted, are all the rows it holds.
+    fn emptied(&self, location: &str, deleted: u64) -> Option<&str> {
+        let rows = *self.row_counts.get(location)?;
+        (rows > 0 && rows == deleted)
+            .then(|| self.manifest.paths.get(location).map(String::as_str))
+            .flatten()
+    }
+}
+
+/// The files a position delete takes out of the current snapshot.
+#[derive(Default)]
+struct RemovedFiles {
+    manifest: crate::catalog::RemovedDataFiles,
+    /// The files' locations, the keys of the position cache.
+    cache_keys: Vec<String>,
+}
+
+impl RemovedFiles {
+    fn add(&mut self, removable: &RemovableFiles, location: &str, manifest_path: &str) {
+        if self.manifest.snapshot_id.is_empty() {
+            self.manifest
+                .snapshot_id
+                .clone_from(&removable.manifest.snapshot_id);
+        }
+        self.manifest.paths.push(manifest_path.to_string());
+        self.cache_keys.push(location.to_string());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cache_keys.is_empty()
     }
 }
 

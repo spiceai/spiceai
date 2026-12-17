@@ -763,6 +763,7 @@ async fn test_delete_file_replacement_same_path_impl(fixture: TestFixture) -> Te
             vec![],
             vec![],
             vec![id],
+            cayenne::catalog::RemovedDataFiles::default(),
         )
         .await?;
     let stored = fixture

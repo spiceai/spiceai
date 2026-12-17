@@ -640,6 +640,7 @@ impl MetadataCatalog for FencedCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -649,6 +650,7 @@ impl MetadataCatalog for FencedCatalog {
                 updated_data,
                 deleted_inlined_ids,
                 replaced_delete_file_ids,
+                removed_files,
             )
             .await
     }
