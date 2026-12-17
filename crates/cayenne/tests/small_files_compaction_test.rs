@@ -1325,9 +1325,12 @@ test_on_data_store!(sorted_small_file_pass_takes_the_runs_one_merge_takes);
 /// row it picked; the files it leaves stay for a later pass.
 ///
 /// The table's memory pool gives a merge room for 4 runs (half the pool's 64
-/// MiB over 8 MiB a run), and 8 writes, each one sorted run, make the first
-/// pass due. That pass merges the first 4 files into 1 and keeps the other 4,
-/// and every file stays in `id` order with every row kept.
+/// MiB over 8 MiB a run), and 8 writes make the first pass due. Each write is
+/// sorted and interleaves its ids with every other write's, so each file is a
+/// run of its own and no two share a partition of the ordered scan: a pass
+/// over all 8 would exceed the merge and sort every row into one file. That
+/// pass instead merges 4 files into 1 and keeps the other 4, and every file
+/// stays in `id` order with every row kept.
 async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1371,8 +1374,8 @@ async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
 
     let batch_rows: i64 = 1500;
     let writes = i64::try_from(WRITES).expect("fits");
-    for batch_idx in (0..writes).rev() {
-        let ids: Vec<i64> = (batch_idx * batch_rows..(batch_idx + 1) * batch_rows).collect();
+    for write in (0..writes).rev() {
+        let ids: Vec<i64> = (0..batch_rows).map(|row| row * writes + write).collect();
         common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
     }
     let Some((_snap, files)) =
