@@ -29,7 +29,7 @@ use crate::{
     configure_test_datafusion, init_tracing,
     utils::{
         free_ports, register_test_connectors, runtime_ready_check_with_timeout,
-        test_request_context, wait_until_true,
+        test_request_context,
     },
 };
 
@@ -65,33 +65,40 @@ async fn start_servers(rt: &Arc<Runtime>) -> Result<u16, anyhow::Error> {
         .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
 
     let servers_rt = Arc::clone(rt);
-    let servers = tokio::spawn(async move {
+    let mut servers = tokio::spawn(async move {
         Box::pin(servers_rt.start_servers(api_config, None, runtime::auth::EndpointAuth::no_auth()))
             .await
     });
 
+    // The deadline covers each request too: a listener that accepts a connection
+    // and never answers would otherwise hold a single `/health` request forever.
     let health_url = format!("http://{LOCALHOST}:{http_port}/health");
-    let health_url = health_url.as_str();
-    let servers_ref = &servers;
-    let answered = wait_until_true(Duration::from_secs(10), move || async move {
-        servers_ref.is_finished() || reqwest::get(health_url).await.is_ok()
-    })
-    .await;
-
-    if servers.is_finished() {
-        return match servers.await? {
-            Ok(()) => Err(anyhow::anyhow!(
-                "The runtime's servers stopped before the test sent its query"
-            )),
-            Err(e) => Err(anyhow::anyhow!(
-                "The runtime's servers failed to start: {e}"
-            )),
-        };
+    let serving = async {
+        while reqwest::get(&health_url).await.is_err() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        // A bind error ends the server task at once; report it before any answer
+        // on that port, which would come from another process.
+        biased;
+        outcome = &mut servers => {
+            return match outcome? {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "The runtime's servers stopped before the test sent its query"
+                )),
+                Err(e) => Err(anyhow::anyhow!("The runtime's servers failed to start: {e}")),
+            };
+        }
+        answered = tokio::time::timeout(Duration::from_secs(10), serving) => {
+            if answered.is_err() {
+                servers.abort();
+                anyhow::bail!(
+                    "The HTTP server on port {http_port} did not answer /health within 10 seconds"
+                );
+            }
+        }
     }
-    anyhow::ensure!(
-        answered,
-        "The HTTP server on port {http_port} did not answer /health within 10 seconds"
-    );
 
     Ok(http_port)
 }
