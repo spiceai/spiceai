@@ -494,7 +494,9 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 ///
 /// The status keeps a dataset's writer under the name the dataset loaded with. The table that
 /// serves `dataset` records that name ([`AcceleratedTable::dataset_name`]), so any name of the
-/// table (`public.events` for `events`) finds the writer of the table it names now. Before a
+/// table (`public.events` for `events`) finds the writer of the table it names now. Only a table
+/// loaded for that same table counts: one of another dataset, reached through this one's source
+/// (a `localpod:` parent), does not. Before a
 /// table serves the name (its load recorded the writer and has not registered the table yet),
 /// the writer is the one every name of the same table that keeps one agrees on, and none when
 /// they disagree: a stale entry under one spelling never sends a batch of the table to another
@@ -502,14 +504,18 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
     let status = df.runtime_status();
     let name = TableReference::parse_str(dataset);
+    let table = crate::datafusion::resolve_table_reference(name.clone());
     let served = df.get_table_sync(&name).and_then(|provider| {
         spice_table::find_layer::<AcceleratedTable>(provider.as_ref(), spice_table::LayerWalk::Read)
-            .map(|table| table.dataset_name().clone())
+            .map(|accelerated| accelerated.dataset_name().clone())
+            .filter(|loaded_as| {
+                crate::datafusion::resolve_table_reference(loaded_as.clone()) == table
+            })
     });
     if let Some(loaded_as) = served {
         return writer_id(status.dataset_writer(&loaded_as));
     }
-    let mut known = names_of(&crate::datafusion::resolve_table_reference(name))
+    let mut known = names_of(&table)
         .into_iter()
         .map(|other| status.dataset_writer(&other))
         .filter(|known| !matches!(known, runtime_status::WriterKnown::Unknown))
@@ -1525,9 +1531,8 @@ pub(crate) mod tests {
                     .expect("mem table should be created"),
             )
         };
-        // The table serving `spice.public.ev2` loaded as `ev`, as after an edit renamed `ev` and
-        // before the renamed definition's table replaces it: every name of the table finds the
-        // writer of the table that serves it, `w`.
+        // `ev` loads: its table serves `spice.public.ev`. Stale writers kept under its other
+        // spellings, one naming this instance, do not change whom every name of it finds.
         let mut builder = AcceleratedTable::builder(
             df.runtime_status(),
             TableReference::bare("ev"),
@@ -1540,35 +1545,46 @@ pub(crate) mod tests {
             tokio::runtime::Handle::current(),
         );
         builder.initial_load_complete(true);
-        let table = builder.build().await.expect("table should be built");
+        let loaded =
+            Arc::new(builder.build().await.expect("table should be built")).table_provider();
         df.ctx
             .register_table(
-                TableReference::full("spice", "public", "ev2"),
-                Arc::new(table).table_provider(),
+                TableReference::full("spice", "public", "ev"),
+                Arc::clone(&loaded),
             )
             .expect("table should be registered");
-        for name in ["ev2", "public.ev2", "spice.public.ev2"] {
-            assert_eq!(known_writer(&df, name).as_deref(), Some("w"), "{name}");
-        }
-        assert_eq!(known_writer(&df, "foo.public.ev2"), None);
-        // A stale writer kept under the exact name, naming this instance, does not make it the
-        // publisher of a table another writer's dataset serves: the inline append is not written.
         let here = util::instance_id::instance_id().to_string();
-        keep(TableReference::full("spice", "public", "ev2"), &here);
-        assert_eq!(known_writer(&df, "spice.public.ev2").as_deref(), Some("w"));
-        let appended = append_inline_rows(&df, "spice.public.ev2", &[], None).await;
-        assert!(
-            matches!(appended, Ok(PublishOutcome::NotPublisher)),
-            "an inline append to a table another instance writes must not be written here"
-        );
-        // Staged batches and appends of every name of the table are routed to that writer.
-        for name in ["ev2", "public.ev2", "spice.public.ev2"] {
+        keep(TableReference::partial("public", "ev"), "stale");
+        keep(TableReference::full("spice", "public", "ev"), &here);
+        for name in ev_names {
+            assert_eq!(known_writer(&df, name).as_deref(), Some("w"), "{name}");
+            // Staged batches and appends of every name of the table go to that writer.
             assert!(
                 matches!(find_publisher(&df, name), Ok(Destination::At { ref id, .. }) if id == "w"),
                 "{name}: a staged batch goes to the writer"
             );
             assert_eq!(writer_elsewhere(&df, name).as_deref(), Some("w"), "{name}");
+            // The stale entry naming this instance does not make it the publisher: an inline
+            // append is not written here.
+            assert!(
+                matches!(
+                    append_inline_rows(&df, name, &[], None).await,
+                    Ok(PublishOutcome::NotPublisher)
+                ),
+                "{name}: an inline append to a table another instance writes is not written here"
+            );
         }
+        assert_eq!(known_writer(&df, "foo.public.ev"), None);
+        // A name served through another dataset's table (as a `localpod:` dataset reads its
+        // parent) finds no writer, and takes no inline append.
+        df.ctx
+            .register_table(TableReference::full("spice", "public", "child"), loaded)
+            .expect("table should be registered");
+        assert_eq!(known_writer(&df, "child"), None);
+        assert!(matches!(
+            append_inline_rows(&df, "child", &[], None).await,
+            Ok(PublishOutcome::NotPublisher)
+        ));
     }
 
     /// A batch of a signal's records goes in format 2, which a publisher that reads only
