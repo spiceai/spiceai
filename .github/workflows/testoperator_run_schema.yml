@@ -20,6 +20,10 @@ on:
         options:
           - 'spiceai-dev-runners'
           - 'spiceai-dev-large-runners'
+      spiced_release:
+        description: 'DIAGNOSTIC: GitHub release tag of spiced to run instead of a MinIO build'
+        required: false
+        type: string
       min_tables:
         description: 'Minimum number of tables expected'
         required: false
@@ -44,9 +48,7 @@ jobs:
     name: Run schema tests
     runs-on: ${{ github.event.inputs.runner_type }}
     permissions:
-      actions: write  # approves the held runs of its snapshot PR
-      contents: write  # pushes a snapshot branch
-      pull-requests: write  # and opens its PR
+      contents: read
       id-token: write  # RustFS credentials and Databricks access tokens
     timeout-minutes: 600
     services:
@@ -131,7 +133,19 @@ jobs:
         run: |
           spicepod-validator "${{ steps.set_spicepod_path.outputs.SPICEPOD_PATH }}"
 
+      - name: Setup spiced from a GitHub release
+        if: ${{ github.event.inputs.spiced_release != '' }}
+        env:
+          TAG: ${{ github.event.inputs.spiced_release }}
+        run: |
+          curl -fsSL -o spiced.tgz "https://github.com/spiceai/spiceai/releases/download/${TAG}/spiced_linux_x86_64.tar.gz"
+          tar -xzf spiced.tgz
+          sudo cp ./spiced /usr/local/bin/spiced
+          rm -f spiced spiced.tgz
+          /usr/local/bin/spiced --version || true
+
       - name: Setup spiced
+        if: ${{ github.event.inputs.spiced_release == '' }}
         uses: $/.github/actions/setup-spiced
         id: setup-spiced
         with:
@@ -395,105 +409,9 @@ jobs:
           SPICEAI_BENCHMARK_METRICS_KEY: ${{ secrets.SPICEAI_BENCHMARK_METRICS_KEY }}
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
 
-      - name: Install GH CLI
+      - name: Print the snapshot diff against the committed baseline
         run: |
-          (type -p wget >/dev/null || (sudo apt update && sudo apt-get install wget -y)) \
-          && sudo mkdir -p -m 755 /etc/apt/keyrings \
-          && out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-          && cat $out | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null \
-          && sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-          && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
-          && sudo apt update \
-          && sudo apt install gh -y
-
-      - name: Upload schema snapshots to branch
-        run: |
-          # One branch per source branch and spicepod, so a connector whose
-          # snapshots drift keeps updating its own open PR, and a trunk run
-          # never shares a branch with a release run of the same connector. A
-          # run-scoped name would make the "is a PR already open" check below
-          # unreachable, opening a new PR on every run.
-          SLUG="$(printf '%s' '${{ github.ref_name }}/${{ github.event.inputs.spicepod_path }}' \
-            | sed -e 's/\.[Yy][Aa][Mm][Ll]$//' -e 's/[^A-Za-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' \
-            | tr '[:upper:]' '[:lower:]')"
-          # The slug is for reading; the key, a hash of the same inputs the job's
-          # concurrency group names, keeps distinct inputs on distinct branches.
-          SNAPSHOT_KEY="$(printf '%s' "${SNAPSHOT_INPUTS}" | git hash-object --stdin | cut -c1-8)"
-          BRANCH_NAME="testoperator-snapshot-update/${SLUG}-${SNAPSHOT_KEY}"
-
-          git config --global user.name 'Spice Benchmark Snapshot Update Bot'
-          git config --global user.email 'spiceaibot@spice.ai'
-          git checkout -b "${BRANCH_NAME}"
-
-          # Continue that branch when it already exists, so the push
-          # fast-forwards onto it. Re-parenting the index onto the remote tip
-          # keeps the commit to the snapshots alone instead of replaying every
-          # trunk commit made since the branch was opened.
-          if git ls-remote --exit-code --heads origin "${BRANCH_NAME}"; then
-            git fetch origin "${BRANCH_NAME}"
-            git reset --soft FETCH_HEAD
-            git reset --quiet FETCH_HEAD -- .
-          fi
-
-          git add '*.snap'
-          if git diff --cached --quiet; then
-            echo "Schema snapshots already up to date on ${BRANCH_NAME}"
-            exit 0
-          fi
-
-          git commit -m "fix: Update schema snapshots for: ${{ github.event.inputs.spicepod_path }}"
-          # The checkout persists no credentials, so authenticate the push
-          # itself rather than leaving a token in the local git config for the
-          # rest of the job. Disable any credential helper configured on the
-          # (self-hosted) runner as well, so git uses the URL-embedded token only:
-          # otherwise a helper (osxkeychain / git-credential-manager) can intercept
-          # the push and block on an interactive credential prompt, hanging the job.
-          if ! push_log="$(git -c credential.helper='' -c credential.interactive=false \
-            push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" "HEAD:${BRANCH_NAME}" 2>&1)"; then
-            echo "${push_log}"
-            # A new branch from a release-branch commit is refused on every run
-            # (GitHub times out checking it for workflow changes); keep the
-            # snapshots as an artifact and say so.
-            printf '%s\n' "${push_log}" >"${RUNNER_TEMP}/snapshot-push.log"
-            bash .github/scripts/save_unpushable_snapshots.sh \
-              "${RUNNER_TEMP}/snapshot-push.log" "${BRANCH_NAME}" "${{ github.ref_name }}" || true
-            exit 1
-          fi
-          echo "${push_log}"
-
-          PR_URL="$(gh pr list --head "${BRANCH_NAME}" --state open --json url --jq .[].url)"
-          if [[ -n "${PR_URL}" ]]; then
-            echo "Updated the open PR -> ${PR_URL}"
-            # Before the held runs are released below, so Attestation reads the new evidence.
-            bash .github/scripts/bot_pr_evidence.sh update "${PR_URL}" "testoperator run schema ${{ github.event.inputs.spicepod_path }}"
-          else
-            # Target the branch the run was dispatched on: a release branch's
-            # snapshots describe that branch, not trunk. enforce-pull-with-spice, a
-            # required check, fails a PR without both a kind/ and an area/ label.
-            gh pr create \
-              --title "fix: Update schema snapshots for ${{ github.event.inputs.spicepod_path }}" \
-              --body "$(printf 'Updates the schema snapshots for `%s` on `%s`.\n\n%s' "${{ github.event.inputs.spicepod_path }}" "${{ github.ref_name }}" "$(bash .github/scripts/bot_pr_evidence.sh section "testoperator run schema ${{ github.event.inputs.spicepod_path }}")")" \
-              --base "${{ github.ref_name }}" \
-              --head "${BRANCH_NAME}" \
-              --label kind/bug \
-              --label area/tests
-          fi
-          # Release the pull_request runs GitHub holds on a GITHUB_TOKEN push (see the script).
-          bash .github/scripts/approve_bot_pr_runs.sh "${BRANCH_NAME}" "$(git rev-parse HEAD)"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SNAPSHOT_INPUTS: ${{ github.ref_name }}|${{ github.event.inputs.spicepod_path }}|${{ github.event.inputs.spiced_commit || github.sha }}|${{ github.event.inputs.min_tables }}
-          # Never fall back to an interactive prompt; fail fast if auth is rejected.
-          GIT_TERMINAL_PROMPT: '0'
-          GCM_INTERACTIVE: 'never'
-
-      - name: Upload snapshots GitHub refused to push
-        # save_unpushable_snapshots.sh leaves the snapshot commit here when
-        # GitHub will not let GITHUB_TOKEN create the snapshot branch.
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: unpushed-snapshots
-          path: ${{ runner.temp }}/unpushed-snapshots/
-          if-no-files-found: ignore
-          retention-days: 14
+          echo "SPICED_RELEASE=${{ github.event.inputs.spiced_release }} SPICED_COMMIT=${{ steps.setup-spiced.outputs.SPICED_COMMIT }}"
+          git status --short -- '*.snap'
+          git diff --stat -- '*.snap'
+          git diff -U0 -- '*.snap'
