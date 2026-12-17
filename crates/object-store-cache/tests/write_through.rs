@@ -38,7 +38,9 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UpdateVersion, UploadPart,
 };
-use object_store_cache::testing::{self, BlockStore, Reserve, SlabStore, Tuning, entry_len};
+use object_store_cache::testing::{
+    self, BlockStore, Reserve, SlabStore, Tuning, UploadCutStage, entry_len,
+};
 use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -281,6 +283,704 @@ async fn upload(cached: &Arc<dyn ObjectStore>, p: &Path, parts: &[Bytes]) -> Byt
     }
     upload.complete().await.expect("complete");
     all.freeze()
+}
+
+struct QueuedUploadTest {
+    cache: Arc<NodeCache>,
+    disk: Arc<FaultStore>,
+    store: Arc<UploadStore>,
+    cached: Arc<dyn ObjectStore>,
+    _dir: tempfile::TempDir,
+}
+
+impl QueuedUploadTest {
+    async fn new(tuning: Tuning) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let slabs = SlabStore::open(&blocks_dir(dir.path()), 64 * MIB)
+            .await
+            .expect("slabs");
+        let disk = Arc::new(FaultStore::new(slabs));
+        let cache = testing::with_block_store(
+            config(dir.path()),
+            tuning,
+            Arc::clone(&disk) as Arc<dyn BlockStore>,
+        )
+        .expect("cache");
+        let store = Arc::new(UploadStore::default());
+        let cached = wrap(&cache, &store);
+        Self {
+            cache,
+            disk,
+            store,
+            cached,
+            _dir: dir,
+        }
+    }
+
+    async fn put(&self, p: &Path, bytes: &Bytes) -> PutResult {
+        self.cached
+            .put(p, PutPayload::from_bytes(bytes.clone()))
+            .await
+            .expect("put")
+    }
+
+    async fn read(&self, p: &Path, expected: &Bytes, put: &PutResult) {
+        let got = self.cached.get(p).await.expect("get");
+        assert_eq!(
+            (&got.meta.e_tag, &got.meta.version),
+            (&put.e_tag, &put.version)
+        );
+        assert_eq!(got.meta.size, expected.len() as u64);
+        assert_same(&got.bytes().await.expect("bytes"), expected, "object");
+    }
+
+    fn requests(&self) -> (u64, u64) {
+        (heads(&self.store), gets(&self.store))
+    }
+
+    async fn settle(&self) {
+        self.disk.open_gate();
+        self.cache.wait_idle().await;
+        assert_eq!(testing::pending_claims(&self.cache), 0);
+        assert_eq!(testing::inflight_claims(&self.cache), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_single_block_serves_through_store_failure() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    t.store.inner.versioned.store(true, Ordering::SeqCst);
+    let p = Path::from("t/QueuedSingle.vortex");
+    let bytes = data(201, 273_117);
+    let put = t.put(&p, &bytes).await;
+    assert_eq!(put.version, put.e_tag.as_ref().map(|tag| format!("v{tag}")));
+    assert!(put.version.is_some(), "the store returned a version");
+    t.disk.wait_for_gated_puts(1).await;
+    t.store.inner.fail.store(true, Ordering::SeqCst);
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 0));
+    let stats = t.cache.stats();
+    assert_eq!(
+        (stats.entries, stats.warm_read_bytes, stats.cold_read_bytes),
+        (0, 273_117, 0)
+    );
+    t.settle().await;
+}
+
+/// Bytes read from a committed upload's queued copy, before they reach the
+/// disk, are warm for a whole-object read and for a range read, with no store
+/// request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_reads_count_as_warm() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let p = Path::from("t/QueuedWarm.vortex");
+    let bytes = data(212, 2 * MIB + 100);
+    let put = t.put(&p, &bytes).await;
+    t.disk.wait_for_gated_puts(1).await;
+    let before = t.cache.stats();
+    t.read(&p, &bytes, &put).await;
+    let range = MIB + 10..MIB + 5010;
+    let got = t.cached.get_range(&p, range.clone()).await.expect("range");
+    assert_same(&got, &slice(&bytes, range), "range");
+    assert_eq!(t.requests(), (0, 0));
+    let after = t.cache.stats();
+    assert_eq!(
+        (
+            after.warm_read_bytes - before.warm_read_bytes,
+            after.cold_read_bytes - before.cold_read_bytes
+        ),
+        (2 * MIB + 100 + 5000, 0)
+    );
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_three_blocks_need_no_read_fill() {
+    let t = QueuedUploadTest::new(Tuning {
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let p = Path::from("t/QueuedThree.vortex");
+    let bytes = data(202, 2 * MIB + 100);
+    let put = t.put(&p, &bytes).await;
+    t.disk.wait_for_gated_puts(1).await;
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 0));
+    t.settle().await;
+    let stats = t.cache.stats();
+    assert_eq!(
+        (
+            stats.written_through_bytes,
+            stats.read_fill_bytes,
+            stats.entries
+        ),
+        (2 * MIB + 100, 0, 3)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_multipart_tail_and_disk_blocks_share_a_read() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    let p = Path::from("t/QueuedTail.vortex");
+    let bytes = data(203, 2 * MIB + 47);
+    let mut upload = upload_parts(&t.cached, &p, std::slice::from_ref(&bytes)).await;
+    t.cache.wait_idle().await;
+    assert_eq!(t.cache.stats().entries, 2);
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let put = upload.complete().await.expect("complete");
+    t.disk.wait_for_gated_puts(1).await;
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 0));
+    assert_eq!(t.cache.stats().warm_read_bytes, 2 * MIB + 47);
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_delete_fences_a_stalled_disk_write() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let p = Path::from("t/QueuedDelete.vortex");
+    let bytes = data(204, 314);
+    let put = t.put(&p, &bytes).await;
+    t.disk.wait_for_gated_puts(1).await;
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 0));
+    let before = testing::path_generation(&t.cache, NS, p.as_ref());
+    let cached = Arc::clone(&t.cached);
+    let path = p.clone();
+    let deleted = tokio::spawn(async move { cached.delete(&path).await });
+    poll_until(Duration::from_secs(5), "delete fenced the path", || {
+        testing::path_generation(&t.cache, NS, p.as_ref()) > before
+    })
+    .await;
+    assert_eq!(testing::inflight_claims(&t.cache), 1);
+    // The first GET probes for the size. The held path then sends the whole
+    // request to the store, which still holds the object during eviction.
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 2));
+    t.settle().await;
+    deleted.await.expect("delete task").expect("delete");
+    let e = t.cached.get(&p).await.expect_err("object was deleted");
+    assert!(is_not_found(&e), "{e:?}");
+    assert_eq!(t.requests(), (0, 4));
+    assert_eq!(t.cache.stats().entries, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_overwrite_serves_only_the_new_version() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    let p = Path::from("t/QueuedReplace.vortex");
+    let original = data(205, 27);
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let old = t.put(&p, &original).await;
+    t.disk.wait_for_gated_puts(1).await;
+    t.read(&p, &original, &old).await;
+    assert_eq!(t.requests(), (0, 0));
+    let bytes = data(206, 49);
+    let before = testing::path_generation(&t.cache, NS, p.as_ref());
+    let new_bytes = bytes.clone();
+    let cached = Arc::clone(&t.cached);
+    let path = p.clone();
+    let overwrite = tokio::spawn(async move { cached.put(&path, new_bytes.into()).await });
+    poll_until(Duration::from_secs(5), "overwrite fenced the path", || {
+        testing::path_generation(&t.cache, NS, p.as_ref()) > before
+    })
+    .await;
+    t.disk.open_gate();
+    let new = overwrite.await.expect("overwrite task").expect("overwrite");
+    assert_ne!(new.e_tag, old.e_tag);
+    t.read(&p, &bytes, &new).await;
+    assert_eq!(t.requests(), (0, 0));
+    t.settle().await;
+    assert_eq!(t.cache.stats().entries, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_failure_leaves_no_offer() {
+    for multipart in [false, true] {
+        let t = QueuedUploadTest::new(Tuning::default()).await;
+        let p = Path::from("t/QueuedFailure.vortex");
+        let original = data(207, 47);
+        t.disk.gate_puts.store(true, Ordering::SeqCst);
+        let old = t.put(&p, &original).await;
+        t.disk.wait_for_gated_puts(1).await;
+        t.read(&p, &original, &old).await;
+        assert_eq!(t.requests(), (0, 0));
+        t.settle().await;
+        let bytes = data(208, MIB + 34);
+        if multipart {
+            *t.store.fail_complete.lock() = true;
+            let mut upload = upload_parts(&t.cached, &p, &[bytes]).await;
+            assert!(matches!(
+                upload.complete().await,
+                Err(object_store::Error::Generic {
+                    store: "UploadStore",
+                    ..
+                })
+            ));
+        } else {
+            let err = t
+                .cached
+                .put_opts(
+                    &p,
+                    bytes.into(),
+                    PutOptions {
+                        mode: PutMode::Create,
+                        ..PutOptions::default()
+                    },
+                )
+                .await
+                .expect_err("refused put");
+            assert!(matches!(err, object_store::Error::AlreadyExists { .. }));
+        }
+        t.cache.wait_idle().await;
+        assert_eq!(t.cache.stats().entries, 0);
+        assert_eq!(testing::inflight_claims(&t.cache), 0);
+        // Close removes read admission so this check cannot fill the entry.
+        t.cache.close().await.expect("close");
+        t.read(&p, &original, &old).await;
+        assert_eq!(t.requests(), (0, 1));
+        t.cache.wait_idle().await;
+        assert_eq!(t.cache.stats().entries, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_old_and_new_versions_are_listed_together() {
+    let t = QueuedUploadTest::new(Tuning {
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    t.put(&Path::from("t/Blocker.vortex"), &data(221, 10)).await;
+    t.disk.wait_for_gated_puts(1).await;
+
+    let p = Path::from("t/TwoGenerations.vortex");
+    let pause = testing::pause_upload_cut(&t.cache, 1, UploadCutStage::BeforeCopy);
+    let old = t.put(&p, &data(222, MIB + 10)).await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .expect("old first block queued");
+    assert_eq!(testing::block_claims(&t.cache, NS, &p, 0), 1);
+    pause.resume();
+
+    let bytes = data(223, 50);
+    let new = t.put(&p, &bytes).await;
+    assert_ne!(new.e_tag, old.e_tag);
+    t.read(&p, &bytes, &new).await;
+    assert_eq!(t.requests(), (0, 0));
+    assert_eq!(testing::block_claims(&t.cache, NS, &p, 0), 2);
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_failed_complete_does_not_offer_its_queued_block() {
+    let t = QueuedUploadTest::new(Tuning {
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    let p = Path::from("t/QueuedFailedComplete.vortex");
+    let original = data(224, 48);
+    let old = t.put(&p, &original).await;
+    t.cache.wait_idle().await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    t.put(&Path::from("t/FailureBlocker.vortex"), &data(225, 11))
+        .await;
+    t.disk.wait_for_gated_puts(1).await;
+
+    *t.store.fail_complete.lock() = true;
+    let pause = testing::pause_upload_cut(&t.cache, 1, UploadCutStage::BeforeCopy);
+    let bytes = data(228, MIB + 10);
+    let mut upload = upload_parts(&t.cached, &p, &[bytes]).await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .expect("failed upload's first block queued");
+    let result = upload.complete().await;
+    assert!(matches!(
+        result,
+        Err(object_store::Error::Generic {
+            store: "UploadStore",
+            ..
+        })
+    ));
+    assert_eq!(testing::block_claims(&t.cache, NS, &p, 0), 0);
+    assert_eq!(testing::block_claims(&t.cache, NS, &p, 1), 0);
+    assert_eq!(t.disk.puts_started.load(Ordering::SeqCst), 2);
+    t.read(&p, &original, &old).await;
+    assert_eq!(t.requests(), (0, 1));
+    pause.resume();
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_invalidated_feeder_does_not_offer_later_cuts() {
+    let t = QueuedUploadTest::new(Tuning {
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    t.put(&Path::from("t/DeleteBlocker.vortex"), &data(229, 12))
+        .await;
+    t.disk.wait_for_gated_puts(1).await;
+
+    let p = Path::from("t/InvalidatedFeeder.vortex");
+    let before = testing::pause_upload_cut(&t.cache, 0, UploadCutStage::BeforeCopy);
+    t.put(&p, &data(230, MIB + 10)).await;
+    tokio::time::timeout(Duration::from_secs(5), before.reached())
+        .await
+        .expect("first cut paused");
+    assert_eq!(testing::pending_claims(&t.cache), 2);
+    t.cached.delete(&p).await.expect("delete");
+    assert_eq!(testing::pending_claims(&t.cache), 0);
+
+    let after = testing::pause_upload_cut(&t.cache, 1, UploadCutStage::BeforeCopy);
+    before.resume();
+    tokio::time::timeout(Duration::from_secs(5), after.reached())
+        .await
+        .expect("first cut queued");
+    assert_eq!(testing::block_claims(&t.cache, NS, &p, 0), 0);
+    after.resume();
+    t.settle().await;
+    assert_eq!(t.cache.stats().entries, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_backlog_gap_fetches_only_missing_blocks() {
+    let t = QueuedUploadTest::new(Tuning {
+        write_through_backlog_bytes: 2 * MIB,
+        ..Tuning::default()
+    })
+    .await;
+    let p = Path::from("t/QueuedGap.vortex");
+    let parts = [data(209, MIB), data(210, 3 * MIB), data(211, MIB)];
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let pause = testing::pause_upload_cut(&t.cache, 4, UploadCutStage::BeforeCopy);
+    let mut upload = upload_parts(&t.cached, &p, &parts).await;
+    t.disk.wait_for_gated_puts(1).await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .expect("pause after the gap");
+    let put = upload.complete().await.expect("complete");
+    assert_eq!(testing::pending_claims(&t.cache), 0);
+    pause.resume();
+    t.disk.wait_for_gated_puts(2).await;
+    for (offset, bytes) in [(0, &parts[0]), (4 * MIB, &parts[2]), (MIB, &parts[1])] {
+        let got = t
+            .cached
+            .get_opts(
+                &p,
+                GetOptions {
+                    range: Some((offset..offset + bytes.len() as u64).into()),
+                    ..GetOptions::default()
+                },
+            )
+            .await
+            .expect("range");
+        assert_eq!(got.meta.e_tag, put.e_tag);
+        assert_same(&got.bytes().await.expect("bytes"), bytes, "range");
+        assert_eq!(t.requests(), (0, u64::from(offset == MIB)));
+    }
+    assert_eq!(t.cache.stats().dropped_bytes_queue_full, 3 * MIB);
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_far_read_does_not_wait_for_the_feeder() {
+    let block = 64 * 1024;
+    let t = QueuedUploadTest::new(Tuning {
+        block_bytes: block,
+        max_get_bytes: 8 * block,
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    let p = Path::from("t/QueuedFar.vortex");
+    let bytes = data(226, 96 * block);
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let pause = testing::pause_upload_cut(&t.cache, 5, UploadCutStage::AfterCopy);
+    let put = t.put(&p, &bytes).await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .expect("pause after copying block 5");
+    t.disk.wait_for_gated_puts(1).await;
+    for (index, requests) in [(0, (0, 0)), (90, (0, 1))] {
+        let range = index * block..(index + 1) * block;
+        // The feeder is paused, so a read that waited on its claim would take
+        // the whole shared wait (1 s).
+        let got = tokio::time::timeout(
+            Duration::from_millis(500),
+            t.cached.get_opts(
+                &p,
+                GetOptions {
+                    range: Some(range.clone().into()),
+                    ..GetOptions::default()
+                },
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("block {index} did not return within 500 ms"))
+        .expect("get block");
+        assert_eq!(got.meta.e_tag, put.e_tag);
+        assert_same(
+            &got.bytes().await.expect("bytes"),
+            &slice(&bytes, range),
+            "block",
+        );
+        assert_eq!(t.requests(), requests);
+        assert_eq!(t.cache.stats().shared_wait_timeouts, 0);
+    }
+    pause.resume();
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_full_lane_keeps_ready_claims_and_releases_uncut_claims() {
+    let block = 64 * 1024;
+    let t = QueuedUploadTest::new(Tuning {
+        block_bytes: block,
+        max_get_bytes: 8 * block,
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    let p = Path::from("t/QueuedFull.vortex");
+    let bytes = data(212, 96 * block);
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let first = testing::pause_upload_cut(&t.cache, 0, UploadCutStage::BeforeCopy);
+    let put = t.put(&p, &bytes).await;
+    tokio::time::timeout(Duration::from_secs(5), first.reached())
+        .await
+        .expect("pause before copying the first block");
+    assert_eq!(testing::pending_claims(&t.cache), 65);
+    // Occupy lane slots after the first upload has claimed its window, so
+    // that upload has uncut claims left when it reaches the full lane.
+    let competitor = Path::from("t/CompetingFeeder.vortex");
+    t.put(&competitor, &data(233, 3 * block)).await;
+    t.disk.wait_for_gated_puts(1).await;
+    poll_until(Duration::from_secs(5), "competing blocks queued", || {
+        testing::ready_claim(&t.cache, NS, &competitor, 2)
+    })
+    .await;
+    first.resume();
+    poll_until(
+        Duration::from_secs(5),
+        "lane full, pending claims released",
+        || testing::upload_lane_full(&t.cache) && testing::pending_claims(&t.cache) == 0,
+    )
+    .await;
+    for (index, wanted) in [(0, 0), (90, 1)] {
+        let range = index * block..(index + 1) * block;
+        let got = tokio::time::timeout(
+            Duration::from_millis(500),
+            t.cached.get_opts(
+                &p,
+                GetOptions {
+                    range: Some(range.clone().into()),
+                    ..GetOptions::default()
+                },
+            ),
+        )
+        .await
+        .expect("read without waiting for disk")
+        .expect("get");
+        assert_eq!(got.meta.e_tag, put.e_tag);
+        assert_same(
+            &got.bytes().await.expect("bytes"),
+            &slice(&bytes, range),
+            "block",
+        );
+        assert_eq!(t.requests(), (0, wanted));
+    }
+    assert_eq!(t.cache.stats().shared_wait_timeouts, 0);
+    let pause = testing::pause_upload_cut(&t.cache, 0, UploadCutStage::BeforeCopy);
+    t.put(&Path::from("t/SecondFeeder.vortex"), &data(231, 12))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .expect("second feeder paused with the lane full");
+    assert_eq!(testing::pending_claims(&t.cache), 0);
+    let later = testing::pause_upload_cut(&t.cache, 66, UploadCutStage::BeforeCopy);
+    pause.resume();
+    t.disk.open_gate();
+    tokio::time::timeout(Duration::from_secs(5), later.reached())
+        .await
+        .expect("cut after advancing the lane");
+    // Gate the writer again before cutting a block past the give-up frontier.
+    let count = t.disk.gated_puts.load(Ordering::SeqCst);
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    later.resume();
+    t.disk.wait_for_gated_puts(count + 1).await;
+    poll_until(Duration::from_secs(5), "later block offered", || {
+        testing::ready_claim(&t.cache, NS, &p, 66)
+    })
+    .await;
+    let range = 66 * block..67 * block;
+    assert_same(
+        &t.cached
+            .get_range(&p, range.clone())
+            .await
+            .expect("later block"),
+        &slice(&bytes, range),
+        "later block",
+    );
+    assert_eq!(t.requests(), (0, 1));
+    t.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_close_releases_claims() {
+    let t = QueuedUploadTest::new(Tuning {
+        concurrent_writes: 1,
+        ..Tuning::default()
+    })
+    .await;
+    let p = Path::from("t/QueuedClose.vortex");
+    let bytes = data(213, 2 * MIB);
+    t.disk.gate_puts.store(true, Ordering::SeqCst);
+    let put = t.put(&p, &bytes).await;
+    t.disk.wait_for_gated_puts(1).await;
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 0));
+    let cache = Arc::clone(&t.cache);
+    let mut close = std::pin::pin!(cache.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    t.disk.open_gate();
+    close.await.expect("close");
+    assert_eq!(testing::pending_claims(&t.cache), 0);
+    assert_eq!(testing::inflight_claims(&t.cache), 0);
+    t.read(&p, &bytes, &put).await;
+    assert_eq!(t.requests(), (0, 1));
+    assert_eq!(t.cache.stats().entries, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_stress_put_then_read() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    let p = Path::from("t/QueuedStress.vortex");
+    let mut failures = 0;
+    for round in 0..500 {
+        t.disk.gate_puts.store(true, Ordering::SeqCst);
+        let bytes = data(235 + round, 213);
+        let put = t.put(&p, &bytes).await;
+        let before = t.requests();
+        t.read(&p, &bytes, &put).await;
+        failures += u64::from(t.requests() != before);
+        t.disk.wait_for_gated_puts(round + 1).await;
+        t.settle().await;
+    }
+    eprintln!(
+        "put-then-read failures per 500 rounds: {failures}, (HEADs, GETs): {:?}",
+        t.requests()
+    );
+    assert_eq!(failures, 0);
+    assert_eq!(t.requests(), (0, 0));
+    assert_eq!(t.cache.stats().written_through_bytes, 500 * 213);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_pending_tail_resolves_on_both_sides_of_the_copy() {
+    for stage in [UploadCutStage::BeforeCopy, UploadCutStage::AfterCopy] {
+        let t = QueuedUploadTest::new(Tuning::default()).await;
+        let p = Path::from("t/PendingTail.vortex");
+        let bytes = data(215, 121);
+        t.disk.gate_puts.store(true, Ordering::SeqCst);
+        let pause = testing::pause_upload_cut(&t.cache, 0, stage);
+        let mut upload = upload_parts(&t.cached, &p, std::slice::from_ref(&bytes)).await;
+        tokio::time::timeout(Duration::from_secs(5), pause.reached())
+            .await
+            .expect("pause feeder");
+        let put = upload.complete().await.expect("complete");
+        assert_eq!(testing::pending_claims(&t.cache), 1);
+        let mut read = std::pin::pin!(t.read(&p, &bytes, &put));
+        assert!(futures::poll!(&mut read).is_pending());
+        assert_eq!(t.requests(), (0, 0));
+        pause.resume();
+        read.await;
+        t.disk.wait_for_gated_puts(1).await;
+        assert_eq!(t.requests(), (0, 0));
+        assert_eq!(t.cache.stats().shared_wait_timeouts, 0);
+        t.settle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_pending_cut_releases_on_delete_and_close() {
+    for delete in [true, false] {
+        let t = QueuedUploadTest::new(Tuning::default()).await;
+        let p = Path::from("t/PendingChange.vortex");
+        let bytes = data(216, 256);
+        let pause = testing::pause_upload_cut(&t.cache, 0, UploadCutStage::BeforeCopy);
+        let put = t.put(&p, &bytes).await;
+        tokio::time::timeout(Duration::from_secs(5), pause.reached())
+            .await
+            .expect("pause feeder");
+        assert_eq!(testing::pending_claims(&t.cache), 1);
+        if delete {
+            t.cached.delete(&p).await.expect("delete");
+            assert_eq!(testing::pending_claims(&t.cache), 0);
+            let e = t.cached.get(&p).await.expect_err("deleted");
+            assert!(is_not_found(&e), "{e:?}");
+            assert_eq!(t.requests(), (0, 2));
+            pause.resume();
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), t.cache.close())
+                .await
+                .expect("close with paused feeder")
+                .expect("close");
+            assert_eq!(testing::pending_claims(&t.cache), 0);
+            t.read(&p, &bytes, &put).await;
+            assert_eq!(t.requests(), (0, 1));
+        }
+        t.settle().await;
+        assert_eq!(t.cache.stats().entries, 0);
+        assert_eq!(t.cache.stats().shared_wait_timeouts, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_upload_pending_cut_falls_back_at_shared_deadline() {
+    let t = QueuedUploadTest::new(Tuning::default()).await;
+    let p = Path::from("t/PendingDeadline.vortex");
+    let bytes = data(217, 512);
+    let pause = testing::pause_upload_cut(&t.cache, 0, UploadCutStage::BeforeCopy);
+    let put = t.put(&p, &bytes).await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .expect("pause feeder");
+    assert_eq!(testing::pending_claims(&t.cache), 1);
+    let read = t.cached.get_opts(
+        &p,
+        GetOptions {
+            range: Some((0..bytes.len() as u64).into()),
+            ..GetOptions::default()
+        },
+    );
+    let got = tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("shared deadline")
+        .expect("get");
+    assert_eq!(
+        (&got.meta.e_tag, &got.meta.version),
+        (&put.e_tag, &put.version)
+    );
+    assert_same(
+        &got.bytes().await.expect("bytes"),
+        &bytes,
+        "timed-out block",
+    );
+    assert_eq!(t.requests(), (0, 1));
+    assert_eq!(t.cache.stats().shared_wait_timeouts, 1);
+    assert_eq!(t.cache.stats().entries, 0);
+    pause.resume();
+    t.settle().await;
+    assert_eq!(t.cache.stats().written_through_bytes, 512);
 }
 
 /// A put is served whole and in ranges correctly while its entry writes may
@@ -842,7 +1542,7 @@ async fn metadata_learned_before_the_entries_land_is_kept() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     let p = Path::from("t/put.vortex");
-    let bytes = data(4, MIB + 117);
+    let bytes = data(4, 2 * MIB + 117);
     let want = {
         let slabs = SlabStore::open(&blocks_dir(tmp.path()), 64 * MIB)
             .await
@@ -851,20 +1551,26 @@ async fn metadata_learned_before_the_entries_land_is_kept() {
         gated.gate_puts.store(true, Ordering::SeqCst);
         let cache = testing::with_block_store(
             config(tmp.path()),
-            Tuning::default(),
+            Tuning {
+                write_through_backlog_bytes: MIB,
+                ..Tuning::default()
+            },
             Arc::clone(&gated) as Arc<dyn BlockStore>,
         )
         .expect("cache");
         let cached = wrap(&cache, &store);
-        cached
-            .put(&p, PutPayload::from_bytes(bytes.clone()))
-            .await
-            .expect("put");
+        let parts = [bytes.slice(..to_usize(MIB)), bytes.slice(to_usize(MIB)..)];
+        let mut upload = upload_parts(&cached, &p, &parts).await;
+        let put = upload.complete().await.expect("complete");
+        gated.wait_for_gated_puts(1).await;
         let result = cached.get(&p).await.expect("get while the entries wait");
         let meta = result.meta.clone();
+        assert_eq!(meta.e_tag, put.e_tag);
+        assert_ne!(meta.last_modified, chrono::DateTime::UNIX_EPOCH);
         assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
         assert_eq!(cache.stats().entries, 0, "an entry passed the gate");
-        // No block has landed, so the read probes the store with one GET.
+        // The missing part supplies the store's modification time while the
+        // first block is served from the upload's slot.
         assert_eq!((heads(&store), gets(&store)), (0, 1), "(HEADs, GETs)");
         gated.open_gate();
         cache.wait_idle().await;
@@ -872,14 +1578,17 @@ async fn metadata_learned_before_the_entries_land_is_kept() {
         meta
     };
     let cache = open_retrying(config(tmp.path()), Tuning::default()).await;
-    assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+    assert_eq!(cache.stats().entries, 3, "{:?}", cache.stats());
     let cached = wrap(&cache, &store);
     store.inner.fail_heads.store(true, Ordering::SeqCst);
     let result = cached.get(&p).await.expect("get after the restart");
     assert_eq!(result.meta, want, "metadata after the restart");
     assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
-    // Only the probe before the restart reached the store.
-    assert_eq!((heads(&store), gets(&store)), (0, 1), "(HEADs, GETs)");
+    assert_eq!(
+        (heads(&store), gets(&store) - 1),
+        (0, 0),
+        "(HEADs, GETs) after restart"
+    );
 }
 
 /// A delete of the path while a multipart upload of it is in progress
@@ -1462,9 +2171,8 @@ async fn put_payloads_beyond_the_backlog_are_not_held() {
     assert!(gets(&store) > 0, "the second put is read from the store");
 }
 
-/// A read of a block an upload has not written yet does not wait on it: the
-/// upload claims no blocks, so the read fetches the block itself at once,
-/// and the object ends up cached whole.
+/// A read can use a queued block and fetch a block behind the full lane
+/// without waiting for a disk write. The upload still ends up cached whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_whole() {
     let block = 64 * 1024;
@@ -1473,7 +2181,7 @@ async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_
         let tmp = tempfile::tempdir().expect("tempdir");
         let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
         let slowed = Arc::new(FaultStore {
-            put_delay: Duration::from_millis(10),
+            gate_puts: AtomicBool::new(true),
             ..FaultStore::new(slabs)
         });
         let cache = testing::with_block_store(
@@ -1500,6 +2208,14 @@ async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_
                 .await
                 .expect("put");
         }
+        slowed.wait_for_gated_puts(1).await;
+        poll_until(Duration::from_secs(5), "upload lane full", || {
+            testing::upload_lane_full(&cache) && testing::pending_claims(&cache) == 0
+        })
+        .await;
+        let near = cached.get_range(&p, 0..block).await.expect("queued block");
+        assert_same(&near, &slice(&bytes, 0..block), "near range");
+        assert_eq!((heads(&store), gets(&store)), (0, 0));
         let far = (blocks - 6) * block;
         let started = std::time::Instant::now();
         let got = cached
@@ -1521,6 +2237,8 @@ async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_
             took < Duration::from_millis(500),
             "multipart {multipart}: the read waited {took:?}"
         );
+        assert_eq!((heads(&store), gets(&store)), (0, 1));
+        slowed.open_gate();
         cache.wait_idle().await;
         let stats = cache.stats();
         assert_eq!(stats.entries, blocks, "multipart {multipart}: {stats:?}");

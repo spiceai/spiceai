@@ -205,7 +205,7 @@ so queueing is understated.
 | `--slab-mib` | 16, or an eighth of a budget under 128 MiB | slab size, of both write streams |
 | `--eviction value-per-byte\|least-recently-read` | `value-per-byte` | which slab a reclaim takes first: least worth per byte by the read-frequency sketch (shipped), or the slab whose newest read is oldest |
 | `--write-through on\|off` | `on` | `off`: uploads through the cache are not copied into it |
-| `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |
+| `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it, and a read does not take a block from the queue of local copies of a new file |
 | `--merge on\|off` | `on` | `off`: one block per GET and one GET in flight (no merging of adjacent misses, no read-ahead) |
 | `--write-through-backlog-mib` | 256 | uploaded bytes held for write-through; past it an upload's bytes are not cached |
 | `--write-queue` | 256 (blocks) | read fills queued for their entry writes; past it a GET's fills are dropped |

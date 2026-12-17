@@ -69,7 +69,7 @@ reader and its memory caches are unchanged. Because the warm tier sits above the
 meter, `state_store_request_duration_ms{feature="cayenne_data"}` and the
 `state_store_read_bytes_total` and `state_store_write_bytes_total` counters
 for that feature count only real store traffic: for reads of files the
-warm tier may hold, only the blocks not on local disk; writes,
+warm tier may hold, only blocks unavailable from disk or an in-flight copy; writes,
 deletes, listings, HEADs and other paths pass through unchanged. The metastore's own store (heads, batches,
 checkpoints) is separate and does not pass through the warm tier.
 
@@ -165,23 +165,23 @@ Never held, passed to the store unchanged:
 
 ### Read path
 
-What happens: a read is split into 1 MiB blocks. Blocks on disk are read and
-verified; missing blocks are fetched from the store in merged GETs, handed to
-the query, and written to disk afterwards. Two reads of one block cost one
-GET. A slow or failing warm tier disk sends the read to the store.
+What happens: a read is split into 1 MiB blocks. It can use an in-flight copy
+or verify a block from disk. Missing blocks are fetched from the store in
+merged GETs, handed to the query, and written to disk afterwards. Reads share
+in-flight fetches. A slow or failing warm tier disk sends the read to the store.
 
 1. **Size.** The object's size comes from its record, which every entry
    carries and which survives a restart. With no size on record, the read
-   sends the block-aligned GET it would send anyway, the store clamps it, and
-   the answer's size becomes the read's; it looks blocks up first only when
-   another read recorded the size while this one was claiming them. A cold
-   read sends no HEAD. `get_opts` also returns a modification time; a read served
-   wholly from disk whose record has none (an upload reports none) returns the
-   Unix epoch for it and sends no HEAD. Only a read with no record at all sends one.
+   takes the size from a shared block or sends the block-aligned GET it would
+   send anyway and uses the size the store reports. It looks blocks up first
+   if the record gained a size while the read was claiming them. `get_opts`
+   uses the record or metadata from a fetched or shared block. If that
+   metadata lacks a modification time, it returns the Unix epoch. If neither
+   source supplies metadata, `get_opts` sends a HEAD.
 2. **Ticket and claim.** The read takes a ticket recording the object's
    eviction generation, then claims every block in the process's in-flight
-   map before looking any up. A block another read holds is awaited. Query
-   reads count each block in the frequency sketch.
+   map before looking any up. Reads share the blocks held by another read or
+   a committed upload. Query reads count each block in the frequency sketch.
 3. **Look up.** Claimed blocks are read from the slab store in one batch:
    adjacent entries with one `pread` of only the 64 KiB chunks that cover the
    range, independent runs on up to 16 blocking threads. Each entry's header,
@@ -195,8 +195,8 @@ GET. A slow or failing warm tier disk sends the read to the store.
    store must report the size the blocks are keyed by and return exactly the
    bytes asked; otherwise the size is forgotten and the read goes to the
    store. A store error is returned as the store's own error.
-5. **Shared waits.** Blocks claimed by other reads are awaited until one
-   shared deadline, 1 s. A block whose fetch failed or did not finish in time
+5. **Shared waits.** Pending blocks are awaited until one shared deadline,
+   1 s. A block whose claim was released or did not produce bytes in time
    is read from the store directly, without writing an entry.
 6. **Write after return.** Fetched blocks are queued for writing and the read
    returns at once. The queue holds 256 blocks (twice one read's 16 × 8 MiB
@@ -225,8 +225,8 @@ query.
 What happens: deletes, renames, copies and uploads through the wrapper evict
 the path durably before the store sees them, so a deleted file is never
 served, even after a restart. An upload's bytes are written to the warm tier as
-it runs and served only once the store holds the file. Neither the upload nor
-any read waits on the warm tier's disk.
+it runs and served only once the store holds the file. Entry writes run
+independently of reads and of the upload to the object store.
 
 **Evict before delete.** For each batch of a `delete_stream` (at most 1,024
 paths), the paths the warm tier may hold are evicted durably (removed from the index,
@@ -258,8 +258,9 @@ reclaim removes them.
   counted; the whole blocks around it are still written.
 - **Complete.** When the store reports the upload done (every part `Ok`), one
   step releases the hold and gives the object's record the size, e-tag and
-  version the store reported, so reads use the blocks at once. This happens
-  only if no other change of the path started or ended meanwhile.
+  version the store reported. Under the new generation, it offers cut blocks
+  from memory until their entry writes finish. This happens only if no other
+  change of the path started or ended meanwhile.
 - **Fail.** A refused put, a failed or dropped part, an abort, a dropped
   upload, or an overlapping delete, rename or copy evicts the path again,
   removing the blocks queued and written.
@@ -271,8 +272,13 @@ reclaim removes them.
   mid-upload could serve stale blocks once a read learns the new size;
   Cayenne's write-once names exclude it.
 
-Uploads claim no blocks, so a read during an upload fetches from the store
-rather than wait. A reconcile leaves alone a path still uploading.
+A committed upload can also claim blocks it can cut from the write-through
+backlog, up to the lane's available slots plus the next block it can cut.
+It releases uncut claims before waiting for a full lane and still
+offers blocks it cuts later if another reader has not claimed them. Reads
+wait only for the bounded shared-fetch deadline and fall back to the store
+when a claim is released without bytes. A reconcile leaves alone a path
+still uploading.
 
 **Out-of-band changes.** A read the store answers with `NotFound` forgets the
 object. A read that sees another size or version evicts the path. A rewrite
@@ -380,13 +386,14 @@ Where it holds data it also publishes `cayenne_read_bytes`, the bytes reads
 were served, by tier:
 
 - `warm` and `cold` start at `0`: the bytes each read of a data file or
-  deletion vector asked for that came from resident blocks (`warm`) or from
-  the store (`cold`, including bytes taken from another read's fetch in
-  flight and reads passed to the store). Footers count here too. A range read
-  is counted when it returns, a streamed body one chunk (up to 8 MiB) at a
-  time as it reaches each chunk, so a body dropped early can count up to one
-  chunk more than was read; a body passed to the store is counted as each of
-  its pieces is read.
+  deletion vector asked for that came from resident blocks or from a
+  committed upload's queued blocks, which are on their way to the disk and
+  cost no store request (`warm`), or from the store (`cold`, including bytes
+  taken from another read's fetch before its blocks are on disk, and reads
+  passed to the store). Footers count here too. A range read is counted when
+  it returns, a streamed body one chunk (up to 8 MiB) at a time as it reaches
+  each chunk, so a body dropped early can count up to one chunk more than was
+  read; a body passed to the store is counted as each of its pieces is read.
 - `hot` counts every Vortex segment cache hit in the process since it
   started, in whole segment buffers, so it is not `0` when the series first
   appears. The segment cache is one per process: `hot` includes hits on
@@ -776,7 +783,8 @@ texts are specified in [#15971](https://github.com/spiceai/spiceai/issues/15971)
 | Slab store `objects` (mutex) | Resident block digests and metadata per object | Taken after `index` |
 | Slab store `slabs` (mutex) | Active slab per stream, reserved ends, pending writes | Neither of the above held while taking it; offsets reserved under it, written outside it |
 | Descriptor cache | Up to 8,192 open slab files (128 GiB of 16 MiB slabs), or half the process's open-file limit when that is less; least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor |
-| In-flight map | Blocks being fetched | A block leaves only after its entry write finishes |
+| In-flight map | Blocks claimed by reads and committed uploads | A write job keeps its claim until the job finishes or is dropped |
+| Upload offers (per-upload mutex) | Cut blocks and uncut upload claims | Taken before the in-flight map. Uncut claims are released before waiting for the upload lane |
 | Gates (per object) | Read tickets, running puts, eviction generation | Eviction advances the generation, then waits for running puts |
 | Admission counter | Bytes admitted, not yet written | Check and reserve in one step |
 | Reclaim mutex (async) | One reclaim at a time | Held across the reclaim's awaits on purpose |
@@ -791,9 +799,9 @@ eviction advances the generation, waits until no write of the object is
 running, then removes the object's blocks, so no fill that started before an
 eviction lands after it.
 
-**Single flight.** Claiming every block before looking it up makes "one fetch
-per block" hold: a later read either waits on the fetch in progress or finds
-the entry written.
+**Single flight.** Claiming each block before looking it up lets later reads
+share a fetch or a queued copy from a committed upload. After a successful
+entry write, later reads can find the block on disk.
 
 ### Alternatives also measured
 
@@ -829,10 +837,12 @@ Each names what keeps it.
    entries from being served as another object's bytes.
 5. **No fill that started before an eviction lands after it.** Generation
    fences per object.
-6. **At most one fetch per block in flight**, unless a waiter's bounded wait
-   expires.
-7. **A warm tier error never fails a read the store can serve**, and entry writes
-   never delay a read.
+6. **At most one fetch per block in flight**, unless a wait expires or a claim
+   is released without bytes. That includes uncut upload claims released
+   when the upload lane fills.
+7. **A warm tier error never fails a read the store can serve.** Upload claims
+   can wait for the block to be cut in memory, up to the shared-fetch deadline.
+   Waiting for room to queue an entry write releases all uncut claims.
 8. **Disk use stays at or under the high watermark** for writes the warm tier
    admits; admission is atomic.
 9. **Two warm tiers never share a directory.** An exclusive lock, held until the

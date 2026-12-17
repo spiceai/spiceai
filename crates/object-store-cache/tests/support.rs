@@ -94,6 +94,22 @@ impl FaultStore {
         self.gate_puts.store(false, Ordering::SeqCst);
         self.release_puts.notify_waiters();
     }
+
+    pub(crate) async fn wait_for_gated_puts(&self, count: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let started = self.put_started.notified();
+                tokio::pin!(started);
+                started.as_mut().enable();
+                if self.gated_puts.load(Ordering::SeqCst) >= count {
+                    return;
+                }
+                started.await;
+            }
+        })
+        .await
+        .expect("puts reached the disk gate");
+    }
 }
 
 fn injected(action: &'static str, path: &str, what: &str) -> Error {
@@ -114,10 +130,10 @@ impl BlockStore for FaultStore {
         stream: Stream,
     ) -> object_store_cache::Result<bool> {
         self.puts_started.fetch_add(1, Ordering::SeqCst);
+        let released = self.release_puts.notified();
+        let mut released = std::pin::pin!(released);
+        released.as_mut().enable();
         if self.gate_puts.load(Ordering::SeqCst) {
-            let released = self.release_puts.notified();
-            let mut released = std::pin::pin!(released);
-            released.as_mut().enable();
             self.gated_puts.fetch_add(1, Ordering::SeqCst);
             self.put_started.notify_waiters();
             released.await;
@@ -519,7 +535,11 @@ impl ObjectStore for TestStore {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.check()?;
-        self.inner.put_opts(location, payload, opts).await
+        let mut result = self.inner.put_opts(location, payload, opts).await?;
+        if self.versioned.load(Ordering::SeqCst) {
+            result.version = result.e_tag.as_ref().map(|tag| format!("v{tag}"));
+        }
+        Ok(result)
     }
 
     async fn put_multipart_opts(
