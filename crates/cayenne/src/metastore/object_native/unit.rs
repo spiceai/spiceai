@@ -293,6 +293,7 @@ impl Units {
             handled_request: Mutex::new(None),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
+            opening: Mutex::new(Weak::new()),
             deadline: Mutex::new(None),
             renewal_started_boot_ns: Mutex::new(None),
             lapsed_at_boot_ns: Mutex::new(None),
@@ -656,13 +657,22 @@ struct Held {
 /// What a member's log opens as.
 pub(super) enum OpenAs {
     /// The writer, taking its head over at this generation, with writes held
-    /// until `valid_until_boot_ns` on the boot clock.
+    /// until `valid_until_boot_ns` on the boot clock. The lease is renewed
+    /// while `opening` is held, until the unit's keeper starts.
     Writer {
         generation: u64,
         valid_until_boot_ns: u64,
+        opening: Option<Opening>,
     },
     /// A replica of the instance `holder`, when the lease names one.
     Replica { holder: Option<Arc<str>> },
+}
+
+/// Held by a member log from its takeover until it joins its unit or is
+/// dropped: while any is held and the unit's keeper has not started, the
+/// lease is renewed ([`UnitLease::renew_while_opening`]).
+pub(super) struct Opening {
+    _held: Arc<()>,
 }
 
 /// A writer lease on one write unit, shared by its member datasets' logs.
@@ -704,6 +714,9 @@ pub(super) struct UnitLease {
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
+    /// Live while a member log taken over under the lease holds an
+    /// [`Opening`].
+    opening: Mutex<Weak<()>>,
     /// When the members' data writes close unless the lease this process
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
@@ -817,6 +830,23 @@ impl UnitLease {
     /// How often the keeper runs.
     fn renew_every(&self) -> std::time::Duration {
         self.lease.duration() / 3
+    }
+
+    /// How long to wait before the next renewal of the lease `held`: at once
+    /// when it lapses within a period, as after a renewal that landed late.
+    fn next_renewal_in(&self, held: &Held) -> std::time::Duration {
+        let every = self.renew_every();
+        let every_ns = u64::try_from(every.as_nanos()).unwrap_or(u64::MAX);
+        let soon = held.generation != 0
+            && held
+                .valid_until_boot_ns
+                .zip(crate::boot_clock::now_ns())
+                .is_some_and(|(until, now)| until.saturating_sub(now) < every_ns);
+        if soon {
+            std::time::Duration::ZERO
+        } else {
+            every
+        }
     }
 
     /// The generation after `previous` and after every member head's, so a
@@ -976,7 +1006,7 @@ impl UnitLease {
 
     /// How the member log at `prefix` opens: as the writer when this process
     /// holds the unit, at a generation above its head's.
-    pub(super) async fn open_as(&self, prefix: &Path) -> CatalogResult<OpenAs> {
+    pub(super) async fn open_as(self: &Arc<Self>, prefix: &Path) -> CatalogResult<OpenAs> {
         if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
             return Ok(OpenAs::Replica {
                 holder: self.other_holder(),
@@ -1026,7 +1056,91 @@ impl UnitLease {
         Ok(OpenAs::Writer {
             generation,
             valid_until_boot_ns: held.valid_until_boot_ns.unwrap_or(0),
+            opening: self.renew_while_opening(&held),
         })
+    }
+
+    /// Renew the lease `held` while member logs taken over under it load,
+    /// which can take longer than the lease lasts, until the keeper starts as
+    /// they join or every one is dropped. Renewing takes nothing over: each
+    /// log keeps the generation it was opened at, and a renewal that finds a
+    /// new generation or another holder leaves the members to the keeper.
+    /// `None` once the keeper runs.
+    fn renew_while_opening(self: &Arc<Self>, held: &Held) -> Option<Opening> {
+        if self.keeper.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut opening = self.opening.lock();
+        if let Some(live) = opening.upgrade() {
+            return Some(Opening { _held: live });
+        }
+        let live = Arc::new(());
+        *opening = Arc::downgrade(&live);
+        let pending = Arc::downgrade(&live);
+        let unit = Arc::downgrade(self);
+        let every = self.renew_every();
+        let mut wait = self.next_renewal_in(held);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(wait).await;
+                if pending.strong_count() == 0 {
+                    break;
+                }
+                let Some(unit) = unit.upgrade() else {
+                    break;
+                };
+                match unit.renew_opening().await {
+                    Some(true) => wait = std::time::Duration::ZERO,
+                    Some(false) => wait = every,
+                    None => break,
+                }
+            }
+        });
+        Some(Opening { _held: live })
+    }
+
+    /// One renewal of [`Self::renew_while_opening`]: the unit's lease, then
+    /// its members' own. Returns whether to renew again at once, or `None` to
+    /// stop, once the keeper runs or this process no longer holds the lease.
+    async fn renew_opening(&self) -> Option<bool> {
+        let mut held = self.held.lock().await;
+        if self.keeper.load(Ordering::Acquire)
+            || held.generation == 0
+            || self.units.upgrade().is_none_or(|units| units.closing())
+            || self.declined()
+        {
+            return None;
+        }
+        match self.find(&mut held, None).await {
+            Ok(Found::Holder { .. }) => match self.take_member_leases().await {
+                Ok(None) => Some(self.next_renewal_in(&held).is_zero()),
+                // Another instance writes a member under its own lease: none
+                // of the unit's writes open here, and the keeper steps the
+                // members down.
+                Ok(Some(_)) => {
+                    held.generation = 0;
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!("{error}");
+                    Some(false)
+                }
+            },
+            Ok(Found::Standby { holder }) => {
+                self.holder.lock().clone_from(&holder);
+                None
+            }
+            Err(error) => {
+                let message = match &error {
+                    CatalogError::WriterLeaseUnavailable { source, .. } => {
+                        writer_lease_unavailable_message(&self.subject(), true, source)
+                    }
+                    other => other.to_string(),
+                };
+                tracing::warn!("{message}");
+                Some(false)
+            }
+        }
     }
 
     /// The own lease of the member log at `prefix`, held beside a shared
@@ -1273,14 +1387,15 @@ impl UnitLease {
             members.retain(|member| member.strong_count() > 0);
             members.push(Arc::downgrade(domain));
         }
-        {
+        let first_renewal = {
             let held = self.held.lock().await;
             if self.complete(held.generation).await {
                 self.open_writes(held.valid_until_boot_ns);
             }
-        }
-        if !self.keeper.swap(true, Ordering::AcqRel) {
-            self.keep_while_open();
+            (!self.keeper.swap(true, Ordering::AcqRel)).then(|| self.next_renewal_in(&held))
+        };
+        if let Some(first_renewal) = first_renewal {
+            self.keep_while_open(first_renewal);
             self.close_writes_at_deadline();
         }
     }
@@ -1452,14 +1567,15 @@ impl UnitLease {
         }
     }
 
-    /// Keep the lease while any member is open: renew it, take every member
-    /// over once it lapses or is handed to this instance, step down when
-    /// another instance took it, and answer handoff requests.
-    fn keep_while_open(self: &Arc<Self>) {
+    /// Keep the lease while any member is open, renewing first after
+    /// `first_renewal`: renew it, take every member over once it lapses or is
+    /// handed to this instance, step down when another instance took it, and
+    /// answer handoff requests.
+    fn keep_while_open(self: &Arc<Self>, first_renewal: std::time::Duration) {
         let unit = Arc::downgrade(self);
         let every = self.renew_every();
         tokio::spawn(async move {
-            let mut wait = every;
+            let mut wait = first_renewal;
             loop {
                 tokio::time::sleep(wait).await;
                 let Some(unit) = unit.upgrade() else {
@@ -2838,6 +2954,287 @@ mod tests {
                 "a lease nobody renews is a previous run, not a duplicate"
             );
             let _ = holder;
+        }
+
+        /// Units of the instance `identity` whose leases last `duration`.
+        fn units_lasting(
+            store: &Arc<dyn ObjectStore>,
+            identity: &'static str,
+            duration: std::time::Duration,
+        ) -> Arc<Units> {
+            Units::new(
+                Arc::clone(store),
+                Path::from("leases"),
+                LeaseSettings {
+                    duration,
+                    identity: Some(identity),
+                    process: None,
+                },
+                WriteUnits::default(),
+                Arc::from("s3://bucket/state"),
+            )
+        }
+
+        /// Dataset `dataset`'s log, opened by `units` and not joined to its
+        /// unit.
+        async fn open_unjoined(
+            store: &Arc<dyn ObjectStore>,
+            units: &Arc<Units>,
+            identity: &'static str,
+            duration: std::time::Duration,
+            dataset: &str,
+        ) -> Arc<Domain> {
+            let config = NativeCatalogConfig {
+                access: Access::Leased(LeaseSettings {
+                    duration,
+                    identity: Some(identity),
+                    process: None,
+                }),
+                ..NativeCatalogConfig::default()
+            };
+            Arc::new(
+                Domain::open_with_config(
+                    Arc::clone(store),
+                    Path::from(dataset),
+                    config,
+                    true,
+                    None,
+                    dataset,
+                    Some(units),
+                )
+                .await
+                .expect("open the dataset log"),
+            )
+        }
+
+        async fn create_log(store: &Arc<dyn ObjectStore>, dataset: &str) {
+            object_store_occ::headlog::HeadLog::create(
+                Arc::clone(store),
+                Path::from(dataset),
+                NativeCatalogConfig::default().log,
+            )
+            .await
+            .expect("create the dataset log");
+        }
+
+        /// The version of the lease object at `path`.
+        async fn lease_version(store: &Arc<dyn ObjectStore>, path: &Path) -> Option<String> {
+            store.head(path).await.expect("read the lease").e_tag
+        }
+
+        /// A log that loads for longer than its lease lasts opens with its
+        /// writes open, and its lease never lapses meanwhile: it is renewed
+        /// while the log loads.
+        #[tokio::test]
+        async fn a_log_that_loads_for_longer_than_its_lease_opens_with_its_writes_open() {
+            const LEASE: std::time::Duration = std::time::Duration::from_millis(1500);
+            let (logs, _guard) = capture_logs();
+            let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            create_log(&memory, "a").await;
+            let slow = Arc::new(SlowLoad::new(
+                Arc::clone(&memory),
+                std::time::Duration::from_secs(2),
+            ));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&slow) as Arc<dyn ObjectStore>;
+            let units = units_lasting(&store, "w", LEASE);
+            slow.slow_next_load();
+            let started = std::time::Instant::now();
+            let domain = open_unjoined(&store, &units, "w", LEASE, "a").await;
+            assert!(
+                started.elapsed() > LEASE,
+                "precondition: the log loaded for longer than its lease lasts"
+            );
+            domain.join_unit().await;
+            assert!(
+                domain.data_writes.allows(),
+                "the writes open when the log joins its unit"
+            );
+            tokio::time::sleep(LEASE).await;
+            assert!(
+                domain.data_writes.allows() && !domain.data_writes.is_suspended(),
+                "the writes stay open"
+            );
+            let text = logs.text();
+            assert!(
+                !text.contains("could not renew its writer lease"),
+                "the lease lapsed: {text}"
+            );
+        }
+
+        /// A log dropped before it joins its unit (its catalog failed to open)
+        /// stops renewing the lease it was taken over under, so the lease
+        /// lapses and another instance can take the dataset over.
+        #[tokio::test]
+        async fn a_log_dropped_before_it_joins_stops_renewing_its_lease() {
+            const LEASE: std::time::Duration = std::time::Duration::from_millis(1500);
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            create_log(&store, "a").await;
+            let units = units_lasting(&store, "w", LEASE);
+            let domain = open_unjoined(&store, &units, "w", LEASE, "a").await;
+            let lease = domain
+                .unit
+                .as_ref()
+                .expect("a leased log has a unit")
+                .path
+                .clone();
+            drop(domain);
+            // A renewal already asleep may still land once.
+            tokio::time::sleep(LEASE / 2).await;
+            let before = lease_version(&store, &lease).await;
+            tokio::time::sleep(LEASE).await;
+            assert_eq!(
+                lease_version(&store, &lease).await,
+                before,
+                "the lease was renewed after the log was dropped"
+            );
+        }
+
+        /// A log that joins its unit with less than one renewal period of its
+        /// lease left renews it at once, rather than after a period.
+        #[tokio::test]
+        async fn a_log_that_joins_late_in_its_lease_renews_it_at_once() {
+            const LEASE: std::time::Duration = std::time::Duration::from_secs(6);
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            create_log(&store, "a").await;
+            let units = units_lasting(&store, "w", LEASE);
+            let domain = open_unjoined(&store, &units, "w", LEASE, "a").await;
+            let unit = Arc::clone(domain.unit.as_ref().expect("a leased log has a unit"));
+            // The last renewal before the join left less than a period.
+            let soon = crate::boot_clock::now_ns().expect("read the boot clock") + 500_000_000;
+            unit.held.lock().await.valid_until_boot_ns = Some(soon);
+            *unit.deadline.lock() = Some(soon);
+            let before = lease_version(&store, &unit.path).await;
+            domain.join_unit().await;
+            let renewed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while lease_version(&store, &unit.path).await == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(
+                renewed.is_ok(),
+                "the lease was not renewed within a second of the join"
+            );
+            assert!(
+                domain.data_writes.allows(),
+                "the writes stay open past the old deadline"
+            );
+        }
+
+        /// A store that, once [`Self::slow_next_load`] is called, delays the
+        /// first read of a log after the next lease write: a log that loads
+        /// slowly after its lease is taken. Leases are never delayed.
+        #[derive(Debug)]
+        struct SlowLoad {
+            inner: Arc<dyn ObjectStore>,
+            delay: std::time::Duration,
+            /// 1: waiting for a lease write; 2: the next log read waits.
+            state: std::sync::atomic::AtomicU8,
+        }
+
+        impl SlowLoad {
+            fn new(inner: Arc<dyn ObjectStore>, delay: std::time::Duration) -> Self {
+                Self {
+                    inner,
+                    delay,
+                    state: std::sync::atomic::AtomicU8::new(0),
+                }
+            }
+
+            fn slow_next_load(&self) {
+                self.state.store(1, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            fn is_lease(location: &Path) -> bool {
+                location.parts().any(|part| part.as_ref() == "leases")
+            }
+        }
+
+        impl std::fmt::Display for SlowLoad {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("SlowLoad")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for SlowLoad {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                let put = self.inner.put_opts(location, payload, opts).await;
+                if Self::is_lease(location) && put.is_ok() {
+                    let _ = self.state.compare_exchange(
+                        1,
+                        2,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+                put
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if !Self::is_lease(location)
+                    && self
+                        .state
+                        .compare_exchange(
+                            2,
+                            0,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                {
+                    tokio::time::sleep(self.delay).await;
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
         }
     }
 

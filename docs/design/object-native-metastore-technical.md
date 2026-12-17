@@ -403,7 +403,10 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   twelfth of the lease duration early to cover clock-rate differences
   (direction document, decision G1). Past the gate, writes are refused with
   an error naming the writer. The runtime is told this instance stopped
-  writing only if no renewal lands within one more lease duration.
+  writing only if no renewal lands within one more lease duration. The holder
+  renews from the moment it takes the lease, while its logs still load, so a
+  load that outlasts the lease does not lapse it; a renewal that leaves less
+  than a renewal period renews again at once.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
