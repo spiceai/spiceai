@@ -270,6 +270,13 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     format!("ts < TIMESTAMPTZ '{bound}' AT TIME ZONE '{TIME_ZONE}'"),
                     format!("ts < TIMESTAMPTZ '{naive_bound}+09:00'"),
                 ),
+                // Bare text is a wall-clock time in the zone, and `PostgreSQL` would take it for
+                // a `timestamptz`.
+                (
+                    "ev_fed",
+                    format!("ts < '{naive_bound}' AT TIME ZONE '{TIME_ZONE}'"),
+                    format!("ts < TIMESTAMPTZ '{naive_bound}+09:00'"),
+                ),
                 // A column cast to another zone, against a column that is an instant.
                 (
                     "ev_fed",
