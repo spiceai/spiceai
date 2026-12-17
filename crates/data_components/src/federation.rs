@@ -2832,6 +2832,64 @@ mod tests {
         }
     }
 
+    /// An engine that flattens a derived table draws a volatile output again for each
+    /// reference to it, unless a row limit inside the parentheses keeps the table
+    /// whole. Writing that limit on the enclosing query instead returned rows whose
+    /// two references to one `uuid()` differed on `MySQL` 8.4, and ordered rows by
+    /// values the `SELECT` list never showed.
+    ///
+    /// On those dialects the limit has to stay beside the volatile call. A plan the
+    /// unparser refuses instead fails the query, which is still not a wrong row.
+    #[test]
+    fn a_limited_volatile_output_is_not_read_outside_its_limit() {
+        let volatile =
+            Expr::ScalarFunction(ScalarFunction::new_udf(volatile_udf("random"), vec![]));
+        let limited_over = |key: Expr| {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![col("t.a"), volatile.clone().alias("r")])
+                .expect("inner projection")
+                .sort(vec![key.sort(true, false)])
+                .expect("sort")
+                .limit(0, Some(3))
+                .expect("limit")
+                .project(vec![col("r").alias("s"), col("r").alias("u")])
+                .expect("outer projection")
+                .build()
+                .expect("build")
+        };
+        let mut checked = 0;
+        for (key_kind, plan) in [
+            ("column key", limited_over(col("t.a"))),
+            ("volatile key", limited_over(col("r") + lit(1))),
+        ] {
+            for (dialect_name, dialect) in federation_dialects() {
+                if dialect.derived_table_evaluates_volatile_outputs_once() {
+                    continue;
+                }
+                checked += 1;
+                let sql = match Unparser::new(dialect.as_ref()).plan_to_sql(&plan) {
+                    Ok(statement) => statement.to_string(),
+                    Err(error) => {
+                        assert!(
+                            error.to_string().contains("cannot be repeated"),
+                            "{dialect_name}/{key_kind}: refused for another reason: {error}"
+                        );
+                        continue;
+                    }
+                };
+                assert!(
+                    sql.match_indices(" LIMIT 3")
+                        .any(|(at, _)| paren_depth_at(&sql, at) >= 1),
+                    "{dialect_name}/{key_kind}: no row limit is inside the derived table that \
+                     computes the volatile output, so this engine draws it once per reference: \
+                     {sql}"
+                );
+            }
+        }
+        assert!(checked >= 4, "no flattening dialect was checked: {checked}");
+    }
+
     /// The identifier a `DISTINCT ON` groups by, taken from the emitted
     /// `DISTINCT ON (<key>)` rather than from the plan, so a guard reads the key the
     /// remote engine will resolve rather than the one the plan meant.
