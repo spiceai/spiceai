@@ -53,20 +53,34 @@ defaults:
   query-timeout: 60s
 
 steps:
-  # `sql <file>` runs a Spark SQL file against the store; the first run
-  # downloads the Delta Lake and S3A jars.
+  # Every instance runs its steps at the same time in this one Spark
+  # container, so each keeps its files in its own directory, named by its
+  # bucket. Concurrent Ivy downloads into one cache fail, so the Delta Lake
+  # and S3A jars are downloaded once, under a lock, and every Spark run then
+  # loads them with --jars.
+  # `sql <file>` runs a Spark SQL file against the store.
   - source-exec:
       spark: |
-        cat > /tmp/sql <<'SH'
+        mkdir -p /tmp/${sources.store.bucket}
+        (
+          flock 9
+          [ -f /tmp/ivy/resolved ] && exit 0
+          /opt/spark/bin/spark-sql \
+            --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4 \
+            --conf spark.jars.ivy=/tmp/ivy \
+            --conf spark.sql.warehouse.dir=/tmp/${sources.store.bucket}/warehouse \
+            --conf spark.driver.extraJavaOptions=-Dderby.system.home=/tmp/${sources.store.bucket}/derby \
+            -e 'SELECT 1' > /dev/null && touch /tmp/ivy/resolved
+        ) 9>/tmp/ivy.lock || exit 1
+        cat > /tmp/${sources.store.bucket}/sql <<'SH'
         #!/bin/sh
         exec /opt/spark/bin/spark-sql -S \
-          --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4 \
-          --conf spark.jars.ivy=/tmp/ivy \
+          --jars "$(ls /tmp/ivy/jars/*.jar | paste -sd, -)" \
           --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \
           --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \
           --conf spark.sql.session.timeZone=UTC \
-          --conf spark.sql.warehouse.dir=/tmp/warehouse \
-          --conf spark.driver.extraJavaOptions=-Dderby.system.home=/tmp/derby \
+          --conf spark.sql.warehouse.dir=/tmp/${sources.store.bucket}/warehouse \
+          --conf spark.driver.extraJavaOptions=-Dderby.system.home=/tmp/${sources.store.bucket}/derby \
           --conf spark.hadoop.fs.s3a.endpoint=$(echo '${sources.store.endpoint}' | sed 's/127.0.0.1/${sources.spark.host_from_container}/') \
           --conf spark.hadoop.fs.s3a.path.style.access=true \
           --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false \
@@ -76,12 +90,12 @@ steps:
           --conf spark.hadoop.parquet.block.size=1024 \
           --conf spark.sql.parquet.int96RebaseModeInWrite=CORRECTED \
           --conf spark.sql.parquet.datetimeRebaseModeInWrite=CORRECTED \
-          -f "$1" 2>/tmp/spark-err.log
+          -f "$1" 2>/tmp/${sources.store.bucket}/spark-err.log
         SH
-        chmod +x /tmp/sql
+        chmod +x /tmp/${sources.store.bucket}/sql
   - source-exec:
       spark: |
-        cat > /tmp/create.sql <<'SQL'
+        cat > /tmp/${sources.store.bucket}/create.sql <<'SQL'
         -- Deletion vectors over one file of several row groups (at least 100
         -- rows each): single rows, then a run that covers whole row groups.
         CREATE TABLE delta.`s3a://${sources.store.bucket}/dv` (id BIGINT, v STRING) USING delta
@@ -114,21 +128,20 @@ steps:
           TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5');
         INSERT INTO delta.`s3a://${sources.store.bucket}/evolve_cm` VALUES (1, 'old-a'), (2, 'old-b');
         SQL
-        /tmp/sql /tmp/create.sql || { tail -50 /tmp/spark-err.log; exit 1; }
+        /tmp/${sources.store.bucket}/sql /tmp/${sources.store.bucket}/create.sql || { tail -50 /tmp/${sources.store.bucket}/spark-err.log >&2; exit 1; }
 
   # Spark's own answers, which Spice must match.
   - source-query:
       spark: |
-        cat > /tmp/read.sql <<'SQL'
+        cat > /tmp/${sources.store.bucket}/read.sql <<'SQL'
         SELECT count(*), sum(id) FROM delta.`s3a://${sources.store.bucket}/dv`;
         SELECT id, CAST(ts AS STRING) FROM delta.`s3a://${sources.store.bucket}/ts96` ORDER BY id;
         SELECT id FROM delta.`s3a://${sources.store.bucket}/cm` WHERE p = 1 AND v > 10 ORDER BY id;
         SELECT id FROM delta.`s3a://${sources.store.bucket}/cm` WHERE p = 3 OR v = 5 ORDER BY id;
         SELECT id, s FROM delta.`s3a://${sources.store.bucket}/clone` ORDER BY id;
         SQL
-        # Ivy prints its settings line to standard output.
-        /tmp/sql /tmp/read.sql > /tmp/read.out || { tail -50 /tmp/spark-err.log; exit 1; }
-        grep -v '^:: loading settings' /tmp/read.out
+        /tmp/${sources.store.bucket}/sql /tmp/${sources.store.bucket}/read.sql > /tmp/${sources.store.bucket}/read.out || { tail -50 /tmp/${sources.store.bucket}/spark-err.log >&2; exit 1; }
+        cat /tmp/${sources.store.bucket}/read.out
     expect:
       rows:
         - ["697\t363544"]
@@ -181,14 +194,14 @@ steps:
   # column of a column-mapped table (a new physical name, no old values).
   - source-exec:
       spark: |
-        cat > /tmp/evolve.sql <<'SQL'
+        cat > /tmp/${sources.store.bucket}/evolve.sql <<'SQL'
         ALTER TABLE delta.`s3a://${sources.store.bucket}/evolve` ALTER COLUMN c DROP NOT NULL;
         INSERT INTO delta.`s3a://${sources.store.bucket}/evolve` VALUES (3, NULL);
         ALTER TABLE delta.`s3a://${sources.store.bucket}/evolve_cm` DROP COLUMN s;
         ALTER TABLE delta.`s3a://${sources.store.bucket}/evolve_cm` ADD COLUMN s STRING;
         INSERT INTO delta.`s3a://${sources.store.bucket}/evolve_cm` VALUES (3, 'new-c');
         SQL
-        /tmp/sql /tmp/evolve.sql || { tail -50 /tmp/spark-err.log; exit 1; }
+        /tmp/${sources.store.bucket}/sql /tmp/${sources.store.bucket}/evolve.sql || { tail -50 /tmp/${sources.store.bucket}/spark-err.log >&2; exit 1; }
   - query: SELECT id, c FROM evolve ORDER BY id
     expect-error: "changed column 'c' after Spice loaded it"
   - query: SELECT count(*) AS n FROM evolve WHERE c IS NOT NULL
