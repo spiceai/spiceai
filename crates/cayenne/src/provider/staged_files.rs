@@ -623,6 +623,12 @@ impl Default for StagedCommitQueue {
     }
 }
 
+/// How long a round with a batch that carries its rows gives the write lock
+/// up, in all, for inline writes before it that may need the lock to publish
+/// ([`CayenneTableProvider::commit_staged_files`]). Past it the round commits
+/// without those batches.
+const EARLIER_WRITES_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The most batches' rows a table keeps for its own commits
 /// ([`OwnStagedRows`]).
 const OWN_ROWS_MAX: usize = 16;
@@ -911,6 +917,14 @@ impl StagedCommitQueue {
 
     fn push(&self, batch: QueuedBatch) {
         self.waiting.lock().push(batch);
+    }
+
+    /// Whether a batch that carries its rows waits.
+    fn holds_rows(&self) -> bool {
+        self.waiting
+            .lock()
+            .iter()
+            .any(|batch| batch.inline.is_some())
     }
 
     fn take(&self) -> Vec<QueuedBatch> {
@@ -2029,7 +2043,25 @@ impl CayenneTableProvider {
             let write_lock = self.write_lock_arc();
             tokio::spawn(async move {
                 let waited = Instant::now();
-                let _write_guard = write_lock.lock_owned().await;
+                let mut write_guard = Arc::clone(&write_lock).lock_owned().await;
+                // A round with a batch that carries its rows publishes after
+                // the inline writes that drew their sequences before it. One
+                // of a scope that has not sealed publishes only after the
+                // scope has written the table again, under this lock, so the
+                // round does not wait for it here: it gives the lock up until
+                // that scope has published or sealed, then takes it again.
+                while table.staged_commits.holds_rows()
+                    && waited.elapsed() < EARLIER_WRITES_WAIT
+                    && !table.sealed_inline_writes_published().await
+                {
+                    drop(write_guard);
+                    table
+                        .wait_for_unsealed_inline_writes(
+                            EARLIER_WRITES_WAIT.saturating_sub(waited.elapsed()),
+                        )
+                        .await;
+                    write_guard = Arc::clone(&write_lock).lock_owned().await;
+                }
                 let round = table.staged_commits.take();
                 if !round.is_empty() {
                     // The wait of the task that carries the round: how long
@@ -2041,6 +2073,7 @@ impl CayenneTableProvider {
                     );
                     table.commit_staged_round(round).await;
                 }
+                drop(write_guard);
             });
         }
         answer.await.map_err(|_| {
@@ -2613,9 +2646,18 @@ impl CayenneTableProvider {
     ///
     /// A round with a batch that carries its rows publishes inline entries,
     /// so it takes its turn among the table's inline writes
-    /// ([`CayenneTableProvider::inline_publish_turn`]) first: an inline write
-    /// that drew a lower sequence and has not published yet publishes before
-    /// the round records anything. The round takes the visibility lock and
+    /// ([`CayenneTableProvider::inline_publish_turn_under_write_lock`])
+    /// first: an inline write that drew a lower sequence and has not
+    /// published yet publishes before the round records anything. The round
+    /// waits here, under the write lock, only for writes that publish
+    /// without that lock. When one that may still need it has not published
+    /// (its scope writes the table again before its record commits), the
+    /// round takes no turn and records none of its batches that carry rows:
+    /// each is answered as not committed, to be sent again, and stops its
+    /// slice in the record. A round that is not under its caller's hold of
+    /// the lock gives the lock up for such a write before it starts
+    /// ([`Self::commit_staged_files`]), so it comes to this only past
+    /// [`EARLIER_WRITES_WAIT`]. The round takes the visibility lock and
     /// the listing fence only after that wait, as that write's publish takes
     /// both, and publishes its own entries under them without taking them
     /// again ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
@@ -2630,18 +2672,25 @@ impl CayenneTableProvider {
         let record_started = Instant::now();
         let key = self.staged_batches_key();
         // Held until the round's inline entries are published, or it ends
-        // without any.
-        let _turn = if accepted.iter().any(|(_, batch)| batch.inline.is_some()) {
-            Some(self.inline_publish_turn().await)
+        // without any. Without a turn, the round records no batch that
+        // carries its rows.
+        let carries_rows = accepted.iter().any(|(_, batch)| batch.inline.is_some());
+        let turn = if carries_rows {
+            self.inline_publish_turn_under_write_lock().await
         } else {
             None
         };
+        let rows_wait = carries_rows && turn.is_none();
+        let _turn = turn;
         let visibility = self.visibility_lock_arc().lock_owned().await;
         let fence = self.lock_listing_fence_write_owned().await;
         // Drawn before anything is recorded, and outside the deferred scope:
         // a block reserved for the round commits now if it must, so no
         // sequence is handed out that the log has not reserved.
-        let with_rows = accepted.iter().filter(|(_, batch)| batch.rows > 0).count();
+        let with_rows = accepted
+            .iter()
+            .filter(|(_, batch)| batch.rows > 0 && !(rows_wait && batch.inline.is_some()))
+            .count();
         let mut next_sequence = if with_rows == 0 {
             0
         } else {
@@ -2711,6 +2760,13 @@ impl CayenneTableProvider {
                                 .map_err(|source| Error::Catalog { source }),
                             Err(error) => Err(error),
                         }
+                    } else if rows_wait && batch.inline.is_some() {
+                        Err(catalog_error(&format!(
+                            "batch {} of staged slice '{}' to dataset '{}' was not committed: a write to the dataset made before it has not been published yet, and the batch's rows are published after that write's. Send the batch again",
+                            batch.id.number,
+                            batch.id.slice,
+                            self.table_name()
+                        )))
                     } else if let Some(rows) = batch.inline.as_mut() {
                         let sequence = next_sequence;
                         next_sequence += 1;

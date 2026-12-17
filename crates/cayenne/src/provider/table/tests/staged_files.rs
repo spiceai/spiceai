@@ -6679,6 +6679,183 @@ async fn a_rows_batch_publishes_after_the_inline_writes_before_it() {
     );
 }
 
+/// A round with a batch that carries its rows does not hold the write lock
+/// while it waits for an inline write before it whose scope writes the table
+/// again: the scope's first write is committed with its record, so it stays
+/// unpublished until the scope's owner commits, and its second write takes
+/// the write lock meanwhile. The batch commits once the scope's writes are
+/// published, above both, and every row reads back once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_gives_the_write_lock_up_for_an_earlier_write_that_needs_it() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_yield",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    let a1 = rows_batch(provider, &[10], "a", 1, Some(STAGED_AT)).await;
+    let a1_entry = entry_id(&a1);
+    let a1 = a1.encode();
+
+    // The first write of a scope whose owner commits its writes in one
+    // record: buffered, and unpublished until then. The scope has not
+    // sealed: it writes the table again below.
+    let ((), after_commit) = crate::catalog::with_same_record_commits(insert_batch(
+        provider,
+        id_value_batch(schema(), &[1], &[10]),
+    ))
+    .await;
+    assert!(
+        provider.has_held_publishes(),
+        "precondition: the scope's first write waits for its record to be published"
+    );
+
+    let mut commit = {
+        let table = provider.clone_for_write();
+        let bytes = a1.clone();
+        tokio::spawn(async move { commit_encoded(&table, &bytes).await })
+    };
+    // Time for a round that did not wait to commit and answer.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut commit).await;
+    assert!(
+        early.is_err(),
+        "the batch is not committed ahead of the scope's unpublished write, got: {early:?}"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        Vec::<(String, i64)>::new(),
+        "the round records nothing while it waits"
+    );
+
+    let ((), second) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        after_commit.continue_scope(insert_batch(
+            provider,
+            id_value_batch(schema(), &[2], &[20]),
+        )),
+    )
+    .await
+    .expect(
+        "the scope's second write takes the write lock while the batch's round waits for the scope",
+    );
+    after_commit.extend(second);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut commit).await;
+    assert!(
+        early.is_err(),
+        "the batch still waits for the scope's record, got: {early:?}"
+    );
+
+    after_commit
+        .commit_pending_for(provider.catalog().as_ref(), provider.table_id())
+        .await
+        .expect("commit the scope's record");
+    after_commit.run().await;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(30), commit)
+            .await
+            .expect("the batch commits once the scope's writes are published")
+            .expect("the commit's task")
+            .expect("commit a1"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    let expected = rows_of([1, 2, 10]);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, name).await, expected);
+    let entries = inline_entries(provider).await;
+    let batch_sequence = entries[&a1_entry].1;
+    let earlier: Vec<i64> = entries
+        .iter()
+        .filter(|(id, _)| **id != a1_entry)
+        .map(|(_, (_, sequence))| *sequence)
+        .collect();
+    assert!(
+        earlier.len() == 2 && earlier.iter().all(|sequence| *sequence < batch_sequence),
+        "the batch's entry is above both of the scope's: {earlier:?} < {batch_sequence}"
+    );
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
+/// A caller that holds the table's write lock with an inline write of its
+/// own not yet published, and commits a batch that carries its rows under
+/// that hold, is answered: the batch is not committed, as its rows would be
+/// published ahead of that write's, and nothing of it is recorded. Sent
+/// again once the caller's write is published, it commits, and every row
+/// reads back once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_under_its_callers_write_lock_does_not_wait_for_the_callers_own_write() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_held",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    let a1 = rows_batch(provider, &[10], "a", 1, Some(STAGED_AT))
+        .await
+        .encode();
+
+    let held = Arc::new(provider.write_lock_arc().lock_owned().await);
+    let (answer, after_commit) = crate::provider::write_lock_held::scope(
+        Arc::clone(&held),
+        crate::catalog::with_same_record_commits(async {
+            insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+            assert!(
+                provider.has_held_publishes(),
+                "precondition: the caller's write waits for its record to be published"
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                commit_encoded(provider, &a1),
+            )
+            .await
+        }),
+    )
+    .await;
+    let error = answer
+        .expect("the batch is answered while its caller holds the write lock with a write of its own unpublished")
+        .expect_err("the batch is not committed ahead of the caller's write");
+    assert!(
+        matches!(&error, Error::Catalog { .. })
+            && error
+                .to_string()
+                .contains("a write to the dataset made before it has not been published yet"),
+        "not committed, to be sent again, got: {error}"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        Vec::<(String, i64)>::new(),
+        "nothing of the batch is recorded"
+    );
+    drop(held);
+
+    after_commit
+        .commit_pending_for(provider.catalog().as_ref(), provider.table_id())
+        .await
+        .expect("commit the caller's record");
+    after_commit.run().await;
+    assert_eq!(
+        commit_encoded(provider, &a1).await.expect("send a1 again"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    let expected = rows_of([1, 10]);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, name).await, expected);
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
 /// Committing a batch that carries its rows checks the inline tier's flush
 /// limits as an inline append does: once the rows committed pass a limit,
 /// the tier is written to a data file, the entries are gone, and every row

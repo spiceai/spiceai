@@ -45842,18 +45842,59 @@ impl CayenneTableProvider {
     }
 
     /// Take the caller's turn in the order the table's inline writes publish
-    /// in, and wait until every write that took its turn earlier has
-    /// published or been abandoned: an inline entry is published only once
-    /// every entry of a lower sequence is, which the readers' inline cache
-    /// relies on. The turn ends when the returned value is dropped.
+    /// in, once every write that took its turn earlier has published or been
+    /// abandoned: an inline entry is published only once every entry of a
+    /// lower sequence is, which the readers' inline cache relies on. The turn
+    /// ends when the returned value is dropped.
     ///
-    /// Call it under the write lock, as the entries' sequences are drawn, and
-    /// before taking the visibility lock or the listing fence: an earlier
-    /// write's publish takes both.
-    pub(crate) async fn inline_publish_turn(&self) -> InlinePublishTurn {
+    /// For a caller that holds the write lock, as the entries' sequences are
+    /// drawn under it, so it waits only for writes that publish without that
+    /// lock ([`Self::sealed_inline_writes_published`]). `None` when an
+    /// earlier write that has not published may still need the write lock: a
+    /// scope that has not sealed writes the table again before its record
+    /// commits, and waiting for it here would wait for ever. No turn is
+    /// taken then.
+    ///
+    /// Call it before taking the visibility lock or the listing fence: an
+    /// earlier write's publish takes both.
+    pub(crate) async fn inline_publish_turn_under_write_lock(&self) -> Option<InlinePublishTurn> {
+        if !self.sealed_inline_writes_published().await {
+            return None;
+        }
+        // Every earlier turn left is one its holder is about to end: its
+        // write has published, or runs under the write lock this caller
+        // holds. Bounded all the same, and a turn dropped unused ends.
         let turn = PublishTurn::take(&self.publish_order);
-        turn.wait().await;
-        InlinePublishTurn { _turn: turn }
+        tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, turn.wait())
+            .await
+            .ok()
+            .map(|()| InlinePublishTurn { _turn: turn })
+    }
+
+    /// Under the write lock, wait while every inline write that has not
+    /// published is one of a sealed scope ([`Self::seal_unpublished`]), which
+    /// publishes once its record commits and takes no lock of the table for
+    /// that; whether none is left. No scope adds a write while the lock is
+    /// held. `false` at once when a scope that has not sealed holds one, and
+    /// after [`STAGED_WRITE_DRAIN_TIMEOUT`] when the sealed ones have not
+    /// published.
+    pub(crate) async fn sealed_inline_writes_published(&self) -> bool {
+        let mut scopes = self.held_publishes.subscribe();
+        tokio::time::timeout(
+            STAGED_WRITE_DRAIN_TIMEOUT,
+            scopes.wait_for(|scopes| scopes.publishes == 0 || !scopes.publishers_sealed()),
+        )
+        .await
+        .is_ok_and(|scopes| scopes.is_ok_and(|scopes| scopes.publishes == 0))
+    }
+
+    /// Without the write lock, wait for at most `limit` until no scope that
+    /// has not sealed holds an inline write that has not published: each
+    /// has published, or sealed.
+    pub(crate) async fn wait_for_unsealed_inline_writes(&self, limit: Duration) {
+        let mut scopes = self.held_publishes.subscribe();
+        let _ = tokio::time::timeout(limit, scopes.wait_for(UnpublishedScopes::publishers_sealed))
+            .await;
     }
 
     /// Whether the inline cache could take a pure append's entry at its
@@ -45909,7 +45950,7 @@ impl CayenneTableProvider {
     /// marked them stale.
     ///
     /// For a caller that holds the visibility lock and the listing fence, and
-    /// this write's turn ([`Self::inline_publish_turn`]): the scan-state lock
+    /// this write's turn ([`Self::inline_publish_turn_under_write_lock`]): the scan-state lock
     /// is the only one taken here.
     pub(crate) async fn publish_inline_appends_under_held_fence(
         &self,
@@ -60873,6 +60914,15 @@ impl UnpublishedScopes {
             .all(|scope| self.sealed.contains(scope))
     }
 
+    /// Whether every scope with an inline write not yet published writes no
+    /// more.
+    fn publishers_sealed(&self) -> bool {
+        self.by_scope
+            .iter()
+            .filter(|(_, own)| own.publishes > 0)
+            .all(|(scope, _)| self.sealed.contains(scope))
+    }
+
     /// Whether `scope` has a change not yet published.
     fn holds(&self, scope: u64) -> bool {
         self.by_scope.contains_key(&scope)
@@ -60945,7 +60995,8 @@ impl RecordedInlineAppend {
 pub(crate) struct PublishedInlineAppends(Option<PendingMaintainedAggregateInsert>);
 
 /// A write's turn to publish its inline entries, once every earlier turn has
-/// ended ([`CayenneTableProvider::inline_publish_turn`]); ends when dropped.
+/// ended ([`CayenneTableProvider::inline_publish_turn_under_write_lock`]); ends
+/// when dropped.
 pub(crate) struct InlinePublishTurn {
     _turn: PublishTurn,
 }
