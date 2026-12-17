@@ -1895,7 +1895,7 @@ jobs:
           echo "      max_size: 128MiB" >> spicepod.yaml
           echo "      item_ttl: 60s" >> spicepod.yaml
           echo "datasets:" >> spicepod.yaml
-          echo "  - from: s3://spiceai-demo-datasets/tpch/customer/" >> spicepod.yaml
+          echo "  - from: s3://spice-datasets-gjezag77s0hu/tpch/customer/" >> spicepod.yaml
           echo "    name: customer" >> spicepod.yaml
           echo "    params:" >> spicepod.yaml
           echo "      file_format: parquet" >> spicepod.yaml

@@ -1193,7 +1193,7 @@ mod tests {
 
     #[tokio::test]
     async fn s3_store_wraps_errors_for_redaction() {
-        let url = Url::parse("s3://spiceai-demo-datasets/tpch/nation/").expect("valid URL");
+        let url = Url::parse("s3://spice-datasets-gjezag77s0hu/tpch/nation/").expect("valid URL");
         let store = SpiceObjectStoreRegistry::new(Handle::current())
             .get_store(&url)
             .expect("the registry builds an S3 store");

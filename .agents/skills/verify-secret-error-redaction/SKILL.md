@@ -41,7 +41,7 @@ METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19190}"
 
 The seeded spicepod has one dataset:
 
-- `from: s3://spiceai-demo-datasets/tpch/nation/`
+- `from: s3://spice-datasets-gjezag77s0hu/tpch/nation/`
 - `params.file_format: parquet`
 - `params.s3_auth: key`
 - `params.s3_key: ${secrets:MIN_S3_KEY}`

@@ -38,7 +38,7 @@ use crate::{
 
 fn make_s3_tpch_dataset(name: &str) -> Dataset {
     let mut test_dataset = Dataset::new(
-        format!("s3://spiceai-demo-datasets/tpch/{name}/"),
+        format!("s3://spice-datasets-gjezag77s0hu/tpch/{name}/"),
         name.to_string(),
     );
     test_dataset.params = Some(Params::from_string_map(
