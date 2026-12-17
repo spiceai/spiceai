@@ -462,6 +462,128 @@ async fn pk_less_subset_rewrite_lost_to_a_delete_leaves_unsettled_files_out_of_t
     );
 }
 
+/// A pick leaves out the file a delete has just named, as it does one a change of
+/// its delete was just seen in: retention deletes from the same file at its next run.
+/// After a restart every delete is new to the picks, so each waits out the settle
+/// time again.
+#[tokio::test]
+async fn pk_less_subset_pick_leaves_out_the_file_a_delete_just_named() {
+    const NAME: &str = "pk_less_subset_new_delete";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    settle_position_deletes_after(&provider, Duration::from_secs(3_600));
+    delete_ids(&provider, &ctx, 60, 70).await;
+    let listed = list_current(&provider).await;
+    let candidate = provider.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert_eq!(
+        candidate.paths.len(),
+        3,
+        "the pick leaves out the file the delete named: {:?}",
+        candidate.paths
+    );
+    assert!(rewrite_subset(&provider, &candidate, &listed).await);
+    let rows = live_ids(&[0..60, 70..200]);
+    assert_eq!(
+        (
+            scan_sorted_ids(&provider).await,
+            position_vectors(&provider)
+        ),
+        (rows.clone(), 1),
+        "the carried file keeps its delete"
+    );
+
+    for first in [200, 250] {
+        insert_batch(&provider, id_value_rows(&id_value_schema(), first, 50)).await;
+    }
+    let reopened = reopen(&provider, NAME).await;
+    settle_position_deletes_after(&reopened, Duration::from_secs(3_600));
+    let listed = list_current(&reopened).await;
+    let candidate = reopened.with_position_deleted_files(whole_set(&listed.files), &listed.files);
+    assert_eq!(
+        candidate.paths.len(),
+        listed.files.len() - 1,
+        "after a restart too: {:?}",
+        candidate.paths
+    );
+}
+
+/// A delete row of a file the snapshot does not hold, such as a cold-tier file or one
+/// retention unlinked, is neither merged nor carried: the subset commit leaves it as it
+/// is, and pass after pass commits.
+#[tokio::test]
+async fn pk_less_subset_rewrite_keeps_a_delete_of_a_file_the_snapshot_lacks() {
+    const NAME: &str = "pk_less_subset_foreign_delete";
+    let schema = id_value_schema();
+    let (provider, _temp_dir, _ctx) = four_files_and_a_delete(NAME).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed");
+    let [delete] = recorded.as_slice() else {
+        panic!("fixture: one delete recorded: {recorded:?}");
+    };
+    let deleted_file = file_name_of(
+        delete
+            .source_data_file_path
+            .as_deref()
+            .expect("fixture: a position delete names its file"),
+    )
+    .to_string();
+    assert!(
+        !delete.path_is_relative,
+        "fixture: the vector file's path is absolute: {delete:?}"
+    );
+    let copy = format!("{}.foreign.arrow", delete.path);
+    std::fs::copy(&delete.path, &copy).expect("copy the vector file");
+    provider
+        .catalog
+        .add_delete_file(crate::metadata::DeleteFile {
+            delete_file_id: uuid::Uuid::now_v7().to_string(),
+            source_data_file_path: Some("not-a-current-file.vortex".to_string()),
+            path: copy,
+            ..delete.clone()
+        })
+        .await
+        .expect("record a delete of a file the snapshot lacks");
+    let foreign_kept = || async {
+        provider
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("delete files listed")
+            .iter()
+            .any(|row| row.source_data_file_path.as_deref() == Some("not-a-current-file.vortex"))
+    };
+
+    let mut next_id = 200;
+    for pass in 0..2 {
+        if pass > 0 {
+            for _ in 0..2 {
+                insert_batch(&provider, id_value_rows(&schema, next_id, 50)).await;
+                next_id += 50;
+            }
+        }
+        let listed = list_current(&provider).await;
+        let others: Vec<(String, u64)> = listed
+            .files
+            .iter()
+            .filter(|(path, _)| file_name_of(path) != deleted_file)
+            .cloned()
+            .collect();
+        let candidate = whole_set(&others);
+        assert!(provider.can_subset_rewrite_current_small_files(&candidate, &listed.files));
+        assert!(
+            rewrite_subset(&provider, &candidate, &listed).await,
+            "pass {pass} commits, carrying the file its delete names"
+        );
+        assert!(foreign_kept().await, "pass {pass} keeps the other row");
+    }
+    let rows: Vec<i64> = (10..next_id).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
 /// Runs `change` inside a pass, where the pass waits for it, and fails the test if it
 /// does not finish: a pass holding the write lock there would deadlock it.
 async fn within_the_pass(change: impl std::future::Future<Output = ()>) {

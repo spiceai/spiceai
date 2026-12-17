@@ -1319,16 +1319,14 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
-test_on_data_store!(subset_rewrite_retires_position_deletes);
+test_on_data_store!(subset_rewrite_carries_new_position_deletes);
 /// A table with no primary key that holds position deletes compacts small files
-/// with the subset rewrite: the pass also reads every file a deletion vector
-/// names, so its files drop the deleted rows, and its commit retires every
-/// vector. The deleted rows stay gone, from the table and from its files, and
-/// after a reopen.
-///
-/// The deletes land in one large write, whose files are too big for the small-file
-/// picker, so only the deletes bring them into the pass.
-async fn subset_rewrite_retires_position_deletes(
+/// with the subset rewrite. The deletes land in one large write, whose files are
+/// too big for the small-file picker, and are new, so the pass leaves those files
+/// out until their deletes settle (time-based retention deletes from the same files
+/// at its next run) and carries them with their deletes. The deleted rows stay gone,
+/// also after a reopen.
+async fn subset_rewrite_carries_new_position_deletes(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const NAME: &str = "subset_position_deletes";
@@ -1350,12 +1348,9 @@ async fn subset_rewrite_retires_position_deletes(
         .delete_from(&ctx.state(), vec![(col("id") % lit(7_i64)).eq(lit(0_i64))])
         .await?;
     datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
+    let recorded = delete_file_ids(&fixture, &table_id).await?;
     assert!(
-        !fixture
-            .catalog
-            .get_table_delete_files(&table_id)
-            .await?
-            .is_empty(),
+        !recorded.is_empty(),
         "the delete records position deletion vectors"
     );
 
@@ -1380,26 +1375,16 @@ async fn subset_rewrite_retires_position_deletes(
         cayenne::LastSmallFileCompactPath::Subset,
         "a table holding position deletes compacts small files without the full rewrite"
     );
-    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
-    assert!(
-        left.is_empty(),
-        "the commit retires every deletion vector: {left:?}"
+    assert_eq!(
+        delete_file_ids(&fixture, &table_id).await?,
+        recorded,
+        "the commit keeps the new deletes, carried with their files"
     );
 
-    let expected: Vec<i64> = (0..seed_rows + batch_rows * batches)
+    let expected_rows = (0..seed_rows + batch_rows * batches)
         .filter(|id| id % 7 != 0 || *id >= seed_rows)
-        .collect();
-    let mut stored: Vec<i64> = current_snapshot_file_ids(&fixture, &table)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
-    stored.sort_unstable();
-    assert_eq!(
-        stored, expected,
-        "the files hold every kept row once and no deleted row"
-    );
-    let expected_rows = i64::try_from(expected.len()).expect("fits");
+        .count();
+    let expected_rows = i64::try_from(expected_rows).expect("fits");
     assert_eq!(count_rows(&ctx, NAME).await, expected_rows);
 
     drop(table);
@@ -1423,6 +1408,22 @@ async fn subset_rewrite_retires_position_deletes(
         "no deleted row comes back after a reopen"
     );
     Ok(())
+}
+
+/// The ids of the delete-file rows the catalog holds for `table_id`, sorted.
+async fn delete_file_ids(
+    fixture: &common::TestFixture,
+    table_id: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut ids: Vec<String> = fixture
+        .catalog
+        .get_table_delete_files(table_id)
+        .await?
+        .into_iter()
+        .map(|row| row.delete_file_id)
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 /// The `id` column of each data file in `table`'s current snapshot, in the order

@@ -217,14 +217,15 @@ const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// ([`CayenneTableProvider::with_position_deleted_files`]). A delete that lands on a
 /// picked file during the pass's encode aborts the pass, and time-based retention
 /// deletes from the same oldest files run after run, so a file a delete just named is
-/// the likeliest to be named again during the next encode. Longer than the usual
-/// retention check interval.
+/// the likeliest to be named again during the next encode. Retention checking every
+/// few minutes or more often keeps its files out of the picks; a file it stops
+/// naming is merged, and its deletes retired, once this time has passed.
 const POSITION_DELETE_SETTLE_TIME: Duration = Duration::from_secs(300);
 
 /// Each position deletion vector's length, by the name of the file it names, and
 /// when it last changed as far as the small-file picks know
 /// ([`CayenneTableProvider::with_position_deleted_files`]).
-type PositionDeleteChanges = HashMap<String, (u64, Option<Instant>)>;
+type PositionDeleteChanges = HashMap<String, (u64, Instant)>;
 
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
@@ -8828,6 +8829,39 @@ fn picked_position_delete_lengths<'a>(
         .collect()
 }
 
+/// `candidate` with the files of `files` whose position deletion vector has settled
+/// (`vectors` names the file and `unsettled` does not) added, smallest first: the
+/// smallest always, so each pass retires at least one settled file's deletes, and
+/// each next one while the pick stays within `max_bytes` and `max_files`.
+fn with_settled_vector_files<'a>(
+    mut candidate: CompactionCandidate<&'a str>,
+    files: &'a [(String, u64)],
+    vectors: &HashSet<&str>,
+    unsettled: &HashSet<String>,
+    max_bytes: u64,
+    max_files: usize,
+) -> CompactionCandidate<&'a str> {
+    let picked: HashSet<&str> = candidate.paths.iter().copied().collect();
+    let mut settled: Vec<(&str, u64)> = files
+        .iter()
+        .filter(|(path, _)| {
+            let name = file_name_of(path);
+            vectors.contains(name) && !unsettled.contains(name) && !picked.contains(path.as_str())
+        })
+        .map(|(path, size)| (path.as_str(), *size))
+        .collect();
+    settled.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    for (added, (path, size)) in settled.into_iter().enumerate() {
+        let total = candidate.total_bytes.saturating_add(size);
+        if added > 0 && (total > max_bytes || candidate.paths.len() >= max_files) {
+            break;
+        }
+        candidate.paths.push(path);
+        candidate.total_bytes = total;
+    }
+    candidate
+}
+
 /// `location`, a data file in snapshot `from`'s folder, as the location of its link
 /// in snapshot `to`'s folder; `None` when it is not in `from`'s folder.
 fn relinked_location(location: &str, from: &str, to: &str) -> Option<String> {
@@ -8857,8 +8891,11 @@ struct SubsetCommitDeletes {
 /// A row of a picked file, by file name, is retired when the scan applied it
 /// (`applied`); a row of a file the new snapshot carries stays when the vectors in
 /// memory hold it (`held`), and with `relink` (the source and new snapshot ids)
-/// names the file's link in the new snapshot's folder. `None` when any row is
-/// neither: the vectors in memory differ from the catalog.
+/// names the file's link in the new snapshot's folder. A row of any other file,
+/// such as a cold-tier file or one retention unlinked, stays as it is: the commit
+/// changes only the rows it lists. `None` when a picked or carried file's row is
+/// not one the scan applied or memory holds: the vectors in memory differ from the
+/// catalog.
 fn split_subset_delete_rows(
     rows: Vec<crate::metadata::DeleteFile>,
     picked: &HashSet<&str>,
@@ -8876,13 +8913,14 @@ fn split_subset_delete_rows(
                 return None;
             }
             split.retired.push(row);
-        } else if carried.contains(name) && vectors_cover_delete_row(&row, held) {
+        } else if carried.contains(name) {
+            if !vectors_cover_delete_row(&row, held) {
+                return None;
+            }
             if let Some((from, to)) = relink {
                 let link = relinked_location(source, from, to)?;
                 split.relinked.push((row.delete_file_id.clone(), link));
             }
-        } else {
-            return None;
         }
     }
     Some(split)
@@ -8932,21 +8970,21 @@ fn vectors_cover_delete_row(
 /// files do not share.
 ///
 /// `append_only` is a table with no primary key, whose only deletes are position
-/// deletes; the caller closes the gate (`is_position_delete`) unless the candidate
-/// holds every file one names. Its subset commit carries the files appended during the encode and holds
-/// writers off only for the commit, while the full rewrite holds them off for
-/// the whole encode. So for such a table a candidate covering every current file
+/// deletes; its subset commit retires those of the files it picks and carries the
+/// rest with their files. Its subset commit carries the files appended during the
+/// encode and holds writers off only for the commit, while the full rewrite holds
+/// them off for the whole encode. So for such a table a candidate covering every current file
 /// still takes the subset rewrite: it is the full rewrite without the stall.
 #[must_use]
 const fn subset_rewrite_eligibility(
-    is_position_delete: bool,
+    file_scoped_tombstones: bool,
     needs_whole_table_layout: bool,
     protected_snapshot_count: usize,
     candidate_paths: usize,
     total_current_files: usize,
     append_only: bool,
 ) -> bool {
-    if is_position_delete || needs_whole_table_layout || protected_snapshot_count > 0 {
+    if file_scoped_tombstones || needs_whole_table_layout || protected_snapshot_count > 0 {
         return false;
     }
     candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
@@ -29880,20 +29918,21 @@ impl CayenneTableProvider {
         )
     }
 
-    /// For a table with no primary key: `candidate` with every file of `files` whose
-    /// position deletion vector has settled added, so the rewrite drops the rows the
-    /// vector deletes and retires it, and with every file whose vector has not settled
-    /// left out, unless that leaves fewer than two files to merge. A delete that lands
-    /// on a picked file during the encode aborts the pass, and one on any other file
-    /// does not. A vector has not settled while a pick saw it change, or a subset pass
-    /// lost to a change of it, within the settle time ([`POSITION_DELETE_SETTLE_TIME`]):
-    /// time-based retention deletes from the same oldest files run after run. A vector
-    /// a pick sees for the first time has settled, so a one-off delete's file is merged
-    /// at once. Each call records the vectors' lengths. Any other table's candidate is
-    /// returned as is.
+    /// For a table with no primary key: `candidate` with the files of `files` whose
+    /// position deletion vector has settled added within the append-only merge budget
+    /// ([`with_settled_vector_files`]), so the rewrite drops the rows the vectors delete
+    /// and retires them, and with every file whose vector has not settled left out,
+    /// unless that leaves fewer than two files to merge. A delete that lands on a
+    /// picked file during the encode aborts the pass, and one on any other file does
+    /// not. A vector has not settled while it changed, as a pick saw it, or a subset
+    /// pass lost to a change of it, within the settle time
+    /// ([`POSITION_DELETE_SETTLE_TIME`]): time-based retention deletes from the same
+    /// oldest files run after run. A vector a pick sees for the first time has just
+    /// changed, after a restart too. Each call records the vectors' lengths. Any other
+    /// table's candidate is returned as is.
     fn with_position_deleted_files<'a>(
         &self,
-        mut candidate: CompactionCandidate<&'a str>,
+        candidate: CompactionCandidate<&'a str>,
         files: &'a [(String, u64)],
     ) -> CompactionCandidate<&'a str> {
         if !self.pk_deletion_strategy.is_position_based() {
@@ -29909,15 +29948,15 @@ impl CayenneTableProvider {
             .map(String::as_str)
             .map(file_name_of)
             .collect();
-        let picked: HashSet<&str> = candidate.paths.iter().copied().collect();
-        for (path, size) in files {
-            let name = file_name_of(path);
-            if named.contains(name) && !unsettled.contains(name) && !picked.contains(path.as_str())
-            {
-                candidate.paths.push(path.as_str());
-                candidate.total_bytes = candidate.total_bytes.saturating_add(*size);
-            }
-        }
+        let cfg = self.context.compaction_picker_config();
+        let mut candidate = with_settled_vector_files(
+            candidate,
+            files,
+            &named,
+            &unsettled,
+            append_only_merge_bytes(&cfg.tiers),
+            APPEND_ONLY_MERGE_MAX_FILES,
+        );
         let settled: Vec<&str> = candidate
             .paths
             .iter()
@@ -29951,19 +29990,13 @@ impl CayenneTableProvider {
         let mut changes = self.position_delete_changes.lock();
         changes.retain(|name, _| lengths.contains_key(name.as_str()));
         for (name, length) in lengths {
-            match changes.get_mut(name) {
-                Some((seen, _)) if *seen == length => {}
-                Some(change) => *change = (length, Some(now)),
-                None => {
-                    changes.insert(name.to_string(), (length, None));
-                }
+            if changes.get(name).is_none_or(|(seen, _)| *seen != length) {
+                changes.insert(name.to_string(), (length, now));
             }
         }
         changes
             .iter()
-            .filter(|(_, (_, changed_at))| {
-                changed_at.is_some_and(|at| now.duration_since(at) < settle_time)
-            })
+            .filter(|(_, (_, changed_at))| now.duration_since(*changed_at) < settle_time)
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -29980,7 +30013,7 @@ impl CayenneTableProvider {
         let mut changes = self.position_delete_changes.lock();
         for (name, &length) in live {
             if applied.get(name) != Some(&length) {
-                changes.insert((*name).to_string(), (length, Some(now)));
+                changes.insert((*name).to_string(), (length, now));
             }
         }
     }
@@ -30533,7 +30566,7 @@ impl CayenneTableProvider {
         // id, removing its file once it lands. A row of a file the new snapshot carries
         // must be one the vectors in memory hold, which stay with that file; a table
         // that links its files into each snapshot's folder points the row, and the
-        // vector, at the link.
+        // vector, at the link. A row of any other file stays as it is.
         let subset_deletes = if append_only {
             let rows = match self
                 .catalog
@@ -64809,6 +64842,40 @@ mod tests {
         assert!(!subset_rewrite_eligibility(true, false, 0, 10, 10, true));
         assert!(!subset_rewrite_eligibility(false, true, 0, 10, 10, true));
         assert!(!subset_rewrite_eligibility(false, false, 1, 10, 10, true));
+    }
+
+    /// Settled vector files join a pick smallest first while it stays within the
+    /// budget, and the smallest always, so every pass retires some deletes; a picked
+    /// or unsettled file never joins.
+    #[test]
+    fn settled_vector_files_join_a_pick_within_the_merge_budget() {
+        let files: Vec<(String, u64)> = [("a", 10), ("b", 40), ("c", 30), ("d", 20), ("e", 5)]
+            .iter()
+            .map(|(name, size)| (format!("t/s/{name}.vortex"), *size))
+            .collect();
+        let vectors: HashSet<&str> = ["a.vortex", "b.vortex", "c.vortex", "d.vortex", "e.vortex"]
+            .into_iter()
+            .collect();
+        let unsettled: HashSet<String> = HashSet::from(["e.vortex".to_string()]);
+        let pick = |max_bytes, max_files| {
+            let candidate = CompactionCandidate {
+                tier: crate::provider::compaction::Tier::Small,
+                paths: vec![files[0].0.as_str()],
+                total_bytes: files[0].1,
+            };
+            let picked = with_settled_vector_files(
+                candidate, &files, &vectors, &unsettled, max_bytes, max_files,
+            );
+            let names: Vec<&str> = picked.paths.iter().map(|path| file_name_of(path)).collect();
+            (names, picked.total_bytes)
+        };
+        assert_eq!(pick(60, 10), (vec!["a.vortex", "d.vortex", "c.vortex"], 60));
+        assert_eq!(pick(5, 10), (vec!["a.vortex", "d.vortex"], 30));
+        assert_eq!(pick(1_000, 2), (vec!["a.vortex", "d.vortex"], 30));
+        assert_eq!(
+            pick(1_000, 10),
+            (vec!["a.vortex", "d.vortex", "c.vortex", "b.vortex"], 100)
+        );
     }
 
     /// A two-file subset candidate over the first two of `files`, for tests that
