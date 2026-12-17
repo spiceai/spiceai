@@ -7224,9 +7224,13 @@ async fn a_batch_its_writer_staged_commits_from_the_rows_the_stager_kept() {
     );
 }
 
+/// An inline entry as the inline cache holds it: its id, its sequence, and its
+/// rows as id and value pairs.
+type CachedEntry = (String, i64, Vec<(i64, i64)>);
+
 /// The entries the table's inline cache holds now, without reading anything
 /// in: each entry's id, its sequence and its `(id, value)` rows, in order.
-fn cached_inline_entries(provider: &CayenneTableProvider) -> Vec<(String, i64, Vec<(i64, i64)>)> {
+fn cached_inline_entries(provider: &CayenneTableProvider) -> Vec<CachedEntry> {
     provider
         .inlined_cache
         .load()
@@ -7278,8 +7282,8 @@ async fn a_rows_commit_adds_its_entry_to_the_inline_cache() {
     let name = fixture.name;
     // What the cache must hold: each committed entry at the sequence the
     // catalog holds it at, in that order.
-    let mut expected: Vec<(String, i64, Vec<(i64, i64)>)> = Vec::new();
-    let committed = |expected: &mut Vec<(String, i64, Vec<(i64, i64)>)>,
+    let mut expected: Vec<CachedEntry> = Vec::new();
+    let committed = |expected: &mut Vec<CachedEntry>,
                      entries: &std::collections::BTreeMap<String, (i64, i64)>,
                      id: &str,
                      ids: &[i64]| {
