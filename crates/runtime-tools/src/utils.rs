@@ -16,7 +16,10 @@ limitations under the License.
 
 #![allow(clippy::missing_errors_doc)]
 
-use arrow::array::{ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, BinaryViewArray, GenericListArray, RecordBatch, StringViewArray,
+    StructArray, UInt32Array,
+};
 use arrow::compute::take_record_batch;
 use arrow_json::writer::JsonArray;
 use arrow_schema::{ArrowError, DataType};
@@ -163,33 +166,79 @@ pub(crate) fn copy_row(batch: &RecordBatch, row: usize) -> Result<RecordBatch, A
     Ok(compact_views(take_record_batch(batch, &index)?))
 }
 
-/// `batch` with the values of its string and binary view columns moved into buffers of their
-/// own. A view column otherwise keeps every buffer of the batch it was read in, however few of
-/// its values are used.
+/// `batch` with the values of its string and binary view columns, also those inside a struct or
+/// a list, moved into buffers of their own. A view column otherwise keeps every buffer of the
+/// batch it was read in, however few of its values are used.
 pub(crate) fn compact_views(batch: RecordBatch) -> RecordBatch {
     let schema = batch.schema();
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| match column.data_type() {
-            DataType::Utf8View => column
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .map_or_else(
-                    || Arc::clone(column),
-                    |array| Arc::new(array.gc()) as ArrayRef,
-                ),
-            DataType::BinaryView => column
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .map_or_else(
-                    || Arc::clone(column),
-                    |array| Arc::new(array.gc()) as ArrayRef,
-                ),
-            _ => Arc::clone(column),
-        })
-        .collect();
+    let columns = batch.columns().iter().map(compact_array).collect();
     RecordBatch::try_new(schema, columns).unwrap_or(batch)
+}
+
+fn compact_array(array: &ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map_or_else(|| Arc::clone(array), |a| Arc::new(a.gc()) as ArrayRef),
+        DataType::BinaryView => array
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .map_or_else(|| Arc::clone(array), |a| Arc::new(a.gc()) as ArrayRef),
+        DataType::Struct(_) => {
+            let array_struct = array.as_struct();
+            StructArray::try_new(
+                array_struct.fields().clone(),
+                array_struct.columns().iter().map(compact_array).collect(),
+                array_struct.nulls().cloned(),
+            )
+            .map_or_else(|_| Arc::clone(array), |a| Arc::new(a) as ArrayRef)
+        }
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            GenericListArray::<i32>::try_new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                compact_array(list.values()),
+                list.nulls().cloned(),
+            )
+            .map_or_else(|_| Arc::clone(array), |a| Arc::new(a) as ArrayRef)
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            GenericListArray::<i64>::try_new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                compact_array(list.values()),
+                list.nulls().cloned(),
+            )
+            .map_or_else(|_| Arc::clone(array), |a| Arc::new(a) as ArrayRef)
+        }
+        _ => Arc::clone(array),
+    }
+}
+
+/// Memory a row made by [`copy_row`] holds. It is [`rows_memory_size`] and the value buffers of
+/// its view columns, which that size leaves out; they belong to the row alone once it is copied.
+pub(crate) fn copied_row_size(batch: &RecordBatch) -> usize {
+    fn view_payload(data: &arrow::array::ArrayData) -> usize {
+        let own = match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => data
+                .buffers()
+                .iter()
+                .skip(1)
+                .map(arrow::buffer::Buffer::len)
+                .sum(),
+            _ => 0,
+        };
+        own + data.child_data().iter().map(view_payload).sum::<usize>()
+    }
+    rows_memory_size(batch)
+        + batch
+            .columns()
+            .iter()
+            .map(|c| view_payload(&c.to_data()))
+            .sum::<usize>()
 }
 
 #[cfg(test)]
@@ -201,6 +250,32 @@ mod tests {
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
     use super::*;
+
+    #[test]
+    fn a_copied_view_row_is_counted_with_its_values_and_holds_nothing_else() {
+        use arrow::array::StructArray;
+        use arrow_schema::Fields;
+
+        let big = "y".repeat(1_000_000);
+        let values: Vec<String> = (0..20).map(|i| format!("{big}{i}")).collect();
+        let strings: ArrayRef = Arc::new(arrow::array::StringViewArray::from_iter_values(values));
+        let field = Arc::new(Field::new("s", DataType::Utf8View, false));
+        let nested: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![Arc::clone(&field)]),
+            vec![Arc::clone(&strings)],
+            None,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            Field::new("n", nested.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![strings, nested]).expect("valid batch");
+
+        let copied = copy_row(&batch, 3).expect("row 3 copies");
+        let size = copied_row_size(&copied);
+        // The row's two 1 MB values, not the batch's 40 MB, and not just their 16-byte views.
+        assert!((2_000_000..2_100_000).contains(&size), "{size}");
+    }
 
     #[test]
     fn reject_unknown_arguments_names_the_unknown_and_the_known() {

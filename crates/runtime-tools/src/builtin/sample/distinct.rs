@@ -38,8 +38,9 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use super::SampleFrom;
+use super::random::MAX_RANDOM_SAMPLE_SCAN_ROWS;
 use crate::utils::{
-    MAX_TOOL_RESULT_BYTES, collect_batches_bounded, copy_row, result_too_large, rows_memory_size,
+    MAX_TOOL_RESULT_BYTES, collect_batches_bounded, copied_row_size, copy_row, result_too_large,
 };
 
 // Max columns for parallel distinct sampling per tool call
@@ -270,7 +271,7 @@ impl DistinctRows {
                 }
             }
             let copied = copy_row(batch, row)?;
-            self.retained += rows_memory_size(&copied) + key_bytes;
+            self.retained += copied_row_size(&copied) + key_bytes;
             if self.retained > MAX_TOOL_RESULT_BYTES {
                 return Err(result_too_large(
                     MAX_TOOL_RESULT_BYTES,
@@ -376,19 +377,19 @@ impl SampleFrom for DistinctColumnsParams {
             }
             drop(values);
 
-            // Rows to fill the sample with once the distinct values are surfaced: twice `n`, as
-            // up to `n` of them can be rows a value lookup already returned. They are read as
-            // far as the sample needs, and every row returned has the schema of this query, as
-            // the lookups select the same `projection`.
+            // Rows to fill the sample with once the distinct values are surfaced. Rows a lookup
+            // already returned, and repeats of one another, add nothing, so they are read until
+            // the sample is full, up to the scan limit `random_sample` uses, and no further than
+            // the sample needs. Every row returned has the schema of this query, as the lookups
+            // select the same `projection`.
             if rows.is_full()
                 && let Some(first) = rows.rows.first()
             {
                 return concat_batches(&first.schema(), rows.rows.iter()).boxed();
             }
-            let filler_limit = n.saturating_mul(2);
             let mut filler = df
                 .execute_query(QueryRequest::new(format!(
-                    "SELECT {projection} FROM {tbl_quoted} LIMIT {filler_limit}"
+                    "SELECT {projection} FROM {tbl_quoted} LIMIT {MAX_RANDOM_SAMPLE_SCAN_ROWS}"
                 )))
                 .await?;
             let output_schema = filler.schema();
@@ -672,6 +673,39 @@ mod tests {
 
         // Fewer rows fit.
         let sample = params(4).sample(df).await.expect("four rows fit");
+        assert_eq!(sample.num_rows(), 4);
+    }
+
+    #[tokio::test]
+    async fn rows_past_a_duplicate_heavy_prefix_fill_the_sample() {
+        // Twenty rows (0, 0), then (1, 0), (0, 1) and (1, 1): the value lookups return three
+        // distinct rows, and the fourth is only found by reading on past the repeats.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut a = vec![0_i64; 20];
+        let mut b = vec![0_i64; 20];
+        a.extend([1, 0, 1]);
+        b.extend([0, 1, 1]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(a)) as ArrayRef,
+                Arc::new(Int64Array::from(b)) as ArrayRef,
+            ],
+        )
+        .expect("test batch should be valid");
+        let df = session_with("prefix", vec![vec![batch]]);
+
+        let sample = DistinctColumnsParams {
+            tbl: "prefix".to_string(),
+            limit: 4,
+            cols: None,
+        }
+        .sample(df)
+        .await
+        .expect("sampling should succeed");
         assert_eq!(sample.num_rows(), 4);
     }
 

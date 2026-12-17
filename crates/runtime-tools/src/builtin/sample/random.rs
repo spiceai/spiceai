@@ -20,7 +20,7 @@ use std::{
 };
 
 use super::SampleFrom;
-use crate::utils::{MAX_TOOL_RESULT_BYTES, copy_row, result_too_large, rows_memory_size};
+use crate::utils::{MAX_TOOL_RESULT_BYTES, copied_row_size, copy_row, result_too_large};
 use arrow::{array::RecordBatch, compute::concat_batches};
 use arrow_schema::{ArrowError, SchemaRef};
 use datafusion::common::TableReference;
@@ -99,7 +99,7 @@ impl Reservoir {
                 Some(j)
             };
             let copied = copy_row(batch, row)?;
-            let size = rows_memory_size(&copied);
+            let size = copied_row_size(&copied);
             match slot {
                 None => self.rows.push((copied, size)),
                 Some(j) => {
