@@ -8807,15 +8807,7 @@ const fn rewrite_write_policy(is_sorted: bool) -> super::delta_encoding::WritePo
 /// drains the backlog in few passes for the same links, and it keeps up with the load where a
 /// pass of a few dozen files falls further behind.
 const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
-    tiers.mid_max_bytes.saturating_mul(4)
-}
-
-/// Files under this size join an append-only table's pass past the picker's candidate: a
-/// sixteenth of the Small tier's bound, 4 MiB at the default 256 MiB target file size. A larger
-/// small file is usually a merge output already, which waits for its tier's next pass rather
-/// than being rewritten with every batch of new files.
-const fn append_only_mergeable_file_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
-    tiers.small_max_bytes / 16
+    tiers.target_file_size.saturating_mul(4)
 }
 
 /// Most files an append-only table's pass merges past the picker's candidate, so a pass over a
@@ -8883,29 +8875,31 @@ const fn subset_rewrite_eligibility(
     candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
 }
 
-/// The files of `files` whose key holds another file of their tier: the files a
-/// partitioned table's small-file pass can merge. A file whose key was not
-/// recorded, or of no tier, never merges.
+/// The files of `files` a partitioned table's small-file pass can merge: those
+/// of each key ([`super::compaction::mergeable_files_of_key`]). A file whose
+/// key was not recorded never merges.
 fn files_that_can_merge(
     files: &[(String, u64)],
     tags: &HashMap<String, Vec<String>>,
     tiers: &super::compaction::CompactionTiers,
 ) -> Vec<(String, u64)> {
-    let group = |(path, size): &(String, u64)| {
-        Some((
-            tags.get(path)?.as_slice(),
-            super::compaction::Tier::classify(*size, tiers)?,
-        ))
-    };
-    let mut counts: HashMap<(&[String], super::compaction::Tier), usize> = HashMap::new();
-    for file in files {
-        if let Some(group) = group(file) {
-            *counts.entry(group).or_default() += 1;
+    let mut keys: HashMap<&[String], Vec<FileEntry<&str>>> = HashMap::new();
+    for (path, size) in files {
+        if let Some(tag) = tags.get(path) {
+            keys.entry(tag.as_slice()).or_default().push(FileEntry {
+                path: path.as_str(),
+                size_bytes: *size,
+            });
         }
     }
+    let mergeable: std::collections::HashSet<&str> = keys
+        .into_values()
+        .flat_map(|key| super::compaction::mergeable_files_of_key(key, tiers))
+        .map(|entry| entry.path)
+        .collect();
     files
         .iter()
-        .filter(|file| group(file).is_some_and(|group| counts.get(&group) > Some(&1)))
+        .filter(|(path, _)| mergeable.contains(path.as_str()))
         .cloned()
         .collect()
 }
@@ -28989,11 +28983,11 @@ impl CayenneTableProvider {
         self.small_file_pass_owed(&self.context.compaction_picker_config())
     }
 
-    /// The committed files of `snapshot_id` a small-file pass could merge: those
-    /// below the mid tier's bound ([`super::compaction::Tier::classify`]), as the
-    /// catalog counts them while records apply, whoever wrote them. `None` where
-    /// the catalog keeps no such count or cannot read it now, and for a table
-    /// with a primary key or with its data outside the object-native location:
+    /// The committed files of `snapshot_id` below the mid tier's bound
+    /// ([`super::compaction::Tier::classify`]), as the catalog counts them while
+    /// records apply, whoever wrote them. `None` where the catalog keeps no such
+    /// count or cannot read it now, and for a table with a primary key or with
+    /// its data outside the object-native location:
     /// a keyed table's passes, and those of a table whose passes list its
     /// directory rather than its manifest, follow the credits writes add.
     fn committed_compaction_eligible(
@@ -29887,17 +29881,26 @@ impl CayenneTableProvider {
     /// The picker's candidate for a small-file pass over `files`. A table with no primary key
     /// also qualifies its Small tier by file count
     /// ([`super::compaction::pick_append_only_candidates`]).
+    ///
+    /// A table with no partition key is one key: the picker sees only the files one merge
+    /// takes ([`super::compaction::mergeable_files_of_key`]). A partitioned table's `files`
+    /// are its files that can merge ([`files_that_can_merge`]), each key's already.
     fn pick_small_file_candidates<'a>(
         &self,
         files: &'a [(String, u64)],
         cfg: &super::compaction::CompactionPickerConfig,
     ) -> Option<CompactionCandidate<&'a str>> {
-        let entries = files.iter().map(|(path, size)| FileEntry {
-            path: path.as_str(),
-            size_bytes: *size,
-        });
+        let mut entries: Vec<FileEntry<&str>> = files
+            .iter()
+            .map(|(path, size)| FileEntry {
+                path: path.as_str(),
+                size_bytes: *size,
+            })
+            .collect();
+        if self.partition_key.is_none() {
+            entries = super::compaction::mergeable_files_of_key(entries, &cfg.tiers);
+        }
         if self.pk_deletion_strategy.is_position_based() {
-            let entries: Vec<FileEntry<&str>> = entries.collect();
             super::compaction::pick_append_only_candidates(&entries, cfg)
         } else {
             pick_candidates(entries, cfg)
@@ -29908,24 +29911,19 @@ impl CayenneTableProvider {
     /// number the picker chose before an append-only table extends them
     /// ([`Self::append_only_merge_set`]); `None` when no tier qualifies.
     ///
-    /// A partitioned table decides whether to merge from all of its files, as an
-    /// unpartitioned table with the same files would: keys that each hold fewer
-    /// small files than would trigger a merge on their own still merge once the
-    /// table as a whole holds enough. It merges files of the keys holding two or
-    /// more in the tier that qualified, most first, no more than the
-    /// unpartitioned pass would merge (see
+    /// A partitioned table decides whether to merge from its files that can merge
+    /// ([`files_that_can_merge`]), as an unpartitioned table with those files
+    /// would: keys that each hold fewer small files than would trigger a merge on
+    /// their own still merge once the table as a whole holds enough. A key's lone
+    /// file never counts. A table keyed by time holds one in each closed hour, and
+    /// they would keep a tier qualified, so every pass would merge the current
+    /// hour's newest files into the file the last pass wrote. It merges files of
+    /// the keys holding two or more in the tier that qualified, most first, no
+    /// more than the unpartitioned pass would merge (see
     /// [`super::compaction::pick_keyed_candidates`]). When no key holds two of
     /// that tier's files, the next tier is tried. A file recorded without its key
     /// is never merged: files of different keys would be written back as many
     /// files, so every pass would pick them again.
-    ///
-    /// A pass that takes the full rewrite whatever it merges
-    /// ([`Self::small_file_pass_rewrites_whole_snapshot`]) costs the whole table,
-    /// and each key's lone file keeps the table's tiers qualified, so counting
-    /// those files would rewrite the table each time any key gains a second one.
-    /// Such a pass qualifies only from the files that can merge
-    /// ([`files_that_can_merge`]), as an unpartitioned table's qualifies from files
-    /// its rewrite merges.
     async fn small_file_merge_set<'a>(
         &self,
         snapshot_id: &str,
@@ -29941,11 +29939,7 @@ impl CayenneTableProvider {
                 }));
         }
         let tags = self.snapshot_file_partition_tags(snapshot_id).await?;
-        let mut qualifying: Vec<(String, u64)> = if self.small_file_pass_rewrites_whole_snapshot() {
-            files_that_can_merge(files, &tags, &cfg.tiers)
-        } else {
-            files.to_vec()
-        };
+        let mut qualifying = files_that_can_merge(files, &tags, &cfg.tiers);
         while let Some(trigger) = self.pick_small_file_candidates(&qualifying, cfg) {
             let tier = trigger.tier;
             let unpartitioned = self.append_only_merge_set(trigger, &qualifying, cfg);
@@ -30006,7 +30000,9 @@ impl CayenneTableProvider {
 
     /// The files a small-file pass merges: the picker's candidate, which an append-only table
     /// (no primary key) extends with its tier's next-smallest files under
-    /// [`append_only_mergeable_file_bytes`], to [`append_only_merge_bytes`] and
+    /// [`super::compaction::CompactionTiers::tiny_max_bytes`] (a larger small file is usually a
+    /// merge output already, which waits for its tier's next pass rather than being rewritten
+    /// with every batch of new files), to [`append_only_merge_bytes`] and
     /// [`APPEND_ONLY_MERGE_MAX_FILES`] ([`super::compaction::extend_candidate_to_bytes`]).
     fn append_only_merge_set<'a>(
         &self,
@@ -30023,7 +30019,7 @@ impl CayenneTableProvider {
             &cfg.tiers,
             super::compaction::MergeBudget {
                 bytes: append_only_merge_bytes(&cfg.tiers),
-                file_below_bytes: append_only_mergeable_file_bytes(&cfg.tiers),
+                file_below_bytes: cfg.tiers.tiny_max_bytes(),
                 files: APPEND_ONLY_MERGE_MAX_FILES,
             },
         )
@@ -30171,15 +30167,6 @@ impl CayenneTableProvider {
         matches!(order, RewriteOrder::Sorted(columns)
             if self.context.sort_columns_are_authoritative()
                 && columns.as_slice() == self.context.sort_columns())
-    }
-
-    /// Whether every small-file pass over the current snapshot takes the full rewrite, whatever
-    /// it merges: position deletes or protected snapshots close the subset rewrite whatever it
-    /// picks, or the table's order rules it out.
-    fn small_file_pass_rewrites_whole_snapshot(&self) -> bool {
-        self.subset_rewrite_closed_by_position_deletes()
-            || self.subset_rewrite_breaks_the_table_order()
-            || !self.protected_snapshots.load().is_empty()
     }
 
     /// Re-encode only the picker's small-file subset and carry the remaining
@@ -64920,6 +64907,46 @@ mod tests {
         assert_eq!(usage.data_files, 0);
         assert_eq!(usage.data_bytes, 0);
         assert_eq!(usage.snapshot_dirs, 0);
+    }
+
+    /// A partitioned pass merges only the files one merge of their key's tier
+    /// takes: never a key's lone file, nor a merge output more than twice the
+    /// bytes of its key's new files, nor a file whose key was not recorded.
+    #[test]
+    fn files_that_can_merge_holds_what_each_keys_merge_takes() {
+        const MIB: u64 = 1024 * 1024;
+        let tiers =
+            crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(256 * MIB);
+        let files: Vec<(String, u64)> = [
+            ("lone", 55 * MIB),
+            ("output", 58 * MIB),
+            ("new", MIB),
+            ("a", 20 * MIB),
+            ("b", 20 * MIB),
+            ("mid0", 80 * MIB),
+            ("mid1", 80 * MIB),
+            ("untagged", MIB),
+        ]
+        .into_iter()
+        .map(|(name, size)| (name.to_string(), size))
+        .collect();
+        let tags: HashMap<String, Vec<String>> = [
+            ("lone", "13"),
+            ("output", "14"),
+            ("new", "14"),
+            ("a", "15"),
+            ("b", "15"),
+            ("mid0", "14"),
+            ("mid1", "14"),
+        ]
+        .into_iter()
+        .map(|(name, key)| (name.to_string(), vec![key.to_string()]))
+        .collect();
+        let mergeable: Vec<String> = files_that_can_merge(&files, &tags, &tiers)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(mergeable, ["a", "b", "mid0", "mid1"]);
     }
 
     /// Every branch of [`subset_rewrite_eligibility`] — the pure gate behind
