@@ -1467,7 +1467,12 @@ mod tests {
             .into_spec();
         let component = ConnectorComponent::from(&Arc::new(catalog));
 
-        for endpoint in ["not a url", "file:///warehouse", "s3://minio", "http://minio:0"] {
+        for endpoint in [
+            "not a url",
+            "file:///warehouse",
+            "s3://minio",
+            "http://minio:0",
+        ] {
             let error = verify_s3_endpoint(endpoint)
                 .await
                 .expect_err("an invalid S3 endpoint should fail validation");
