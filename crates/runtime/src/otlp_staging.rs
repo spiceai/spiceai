@@ -185,15 +185,17 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
+/// Stagers by the table they stage for and signal.
+type Stagers = HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>;
+
 /// The stagers of this process, by the table they stage for and signal. Each
 /// lives as long as the process.
 ///
 /// Keyed by the resolved table, not by how a Spicepod spells it: the slice
 /// names of two stagers of one table and signal would repeat each other's,
 /// and the publisher would take a new batch for one it already committed.
-static STAGERS: LazyLock<
-    parking_lot::Mutex<HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>>,
-> = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+static STAGERS: LazyLock<parking_lot::Mutex<Stagers>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 /// Reads the test settings now, so they are logged at startup.
 pub(crate) fn check_settings() {

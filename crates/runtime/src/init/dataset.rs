@@ -492,7 +492,7 @@ impl Runtime {
             let ds_clone = Arc::clone(ds);
             let cloned_self = Arc::clone(&self);
             let load_semaphore = Arc::clone(&semaphore);
-            let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
+            let load = self.dataset_loads.begin(&ds.name, stored_signal(ds));
             let future: PendingDatasetLoad = Box::pin(async move {
                 cloned_self
                     .load_dataset(ds_clone, bootstrap_status, load_semaphore, load)
@@ -3329,7 +3329,7 @@ impl Runtime {
                     let runtime = Arc::clone(&self);
                     let ds_clone = Arc::clone(ds);
                     let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-                    let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
+                    let load = self.dataset_loads.begin(&ds.name, stored_signal(ds));
                     added_futures.insert(
                         resolve_table_reference(ds.name.clone()),
                         Box::pin(async move {
@@ -3349,7 +3349,7 @@ impl Runtime {
                         let runtime = Arc::clone(&self);
                         let ds_clone = Arc::clone(ds);
                         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-                        let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
+                        let load = self.dataset_loads.begin(&ds.name, stored_signal(ds));
                         added_futures.insert(
                             resolve_table_reference(ds.name.clone()),
                             Box::pin(async move {
@@ -3427,9 +3427,9 @@ impl Runtime {
             let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
             let load = if retains_registration {
                 self.dataset_loads
-                    .begin_replacing(&ds.name, stored_signal(&ds))
+                    .begin_replacing(&ds.name, stored_signal(ds))
             } else {
-                self.dataset_loads.begin(&ds.name, stored_signal(&ds))
+                self.dataset_loads.begin(&ds.name, stored_signal(ds))
             };
             let load_future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                 runtime

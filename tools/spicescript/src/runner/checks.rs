@@ -493,10 +493,8 @@ fn status_failure(step: &StatusStep, status: &str, ready: bool, message: &str) -
         .filter(|want| !message.contains(want.as_str()))
     {
         format!("a message containing '{want}'")
-    } else if let Some(want) = step.ready.filter(|want| *want != ready) {
-        format!("ready={want}")
     } else {
-        return None;
+        format!("ready={}", step.ready.filter(|want| *want != ready)?)
     };
     let first = format!(
         "expected {expected}, saw {}",
