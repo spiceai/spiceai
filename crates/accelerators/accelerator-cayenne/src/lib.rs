@@ -788,7 +788,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_capacity_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
-        description: "Bytes a Cayenne tier may hold now: its size, or less while its volume is short of free space; 0 for a tier that holds nothing.",
+        description: "Bytes a Cayenne tier may hold now: its size, or less while its volume is short of free space; 0 for a tier that is off.",
         unit: "By",
         series: &[(|r| r.warm.capacity_bytes, &[WARM])],
         published_when_holding_nothing: true,
