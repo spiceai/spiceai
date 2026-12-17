@@ -353,10 +353,22 @@ impl TableLayer for RejectEmptyListingLayer {
         let skips_listing = self.pruning.as_ref().is_some_and(|pruning| {
             pruning.answers_without_listing(args.filters().unwrap_or_default())
         });
-        if !skips_listing && !is_appending_acceleration_refresh(state) {
+        if skips_listing || is_appending_acceleration_refresh(state) {
+            return below.scan_with_args(state, args).await;
+        }
+        // Drop the cached listing so the scan reads the source as it is now, and
+        // check for a missing source only when the scan found no file. Checking
+        // first lists the whole prefix before every scan, even one whose
+        // partition filters need a single partition.
+        self.forget_listing(state);
+        let result = below.scan_with_args(state, args).await?;
+        if result
+            .plan()
+            .is::<datafusion::physical_plan::empty::EmptyExec>()
+        {
             self.ensure_data_files(state).await?;
         }
-        below.scan_with_args(state, args).await
+        Ok(result)
     }
 }
 #[derive(Clone, Debug)]
@@ -7992,6 +8004,95 @@ mod tests {
             assert!(
                 plan.contains("EmptyExec"),
                 "both objects are pruned by the listing prune"
+            );
+        }
+
+        /// The empty-listing guard over a hive-partitioned listing: a scan that finds
+        /// files issues only its own listing, and one whose partition filter matches
+        /// no file still checks the source and answers zero rows.
+        fn guarded_partitioned(
+            ctx: &SessionContext,
+            store: &Arc<MatrixStore>,
+        ) -> Arc<dyn TableProvider> {
+            let store_url = Url::parse("s3://bucket").expect("store url");
+            ctx.runtime_env()
+                .register_object_store(&store_url, Arc::clone(store) as Arc<dyn ObjectStore>);
+            let table_path = ListingTableUrl::parse("s3://bucket/prefix/").expect("listing url");
+            let options =
+                ListingOptions::new(Arc::new(CsvFormat::default()) as Arc<dyn FileFormat>)
+                    .with_file_extension(".csv")
+                    .with_table_partition_cols(vec![("a".to_string(), DataType::Utf8)]);
+            let listing = ListingTable::try_new(
+                ListingTableConfig::new(table_path.clone())
+                    .with_listing_options(options)
+                    .with_schema(Arc::new(Schema::new(vec![Field::new(
+                        "other_col",
+                        DataType::Utf8,
+                        true,
+                    )]))),
+            )
+            .expect("listing table");
+            reject_empty_listing(
+                Arc::new(listing),
+                None,
+                table_path,
+                "t".to_string(),
+                ".csv".to_string(),
+            )
+        }
+
+        async fn guarded_plan(store: &Arc<MatrixStore>, sql: &str) -> String {
+            let ctx = SessionContext::new_with_config(
+                datafusion::prelude::SessionConfig::new().with_collect_statistics(false),
+            );
+            ctx.register_table("t", guarded_partitioned(&ctx, store))
+                .expect("register table");
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("build logical plan")
+                .create_physical_plan()
+                .await
+                .expect("build physical plan");
+            displayable(plan.as_ref()).indent(true).to_string()
+        }
+
+        #[tokio::test]
+        async fn guard_lists_once_for_a_partition_scan_that_finds_files() {
+            let store = MatrixStore::new(
+                vec![
+                    create_meta("prefix/a=1/f1.csv", 1_000_000_000, 10),
+                    create_meta("prefix/a=2/f2.csv", 1_000_000_000, 10),
+                ],
+                false,
+            );
+            let plan = guarded_plan(&store, "SELECT other_col FROM t WHERE a = '2'").await;
+            assert!(
+                !plan.contains("EmptyExec"),
+                "the partition's file is scanned"
+            );
+            assert_eq!(
+                store.lists(),
+                1,
+                "only the scan lists; the guard does not list the prefix first"
+            );
+        }
+
+        #[tokio::test]
+        async fn guard_checks_the_source_when_a_partition_scan_finds_no_file() {
+            let store = MatrixStore::new(
+                vec![create_meta("prefix/a=1/f1.csv", 1_000_000_000, 10)],
+                false,
+            );
+            let plan = guarded_plan(&store, "SELECT other_col FROM t WHERE a = '9'").await;
+            assert!(
+                plan.contains("EmptyExec"),
+                "no partition matches, so the scan is empty, not an error"
+            );
+            assert_eq!(
+                store.lists(),
+                2,
+                "the scan lists, then the guard checks the source"
             );
         }
 
