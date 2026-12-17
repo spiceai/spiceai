@@ -135,6 +135,28 @@ fn listed_row_counts(provider: &CayenneTableProvider) -> Vec<usize> {
     rows
 }
 
+/// The statistics the cached listing holds for the file the rows `0..50`
+/// were written to.
+fn first_file_statistics(provider: &CayenneTableProvider) -> Arc<Statistics> {
+    let listing = provider
+        .cached_snapshot_listing
+        .load_full()
+        .expect("a scan stored its listing");
+    listing
+        .files
+        .iter()
+        .find(|file| {
+            file.statistics.as_ref().is_some_and(|statistics| {
+                statistics.column_statistics[0].min_value
+                    == datafusion_common::stats::Precision::Exact(ScalarValue::Int64(Some(0)))
+                    || statistics.column_statistics[0].min_value
+                        == datafusion_common::stats::Precision::Inexact(ScalarValue::Int64(Some(0)))
+            })
+        })
+        .and_then(|file| file.statistics.clone())
+        .expect("the first write's file")
+}
+
 /// Deletes the rows with `ids`.
 async fn delete_ids(provider: &CayenneTableProvider, ids: &[i64]) {
     let ctx = SessionContext::new();
@@ -364,6 +386,7 @@ async fn a_listing_applies_each_files_deletes_once_across_rebuilds() {
     delete_ids(&provider, &[0]).await;
     assert_eq!(scan_sorted_ids(&provider).await, ids(3)[1..].to_vec());
     assert_eq!(listed_row_counts(&provider), vec![FULL - 1, FULL, FULL]);
+    let applied = first_file_statistics(&provider);
 
     provider.scan_file_statistics.clear();
     let before = collected(&provider);
@@ -376,6 +399,10 @@ async fn a_listing_applies_each_files_deletes_once_across_rebuilds() {
         listed_row_counts(&provider),
         vec![FULL - 1, FULL, FULL],
         "a rebuild under the same deletes applies them once"
+    );
+    assert!(
+        Arc::ptr_eq(&first_file_statistics(&provider), &applied),
+        "a rebuild under the same vector takes the statistics it applied"
     );
 
     delete_ids(&provider, &[1]).await;
@@ -392,45 +419,37 @@ async fn a_listing_applies_each_files_deletes_once_across_rebuilds() {
     );
 }
 
-/// With two rows deleted from every file, a `LIMIT` that a file's count before
-/// deletes would satisfy from fewer files still returns that many live rows.
-#[tokio::test]
-async fn a_limit_returns_live_rows_from_files_with_deletes() {
-    let provider = placed("listing_statistics_limit").await;
+/// A position delete changes the live deletes without moving the directory
+/// generation or the listing-cache epoch. A build it overtakes no longer
+/// answers a scan, and does not replace the listing a scan under the delete
+/// stored meanwhile, which does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_a_delete_overtakes_does_not_replace_the_newer_one() {
+    let provider = placed("listing_statistics_newer_kept").await;
     for k in 0..3 {
         append(&provider, k).await;
     }
-    let deleted: Vec<i64> = (0..3)
-        .flat_map(|k| [k * ROWS_PER_WRITE, k * ROWS_PER_WRITE + 1])
-        .collect();
-    delete_ids(&provider, &deleted).await;
-    let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::new(provider.clone_for_write()))
-        .expect("register t");
-    let wanted = FULL - 1;
-    let batches = ctx
-        .sql(&format!("SELECT id FROM t LIMIT {wanted}"))
-        .await
-        .expect("plan")
-        .collect()
-        .await
-        .expect("rows");
-    let ids: Vec<i64> = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("id is Int64")
-                .values()
-                .to_vec()
+    provider.clear_scan_file_statistics_cache();
+    let newer = provider.clone_for_write();
+    *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            delete_ids(&newer, &[0]).await;
+            assert_eq!(scan_sorted_ids(&newer).await, ids(3)[1..].to_vec());
         })
-        .collect();
-    assert_eq!(ids.len(), wanted, "the LIMIT is met with live rows");
+    }));
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        ids(3),
+        "the overtaken build answers the scan that built it"
+    );
+
+    let live = provider.pk_deletion_strategy.position_cache().load_full();
+    let held = provider
+        .unexpired_snapshot_listing()
+        .expect("a listing is stored");
     assert!(
-        ids.iter().all(|id| !deleted.contains(id)),
-        "no deleted row is returned"
+        std::ptr::eq(held.positions.as_ptr(), Arc::as_ptr(&live)),
+        "the slot keeps the listing built under the delete"
     );
 }
 

@@ -18,10 +18,12 @@ limitations under the License.
 //! its file records: each scan persists its per-file statistics as a row.
 
 use super::*;
+use crate::provider::deletion_strategy::PositionBitmap;
 use crate::provider::vortex_format::file_deletes;
 use arrow::array::{Int64Array, TimestampNanosecondArray};
 use arrow::datatypes::TimeUnit;
 use datafusion_expr::lit;
+use tempfile::TempDir;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -75,16 +77,14 @@ fn config() -> VortexConfig {
     }
 }
 
-/// Builds before statistics were cached before deletes wrote a file's row with
-/// its deletes applied, so a row is not taken for a file a delete reaches: its
-/// deletes would be applied twice. A process takes rows only for files an
-/// earlier one wrote, so the table is reopened.
-#[tokio::test]
-async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
-    const NAME: &str = "persisted_statistics_under_deletes";
+/// A table of two files, ids 0..10 and 10..20, with id 5 deleted, reopened
+/// after the row of the file the delete reaches was written as builds before
+/// statistics were cached before deletes wrote it: with the delete applied. A
+/// process takes rows only for files an earlier one wrote, hence the reopen.
+async fn reopened_with_an_adjusted_row(name: &str) -> (Arc<CayenneTableProvider>, TempDir) {
     let ctx = SessionContext::new();
     let (provider, dir) =
-        create_cayenne_table_with_config(NAME, schema(), config(), vec![], ctx.runtime_env()).await;
+        create_cayenne_table_with_config(name, schema(), config(), vec![], ctx.runtime_env()).await;
     let provider = Arc::new(provider);
     ctx.register_table("t", Arc::clone(&provider) as Arc<dyn TableProvider>)
         .expect("register t");
@@ -101,8 +101,6 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
     scan(&provider, &ctx).await;
     assert_eq!(listed_row_counts(&provider), vec![9, 10]);
 
-    // Write the row of the file the delete reaches as an earlier build did:
-    // with the delete applied.
     let snapshot_id = provider.get_current_snapshot_id();
     let positions = provider.pk_deletion_strategy.position_cache().load_full();
     let mut seeded = 0;
@@ -133,11 +131,10 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
     }
     assert_eq!(seeded, 1, "the delete reaches one file");
 
-    let ctx = SessionContext::new();
-    let provider = Arc::new(
+    let reopened =
         CayenneTableProviderBuilder::new(Arc::clone(&provider.catalog), ctx.runtime_env())
             .create(CreateTableOptions {
-                table_name: NAME.to_string(),
+                table_name: name.to_string(),
                 schema: schema(),
                 primary_key: vec![],
                 on_conflict: None,
@@ -146,8 +143,16 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
                 vortex_config: config(),
             })
             .await
-            .expect("table reopened"),
-    );
+            .expect("table reopened");
+    (Arc::new(reopened), dir)
+}
+
+/// A row is not taken for a file a delete reaches: its delete would be applied
+/// twice.
+#[tokio::test]
+async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
+    let (provider, _dir) = reopened_with_an_adjusted_row("persisted_row_live_delete").await;
+    let ctx = SessionContext::new();
     ctx.register_table("t", Arc::clone(&provider) as Arc<dyn TableProvider>)
         .expect("register t");
     let before = provider.scan_file_statistics_counters();
@@ -165,6 +170,69 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
         ),
         (1, 1),
         "the file no delete reaches takes its row; the other reads its footer"
+    );
+}
+
+/// A rewrite retires a file's deletes from the live map while a scan that
+/// captured them still reads the file under them; that scan takes no row for
+/// the file either.
+#[tokio::test]
+async fn a_persisted_row_is_not_taken_for_a_file_a_capture_reads_under_deletes() {
+    let (provider, _dir) = reopened_with_an_adjusted_row("persisted_row_captured_delete").await;
+    let snapshot_id = provider.get_current_snapshot_id();
+    let captured = provider
+        .capture_snapshot_files_under_fence(&snapshot_id)
+        .await
+        .expect("capture the files");
+    provider
+        .pk_deletion_strategy
+        .position_cache()
+        .store(Arc::new(PositionBitmap::new()));
+
+    let ctx = SessionContext::new();
+    let state = ctx.state();
+    let table_url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
+        provider.data_root(),
+        &provider.table_metadata.table_id,
+        &snapshot_id,
+    ))
+    .expect("snapshot url");
+    let options = CayenneTableProvider::create_listing_options(
+        provider.context.file_format(),
+        &provider.pk_deletion_strategy,
+        state.config(),
+    );
+    let request = SnapshotScanListingRequest {
+        state: &state,
+        table_url: &table_url,
+        options: &options,
+        partition_filters: &[],
+        data_filters: &[],
+        snapshot_id: &snapshot_id,
+        limit: None,
+        scan_schema: CayenneTableProvider::snapshot_scan_schema(&provider.table_schema(), &options),
+        file_statistics_schema: provider.table_schema(),
+        captured_files: Some(&captured),
+    };
+    let (files, _) = provider
+        .build_snapshot_files_with_stats(&request, true, captured.dir_generation)
+        .await
+        .expect("build the captured listing");
+    let mut rows: Vec<usize> = files
+        .iter()
+        .map(|file| {
+            *file
+                .statistics
+                .as_ref()
+                .and_then(|statistics| statistics.num_rows.get_value())
+                .expect("an exact row count")
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![9, 10],
+        "the file the captured delete reaches counts its live rows once"
     );
 }
 
@@ -231,6 +299,8 @@ async fn a_listing_after_whole_file_retention_collects_no_statistics() {
         .await
         .expect("execute the retention delete");
 
+    // Only the expired listing can then supply the kept files' statistics.
+    provider.scan_file_statistics.clear();
     let before = provider.scan_file_statistics_counters();
     scan(&provider, &ctx).await;
     let after = provider.scan_file_statistics_counters();
