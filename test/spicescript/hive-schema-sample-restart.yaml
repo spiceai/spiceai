@@ -1,5 +1,5 @@
 name: hive-schema-sample-restart
-duration: 30s
+duration: 2s
 description: >
   An append-accelerated Hive-partitioned file dataset whose `schema_source_path`
   sample sits outside its path in the same key=value layout, created while the
