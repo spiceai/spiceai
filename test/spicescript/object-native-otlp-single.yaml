@@ -14,8 +14,9 @@ description: >
   instance after a restart. An edit that adds another name for the dataset
   ahead of it (`spice.public.otel_logs`, which no dataset can take) changes
   nothing: each later export is stored once, through the stager the dataset
-  already had. Neither does an edit that renames it to another name for the
-  same table (`public.otel_logs`): each export after it is stored once.
+  already had. Neither does another name for the same table
+  (`public.otel_logs`) whose definition fails to load, ahead of it: each
+  export after it is stored once.
 
 matrix:
   vnext: [enabled, disabled]
@@ -87,13 +88,17 @@ steps:
   - edit-spicepod:
       spicepod:
         datasets:
-          - { <<: *logs, name: public.otel_logs }
-  - assert-status: { dataset: public.otel_logs, status: Ready }
+          - <<: *logs
+            name: public.otel_logs
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+          - *logs
+  - assert-status:
+      dataset: public.otel_logs
+      status: Error
+      message-contains: '`acceleration.refresh_mode: full` would replace the stored logs with none'
     eventually: 30s
-  - background: { id: after_rename, otlp-logs: { exports: 5, records: 10 }, concurrency: 5 }
-  - stop-background: after_rename
-  - query: >-
-      SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies
-      FROM public.otel_logs WHERE body LIKE '%/after_rename/%'
-    expect: { rows: [['50', '50']] }
+  - background: { id: after_refused, otlp-logs: { exports: 5, records: 10 }, concurrency: 5 }
+  - stop-background: after_refused
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['320', '320']] }
     eventually: 30s

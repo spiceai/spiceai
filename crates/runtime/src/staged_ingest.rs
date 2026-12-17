@@ -491,17 +491,49 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 }
 
 /// The instance this instance knows writes `dataset`, by instance ID.
+///
+/// The status keeps a dataset's writer under the name the dataset loaded with. Any other name
+/// of the same table finds it too, so a batch routed under another name for the table
+/// (`public.events` for `events`) reaches the same writer.
 fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
-    match df
-        .runtime_status()
-        .dataset_writer(&TableReference::parse_str(dataset))
-    {
+    let status = df.runtime_status();
+    let name = TableReference::parse_str(dataset);
+    let mut known = status.dataset_writer(&name);
+    if matches!(known, runtime_status::WriterKnown::Unknown) {
+        let table = crate::datafusion::resolve_table_reference(name.clone());
+        for other in names_of(&table).into_iter().filter(|other| *other != name) {
+            known = status.dataset_writer(&other);
+            if !matches!(known, runtime_status::WriterKnown::Unknown) {
+                break;
+            }
+        }
+    }
+    match known {
         runtime_status::WriterKnown::Shared(writer) => writer,
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
         runtime_status::WriterKnown::Unknown => None,
     }
+}
+
+/// Every name of `table`: in full, without its catalog, and in the default catalog and schema
+/// without either.
+fn names_of(table: &datafusion::common::ResolvedTableReference) -> Vec<TableReference> {
+    let mut names = vec![
+        TableReference::full(
+            Arc::clone(&table.catalog),
+            Arc::clone(&table.schema),
+            Arc::clone(&table.table),
+        ),
+        TableReference::partial(Arc::clone(&table.schema), Arc::clone(&table.table)),
+    ];
+    if &*table.catalog == crate::datafusion::SPICE_DEFAULT_CATALOG
+        && &*table.schema == crate::datafusion::SPICE_DEFAULT_SCHEMA
+    {
+        names.push(TableReference::bare(Arc::clone(&table.table)));
+    }
+    names
 }
 
 /// Where a batch of a dataset goes.
@@ -1404,6 +1436,28 @@ pub(crate) mod tests {
             format: FORMAT,
             outcome,
         }
+    }
+
+    /// A dataset's writer is found under any name of its table, and under no other table's.
+    #[tokio::test]
+    async fn a_writer_is_known_under_every_name_of_its_table() {
+        let df = instance(&[], "w", "http://127.0.0.1:1").await;
+        for name in ["ev", "public.ev", "spice.public.ev"] {
+            assert_eq!(known_writer(&df, name).as_deref(), Some("w"), "{name}");
+        }
+        for name in ["other.ev", "spice.other.ev", "evs", "public.evs"] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
+        let status = df.runtime_status();
+        let (_, writer) = tokio::sync::watch::channel(Some(Arc::<str>::from("x")));
+        status.set_dataset_writer(&TableReference::partial("other", "t"), writer);
+        assert_eq!(known_writer(&df, "other.t").as_deref(), Some("x"));
+        assert_eq!(known_writer(&df, "spice.other.t").as_deref(), Some("x"));
+        assert_eq!(
+            known_writer(&df, "t"),
+            None,
+            "a bare name is in the default schema"
+        );
     }
 
     /// A batch of a signal's records goes in format 2, which a publisher that reads only

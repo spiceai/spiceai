@@ -1,0 +1,43 @@
+name: object-native-otlp-rename-same-table
+tags: []
+description: >
+  A Cayenne file logs dataset renamed by an edit to another name for the same
+  table (`otel_logs` to `public.otel_logs`) should load under the new name
+  and keep storing the exports sent after the edit. It fails to load instead:
+  unloading the old name revokes the new load's acceleration bootstrap, and
+  every retry fails with "Bootstrap generation was consumed or superseded",
+  so the dataset stays in error and its exports are refused. The same
+  happens to a `sink` dataset with `otlp_logs: all`.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-rename-same-table
+  datasets:
+    - &logs
+      from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - start: {}
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: first
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['10', '10']] }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { <<: *logs, name: public.otel_logs }
+  - assert-status: { dataset: public.otel_logs, status: Ready }
+    eventually: 30s
