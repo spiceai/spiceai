@@ -71,6 +71,16 @@ limitations under the License.
 //! it was staging then are staged again. A batch that cannot be staged fails
 //! its exports, and the lane's next batch takes its number.
 //!
+//! Each dataset's stager is observed at every metrics collection, labelled
+//! by `dataset`: `otlp_staging_lanes_active` (lanes holding a batch staging or
+//! sent and not yet answered, of [`MAX_LANES`]), `otlp_staging_batches_in_flight`
+//! (of [`IN_FLIGHT`]), and the exports waiting for a lane as
+//! `otlp_staging_queue_exports`, `otlp_staging_queue_rows` and
+//! `otlp_staging_queue_bytes`. Lanes past the first open only once half a
+//! batch waits, so the lanes active under a steady load show how much of the
+//! dataset's staging it uses, and a queue that grows while every turn is
+//! held shows that the writer's commits, not staging, bound it.
+//!
 //! Limit: a batch whose outcome was still unknown at the deadline may yet
 //! commit (a writer that received it may finish its commit later), and so
 //! may the later batches of its slice already sent then, so the exporter's
@@ -87,6 +97,9 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use datafusion::common::TableReference;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use opentelemetry::KeyValue;
+use opentelemetry::global;
+use opentelemetry::metrics::ObservableGauge;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::Status;
@@ -189,6 +202,58 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
 static STAGERS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Stager>>>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
+/// What [`Stager::observe`] reports, at each collection, of every stager of
+/// this process. Kept for as long as the process runs.
+static GAUGES: LazyLock<Vec<ObservableGauge<u64>>> = LazyLock::new(|| {
+    let meter = global::meter("otlp");
+    let gauge = |name: &'static str, description: &'static str, read: fn(&Observed) -> u64| {
+        meter
+            .u64_observable_gauge(name)
+            .with_description(description)
+            .with_callback(move |observer| {
+                let stagers: Vec<(String, Arc<Stager>)> = STAGERS
+                    .lock()
+                    .iter()
+                    .map(|(dataset, stager)| (dataset.clone(), Arc::clone(stager)))
+                    .collect();
+                for (dataset, stager) in stagers {
+                    observer.observe(
+                        read(&stager.observe()),
+                        &[KeyValue::new("dataset", dataset)],
+                    );
+                }
+            })
+            .build()
+    };
+    vec![
+        gauge(
+            "otlp_staging_lanes_active",
+            "Lanes of each OpenTelemetry logs dataset's stager holding a batch staging or sent and not yet answered (at most 4).",
+            |o| o.lanes_active,
+        ),
+        gauge(
+            "otlp_staging_batches_in_flight",
+            "Batches of each OpenTelemetry logs dataset's stager staging or sent and not yet answered, across its lanes (at most 8).",
+            |o| o.batches_in_flight,
+        ),
+        gauge(
+            "otlp_staging_queue_exports",
+            "OpenTelemetry log exports waiting for a lane of each logs dataset's stager.",
+            |o| o.queue_exports,
+        ),
+        gauge(
+            "otlp_staging_queue_rows",
+            "Log records in the exports waiting for a lane of each OpenTelemetry logs dataset's stager.",
+            |o| o.queue_rows,
+        ),
+        gauge(
+            "otlp_staging_queue_bytes",
+            "In-memory bytes of the exports waiting for a lane of each OpenTelemetry logs dataset's stager.",
+            |o| o.queue_bytes,
+        ),
+    ]
+});
+
 /// Reads the test settings now, so they are logged at startup.
 pub(crate) fn check_settings() {
     LazyLock::force(&HOLD_SEND);
@@ -226,6 +291,19 @@ struct Stager {
     /// One permit per batch staging or sent and not yet answered
     /// ([`IN_FLIGHT`]).
     turns: Arc<Semaphore>,
+    /// Whether each lane holds a batch staging or sent and not yet answered,
+    /// as the lane last saw itself: for the metrics alone.
+    busy: [AtomicBool; MAX_LANES],
+}
+
+/// A stager as the metrics see it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Observed {
+    lanes_active: u64,
+    batches_in_flight: u64,
+    queue_exports: u64,
+    queue_rows: u64,
+    queue_bytes: u64,
 }
 
 /// One of a dataset's [`IN_FLIGHT`] batches, held from staging until the
@@ -312,6 +390,36 @@ impl Waiting {
 }
 
 impl Stager {
+    fn new() -> Self {
+        Self {
+            waiting: parking_lot::Mutex::new(Waiting::default()),
+            changed: Notify::new(),
+            places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
+            turns: Arc::new(Semaphore::new(IN_FLIGHT)),
+            busy: std::array::from_fn(|_| AtomicBool::new(false)),
+        }
+    }
+
+    /// The stager now. The exports a lane took back from a slice it gave up
+    /// are its own, not waiting here, and are not counted.
+    fn observe(&self) -> Observed {
+        let (queue_exports, queue_rows, queue_bytes) = {
+            let waiting = self.waiting.lock();
+            (waiting.exports.len(), waiting.rows, waiting.bytes)
+        };
+        Observed {
+            lanes_active: self
+                .busy
+                .iter()
+                .filter(|busy| busy.load(Ordering::Relaxed))
+                .count() as u64,
+            batches_in_flight: IN_FLIGHT.saturating_sub(self.turns.available_permits()) as u64,
+            queue_exports: queue_exports as u64,
+            queue_rows: queue_rows as u64,
+            queue_bytes: queue_bytes as u64,
+        }
+    }
+
     fn queue(&self, export: Export) {
         {
             let mut waiting = self.waiting.lock();
@@ -326,17 +434,15 @@ impl Stager {
 /// `dataset`'s stager, started on first use. Its lanes run on the query
 /// runtime, as commits do: staging encodes the rows into data files.
 fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
+    // Before `STAGERS` is held: registering a gauge waits for a collection
+    // running the gauges' callbacks, which take `STAGERS`.
+    LazyLock::force(&GAUGES);
     let mut stagers = STAGERS.lock();
     if let Some(stager) = stagers.get(dataset) {
         return Arc::clone(stager);
     }
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
-    let stager = Arc::new(Stager {
-        waiting: parking_lot::Mutex::new(Waiting::default()),
-        changed: Notify::new(),
-        places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
-        turns: Arc::new(Semaphore::new(IN_FLIGHT)),
-    });
+    let stager = Arc::new(Stager::new());
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
             Arc::clone(df),
@@ -422,7 +528,24 @@ struct Lane {
     last_staged: Option<tokio::time::Instant>,
 }
 
+/// Marks a lane not busy once its task ends, so a lane that stopped (a
+/// panic) is not counted as holding a batch.
+struct LaneExit {
+    stager: Arc<Stager>,
+    lane: usize,
+}
+
+impl Drop for LaneExit {
+    fn drop(&mut self) {
+        self.stager.busy[self.lane].store(false, Ordering::Relaxed);
+    }
+}
+
 async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc<Stager>) {
+    let _exit = LaneExit {
+        stager: Arc::clone(&stager),
+        lane,
+    };
     let mut state = Lane {
         df,
         dataset,
@@ -439,6 +562,11 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
         last_staged: None,
     };
     loop {
+        // Every change to the lane's batches ends an iteration.
+        state.stager.busy[state.index].store(
+            state.staging.is_some() || !state.in_flight.is_empty(),
+            Ordering::Relaxed,
+        );
         // Listening before looking, so a change after the look still wakes
         // the lane.
         let stager = Arc::clone(&state.stager);
@@ -880,12 +1008,7 @@ mod tests {
 
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {
-        Arc::new(Stager {
-            waiting: parking_lot::Mutex::new(Waiting::default()),
-            changed: Notify::new(),
-            places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
-            turns: Arc::new(Semaphore::new(IN_FLIGHT)),
-        })
+        Arc::new(Stager::new())
     }
 
     /// What the first lane takes: the rows of each export, or none.
@@ -1119,6 +1242,45 @@ mod tests {
             take(&stager, 1, &mut own).map(|(exports, _turn)| taken(&exports)),
             Some(vec![FLUSH_ROWS])
         );
+    }
+
+    /// The metrics read the exports waiting, the batches holding a turn and
+    /// the lanes that last saw themselves busy, and nothing a lane took.
+    #[test]
+    fn the_metrics_count_the_queue_the_turns_and_the_busy_lanes() {
+        let stager = empty_stager();
+        assert_eq!(stager.observe(), Observed::default());
+
+        stager.queue(export(&stager, 3));
+        stager.queue(export(&stager, 5));
+        assert_eq!(
+            stager.observe(),
+            Observed {
+                queue_exports: 2,
+                queue_rows: 8,
+                queue_bytes: 8,
+                ..Observed::default()
+            }
+        );
+
+        let mut own = VecDeque::new();
+        let (_exports, turn) = take(&stager, 0, &mut own).expect("the first lane takes any");
+        stager.busy[0].store(true, Ordering::Relaxed);
+        stager.busy[2].store(true, Ordering::Relaxed);
+        stager.queue(export(&stager, 7));
+        assert_eq!(
+            stager.observe(),
+            Observed {
+                lanes_active: 2,
+                batches_in_flight: 1,
+                queue_exports: 1,
+                queue_rows: 7,
+                queue_bytes: 7,
+            }
+        );
+
+        drop(turn);
+        assert_eq!(stager.observe().batches_in_flight, 0);
     }
 
     /// The deadline the tests give a batch, far below [`RESEND_DEADLINE`].

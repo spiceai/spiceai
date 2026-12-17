@@ -86,6 +86,11 @@ steps:
   - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' until a later batch of it reaches its writer" }
     eventually: 60s
     only: [b, c]
+  # While batch 2 is held, its lane is busy and its batch holds a turn.
+  - wait-metric: { name: otlp_staging_lanes_active, labels: { dataset: otel_logs }, above: 0, timeout: 30s }
+    only: [b, c]
+  - wait-metric: { name: otlp_staging_batches_in_flight, labels: { dataset: otel_logs }, above: 0, timeout: 30s }
+    only: [b, c]
   - background: { id: late, otlp-logs: { exports: 4, records: 50 }, concurrency: 1 }
     only: [b, c]
   - stop-background: late
@@ -108,6 +113,12 @@ steps:
         - ['b', 'load', '2000', '40']
         - ['c', 'late', '200', '4']
         - ['c', 'load', '2000', '40']
+
+  # Every export is answered: no lane is busy, no batch holds a turn, and
+  # nothing waits.
+  - wait-metric: { name: otlp_staging_lanes_active, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
+  - wait-metric: { name: otlp_staging_batches_in_flight, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
+  - wait-metric: { name: otlp_staging_queue_exports, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
 
   # Every instance stored its exports through staged batches, A, which
   # writes the dataset, included.
