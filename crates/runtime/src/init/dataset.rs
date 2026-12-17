@@ -820,8 +820,8 @@ impl Runtime {
         if permanent {
             error_spaced!(
                 spaced_tracer,
-                "Error initializing dataset {}. {err}",
-                ds_name.table()
+                key = refusal_log_key(ds_name, &err.to_string()),
+                "Error initializing dataset {ds_name}. {err}"
             );
             return PermanentDatasetFailureSnafu {
                 dataset: ds_name.clone(),
@@ -1720,7 +1720,11 @@ impl Runtime {
                 metrics::datasets::LOAD_ERROR.add(1, &[]);
                 let spaced_tracer = Arc::clone(&self.spaced_tracer);
                 if !err.is_retriable() {
-                    error_spaced!(spaced_tracer, key = load_failure_log_key(&ds.name), "{err}");
+                    error_spaced!(
+                        spaced_tracer,
+                        key = refusal_log_key(&ds.name, &err.to_string()),
+                        "{err}"
+                    );
                     return PermanentDatasetFailureSnafu {
                         dataset: ds.name.clone(),
                         reason: err.to_string(),
@@ -2058,7 +2062,11 @@ impl Runtime {
                 }
                 metrics::datasets::LOAD_ERROR.add(1, &[]);
                 if permanent {
-                    error_spaced!(spaced_tracer, key = load_failure_log_key(&ds.name), "{err}");
+                    error_spaced!(
+                        spaced_tracer,
+                        key = refusal_log_key(&ds.name, &err.to_string()),
+                        "{err}"
+                    );
                     return PermanentDatasetFailureSnafu {
                         dataset: ds.name.clone(),
                         reason: err.to_string(),
@@ -4173,14 +4181,26 @@ fn preflight_dataset(
     Err(refuse_permanently(ds, status, spaced_tracer, &err))
 }
 
-/// The key that rate-limits `dataset`'s load-failure lines on the runtime's
-/// shared `SpacedTracer`.
+/// The key that rate-limits `dataset`'s retriable load-failure lines on the
+/// runtime's shared `SpacedTracer`.
 ///
 /// It is per dataset, so one dataset's failure cannot hide another's. It also
 /// differs from the dataset-name key of the connector and accelerator failure
 /// lines, so a load failure does not hide those lines for the same dataset.
 fn load_failure_log_key(dataset: &TableReference) -> String {
     format!("load failure: {dataset}")
+}
+
+/// The key that rate-limits the line reporting that `dataset`'s configuration
+/// was refused (`refusal`) on the runtime's shared `SpacedTracer`.
+///
+/// A refused configuration is not retried, and its line is the one place its
+/// cause is reported: the answer to an OpenTelemetry export the dataset cannot
+/// store points there. So only the same refusal of the same dataset, already
+/// logged within the interval, holds the line back: not another dataset with
+/// the same table name, nor a retriable failure of this one.
+fn refusal_log_key(dataset: &TableReference, refusal: &str) -> String {
+    format!("refused: {dataset}: {refusal}")
 }
 
 /// Whether `err`, ending a dataset's load retries, means the dataset will not
@@ -4221,8 +4241,8 @@ fn refuse_permanently(
     metrics::datasets::LOAD_ERROR.add(1, &[]);
     error_spaced!(
         spaced_tracer,
-        "Refusing to load dataset {}. {err}",
-        ds_name.table()
+        key = refusal_log_key(ds_name, &err.to_string()),
+        "Refusing to load dataset {ds_name}. {err}"
     );
 
     PermanentDatasetFailureSnafu {
@@ -6479,6 +6499,75 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             ["time_column_a", "time_column_b", "changes_a", "changes_b"].map(failures_of),
             [1, 1, 1, 1],
             "each failing dataset must log its own failure, once per interval: {lines:#?}"
+        );
+    }
+
+    /// A refused configuration is logged once, and that line is the one place
+    /// its cause is reported: the answer to an OpenTelemetry export the dataset
+    /// cannot store points there. So the rate limiter must not hold it back for
+    /// another dataset's refusal with the same table name, nor for a retriable
+    /// failure of the same dataset, inside the interval.
+    #[test]
+    fn each_refused_configuration_logs_its_refusal() {
+        let lines = crate::tracing_util::warn_lines_emitted_by(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("to build a test runtime")
+                .block_on(async {
+                    register_connector_factory("schema_only", Arc::new(SchemaOnlyConnectorFactory))
+                        .await;
+                    let runtime = Arc::new(crate::Runtime::builder().build().await);
+                    // `write_mode: write_back` without `refresh_mode: changes` is
+                    // refused before the load starts, for two datasets that share
+                    // a table name, and the first is refused again.
+                    for name in ["app.refused", "audit.refused", "app.refused"] {
+                        let ds = accelerated_schema_only_dataset(&runtime, name, |dataset| {
+                            if let Some(acceleration) = dataset.acceleration.as_mut() {
+                                acceleration.write_mode =
+                                    spicepod::acceleration::WriteMode::WriteBack;
+                                acceleration.refresh_mode =
+                                    Some(spicepod::acceleration::RefreshMode::Full);
+                            }
+                        });
+                        runtime
+                            .try_load_dataset_once(ds, BootstrapStatus::None, None)
+                            .await
+                            .expect_err("write-back without its prerequisites should be refused");
+                    }
+                    // A retriable failure of one dataset, then a refusal of its
+                    // next configuration.
+                    let ds = accelerated_schema_only_dataset(&runtime, "edited", |dataset| {
+                        if let Some(acceleration) = dataset.acceleration.as_mut() {
+                            acceleration.refresh_mode =
+                                Some(spicepod::acceleration::RefreshMode::Changes);
+                        }
+                    });
+                    runtime
+                        .try_load_dataset_once(ds, BootstrapStatus::None, None)
+                        .await
+                        .expect_err(
+                            "a changes load over a source without a change stream should fail",
+                        );
+                    let ds = accelerated_schema_only_dataset(&runtime, "edited", |dataset| {
+                        dataset.time_column = Some("not_in_the_source_schema".to_string());
+                    });
+                    runtime
+                        .try_load_dataset_once(ds, BootstrapStatus::None, None)
+                        .await
+                        .expect_err("a missing time column should fail the load");
+                });
+        });
+
+        let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(
+            [
+                count("Refusing to load dataset app.refused. "),
+                count("Refusing to load dataset audit.refused. "),
+                count("not_in_the_source_schema"),
+            ],
+            [1, 1, 1],
+            "each refused configuration must log its refusal, once per interval: {lines:#?}"
         );
     }
 
