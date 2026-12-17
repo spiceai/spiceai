@@ -2445,7 +2445,7 @@ impl Inner {
     /// nothing. Otherwise its scopes learn their changes were dropped, as they
     /// do when the history no longer holds the evidence. Nothing here waits,
     /// so the scopes are told in the same step that installs that history.
-    fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
+    pub(super) fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
         let unconfirmed = self.unconfirmed.take();
         let pending_message = unconfirmed
             .as_ref()

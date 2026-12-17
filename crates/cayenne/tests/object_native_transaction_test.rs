@@ -841,3 +841,75 @@ async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() 
         [Some(5), Some(6)]
     );
 }
+
+/// The commit of a transaction across datasets is recorded, and the record
+/// that applies it on one of them cannot be uploaded. That change is known not
+/// to have committed, but the dataset must not go on without it: its part of
+/// the transaction would stay unapplied, with its table reserved, until a
+/// restart. Its log reads its state back instead, which applies the recorded
+/// commit.
+#[tokio::test]
+async fn a_recorded_commit_whose_record_cannot_be_uploaded_is_still_applied() {
+    let (faults, _store, catalog, orders, audit) = setup_with(NativeCatalogConfig {
+        // Every record is an object of its own.
+        log: object_store_occ::headlog::HeadLogConfig {
+            spill_above_bytes: 32,
+            ..object_store_occ::headlog::HeadLogConfig::default()
+        },
+        publish_attempts: 2,
+        retry_delay: std::time::Duration::from_millis(10),
+        ..NativeCatalogConfig::default()
+    })
+    .await;
+    let records = catalog
+        .dataset_log("orders")
+        .expect("orders has a log")
+        .join("records");
+    let is_record = move |path: &Path| path.prefix_matches(&records);
+
+    faults.arm(Op::Create, is_decision, Fault::Hold);
+    let transaction = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let (orders, audit) = (orders.clone(), audit.clone());
+        async move { catalog.commit_publications(&across(&orders, &audit)).await }
+    });
+    let decision = tokio::time::timeout(std::time::Duration::from_secs(20), faults.wait_held(None))
+        .await
+        .expect("the transaction records its decision");
+    let refused = |faults: &FaultStore| {
+        faults
+            .blocked()
+            .iter()
+            .filter(|(path, _, _)| is_record(path))
+            .count()
+    };
+    assert_eq!(refused(&faults), 0, "both datasets prepared");
+    faults.fail_while(Op::Create, is_record.clone());
+    faults.deliver(decision).await.expect("the decision lands");
+    faults.respond(decision).expect("release its response");
+    // Reported either way: what matters is that the recorded commit applies.
+    let _reported = tokio::time::timeout(std::time::Duration::from_secs(20), transaction)
+        .await
+        .expect("the transaction answers")
+        .expect("the transaction's task");
+    assert!(
+        refused(&faults) >= 3,
+        "premise: the upload and both of its retries were refused: {}",
+        refused(&faults)
+    );
+    faults.clear_rules();
+
+    let started = std::time::Instant::now();
+    while published(&catalog, &orders, &audit).await != [Some(5), Some(6)] {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the recorded commit must apply to both datasets: {:?}",
+            published(&catalog, &orders, &audit).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    catalog
+        .commit_publications(&[publication(&orders, "orders-later", 7)])
+        .await
+        .expect("the dataset's table is no longer reserved");
+}

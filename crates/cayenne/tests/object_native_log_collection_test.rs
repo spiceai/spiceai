@@ -30,9 +30,12 @@ use cayenne::MetadataCatalog;
 use cayenne::metadata::{CreateTableOptions, InlinedData, VortexConfig};
 use cayenne::metastore::object_native::{NativeCatalogConfig, ObjectNativeCatalog};
 use futures::TryStreamExt;
-use object_store::{ObjectStore, memory::InMemory, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
 use object_store_occ::headlog::HeadLogConfig;
-use object_store_sim::fault::FaultStore;
+use object_store_sim::{
+    Op,
+    fault::{Fault, FaultStore},
+};
 
 const ROUNDS: usize = 40;
 const COMMITS_PER_ROUND: usize = 16;
@@ -77,7 +80,14 @@ async fn log_objects(store: &Arc<dyn ObjectStore>) -> usize {
 /// log object count after each round and the store.
 async fn sustained(retention: Duration) -> (Vec<usize>, Arc<dyn ObjectStore>, String) {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    sustained_over(&faults, retention).await
+}
+
+async fn sustained_over(
+    faults: &Arc<FaultStore>,
+    retention: Duration,
+) -> (Vec<usize>, Arc<dyn ObjectStore>, String) {
+    let store: Arc<dyn ObjectStore> = Arc::clone(faults) as Arc<dyn ObjectStore>;
     let catalog = ObjectNativeCatalog::create_with_config(
         Arc::clone(&store),
         Path::from("catalog"),
@@ -187,6 +197,68 @@ async fn sustained_commits_keep_log_objects_bounded_and_every_row() {
         };
         assert_eq!(row.data_ipc, payload(row.sequence_number, size));
     }
+}
+
+/// The upload of a spilled payload lands, its response is lost, and the read
+/// that would find it fails too. The payload is uploaded again under another
+/// name, so nothing names the first object, and the collection removes it with
+/// the objects of its commit; the row is committed once.
+#[tokio::test]
+async fn a_payload_uploaded_twice_is_committed_once_and_both_objects_are_collected() {
+    let is_payload = |path: &Path| path.as_ref().contains("/records/");
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    faults.arm(Op::Create, is_payload, Fault::DropResponse);
+    faults.arm(Op::Get, is_payload, Fault::Fail);
+    let (_, store, table_id) = sustained_over(&faults, RETENTION).await;
+
+    let uploaded: Vec<Path> = faults
+        .log()
+        .into_iter()
+        .filter(|applied| {
+            applied.op == Op::Create && is_payload(&applied.path) && applied.result.is_ok()
+        })
+        .map(|applied| applied.path)
+        .take(2)
+        .collect();
+    let commits: Vec<&str> = uploaded
+        .iter()
+        .filter_map(|path| path.filename()?.split_once('-').map(|(commit, _)| commit))
+        .collect();
+    assert!(
+        commits.len() == 2 && commits[0] == commits[1],
+        "the first payload was uploaded twice for one commit: {uploaded:?}"
+    );
+    for path in &uploaded {
+        assert!(
+            matches!(
+                store.head(path).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "{path} is still in the store after its commit's objects were collected"
+        );
+    }
+
+    let reopened = ObjectNativeCatalog::open_with_config(
+        Arc::clone(&store),
+        Path::from("catalog"),
+        config(RETENTION),
+    )
+    .await
+    .expect("reopen");
+    let mut sequences: Vec<i64> = reopened
+        .get_inlined_data(&table_id)
+        .await
+        .expect("rows after reopen")
+        .iter()
+        .map(|row| row.sequence_number)
+        .collect();
+    sequences.sort_unstable();
+    let total = i64::try_from(ROUNDS * COMMITS_PER_ROUND).expect("small");
+    assert_eq!(
+        sequences,
+        (1..=total).collect::<Vec<_>>(),
+        "every row is committed once"
+    );
 }
 
 /// Without a collection that comes due, the same history keeps every object.

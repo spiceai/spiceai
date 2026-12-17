@@ -975,96 +975,427 @@ async fn a_group_commit_of_many_changes_is_acknowledged() {
 }
 
 /// A group commit whose caller stops waiting while the commit uploads its
-/// spilled record. The changes it took are either in the log or gone: the
-/// catalog reads what the log holds, then and after the next commit.
+/// spilled record. The commit goes on without its caller, so the change it
+/// took lands: the catalog reads what the log holds, then and after the next
+/// commit.
 #[tokio::test]
 async fn a_group_commit_whose_caller_stops_during_its_spill_keeps_reads_on_the_log() {
-    use cayenne::MetadataCatalog;
-    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-    let catalog = Arc::new(
-        ObjectNativeCatalog::create_with_config(
-            Arc::clone(&store),
-            Path::from("catalog"),
-            cayenne::metastore::object_native::NativeCatalogConfig {
-                log: object_store_occ::headlog::HeadLogConfig {
-                    spill_above_bytes: 64,
-                    ..object_store_occ::headlog::HeadLogConfig::default()
+    caller_stops_during_the_spill(true).await;
+}
+
+/// A commit made at once whose caller stops waiting while the commit uploads
+/// its spilled record. It stops before the head was written, so its change is
+/// gone: the catalog reads what the log holds, then and after the next commit.
+#[tokio::test]
+async fn a_commit_made_at_once_whose_caller_stops_during_its_spill_keeps_reads_on_the_log() {
+    caller_stops_during_the_spill(false).await;
+}
+
+async fn caller_stops_during_the_spill(grouped: bool) {
+    let log = Spilling::new().await;
+    log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
+    let value = vec![b'x'; 1024];
+    let write = tokio::spawn(log.set(CHECKPOINT, &value, grouped));
+    let held = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        log.faults.wait_held(None),
+    )
+    .await
+    .expect("the commit uploads its spilled record");
+    write.abort();
+    assert!(
+        write.await.is_err_and(|error| error.is_cancelled()),
+        "the caller stopped"
+    );
+    log.faults.clear_rules();
+    log.faults
+        .deliver(held)
+        .await
+        .expect("the held upload lands");
+    log.faults
+        .respond(held)
+        .expect("release the upload's response");
+
+    // A read may answer the state from before a commit still in flight, and
+    // never a change the log does not hold.
+    if let Ok(here) = log.catalog.sidecar_value(CHECKPOINT).await
+        && (here.is_some() || !grouped)
+    {
+        assert_eq!(
+            here,
+            committed_value(&log.store, CHECKPOINT).await,
+            "the catalog reads a change the log does not hold"
+        );
+    }
+    // Waits for a commit still in flight, or for the log to be read back.
+    let later = log.set(APPLIED, b"3", false).await;
+    let here = log
+        .catalog
+        .sidecar_value(CHECKPOINT)
+        .await
+        .expect("the catalog reads once the log accepts changes again");
+    let committed = committed_value(&log.store, CHECKPOINT).await;
+    later.expect("the log accepts changes again");
+    assert_eq!(here, committed, "the catalog reads what the log holds");
+    assert_eq!(
+        committed_value(&log.store, APPLIED).await,
+        Some(b"3".to_vec())
+    );
+    assert_eq!(committed, grouped.then_some(value));
+}
+
+/// A catalog with a dataset `orders`, whose log puts a record of more than 256
+/// bytes in an object of its own before the head names it.
+struct Spilling {
+    faults: Arc<FaultStore>,
+    /// The store under the faults, which another instance reaches directly.
+    store: Arc<dyn ObjectStore>,
+    catalog: Arc<ObjectNativeCatalog>,
+    orders: String,
+    log: Path,
+}
+
+const CHECKPOINT: &str = "spice_sys_checkpoint/orders";
+const APPLIED: &str = "spice_sys_applied_lsn/orders";
+
+impl Spilling {
+    async fn new() -> Self {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
+        let catalog = Arc::new(
+            ObjectNativeCatalog::create_with_config(
+                Arc::clone(&faults) as Arc<dyn ObjectStore>,
+                Path::from("catalog"),
+                cayenne::metastore::object_native::NativeCatalogConfig {
+                    log: object_store_occ::headlog::HeadLogConfig {
+                        spill_above_bytes: 256,
+                        ..object_store_occ::headlog::HeadLogConfig::default()
+                    },
+                    publish_attempts: 2,
+                    retry_delay: std::time::Duration::from_millis(10),
+                    ..cayenne::metastore::object_native::NativeCatalogConfig::default()
                 },
-                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
-            },
+            )
+            .await
+            .expect("create the catalog"),
+        );
+        let orders = create(&catalog, "orders").await;
+        let log = catalog.dataset_log("orders").expect("orders has a log");
+        Self {
+            faults,
+            store,
+            catalog,
+            orders,
+            log,
+        }
+    }
+
+    /// Whether `path` is the object of a record of orders' log.
+    fn is_record(&self) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
+        let records = format!("{}/records/", self.log);
+        move |path: &Path| path.as_ref().starts_with(&records)
+    }
+
+    /// The records of orders' log the faults refused.
+    fn refused_records(&self) -> usize {
+        let is_record = self.is_record();
+        self.faults
+            .blocked()
+            .iter()
+            .filter(|(path, _, _)| is_record(path))
+            .count()
+    }
+
+    /// Set `key` and commit it: in a group commit, or at once outside a
+    /// deferred scope.
+    fn set(
+        &self,
+        key: &'static str,
+        value: &[u8],
+        grouped: bool,
+    ) -> impl Future<Output = cayenne::catalog::CatalogResult<()>> + Send + 'static {
+        use cayenne::MetadataCatalog;
+        let catalog = Arc::clone(&self.catalog);
+        let orders = self.orders.clone();
+        let value = value.to_vec();
+        async move {
+            if !grouped {
+                return catalog.set_sidecar_value(key, Some(value)).await;
+            }
+            cayenne::catalog::with_deferred_commits(async {
+                catalog.set_sidecar_value(key, Some(value)).await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    }
+
+    /// What the catalog reads for `key`, which never waits for a commit.
+    async fn read(&self, key: &str) -> Option<Vec<u8>> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.catalog.sidecar_value(key),
         )
         .await
-        .expect("create the catalog"),
-    );
-    let orders = create(&catalog, "orders").await;
-    let log = catalog.dataset_log("orders").expect("orders has a log");
-    let prefix = log.to_string();
-    // Hold the spilled record's upload: a create-only write under orders' log
-    // that is not its head.
-    faults.arm(
-        Op::Create,
-        move |path: &Path| path.as_ref().starts_with(&prefix) && !path.as_ref().ends_with("/head"),
-        Fault::Hold,
-    );
-    let value = vec![b'x'; 256];
-    let flush = tokio::spawn({
-        let catalog = Arc::clone(&catalog);
-        let orders = orders.clone();
-        let value = value.clone();
+        .expect("a read does not wait for a commit")
+        .expect("read")
+    }
+
+    async fn head(&self) -> object_store_occ::headlog::Head {
+        let (reader, _) = Reader::open(Arc::clone(&self.store), self.log.clone())
+            .await
+            .expect("open the head log");
+        reader.state().head.clone()
+    }
+}
+
+/// The upload of a record's object fails before the head is written, so
+/// nothing that could land was sent: the upload is sent again, and the change
+/// commits once.
+#[tokio::test]
+async fn a_change_whose_record_upload_fails_is_uploaded_again_and_commits_once() {
+    for grouped in [true, false] {
+        let log = Spilling::new().await;
+        let before = log.head().await;
+        for _ in 0..2 {
+            log.faults.arm(Op::Create, log.is_record(), Fault::Fail);
+        }
+        let value = vec![b'x'; 1024];
+        log.set(CHECKPOINT, &value, grouped)
+            .await
+            .expect("the failed upload is sent again");
+        assert_eq!(
+            log.refused_records(),
+            2,
+            "grouped {grouped}: both faults hit"
+        );
+        let after = log.head().await;
+        assert_eq!(
+            (after.commit, after.lease),
+            (before.commit + 1, before.lease),
+            "grouped {grouped}: one commit, by the same writer"
+        );
+        assert_eq!(log.read(CHECKPOINT).await.as_ref(), Some(&value));
+        assert_eq!(
+            committed_value(&log.store, CHECKPOINT).await,
+            Some(value),
+            "grouped {grouped}: the log holds the change"
+        );
+    }
+}
+
+/// A record whose upload fails until its retries end was never named by a head
+/// this writer sent, so its change is known not to be saved. The writer is told
+/// that, not that the outcome is unknown, and the log keeps serving what
+/// committed and accepts the next change, without reading its state back.
+#[tokio::test]
+async fn a_change_whose_record_never_uploads_is_not_saved_and_the_log_goes_on() {
+    for grouped in [true, false] {
+        let log = Spilling::new().await;
+        log.set(CHECKPOINT, b"1", grouped)
+            .await
+            .expect("the first change commits");
+        let before = log.head().await;
+        log.faults.fail_while(Op::Create, log.is_record());
+
+        let failed = log
+            .set(CHECKPOINT, &[b'x'; 1024], grouped)
+            .await
+            .expect_err("the record was never uploaded")
+            .to_string();
+        assert!(
+            failed.contains("Dataset 'orders' (cayenne) did not save this change")
+                && !failed.contains("unknown"),
+            "grouped {grouped}: {failed}"
+        );
+        assert_eq!(
+            log.refused_records(),
+            3,
+            "grouped {grouped}: the upload was sent once and retried twice"
+        );
+        assert_eq!(
+            log.read(CHECKPOINT).await,
+            Some(b"1".to_vec()),
+            "grouped {grouped}: the catalog reads what committed"
+        );
+
+        // Small enough for the head, so it needs no upload.
+        log.set(APPLIED, b"2", grouped)
+            .await
+            .expect("the log accepts the next change while uploads still fail");
+        log.faults.clear_rules();
+        let later = vec![b'y'; 1024];
+        log.set(CHECKPOINT, &later, grouped)
+            .await
+            .expect("a later change commits once uploads succeed");
+
+        let after = log.head().await;
+        assert_eq!(
+            (after.commit, after.lease),
+            (before.commit + 2, before.lease),
+            "grouped {grouped}: the two later changes committed, by the same writer"
+        );
+        for (key, value) in [(CHECKPOINT, later), (APPLIED, b"2".to_vec())] {
+            assert_eq!(log.read(key).await.as_ref(), Some(&value));
+            assert_eq!(
+                committed_value(&log.store, key).await,
+                Some(value),
+                "grouped {grouped}: the log holds {key}"
+            );
+        }
+    }
+}
+
+/// While a group commit uploads its record, other writes buffer their changes
+/// and reads answer what committed. Once the upload lands, the next commit
+/// carries what they buffered.
+#[tokio::test]
+async fn changes_buffer_while_a_group_commit_uploads_its_record() {
+    use cayenne::MetadataCatalog;
+    let log = Spilling::new().await;
+    let before = log.head().await.commit;
+    log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
+    let value = vec![b'x'; 1024];
+    let first = tokio::spawn(log.set(CHECKPOINT, &value, true));
+    let held = log.faults.wait_held(None).await;
+
+    let (buffered, is_buffered) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn({
+        let catalog = Arc::clone(&log.catalog);
+        let orders = log.orders.clone();
         async move {
             cayenne::catalog::with_deferred_commits(async {
                 catalog
-                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(value))
+                    .set_sidecar_value(APPLIED, Some(b"2".to_vec()))
                     .await?;
+                let _ = buffered.send(());
                 catalog.commit_pending_for(&orders).await
             })
             .await
         }
     });
-    let held = tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_held(None))
+    tokio::time::timeout(std::time::Duration::from_secs(10), is_buffered)
         .await
-        .expect("the group commit uploads its spilled record");
-    flush.abort();
-    let aborted = flush.await;
-    assert!(
-        aborted.is_err_and(|error| error.is_cancelled()),
-        "the caller stopped"
-    );
-    faults.clear_rules();
-    faults.deliver(held).await.expect("the held upload lands");
-    faults.respond(held).expect("release the upload's response");
+        .expect("a write buffers its change while the record of another uploads")
+        .expect("the change was buffered");
+    assert_eq!(log.read(CHECKPOINT).await, None);
+    assert_eq!(log.read(APPLIED).await, None);
 
-    let here = catalog.sidecar_value("spice_sys_checkpoint/orders").await;
-    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
-    eprintln!(
-        "after the stopped commit: catalog reads {:?}, the log holds {:?}",
-        here.as_ref().map(|v| v.as_ref().map(Vec::len)),
-        committed.as_ref().map(Vec::len)
+    log.faults.deliver(held).await.expect("the upload lands");
+    log.faults.respond(held).expect("answer the upload");
+    first
+        .await
+        .expect("the first write")
+        .expect("the first change commits");
+    second
+        .await
+        .expect("the second write")
+        .expect("the buffered change commits");
+    assert_eq!(log.head().await.commit, before + 2);
+    assert_eq!(
+        committed_value(&log.store, CHECKPOINT).await,
+        Some(value),
+        "the log holds the first change"
     );
-    if let Ok(here) = here {
-        assert_eq!(
-            here, committed,
-            "the catalog reads a change the log does not hold"
+    assert_eq!(
+        committed_value(&log.store, APPLIED).await,
+        Some(b"2".to_vec()),
+        "the log holds the buffered change"
+    );
+}
+
+/// A change buffered behind a commit whose record never uploads was applied on
+/// top of that commit's changes, so it is dropped with them: its writer is told
+/// it was not saved, and no later commit carries either.
+#[tokio::test]
+async fn a_change_buffered_behind_a_record_that_never_uploads_is_not_committed_later() {
+    use cayenne::MetadataCatalog;
+    let log = Spilling::new().await;
+    log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
+    let first = tokio::spawn(log.set(CHECKPOINT, &[b'x'; 1024], true));
+    let held = log.faults.wait_held(None).await;
+    let (buffered, is_buffered) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn({
+        let catalog = Arc::clone(&log.catalog);
+        let orders = log.orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value(APPLIED, Some(b"2".to_vec()))
+                    .await?;
+                let _ = buffered.send(());
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), is_buffered)
+        .await
+        .expect("a write buffers its change while the record of another uploads")
+        .expect("the change was buffered");
+    log.faults.fail_while(Op::Create, log.is_record());
+    log.faults.drop_response(held).expect("the upload fails");
+    for (write, name) in [(first, "first"), (second, "second")] {
+        let failed = write
+            .await
+            .expect("the write")
+            .expect_err("neither change was saved")
+            .to_string();
+        assert!(
+            failed.contains("Dataset 'orders' (cayenne) did not save this change"),
+            "{name}: {failed}"
         );
     }
-    let later = catalog
-        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"3".to_vec()))
-        .await;
-    let here = catalog.sidecar_value("spice_sys_checkpoint/orders").await;
-    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
-    eprintln!(
-        "after the next commit ({:?}): catalog reads {:?}, the log holds {:?}",
-        later.as_ref().map(|()| "ok"),
-        here.as_ref().map(|v| v.as_ref().map(Vec::len)),
-        committed.as_ref().map(Vec::len)
+    log.faults.clear_rules();
+    log.set("spice_sys_other/orders", b"3", true)
+        .await
+        .expect("a later change commits");
+    for key in [CHECKPOINT, APPLIED] {
+        assert_eq!(log.read(key).await, None, "the catalog reads {key}");
+        assert_eq!(
+            committed_value(&log.store, key).await,
+            None,
+            "the log holds {key}, whose writer was told it was not saved"
+        );
+    }
+}
+
+/// Another instance takes the log over while the upload of a record fails: the
+/// writer it replaced learns so before it sends the record again, and serves
+/// what the new writer committed.
+#[tokio::test]
+async fn a_writer_replaced_while_its_record_upload_fails_stops_and_follows() {
+    let log = Spilling::new().await;
+    log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
+    let write = tokio::spawn(log.set(CHECKPOINT, &[b'x'; 1024], true));
+    let held = log.faults.wait_held(None).await;
+    let successor = ObjectNativeCatalog::open(Arc::clone(&log.store), Path::from("catalog"))
+        .await
+        .expect("another instance takes the log over");
+    successor
+        .set_sidecar_value(APPLIED, Some(b"successor".to_vec()))
+        .await
+        .expect("the new writer commits");
+
+    log.faults.fail_while(Op::Create, log.is_record());
+    log.faults.drop_response(held).expect("the upload fails");
+    let replaced = write
+        .await
+        .expect("the write")
+        .expect_err("the replaced writer commits nothing")
+        .to_string();
+    assert!(
+        replaced.contains("Dataset 'orders' (cayenne) is now written by another instance")
+            && replaced.contains("The change was not saved"),
+        "{replaced}"
     );
-    later.expect("the log accepts changes again");
+    assert_eq!(log.refused_records(), 0, "it uploads nothing more");
     assert_eq!(
-        here.expect("the catalog reads once the log accepts changes again"),
-        committed,
-        "the catalog reads a change the log does not hold"
+        log.read(APPLIED).await,
+        Some(b"successor".to_vec()),
+        "it serves what the new writer committed"
     );
+    assert_eq!(log.read(CHECKPOINT).await, None);
 }
 
 async fn head_lease_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
