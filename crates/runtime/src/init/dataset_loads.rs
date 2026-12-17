@@ -60,11 +60,12 @@ pub(crate) struct DatasetLoads {
     // Only needed until startup takes its app snapshot. Applies after that
     // point are serialized with startup dispatch by the runtime's apply lock.
     before_startup: parking_lot::Mutex<Option<HashSet<ResolvedTableReference>>>,
-    /// Datasets whose configuration was refused ([`DatasetLoads::refuse`]).
-    refused: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
-    /// The spicepod names of the datasets whose definition was rejected before any load
-    /// ([`DatasetLoads::reject_definitions`]).
-    rejected: parking_lot::Mutex<HashSet<String>>,
+    /// Datasets whose configuration was refused, with the error that refused it
+    /// ([`DatasetLoads::refuse`]).
+    refused: parking_lot::Mutex<HashMap<ResolvedTableReference, String>>,
+    /// The spicepod names of the datasets whose definition was rejected before any load,
+    /// with the error that rejected it ([`DatasetLoads::reject_definitions`]).
+    rejected: parking_lot::Mutex<HashMap<String, String>>,
 }
 
 impl Default for DatasetLoads {
@@ -72,8 +73,8 @@ impl Default for DatasetLoads {
         Self {
             loads: parking_lot::Mutex::new(HashMap::new()),
             before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
-            refused: parking_lot::Mutex::new(HashSet::new()),
-            rejected: parking_lot::Mutex::new(HashSet::new()),
+            refused: parking_lot::Mutex::new(HashMap::new()),
+            rejected: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -169,11 +170,12 @@ impl DatasetLoads {
     /// load it can succeed, so none is retried. It holds until a load of `name` begins
     /// ([`Self::begin`]) or attempts it again ([`Self::attempting`]), which is how a
     /// configuration that changed is loaded. An edit that changes nothing a load reads loads
-    /// nothing, so the configuration it leaves stays refused.
-    pub(crate) fn refuse(&self, name: &TableReference) {
+    /// nothing, so the configuration it leaves stays refused. `cause` is the error that
+    /// refused it.
+    pub(crate) fn refuse(&self, name: &TableReference, cause: String) {
         self.refused
             .lock()
-            .insert(resolve_table_reference(name.clone()));
+            .insert(resolve_table_reference(name.clone()), cause);
     }
 
     /// Notes that an attempt to load `name` started, so whatever refusal an earlier attempt
@@ -188,30 +190,43 @@ impl DatasetLoads {
     pub(crate) fn is_refused(&self, name: &TableReference) -> bool {
         self.refused
             .lock()
-            .contains(&resolve_table_reference(name.clone()))
+            .contains_key(&resolve_table_reference(name.clone()))
     }
 
-    /// Whether `name` was refused and no load of it is running, so nothing will register a
-    /// table for it until its configuration changes. A refusal while a load runs is not
+    /// The error that refused `name`, when no load of it is running, so nothing will register
+    /// a table for it until its configuration changes. A refusal while a load runs is not
     /// trusted: it may come from the configuration that load replaces (a deferred dataset
     /// whose first query fails after an edit), and the load decides the configuration's
     /// outcome itself.
-    pub(crate) fn refuses(&self, name: &TableReference) -> bool {
-        !self.is_active(name) && self.is_refused(name)
+    pub(crate) fn refusal(&self, name: &TableReference) -> Option<String> {
+        if self.is_active(name) {
+            return None;
+        }
+        self.refused
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .cloned()
     }
 
-    /// Records `names`, the spicepod names of the datasets the app being applied defines but
-    /// that are rejected before any load (an invalid setting, a name the runtime does not
-    /// take), in place of the previous app's. Such a definition never loads, whatever an
-    /// earlier definition's load does, until the spicepod changes it.
-    pub(crate) fn reject_definitions(&self, names: HashSet<String>) {
-        *self.rejected.lock() = names;
+    /// Records `rejected`, the spicepod names of the datasets the app being applied defines
+    /// but that are rejected before any load (an invalid setting, a name the runtime does not
+    /// take), each with the error that rejected it, in place of the previous app's. Such a
+    /// definition never loads, whatever an earlier definition's load does, until the spicepod
+    /// changes it.
+    pub(crate) fn reject_definitions(&self, rejected: HashMap<String, String>) {
+        *self.rejected.lock() = rejected;
     }
 
     /// Whether the dataset the spicepod names `name` has a definition that was rejected
     /// before any load ([`Self::reject_definitions`]).
     pub(crate) fn rejects(&self, name: &str) -> bool {
-        self.rejected.lock().contains(name)
+        self.rejected.lock().contains_key(name)
+    }
+
+    /// The error that rejected the definition the spicepod gives `name`, while
+    /// [`Self::rejects`] holds.
+    pub(crate) fn rejection(&self, name: &str) -> Option<String> {
+        self.rejected.lock().get(name).cloned()
     }
 
     /// Whether a load of `name` that has not been superseded may still register a table that
@@ -314,10 +329,15 @@ mod tests {
         let qualified = TableReference::partial("public", "spans");
         assert!(!loads.is_refused(&spans), "nothing is refused at first");
 
-        loads.refuse(&spans);
+        loads.refuse(&spans, "no time format".to_string());
         assert!(
             loads.is_refused(&qualified),
             "a refusal holds for every way of naming the dataset"
+        );
+        assert_eq!(
+            loads.refusal(&qualified).as_deref(),
+            Some("no time format"),
+            "a refusal keeps the error that refused the dataset"
         );
         assert!(
             !loads.is_refused(&name("logs")),
@@ -333,11 +353,16 @@ mod tests {
             !loads.is_refused(&spans),
             "a load that begins clears the refusal"
         );
-        loads.refuse(&spans);
+        loads.refuse(&spans, "unknown column".to_string());
         drop(load);
         assert!(
             loads.is_refused(&spans),
             "a refusal recorded by a load outlives the load"
+        );
+        assert_eq!(
+            loads.refusal(&spans).as_deref(),
+            Some("unknown column"),
+            "the error kept is the one that refused the configuration last loaded"
         );
 
         loads.attempting(&qualified);
@@ -354,18 +379,20 @@ mod tests {
         let loads = Arc::new(DatasetLoads::default());
         let spans = name("spans");
         let load = loads.begin(&spans, None);
-        loads.refuse(&spans);
+        loads.refuse(&spans, "no time format".to_string());
         assert!(loads.is_refused(&spans));
-        assert!(
-            !loads.refuses(&spans),
+        assert_eq!(
+            loads.refusal(&spans),
+            None,
             "a refusal recorded while a load runs is not trusted"
         );
         drop(load);
-        assert!(
-            loads.refuses(&spans),
+        assert_eq!(
+            loads.refusal(&spans).as_deref(),
+            Some("no time format"),
             "once no load runs, the refusal stands"
         );
-        assert!(!loads.refuses(&name("logs")));
+        assert_eq!(loads.refusal(&name("logs")), None);
     }
 
     /// Whether a running load may register a table storing a signal, which holds that signal's
@@ -435,14 +462,19 @@ mod tests {
     fn an_app_s_rejected_definitions_replace_the_previous_app_s() {
         let loads = DatasetLoads::default();
         assert!(!loads.rejects("spans"), "nothing is rejected at first");
-        loads.reject_definitions(HashSet::from([
-            "spans".to_string(),
-            "spice.public.qualified".to_string(),
+        loads.reject_definitions(HashMap::from([
+            ("spans".to_string(), "bad interval".to_string()),
+            ("spice.public.qualified".to_string(), "bad name".to_string()),
         ]));
         assert!(loads.rejects("spans"));
+        assert_eq!(loads.rejection("spans").as_deref(), Some("bad interval"));
+        assert_eq!(
+            loads.rejection("spice.public.qualified").as_deref(),
+            Some("bad name")
+        );
         assert!(loads.rejects("spice.public.qualified"));
         assert!(!loads.rejects("logs"));
-        loads.reject_definitions(HashSet::from(["logs".to_string()]));
+        loads.reject_definitions(HashMap::from([("logs".to_string(), "bad key".to_string())]));
         assert!(
             !loads.rejects("spans"),
             "a definition the next app accepts is no longer rejected"
