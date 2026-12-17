@@ -172,7 +172,7 @@ steps:
     only: *off
   - assert-log:
       contains:
-        - 'WARN .*The Cayenne warm tier is off: `runtime\.params\.cayenne_warm_tier_mb` is set, but the warm tier needs `runtime\.params\.cayenne_vnext: enabled`\. Enable `cayenne_vnext`, or remove `cayenne_warm_tier_mb`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
+        - 'WARN .*The Cayenne warm tier is off: `runtime\.params\.cayenne_warm_tier_mb` is set, but the warm tier needs `runtime\.params\.cayenne_vnext: enabled`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
       lacks: ['The Cayenne warm tier for']
     only: vnext-off
 
