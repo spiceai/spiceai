@@ -834,9 +834,18 @@ async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once
             .expect("seed a protected run");
     }
     let protected = |provider: &CayenneTableProvider| -> Vec<String> {
-        provider.protected_snapshots.load().keys().cloned().collect()
+        provider
+            .protected_snapshots
+            .load()
+            .keys()
+            .cloned()
+            .collect()
     };
-    assert_eq!(protected(&table.provider).len(), runs, "premise: one protected run per seed");
+    assert_eq!(
+        protected(&table.provider).len(),
+        runs,
+        "premise: one protected run per seed"
+    );
 
     assert!(
         table
@@ -847,7 +856,11 @@ async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once
         "premise: the runs fill a tier, so the merge commits"
     );
     let merged = protected(&table.provider);
-    assert_eq!(merged.len(), 1, "the merge folded every run into one: {merged:?}");
+    assert_eq!(
+        merged.len(),
+        1,
+        "the merge folded every run into one: {merged:?}"
+    );
     let files = table
         .provider
         .list_snapshot_files_with_sizes(&merged[0])

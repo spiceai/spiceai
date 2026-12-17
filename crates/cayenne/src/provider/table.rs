@@ -7213,12 +7213,6 @@ fn deletion_bytes_over_ceiling(
     over
 }
 
-/// Rows the key deletion filters anywhere in `plan` removed, once it has run:
-/// what a reclaim's tombstones actually hid (see [`super::deletion_yield`]).
-///
-/// Read from the filters themselves, not from every node: a wrapper such as
-/// `CayenneAccelerationExec` reports its child's metrics as its own, so a sum
-/// over every node would count a wrapped filter's rows twice.
 /// The partition key a data file's manifest entry records, or `None` for a
 /// file that records none.
 fn file_partition_tags(file: &PartitionedFile) -> Option<Arc<[String]>> {
@@ -7248,6 +7242,12 @@ fn merge_partition_key_groups<'a>(
     )
 }
 
+/// Rows the key deletion filters anywhere in `plan` removed, once it has run:
+/// what a reclaim's tombstones actually hid (see [`super::deletion_yield`]).
+///
+/// Read from the filters themselves, not from every node: a wrapper such as
+/// `CayenneAccelerationExec` reports its child's metrics as its own, so a sum
+/// over every node would count a wrapped filter's rows twice.
 fn rows_deleted_by(plan: &Arc<dyn ExecutionPlan>) -> u64 {
     let is_deletion_filter = plan.downcast_ref::<KeyBasedDeletionFilterExec>().is_some()
         || plan.downcast_ref::<Int64PkDeletionFilterExec>().is_some();
@@ -19731,7 +19731,9 @@ impl CayenneTableProvider {
     fn max_buffered_partition_bytes(&self) -> usize {
         #[cfg(test)]
         {
-            let bytes = self.test_max_buffered_partition_bytes.load(Ordering::Relaxed);
+            let bytes = self
+                .test_max_buffered_partition_bytes
+                .load(Ordering::Relaxed);
             if bytes > 0 {
                 return bytes;
             }
@@ -39915,10 +39917,25 @@ impl CayenneTableProvider {
         // this merge exists to collapse grows instead. Reading the inputs a
         // group of keys at a time, no more keys than the write keeps open,
         // writes each key once.
+        //
+        // The write keeps open a file per encode permit it holds, and a
+        // maintenance write is granted no more than the class's slice of the
+        // encode budget, which on a small host is fewer than the shards it sized.
         let key_groups = if self.partition_key.is_some() {
+            let open_files = if matches!(
+                write_policy.encode_budget,
+                super::delta_encoding::EncodeBudgetUse::Shared
+            ) && !self.context.is_coupled_writer()
+            {
+                super::write_budget::maintenance_encode_grant(write_shards).min(write_shards)
+            } else {
+                write_shards
+            };
             merge_partition_key_groups(
-                captures.iter().map(|(_, _, captured)| captured.files.as_slice()),
-                write_shards,
+                captures
+                    .iter()
+                    .map(|(_, _, captured)| captured.files.as_slice()),
+                open_files,
             )
         } else {
             None
@@ -39960,17 +39977,23 @@ impl CayenneTableProvider {
             let schema = merged_plans[0].schema();
             let task_ctx = state.task_ctx();
             // One group's plan starts only once the one before it has ended.
-            let batches = stream::iter(merged_plans.clone().into_iter().map(Ok::<_, DataFusionError>))
-                .and_then(move |plan| {
-                    futures::future::ready(datafusion_physical_plan::execute_stream(
-                        plan,
-                        Arc::clone(&task_ctx),
-                    ))
-                })
-                .try_flatten();
+            let batches = stream::iter(
+                merged_plans
+                    .clone()
+                    .into_iter()
+                    .map(Ok::<_, DataFusionError>),
+            )
+            .and_then(move |plan| {
+                futures::future::ready(datafusion_physical_plan::execute_stream(
+                    plan,
+                    Arc::clone(&task_ctx),
+                ))
+            })
+            .try_flatten();
             // A partitioned write cuts no range bounds for its encoders.
             (
-                Box::pin(RecordBatchStreamAdapter::new(schema, batches)) as SendableRecordBatchStream,
+                Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+                    as SendableRecordBatchStream,
                 None,
             )
         } else {
