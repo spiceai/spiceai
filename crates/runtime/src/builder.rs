@@ -66,6 +66,9 @@ const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
 /// The size in MiB of the Cayenne warm tier for data in an `s3://`
 /// `runtime.state.location`; read by the Cayenne accelerator.
 const CAYENNE_WARM_TIER_MB_PARAM: &str = "cayenne_warm_tier_mb";
+/// Expert tuning: the size in MiB of the Cayenne warm tier's files; read by the
+/// Cayenne accelerator.
+const CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM: &str = "cayenne_warm_tier_blocks_file_size_mb";
 /// The directory the Cayenne warm tier keeps its files in; read by the
 /// Cayenne accelerator.
 const CAYENNE_WARM_TIER_PATH_PARAM: &str = "cayenne_warm_tier_path";
@@ -111,6 +114,7 @@ const KNOWN_CAYENNE_RUNTIME_PARAMS: &[&str] = &[
     CAYENNE_VNEXT_PARAM,
     CAYENNE_SEGMENT_CACHE_MB_PARAM,
     CAYENNE_WARM_TIER_MB_PARAM,
+    CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM,
     CAYENNE_WARM_TIER_PATH_PARAM,
     CAYENNE_SORT_MERGE_MIN_ROWS_PARAM,
     CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM,
@@ -833,6 +837,10 @@ impl RuntimeBuilder {
             http_api: self.http_api,
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
+            cayenne_vnext: spicepod_rt
+                .params
+                .get(CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {

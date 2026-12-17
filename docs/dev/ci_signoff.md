@@ -1103,9 +1103,9 @@ Required checks in the merge queue (the `trunk` ruleset):
 - `Rust Lint`
 - `Build and Test`
 - `Integration Tests (part 1/2/3)`
-- `ADBC Integration Tests` (the shared spicescript shards, reported by E2E Test CI)
 - `Check Rust Licenses`
-- `E2E Test CI` (a summary "gate" job over the whole E2E matrix)
+- `E2E Test CI` (a summary "gate" job over the whole E2E matrix, including the
+  spicescript shards that carry the ADBC and other embedded connector coverage)
 - `Verify Verus proofs` (one context for every crate that carries Verus proofs —
   `crates/hash-index` and `crates/cache` today; a normal `cargo build` erases the
   specifications, so no other check would notice a postcondition that stopped

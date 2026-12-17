@@ -73,7 +73,7 @@ async fn s3_federation() -> Result<(), anyhow::Error> {
         .scope(async {
             let app = AppBuilder::new("s3_federation")
                 .with_dataset(get_s3_dataset(
-                    "s3://spice-datasets-gjezag77s0hu/taxi_trips/",
+                    "s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/",
                     "taxi_trips",
                 ))
                 .with_dataset(get_s3_dataset(
