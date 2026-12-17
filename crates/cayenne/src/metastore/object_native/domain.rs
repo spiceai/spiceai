@@ -3898,6 +3898,7 @@ mod tests {
             domain.add_new_snapshot_files_and_advance_counters(
                 ROWS_TABLE,
                 std::slice::from_ref(&file),
+                None,
                 &groups,
             )
         };
