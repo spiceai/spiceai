@@ -84,6 +84,24 @@ const FLOOR_FLUSH_ROWS: i64 = 2_048;
 /// Inline-memtable flush floor in segments (merge fan-in floor).
 const FLOOR_FLUSH_SEGMENTS: i64 = 16;
 
+/// Bytes of inline rows per inline entry a byte budget allows.
+const INLINE_FLUSH_BYTES_PER_SEGMENT: i64 = 128 * 1024;
+
+/// The row and entry caps a byte budget for the inline tier sets
+/// (`cayenne::metadata::inline_flush_limits_for_budget`), at the table's real
+/// average row width when known (inferred `table_bytes / row_count`): a wide
+/// table flushes fewer rows for the same bytes, a narrow one more. Falls back
+/// to ~1 KiB/row when the width is unknown.
+#[must_use]
+pub(crate) fn inline_flush_counts(budget_bytes: i64, wl: &WorkloadProfile) -> (i64, i64) {
+    let bytes_per_row = i64::try_from(wl.avg_row_bytes().unwrap_or(1024)).unwrap_or(i64::MAX);
+    cayenne::metadata::inline_flush_limits_for_budget(
+        budget_bytes,
+        bytes_per_row,
+        INLINE_FLUSH_BYTES_PER_SEGMENT,
+    )
+}
+
 /// Memory-/storage-aware caps for the inline memtable (the CDC / small-write
 /// path). The memtable accumulates CDC mutations as Arrow-IPC BLOBs in the local
 /// metastore and is re-read on every scan until checkpointed to a Vortex file;
@@ -362,9 +380,7 @@ impl HardwareProfile {
     /// medium. Deliberately more conservative than [`Self::pk_keyset_cache_mb`]
     /// (the keyset is a pruning structure, whereas the memtable is raw, un-pruned
     /// data re-read on every scan). The byte budget is the primary lever; rows
-    /// and segments derive from it, preserving the floor ratios (2 MiB → 2048
-    /// rows / 16 segments). `max_segments` is additionally capped at 256 to bound
-    /// per-scan merge fan-in.
+    /// and segments derive from it ([`inline_flush_counts`]).
     #[must_use]
     pub fn inline_flush_caps(&self, wl: &WorkloadProfile) -> InlineFlushCaps {
         const FLOOR_BYTES: u64 = 2 * MIB;
@@ -379,20 +395,27 @@ impl HardwareProfile {
                 (128, 128 * MIB)
             }
         };
-        let bytes = (self.total_mem_bytes / divisor).clamp(FLOOR_BYTES, ceil_bytes);
-        // Rows per flush derive from the byte budget and the table's real average
-        // row width when known (inferred table_bytes / row_count): a wide table
-        // flushes fewer rows for the same bytes, a narrow one more. Falls back to
-        // ~1 KiB/row when the width is unknown (preserves prior behavior), and is
-        // floored so a very wide table never degenerates to a per-row flush.
-        let bytes_per_row = wl.avg_row_bytes().unwrap_or(1024).max(1);
-        let rows = (bytes / bytes_per_row).max(64);
-        let segments = (bytes / (128 * 1024)).clamp(16, 256); // ~128 KiB/segment, fan-in cap
+        let bytes = i64::try_from((self.total_mem_bytes / divisor).clamp(FLOOR_BYTES, ceil_bytes))
+            .unwrap_or(i64::MAX);
+        let (max_rows, max_segments) = inline_flush_counts(bytes, wl);
         InlineFlushCaps {
-            max_bytes: i64::try_from(bytes).unwrap_or(i64::MAX),
-            max_rows: i64::try_from(rows).unwrap_or(i64::MAX),
-            max_segments: i64::try_from(segments).unwrap_or(i64::MAX),
+            max_bytes: bytes,
+            max_rows,
+            max_segments,
         }
+    }
+
+    /// Decoded bytes of inline rows at which a keyless, partitioned
+    /// stream-append table flushes its inline tier
+    /// (`inline_flush_max_decoded_bytes`): 1/48 of host memory, clamped to
+    /// `[64 MiB, 1 GiB]`. Every scan reads every inline row, and the decoded
+    /// inline cache holds them all.
+    #[must_use]
+    pub fn inline_flush_decoded_budget(&self) -> i64 {
+        const FLOOR_BYTES: u64 = 64 * MIB;
+        const CEIL_BYTES: u64 = 1024 * MIB;
+        let bytes = (self.total_mem_bytes / 48).clamp(FLOOR_BYTES, CEIL_BYTES);
+        i64::try_from(bytes).unwrap_or(i64::MAX)
     }
 
     /// In-RAM CDC tier caps (`cdc_durability: memory`) from host memory.
@@ -916,6 +939,17 @@ mod tests {
     }
 
     // ---- inline_flush_caps (relocated from mod.rs) ------------------------
+
+    #[test]
+    fn inline_flush_decoded_budget_scales_with_memory_up_to_one_gib() {
+        let budget = |mem| {
+            profile(16, mem, ResolvedAccelerationStorage::LocalSsd).inline_flush_decoded_budget()
+        };
+        assert_eq!(budget(0), 64 * 1024 * 1024);
+        assert_eq!(budget(16 * GIB), 357_913_941);
+        assert_eq!(budget(48 * GIB), 1024 * 1024 * 1024);
+        assert_eq!(budget(1024 * GIB), 1024 * 1024 * 1024);
+    }
 
     #[test]
     fn inline_flush_caps_scale_with_memory_and_storage() {

@@ -3487,6 +3487,30 @@ impl CayenneAccelerator {
                     &["cayenne_target_file_size_mb"],
                 ),
             };
+            // A keyless, partitioned stream-append table without a configured sort
+            // order flushes its inline rows by their decoded size, and its row and
+            // entry caps derive from that budget, unless an operator-set flush cap
+            // or the closed loop sizes the flush.
+            let user_sorted = !config.sort_columns.is_empty()
+                && config.sort_columns_origin == cayenne::metadata::SortColumnsOrigin::User;
+            config.inline_flush_max_decoded_bytes = if refresh_write_profile(source, acceleration)
+                == RefreshWriteProfile::StreamAppend
+                && !workload.has_primary_key
+                && !acceleration.partition_by.is_empty()
+                && !user_sorted
+                && !config.pinned_tuning_actuators.inline_flush
+                && !config.dynamic_tuning
+            {
+                hw.inline_flush_decoded_budget()
+            } else {
+                0
+            };
+            if config.inline_flush_max_decoded_bytes > 0 {
+                (
+                    config.inline_flush_max_rows,
+                    config.inline_flush_max_segments,
+                ) = autotune::inline_flush_counts(config.inline_flush_max_decoded_bytes, workload);
+            }
 
             // Report the resolution once per *resolved configuration*, not once per
             // provider construction: this function runs on every
@@ -3576,7 +3600,7 @@ impl CayenneAccelerator {
                     inferred_schema_present = workload.inferred_metadata.is_present(),
                     has_primary_key = workload.has_primary_key,
                     is_upsert = workload.is_upsert,
-                    "Cayenne auto-tuned config: pk_keyset_cache={:?}MB, target_file_size={}MB, upload_concurrency={}, write_concurrency_override={:?}, sort_columns={:?}, compression_strategy={:?}, delta_encoding={}, pk_conflict_detection={}, deletion_mode={}, compaction_trigger_files={}, compaction_trigger_protected_snapshots={}, compaction_trigger_snapshot_age_ms={}, compaction_max_levels={}, compaction_max_files_per_pick={}, compaction_background_interval_ms={}, inline_max_rows={}, inline_max_bytes={}, inline_max_buffer_bytes={}, inline_flush_max_rows={}, inline_flush_max_segments={}, inline_flush_max_bytes={}, cdc_durability={}, cdc_mem_tier_max_bytes={}, cdc_mem_tier_min_flush_bytes={}",
+                    "Cayenne auto-tuned config: pk_keyset_cache={:?}MB, target_file_size={}MB, upload_concurrency={}, write_concurrency_override={:?}, sort_columns={:?}, compression_strategy={:?}, delta_encoding={}, pk_conflict_detection={}, deletion_mode={}, compaction_trigger_files={}, compaction_trigger_protected_snapshots={}, compaction_trigger_snapshot_age_ms={}, compaction_max_levels={}, compaction_max_files_per_pick={}, compaction_background_interval_ms={}, inline_max_rows={}, inline_max_bytes={}, inline_max_buffer_bytes={}, inline_flush_max_rows={}, inline_flush_max_segments={}, inline_flush_max_bytes={}, inline_flush_max_decoded_bytes={}, cdc_durability={}, cdc_mem_tier_max_bytes={}, cdc_mem_tier_min_flush_bytes={}",
                     config.pk_keyset_cache_mb,
                     config.target_vortex_file_size_mb,
                     config.upload_concurrency,
@@ -3598,6 +3622,7 @@ impl CayenneAccelerator {
                     config.inline_flush_max_rows,
                     config.inline_flush_max_segments,
                     config.inline_flush_max_bytes,
+                    config.inline_flush_max_decoded_bytes,
                     config.cdc_durability.as_str(),
                     config.cdc_mem_tier_max_bytes,
                     config.cdc_mem_tier_min_flush_bytes,
@@ -11884,6 +11909,110 @@ mod tests {
         assert!((2 * 1_048_576..=256 * 1_048_576).contains(&config.inline_flush_max_bytes));
         assert!((2_048..=262_144).contains(&config.inline_flush_max_rows));
         assert!((16..=256).contains(&config.inline_flush_max_segments));
+    }
+
+    /// A keyless, partitioned sink without a configured sort order flushes its
+    /// inline rows by their decoded size, and its row and entry caps derive from
+    /// that budget. A primary key, no partition, a configured sort order or a
+    /// pinned flush cap keeps the caps a small-write table gets.
+    #[tokio::test]
+    async fn only_a_keyless_partitioned_sink_flushes_by_decoded_size() {
+        let sink = |name: &str, partition: bool, params: &[(&str, &str)]| {
+            let mut dataset = TestAccelerationSource::new(name).with_connector_name("sink");
+            dataset.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode: Some(RefreshMode::Append),
+                partition_by: if partition {
+                    vec![spicepod::partitioning::PartitionedBy {
+                        name: "bucket".to_string(),
+                        expression: "bucket(4, id)".to_string(),
+                    }]
+                } else {
+                    vec![]
+                },
+                params: params
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+                ..Default::default()
+            });
+            dataset
+        };
+        let keyless = autotune::WorkloadProfile::default();
+        let keyed = autotune::WorkloadProfile {
+            has_primary_key: true,
+            pk_arity: 1,
+            ..Default::default()
+        };
+        let config = |name: &'static str, dataset: TestAccelerationSource, workload| async move {
+            CayenneAccelerator::get_vortex_config_with_footer_cache(name, &dataset, None, &workload)
+                .await
+                .expect("config should be valid")
+        };
+
+        let logs = config("logs", sink("logs", true, &[]), keyless.clone()).await;
+        let budget = logs.inline_flush_max_decoded_bytes;
+        assert!(budget >= 64 * 1_048_576, "{budget}");
+        // No row width is known yet, so ~1 KiB rows, and the most entries a
+        // budget of at least 64 MiB in 128 KiB entries allows.
+        assert_eq!(
+            (logs.inline_flush_max_rows, logs.inline_flush_max_segments),
+            (
+                budget / 1024,
+                cayenne::metadata::INLINE_FLUSH_SEGMENTS_CEILING
+            )
+        );
+
+        let reference = config(
+            "unpartitioned",
+            sink("unpartitioned", false, &[]),
+            keyless.clone(),
+        )
+        .await;
+        assert_eq!(reference.inline_flush_max_decoded_bytes, 0);
+        for (name, dataset, workload) in [
+            ("keyed", sink("keyed", true, &[]), keyed),
+            (
+                "sorted",
+                sink("sorted", true, &[("cayenne_sort_columns", "id")]),
+                keyless.clone(),
+            ),
+        ] {
+            let other = config(name, dataset, workload).await;
+            assert_eq!(
+                (
+                    other.inline_flush_max_decoded_bytes,
+                    other.inline_flush_max_rows,
+                    other.inline_flush_max_segments,
+                    other.inline_flush_max_bytes,
+                ),
+                (
+                    0,
+                    reference.inline_flush_max_rows,
+                    reference.inline_flush_max_segments,
+                    reference.inline_flush_max_bytes,
+                ),
+                "{name}"
+            );
+        }
+        let pinned = config(
+            "pinned",
+            sink(
+                "pinned",
+                true,
+                &[("cayenne_inline_flush_max_rows", "1200000")],
+            ),
+            keyless,
+        )
+        .await;
+        assert_eq!(
+            (
+                pinned.inline_flush_max_decoded_bytes,
+                pinned.inline_flush_max_rows
+            ),
+            (0, 1_200_000)
+        );
     }
 
     /// A sink's rows arrive only as appends, so each whole group of appends is
