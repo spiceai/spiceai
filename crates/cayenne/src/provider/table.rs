@@ -7470,7 +7470,7 @@ fn encode_shard_unit_bytes(target_size_bytes: usize) -> u64 {
 /// handed on in its place, so the write fails on it as it would have.
 ///
 /// Holds at most `limit_bytes` plus one batch, and nothing is read twice.
-async fn measure_small_input(
+pub(crate) async fn measure_small_input(
     mut stream: SendableRecordBatchStream,
     limit_bytes: u64,
 ) -> (SendableRecordBatchStream, Option<u64>) {
@@ -17708,8 +17708,19 @@ impl CayenneTableProvider {
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
         .task_ctx();
-        let bytes = util::stream_utils::write_sort_bytes_for(&task_ctx, input_bytes);
         let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
+        // Room for the whole measured input first; when the pool cannot grant
+        // that, the base reservation, so the sort spills past it rather than
+        // the delta being written unsorted.
+        if input_bytes.is_some() {
+            let bytes = util::stream_utils::write_sort_bytes_for(&task_ctx, input_bytes);
+            match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+                Ok(sort) => return Ok(Some(sort)),
+                Err(DataFusionError::ResourcesExhausted(_)) => {}
+                Err(source) => return Err(Error::DataFusion { source }),
+            }
+        }
+        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
         match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
             Ok(sort) => Ok(Some(sort)),
             Err(DataFusionError::ResourcesExhausted(reason)) => {
@@ -17833,6 +17844,7 @@ impl CayenneTableProvider {
             routing,
             max_shards,
             sorted_input,
+            sort_input_bytes,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -17891,25 +17903,14 @@ impl CayenneTableProvider {
 
         // A delta of a table with `cayenne_sort_columns` is written sorted when
         // its sort's memory can be reserved now (see
-        // [`Self::reserve_write_sort`]). The sort holds every row of its input,
-        // so an input up to `MAX_MEASURED_WRITE_SORT_BYTES` is measured first
-        // (reading it ahead holds nothing the sort would not) and the sort
-        // reserves room for all of it rather than spilling it to disk.
+        // [`Self::reserve_write_sort`]); one whose caller measured its input
+        // (`sort_input_bytes`) reserves room for all of it.
         let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
-        let sort_order = self
-            .sorted_file_order(&write_schema)
-            .filter(|_| is_delta);
-        let (stream, sort_input_bytes) = match sort_order {
-            Some(_) => {
-                measure_small_input(stream, util::stream_utils::MAX_MEASURED_WRITE_SORT_BYTES).await
-            }
-            None => (stream, None),
-        };
-        let write_sort = match sort_order {
-            Some(order) => self
+        let write_sort = match self.sorted_file_order(&write_schema) {
+            Some(order) if is_delta => self
                 .reserve_write_sort(sort_input_bytes)?
                 .map(|sort| (order, sort)),
-            None => None,
+            _ => None,
         };
 
         // Bound aggregate encode concurrency across all tables. Per-table
@@ -29918,13 +29919,20 @@ impl CayenneTableProvider {
     /// most one run, so keeping the first files up to that limit keeps the
     /// pass a merge; the files left over are picked by a later pass, which
     /// then merges the runs this pass wrote.
+    ///
+    /// Only an append-only table is trimmed: it keeps the credits of the files
+    /// a pass leaves, so the next pass is due without a new write, where a
+    /// keyed table's pass resets them. A limit under two runs leaves the pick
+    /// alone, since a one-file pick is no subset rewrite and would widen the
+    /// pass to the whole table just when memory is short.
     fn pick_within_one_merge<'a>(
         &self,
         mut candidate: CompactionCandidate<&'a str>,
         files: &[(String, u64)],
     ) -> CompactionCandidate<&'a str> {
         let order = self.subset_rewrite_order();
-        if !self.rewrite_writes_sorted_runs(&order)
+        if !self.pk_deletion_strategy.is_position_based()
+            || !self.rewrite_writes_sorted_runs(&order)
             || self.sorted_file_order(&self.table_schema()).is_none()
         {
             return candidate;
@@ -29933,7 +29941,7 @@ impl CayenneTableProvider {
         let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
             util::stream_utils::max_merge_runs(ctx.runtime_env().memory_pool.as_ref()),
         );
-        if candidate.paths.len() <= most_runs {
+        if most_runs < 2 || candidate.paths.len() <= most_runs {
             return candidate;
         }
         let picked = candidate.paths.len();

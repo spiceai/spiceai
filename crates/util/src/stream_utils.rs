@@ -954,6 +954,27 @@ mod tests {
         Arc::new(TaskContext::default())
     }
 
+    /// A measured input adds its size to the base reservation, up to
+    /// [`MAX_MEASURED_WRITE_SORT_BYTES`]; an unmeasured one reserves the base.
+    #[test]
+    fn a_measured_write_sort_reserves_its_input_up_to_the_cap() {
+        let context = create_task_context();
+        let base = write_sort_bytes(&context);
+        let cap = usize::try_from(MAX_MEASURED_WRITE_SORT_BYTES).expect("cap fits usize");
+        assert_eq!(write_sort_bytes_for(&context, None), base);
+        assert_eq!(write_sort_bytes_for(&context, Some(0)), base);
+        assert_eq!(write_sort_bytes_for(&context, Some(1)), base + 1);
+        assert_eq!(
+            write_sort_bytes_for(&context, Some(MAX_MEASURED_WRITE_SORT_BYTES)),
+            base + cap
+        );
+        assert_eq!(
+            write_sort_bytes_for(&context, Some(MAX_MEASURED_WRITE_SORT_BYTES + 1)),
+            base + cap
+        );
+        assert_eq!(write_sort_bytes_for(&context, Some(u64::MAX)), base + cap);
+    }
+
     #[tokio::test]
     async fn test_sort_stream_single_column() {
         let schema = create_test_schema();

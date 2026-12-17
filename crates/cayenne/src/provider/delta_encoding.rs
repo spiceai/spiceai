@@ -503,6 +503,10 @@ pub(crate) struct WritePolicy {
     /// (see `CayenneTableProvider::sorted_file_order`). A delta write sorts its
     /// own input and needs no declaration.
     pub(crate) sorted_input: bool,
+    /// The bytes the write's input holds in memory, when its caller measured
+    /// them: a delta's sort then reserves room for all of it rather than
+    /// spilling past its base reservation. `None` reserves the base.
+    pub(crate) sort_input_bytes: Option<u64>,
 }
 
 /// How a sharded write assigns its input to the shard encoders.
@@ -526,6 +530,7 @@ impl WritePolicy {
         routing: ShardRouting::Key,
         max_shards: None,
         sorted_input: false,
+        sort_input_bytes: None,
     };
 
     /// A load into an empty table, routed in whole batches. It writes the
@@ -547,6 +552,7 @@ impl WritePolicy {
         routing: ShardRouting::Key,
         max_shards: None,
         sorted_input: false,
+        sort_input_bytes: None,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -558,6 +564,7 @@ impl WritePolicy {
         routing: ShardRouting::Key,
         max_shards: None,
         sorted_input: false,
+        sort_input_bytes: None,
     };
 
     /// This policy, for a stream already in the table's configured sort order.

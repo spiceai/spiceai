@@ -250,18 +250,21 @@ impl Stager {
         Some(oldest + Duration::from_micros(stage))
     }
 
-    /// Records that a batch took `took` to stage.
+    /// Records that a batch took `took` to stage, and wakes the lanes, so one
+    /// waiting on a deadline from the old average (or on none, before the
+    /// first batch) looks again.
     fn staged_in(&self, took: Duration) {
         let took = u64::try_from(took.as_micros()).unwrap_or(u64::MAX).max(1);
         let _ = self
             .stage_micros
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |average| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |average| {
                 Some(if average == 0 {
                     took
                 } else {
                     average.saturating_mul(7).saturating_add(took) / 8
                 })
             });
+        self.changed.notify_waiters();
     }
 }
 
@@ -489,13 +492,11 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
             state.start_staging(exports, turn);
             continue;
         }
-        // A lane past the first also looks again once the exports waiting
-        // grow late ([`may_take`]), which no change announces. Only while a
-        // turn is free: with every turn held a late lane could take nothing,
-        // and a turn's end announces itself.
-        let late_at = (room && state.index > 0 && state.stager.turns.available_permits() > 0)
-            .then(|| state.stager.late_at())
-            .flatten();
+        let late_at = if room {
+            late_wake(&state.stager, state.index)
+        } else {
+            None
+        };
         tokio::select! {
             biased;
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
@@ -504,6 +505,17 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
             () = sleep_until_late(late_at), if late_at.is_some() => {}
         }
     }
+}
+
+/// When lane `lane`, with room for a batch, looks again without a change
+/// announced: once the exports waiting grow late ([`may_take`]), for a lane
+/// past the first. Only while a turn is free: with every turn held a late
+/// lane could take nothing, and a turn's end announces itself.
+fn late_wake(stager: &Stager, lane: usize) -> Option<tokio::time::Instant> {
+    if lane == 0 || stager.turns.available_permits() == 0 {
+        return None;
+    }
+    stager.late_at()
 }
 
 /// Sleeps until `late_at`; never, without one.
@@ -955,7 +967,7 @@ mod tests {
             changed: Notify::new(),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
             turns: Arc::new(Semaphore::new(IN_FLIGHT)),
-        stage_micros: AtomicU64::new(0),
+            stage_micros: AtomicU64::new(0),
         })
     }
 
@@ -1158,6 +1170,73 @@ mod tests {
         let mut own = VecDeque::from([export(&stager, 3)]);
         assert_eq!(take_second(&mut own), Some(vec![3]));
         assert!(own.is_empty());
+    }
+
+    /// A lane past the first also takes a batch less than half full once its
+    /// oldest export has waited as long as a batch takes to stage on average,
+    /// and never before a batch has staged (no average yet).
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_past_the_first_takes_a_small_batch_once_its_oldest_export_is_late() {
+        let stager = empty_stager();
+        let mut own = VecDeque::new();
+        let take_second = |own: &mut VecDeque<Export>| {
+            take(&stager, 1, own).map(|(exports, _turn)| taken(&exports))
+        };
+        stager.queue(export(&stager, 1));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(stager.late_at(), None, "no batch staged yet");
+        assert_eq!(take_second(&mut own), None);
+
+        stager.staged_in(Duration::from_millis(100));
+        assert_eq!(stager.stage_micros.load(Ordering::Relaxed), 100_000);
+        stager.staged_in(Duration::from_millis(900));
+        // (7 * 100 ms + 900 ms) / 8
+        assert_eq!(stager.stage_micros.load(Ordering::Relaxed), 200_000);
+        assert_eq!(take_second(&mut own), Some(vec![1]), "waited 60 s");
+
+        stager.queue(export(&stager, 2));
+        let arrived = tokio::time::Instant::now();
+        assert_eq!(
+            stager.late_at(),
+            Some(arrived + Duration::from_millis(200))
+        );
+        tokio::time::advance(Duration::from_millis(199)).await;
+        assert_eq!(take_second(&mut own), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(take_second(&mut own), Some(vec![2]));
+    }
+
+    /// A lane past the first wakes for late exports only while a turn is
+    /// free; the first takes any batch, so never waits for one to grow late.
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_wakes_for_late_exports_only_while_a_turn_is_free() {
+        let stager = empty_stager();
+        stager.staged_in(Duration::from_millis(10));
+        assert_eq!(late_wake(&stager, 1), None, "no export waits");
+        stager.queue(export(&stager, 1));
+        let late = tokio::time::Instant::now() + Duration::from_millis(10);
+        assert_eq!(late_wake(&stager, 0), None);
+        assert_eq!(late_wake(&stager, 1), Some(late));
+
+        let held = Arc::clone(&stager.turns)
+            .try_acquire_many_owned(u32::try_from(IN_FLIGHT).expect("IN_FLIGHT fits u32"))
+            .expect("every turn");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(late_wake(&stager, 1), None, "every turn held");
+        drop(held);
+        assert_eq!(late_wake(&stager, 1), Some(late));
+    }
+
+    /// Recording a staging time wakes the lanes waiting, so one sleeping on a
+    /// deadline from the old average looks again.
+    #[tokio::test]
+    async fn recording_a_staging_time_wakes_the_lanes() {
+        let stager = empty_stager();
+        let woken = stager.changed.notified();
+        tokio::pin!(woken);
+        assert!(woken.as_mut().now_or_never().is_none());
+        stager.staged_in(Duration::from_millis(5));
+        assert!(woken.now_or_never().is_some());
     }
 
     /// A dataset's lanes keep at most [`IN_FLIGHT`] batches: past it no lane

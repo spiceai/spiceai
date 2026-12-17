@@ -1319,6 +1319,97 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
+test_on_data_store!(sorted_small_file_pass_takes_the_runs_one_merge_takes);
+/// A pass over an append-only sorted table takes only as many small files as
+/// one merge of sorted runs takes, so it merges them instead of sorting every
+/// row it picked; the files it leaves stay for a later pass.
+///
+/// The table's memory pool gives a merge room for 4 runs (half the pool's 64
+/// MiB over 8 MiB a run), and 8 writes, each one sorted run, make the first
+/// pass due. That pass merges the first 4 files into 1 and keeps the other 4,
+/// and every file stays in `id` order with every row kept.
+async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    const RUNS_ONE_MERGE_TAKES: usize = 4;
+    const WRITES: usize = 8;
+    let name = "sorted_pass_within_one_merge";
+    let schema = pk_schema();
+    let options = CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path: fixture.data_store.base_path(name),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_trigger_files: WRITES,
+            ..aggressive_sorted_compaction_config()
+        },
+    };
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(
+            RUNS_ONE_MERGE_TAKES * 2 * util::stream_utils::MERGE_RUN_WORKING_BYTES,
+        )))
+        .build_arc()?;
+    let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(catalog, Arc::clone(&runtime_env), options)
+            .await
+            .expect("create_table"),
+    );
+    let ctx = SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new(),
+        Arc::clone(&runtime_env),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+
+    let batch_rows: i64 = 1500;
+    let writes = i64::try_from(WRITES).expect("fits");
+    for batch_idx in (0..writes).rev() {
+        let ids: Vec<i64> = (batch_idx * batch_rows..(batch_idx + 1) * batch_rows).collect();
+        common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
+    }
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, name, WRITES).await?
+    else {
+        panic!("the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    let mut rows_per_file: Vec<usize> = file_ids.iter().map(Vec::len).collect();
+    rows_per_file.sort_unstable();
+    let write_rows = usize::try_from(batch_rows).expect("fits");
+    let mut expected = vec![write_rows; WRITES - RUNS_ONE_MERGE_TAKES];
+    expected.push(write_rows * RUNS_ONE_MERGE_TAKES);
+    assert_eq!(
+        rows_per_file, expected,
+        "the pass merged {RUNS_ONE_MERGE_TAKES} of the {WRITES} writes into one file"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "file {index} is not in `id` order");
+    }
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..batch_rows * writes).collect::<Vec<_>>(),
+        "the files hold every id exactly once"
+    );
+    assert_eq!(count_rows(&ctx, name).await, batch_rows * writes);
+    Ok(())
+}
+
 test_on_data_store!(subset_rewrite_retires_position_deletes);
 /// A table with no primary key that holds position deletes compacts small files
 /// with the subset rewrite: the pass also reads every file a deletion vector
