@@ -104,7 +104,7 @@ fn storage_limit_ignored_warning(
     let value = unparsable?;
     storage_limit_consulted(budget, sizing, mount).then(|| {
         format!(
-            "The Cayenne warm tier ignores `{EPHEMERAL_STORAGE_LIMIT_ENV}`: '{value}' is not a number of bytes. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: {CAYENNE_DOCS}"
+            "The Cayenne warm tier ignores invalid value '{value}' for `{EPHEMERAL_STORAGE_LIMIT_ENV}`; expected a whole number of bytes. See: {CAYENNE_DOCS}"
         )
     })
 }
@@ -645,7 +645,7 @@ fn disk_cache_zero_size_message() -> String {
 /// number of MiB.
 fn disk_cache_invalid_size_message(value: &str) -> String {
     format!(
-        "The Cayenne warm tier is disabled: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is '{value}', not a number of MiB. Set it to the most MiB the warm tier may use, or remove it for an automatic size. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: invalid value '{value}' for `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}`; expected a whole number of MiB. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -934,24 +934,16 @@ fn blocks_file_bytes(raw: Option<&str>, budget_bytes: u64) -> Result<Option<u64>
     let max = budget_bytes / MIB / 8;
     match raw.trim().parse::<u64>() {
         Ok(mb) if (2..=max).contains(&mb) => Ok(Some(mb * MIB)),
-        _ => Err(blocks_file_size_ignored_message(
-            raw,
-            max,
-            object_store_cache::default_file_bytes(budget_bytes),
-        )),
+        _ => Err(blocks_file_size_ignored_message(raw, max)),
     }
 }
 
 /// The WARN line for a `runtime.params.cayenne_warm_tier_blocks_file_size_mb`
-/// outside `2..=max` MiB or not a whole number; `auto_bytes` is the size the
-/// warm tier uses instead.
-fn blocks_file_size_ignored_message(value: &str, max: u64, auto_bytes: u64) -> String {
-    const MIB: u64 = 1 << 20;
-    let tenths = auto_bytes.saturating_mul(10) / MIB;
-    let auto = format!("{}.{}", tenths / 10, tenths % 10);
-    let auto = auto.strip_suffix(".0").unwrap_or(&auto);
+/// outside `2..=max` MiB or not a whole number; the warm tier then uses the
+/// automatic size.
+fn blocks_file_size_ignored_message(value: &str, max: u64) -> String {
     format!(
-        "The Cayenne warm tier ignores `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`: '{value}' is not a whole number of MiB from 2 to {max} (an eighth of `{CAYENNE_WARM_TIER_MB_PARAM}`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier ignores invalid value '{value}' for `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`; expected a whole number of MiB from 2 to {max}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -1218,7 +1210,7 @@ mod test {
 
     /// The slab file size in MiB must be a whole number from 2 to an eighth of
     /// the budget; unset keeps the automatic size, and anything else is
-    /// reported with the automatic size named.
+    /// reported with the range expected.
     #[test]
     fn the_blocks_file_size_is_a_whole_number_of_mib_up_to_an_eighth_of_the_budget() {
         let ok = |raw: Option<&str>, budget_mib: u64| blocks_file_bytes(raw, budget_mib * MIB);
@@ -1228,21 +1220,21 @@ mod test {
         assert_eq!(ok(Some("128"), 1024), Ok(Some(128 * MIB)));
         assert_eq!(ok(Some("16"), 128), Ok(Some(16 * MIB)));
         assert_eq!(ok(Some("2"), 16), Ok(Some(2 * MIB)));
-        for (raw, budget_mib, max, auto) in [
-            ("abc", 1024, 128, "16"),
-            ("0", 1024, 128, "16"),
-            ("1", 1024, 128, "16"),
-            ("129", 1024, 128, "16"),
-            ("2.5", 1024, 128, "16"),
-            ("", 1024, 128, "16"),
-            ("2", 15, 1, "1.8"),
-            ("2", 8, 1, "1"),
+        for (raw, budget_mib, max) in [
+            ("abc", 1024, 128),
+            ("0", 1024, 128),
+            ("1", 1024, 128),
+            ("129", 1024, 128),
+            ("2.5", 1024, 128),
+            ("", 1024, 128),
+            ("2", 15, 1),
+            ("2", 8, 1),
         ] {
             let message = ok(Some(raw), budget_mib).expect_err(raw);
             assert_eq!(
                 message,
                 format!(
-                    "The Cayenne warm tier ignores `runtime.params.cayenne_warm_tier_blocks_file_size_mb`: '{raw}' is not a whole number of MiB from 2 to {max} (an eighth of `cayenne_warm_tier_mb`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size.{SEE}"
+                    "The Cayenne warm tier ignores invalid value '{raw}' for `runtime.params.cayenne_warm_tier_blocks_file_size_mb`; expected a whole number of MiB from 2 to {max}.{SEE}"
                 ),
                 "{raw} in {budget_mib} MiB"
             );
@@ -1286,7 +1278,7 @@ mod test {
         let warn = |budget, container, mount: Option<&DiskCacheMount>| {
             storage_limit_ignored_warning(Some("20Gi"), budget, sizing(container), mount)
         };
-        let expected = "The Cayenne warm tier ignores `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`: '20Gi' is not a number of bytes. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        let expected = "The Cayenne warm tier ignores invalid value '20Gi' for `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`; expected a whole number of bytes. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
         let overlay = overlay_root();
         let ext4 = DiskCacheMount::Root {
             fstype: "ext4".to_string(),
