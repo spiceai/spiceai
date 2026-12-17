@@ -318,20 +318,17 @@ impl Runtime {
         self.dataset_loads.refuse(&ds.name);
     }
 
-    /// Whether the definition the spicepod gives the dataset it names `dataset` does not load
-    /// until it changes: it was rejected before any load, its name is not one a dataset can
-    /// take, or its load was refused and no load of it is running
-    /// ([`DatasetLoads::refuses`]).
+    /// Whether the last load of the dataset the spicepod names `dataset` was refused and no
+    /// load of it is running ([`DatasetLoads::refuses`]), so it does not load until its
+    /// definition changes; or its name is not one a dataset can take. A definition rejected
+    /// before any load is [`Self::rejects`].
     ///
     /// The refusal is kept apart from the dataset's status, which other components set
     /// `Ready` (a write to the table an edit left serving, a health check): that says nothing
     /// about whether the configuration its last load tried can load.
     ///
     /// [`DatasetLoads::refuses`]: crate::init::dataset_loads::DatasetLoads::refuses
-    pub(crate) fn refuses(&self, dataset: &str) -> bool {
-        if self.rejects(dataset) {
-            return true;
-        }
+    pub(crate) fn load_refused(&self, dataset: &str) -> bool {
         match Dataset::parse_table_reference(dataset) {
             Ok(name) => self.dataset_loads.refuses(&name),
             Err(_) => true,

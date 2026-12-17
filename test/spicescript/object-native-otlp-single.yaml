@@ -14,7 +14,8 @@ description: >
   instance after a restart. An edit that adds another name for the dataset
   ahead of it (`spice.public.otel_logs`, which no dataset can take) changes
   nothing: each later export is stored once, through the stager the dataset
-  already had.
+  already had. Neither does an edit that renames it to another name for the
+  same table (`public.otel_logs`): each export after it is stored once.
 
 matrix:
   vnext: [enabled, disabled]
@@ -82,4 +83,17 @@ steps:
   - stop-background: after_alias
   - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
     expect: { rows: [['270', '270']] }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { <<: *logs, name: public.otel_logs }
+  - assert-status: { dataset: public.otel_logs, status: Ready }
+    eventually: 30s
+  - background: { id: after_rename, otlp-logs: { exports: 5, records: 10 }, concurrency: 5 }
+  - stop-background: after_rename
+  - query: >-
+      SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies
+      FROM public.otel_logs WHERE body LIKE '%/after_rename/%'
+    expect: { rows: [['50', '50']] }
     eventually: 30s

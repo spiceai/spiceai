@@ -915,11 +915,15 @@ impl StoreTarget {
 ///
 /// A dataset whose configuration was refused, by its connector ([`otlp_store_columns`], and
 /// [`legacy_metrics_store_error`] for the deprecated `sink` with `otlp_metrics: all`) or by
-/// the runtime ([`Runtime::refuses`]: rejected before any load, or refused by a load that is
-/// no longer running), never loads until the spicepod changes, and its error explains why, so
-/// it is not waited for: that would hold back every export of its signal ([`readiness`]). The
-/// exception is a rejected definition whose predecessor's load still runs and may register a
-/// table that stores the signal ([`Runtime::may_register_store`]).
+/// the runtime (rejected before any load, [`Runtime::rejects`], or refused by a load that is
+/// no longer running, [`Runtime::load_refused`]), never loads until the spicepod changes, and
+/// its error explains why, so it is not waited for: that would hold back every export of its
+/// signal ([`readiness`]). The exception is a rejected definition whose predecessor's load
+/// still runs and may register a table that stores the signal
+/// ([`Runtime::may_register_store`]).
+///
+/// Whether each definition was rejected is read once, with the app: an edit applied while
+/// the export is routed is seen by the exporter's next export, never by half of this one.
 ///
 /// Spicepod names that resolve to one table are one target.
 pub(crate) async fn store_targets(
@@ -1012,7 +1016,7 @@ pub(crate) async fn store_targets(
             warn_once!(once_tracer, "{}", not_writable_message(signal, &table));
             continue;
         }
-        if runtime.refuses(&dataset.name) {
+        if runtime.load_refused(&dataset.name) {
             continue;
         }
         // No table that stores the signal serves it yet: it is loading, or a table its

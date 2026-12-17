@@ -222,6 +222,8 @@ struct Export {
 /// A dataset's lanes, and the exports waiting for them: see the module
 /// documentation.
 struct Stager {
+    /// The name its lanes stage and send batches under.
+    name: DatasetName,
     /// Exports waiting for a lane.
     waiting: parking_lot::Mutex<Waiting>,
     /// Wakes every lane waiting, when an export is queued or a batch's
@@ -232,6 +234,37 @@ struct Stager {
     /// One permit per batch staging or sent and not yet answered
     /// ([`IN_FLIGHT`]).
     turns: Arc<Semaphore>,
+}
+
+/// The name a stager stages and sends its dataset's batches under: the spelling the latest
+/// export routed to it gave, which the instance that writes the dataset is known by. Every
+/// spelling of one table shares a stager ([`STAGERS`]), so a spicepod that renames the dataset
+/// to another spelling of the same table changes the name each later staging and send uses,
+/// a send repeated until its outcome is known included.
+#[derive(Clone)]
+struct DatasetName(Arc<parking_lot::Mutex<String>>);
+
+impl DatasetName {
+    fn new(name: &str) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(name.to_string())))
+    }
+
+    fn get(&self) -> String {
+        self.0.lock().clone()
+    }
+
+    fn set(&self, name: &str) {
+        let mut current = self.0.lock();
+        if *current != name {
+            *current = name.to_string();
+        }
+    }
+}
+
+impl std::fmt::Display for DatasetName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.lock())
+    }
 }
 
 /// One of a dataset's [`IN_FLIGHT`] batches, held from staging until the
@@ -349,10 +382,12 @@ fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager
     );
     let mut stagers = STAGERS.lock();
     if let Some(stager) = stagers.get(&key) {
+        stager.name.set(dataset);
         return Arc::clone(stager);
     }
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
     let stager = Arc::new(Stager {
+        name: DatasetName::new(dataset),
         waiting: parking_lot::Mutex::new(Waiting::default()),
         changed: Notify::new(),
         places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
@@ -361,7 +396,7 @@ fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
             Arc::clone(df),
-            dataset.to_string(),
+            stager.name.clone(),
             signal,
             lane,
             Arc::clone(&stager),
@@ -418,7 +453,7 @@ struct Staging {
 /// One lane's state: see the module documentation.
 struct Lane {
     df: Arc<DataFusion>,
-    dataset: String,
+    dataset: DatasetName,
     /// The signal whose exports the lane stages: its batches are staged and
     /// committed only while the dataset stores it.
     signal: OtlpSignal,
@@ -450,7 +485,7 @@ struct Lane {
 
 async fn run_lane(
     df: Arc<DataFusion>,
-    dataset: String,
+    dataset: DatasetName,
     signal: OtlpSignal,
     lane: usize,
     stager: Arc<Stager>,
@@ -640,7 +675,7 @@ impl Lane {
                 .any(|batch| !Arc::ptr_eq(&batch.schema(), schema) && batch.schema() != *schema)
         });
         let df = Arc::clone(&self.df);
-        let dataset = self.dataset.clone();
+        let dataset = self.dataset.get();
         let signal = self.signal;
         let task = tokio::spawn(async move {
             let Some(schema) = schema else {
@@ -834,7 +869,7 @@ struct StagedBatch {
 /// predecessor, or after [`RESEND_PAUSE`].
 async fn send_until_definite(
     df: Arc<DataFusion>,
-    dataset: String,
+    dataset: DatasetName,
     signal: OtlpSignal,
     batch: StagedBatch,
     deadline: Duration,
@@ -864,7 +899,7 @@ async fn send_until_definite(
         // may still finish.
         let Ok(sent) = tokio::time::timeout_at(
             deadline,
-            staged_ingest::send(&df, &dataset, &staged, Some(signal)),
+            staged_ingest::send(&df, &dataset.get(), &staged, Some(signal)),
         )
         .await
         else {
@@ -954,6 +989,7 @@ mod tests {
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {
         Arc::new(Stager {
+            name: DatasetName::new("ev"),
             waiting: parking_lot::Mutex::new(Waiting::default()),
             changed: Notify::new(),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
@@ -1018,7 +1054,7 @@ mod tests {
         let stager = empty_stager();
         let mut lane = Lane {
             df,
-            dataset: "no_such_dataset".to_string(),
+            dataset: DatasetName::new("no_such_dataset"),
             signal: OtlpSignal::Logs,
             index: 0,
             stager: Arc::clone(&stager),
@@ -1210,7 +1246,7 @@ mod tests {
             NEVER,
             send_until_definite(
                 df,
-                "ev".to_string(),
+                DatasetName::new("ev"),
                 OtlpSignal::Logs,
                 StagedBatch {
                     slice: "s".to_string(),
