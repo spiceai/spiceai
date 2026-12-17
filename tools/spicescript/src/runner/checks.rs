@@ -469,6 +469,19 @@ fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>)
     format!("{name} {now} ({delta:+} {from})")
 }
 
+/// A status message cut to `shown` characters on a failure's first line, whole on a line of its
+/// own after it: the cause a dataset error ends with often lies past the cut, and a ledger
+/// `pattern` matches it there while the signature, the first line, stays as short as before.
+/// Empty when nothing was cut.
+fn whole_message(message: &str, shown: usize) -> String {
+    let flat = one_line(message, usize::MAX);
+    if flat.chars().count() > shown {
+        format!("\nwhole status message: {flat}")
+    } else {
+        String::new()
+    }
+}
+
 /// Checks a dataset's status until its timing is satisfied; returns what it saw.
 pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) -> Result<String> {
     let started = Instant::now();
@@ -490,17 +503,18 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
                 "status={status} ready={ready} message={}",
                 one_line(&message, 160)
             );
+            let whole = whole_message(&message, 160);
             if let Some(want) = &step.status {
-                ensure!(&status == want, "expected status {want}, saw {seen}");
+                ensure!(&status == want, "expected status {want}, saw {seen}{whole}");
             }
             if let Some(want) = &step.message_contains {
                 ensure!(
                     message.contains(want.as_str()),
-                    "expected a message containing '{want}', saw {seen}"
+                    "expected a message containing '{want}', saw {seen}{whole}"
                 );
             }
             if let Some(want) = step.ready {
-                ensure!(ready == want, "expected ready={want}, saw {seen}");
+                ensure!(ready == want, "expected ready={want}, saw {seen}{whole}");
             }
             let set = |field: &String| info.get(field).is_some_and(|v| !v.is_null());
             for field in &step.has {

@@ -147,15 +147,19 @@ impl Entry {
         (&self.run, &self.who, &self.key, self.query)
     }
 
-    /// Whether a failure's first line, as `normalized` gives it, is this
-    /// entry's. A `pattern` sees the whole line: the part it names can lie
-    /// past the cut a signature makes, as an error in the second of several
-    /// datasets a readiness failure lists does.
-    fn matches(&self, normalized: &str) -> bool {
+    /// Whether a failure is this entry's. A signature is the failure's first
+    /// line, as [`signature`] gives it. A `pattern` sees each line of the
+    /// failure whole, normalized the same way: the part it names can lie past
+    /// the cut a signature makes, as an error in the second of several
+    /// datasets a readiness failure lists does, or past the cut a step makes
+    /// on the first line, as the cause at the end of a long dataset status
+    /// message does (`assert-status` gives the message whole on the next line).
+    fn matches(&self, message: &str) -> bool {
         if let Some(pattern) = &self.pattern {
-            return Regex::new(pattern).is_ok_and(|re| re.is_match(normalized));
+            return Regex::new(pattern)
+                .is_ok_and(|re| message.split('\n').any(|line| re.is_match(&normalized(line))));
         }
-        let signature = truncated(normalized);
+        let signature = signature(message);
         self.signature == signature || self.also.contains(&signature)
     }
 }
@@ -323,7 +327,7 @@ impl Ledger {
             match entries.iter().position(|e| e.id() == failure_id(failure)) {
                 Some(i) => {
                     matched[i] = true;
-                    if !entries[i].matches(&normalized(&failure.message)) {
+                    if !entries[i].matches(&failure.message) {
                         verdict.changed.push((failure.clone(), entries[i].clone()));
                     } else if let Some(why) = entries[i]
                         .with
@@ -406,7 +410,7 @@ impl Ledger {
                 let (signature, also) = match previous {
                     Some(e) if e.varies => {
                         let mut also = e.also.clone();
-                        if !e.matches(&normalized(&f.message)) {
+                        if !e.matches(&f.message) {
                             also.push(now);
                         }
                         (e.signature.clone(), also)
@@ -1011,6 +1015,42 @@ mod tests {
         );
         let verdict = ledger.judge(&script, &[start]);
         assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_pattern_matches_the_whole_status_message_on_the_line_after_the_cut() {
+        let script = script_in("t/known-failing/g");
+        let mut bootstrap = entry("a", false);
+        bootstrap.pattern = Some(
+            "^whole status message: .*Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded".into(),
+        );
+        let ledger = ledger(&script, vec![bootstrap]);
+        let status = |cause: &str| {
+            let message = format!(
+                "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
+            );
+            let mut f = failure("a");
+            f.message = format!(
+                "expected status Ready, saw status=Error ready=false message={}…\nwhole status message: {message}",
+                message.chars().take(160).collect::<String>()
+            );
+            f
+        };
+        let consumed =
+            status("Bootstrap generation was consumed or superseded; its status cannot be reused");
+        let other = status("the location's lease is held by another instance");
+        assert_eq!(
+            signature(&consumed.message),
+            signature(&other.message),
+            "the test needs causes the first line cannot tell apart"
+        );
+        let verdict = ledger.judge(&script, &[consumed]);
+        assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
+        assert_eq!(
+            ledger.judge(&script, &[other]).changed.len(),
+            1,
+            "another cause of the same status is a change"
+        );
     }
 
     #[test]

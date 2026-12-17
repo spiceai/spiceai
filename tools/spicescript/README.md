@@ -1088,7 +1088,11 @@ handle failures that depend on timing:
   signature to `also`, and any listed one is expected.
 - `pattern: <regex>`: the signature must match it, for a failure whose
   details vary too much to list around a stable core (which reader saw a
-  torn read, which operator ran out of memory).
+  torn read, which operator ran out of memory). It sees each line of the
+  failure whole, normalized as a signature is: `assert-status` cuts a long
+  status message on the first line and gives it whole on the next
+  (`whole status message: …`), so a pattern can pin the cause a dataset
+  error ends with.
 
 A fourth ties a failure to the one that causes it, which a signature alone
 cannot do:
