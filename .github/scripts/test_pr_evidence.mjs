@@ -673,10 +673,11 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.ok(benchPushAt >= 0, 'testoperator_run_bench.yml has the push-snapshots job');
   const benchPush = benchCaller.slice(benchPushAt);
   assert.match(benchPush, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
-  // A run off trunk opens its PR against its own ref, so its branch names that ref: on
-  // trunk's branch, its snapshots would join the PR trunk's run set to merge by itself.
-  // The ref is added right after the id is first set, before the branch name is built.
-  assert.match(benchPush, /^ {10}BRANCH_ID="\$\{SPICED_COMMIT:-\$\{GITHUB_RUN_ID\}\}"\n(?: {10}#.*\n)+ {10}if \[ "\$\{GITHUB_REF\}" != "refs\/heads\/trunk" \]; then\n {12}BRANCH_ID="\$\(printf '%s' "\$\{GITHUB_REF\}" \| git hash-object --stdin \| cut -c1-12\)-\$\{BRANCH_ID\}"\n {10}fi\n[^]*^ {10}BASE_BRANCH=/m);
+  // The branch names the run's ref, trunk included, right after the id is first set and
+  // with no later change to it: two refs on one branch would share one PR, whose base is
+  // only one of them, and trunk's merges by itself.
+  assert.match(benchPush, /^ {10}BRANCH_ID="\$\{SPICED_COMMIT:-\$\{GITHUB_RUN_ID\}\}"\n(?: {10}#.*\n)+ {10}BRANCH_ID="\$\(printf '%s' "\$\{GITHUB_REF\}" \| git hash-object --stdin \| cut -c1-12\)-\$\{BRANCH_ID\}"$/m);
+  assert.equal((benchPush.match(/\bBRANCH_ID=/g) ?? []).length, 2, 'nothing sets BRANCH_ID after the ref is added');
   assert.match(benchPush, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
   // The snapshot job runs the helpers from a copy of this run's commit, since it
   // checks out the snapshot branch before it calls them.

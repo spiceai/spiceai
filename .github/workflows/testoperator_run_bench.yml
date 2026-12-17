@@ -274,11 +274,9 @@ jobs:
         run: |
           # The spiced commit, when set, names the branch; otherwise this run does.
           BRANCH_ID="${SPICED_COMMIT:-${GITHUB_RUN_ID}}"
-          # A run off trunk names its ref too: its PR targets that ref, so it never adds
-          # commits to trunk's PR, which merges by itself. The ref is hashed, as it can hold `/`.
-          if [ "${GITHUB_REF}" != "refs/heads/trunk" ]; then
-            BRANCH_ID="$(printf '%s' "${GITHUB_REF}" | git hash-object --stdin | cut -c1-12)-${BRANCH_ID}"
-          fi
+          # The ref is part of the name, trunk included: each ref's runs have their own branch and
+          # a PR that targets that ref. It is hashed, as it can hold `/`.
+          BRANCH_ID="$(printf '%s' "${GITHUB_REF}" | git hash-object --stdin | cut -c1-12)-${BRANCH_ID}"
 
           # One branch, and one PR, per workload: query set, scale, Spicepod and the
           # options that change the queries. The PR's evidence names the same
