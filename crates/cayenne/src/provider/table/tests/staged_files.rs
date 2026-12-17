@@ -7520,6 +7520,128 @@ async fn a_small_batch_is_staged_as_rows_once_a_store_time_is_known() {
     );
 }
 
+/// The store's time on the head of the table's log, in milliseconds.
+async fn head_store_time(provider: &CayenneTableProvider) -> i64 {
+    provider
+        .catalog()
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog")
+        .head_store_time(provider.table_id())
+        .await
+        .expect("read the log's head")
+        .timestamp_millis()
+}
+
+/// A table that writes its dataset dates the rows it stages by the store's
+/// time on its log's head once it has committed a round: with no file staged
+/// here, nothing dates a batch of rows before the table's first commit, and
+/// after it a small batch carries its rows, stamped with a time the head
+/// carried between that commit and now, writing nothing to the store. The
+/// time goes stale as a file's does, and the next commit reads it again. A
+/// replica, which commits nothing, learns no time from the writer's commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_dates_the_rows_it_stages_by_the_store_time_of_its_own_commit() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_rows_head_time",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    let no_time = "read no time of the dataset's store in the last 15 seconds";
+    assert!(
+        not_staged_as_rows(stage_in_form(provider, &[&[1]], "x", 1, StageAs::Rows).await)
+            .contains(no_time),
+        "precondition: before any commit or file, nothing dates a batch of rows"
+    );
+
+    // A batch another instance staged commits here: the table has written
+    // its log's head, and reads the store's time on it.
+    let a1 = rows_batch(provider, &[10], "a", 1, Some(STAGED_AT)).await;
+    let before_commit = head_store_time(provider).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    after_the_round(provider).await;
+    let objects = table_objects(&fixture).await;
+    let b1 = stage_in_form(provider, &[&[20, 21]], "b", 1, StageAs::RowsWhenSmall)
+        .await
+        .expect("stage b1");
+    assert!(
+        b1.inline.is_some() && b1.files.is_empty(),
+        "after its own commit the table stages a small batch as rows: {b1:?}"
+    );
+    let stamp = b1
+        .written_not_before_ms
+        .expect("a batch of rows is stamped");
+    let head = head_store_time(provider).await;
+    assert!(
+        before_commit <= stamp && stamp <= head,
+        "stamped with a time the log's head carried since the commit began: {before_commit} <= {stamp} <= {head}"
+    );
+    assert_eq!(
+        table_objects(&fixture).await,
+        objects,
+        "no data file was written to read a time"
+    );
+    assert_eq!(
+        provider.commit_staged_files(b1).await.expect("commit b1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+
+    // The time kept goes stale; the next commit reads the head again.
+    provider
+        .staged_commits
+        .advance_stamp_clock(std::time::Duration::from_secs(15));
+    assert!(
+        not_staged_as_rows(stage_in_form(provider, &[&[1]], "x", 1, StageAs::Rows).await)
+            .contains(no_time),
+        "a head time kept for 15 seconds dates no batch"
+    );
+    let a2 = rows_batch(provider, &[11], "a", 2, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a2).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    after_the_round(provider).await;
+    let b2 = stage_in_form(provider, &[&[22]], "b", 2, StageAs::Rows)
+        .await
+        .expect("stage b2 as rows");
+    let later = b2
+        .written_not_before_ms
+        .expect("a batch of rows is stamped");
+    assert!(
+        stamp <= later && later <= head_store_time(provider).await,
+        "stamped with a time the head carried at the later commit or since: {stamp} <= {later}"
+    );
+    assert_eq!(
+        provider.commit_staged_files(b2).await.expect("commit b2"),
+        StagedCommit::Committed { rows: 1 }
+    );
+
+    // A replica commits nothing, so the writer's commits teach it no time.
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    assert!(
+        not_staged_as_rows(stage_in_form(&replica, &[&[1]], "r", 1, StageAs::Rows).await)
+            .contains(no_time),
+        "a replica dates its rows only by a file it staged"
+    );
+
+    let expected = rows_of([10, 11, 20, 21, 22]);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, name).await, expected);
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
 /// A batch is staged as rows only within the limits the dataset's inline
 /// tier puts on an append, and within what one message carries: at the row
 /// limit it carries its rows; one row past it, or with rows larger than a
