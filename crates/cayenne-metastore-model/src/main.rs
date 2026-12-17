@@ -57,6 +57,7 @@ fn main() -> Result<(), String> {
                 "read-same-key",
                 "source-positions",
                 "dataset-create",
+                "registry-create",
                 "definitions",
                 "definitions-unrecorded",
                 "schema",
