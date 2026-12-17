@@ -65,7 +65,8 @@ jobs:
           python-version: '3.12'
 
       - name: Install pyarrow
-        run: python -m pip install --upgrade "pyarrow==25.0.1"
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r .github/requirements/searchbench_seed.txt
 
       - name: Seed the requested sizes
         env:
