@@ -1511,6 +1511,242 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
     );
 }
 
+/// A table with no primary key in the object-native location, four files of 100
+/// rows each (ids 0..400), its post-write compaction held off.
+struct PlacedFourFiles {
+    bucket: Arc<dyn ObjectStore>,
+    name: &'static str,
+    data_url: String,
+    provider: CayenneTableProvider,
+    ctx: SessionContext,
+}
+
+impl PlacedFourFiles {
+    async fn new(name: &'static str) -> Self {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = Self::open_catalog(&bucket).await;
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            crate::metastore::object_native::new_dataset_folder(name)
+        );
+        let schema = id_value_schema();
+        let ctx = SessionContext::new();
+        let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+            .with_object_store(Self::store_config(&bucket, &data_url))
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: four_file_count_trigger(),
+            })
+            .await
+            .expect("create the placed table");
+        provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+        for i in 0..4 {
+            insert_batch(&provider, id_value_rows(&schema, i * 100, 100)).await;
+        }
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("the writes' post-write maintenance");
+        Self {
+            bucket,
+            name,
+            data_url,
+            provider,
+            ctx,
+        }
+    }
+
+    async fn open_catalog(
+        bucket: &Arc<dyn ObjectStore>,
+    ) -> crate::metastore::object_native::ObjectNativeCatalog {
+        let catalog = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(bucket),
+            ObjectStorePath::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init the catalog");
+        catalog
+    }
+
+    fn store_config(
+        bucket: &Arc<dyn ObjectStore>,
+        data_url: &str,
+    ) -> crate::metadata::ObjectStoreConfig {
+        crate::metadata::ObjectStoreConfig {
+            url: url::Url::parse(data_url).expect("data url"),
+            store: Arc::clone(bucket),
+        }
+    }
+
+    /// Hand the post-write task back and quiesce the table, then open it again
+    /// from its catalog, as a restart does.
+    async fn reopen(&self) -> CayenneTableProvider {
+        self.provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+        self.provider.quiesce().await;
+        let ctx = SessionContext::new();
+        CayenneTableProviderBuilder::new(
+            Arc::new(Self::open_catalog(&self.bucket).await),
+            ctx.runtime_env(),
+        )
+        .with_object_store(Self::store_config(&self.bucket, &self.data_url))
+        .open(self.name)
+        .await
+        .expect("reopen the placed table")
+    }
+}
+
+/// On a table in the object-native location, a delete that takes a file out of
+/// the current snapshot after a small-file pass listed it, and before the pass
+/// reads it, makes the pass abort, not fail: no error, and no fall back to
+/// rewriting the whole table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_aborts_when_a_delete_removes_a_placed_file_it_listed() {
+    let placed = PlacedFourFiles::new("flat_delete_removes_listed_file").await;
+    let (provider, ctx) = (&placed.provider, &placed.ctx);
+    let snapshot_before = provider.get_current_snapshot_id();
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+
+    // After the pass lists the four files: a delete of every row of the first.
+    let racer = provider.clone_for_write();
+    let racer_ctx = ctx.clone();
+    *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let plan = racer
+                .delete_from(
+                    &racer_ctx.state(),
+                    vec![datafusion_expr::col("id").lt(datafusion_expr::lit(100_i64))],
+                )
+                .await
+                .expect("delete plan");
+            datafusion::physical_plan::collect(plan, racer_ctx.task_ctx())
+                .await
+                .expect("delete executed");
+            assert!(
+                !racer.has_rows_hidden_from_file_statistics(),
+                "precondition: the delete removed the file rather than hiding its rows"
+            );
+        })
+    }));
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass aborts without an error"),
+        "the pass that listed the removed file aborts"
+    );
+    assert!(
+        provider.test_after_small_file_list_hook.lock().is_none(),
+        "the race ran inside the pass"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::None,
+        "the pass neither merged nor fell back to rewriting the table"
+    );
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        snapshot_before,
+        "the pass published nothing"
+    );
+    assert_eq!(
+        list_current(provider).await.files.len(),
+        3,
+        "the delete took the emptied file out of the snapshot"
+    );
+    let expected: Vec<i64> = (100..400).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(scan_sorted_ids(&placed.reopen().await).await, expected);
+}
+
+/// A retention pass that lands while a small-file pass encodes, on a table in
+/// the object-native location, and expires every id below `below`: it takes
+/// each file whose rows have all expired out of the snapshot, and writes a
+/// vector for a file it expires in part. Neither that pass nor the next one
+/// fails, and the table serves every live row once and no expired row, also
+/// after a restart.
+async fn retention_during_a_small_file_pass(name: &'static str, below: i64) {
+    let placed = PlacedFourFiles::new(name).await;
+    let provider = &placed.provider;
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+
+    let mut retention = provider.clone_for_write();
+    retention.retention_filters = vec![datafusion_expr::col("id").lt(datafusion_expr::lit(below))];
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            assert_eq!(
+                retention
+                    .apply_retention_filters()
+                    .await
+                    .expect("the retention pass"),
+                RetentionPass::Deleted(u64::try_from(below).expect("a count"))
+            );
+        })
+    }));
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        provider.compact_current_snapshot_small_files(),
+    )
+    .await
+    .expect("the small-file pass ends")
+    .expect("the small-file pass runs without an error");
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "retention ran inside the small-file pass"
+    );
+    let expected: Vec<i64> = (below..400).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    let listed = list_current(provider).await;
+    assert!(
+        listed.files.len() < 4,
+        "the file whose rows all expired is out of the snapshot: {:?}",
+        listed.files
+    );
+
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        provider.compact_current_snapshot_small_files(),
+    )
+    .await
+    .expect("the next small-file pass ends")
+    .expect("the next small-file pass runs without an error");
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(scan_sorted_ids(&placed.reopen().await).await, expected);
+}
+
+/// Every expired row is in the first file, so retention writes no vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_that_only_removes_a_file_during_a_small_file_pass_serves_every_live_row_once()
+ {
+    retention_during_a_small_file_pass("flat_retention_removes_during_small_file_pass", 100).await;
+}
+
+/// Retention also expires half of the second file, which gets a vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() {
+    retention_during_a_small_file_pass("flat_retention_during_small_file_pass", 150).await;
+}
+
 /// A flush writes the inline rows of the generation it read, never an older
 /// generation another reader stored into the shared inline cache meanwhile. Readers
 /// populate that cache concurrently and the last store wins, so a scan that began
