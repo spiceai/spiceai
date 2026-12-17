@@ -17,7 +17,7 @@ limitations under the License.
 //! The node's warm tier for the data files Cayenne keeps in an object-store
 //! location: local-disk copies of those files' blocks, one [`NodeCache`] per
 //! process, shared by every table whose data is there. The location keeps
-//! every byte, so losing the warm tier loses no data.
+//! every byte.
 //!
 //! The runtime registers how to open the warm tier, or that it holds nothing;
 //! the first object-native catalog opens it, and concurrent catalogs wait for
@@ -446,14 +446,14 @@ fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<Strin
 /// The WARN for a close that failed with `cause`.
 fn close_failure_warning(dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier at '{dir}' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' failed to close cleanly, so the next start rescans its last file and takes longer. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN for a close that did not finish within `waited`.
 fn close_timeout_warning(dir: &str, waited: Duration) -> String {
     format!(
-        "The Cayenne warm tier at '{dir}' failed to close within {:.1} s of shutdown, so the next start rescans its last file and takes longer; no data is lost. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier at '{dir}' failed to close within {:.1} s of shutdown, so the next start rescans its last file and takes longer. See: {CAYENNE_DOCS}",
         waited.as_secs_f64()
     )
 }
@@ -847,7 +847,7 @@ mod tests {
     fn close_timeout_warning_names_the_dir_and_the_wait() {
         assert_eq!(
             close_timeout_warning("/data/warm", Duration::from_millis(1500)),
-            "The Cayenne warm tier at '/data/warm' failed to close within 1.5 s of shutdown, so the next start rescans its last file and takes longer; no data is lost. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' failed to close within 1.5 s of shutdown, so the next start rescans its last file and takes longer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -883,7 +883,7 @@ mod tests {
     fn close_failure_warning_names_the_dir_the_cause_and_the_docs() {
         assert_eq!(
             close_failure_warning("/data/warm", "disk full"),
-            "The Cayenne warm tier at '/data/warm' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' failed to close cleanly, so the next start rescans its last file and takes longer. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

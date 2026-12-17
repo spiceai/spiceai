@@ -16,7 +16,7 @@ limitations under the License.
 
 //! The Cayenne warm tier's blocks: node-local disk copies of immutable
 //! object-store byte blocks. The object store keeps every byte; the warm tier
-//! holds the blocks read and written, so losing them loses no data.
+//! holds the blocks read and written.
 //!
 //! One [`NodeCache`] per process holds the blocks of every object store it
 //! [wraps](NodeCache::wrap), in packed slab files under one budget. The

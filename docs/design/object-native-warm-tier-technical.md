@@ -20,9 +20,8 @@ Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
   location under `cayenne_vnext: enabled`, outside a cluster), with no
   switch. Size and directory are automatic; `cayenne_warm_tier_mb` and
   `cayenne_warm_tier_path` set them ([Sizing](#sizing)).
-- Losing it loses no data: the object store (the cold tier) holds every byte,
-  and serves the reads until the warm tier holds that data again. Results are
-  identical with it on or off.
+- The object store (the cold tier) holds every byte and serves the reads the
+  warm tier cannot. Results are identical with it on or off.
 
 The warm tier is the tier as a whole: its directory, that directory's volume
 and its size. The blocks are one component of it, kept in `blocks/`; the lock
@@ -37,10 +36,8 @@ state.
 ## Where a read is served from
 
 A Cayenne query reads data through three places. Hot, warm and cold name how
-fast a copy is reached. The object store holds every byte and is the only
-authoritative copy; memory and local disk hold copies of the parts read, so
-losing either loses no data, only the speed of those reads until the parts are
-read again.
+fast a copy is reached. The object store holds every byte; memory and
+local disk hold copies of the parts read.
 
 | Where | Holds | Size | After a restart | Point lookups, data 5.7× what memory holds |
 |---|---|---|---|---|
@@ -625,9 +622,8 @@ the GET's buffer.
 
 ### On-disk format
 
-Under `.spice/data/warm/` by default (or `cayenne_warm_tier_path`). Deleting
-the directory while Spice is stopped loses no data; the next open starts
-empty:
+Under `.spice/data/warm/` by default (or `cayenne_warm_tier_path`). If the
+directory is deleted while Spice is stopped, the next open starts empty:
 
 ```text
 <dir>/lock                           exclusive lock for the whole tier, taken before anything else
@@ -838,6 +834,6 @@ Each names what keeps it.
     out bytes of two versions of an object.
 11. **An index or tombstone file never outlives its slab**, and slab numbers
     are never reused.
-12. **A crash at any point loses no data**: blocks it dropped are read from
-    the store again.
+12. **A crash at any point is recovered at the next open**: blocks it dropped
+    are read from the store again.
 13. **The warm tier never deletes from the store.**

@@ -508,7 +508,7 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let failed = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: ",
+        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' failed to close cleanly, so the next start rescans its last file and takes longer. Cause: ",
         dir.path().display()
     );
     assert_eq!(output.matches(&failed).count(), 1, "{output}");
