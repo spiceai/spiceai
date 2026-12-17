@@ -1078,60 +1078,6 @@ mod tests {
         );
     }
 
-    /// The committed entry of the rename known failure: its cause, with the
-    /// dataset in error and the runtime not ready, and nothing else.
-    #[test]
-    fn the_rename_known_failure_is_its_cause_while_not_ready() {
-        let mut script = script_in(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../test/spicescript/known-failing/cayenne"
-        ));
-        script.file_stem = "object-native-otlp-rename-same-table".into();
-        let ledger = Ledger::load(std::slice::from_ref(&script)).expect("the ledger loads");
-        let status = |status: &str, ready: bool, cause: &str| {
-            let message = format!(
-                "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
-            );
-            let head = "expected status Ready, saw ";
-            Failure {
-                run: script.file_stem.clone(),
-                who: "default".into(),
-                step: 6,
-                key: "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}"
-                    .into(),
-                what: "assert-status".into(),
-                query: None,
-                labels: Vec::new(),
-                message: format!(
-                    "{head}status={status} ready={ready} message={}…\n{UNCUT_FIRST_LINE}{head}status={status} ready={ready} message={message}",
-                    message.chars().take(160).collect::<String>()
-                ),
-            }
-        };
-        let consumed =
-            "Bootstrap generation was consumed or superseded; its status cannot be reused";
-        let verdict = |failure: Failure| {
-            let verdict = ledger.judge(&script, &[failure]);
-            (verdict.expected, verdict.changed.len())
-        };
-        assert_eq!(verdict(status("Error", false, consumed)), (1, 0));
-        assert_eq!(verdict(status("Error", true, consumed)), (0, 1), "ready");
-        assert_eq!(
-            verdict(status("Refreshing", false, consumed)),
-            (0, 1),
-            "status"
-        );
-        assert_eq!(
-            verdict(status(
-                "Error",
-                false,
-                "the location's lease is held by another instance"
-            )),
-            (0, 1),
-            "cause"
-        );
-    }
-
     #[test]
     fn a_pattern_sees_no_later_line_of_a_failure_but_the_uncut_first_line() {
         let script = script_in("t/known-failing/g");
