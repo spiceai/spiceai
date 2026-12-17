@@ -1846,8 +1846,7 @@ impl UnitLease {
     /// can take longer than the lease lasts, so the lease is renewed meanwhile,
     /// beside the loads rather than between their reads. A renewal in flight
     /// is never cut short: the takeover ends once it lands. The writes open
-    /// once every member is taken over, if no renewal meanwhile lost the lease
-    /// or found a member's own lease held elsewhere, the lease is still held at
+    /// once every member is taken over, if the lease is still held at
     /// `generation`, its deadline has not passed, and no member declined it.
     /// Returns when the next renewal is due.
     async fn take_members_over(&self, held: &mut Held, generation: u64) -> tokio::time::Instant {
@@ -1872,11 +1871,12 @@ impl UnitLease {
         let renewals = async {
             loop {
                 tokio::select! {
-                    _ = &mut loading => return false,
+                    biased;
+                    _ = &mut loading => return,
                     () = tokio::time::sleep_until(self.renewal_due(held)) => {}
                 }
                 if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
-                    return false;
+                    return;
                 }
                 match self.renew(held).await {
                     Renewal::Holder {
@@ -1886,14 +1886,13 @@ impl UnitLease {
                     Renewal::Failed => {}
                     _ => {
                         held.renew_at = Some(tokio::time::Instant::now());
-                        return true;
+                        return;
                     }
                 }
             }
         };
-        let ((), lost) = tokio::join!(takeover, renewals);
-        if !lost
-            && held.generation == generation
+        tokio::join!(takeover, renewals);
+        if held.generation == generation
             && !held.lapsed()
             && !self.declined()
             && self.complete(generation)
@@ -3247,9 +3246,15 @@ mod tests {
                 renewed.is_ok(),
                 "the lease was not renewed within a second of the join"
             );
+            let now = crate::boot_clock::now_ns().expect("read the boot clock");
+            tokio::time::sleep(
+                std::time::Duration::from_nanos(soon.saturating_sub(now))
+                    + std::time::Duration::from_millis(200),
+            )
+            .await;
             assert!(
                 domain.data_writes.allows(),
-                "the writes stay open past the old deadline"
+                "the writes closed at the old deadline"
             );
         }
 
@@ -3723,6 +3728,19 @@ mod tests {
             assert!(
                 loaded.is_ok() && elapsed < 3 * LEASE,
                 "the log loaded in {elapsed:?}: {}",
+                logs.text()
+            );
+            // The writes open once the renewal in flight lands, not after
+            // further renewals.
+            let opened = tokio::time::timeout(LEASE, async {
+                while !standby.data_writes.allows() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(
+                opened.is_ok(),
+                "the writes did not open within a lease of the load: {}",
                 logs.text()
             );
         }
