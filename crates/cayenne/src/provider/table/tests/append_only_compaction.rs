@@ -540,6 +540,55 @@ async fn pk_less_subset_pick_leaves_out_the_file_a_delete_just_named() {
     );
 }
 
+/// Deletes that keep landing on a file keep it out of the picks, but only for a bounded
+/// time: once it has been left out for [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`]
+/// settle times, a pick takes it in, and its commit retires the deletes.
+#[tokio::test]
+async fn a_file_whose_deletes_keep_changing_is_merged_after_a_bounded_time() {
+    const NAME: &str = "pk_less_subset_deletes_keep_changing";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    let settle_time = Duration::from_secs(3_600);
+    settle_position_deletes_after(&provider, settle_time);
+    delete_ids(&provider, &ctx, 60, 65).await;
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        pass_pick(&provider, &listed.files).paths.len(),
+        3,
+        "the pick leaves out the file the delete named"
+    );
+    delete_ids(&provider, &ctx, 65, 70).await;
+    assert_eq!(
+        pass_pick(&provider, &listed.files).paths.len(),
+        3,
+        "and keeps it out while its deletes change"
+    );
+
+    let bound = settle_time * POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES;
+    for change in provider.position_delete_changes.lock().values_mut() {
+        change.unsettled_since = change
+            .unsettled_since
+            .checked_sub(bound)
+            .expect("the bound before now is an instant");
+    }
+    let candidate = pass_pick(&provider, &listed.files);
+    assert_eq!(
+        candidate.paths.len(),
+        4,
+        "left out for the bound, the file joins the pick though its deletes changed lately"
+    );
+    assert!(rewrite_subset(&provider, &candidate, &listed).await);
+    let rows = live_ids(&[0..60, 70..200]);
+    assert_eq!(
+        (
+            scan_sorted_ids(&provider).await,
+            position_vectors(&provider)
+        ),
+        (rows.clone(), 0),
+        "the commit retired its deletes"
+    );
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
 /// A delete row of a file the snapshot does not hold, such as a cold-tier file or one
 /// retention unlinked, is neither merged nor carried: the subset commit leaves it as it
 /// is, and pass after pass commits.
@@ -910,8 +959,9 @@ fn live_ids(ranges: &[std::ops::Range<i64>]) -> Vec<i64> {
 /// carries, which the vectors in memory must hold: a row they lack is a delete scans
 /// miss. Here a delete committed but its vector never reached memory, so the pick
 /// leaves out the file it names.
-/// The pass aborts and reloads the table's deletes, which hides the deleted rows,
-/// and the next pick takes in the file and retires the delete.
+/// The pass aborts, reloads the table's deletes, which hides the deleted rows, and
+/// fails with the divergence, so the post-write warning reports it; the next pick
+/// takes in the file and retires the delete.
 #[tokio::test]
 async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
     const NAME: &str = "pk_less_subset_unread_delete";
@@ -951,17 +1001,18 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
             .any(|path| file_name_of(path) == file_name_of(&unseen)),
         "fixture: the pick leaves out the file the unseen delete names"
     );
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the catalog holds a delete memory lacks");
     assert!(
-        !provider
-            .rewrite_current_snapshot_small_file_subset(
-                &candidate,
-                &listed.files,
-                &listed.snapshot_id,
-                listed.generation,
-            )
-            .await
-            .expect("the subset rewrite runs"),
-        "the pass aborts: the catalog holds a delete it did not read"
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
     );
     assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
     let rows = live_ids(&[10..150, 155..200]);
@@ -1010,7 +1061,8 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
 /// A table's first delete committed, but its vector never reached memory, which
 /// holds no delete. A subset rewrite of the file it names would replace that file
 /// with the deleted rows live and leave the row naming a file the snapshot lacks, so
-/// the pass aborts and reloads the table's deletes, and the next pass retires it.
+/// the pass aborts, reloads the table's deletes and fails with the divergence, and
+/// the next pass retires it.
 #[tokio::test]
 async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
     const NAME: &str = "pk_less_subset_unseen_first_delete";
@@ -1028,17 +1080,18 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
 
     let listed = list_current(&provider).await;
     let candidate = pass_pick(&provider, &listed.files);
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the catalog holds a delete memory lacks");
     assert!(
-        !provider
-            .rewrite_current_snapshot_small_file_subset(
-                &candidate,
-                &listed.files,
-                &listed.snapshot_id,
-                listed.generation,
-            )
-            .await
-            .expect("the subset rewrite runs"),
-        "the pass aborts: the catalog holds a delete it did not read"
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
     );
     assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
     let rows = live_ids(&[0..150, 155..200]);
@@ -1168,7 +1221,8 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_a_change_awaits_its_commit
 /// A pass that meets a delete the in-memory vectors lack, while another write's
 /// sealed change waits for its publish, which takes `visibility_lock` as a grouped
 /// write's does: the pass releases that lock while it waits, so the change publishes,
-/// and the pass reloads the table's deletes, well before the drain timeout.
+/// and the pass reloads the table's deletes, well before the drain timeout, and fails
+/// with the divergence, which the sealed change did not account for.
 #[tokio::test]
 async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
     const NAME: &str = "pk_less_subset_sealed_change";
@@ -1206,7 +1260,7 @@ async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
 
     let listed = list_current(&provider).await;
     let candidate = pass_pick(&provider, &listed.files);
-    let committed = tokio::time::timeout(
+    let error = tokio::time::timeout(
         Duration::from_secs(10),
         provider.rewrite_current_snapshot_small_file_subset(
             &candidate,
@@ -1217,8 +1271,11 @@ async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
     )
     .await
     .expect("the pass does not hold the lock the change publishes under")
-    .expect("the subset rewrite runs");
-    assert!(!committed, "the pass aborts");
+    .expect_err("the pass fails with the divergence it healed");
+    assert!(
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
+    );
     assert!(
         !Arc::ptr_eq(&cache.load_full(), &before),
         "the pass reloads the table's deletes"
@@ -1267,7 +1324,8 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_an_outcome_is_unknown() {
 /// A picked file whose vector in memory holds fewer positions than its recorded
 /// delete: a later delete of the same file committed, but memory kept the earlier
 /// vector. The subset rewrite would clear the newer delete without applying it, so
-/// it aborts and reloads the table's deletes, and the next pass retires it.
+/// it aborts, reloads the table's deletes and fails with the divergence, and the next
+/// pass retires it.
 #[tokio::test]
 async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
     const NAME: &str = "pk_less_subset_short_vector";
@@ -1289,17 +1347,18 @@ async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
 
     let listed = list_current(&provider).await;
     let candidate = pass_pick(&provider, &listed.files);
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the scan held a shorter vector than the catalog records");
     assert!(
-        !provider
-            .rewrite_current_snapshot_small_file_subset(
-                &candidate,
-                &listed.files,
-                &listed.snapshot_id,
-                listed.generation,
-            )
-            .await
-            .expect("the subset rewrite runs"),
-        "the pass aborts: the scan held a shorter vector than the catalog records"
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
     );
     assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
     let rows = live_ids(&[10..20, 25..200]);

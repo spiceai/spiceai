@@ -222,10 +222,48 @@ const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// naming is merged, and its deletes retired, once this time has passed.
 const POSITION_DELETE_SETTLE_TIME: Duration = Duration::from_secs(300);
 
-/// Each position deletion vector's length, by the name of the file it names, and
-/// when it last changed as far as the small-file picks know
-/// ([`CayenneTableProvider::with_position_deleted_files`]).
-type PositionDeleteChanges = HashMap<String, (u64, Instant)>;
+/// How many settle times ([`POSITION_DELETE_SETTLE_TIME`]) a file whose position
+/// deletes keep changing stays out of the small-file picks before one takes it in
+/// anyway, so its deletes are retired: retention on a column that does not follow
+/// arrival, or deletes spread over the table, can keep a file changing for good.
+const POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES: u32 = 6;
+
+/// What the small-file picks know of one file's position deletion vector
+/// ([`CayenneTableProvider::unsettled_position_deleted_files_now`]).
+#[derive(Debug, Clone, Copy)]
+struct PositionDeleteChange {
+    /// The vector's length when a pick last saw it.
+    length: u64,
+    /// When a pick last saw it change, or a subset pass lost to a change of it.
+    changed_at: Instant,
+    /// When it last started changing after it had settled, or a pick last took it
+    /// in for having been left out too long.
+    unsettled_since: Instant,
+}
+
+impl PositionDeleteChange {
+    fn new(length: u64, now: Instant) -> Self {
+        Self {
+            length,
+            changed_at: now,
+            unsettled_since: now,
+        }
+    }
+
+    /// Records a change to `length` seen at `now`: one after the vector had settled
+    /// (`settle_time`) starts a new unsettled spell.
+    fn changed(&mut self, length: u64, now: Instant, settle_time: Duration) {
+        if now.duration_since(self.changed_at) >= settle_time {
+            self.unsettled_since = now;
+        }
+        self.length = length;
+        self.changed_at = now;
+    }
+}
+
+/// [`PositionDeleteChange`] of each position deletion vector, by the name of the
+/// file it names.
+type PositionDeleteChanges = HashMap<String, PositionDeleteChange>;
 
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
@@ -8947,8 +8985,8 @@ struct SubsetCommitDeletes {
 /// names the file's link in the new snapshot's folder. A row of any other file,
 /// such as a cold-tier file or one retention unlinked, or of no file, stays as it
 /// is: the commit changes only the rows it lists. `None` when a picked or carried
-/// file's row is not one the scan applied or memory holds: the vectors in memory
-/// differ from the catalog.
+/// file's row is not one the scan applied or memory holds, or names a carried file
+/// outside the source snapshot's folder ([`SubsetDeleteRefusal`]).
 fn split_subset_delete_rows(
     rows: Vec<crate::metadata::DeleteFile>,
     picked: &HashSet<&str>,
@@ -8956,7 +8994,7 @@ fn split_subset_delete_rows(
     carried: &HashSet<&str>,
     held: &HashMap<&str, u64>,
     relink: Option<(&str, &str)>,
-) -> Option<SubsetCommitDeletes> {
+) -> std::result::Result<SubsetCommitDeletes, SubsetDeleteRefusal> {
     let mut split = SubsetCommitDeletes::default();
     for row in rows {
         let Some(source) = row.source_data_file_path.as_deref() else {
@@ -8965,20 +9003,32 @@ fn split_subset_delete_rows(
         let name = file_name_of(source);
         if picked.contains(name) {
             if !vectors_cover_delete_row(&row, applied) {
-                return None;
+                return Err(SubsetDeleteRefusal::Unaccounted);
             }
             split.retired.push(row);
         } else if carried.contains(name) {
             if !vectors_cover_delete_row(&row, held) {
-                return None;
+                return Err(SubsetDeleteRefusal::Unaccounted);
             }
             if let Some((from, to)) = relink {
-                let link = relinked_location(source, from, to)?;
+                let link =
+                    relinked_location(source, from, to).ok_or(SubsetDeleteRefusal::Unrelinkable)?;
                 split.relinked.push((row.delete_file_id.clone(), link));
             }
         }
     }
-    Some(split)
+    Ok(split)
+}
+
+/// Why a subset commit refuses the catalog's delete rows ([`split_subset_delete_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubsetDeleteRefusal {
+    /// A picked file's row is not one the scan applied, or a carried file's row one
+    /// the vectors in memory hold.
+    Unaccounted,
+    /// A carried file's row names it outside the source snapshot's folder, so the
+    /// commit cannot point it at the file's link.
+    Unrelinkable,
 }
 
 /// Whether the vectors `lengths` describes hold the position delete `row` records.
@@ -30184,8 +30234,10 @@ impl CayenneTableProvider {
     }
 
     /// The names of the files whose position deletion vector in `positions` has not
-    /// settled ([`Self::unsettled_position_deleted_files_now`]). Records each vector's length,
-    /// and forgets the files `positions` no longer names.
+    /// settled ([`Self::unsettled_position_deleted_files_now`]), but for a file left
+    /// out for [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`] settle times, which this
+    /// pick takes in. Records each vector's length, and forgets the files `positions`
+    /// no longer names.
     fn unsettled_position_deleted_files(&self, positions: &PositionBitmap) -> HashSet<String> {
         let settle_time = self.position_delete_settle_time();
         let now = Instant::now();
@@ -30193,18 +30245,32 @@ impl CayenneTableProvider {
             .iter()
             .map(|(location, vector)| (file_name_of(location), vector.len()))
             .collect();
+        let max_unsettled = settle_time.saturating_mul(POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES);
         let mut changes = self.position_delete_changes.lock();
         changes.retain(|name, _| lengths.contains_key(name.as_str()));
         for (name, length) in lengths {
-            if changes.get(name).is_none_or(|(seen, _)| *seen != length) {
-                changes.insert(name.to_string(), (length, now));
+            match changes.get_mut(name) {
+                Some(change) if change.length == length => {}
+                Some(change) => change.changed(length, now, settle_time),
+                None => {
+                    changes.insert(name.to_string(), PositionDeleteChange::new(length, now));
+                }
             }
         }
-        changes
-            .iter()
-            .filter(|(_, (_, changed_at))| now.duration_since(*changed_at) < settle_time)
-            .map(|(name, _)| name.clone())
-            .collect()
+        let mut unsettled = HashSet::new();
+        for (name, change) in changes.iter_mut() {
+            if now.duration_since(change.changed_at) >= settle_time {
+                continue;
+            }
+            // Left out for long enough: this pick takes it in, and the next one only
+            // as long again after.
+            if now.duration_since(change.unsettled_since) >= max_unsettled {
+                change.unsettled_since = now;
+                continue;
+            }
+            unsettled.insert(name.clone());
+        }
+        unsettled
     }
 
     /// Records as changed now the vectors of the files a subset pass picked that a
@@ -30216,10 +30282,14 @@ impl CayenneTableProvider {
         applied: &HashMap<&str, u64>,
     ) {
         let now = Instant::now();
+        let settle_time = self.position_delete_settle_time();
         let mut changes = self.position_delete_changes.lock();
         for (name, &length) in live {
             if applied.get(name) != Some(&length) {
-                changes.insert((*name).to_string(), (length, now));
+                changes
+                    .entry((*name).to_string())
+                    .and_modify(|change| change.changed(length, now, settle_time))
+                    .or_insert_with(|| PositionDeleteChange::new(length, now));
             }
         }
     }
@@ -30798,6 +30868,7 @@ impl CayenneTableProvider {
                 .map(|path| file_name_of(path))
                 .filter(|name| !picked_names.contains(name))
                 .collect();
+            let rows_listed = rows.clone();
             let split = split_subset_delete_rows(
                 rows,
                 &picked_names,
@@ -30806,51 +30877,93 @@ impl CayenneTableProvider {
                 &held_lengths,
                 (!flat).then_some((source_snapshot_id, new_snapshot_id.as_str())),
             );
-            // A row the in-memory vectors lack: this table's deletes differ from
-            // its catalog's. Retired with a merged file, the row would drop a
-            // delete the scan did not apply; kept with a carried file, it is a
-            // delete scans miss. With writers held, no delete publishes a vector
-            // meanwhile, so the vectors are reloaded from the catalog, and the
-            // next pass applies the delete. The catalog serves a
-            // change another write buffered before its record commits, and is
-            // unsafe to serve while a write's outcome is unknown, so the reload
-            // runs only once neither remains. A sealed change waits only for its
-            // commit and then publishes under `visibility_lock`, so the pass
-            // releases that lock while it waits for such changes, keeping
-            // `write_lock` so no scope adds one, and takes it again after, in
-            // the order writers take the two.
-            let Some(split) = split else {
-                tracing::debug!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
-                );
-                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                    .await;
-                let Some(PositionRewriteGuards {
-                    _write: write,
-                    _visibility: visibility,
-                }) = writer_guards
-                else {
-                    return Ok(false);
-                };
-                drop(visibility);
-                self.wait_for_sealed_publishes().await;
-                let _visibility = self.visibility_lock_arc().lock_owned().await;
-                if self.inline_changes_unpublished_by_others() || self.refuses_work_until_reload() {
-                    return Ok(false);
+            // A row the in-memory vectors lack: retired with a merged file, it would
+            // drop a delete the scan did not apply; kept with a carried file, it is a
+            // delete scans miss. The pass aborts. A sealed change waits only for its
+            // commit and then publishes under `visibility_lock`, so the pass releases
+            // that lock while it waits for such changes, keeping `write_lock` so no
+            // scope adds one, and takes it again after, in the order writers take the
+            // two. A change sealed before the pass held writers is then a row the
+            // vectors hold: nothing differed, and the pass lost to that change. A row
+            // they still lack is a divergence of this table's deletes from its
+            // catalog's: with writers held, no delete publishes a vector meanwhile, so
+            // the vectors are reloaded from the catalog, the next pass applies the
+            // delete, and the pass fails with the divergence, so the post-write
+            // warning reports it. The catalog serves a change another write buffered
+            // before its record commits, and is unsafe to serve while a write's
+            // outcome is unknown, so the reload runs only once neither remains. A
+            // carried file's row outside the source folder is not one a reload
+            // changes, so the pass fails with it at once.
+            match split {
+                Ok(split) => split,
+                Err(SubsetDeleteRefusal::Unrelinkable) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Err(Error::Internal {
+                        table: self.table_metadata.table_name.clone(),
+                        message: "A subset compaction found the delete of a file it carries \
+                                  outside the folder it read the file from, so it cannot move \
+                                  the delete with the file"
+                            .to_string(),
+                    });
                 }
-                self.refresh_deletion_cache()
-                    .await
-                    .map_err(|source| Error::Catalog { source })?;
-                // Scans recapture their view, so they apply the reloaded deletes.
-                self.mark_maintained_aggregates_stale();
-                self.clear_scan_file_statistics_cache();
-                self.notify_scan_input_change();
-                drop(write);
-                return Ok(false);
-            };
-            split
+                Err(SubsetDeleteRefusal::Unaccounted) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
+                    );
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    let Some(PositionRewriteGuards {
+                        _write: write,
+                        _visibility: visibility,
+                    }) = writer_guards
+                    else {
+                        return Ok(false);
+                    };
+                    drop(visibility);
+                    self.wait_for_sealed_publishes().await;
+                    let _visibility = self.visibility_lock_arc().lock_owned().await;
+                    if self.inline_changes_unpublished_by_others()
+                        || self.refuses_work_until_reload()
+                    {
+                        return Ok(false);
+                    }
+                    let positions_now = self.pk_deletion_strategy.position_cache().load_full();
+                    let held_now: HashMap<&str, u64> = positions_now
+                        .iter()
+                        .map(|(location, vector)| (file_name_of(location), vector.len()))
+                        .collect();
+                    if split_subset_delete_rows(
+                        rows_listed,
+                        &picked_names,
+                        &held_now,
+                        &carried_names,
+                        &held_now,
+                        None,
+                    )
+                    .is_ok()
+                    {
+                        return Ok(false);
+                    }
+                    self.refresh_deletion_cache()
+                        .await
+                        .map_err(|source| Error::Catalog { source })?;
+                    // Scans recapture their view, so they apply the reloaded deletes.
+                    self.mark_maintained_aggregates_stale();
+                    self.clear_scan_file_statistics_cache();
+                    self.notify_scan_input_change();
+                    drop(write);
+                    return Err(Error::Internal {
+                        table: self.table_metadata.table_name.clone(),
+                        message: "This table's deletes in memory differed from its catalog, so \
+                                  queries could return rows its catalog records as deleted; \
+                                  compaction reloaded them from the catalog"
+                            .to_string(),
+                    });
+                }
+            }
         } else {
             SubsetCommitDeletes::default()
         };
@@ -65141,7 +65254,8 @@ mod tests {
     /// A subset commit retires the rows of the files it merged and keeps those of the
     /// files it carries; a row of any other file, or of no file, it leaves as it is. A
     /// merged file's row recording more than the scan applied, or a carried file's row
-    /// memory lacks, refuses the commit.
+    /// memory lacks, refuses the commit, as does a carried file's row outside the
+    /// source snapshot's folder.
     #[test]
     fn a_subset_commit_lists_only_the_rows_of_files_it_merges_or_carries() {
         let row = |id: &str, source: Option<&str>, delete_count: i64| crate::metadata::DeleteFile {
@@ -65187,12 +65301,24 @@ mod tests {
 
         let mut unapplied = rows();
         unapplied[0].delete_count = 4;
-        assert!(split(unapplied).is_none(), "a merged file's newer delete");
+        assert_eq!(
+            split(unapplied).err(),
+            Some(SubsetDeleteRefusal::Unaccounted),
+            "a merged file's newer delete"
+        );
         let mut unheld = rows();
         unheld[1].delete_count = 3;
-        assert!(
-            split(unheld).is_none(),
+        assert_eq!(
+            split(unheld).err(),
+            Some(SubsetDeleteRefusal::Unaccounted),
             "a carried file's delete memory lacks"
+        );
+        let mut elsewhere = rows();
+        elsewhere[1].source_data_file_path = Some("base/t/s0/c.vortex".to_string());
+        assert_eq!(
+            split(elsewhere).err(),
+            Some(SubsetDeleteRefusal::Unrelinkable),
+            "a carried file's delete outside the source folder"
         );
     }
 
