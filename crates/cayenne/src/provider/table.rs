@@ -8462,20 +8462,34 @@ pub(crate) enum RewriteOrder {
     /// Lexicographic, by `sort_columns` entries (see
     /// `util::stream_utils::sort_plan`).
     Sorted(Vec<String>),
-    /// Along the Hilbert curve over the columns at these schema indices.
+    /// By the values of the one clustering column at this schema index,
+    /// ascending, NULLs last (see `clustering::single_column_ordering`).
+    Column(usize),
+    /// Along the Hilbert curve over the clustering columns at these schema
+    /// indices.
     Curve(Vec<usize>),
 }
 
 impl RewriteOrder {
-    /// A curve over `curve_indices` when there are any, else a sort by
-    /// `sort_columns` when there are any, else no order.
+    /// A clustering over `curve_indices` when there are any
+    /// ([`Self::clustered`]), else a sort by `sort_columns` when there are any,
+    /// else no order.
     fn new(curve_indices: Vec<usize>, sort_columns: Vec<String>) -> Self {
         if !curve_indices.is_empty() {
-            Self::Curve(curve_indices)
+            Self::clustered(curve_indices)
         } else if !sort_columns.is_empty() {
             Self::Sorted(sort_columns)
         } else {
             Self::Unordered
+        }
+    }
+
+    /// A clustering over the columns at `indices`: one column sorts on its own
+    /// values, more follow the Hilbert curve.
+    fn clustered(indices: Vec<usize>) -> Self {
+        match indices.as_slice() {
+            &[index] => Self::Column(index),
+            _ => Self::Curve(indices),
         }
     }
 
@@ -27592,7 +27606,7 @@ impl CayenneTableProvider {
         super::delta_encoding::WritePolicy,
     )> {
         let order = if self.context.has_cluster_by() {
-            RewriteOrder::Curve(self.configured_clustering_indices())
+            RewriteOrder::clustered(self.configured_clustering_indices())
         } else if self.context.sort_columns_are_authoritative() {
             RewriteOrder::Sorted(self.context.sort_columns().to_vec())
         } else {
@@ -31291,7 +31305,7 @@ impl CayenneTableProvider {
             Ok(report) if report.skipped.is_some() => None,
             // Retiring returns no space itself: the retirement sweep deletes the
             // objects later and counts them under this operation.
-            Ok(report) if !report.retired.is_empty() || !report.aborted_uploads.is_empty() => {
+            Ok(report) if !report.retired.is_empty() || report.aborted_uploads > 0 => {
                 Some(MaintenanceOutcome::Applied)
             }
             Ok(_) => Some(MaintenanceOutcome::NoOp),
@@ -31579,18 +31593,10 @@ impl CayenneTableProvider {
             report.uploads_skipped = Some("this instance does not write the table".to_string());
             return;
         }
-        let listed = match uploads.list(table_prefix).await {
-            Ok(listed) => listed,
-            Err(error) => {
-                super::orphan_sweep::warn_unfinished_uploads_failed(
-                    self.table_name(),
-                    "list",
-                    &error,
-                );
-                report.uploads_skipped = Some(error.to_string());
-                return;
-            }
-        };
+        // Taken one at a time as the store lists them, a page at a time, and
+        // each aborted before the next page is listed: the sweep holds one
+        // page, however many uploads are left.
+        let mut listed = uploads.list(table_prefix);
         // Whether the stored head still carries this instance's generation,
         // read once before the first abort. An abort needs no fence: it can
         // only make an upload fail. This check spares the new writer's
@@ -31598,11 +31604,23 @@ impl CayenneTableProvider {
         // taken the table over, as one whose clock stood still while its
         // lease lapsed.
         let mut head_is_own: Option<bool> = None;
-        for upload in listed {
+        while let Some(upload) = listed.next().await {
+            let upload = match upload {
+                Ok(upload) => upload,
+                Err(error) => {
+                    super::orphan_sweep::warn_unfinished_uploads_failed(
+                        self.table_name(),
+                        "list",
+                        &error,
+                    );
+                    report.uploads_skipped = Some(error.to_string());
+                    return;
+                }
+            };
             let Some(relative) = crate::object_relative(table_prefix, &upload.location) else {
                 continue;
             };
-            // Read now, after the listing: an upload open at the listing and
+            // Read now, after the store listed it: an upload open then and
             // closed since has completed or aborted, and an abort of it changes
             // nothing.
             let held = self.uncommitted_files.holds_open_upload(&upload.location)
@@ -31657,12 +31675,12 @@ impl CayenneTableProvider {
                 report.uploads_skipped = Some(error.to_string());
                 return;
             }
-            report.aborted_uploads.push(relative.to_string());
+            report.aborted_uploads += 1;
         }
-        if !report.aborted_uploads.is_empty() {
+        if report.aborted_uploads > 0 {
             tracing::debug!(
                 table = self.table_name(),
-                aborted = report.aborted_uploads.len(),
+                aborted = report.aborted_uploads,
                 "The orphan sweep aborted multipart uploads that writes which stopped mid-upload left unfinished"
             );
         }
@@ -35916,10 +35934,10 @@ impl CayenneTableProvider {
         //     stay lexicographic — an operator's explicit order is a stated
         //     intent whose ordering the scan may advertise, and an
         //     inference-derived key still attests today.
-        //   * Two or more columns. A one-column curve is just an ascending
-        //     sort, but it places NULLs first where a bare sort column is
-        //     NULLS LAST, and it discards ASC/DESC — so it would change the
-        //     physical order for no gain.
+        //   * Two or more columns. One column orders the rows the same either
+        //     way, and only the lexicographic rewrite may attest that order
+        //     when the table's sort columns are that one column (the attest
+        //     check after the commit); a clustered rewrite never attests.
         //   * All clusterable. `is_row_sortable_type` admits `Decimal256`,
         //     `Dictionary` and `FixedSizeBinary`, which the curve kernel maps
         //     to the reserved zero key; such a dimension would cost a transpose
@@ -35948,7 +35966,7 @@ impl CayenneTableProvider {
         let order = RewriteOrder::new(curve_indices, rewrite_sort_columns.clone());
         let rewrite_is_sorted = order.is_ordered();
         match &order {
-            RewriteOrder::Curve(_) => {
+            RewriteOrder::Column(_) | RewriteOrder::Curve(_) => {
                 let clustering_columns = if self.context.has_cluster_by() {
                     self.context.cluster_by()
                 } else {
@@ -35958,7 +35976,7 @@ impl CayenneTableProvider {
                     target: "cayenne::compaction",
                     table = self.table_metadata.table_name.as_str(),
                     clustering_columns = ?clustering_columns,
-                    "Clustering compaction rewrite along a curve before writing consolidated output files"
+                    "Clustering compaction rewrite on its clustering columns before writing consolidated output files"
                 );
             }
             RewriteOrder::Sorted(_) => {
@@ -36715,13 +36733,14 @@ impl CayenneTableProvider {
             // correctness bug. Recovering the optimization means storing the
             // attested key alongside the id and advertising from it (follow-up).
             //
-            // A curve-ordered rewrite must NEVER attest, and the suppression is
-            // an explicit flag rather than a column comparison on purpose: the
-            // curve is applied to an observed-filter key, and schema inference
-            // fills `cayenne_sort_columns` on every catalog-visible CDC table,
-            // so that key can be EQUAL to `context.sort_columns()` while the
-            // physical order is a Hilbert curve rather than the lexicographic
-            // order the scan would advertise. Comparing the lists would pass and
+            // A clustered rewrite (one column or a curve) must NEVER attest, and
+            // the suppression is an explicit flag rather than a column comparison
+            // on purpose: the clustering is applied to an observed-filter key,
+            // and schema inference fills `cayenne_sort_columns` on every
+            // catalog-visible CDC table, so that key can be EQUAL to
+            // `context.sort_columns()` while the physical order is the
+            // clustering's rather than the lexicographic order the scan would
+            // advertise. Comparing the lists would pass and
             // claim an ordering the files do not have.
             //
             // A partitioned table never attests: its rewrite writes each key's
@@ -36732,7 +36751,7 @@ impl CayenneTableProvider {
             // order, so a scan reads each one as a run (`SortedScanOrdering::Runs`).
             if self.partition_key.is_none()
                 && !rewrite_sort_columns.is_empty()
-                && !matches!(order, RewriteOrder::Curve(_))
+                && matches!(order, RewriteOrder::Sorted(_))
                 && rewrite_sort_columns == self.context.sort_columns()
             {
                 self.current_sorted_snapshot
@@ -37036,6 +37055,10 @@ impl CayenneTableProvider {
                 sort_columns,
                 task_ctx,
             )?),
+            RewriteOrder::Column(index) => {
+                let ordering = super::clustering::single_column_ordering(&plan.schema(), *index)?;
+                Ok(util::stream_utils::sort_plan_by(plan, ordering, task_ctx)?)
+            }
             RewriteOrder::Curve(indices) => {
                 let columns = plan.schema().fields().len();
                 // One set of bounds for every partition, so all keys share one
@@ -37193,14 +37216,16 @@ impl CayenneTableProvider {
             .collect()
     }
 
-    /// Cluster `plan`'s rows along the Hilbert curve over `clustering_indices`
-    /// in byte-capped runs, each sorted on its own: the key is projected in
-    /// every partition of `plan` concurrently, the partitions are coalesced,
-    /// and `bounded_sort_stream` sorts the runs, capping per-run memory and
+    /// Cluster `plan`'s rows over `clustering_indices` in byte-capped runs, each
+    /// sorted on its own: the Hilbert key is projected in every partition of
+    /// `plan` concurrently, the partitions are coalesced, and
+    /// `bounded_sort_stream` sorts the runs, capping per-run memory and
     /// first-batch latency. Key ranges overlap ACROSS runs, so the result is
     /// not globally ordered — only safe where the files advertise no ordering,
-    /// as cold-tier files do. The key column is stripped again. Empty
-    /// `clustering_indices` returns the rows unclustered.
+    /// as cold-tier files do. The key column is stripped again. A single
+    /// clustering column sorts on itself, with no key
+    /// (`clustering::single_column_ordering`). Empty `clustering_indices`
+    /// returns the rows unclustered.
     ///
     /// # Errors
     ///
@@ -37217,7 +37242,22 @@ impl CayenneTableProvider {
                 Arc::clone(task_ctx),
             )?);
         }
+        let run_size_bytes = self
+            .table_metadata
+            .vortex_config
+            .cold_clustering_run_size_bytes();
         let original_schema = plan.schema();
+        if let &[index] = clustering_indices {
+            let ordering = super::clustering::single_column_ordering(&original_schema, index)?;
+            let stream = datafusion_physical_plan::execute_stream(plan, Arc::clone(task_ctx))?;
+            return Ok(super::streaming::bounded_sort_stream_by(
+                &self.table_metadata.table_name,
+                stream,
+                ordering,
+                task_ctx,
+                run_size_bytes,
+            ));
+        }
         let (keyed, key) = super::clustering::with_cluster_key(
             plan,
             clustering_indices,
@@ -37227,11 +37267,9 @@ impl CayenneTableProvider {
         let sorted = super::streaming::bounded_sort_stream(
             &self.table_metadata.table_name,
             keyed,
-            vec![key],
+            &[key],
             task_ctx,
-            self.table_metadata
-                .vortex_config
-                .cold_clustering_run_size_bytes(),
+            run_size_bytes,
         );
         let schema = Arc::clone(&original_schema);
         let stripped = sorted.map(move |res| {
@@ -37959,10 +37997,10 @@ impl CayenneTableProvider {
             table = self.table_metadata.table_name.as_str(),
             source_tier = "warm",
             target_tier = "datalake",
-            clustering = "hilbert",
             warm_bytes,
             warm_files,
-            "Moving warm-tier data to the datalake (Hilbert clustered)"
+            "Moving warm-tier data of table '{}' to the datalake",
+            self.table_metadata.table_name
         );
 
         // Exclude writers for the whole graduation (mirrors begin_overwrite),
@@ -38042,7 +38080,7 @@ impl CayenneTableProvider {
             "Planned the cross-tier read stream for the data move"
         );
 
-        // Cluster along the curve for a read-optimized cold layout.
+        // Cluster for a read-optimized cold layout.
         let clustering = self.resolve_cold_clustering_indices();
         let clustering_is_empty = clustering.is_empty();
         let task_ctx = ctx.task_ctx();
