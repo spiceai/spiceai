@@ -147,17 +147,37 @@ impl Entry {
         (&self.run, &self.who, &self.key, self.query)
     }
 
-    /// Whether a failure's first line, as `normalized` gives it, is this
-    /// entry's. A `pattern` sees the whole line: the part it names can lie
-    /// past the cut a signature makes, as an error in the second of several
-    /// datasets a readiness failure lists does.
-    fn matches(&self, normalized: &str) -> bool {
+    /// Whether a failure is this entry's. A signature is the failure's first
+    /// line, as [`signature`] gives it. A `pattern` sees that line whole,
+    /// normalized the same way, and, for an `assert-status` step's failure,
+    /// the line that repeats it with the status message uncut
+    /// ([`UNCUT_FIRST_LINE`]): the part a pattern names can lie past the
+    /// cut a signature makes, as an error in the second of several datasets a
+    /// readiness failure lists does, or past the cut the step makes on the
+    /// first line, as the cause at the end of a long dataset error does. No
+    /// other line (a row dump, log lines, another step's text) is matched.
+    fn matches(&self, failure: &Failure) -> bool {
         if let Some(pattern) = &self.pattern {
-            return Regex::new(pattern).is_ok_and(|re| re.is_match(normalized));
+            return Regex::new(pattern)
+                .is_ok_and(|re| pattern_lines(failure).any(|line| re.is_match(&normalized(line))));
         }
-        let signature = truncated(normalized);
+        let signature = signature(&failure.message);
         self.signature == signature || self.also.contains(&signature)
     }
+}
+
+/// How an `assert-status` failure starts the line that repeats its first line
+/// with the status message uncut, when the first line cuts it.
+pub const UNCUT_FIRST_LINE: &str = "uncut: ";
+
+/// The lines of a failure a `pattern` sees: its first, and the uncut first
+/// line of an `assert-status` step's failure.
+fn pattern_lines(failure: &Failure) -> impl Iterator<Item = &str> {
+    let status = failure.key.starts_with("assert-status:");
+    let mut lines = failure.message.split('\n');
+    let first = lines.next().unwrap_or_default();
+    std::iter::once(first)
+        .chain(lines.filter(move |line| status && line.starts_with(UNCUT_FIRST_LINE)))
 }
 
 fn failure_id(f: &Failure) -> (&str, &str, &str, Option<u64>) {
@@ -263,6 +283,17 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// A ledger that holds `entries` for `script`, as its recordings file would.
+    #[cfg(test)]
+    pub(crate) fn of(script: &Script, entries: Vec<Entry>) -> Self {
+        let mut files = BTreeMap::new();
+        files.insert(
+            script.dir.clone(),
+            BTreeMap::from([(script.file_stem.clone(), entries)]),
+        );
+        Self { files }
+    }
+
     pub fn load(scripts: &[Script]) -> Result<Self> {
         let mut files = BTreeMap::new();
         for script in scripts {
@@ -323,7 +354,7 @@ impl Ledger {
             match entries.iter().position(|e| e.id() == failure_id(failure)) {
                 Some(i) => {
                     matched[i] = true;
-                    if !entries[i].matches(&normalized(&failure.message)) {
+                    if !entries[i].matches(failure) {
                         verdict.changed.push((failure.clone(), entries[i].clone()));
                     } else if let Some(why) = entries[i]
                         .with
@@ -406,7 +437,7 @@ impl Ledger {
                 let (signature, also) = match previous {
                     Some(e) if e.varies => {
                         let mut also = e.also.clone();
-                        if !e.matches(&normalized(&f.message)) {
+                        if !e.matches(f) {
                             also.push(now);
                         }
                         (e.signature.clone(), also)
@@ -886,12 +917,7 @@ mod tests {
     }
 
     fn ledger(script: &Script, entries: Vec<Entry>) -> Ledger {
-        let mut files = BTreeMap::new();
-        files.insert(
-            script.dir.clone(),
-            BTreeMap::from([(script.file_stem.clone(), entries)]),
-        );
-        Ledger { files }
+        Ledger::of(script, entries)
     }
 
     #[test]
@@ -1011,6 +1037,99 @@ mod tests {
         );
         let verdict = ledger.judge(&script, &[start]);
         assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_pattern_matches_the_uncut_first_line_after_the_cut() {
+        let script = script_in("t/known-failing/g");
+        let mut bootstrap = entry("a", false);
+        bootstrap.pattern = Some(
+            "^uncut: expected status Ready, saw status=Error ready=false message=.*Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded".into(),
+        );
+        let ledger = ledger(&script, vec![bootstrap]);
+        let status = |ready: bool, cause: &str| {
+            let message = format!(
+                "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
+            );
+            let head = "expected status Ready, saw ";
+            let mut f = failure("a");
+            f.message = format!(
+                "{head}status=Error ready={ready} message={}…\n{UNCUT_FIRST_LINE}{head}status=Error ready={ready} message={message}",
+                message.chars().take(160).collect::<String>()
+            );
+            f
+        };
+        let consumed =
+            "Bootstrap generation was consumed or superseded; its status cannot be reused";
+        let other = status(false, "the location's lease is held by another instance");
+        assert_eq!(
+            signature(&status(false, consumed).message),
+            signature(&other.message),
+            "the test needs causes the first line cannot tell apart"
+        );
+        let verdict = ledger.judge(&script, &[status(false, consumed)]);
+        assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
+        assert_eq!(
+            ledger.judge(&script, &[other]).changed.len(),
+            1,
+            "another cause of the same status is a change"
+        );
+        assert_eq!(
+            ledger
+                .judge(&script, &[status(true, consumed)])
+                .changed
+                .len(),
+            1,
+            "the same cause while the runtime reports ready is a change"
+        );
+    }
+
+    #[test]
+    fn a_pattern_sees_no_later_line_of_a_failure_but_the_uncut_first_line() {
+        let script = script_in("t/known-failing/g");
+        let drained = |key: &str| {
+            let mut e = entry("a", false);
+            e.key = key.into();
+            e.pattern = Some("Bootstrap generation was consumed or superseded".into());
+            ledger(&script, vec![e])
+        };
+        let changed = |key: &str, message: String| {
+            let mut f = failure("a");
+            f.key = key.into();
+            f.message = message;
+            let verdict = drained(key).judge(&script, &[f]);
+            (verdict.expected, verdict.changed.len())
+        };
+        let status_key = failure("a").key;
+        // The cause only in lines a step lists after its failure: a log excerpt.
+        assert_eq!(
+            changed(
+                &status_key,
+                "expected a message containing 'x'\n--- log\nERROR Execution error: Bootstrap generation was consumed or superseded".into()
+            ),
+            (0, 1),
+            "a cause in a later line is not this failure's"
+        );
+        // Nor a line that reads as a status message in another step's failure.
+        assert_eq!(
+            changed(
+                "query: SELECT 1",
+                format!(
+                    "answer differs from the expected one: RowCountMismatch {{ expected: 3, actual: 4 }}\n{UNCUT_FIRST_LINE}Execution error: Bootstrap generation was consumed or superseded"
+                )
+            ),
+            (0, 1),
+            "only an assert-status failure's uncut first line is seen"
+        );
+        assert_eq!(
+            changed(
+                &status_key,
+                format!(
+                    "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset…\n{UNCUT_FIRST_LINE}expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Execution error: Bootstrap generation was consumed or superseded"
+                )
+            ),
+            (1, 0)
+        );
     }
 
     #[test]

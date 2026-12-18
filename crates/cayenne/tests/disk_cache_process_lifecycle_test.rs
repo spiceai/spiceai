@@ -65,11 +65,7 @@ async fn a_closed_disk_cache_is_not_returned_to_later_catalogs() {
         let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
             .await
             .expect("open cache");
-        assert!(cayenne::disk_cache::install(
-            cache,
-            cache_dir,
-            "s3://bucket/state/".to_string()
-        ));
+        assert!(cayenne::disk_cache::install(cache, cache_dir));
     }));
     let opened = cayenne::disk_cache::process_disk_cache_or_open()
         .await
@@ -97,11 +93,7 @@ async fn a_later_runtime_reopens_the_closed_cache_directory() {
             let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
                 .await
                 .expect("open the cache in the directory");
-            assert!(cayenne::disk_cache::install(
-                cache,
-                cache_dir,
-                "s3://bucket/state/".to_string()
-            ));
+            assert!(cayenne::disk_cache::install(cache, cache_dir));
         })
     };
     assert!(register(dir.path().to_path_buf()));
@@ -142,11 +134,7 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
             let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
                 .await
                 .expect("open cache");
-            assert!(cayenne::disk_cache::install(
-                cache,
-                cache_dir,
-                "s3://bucket/state/".to_string()
-            ));
+            assert!(cayenne::disk_cache::install(cache, cache_dir));
         }
     }));
     let first = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
@@ -203,7 +191,7 @@ async fn close_during_a_stuck_open_returns_within_its_time() {
                 .await
                 .expect("open cache");
             installed.store(
-                cayenne::disk_cache::install(cache, cache_dir, "s3://bucket/state/".to_string()),
+                cayenne::disk_cache::install(cache, cache_dir),
                 Ordering::SeqCst,
             );
         }
@@ -255,8 +243,7 @@ async fn a_refused_cache_is_closed() {
     let first = open(first_dir.path()).await.expect("open the first cache");
     assert!(cayenne::disk_cache::install(
         first,
-        first_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        first_dir.path().to_path_buf()
     ));
 
     let second = open(second_dir.path())
@@ -285,8 +272,7 @@ async fn a_refused_cache_is_closed() {
     assert!(!idx.exists(), "the slab being written has no index yet");
     assert!(!cayenne::disk_cache::install(
         second,
-        second_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        second_dir.path().to_path_buf()
     ));
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -396,23 +382,19 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     // cached from a thread without this subscriber.
     let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
     let installed = tracing::subscriber::with_default(subscriber, || {
-        cayenne::disk_cache::install(
-            cache,
-            dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string(),
-        )
+        cayenne::disk_cache::install(cache, dir.path().to_path_buf())
     });
     assert!(installed, "the cache was installed");
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier dropped 1 of 2 files in '{}' at startup because they failed their checks, so their data will be read from the object store again. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
-        dir.path().join("blocks").display()
+        "WARN cayenne::disk_cache: The Cayenne warm tier dropped 1 of 2 files in '{blocks}' at startup because they failed their checks. Check the disk that holds '{blocks}'. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        blocks = dir.path().join("blocks").display()
     );
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
     let idx = slabs.join("slab-00000001.idx");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '{root}'. Cause: Failed to write warm tier file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so every start takes longer. Check the disk that holds '{root}'. Cause: Failed to write warm tier file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         dir = dir.path().join("blocks").display(),
         root = dir.path().display(),
         idx = idx.display(),
@@ -472,13 +454,7 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
         .enable_all()
         .build()
         .expect("idle runtime");
-    assert!(idle.block_on(async {
-        cayenne::disk_cache::install(
-            cache,
-            dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string(),
-        )
-    }));
+    assert!(idle.block_on(async { cayenne::disk_cache::install(cache, dir.path().to_path_buf()) }));
     // The close cannot write the index of the file being written: a
     // directory is where the index's temporary file goes.
     std::fs::create_dir(
@@ -508,7 +484,7 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let failed = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: ",
+        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' did not close cleanly, so the next start takes longer. Cause: ",
         dir.path().display()
     );
     assert_eq!(output.matches(&failed).count(), 1, "{output}");
@@ -595,11 +571,7 @@ async fn warm_tier_metrics_follow_the_registration() {
         let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
             .await
             .expect("open cache");
-        assert!(cayenne::disk_cache::install(
-            cache,
-            cache_dir,
-            "s3://bucket/state/".to_string()
-        ));
+        assert!(cayenne::disk_cache::install(cache, cache_dir));
     }));
     assert!(
         process_disk_cache_metrics().is_none(),
