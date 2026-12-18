@@ -376,7 +376,7 @@ async fn key_deleted_rows(
                     ),
                 };
                 let keys = converter.convert_columns(batch.columns())?;
-                for key in keys.iter() {
+                for key in &keys {
                     if !is_pk_visible_row_key(key.as_ref(), tombstones, handling, min_sequence) {
                         deleted.push(row);
                     }
