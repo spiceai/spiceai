@@ -389,7 +389,10 @@ impl StoreIdentity {
 }
 
 /// The address recorded in a state location's format file.
-fn canonical_location(location: &str) -> Result<String> {
+///
+/// # Errors
+/// Returns an error when `location` is not a URL or is an invalid local file URL.
+pub fn canonical_location(location: &str) -> Result<String> {
     let usage = StateFeature::StartupCheck.usage();
     let url = Url::parse(location).context(InvalidStateLocationSnafu { usage, location })?;
     let url = if url.scheme() == "file" {

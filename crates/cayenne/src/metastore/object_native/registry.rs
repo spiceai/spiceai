@@ -429,6 +429,7 @@ impl ObjectNativeCatalog {
             }))
             .await?;
         }
+        let copy_location = copy_of.as_ref().map(|copy| &copy.configured_address);
         let opened = futures::future::try_join_all(entries.into_iter().map(|(name, folder)| {
             let store = Arc::clone(&store);
             let datasets = datasets.clone();
@@ -439,6 +440,14 @@ impl ObjectNativeCatalog {
                 let prefix = datasets.join(folder.as_str());
                 match store.head(&prefix.clone().join("head")).await {
                     Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. })
+                        if let Some(location) = copy_location =>
+                    {
+                        return Err(CatalogError::CopyDatasetNotArrived {
+                            dataset: name,
+                            location: Arc::clone(location),
+                        });
+                    }
                     // Registered, then the process stopped before its log was created.
                     Err(object_store::Error::NotFound { .. }) => return Ok((name, None)),
                     Err(error) => return Err(store_error(error)),
@@ -1383,8 +1392,8 @@ impl ObjectNativeCatalog {
     /// creating missing state, or running recovery or reclamation.
     ///
     /// # Errors
-    /// Returns an error when the catalog has not arrived, the store cannot be read,
-    /// or the catalog's history is invalid.
+    /// Returns an error when the catalog or a registered dataset's log head has
+    /// not arrived, the store cannot be read, or the catalog's history is invalid.
     pub async fn open_copy_at(
         store: Arc<dyn ObjectStore>,
         prefix: Path,

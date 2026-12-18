@@ -423,7 +423,9 @@ async fn a_new_object_native_table_does_not_resume_from_a_dropped_tables_offsets
         })
         .await
         .expect("record the offsets");
-    let native = Arc::clone(accelerator.native_catalog.get().expect("native catalog"));
+    let native = accelerator
+        .opened_native_catalog(&flag_on)
+        .expect("native catalog");
     assert!(
         cayenne::MetadataCatalog::drop_table(native.as_ref(), name)
             .await
@@ -519,7 +521,13 @@ async fn placed_accelerator(store: &Arc<dyn ObjectStore>) -> Arc<CayenneAccelera
         .expect("init the catalog");
     let accelerator = Arc::new(CayenneAccelerator::new());
     assert!(
-        accelerator.native_catalog.set(Arc::new(catalog)).is_ok(),
+        accelerator
+            .native_catalogs
+            .write()
+            .entry("s3://bucket/state".to_string())
+            .or_default()
+            .set(Arc::new(catalog))
+            .is_ok(),
         "the location's catalog is the accelerator's"
     );
     accelerator

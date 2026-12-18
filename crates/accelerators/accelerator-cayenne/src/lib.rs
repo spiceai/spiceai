@@ -576,6 +576,7 @@ pub(crate) fn transform_schema_for_vortex(
 }
 
 type FileCatalogCell = Arc<OnceCell<Arc<dyn cayenne::MetadataCatalog>>>;
+type NativeCatalogCell = Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>;
 
 pub struct CayenneAccelerator {
     /// File-mode catalogs keyed by SQLite connection string (the metadata
@@ -583,15 +584,14 @@ pub struct CayenneAccelerator {
     /// directory is its own catalog so tables of the same name in different
     /// directories do not collide.
     catalogs: parking_lot::Mutex<HashMap<String, FileCatalogCell>>,
-    /// The object-native catalog, beside [`Self::catalogs`]: with
-    /// `runtime.params.cayenne_vnext: enabled`, new datasets go here while
-    /// datasets already in the SQL metastore stay there.
-    native_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    /// Catalogs are keyed by the resolved state location so that a dataset
+    /// using the local default cannot reuse a different location's catalog.
+    native_catalogs: parking_lot::RwLock<HashMap<String, NativeCatalogCell>>,
     /// This instance's own object-native catalog, which no other instance reads:
     /// under `runtime.params.cayenne_vnext`, `refresh_mode: caching` populations
     /// live here, in `.spice/data/.instance/`, rather than in the shared location
     /// (see [`metastore::object_native_location`]).
-    instance_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    instance_catalog: NativeCatalogCell,
     /// Datasets the runtime will not open in this process
     /// ([`DataAccelerator::dataset_will_not_open`]), applied to each
     /// object-native catalog once it is open. Held while a catalog is checked
@@ -2287,7 +2287,7 @@ impl CayenneAccelerator {
     pub fn with_footer_cache_mb(footer_cache_mb: Option<usize>) -> Self {
         Self {
             catalogs: parking_lot::Mutex::new(HashMap::new()),
-            native_catalog: Arc::new(OnceCell::new()),
+            native_catalogs: parking_lot::RwLock::new(HashMap::new()),
             instance_catalog: Arc::new(OnceCell::new()),
             refused_datasets: parking_lot::Mutex::new(BTreeSet::new()),
             deferred_recreates: parking_lot::Mutex::new(BTreeSet::new()),
@@ -4741,7 +4741,7 @@ impl CayenneAccelerator {
         if metastore::caches_locally(source) {
             return false;
         }
-        let Some(catalog) = self.native_catalog.get() else {
+        let Some(catalog) = self.opened_native_catalog(source) else {
             return false;
         };
         let name = source.name().to_string();
@@ -4980,7 +4980,12 @@ impl DataAccelerator for CayenneAccelerator {
         // A prepared payload is a compressed write-buffer entry, which only a
         // table on the object-native metastore stores: until one opens there,
         // preparing it would be work no write takes.
-        if self.native_catalog.get().is_some() {
+        if self
+            .native_catalogs
+            .read()
+            .values()
+            .any(|cell| cell.get().is_some())
+        {
             cayenne::provider::prepared_append::prepare_on_compute_pool(batches);
         }
     }
@@ -5350,7 +5355,7 @@ impl DataAccelerator for CayenneAccelerator {
         if metastore::caches_locally(source) {
             return None;
         }
-        let catalog = self.native_catalog.get()?;
+        let catalog = self.opened_native_catalog(source)?;
         let name = source.name().to_string();
         Some(data_accelerator_api::WriterRole {
             read_replica_of: catalog
@@ -5369,7 +5374,13 @@ impl DataAccelerator for CayenneAccelerator {
     }
 
     async fn release_writer_leases(&self) {
-        if let Some(catalog) = self.native_catalog.get() {
+        let catalogs: Vec<_> = self
+            .native_catalogs
+            .read()
+            .values()
+            .filter_map(|cell| cell.get().cloned())
+            .collect();
+        for catalog in catalogs {
             catalog.release_writer_leases().await;
         }
     }
@@ -5378,7 +5389,12 @@ impl DataAccelerator for CayenneAccelerator {
         let dataset = dataset.to_string();
         let mut refused = self.refused_datasets.lock();
         refused.insert(dataset.clone());
-        for cell in [&self.native_catalog, &self.instance_catalog] {
+        for cell in self
+            .native_catalogs
+            .read()
+            .values()
+            .chain(std::iter::once(&self.instance_catalog))
+        {
             if let Some(catalog) = cell.get() {
                 catalog.refuse_dataset(&dataset);
             }
@@ -6581,14 +6597,12 @@ impl DataAccelerator for CayenneAccelerator {
         let mut placed_folder = None;
         if source.acceleration().is_some() {
             let catalog = self.catalog_for_source(source).await?;
-            if catalog
+            if let Some(copy) = catalog
                 .as_any()
                 .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
-                .is_some_and(|native| native.copy_of().is_some())
+                .and_then(|native| native.copy_of())
             {
-                return Err(Box::new(cayenne::CatalogError::InvalidOperationNoSource {
-                    message: format!("Dataset '{table_name}' cannot be dropped on a read replica."),
-                }));
+                return Err(replica_drop_refusal(table_name, &copy.recorded_address).into());
             }
             // A failed lookup must not fall back to the configured directory: that is
             // where the dataset now puts its data, which may already hold files. Only a
@@ -7347,6 +7361,12 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
         "Failed to load dataset '{dataset}' (cayenne): {what} is not supported yet with `runtime.params.cayenne_vnext` enabled. \
         {fix}, or set `runtime.params.cayenne_vnext: disabled`. \
         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+fn replica_drop_refusal(dataset: &str, recorded_address: &str) -> String {
+    format!(
+        "Failed to drop dataset '{dataset}' (cayenne): this instance is a read replica of '{recorded_address}' and does not change datasets. Drop it on the deployment that writes that location."
     )
 }
 
