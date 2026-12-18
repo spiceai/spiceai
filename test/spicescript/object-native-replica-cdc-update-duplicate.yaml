@@ -5,7 +5,7 @@
 # committed. #17121 (fixed by #17296) was the same symptom after a SQL UPDATE
 # on the writer; this is the CDC path.
 name: object-native-replica-cdc-update-duplicate
-duration: 357s
+duration: 359s
 description: >
   Two instances share one S3 state location and two PostgreSQL CDC
   datasets; A writes one and B the other, and each serves the other's as a
