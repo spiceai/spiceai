@@ -155,7 +155,7 @@ jobs:
       redis:
         # GitHub service containers require Linux. An empty image skips macOS. A service
         # starts before any step can log in, so it pulls from ECR Public, not Docker Hub.
-        image: ${{ matrix.os == 'Linux' && 'public.ecr.aws/docker/library/redis:7.4.11-bookworm' || '' }}
+        image: ${{ matrix.os == 'Linux' && 'public.ecr.aws/docker/library/redis:7.4.11-bookworm@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b' || '' }}
         ports:
           - 6379/tcp
         options: >-
@@ -180,6 +180,10 @@ jobs:
       # outlives the job. ci_store.sh adds the store to the prefix.
       WAL_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

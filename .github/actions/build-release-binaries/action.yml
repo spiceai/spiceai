@@ -185,15 +185,18 @@ runs:
       if: contains(fromJSON(inputs.tags), 'default') && inputs.target_os != 'windows'
       working-directory: bin/spiced
       shell: bash -e {0}
-      run: cargo build --locked --profile ${{ env.RUST_PROFILE }} --features "$SPICED_FEATURES" -p spiced -p spice --target-dir ../../target
+      run: cargo build --locked --profile "${RUST_PROFILE}" --features "$SPICED_FEATURES" -p spiced -p spice --target-dir ../../target
 
     - name: tar binary
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
       shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
       run: |
         mv target/release/spiced spiced
         chmod +x spiced
-        tar czf spiced_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz spiced
+        tar czf "spiced_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spiced
 
     - name: Print version
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
@@ -215,6 +218,11 @@ runs:
         duration-seconds: '21600'
         export-env: 'false'
 
+    # Off trunk, the store keeps this run's uploads under `artifacts/untrusted/<repository id>/<ref>/`.
+    - name: Choose the CI store prefix
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64'
+      uses: $/.github/actions/ci-store-prefix
+
     - name: Upload spiced to Minio
       if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64' && contains(fromJSON(inputs.tags), 'default')
       uses: $/.github/actions/upload-to-minio
@@ -224,7 +232,7 @@ runs:
         minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
         minio_session_token: ${{ steps.rustfs.outputs.session-token }}
         source_path: spiced_linux_x86_64.tar.gz
-        destination_path: spice-minio/artifacts/spiced/linux-x86_64/${{ github.sha }}/
+        destination_path: spice-minio/artifacts/${{ env.CI_STORE_PREFIX }}spiced/linux-x86_64/${{ github.sha }}/
 
     # Recorded after the upload step, so a build that fails before it records no digest. The upload
     # only warns when `mc cp` fails, so the store may lack an attested digest, which is harmless.
@@ -249,10 +257,13 @@ runs:
     - name: tar binary (odbc)
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
       shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
       run: |
         mv target/release/spiced spiced
         chmod +x spiced
-        tar czf spiced_odbc_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz spiced
+        tar czf "spiced_odbc_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spiced
 
     - name: Print version (odbc)
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
@@ -274,7 +285,7 @@ runs:
         minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
         minio_session_token: ${{ steps.rustfs.outputs.session-token }}
         source_path: spiced_odbc_linux_x86_64.tar.gz
-        destination_path: spice-minio/artifacts/spiced/linux-x86_64/${{ github.sha }}/
+        destination_path: spice-minio/artifacts/${{ env.CI_STORE_PREFIX }}spiced/linux-x86_64/${{ github.sha }}/
 
     - name: Record spiced_odbc's digest for attest-ci-store
       id: spiced-odbc-digest
@@ -305,10 +316,13 @@ runs:
     - name: tar binary (metal)
       if: inputs.target_os == 'darwin'
       shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
       run: |
         mv target/release/spiced spiced
         chmod +x spiced
-        tar czf spiced_metal_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz spiced
+        tar czf "spiced_metal_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spiced
 
     - name: Print version (metal)
       if: inputs.target_os == 'darwin'
@@ -325,23 +339,29 @@ runs:
     - name: tar CLI binary
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
       shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
       run: |
         mv target/release/spice spice
         chmod +x spice
-        tar czf spice_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz spice
+        tar czf "spice_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spice
 
     ## Windows CLI - build and package (runtime not supported on Windows, CLI only)
     - name: Build spice CLI (Windows)
       if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
       shell: pwsh
-      run: cargo build --locked --profile ${{ env.RUST_PROFILE }} -p spice --target-dir target
+      run: cargo build --locked --profile $env:RUST_PROFILE -p spice --target-dir target
 
     - name: tar CLI binary (Windows)
       if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
       shell: pwsh
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
       run: |
         mv target/release/spice.exe spice.exe
-        tar czf spice.exe_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz spice.exe
+        tar czf "spice.exe_$($env:TARGET_OS)_$($env:TARGET_ARCH).tar.gz" spice.exe
 
     - name: Print CLI version
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
@@ -374,4 +394,4 @@ runs:
         minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
         minio_session_token: ${{ steps.rustfs.outputs.session-token }}
         source_path: spice_linux_x86_64.tar.gz
-        destination_path: spice-minio/artifacts/spice/linux-x86_64/${{ github.sha }}/
+        destination_path: spice-minio/artifacts/${{ env.CI_STORE_PREFIX }}spice/linux-x86_64/${{ github.sha }}/
