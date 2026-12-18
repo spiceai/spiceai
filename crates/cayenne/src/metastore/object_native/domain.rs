@@ -387,6 +387,42 @@ impl Domain {
         self.inner.take().await.commit(actions).await
     }
 
+    /// Commit `actions`, which register dataset `dataset` under `entry`, only
+    /// while `entry` holds no value and the dataset's bookkeeping kept here is
+    /// exactly `moved`, checked against the state the commit applies to.
+    /// Returns whether it committed. A create that began before the registry
+    /// changed writer, and resumed after this instance wrote it again, must
+    /// neither replace the folder another instance registered meanwhile nor
+    /// leave behind bookkeeping recorded after it moved the rest.
+    pub(super) async fn register_if_unregistered(
+        &self,
+        entry: &(String, String),
+        dataset: &str,
+        moved: &[((String, String), Vec<u8>)],
+        actions: Vec<Action>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let positions = &inner.reader.state.positions;
+        let kept = positions
+            .iter()
+            .filter(|((source, _), _)| {
+                source
+                    .split_once('/')
+                    .is_some_and(|(_, named)| named == dataset)
+            })
+            .count();
+        if positions.contains_key(entry)
+            || kept != moved.len()
+            || moved
+                .iter()
+                .any(|(key, value)| positions.get(key) != Some(value))
+        {
+            return Ok(false);
+        }
+        inner.commit(actions).await?;
+        Ok(true)
+    }
+
     /// The transactions prepared on this log and not yet resolved, with their
     /// footprints.
     pub(super) async fn unresolved(&self) -> Vec<(String, Vec<String>)> {
@@ -687,6 +723,7 @@ impl Domain {
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
                 reading_back: Mutex::new(None),
+                held_blobs: Arc::default(),
                 #[cfg(test)]
                 before_load: Mutex::new(None),
                 #[cfg(test)]
@@ -1081,11 +1118,15 @@ impl Inner {
             Ok(())
         }
     }
-    pub(super) async fn blob(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
+    /// Store `bytes` as a blob of table `table_id`, which must be in the state
+    /// ([`Blobs::put`]). The state is held until the commit naming the blob,
+    /// so the orphan sweep, which reads the state, cannot run in between.
+    pub(super) async fn blob(&self, table_id: &str, bytes: &[u8]) -> CatalogResult<ObjRef> {
         // A log that accepts no change could never commit a reference to the
         // blob, so it does not upload one: a replica writes nothing.
         self.ensure_accepting()?;
-        self.blobs().put(bytes).await
+        let dir = self.reader.table_dir(table_id);
+        self.blobs().put(dir.as_ref(), bytes).await
     }
 
     /// Where this log's blobs are stored, for uploads made without its state.
@@ -1096,17 +1137,34 @@ impl Inner {
         }
     }
 
-    /// The action that sets `stats`, with its blobs stored.
+    /// The action that sets `stats`, with its blobs stored. Bytes the table's
+    /// stored statistics already hold are not uploaded again.
     pub(super) async fn table_stats_action(
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = self.blob(&stats.statistics_blob).await?;
+        let blob =
+            match inline_table_stats(&stats.statistics_blob, self.config.log.spill_above_bytes) {
+                Some(inline) => inline,
+                None => {
+                    self.stats_blob(&stats.table_id, &stats.statistics_blob)
+                        .await?
+                }
+            };
         let ndv = match &stats.ndv_sketches {
-            Some(bytes) => Some(self.blob(bytes).await?),
+            Some(bytes) => Some(self.stats_blob(&stats.table_id, bytes).await?),
             None => None,
         };
         Ok(table_stats_action(stats, blob, ndv))
+    }
+
+    /// The reference to `bytes` for table `table_id`'s statistics: the stored
+    /// one when it holds them, else a new upload.
+    pub(super) async fn stats_blob(&self, table_id: &str, bytes: &[u8]) -> CatalogResult<ObjRef> {
+        match self.reader.stored_table_stats_blob(table_id, bytes) {
+            Some(stored) => Ok(stored),
+            None => self.blob(table_id, bytes).await,
+        }
     }
 
     pub(super) async fn commit(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
@@ -1341,6 +1399,8 @@ impl Domain {
         let deletions = table
             .delete_files
             .values()
+            // An inline vector has no object to cache.
+            .filter(|dv| dv.inline.is_none())
             .map(|dv| super::CommittedFile {
                 key: table.delete_file_key(dv),
                 size: size(dv.size),
@@ -1527,7 +1587,8 @@ impl Domain {
     /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
     /// enclosing deferred record): the counters never commit without the
     /// files, nor the files without the counters, whatever other change of
-    /// the same table commits meanwhile.
+    /// the same table commits meanwhile. The full-text run over the files,
+    /// when given, commits with them.
     ///
     /// Only files the table does not name yet are added. When one of `files`
     /// is in any snapshot's manifest, or retired, nothing commits and its path
@@ -1542,6 +1603,7 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
@@ -1549,6 +1611,9 @@ impl Domain {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
+        if let Some(run) = full_text_run {
+            actions.push(super::publish::full_text_run_action(table_id, run)?);
+        }
         for (key, counters) in groups {
             actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         }
@@ -1651,7 +1716,16 @@ impl Domain {
             .await??;
         }
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(options.schema.as_ref())?;
-        let schema = Some(inner.blob(schema.as_bytes()).await?);
+        // The table is not in the state yet: its directory is the one its
+        // record names.
+        let dir = state_reader::table_dir(
+            inner.reader.anchor.as_deref(),
+            &options.base_path,
+            false,
+            &id,
+        );
+        inner.ensure_accepting()?;
+        let schema = Some(inner.blobs().put(dir.as_ref(), schema.as_bytes()).await?);
         let primary_key_json = if options.primary_key.is_empty() {
             None
         } else {
@@ -1713,7 +1787,7 @@ impl Domain {
         };
         refuse_stored_column_name(&inner.reader.get_table(&name).await?, schema)?;
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
-        let reference = inner.blob(schema.as_bytes()).await?;
+        let reference = inner.blob(table_id, schema.as_bytes()).await?;
         let mut batch = vec![Action::new(Kind::SetSchema(proto::SetSchema {
             table_id: table_id.to_string(),
             schema: Some(reference),
@@ -1721,7 +1795,6 @@ impl Domain {
         if drop_statistics {
             batch.extend([
                 actions::clear_table_stats(table_id),
-                actions::remove_file_stats(table_id, proto::Select::All, &[]),
                 Action::new(Kind::ClearColdStats(actions::table(table_id))),
             ]);
         }
@@ -1908,7 +1981,7 @@ impl Inner {
                 let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(
                     plan.evolved_schema.as_ref(),
                 )?;
-                let schema = self.blob(schema.as_bytes()).await?;
+                let schema = self.blob(&stored.table_id, schema.as_bytes()).await?;
                 batch.push(Action::new(Kind::SetSchema(proto::SetSchema {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
@@ -1916,7 +1989,6 @@ impl Inner {
                 if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
-                        actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),
                         Action::new(Kind::ClearColdStats(actions::table(&stored.table_id))),
                     ]);
                 }
@@ -2392,21 +2464,141 @@ pub(super) struct Blobs {
 }
 
 impl Blobs {
-    /// Store `bytes`, returning the reference a record names them by.
-    pub(super) async fn put(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
-        let reference = ObjRef::of(bytes);
-        let path = self
-            .prefix
-            .clone()
-            .join("objects")
-            .join("blobs")
-            .join(blake3::hash(bytes).to_hex().as_str());
-        self.store
-            .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
-            .await
-            .map_err(invalid)?;
-        Ok(reference)
+    /// Store `bytes` for a table whose directory in the store is `dir`,
+    /// returning the reference a record names them by.
+    ///
+    /// With a directory, the blob is a new object under it (`blobs/<id>`),
+    /// written once and never overwritten, which the table's live keys hold
+    /// until a record drops the reference and retires it, and the retirement
+    /// sweep deletes after the retention, as it does a data file. A table whose
+    /// data path is not in the store has no directory there; its blob is named
+    /// by its digest under the log's `objects/blobs/`, and is not reclaimed.
+    pub(super) async fn put(&self, dir: Option<&Path>, bytes: &[u8]) -> CatalogResult<ObjRef> {
+        let Some(dir) = dir else {
+            let path = self
+                .prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(blake3::hash(bytes).to_hex().as_str());
+            self.store
+                .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
+                .await
+                .map_err(invalid)?;
+            return Ok(ObjRef::of(bytes));
+        };
+        let name = blob_key();
+        object_store_occ::put_immutable(
+            self.store.as_ref(),
+            &crate::object_child(dir, &name),
+            bytes::Bytes::copy_from_slice(bytes),
+        )
+        .await
+        .map_err(invalid)?;
+        Ok(ObjRef::named(bytes, name))
     }
+
+    /// [`Self::put`], with the new object held from before its upload until
+    /// the returned hold drops: an upload made without the log's state, whose
+    /// commit is still to come, is never taken for an orphan.
+    pub(super) async fn put_held(
+        &self,
+        holds: &Arc<BlobHolds>,
+        table_id: &str,
+        dir: Option<&Path>,
+        bytes: &[u8],
+    ) -> CatalogResult<(ObjRef, Option<BlobHold>)> {
+        let Some(dir) = dir else {
+            return Ok((self.put(None, bytes).await?, None));
+        };
+        let name = blob_key();
+        let hold = holds.hold(table_id, &name);
+        object_store_occ::put_immutable(
+            self.store.as_ref(),
+            &crate::object_child(dir, &name),
+            bytes::Bytes::copy_from_slice(bytes),
+        )
+        .await
+        .map_err(invalid)?;
+        Ok((ObjRef::named(bytes, name), Some(hold)))
+    }
+}
+
+/// A new blob's key under its table's directory: `blobs/<id>`, unique to the
+/// upload.
+fn blob_key() -> String {
+    format!("{}/{}", crate::metastore::BLOB_DIR, uuid::Uuid::now_v7())
+}
+
+/// The blobs this process uploaded without a dataset log's state and has not
+/// committed yet, by table: the keys a commit is still to name. The orphan
+/// sweep counts them as named, whatever their age.
+#[derive(Default)]
+pub(crate) struct BlobHolds(
+    parking_lot::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+);
+
+impl BlobHolds {
+    fn hold(self: &Arc<Self>, table_id: &str, key: &str) -> BlobHold {
+        self.0
+            .lock()
+            .entry(table_id.to_string())
+            .or_default()
+            .insert(key.to_string());
+        BlobHold {
+            holds: Arc::clone(self),
+            table_id: table_id.to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    /// The keys held for `table_id`.
+    pub(crate) fn held(&self, table_id: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .get(table_id)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Holds one uploaded blob until it drops ([`BlobHolds`]).
+pub(crate) struct BlobHold {
+    holds: Arc<BlobHolds>,
+    table_id: String,
+    key: String,
+}
+
+impl Drop for BlobHold {
+    fn drop(&mut self) {
+        let mut holds = self.holds.0.lock();
+        if let Some(keys) = holds.get_mut(&self.table_id) {
+            keys.remove(&self.key);
+            if keys.is_empty() {
+                holds.remove(&self.table_id);
+            }
+        }
+    }
+}
+
+/// The largest column statistics a statistics record carries itself
+/// ([`ObjRef::carrying`]). A table's column statistics change with nearly every
+/// record, so stored as an object they would leave one object per record
+/// until the retirement sweep deletes it; carried in the record, the record
+/// that replaces them leaves nothing. Their size grows with the table's
+/// columns; a table wider than this stores them as an object. At most half
+/// the head log's spill threshold ([`inline_table_stats`]), so a statistics
+/// record that carries them stays in the log's window instead of spilling to
+/// an object of its own. A record that also names many files its NDV
+/// sketches newly cover can still spill.
+pub(super) const INLINE_TABLE_STATS_MAX_BYTES: usize = 8 * 1024;
+
+/// The reference a statistics record carries column statistics `bytes` in,
+/// when they are small enough: [`INLINE_TABLE_STATS_MAX_BYTES`], and at most
+/// half the log's `spill_above_bytes`.
+pub(super) fn inline_table_stats(bytes: &[u8], spill_above_bytes: usize) -> Option<ObjRef> {
+    (bytes.len() <= INLINE_TABLE_STATS_MAX_BYTES.min(spill_above_bytes / 2))
+        .then(|| ObjRef::carrying(bytes))
 }
 
 /// The action that sets `stats`, whose blobs are stored as `blob` and `ndv`.
@@ -2421,6 +2613,7 @@ pub(super) fn table_stats_action(
         ndv,
         num_rows: stats.num_rows,
         exact: stats.num_rows_exact,
+        sketched: stats.sketched_files.clone(),
     }))
 }
 
@@ -2796,6 +2989,23 @@ fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    /// Column statistics carried in a record take at most half the head
+    /// log's spill threshold, leaving room for the rest of the record: the
+    /// default threshold carries up to the cap, a smaller one less.
+    #[test]
+    fn carried_column_statistics_leave_room_under_the_spill_threshold() {
+        let spill = object_store_occ::headlog::HeadLogConfig::default().spill_above_bytes;
+        assert!(2 * super::INLINE_TABLE_STATS_MAX_BYTES <= spill);
+        let carried = |len: usize, spill: usize| {
+            super::inline_table_stats(&vec![0; len], spill)
+                .is_some_and(|reference| reference.inline.is_some())
+        };
+        assert!(carried(super::INLINE_TABLE_STATS_MAX_BYTES, spill));
+        assert!(!carried(super::INLINE_TABLE_STATS_MAX_BYTES + 1, spill));
+        assert!(carried(50, 100));
+        assert!(!carried(51, 100));
+    }
+
     use super::super::unit::Units;
     use super::super::{LeaseSettings, WriteUnits};
     use super::{
@@ -2804,6 +3014,86 @@ mod tests {
     };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
+
+    /// A registration commits only while the dataset is unregistered and its
+    /// bookkeeping is exactly what the create moved: not over another
+    /// registration, nor past a value changed or a key added since.
+    #[tokio::test]
+    async fn a_registration_commits_only_over_the_bookkeeping_it_moved() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let registry = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the registry");
+        let entry = ("cayenne:datasets".to_string(), "t".to_string());
+        let register = |folder: &str| {
+            vec![super::super::position(
+                &entry.0,
+                &entry.1,
+                Some(folder.as_bytes().to_vec()),
+            )]
+        };
+        let kept = (("store/t".to_string(), String::new()), b"1".to_vec());
+        registry
+            .commit_actions(vec![super::super::position(
+                &kept.0.0,
+                "",
+                Some(kept.1.clone()),
+            )])
+            .await
+            .expect("record the bookkeeping");
+
+        // The bookkeeping moved was read before a key was added: refused.
+        assert!(
+            !registry
+                .register_if_unregistered(&entry, "t", &[], register("mine"))
+                .await
+                .expect("checked")
+        );
+        // A value moved that changed since: refused.
+        let stale = (kept.0.clone(), b"0".to_vec());
+        assert!(
+            !registry
+                .register_if_unregistered(&entry, "t", &[stale], register("mine"))
+                .await
+                .expect("checked")
+        );
+        // Exactly what is kept: registered.
+        assert!(
+            registry
+                .register_if_unregistered(
+                    &entry,
+                    "t",
+                    std::slice::from_ref(&kept),
+                    register("mine")
+                )
+                .await
+                .expect("registered")
+        );
+        // Registered already: refused, and the registered folder stays.
+        assert!(
+            !registry
+                .register_if_unregistered(
+                    &entry,
+                    "t",
+                    std::slice::from_ref(&kept),
+                    register("theirs")
+                )
+                .await
+                .expect("checked")
+        );
+        assert_eq!(
+            registry.positions_under(&entry.0).await,
+            vec![("t".to_string(), b"mine".to_vec())]
+        );
+    }
 
     const KEY: &str = "cdc-checkpoint";
     const REPLICA_VALUE: &[u8] = b"replica-state";

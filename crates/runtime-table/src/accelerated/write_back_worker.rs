@@ -397,6 +397,14 @@ impl WriteBackWorker {
         // advanced by an empty poll (an empty dirty set is not a failure).
         let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
         loop {
+            // Only the instance that writes the dataset delivers its pending keys.
+            // Elsewhere (another instance writes the shared acceleration, or this
+            // one waits for its lease renewal) a pass is refused before it reaches
+            // the source, so wait without claiming anything or warning.
+            if self.provider.ensure_writes_allowed().is_err() {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                continue;
+            }
             match self.deliver_batch().await {
                 Ok(pass) => {
                     // Success — reset the error backoff.

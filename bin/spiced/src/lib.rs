@@ -438,6 +438,13 @@ fn declare_vortex_parallelism() {
     }
 }
 
+/// Frees the models the runtime's own engines still hold, for a process about to exit: ggml
+/// aborts one that exits with memory allocated on an Apple GPU.
+pub fn unload_models() {
+    #[cfg(feature = "llamacpp")]
+    llms_llamacpp::unload_all();
+}
+
 /// Run the runtime. `open_file_limit` is what raising the open file limit at
 /// startup did, logged once the runtime's subscriber is installed.
 pub async fn run(
@@ -707,15 +714,15 @@ pub async fn run(
         Some("sql_engine") | None => {
             // This needs to be created after tracing is set up, or else task_history events aren't emitted.
             //
-            // A pod that streams CDC changes or ingests OTLP logs runs its analytical
-            // queries at nice 5, so on a saturated host ingest writes, key lookups and
-            // the HTTP/gRPC runtime (nice 0) keep running promptly while analytics take
-            // the CPU they leave, and compaction and refresh (nice 10) still yield to
-            // analytics.
-            let ingests_otlp_logs = runtime::builder::ingests_otlp_logs(app.as_ref());
+            // A pod that streams CDC changes or ingests OTLP logs or traces runs its
+            // analytical queries at nice 5, so on a saturated host ingest writes, key
+            // lookups and the HTTP/gRPC runtime (nice 0) keep running promptly while
+            // analytics take the CPU they leave, and compaction and refresh (nice 10) still
+            // yield to analytics.
+            let ingests_otlp_records = runtime::builder::ingests_otlp_records(app.as_ref());
             let cpu_runtime =
-                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_logs {
-                    if ingests_otlp_logs {
+                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_records {
+                    if ingests_otlp_records {
                         runtime::builder::warm_global_rayon_pool();
                     }
                     ManagedTokioRuntime::builder().with_nice(5).build()

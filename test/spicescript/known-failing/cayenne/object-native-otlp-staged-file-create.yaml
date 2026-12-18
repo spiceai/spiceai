@@ -1,0 +1,73 @@
+name: object-native-otlp-staged-file-create
+duration: 53s
+tags: []
+description: >
+  One instance stores OTLP trace exports in a dataset through staged batches
+  (`runtime.params.cayenne_vnext: enabled`, its state in a RustFS bucket). The
+  first send of a slice's batch 1 is held (a test fault) while a Spicepod edit
+  sets the dataset's `acceleration.mode: file_create`, which replaces its copy.
+  The held batch is then committed and its export acknowledged, but the
+  dataset's copy names a data file the replacement removed, so every query of
+  the dataset fails ("data file ... is missing"). The acknowledged span should
+  be readable, or the export refused as retryable.
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  held: { env: { SPICE_TEST_OTLP_STAGING_HOLD_SEND: '1:20000' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-staged-file-create
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - &spans
+      from: otlp:traces
+      name: spans
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      columns: [{ name: timestamp }, { name: trace_id }]
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled, --allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+
+steps:
+  - start: {}
+  # Staged as batch 1 of its slice, whose send is held while the edit applies.
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8ad1","name":"held","startTimeUnixNano":"1700000001000000000","endTimeUnixNano":"1700000001000000500"}]}]}]}'
+      background: held
+    expect: { status: 200 }
+  - assert-log:
+      contains: Holding the first send of batch 1 of staged slice
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { <<: *spans, acceleration: { enabled: true, engine: cayenne, mode: file_create, refresh_mode: append } }
+          # Added by the same edit, so its listing shows the edit applied.
+          - { from: 'otlp:logs', name: reloaded, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+  - http: { method: GET, path: /v1/datasets }
+    expect: { body-contains: '"name":"reloaded"' }
+    eventually: 30s
+  - stop-background: held
+  - query: SELECT trace_id, CAST(timestamp AS BIGINT) AS ts FROM spans
+    expect: { rows: [[4bf92f3577b34da6a3ce929d0e0e4736, '1700000001000000000']] }
+    eventually: 30s

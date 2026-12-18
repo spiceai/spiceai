@@ -1,0 +1,168 @@
+name: object-native-replica-write-modes
+duration: 117s
+description: >
+  Two instances share one object-native state location on RustFS; A writes
+  `wb` (`write_mode: write_back`) and `wt` (`write_mode: write_through`), and
+  B writes `aa`. A write-back write goes to the source once, from the
+  instance that writes the dataset: a later write at the source to the same
+  key stays, and B, which serves `wb` without writing it, never tries to
+  deliver A's pending writes, so it logs no delivery failure. A write-through
+  write changes only the source, so B accepts one for `wt`, which A writes,
+  and both instances serve it once its change arrives. When A dies, B takes
+  `wb` over and delivers its own write-back writes.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-write-modes
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.aa
+      name: aa
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+    - from: postgres:public.wb
+      name: wb
+      params: ${sources.src.params}
+      access: read_write
+      replication: { enabled: true }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, write_mode: write_back, primary_key: k }
+    - from: postgres:public.wt
+      name: wt
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, write_mode: write_through, primary_key: k }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE aa (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO aa SELECT i, i FROM generate_series(1, 10) AS i;
+        CREATE TABLE wb (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO wb SELECT i, i FROM generate_series(1, 10) AS i;
+        CREATE TABLE wt (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO wt SELECT i, i FROM generate_series(1, 10) AS i;
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT k, v FROM wb
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - source-query: { lake: "lease-holders ${sources.lake.bucket} state/cayenne/v1" }
+    expect: { rows: [['2'], ['1']] }
+    eventually: 240s
+    only: a
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/name, equals: aa }
+        - { pointer: /0/writer, equals: '${instances.b.id}' }
+        - { pointer: /1/name, equals: wb }
+        - { pointer: /1/writer, equals: '${instances.a.id}' }
+        - { pointer: /2/name, equals: wt }
+        - { pointer: /2/writer, equals: '${instances.a.id}' }
+    eventually: 60s
+  - query: SELECT k, v FROM wt
+    eventually: 60s
+    only: b
+  - query: SELECT k, v FROM wb
+    eventually: 60s
+    only: b
+
+  # A write-through INSERT sent to B, which does not write `wt`, is accepted:
+  # it changes the source, and both instances serve it from the change feed.
+  - spice-exec: INSERT INTO wt VALUES (11, 110)
+    only: b
+  - source-query: { src: "SELECT k, v FROM wt WHERE k = 11" }
+    expect: { rows: [['11', '110']] }
+    only: a
+  - query: SELECT k, v FROM wt
+    eventually: 30s
+
+  # A write-back write on A reaches the source; a later write at the source to
+  # the same key stays.
+  - spice-exec: 'BEGIN; INSERT INTO wb VALUES (1, 100); COMMIT;'
+    only: a
+  - source-query: { src: "SELECT v FROM wb WHERE k = 1" }
+    expect: { rows: [['100']] }
+    eventually: 30s
+    only: a
+  - source-exec: { src: "UPDATE wb SET v = 999 WHERE k = 1" }
+    only: a
+  - source-query: { src: "SELECT v FROM wb WHERE k = 1" }
+    expect: { rows: [['999']] }
+    consistently: 20s
+    only: a
+  - query: SELECT k, v FROM wb
+    eventually: 30s
+  # Many write-back writes on A while B runs, then a later source write.
+  - spice-exec: 'BEGIN; INSERT INTO wb SELECT k, v + 1000 FROM wb WHERE k BETWEEN 2 AND 10; COMMIT;'
+    only: a
+  - source-query: { src: "SELECT count(*) FROM wb WHERE v > 1000 AND k BETWEEN 2 AND 10" }
+    expect: { rows: [['9']] }
+    eventually: 30s
+    only: a
+  - source-exec: { src: "UPDATE wb SET v = -k WHERE k BETWEEN 2 AND 10" }
+    only: a
+  - source-query: { src: "SELECT count(*) FROM wb WHERE v = -k" }
+    expect: { rows: [['9']] }
+    consistently: 20s
+    only: a
+  - query: SELECT k, v FROM wb
+    eventually: 30s
+  # B serves `wb` but does not write it: its write-back worker waits rather
+  # than try to deliver A's pending writes.
+  - assert-log: { lacks: "durable write-back delivery failed" }
+    only: b
+
+  # A dies and B takes `wb` over once A's lease lapses. B opened `wb` as a
+  # replica, and now delivers its own write-back writes to the source.
+  - kill-spiced: {}
+    only: a
+  - assert-status: { dataset: wb, fields: { writer: '${instances.b.id}' } }
+    eventually: 120s
+    only: b
+  # The writer role flips before B reopens `wb` as its writer, and a write in
+  # between is refused with a retry; B logs the dataset registered again once
+  # it has reopened it.
+  - assert-log:
+      count: { "Dataset wb registered \\(postgres:public\\.wb\\)": '>=2' }
+    eventually: 60s
+    only: b
+  - spice-exec: 'BEGIN; INSERT INTO wb VALUES (20, 200); COMMIT;'
+    only: b
+  - source-query: { src: "SELECT k, v FROM wb WHERE k = 20" }
+    expect: { rows: [['20', '200']] }
+    eventually: 30s
+    only: b
+  - query: SELECT k, v FROM wb
+    eventually: 30s
+    only: b

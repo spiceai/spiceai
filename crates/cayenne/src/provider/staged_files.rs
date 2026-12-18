@@ -1703,6 +1703,7 @@ impl CayenneTableProvider {
                             &current,
                             &batch.files,
                             Some(sequence),
+                            None,
                             &position,
                         )
                         .await
@@ -1905,6 +1906,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         position: &SlicePosition<'_>,
     ) -> Result<()> {
         // The slice's file time commits with its files, so a retirement that
@@ -1926,6 +1928,7 @@ impl CayenneTableProvider {
             .native_catalog()?
             .add_new_snapshot_files_and_advance_counters_under(
                 &rows,
+                full_text_run,
                 &[
                     (
                         position.key.as_str(),
@@ -2383,6 +2386,17 @@ impl CayenneTableProvider {
                 "its files' statistics cannot be read for the dataset's schema".to_string(),
             ));
         };
+        // The commit records the batch's files unsketched, as every write
+        // that defers its sketches does, and the statistics record that
+        // publishes the batch's NDV sketches names them as sketched. A batch
+        // that carries no sketches is named only when the dataset sketches no
+        // column: otherwise its sender may have failed to serialize them, so
+        // its files stay unsketched and the next open sketches them again.
+        if ndv_sketches.is_some() || !stats.tracks_ndv() {
+            stats.record_sketched_files(files.iter().map(|file| file.name.clone()));
+        } else {
+            stats.record_counted_unsketched_files(files.iter().map(|file| file.name.clone()));
+        }
         let uncommitted = self.uncommitted_files();
         if staged_here {
             // The files its write closed are the batch.
@@ -2422,6 +2436,7 @@ impl CayenneTableProvider {
                 super::uncommitted_files::WrittenFileRecord {
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
+                    sketch_pending: true,
                 },
             );
         }
