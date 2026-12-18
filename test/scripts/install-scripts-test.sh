@@ -906,9 +906,11 @@ run_installer_offline() {
 #!/bin/sh
 url=""
 out=""
+write_out=""
 while [ \$# -gt 0 ]; do
     case "\$1" in
         -o) out="\$2"; shift ;;
+        -w) write_out="\$2"; shift ;;
         -H) shift ;;
         http*) url="\$1" ;;
     esac
@@ -919,8 +921,13 @@ case "\$url" in
     https://api.github.com/*) src="$stubs/release.json" ;;
     *) src="$stubs/archive.tar.gz" ;;
 esac
-[ -f "\$src" ] || exit 22
+if [ ! -f "\$src" ]; then
+    [ "\$write_out" = '%{http_code}' ] && printf 404
+    exit 22
+fi
 if [ -n "\$out" ]; then cp "\$src" "\$out"; else cat "\$src"; fi
+[ "\$write_out" = '%{http_code}' ] && printf 200
+exit 0
 STUB
     cat > "$stubs/sudo" <<STUB
 #!/bin/sh
@@ -1185,6 +1192,27 @@ test_verify_fetch_retries_a_transient_error_with_curl() {
 
 test_verify_fetch_does_not_retry_a_404_with_curl() {
     check_verify_fetch curl /missing-curl fail 1
+}
+
+# Some curl releases, such as 8.14.1, exit 0 after a failure that --retry does not retry, such as
+# a 404. A stub stands in for such a curl, so the test fails on any curl, not only on those.
+test_verify_fetch_fails_a_404_when_curl_exits_zero() {
+    local stubs="$TEST_TMP_DIR/vf-exit-zero.stubs" out="$TEST_TMP_DIR/verify-fetch-missing-exit-zero.out" rc
+    rm -rf "$stubs" "$out"
+    mkdir -p "$stubs"
+    cat > "$stubs/curl" <<STUB
+#!/bin/sh
+$(command -v curl) "\$@"
+rc=\$?
+case " \$* " in
+    *" --retry "*) { [ "\$rc" -eq 22 ] || [ "\$rc" -eq 7 ]; } && exit 0 ;;
+esac
+exit "\$rc"
+STUB
+    chmod +x "$stubs/curl"
+    start_flaky_server || return 1
+    rc=$(PATH="$stubs:$PATH" run_verify_fetch curl "http://127.0.0.1:$(cat "$FLAKY_BASE.port")/missing-exit-zero" "$out")
+    [[ "$rc" != 0 && ! -e "$out" ]] || { echo "exit $rc; output file exists: $([[ -e "$out" ]] && echo yes || echo no)"; return 1; }
 }
 
 # GNU wget retries an HTTP error only when told which; older wget and BusyBox wget can't.
@@ -1672,6 +1700,7 @@ run_all_tests() {
     run_test "Verification block is identical in both installers" test_verification_block_is_identical_in_both_installers
     run_test "verifyFetch retries a transient error (curl)" test_verify_fetch_retries_a_transient_error_with_curl
     run_test "verifyFetch does not retry a 404 (curl)" test_verify_fetch_does_not_retry_a_404_with_curl
+    run_test "verifyFetch fails a 404 when curl exits 0" test_verify_fetch_fails_a_404_when_curl_exits_zero
     if wget_can_retry_http_errors; then
         run_test "verifyFetch retries a transient error (wget)" test_verify_fetch_retries_a_transient_error_with_wget
         run_test "verifyFetch does not retry a 404 (wget)" test_verify_fetch_does_not_retry_a_404_with_wget
