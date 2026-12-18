@@ -4006,43 +4006,15 @@ impl CayenneAccelerator {
 
         // Every table in the object-native location (`placed`) keeps its
         // full-text index as runs beside its data, whatever its refresh mode,
-        // layout, access or store. The runtime makes the same choice
-        // (`Dataset::uses_native_full_text`) and then builds no other index, so
-        // the two must agree: a dataset-level or column `engine` names an
-        // external engine instead.
-        let native_text = if placed {
-            let app = source.app();
-            app.datasets
-                .iter()
-                .find(|dataset| dataset.name == source.name().to_string())
-                .filter(|dataset| {
-                    dataset
-                        .full_text_search
-                        .as_ref()
-                        .is_none_or(|store| !store.enabled || store.engine.is_none())
-                })
-                .and_then(|dataset| {
-                    let mut fields = dataset.columns.iter().filter(|column| {
-                        column
-                            .full_text_search
-                            .as_ref()
-                            .is_some_and(|config| config.enabled)
-                    });
-                    let field = fields.next()?;
-                    (fields.next().is_none()
-                        && field
-                            .full_text_search
-                            .as_ref()
-                            .is_some_and(|config| config.engine.is_none()))
-                    .then(|| {
-                        cayenne::full_text_index::FullTextWrite::for_local_search(
-                            field.name.clone(),
-                        )
-                    })
-                })
-        } else {
-            None
-        };
+        // layout, access or store, when its source (a dataset or a view) asks
+        // for one. The runtime decides from the same spec and then builds no
+        // other index.
+        let native_text = source
+            .native_full_text_column()
+            .filter(|_| placed)
+            .map(|column| {
+                cayenne::full_text_index::FullTextWrite::for_local_search(column.to_string())
+            });
         if native_text.is_some() {
             table_options.vortex_config.inline_max_rows = 0;
             table_options.vortex_config.inline_max_bytes = 0;

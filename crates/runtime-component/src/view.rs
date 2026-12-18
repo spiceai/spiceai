@@ -179,6 +179,36 @@ impl ViewSpec {
             .iter()
             .any(|c| c.full_text_search.as_ref().is_some_and(|cfg| cfg.enabled))
     }
+
+    /// Whether the view's acceleration keeps its rows in files (`mode: file` or
+    /// `mode: file_create`).
+    #[must_use]
+    pub fn is_file_accelerated(&self) -> bool {
+        self.acceleration.as_ref().is_some_and(|acceleration| {
+            acceleration.enabled
+                && matches!(
+                    acceleration.mode,
+                    acceleration::Mode::File | acceleration::Mode::FileCreate
+                )
+        })
+    }
+
+    /// Whether Cayenne's own full-text index serves this view's search, as for
+    /// a dataset (`DatasetSpec::uses_native_full_text`): a file-mode
+    /// acceleration in the object-native metastore (`object_native`) and a
+    /// [`Self::native_full_text_column`].
+    #[must_use]
+    pub fn uses_native_full_text(&self, object_native: bool) -> bool {
+        object_native && self.is_file_accelerated() && self.native_full_text_column().is_some()
+    }
+
+    /// The column Cayenne's native full-text index would cover. A view names
+    /// no search engine of its own, only on its columns; see
+    /// [`crate::column::native_full_text_column`].
+    #[must_use]
+    pub fn native_full_text_column(&self) -> Option<&str> {
+        crate::column::native_full_text_column(&self.columns, None)
+    }
 }
 
 /// Parsed, validated view configuration. [`ViewBuilder::build`] produces the
