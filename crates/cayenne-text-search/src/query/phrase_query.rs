@@ -32,12 +32,10 @@ use std::collections::BTreeMap;
 
 use snafu::OptionExt;
 
+use super::candidates::{PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};
 use super::postings::FilePostings;
-use super::{
-    InvalidSnapshotSnafu, OverflowSnafu, PrefixCount, Result, possible_phrase,
-    possible_prefix_phrase,
-};
+use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
 pub(super) async fn phrase_count(
     file: &FilePostings<'_>,

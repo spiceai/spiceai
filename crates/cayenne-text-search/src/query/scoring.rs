@@ -25,12 +25,10 @@ use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::{Bm25StatisticsProvider, Bm25Weight};
 use tantivy::schema::Field;
 
+use super::candidates::{Candidate, match_leaf};
 use super::plan::{Leaf, Plan};
 use super::postings::FilePostings;
-use super::{
-    Candidate, InvalidSnapshotSnafu, OverflowSnafu, Result, ScoringSnafu, invalid_payload,
-    match_leaf,
-};
+use super::{InvalidSnapshotSnafu, OverflowSnafu, Result, ScoringSnafu, invalid_payload};
 
 struct Statistics {
     docs: u64,
