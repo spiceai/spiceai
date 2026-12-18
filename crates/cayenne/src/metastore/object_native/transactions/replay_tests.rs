@@ -129,6 +129,7 @@ fn publication<'a>(table_id: &'a str, snapshot: &'a str, sequence: i64) -> Catal
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
         full_text_run: None,
+        lookup_runs: &[],
     }
 }
 

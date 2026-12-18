@@ -2223,6 +2223,8 @@ const INDEX_WRITER_DIRECTORY: &str = "CAYENNE_TEST_REPLICA_INDEX_WRITER_DIRECTOR
 const INDEX_TEST_LEASE: Duration = Duration::from_secs(120);
 // Four merged Int64 runs exceed the 64 KiB header probe.
 const INDEX_MERGE_FILE_ROWS: i64 = 2_000;
+// One row above the former background-finish threshold.
+const LARGE_APPEND_ROWS: i64 = (1 << 20) + 1;
 // A unique Int64 key uses 12 bytes per row, so this run exceeds 32 MiB.
 const RANGED_RUN_ROWS: i64 = 3_000_000;
 
@@ -2307,7 +2309,12 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     assert!(a.writes_dataset());
     assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
     if check.starts_with_saved_run() {
-        a.insert(1, 100).await.expect("write the initial file");
+        let last = if matches!(check, ReplicaIndexCheck::UploadFailure) {
+            50
+        } else {
+            100
+        };
+        a.insert(1, last).await.expect("write the initial file");
         wait_for_runs(&a, &objects, &table_id, "persist initial run", |r, _| {
             r.len() == 1
         })
@@ -2403,6 +2410,43 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         return;
     }
 
+    if matches!(
+        check,
+        ReplicaIndexCheck::Reuse
+            | ReplicaIndexCheck::LargeAppend
+            | ReplicaIndexCheck::UploadFailure
+    ) {
+        // The snapshot hold owns the same lock as background persistence.
+        let _hold = writer.persist_lookup_index_for_snapshot().await;
+        let last = if matches!(check, ReplicaIndexCheck::LargeAppend) {
+            LARGE_APPEND_ROWS
+        } else {
+            100
+        };
+        let first = if matches!(check, ReplicaIndexCheck::UploadFailure) {
+            a.requests.fail_while(Op::Put, is_lookup_run);
+            51
+        } else {
+            1
+        };
+        let result = a.insert(first, last).await;
+        if matches!(check, ReplicaIndexCheck::UploadFailure) {
+            eprintln!("append with a refused lookup-run upload: {result:?}");
+            assert!(
+                result
+                    .expect_err("a refused lookup-run upload fails the append")
+                    .to_string()
+                    .contains("put failed before I/O")
+            );
+            assert_replica_rows(&a, 50).await;
+        } else {
+            result.expect("commit the append while background sync is held");
+        }
+        signal_index_test_step(directory, "runs-registered").await;
+        wait_for_index_test_step(directory, "replica-checked").await;
+        return;
+    }
+
     let missing_at_open = if matches!(check, ReplicaIndexCheck::ConcurrentBuild) {
         registered_runs(&a, &table_id).await.into_iter().next()
     } else {
@@ -2479,6 +2523,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     }
     if compact {
         wait_for_index_test_step(directory, "replica-followed-inserts").await;
+        let hold = writer.persist_lookup_index_for_snapshot().await;
         poll_until(
             Duration::from_secs(20),
             Duration::from_millis(100),
@@ -2493,11 +2538,14 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             |()| "A never committed a full compaction".to_string(),
         )
         .await;
+        signal_index_test_step(directory, "compaction-committed").await;
+        wait_for_index_test_step(directory, "replica-probed-compaction").await;
+        drop(hold);
         let (after, _) = wait_for_runs(
             &a,
             &objects,
             &table_id,
-            "A saves the compacted run",
+            "retire the replaced runs",
             |r, f| {
                 r.len() == 1
                     && !before.contains(&r[0])
@@ -2506,7 +2554,8 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         )
         .await;
         eprintln!("A's registered run after compaction: {after:?}");
-        signal_index_test_step(directory, "compact-run-registered").await;
+        wait_for_index_test_step(directory, "replica-checked").await;
+        return;
     }
     if matches!(check, ReplicaIndexCheck::Corrupt) {
         for version in 1..=3 {
@@ -2528,6 +2577,8 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
 #[derive(Clone, Copy)]
 enum ReplicaIndexCheck {
     Reuse,
+    LargeAppend,
+    UploadFailure,
     NoWrites,
     Compaction,
     Loading,
@@ -2554,6 +2605,7 @@ impl ReplicaIndexCheck {
                 | Self::MovingHead
                 | Self::ConcurrentBuild
                 | Self::ScratchRefused
+                | Self::UploadFailure
         ) || self.fails_fetch()
     }
 
@@ -2631,12 +2683,17 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     assert!(!b.writes_dataset());
     assert_eq!(b.named_writer().as_deref(), Some("a"));
     if check.starts_with_saved_run() {
-        assert_eq!(b.count_and_sum().await, expected(1..=100));
+        let last = if matches!(check, ReplicaIndexCheck::UploadFailure) {
+            50
+        } else {
+            100
+        };
+        assert_eq!(b.count_and_sum().await, expected(1..=last));
         replica.set_replica_view_lag(Duration::from_millis(1));
     } else {
         assert_eq!(b.count_and_sum().await, (0, 0));
     }
-    if check.starts_with_saved_run()
+    if (check.starts_with_saved_run() && !matches!(check, ReplicaIndexCheck::UploadFailure))
         || matches!(
             check,
             ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
@@ -2650,12 +2707,20 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     let last = if compact { 200 } else { 100 };
     if matches!(
         check,
-        ReplicaIndexCheck::Reuse | ReplicaIndexCheck::NoWrites | ReplicaIndexCheck::Compaction
+        ReplicaIndexCheck::NoWrites | ReplicaIndexCheck::Compaction
     ) {
         assert_eq!(b.count_and_sum().await, expected(1..=last));
     }
     match check {
-        ReplicaIndexCheck::Reuse => assert_replica_reuses_saved_index(&b, &replica, 37).await,
+        ReplicaIndexCheck::Reuse => assert_replica_uses_committed_run(&b, &replica, 37).await,
+        ReplicaIndexCheck::LargeAppend => {
+            assert_replica_uses_committed_run(&b, &replica, LARGE_APPEND_ROWS).await;
+            assert_eq!(b.count_and_sum().await, expected(1..=LARGE_APPEND_ROWS));
+        }
+        ReplicaIndexCheck::UploadFailure => {
+            replica.set_replica_view_lag(Duration::ZERO);
+            assert_replica_rows(&b, 50).await;
+        }
         ReplicaIndexCheck::NoWrites => {
             assert_replica_index_writes(&b, &replica).await;
             let stored = stored_run_files(&objects).await;
@@ -2684,10 +2749,11 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         ReplicaIndexCheck::Compaction => {
             let original_snapshot = replica.current_snapshot_id();
             signal_index_test_step(path, "replica-followed-inserts").await;
-            wait_for_index_test_step(path, "compact-run-registered").await;
+            wait_for_index_test_step(path, "compaction-committed").await;
+            assert_replica_uses_committed_run(&b, &replica, 137).await;
             assert_eq!(b.count_and_sum().await, expected(1..=last));
             assert_ne!(replica.current_snapshot_id(), original_snapshot);
-            assert_replica_reuses_saved_index(&b, &replica, 137).await;
+            signal_index_test_step(path, "replica-probed-compaction").await;
         }
         ReplicaIndexCheck::Loading => {
             let before = replica
@@ -3414,6 +3480,35 @@ async fn replica_lookup_rows(replica: &Instance, sql: &str) -> Vec<(Option<i64>,
         .collect()
 }
 
+async fn assert_replica_uses_committed_run(
+    replica: &Instance,
+    table: &Arc<CayenneTableProvider>,
+    id: i64,
+) {
+    use crate::common::lookup_index::counters;
+
+    table.set_replica_view_lag(Duration::ZERO);
+    let before = counters(table);
+    assert_replica_point_lookup(replica, id).await;
+    let after = counters(table);
+    eprintln!(
+        "B returned ({id}, {}) with lookup counters {after:?}",
+        id * 10
+    );
+    assert_eq!(
+        after.builds_started, 0,
+        "the replica never rebuilt the writer's run"
+    );
+    assert_eq!(after.full - before.full, 1);
+    assert_eq!(after.candidate_rows - before.candidate_rows, 1);
+    let coverage = table
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("check committed coverage");
+    assert_eq!(coverage.uncovered_files, 0);
+    assert!(coverage.agrees());
+}
+
 async fn assert_replica_reuses_saved_index(
     replica: &Instance,
     table: &Arc<CayenneTableProvider>,
@@ -3512,6 +3607,24 @@ async fn a_replica_loads_the_writers_saved_index_after_compaction() {
     check_replica_saved_index(
         "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_after_compaction",
         ReplicaIndexCheck::Compaction,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_for_a_large_append() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_for_a_large_append",
+        ReplicaIndexCheck::LargeAppend,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_lookup_run_upload_leaves_committed_rows_unchanged() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_refused_lookup_run_upload_leaves_committed_rows_unchanged",
+        ReplicaIndexCheck::UploadFailure,
     )
     .await;
 }

@@ -6285,7 +6285,7 @@ async fn an_inline_flush_into_a_snapshot_another_writer_replaced_conflicts_and_k
     );
     let replacement = uuid::Uuid::now_v7().to_string();
     catalog
-        .set_current_snapshot(&table_id, &served, &replacement, None)
+        .set_current_snapshot(&table_id, &served, &replacement, None, None)
         .await
         .expect("another writer replaces the snapshot");
 
