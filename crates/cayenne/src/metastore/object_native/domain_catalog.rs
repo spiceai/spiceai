@@ -719,7 +719,7 @@ impl MetadataCatalog for Domain {
                 data.sequence_number,
             ));
         }
-        batch.push(actions::add_delete_files(table_id, delete_files));
+        batch.extend(actions::add_delete_files(table_id, delete_files));
         // After the clear, which removes the replaced rows' record.
         batch.extend(statistics);
         inner.commit(batch).await
@@ -1155,6 +1155,20 @@ impl MetadataCatalog for Domain {
             .read()
             .await?
             .get_inlined_data_above_sequence(table_id, after_sequence))
+    }
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        Ok(self.read().await?.get_inlined_data_range(
+            table_id,
+            after_sequence,
+            through_sequence,
+            max_bytes,
+        ))
     }
     async fn clear_inlined_data(&self, table_id: &str) -> CatalogResult<()> {
         self.inner

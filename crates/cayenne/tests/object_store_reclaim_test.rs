@@ -98,8 +98,12 @@ impl Storage {
     ) -> CayenneTableProviderBuilder {
         match self {
             Self::Local(_) => CayenneTableProviderBuilder::new(catalog, runtime_env),
+            // The deletion vectors are objects, never inline in the record,
+            // so the merge leaves vector objects to reclaim as it does on a
+            // local directory.
             Self::Store { config, .. } => {
                 common::table_builder_on_store(catalog, runtime_env, config.clone())
+                    .with_inline_deletion_vectors(cayenne::provider::InlineDeletionVectors::Never)
             }
         }
     }

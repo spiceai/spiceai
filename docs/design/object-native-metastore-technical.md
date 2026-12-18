@@ -767,7 +767,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `SetGroup` and removed by `RemoveGroups`.
 - **Deletion vectors:** path, kind (key or position), the target file of a
   position delete, `seq`, reinsert `seq`, count and size. `AddDeleteFiles` adds
-  them; `RemoveDeleteFiles` removes them by id or at and below a `seq` cutoff.
+  vectors stored as objects, and `AddInlineDeleteFiles` adds small vectors whose
+  deletes the entry carries itself ([Deletion vectors under CDC](#deletion-vectors-under-cdc));
+  `RemoveDeleteFiles` removes either by id or at and below a `seq` cutoff.
   A cutoff clear is safe only under **coverage**: every live file, cold files
   included, that could hold a row the deletes hide has applied them, and no
   inline row with a `seq` at or below the cutoff remains. `apply` does not
@@ -778,6 +780,28 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     read the key twice. The clear waits for the checkpoint that moves the shadow
     into a file. The engine's bake prunes at the lowest of the delete fence, the
     highest `seq` it folds and its cold-tier cap, which keeps the delete.
+  - *A key-list delete hides inline rows without rewriting them.* A delete whose
+    key vectors name every key of its filter (a change stream's `pk IN (...)`)
+    leaves the small writes' inline entries as they were; the vectors hide
+    those keys' inline rows, and the writer takes them out of its cached inline
+    view when it publishes the delete. Rewriting each entry that held a deleted
+    row instead copied those entries whole into the record: about 38 entries
+    per commit in a CDC churn, and in the churn measured under
+    [Deletion vectors under CDC](#deletion-vectors-under-cdc), leaving them
+    cut the bytes a commit uploads from 239 KB to 125 KB and change lag P99.9
+    from about 436 ms to about 337 ms. So the orphaned-vector sweep, the bake
+    and the cold tier's clear each cap their cutoff one below the lowest `seq`
+    of an inline row (`inline_rows_floor`), and a flush writes only the rows
+    the vectors leave visible. Inside a same-record scope the delete publishes
+    only after the scope's record commits, so the scope's later writes read its
+    unpublished key deletes as applied at their sequence, as readers will: a
+    later exact `DELETE` of a key the scope already deleted counts nothing. A
+    delete found by scanning the data files, a position-based table, and an
+    `on_conflict: do nothing` table still rewrite the entries: the scan does
+    not see inline rows, positions cannot address them, and that table's key
+    set must stay exact. Model:
+    `delete-coverage-inline` holds; `delete-coverage-inline-no-inline-floor`
+    finds a cleared delete bringing an inline row back.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge
@@ -1263,6 +1287,31 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   A reader without the `delete_sequence` column would read every key at the
   file's highest sequence, so the merged file is written only for data with a
   dataset store, which no release without the flag reads.
+- **Small sets inline in the record.** A set whose encoding is at most 4 KiB
+  (`INLINE_DELETES_MAX_BYTES`) has no object: its `DvEntry` carries the deletes
+  (`InlineDeletes`, an encoding and a payload), and a reader decodes them
+  instead of fetching. Keys are encoded sorted and distinct, each as a varint
+  length and its bytes; positions as varint deltas. A decoder refuses a payload
+  that is not exactly that, and a set whose keys carry their own sequences is
+  always an object. An inline vector's path (`inline:<uuid>`) names it but
+  locates nothing, so it is never a live key, never retired, and never deleted:
+  removing its entry is its reclamation. Only the object-native metastore
+  records one; the SQLite metastore refuses it.
+  - *Its own action.* An inline vector is added by `AddInlineDeleteFiles`, never
+    by `AddDeleteFiles`, and `apply` refuses an entry in the other form's action
+    or an encoding it does not know. A build that predates inline vectors
+    refuses the unknown action ([Encoding](#encoding)) instead
+    of reading the path as an object it cannot find.
+  - *Why inline.* Under CDC most sets are small: in a churn of 20,000 rows, 363
+    of 365 sets held at most 256 keys, with a median of 34. As objects, each
+    cost a PUT at commit and a GET at every cold open. Measured with a
+    PostgreSQL source into a state location behind S3 Standard latency, 300 s
+    of churn at 4 rounds/s (about 1,400 commits, 245,000 changed rows per run,
+    four interleaved runs per arm): change lag P99 680 to 698 ms as objects,
+    302 to 332 ms inline, and P99.9 771 to 818 ms against 336 to 387 ms; PUTs
+    per commit 3.27 to 3.29 against 2.33 to 2.35; the head's P99 size 103 KB
+    against 8.8 KB; and a cold open made 2,561 to 2,726 requests against 1,214
+    to 1,382.
 - **Read concurrently at open.** A table with a dataset store fetches up to 64
   deletion vectors at a time from an object store, and 8 from local disk, and
   decodes them in catalog order (`read_deletion_vectors`,

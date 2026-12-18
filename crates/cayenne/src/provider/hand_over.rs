@@ -1232,6 +1232,18 @@ impl MetadataCatalog for FencedCatalog {
             .await
     }
 
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        self.inner
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
+            .await
+    }
+
     async fn get_inlined_data_for_partition(
         &self,
         table_id: &str,

@@ -1493,6 +1493,22 @@ pub fn runs() -> Vec<Run> {
             failure: "I9 coverage equals serial oracle",
         },
         Run {
+            name: "delete-coverage-inline",
+            family: "state-rules",
+            mode: "coverage-design-inline",
+            bound: 4,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "delete-coverage-inline-no-inline-floor",
+            family: "state-rules",
+            mode: "coverage-design-inline-no-inline-floor",
+            bound: 4,
+            seed: None,
+            failure: "I9 coverage equals serial oracle",
+        },
+        Run {
             name: "pk-index-checkpoint",
             family: "state-rules",
             mode: "index-design",

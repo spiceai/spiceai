@@ -415,10 +415,11 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
             &s.delete_files,
             |key| item_key(t, 6, &[key.as_bytes()]),
             |_, file| {
-                Action::new(Kind::AddDeleteFiles(p::AddDeleteFiles {
-                    table_id: table(),
-                    files: vec![file.clone()],
-                }))
+                crate::state::add_delete_files_action(
+                    &table(),
+                    vec![file.clone()],
+                    file.inline.is_some(),
+                )
             },
         );
     }

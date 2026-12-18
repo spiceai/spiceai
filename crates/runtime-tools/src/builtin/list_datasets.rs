@@ -273,6 +273,7 @@ pub const DEFAULT_LIST_LIMIT: usize = 50;
 pub const MAX_LIST_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Default, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListDatasetsParams {
     /// Words to look for in dataset names, descriptions, column names, and column
     /// descriptions. Omit to list every dataset.
