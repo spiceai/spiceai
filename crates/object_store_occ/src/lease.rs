@@ -44,7 +44,7 @@ limitations under the License.
 //!   newer holder's write after the check makes it conflict rather than be
 //!   overwritten.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -81,6 +81,7 @@ pub fn next_generation(previous: u64) -> u64 {
 pub struct Holder {
     identity: Arc<str>,
     process: Arc<str>,
+    endpoint: Option<Arc<str>>,
 }
 
 impl Holder {
@@ -89,7 +90,21 @@ impl Holder {
         Self {
             identity: identity.into(),
             process: process.into(),
+            endpoint: None,
         }
+    }
+
+    /// The same holder, naming `endpoint` in the leases it writes: where other
+    /// instances reach it while it holds them.
+    #[must_use]
+    pub fn with_endpoint(self, endpoint: Option<Arc<str>>) -> Self {
+        Self { endpoint, ..self }
+    }
+
+    /// Where other instances reach this holder, when it names one.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
     }
 
     /// The instance identity, stable across restarts.
@@ -122,6 +137,12 @@ pub struct LeaseRecord {
     /// duration as usual. Absent from a lease nobody was handed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_to: Option<String>,
+    /// Where other instances reach the holder while it holds the lease (its
+    /// internal address), so they can send it what only it may commit. Absent
+    /// when the holder names none, and from a released or handed-over lease;
+    /// readers that predate it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_endpoint: Option<String>,
 }
 
 impl LeaseRecord {
@@ -272,6 +293,9 @@ pub enum Plan {
     /// Another instance holds a live lease.
     Standby {
         holder: Option<String>,
+        /// Where `holder` is reached, as its lease names it: `None` for a
+        /// lease handed to an instance that has not taken it over yet.
+        holder_endpoint: Option<String>,
         lease_duration: Duration,
     },
 }
@@ -283,9 +307,9 @@ pub enum Plan {
 /// A lease this process holds is renewed. A lease under this identity that
 /// another process wrote is treated as another holder's: this process stands
 /// by until that record has stayed unchanged for the lease duration, then
-/// takes it over. A genuine restart of a killed writer therefore waits out
-/// the previous run, and a clean release (`lease_duration_ms` 0) is taken
-/// over at once. A lease lapses after the duration its holder wrote into it;
+/// takes it over. Under this function, a genuine restart of a killed writer
+/// therefore waits out the previous run, and a clean release
+/// (`lease_duration_ms` 0) is taken over at once. A lease lapses after the duration its holder wrote into it;
 /// an unreadable one is treated as another instance's, lasting `duration`. A
 /// lease its holder handed to another instance ([`LeaseRecord::handoff_to`])
 /// is taken over at once by that instance, and by any other, the holder
@@ -293,17 +317,54 @@ pub enum Plan {
 ///
 /// Kubernetes restarts: a restarted pod keeps its identity (`SPICE_INSTANCE_ID`,
 /// else `HOSTNAME`) but its new process has a new process ID, so its first
-/// lease is another process's under the same identity: the lease goes
-/// unrenewed, and no instance writes, until it lapses or its holder released
-/// it. Setting `SPICE_INSTANCE_ID` does not change that, as the process ID
-/// differs whatever the identity; a graceful shutdown that releases the lease
-/// (`lease_duration_ms` 0) is what allows a fast restart.
+/// lease is another process's under the same identity: under this function
+/// the lease goes unrenewed, and no instance writes, until it lapses or its
+/// holder released it, whatever `SPICE_INSTANCE_ID` is, as the process ID
+/// differs. A holder whose writes the lease's generation fences takes such a
+/// lease over at once instead, the first time its process sees it: see
+/// [`plan_as`] and [`Lease::taking_over_at_restart`].
 #[must_use]
 pub fn plan(
     observed: Option<&ObservedLease>,
     holder: &Holder,
     duration: Duration,
     unchanged_for: Duration,
+) -> Plan {
+    plan_as(observed, holder, duration, unchanged_for, Sight::Again)
+}
+
+/// Whether this process has decided on a lease before, for [`plan_as`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sight {
+    /// No acquisition in this process has decided on the lease yet, and the
+    /// holder's writes the lease's generation fences
+    /// ([`Lease::taking_over_at_restart`]).
+    FirstInProcess,
+    /// Any other read.
+    Again,
+}
+
+/// [`plan`], except that on this process's first sight of the lease
+/// ([`Sight::FirstInProcess`]), a lease under this holder's identity that
+/// another process wrote, and that names no other instance as its handoff
+/// target, is taken over at once rather than once it lapses.
+///
+/// That other process is a previous run of this instance (a restart after a
+/// crash), or a live process misconfigured with the same identity. Taking the
+/// lease over raises its generation, and the holder takes its data over with a
+/// conditional write that raises the generation in the data's head, so every
+/// later commit of the other process fails: only one of them ever commits. A
+/// live duplicate then finds, at its next renewal, a lease under its identity
+/// that another process wrote, which it has seen before, so it stands by and
+/// logs the duplicate identity rather than take the lease back: each process
+/// takes the lease over this way at most once, when it starts.
+#[must_use]
+pub fn plan_as(
+    observed: Option<&ObservedLease>,
+    holder: &Holder,
+    duration: Duration,
+    unchanged_for: Duration,
+    sight: Sight,
 ) -> Plan {
     let Some(observed) = observed else {
         return Plan::Create;
@@ -322,8 +383,13 @@ pub fn plan(
     }
     let previous_holder = record.map(|record| record.holder_identity.clone());
     let lease_duration = record.map_or(duration, LeaseRecord::lease_duration);
+    // A previous run of this instance (or a live duplicate) left the lease:
+    // the generation fences it, so take it over at once on first sight.
+    let restarted = sight == Sight::FirstInProcess
+        && record.is_some_and(|record| record.holder_identity == holder.identity())
+        && handed_to.is_none_or(|to| to == holder.identity());
     // The holder handed the lease to this instance: take it over at once.
-    if unchanged_for >= lease_duration || handed_to == Some(holder.identity()) {
+    if restarted || unchanged_for >= lease_duration || handed_to == Some(holder.identity()) {
         Plan::TakeOver {
             version: observed.version.clone(),
             holder: previous_holder,
@@ -334,6 +400,10 @@ pub fn plan(
         // A lease handed to another instance is that instance's to take.
         Plan::Standby {
             holder: handed_to.map(str::to_string).or(previous_holder),
+            holder_endpoint: match handed_to {
+                Some(_) => None,
+                None => record.and_then(|record| record.holder_endpoint.clone()),
+            },
             lease_duration,
         }
     }
@@ -347,6 +417,8 @@ pub enum Role {
     /// Another instance holds a live lease.
     Standby {
         holder: Option<String>,
+        /// Where `holder` is reached; see [`Plan::Standby`].
+        holder_endpoint: Option<String>,
         lease_duration: Duration,
     },
     /// The store cannot write conditionally, so no lease can be held.
@@ -363,7 +435,10 @@ pub enum Acquired {
     /// wrote is treated as another holder's ([`Plan::Standby`] /
     /// [`Plan::TakeOver`]), not a renewal.
     Renewed { by_other_process: bool },
-    /// The previous holder let the lease lapse.
+    /// The previous holder let the lease lapse, handed it to this holder, or
+    /// is a previous run of this holder's instance whose lease this process
+    /// took over at its first sight ([`plan_as`]; `unrenewed_for` is then how
+    /// long it was seen unchanged, often zero).
     TookOver {
         holder: Option<String>,
         unrenewed_for: Duration,
@@ -439,7 +514,7 @@ pub trait LeaseIo: Send + Sync {
 #[async_trait]
 impl LeaseIo for dyn ObjectStore {
     async fn read(&self, path: &Path) -> Result<Option<(Bytes, UpdateVersion)>, ObjectStoreError> {
-        let result = match self.get(path).await {
+        let result = match crate::immutable::get_durable(self, path).await {
             Ok(result) => result,
             Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err),
@@ -468,8 +543,28 @@ impl LeaseIo for dyn ObjectStore {
 pub struct Lease {
     holder: Holder,
     duration: Duration,
+    /// Whether this holder takes a lease under its own identity that another
+    /// process wrote over at once, the first time its process sees it
+    /// ([`Self::taking_over_at_restart`]), with the namespace of the store
+    /// the lease is in.
+    restart_takeover: Option<Arc<str>>,
     state: Arc<Mutex<LeaseState>>,
 }
+
+/// The holder's process, the store's namespace and the lease's path.
+type SeenKey = (String, Arc<str>, String);
+
+/// The leases each process has decided on, by the holder's process, the
+/// store's namespace and the lease's path, for [`Sight`]: a lease object made
+/// later in the process for a lease decided on before (a dataset reopened)
+/// does not take it over again. Keyed by the holder's process too, as one OS
+/// process names one, so a test that runs two holders' processes in one OS
+/// process sees each as its own. An entry is a few strings per lease path the
+/// process ever decided on, one per dataset or consumer unit it opened, and
+/// is kept for the life of the process: removing it when a dataset closes
+/// would let a reopen take the lease over again.
+static SEEN_IN_PROCESS: std::sync::LazyLock<Mutex<HashSet<SeenKey>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 #[derive(Debug, Default)]
 struct LeaseState {
@@ -486,8 +581,61 @@ impl Lease {
         Self {
             holder,
             duration,
+            restart_takeover: None,
             state: Arc::default(),
         }
+    }
+
+    /// The same lease, taking a lease under its own identity that another
+    /// process wrote over at once, the first time this process decides on
+    /// it, rather than once it lapses ([`plan_as`]). Only for a holder whose
+    /// every write is fenced by the lease's generation, so that the other
+    /// process, if it still runs, can commit nothing afterwards.
+    ///
+    /// `namespace` names the store the lease is in, such as its location, so
+    /// that one path in two stores counts as two leases.
+    #[must_use]
+    pub fn taking_over_at_restart(self, namespace: impl Into<Arc<str>>) -> Self {
+        Self {
+            restart_takeover: Some(namespace.into()),
+            ..self
+        }
+    }
+
+    /// A lease object with this one's holder, duration and restart takeover,
+    /// for another lease, holding nothing yet.
+    #[must_use]
+    pub fn new_like(&self) -> Self {
+        Self {
+            holder: self.holder.clone(),
+            duration: self.duration,
+            restart_takeover: self.restart_takeover.clone(),
+            state: Arc::default(),
+        }
+    }
+
+    /// How this holder sees the lease at `path`: first in this process until
+    /// an acquisition decides on it ([`Self::mark_seen`]).
+    fn sight(&self, path: &Path) -> Sight {
+        match self.seen_key(path) {
+            Some(key) if !SEEN_IN_PROCESS.lock().contains(&key) => Sight::FirstInProcess,
+            _ => Sight::Again,
+        }
+    }
+
+    fn mark_seen(&self, path: &Path) {
+        if let Some(key) = self.seen_key(path) {
+            SEEN_IN_PROCESS.lock().insert(key);
+        }
+    }
+
+    fn seen_key(&self, path: &Path) -> Option<SeenKey> {
+        let namespace = self.restart_takeover.as_ref()?;
+        Some((
+            self.holder.process().to_string(),
+            Arc::clone(namespace),
+            path.to_string(),
+        ))
     }
 
     /// The same lease with leases that last `duration`.
@@ -564,19 +712,23 @@ impl Lease {
             }
 
             let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
+            let sight = self.sight(path);
             let now_ms = self.next_renew_time_ms();
-            let (expected, record, acquired) = match plan(
+            let (expected, record, acquired) = match plan_as(
                 observed.as_ref(),
                 &self.holder,
                 self.duration,
                 unchanged_for,
+                sight,
             ) {
                 Plan::Standby {
                     holder,
+                    holder_endpoint,
                     lease_duration,
                 } => {
                     return Ok(Attempt::Done(Role::Standby {
                         holder,
+                        holder_endpoint,
                         lease_duration,
                     }));
                 }
@@ -646,12 +798,19 @@ impl Lease {
             }
         })
         .await;
+        // The first sight is used once this holder has decided. A failed read
+        // or write, or a write that met a conflict on every attempt, leaves it
+        // for the next acquisition.
+        if role.is_ok() {
+            self.mark_seen(path);
+        }
 
         match role {
             Ok(role) => Ok(role),
             // Every write met a conflicting one. Stand by and look again later.
             Err(RetryOnConflictError::ConflictsExhausted { .. }) => Ok(Role::Standby {
                 holder: None,
+                holder_endpoint: None,
                 lease_duration: self.duration,
             }),
             Err(RetryOnConflictError::Failed(err)) => Err(err),
@@ -674,12 +833,15 @@ impl Lease {
         let read_at = Instant::now();
         let observed = self.read(io, path).await?;
         let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
+        // Only looks: the acquisition that follows uses the first sight.
+        let sight = self.sight(path);
         Ok(
-            match plan(
+            match plan_as(
                 observed.as_ref(),
                 &self.holder,
                 self.duration,
                 unchanged_for,
+                sight,
             ) {
                 Plan::Standby { holder, .. } => Some(holder),
                 _ => None,
@@ -724,15 +886,19 @@ impl Lease {
             return Ok(false);
         };
         let released = match to {
+            // A released or handed-over lease names no endpoint: its holder
+            // commits nothing under it any more.
             None => LeaseRecord {
                 lease_duration_ms: 0,
                 renew_time_ms: self.next_renew_time_ms(),
                 handoff_to: None,
+                holder_endpoint: None,
                 ..record
             },
             Some(to) => LeaseRecord {
                 renew_time_ms: self.next_renew_time_ms(),
                 handoff_to: Some(to.to_string()),
+                holder_endpoint: None,
                 ..record
             },
         };
@@ -838,6 +1004,7 @@ impl Lease {
             acquire_time_ms,
             renew_time_ms,
             handoff_to: None,
+            holder_endpoint: self.holder.endpoint().map(str::to_string),
         }
     }
 
@@ -1040,6 +1207,7 @@ mod tests {
             acquire_time_ms: 1_000,
             renew_time_ms: 2_000,
             handoff_to: None,
+            holder_endpoint: None,
         }
     }
 
@@ -1094,6 +1262,65 @@ mod tests {
             ),
             Plan::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+    }
+
+    /// On its process's first sight, a holder whose writes the generation
+    /// fences takes over a live lease that a previous run of its instance
+    /// left, rather than wait for it to lapse (#17298); on any later sight it
+    /// stands by. A lease handed to another instance, or another
+    /// instance's live lease, is left alone even on first sight.
+    #[test]
+    fn a_first_sight_of_our_identitys_lease_takes_it_over_at_once() {
+        let theirs = record("a", 4, Duration::from_secs(30));
+        let observed_theirs = observed(Some(theirs.clone()));
+        let next_run = holder_process("a", "a-next-run");
+        let plan_seen = |observed: &ObservedLease, holder: &Holder, sight| {
+            plan_as(
+                Some(observed),
+                holder,
+                Duration::from_secs(30),
+                Duration::ZERO,
+                sight,
+            )
+        };
+        assert_eq!(
+            plan_seen(&observed_theirs, &next_run, Sight::FirstInProcess),
+            Plan::TakeOver {
+                version: version("7"),
+                holder: Some("a".to_string()),
+                unrenewed_for: Duration::ZERO,
+                previous_generation: 4,
+            }
+        );
+        assert_eq!(
+            plan_seen(&observed_theirs, &next_run, Sight::Again),
+            Plan::Standby {
+                holder: Some("a".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        let handed = observed(Some(LeaseRecord {
+            handoff_to: Some("b".to_string()),
+            ..theirs
+        }));
+        assert_eq!(
+            plan_seen(&handed, &next_run, Sight::FirstInProcess),
+            Plan::Standby {
+                holder: Some("b".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        assert_eq!(
+            plan_seen(&observed_theirs, &holder("b"), Sight::FirstInProcess),
+            Plan::Standby {
+                holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1152,6 +1379,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: Some("b".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_mins(2),
             }
         );
@@ -1221,6 +1449,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: None,
+                holder_endpoint: None,
                 lease_duration: duration,
             }
         );
@@ -1267,6 +1496,7 @@ mod tests {
                 ),
                 Plan::Standby {
                     holder: Some("b".to_string()),
+                    holder_endpoint: None,
                     lease_duration: Duration::from_secs(30),
                 },
                 "{other}"
@@ -1354,6 +1584,105 @@ mod tests {
         assert_eq!(stored(&store).await.handoff_to, None);
     }
 
+    /// A holder that names an endpoint writes it into every lease it holds,
+    /// and an instance standing by learns where the holder is reached from
+    /// it; a released or handed-over lease names none, since its holder
+    /// commits nothing under it any more.
+    #[tokio::test]
+    async fn a_lease_names_where_its_holder_is_reached_while_it_holds_it() {
+        let store = memory();
+        let a = Lease::new(
+            holder("a").with_endpoint(Some(Arc::from("http://10.0.0.5:50051"))),
+            Duration::from_secs(30),
+        );
+        let b = Lease::new(holder("b"), Duration::from_secs(30));
+        acquire(&a, &store).await;
+        assert_eq!(
+            stored(&store).await.holder_endpoint.as_deref(),
+            Some("http://10.0.0.5:50051")
+        );
+        assert_eq!(
+            acquire(&b, &store).await,
+            Role::Standby {
+                holder: Some("a".to_string()),
+                holder_endpoint: Some("http://10.0.0.5:50051".to_string()),
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        // Renewed, it still names the endpoint.
+        assert!(matches!(acquire(&a, &store).await, Role::Holder { .. }));
+        assert_eq!(
+            stored(&store).await.holder_endpoint.as_deref(),
+            Some("http://10.0.0.5:50051")
+        );
+        // Handed to b, it names none: b has not taken it over yet.
+        assert!(
+            a.release_to(store.as_ref(), &path(), Some("b"))
+                .await
+                .expect("hand the lease to b")
+        );
+        assert_eq!(stored(&store).await.holder_endpoint, None);
+        let c = Lease::new(holder("c"), Duration::from_secs(30));
+        assert_eq!(
+            acquire(&c, &store).await,
+            Role::Standby {
+                holder: Some("b".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        // A holder that names no endpoint writes none.
+        assert!(matches!(acquire(&b, &store).await, Role::Holder { .. }));
+        assert_eq!(stored(&store).await.holder_endpoint, None);
+        assert!(
+            b.release(store.as_ref(), &path())
+                .await
+                .expect("release the lease")
+        );
+        assert_eq!(stored(&store).await.holder_endpoint, None);
+    }
+
+    /// A lease handed to another instance never sends anyone to its previous
+    /// holder, even when the record still names that holder's endpoint.
+    #[test]
+    fn a_handed_lease_names_no_endpoint() {
+        let handed = LeaseRecord {
+            handoff_to: Some("b".to_string()),
+            holder_endpoint: Some("http://a:50051".to_string()),
+            ..record("a", 4, Duration::from_secs(30))
+        };
+        assert_eq!(
+            plan(
+                Some(&observed(Some(handed))),
+                &holder("c"),
+                Duration::from_secs(30),
+                Duration::ZERO
+            ),
+            Plan::Standby {
+                holder: Some("b".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        let live = LeaseRecord {
+            holder_endpoint: Some("http://a:50051".to_string()),
+            ..record("a", 4, Duration::from_secs(30))
+        };
+        assert_eq!(
+            plan(
+                Some(&observed(Some(live))),
+                &holder("c"),
+                Duration::from_secs(30),
+                Duration::ZERO
+            ),
+            Plan::Standby {
+                holder: Some("a".to_string()),
+                holder_endpoint: Some("http://a:50051".to_string()),
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+    }
+
     #[test]
     fn a_record_of_another_format_version_is_unreadable() {
         let other = LeaseRecord {
@@ -1425,6 +1754,7 @@ mod tests {
             acquire(&b, &store).await,
             Role::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1454,6 +1784,191 @@ mod tests {
         assert!(matches!(
             acquire(&a, &store).await,
             Role::Standby { holder: Some(h), .. } if h == "b"
+        ));
+    }
+
+    /// Reads from the store and fails every write, as a store outage would.
+    struct FailingWrites(Arc<dyn ObjectStore>);
+
+    #[async_trait]
+    impl LeaseIo for FailingWrites {
+        async fn read(
+            &self,
+            path: &Path,
+        ) -> Result<Option<(Bytes, UpdateVersion)>, ObjectStoreError> {
+            self.0.as_ref().read(path).await
+        }
+
+        async fn write(
+            &self,
+            path: &Path,
+            _payload: PutPayload,
+            _expected: &Expected,
+        ) -> Result<PutResult, ConditionalWriteError> {
+            Err(ConditionalWriteError::Store {
+                path: path.to_string(),
+                source: ObjectStoreError::Generic {
+                    store: "test",
+                    source: "write refused".into(),
+                },
+            })
+        }
+    }
+
+    /// Refuses every write as a conflict, as a store whose lease another
+    /// writer keeps changing would.
+    struct ConflictingWrites(Arc<dyn ObjectStore>);
+
+    #[async_trait]
+    impl LeaseIo for ConflictingWrites {
+        async fn read(
+            &self,
+            path: &Path,
+        ) -> Result<Option<(Bytes, UpdateVersion)>, ObjectStoreError> {
+            self.0.as_ref().read(path).await
+        }
+
+        async fn write(
+            &self,
+            path: &Path,
+            _payload: PutPayload,
+            _expected: &Expected,
+        ) -> Result<PutResult, ConditionalWriteError> {
+            Err(ConditionalWriteError::Conflict {
+                path: path.to_string(),
+            })
+        }
+    }
+
+    /// An acquisition whose every write meets a conflict stands by without
+    /// using the first sight: the next one still takes the previous run's
+    /// lease over at once.
+    #[tokio::test(start_paused = true)]
+    async fn conflicts_exhausted_leave_the_first_sight_for_the_next_acquisition() {
+        let store = memory();
+        let lease = |process: &str| {
+            Lease::new(holder_process("a", process), Duration::from_secs(30))
+                .taking_over_at_restart("conflict-test")
+        };
+        acquire(&lease("conflict-test-run-1"), &store).await;
+        let next_run = lease("conflict-test-run-2");
+        let conflicting = ConflictingWrites(Arc::clone(&store));
+        assert!(matches!(
+            next_run
+                .acquire(&conflicting, &path(), &fast(), after)
+                .await
+                .expect("conflicts end in standby"),
+            Role::Standby { .. }
+        ));
+        assert!(matches!(
+            acquire(&next_run, &store).await,
+            Role::Holder {
+                generation: 2,
+                acquired: Acquired::TookOver { .. }
+            }
+        ));
+    }
+
+    /// One path in two stores is two leases: taking one over leaves the first
+    /// sight of the other.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_path_in_another_store_has_its_own_first_sight() {
+        let (first, second) = (memory(), memory());
+        let lease = |process: &str, namespace: &str| {
+            Lease::new(holder_process("a", process), Duration::from_secs(30))
+                .taking_over_at_restart(namespace)
+        };
+        acquire(&lease("store-test-run-1", "store-test-first"), &first).await;
+        acquire(&lease("store-test-run-1", "store-test-second"), &second).await;
+        for (store, namespace) in [(&first, "store-test-first"), (&second, "store-test-second")] {
+            assert!(matches!(
+                acquire(&lease("store-test-run-2", namespace), store).await,
+                Role::Holder {
+                    generation: 2,
+                    acquired: Acquired::TookOver { .. }
+                }
+            ));
+        }
+    }
+
+    /// A restarted process takes over the lease its previous run left at
+    /// once, raising the generation, and the previous run, if it still runs,
+    /// stands by rather than take it back, also from a lease object it makes
+    /// later (a reopened dataset): each process takes it over once (#17298).
+    /// Process names are unique to this test, as first sights are per process.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_takes_its_previous_runs_lease_over_once_without_waiting() {
+        let store = memory();
+        let lease = |process: &str| {
+            Lease::new(holder_process("a", process), Duration::from_secs(30))
+                .taking_over_at_restart("restart-test")
+        };
+        let first_run = lease("restart-test-run-1");
+        assert!(matches!(
+            acquire(&first_run, &store).await,
+            Role::Holder {
+                generation: 1,
+                acquired: Acquired::Created
+            }
+        ));
+
+        // The next run's first look sees the lease as its own to take, and
+        // its acquisition takes it over without any time passing, also after
+        // an acquisition whose write failed.
+        let next_run = lease("restart-test-run-2");
+        let failing = FailingWrites(Arc::clone(&store));
+        assert!(matches!(
+            next_run.acquire(&failing, &path(), &fast(), after).await,
+            Err(LeaseError::Write { .. })
+        ));
+        assert_eq!(
+            next_run
+                .held_elsewhere(store.as_ref(), &path())
+                .await
+                .expect("lease read"),
+            None
+        );
+        match acquire(&next_run, &store).await {
+            Role::Holder {
+                generation: 2,
+                acquired:
+                    Acquired::TookOver {
+                        holder,
+                        unrenewed_for,
+                    },
+            } => {
+                assert_eq!(holder.as_deref(), Some("a"));
+                assert_eq!(unrenewed_for, Duration::ZERO);
+            }
+            other => panic!("expected a takeover under generation 2, got {other:?}"),
+        }
+        assert_eq!(stored(&store).await.holder_process, "restart-test-run-2");
+
+        // The first run, still running, stands by, from its own lease object
+        // and from a new one, and the next run keeps renewing.
+        for previous in [&first_run, &lease("restart-test-run-1")] {
+            assert!(matches!(
+                acquire(previous, &store).await,
+                Role::Standby { holder: Some(h), .. } if h == "a"
+            ));
+        }
+        assert!(matches!(
+            acquire(&next_run, &store).await,
+            Role::Holder {
+                generation: 2,
+                acquired: Acquired::Renewed { .. }
+            }
+        ));
+        assert_eq!(stored(&store).await.holder_process, "restart-test-run-2");
+
+        // A holder without the option waits for the lapse.
+        let unfenced = Lease::new(
+            holder_process("a", "restart-test-run-3"),
+            Duration::from_secs(30),
+        );
+        assert!(matches!(
+            acquire(&unfenced, &store).await,
+            Role::Standby { .. }
         ));
     }
 

@@ -514,10 +514,14 @@ async fn openai_test_chat_completion_gpt5_mini() -> Result<(), anyhow::Error> {
             .await
             .map_err(anyhow::Error::msg)?;
 
-        let mut model_with_tools = get_openai_model("gpt-5-mini", "openai_model");
+        let mut model_with_tools = get_openai_model("gpt-6.1-terra", "openai_model");
         model_with_tools
             .params
             .insert("tools".to_string(), "auto".into());
+        // /v1/chat/completions rejects function tools beside the model's default reasoning effort.
+        model_with_tools
+            .params
+            .insert("reasoning_effort".to_string(), "none".into());
 
         let app = AppBuilder::new("text-to-sql")
             .with_dataset(get_taxi_trips_dataset())
@@ -570,10 +574,14 @@ async fn openai_test_chat_completion_gpt5_mini_with_endpoint() -> Result<(), any
             .await
             .map_err(anyhow::Error::msg)?;
 
-        let mut model_with_tools = get_openai_model("gpt-5-mini", "openai_model");
+        let mut model_with_tools = get_openai_model("gpt-6.1-terra", "openai_model");
         model_with_tools
             .params
             .insert("tools".to_string(), "auto".into());
+        // /v1/chat/completions rejects function tools beside the model's default reasoning effort.
+        model_with_tools
+            .params
+            .insert("reasoning_effort".to_string(), "none".into());
         model_with_tools
             .params
             .insert("endpoint".to_string(), "https://api.openai.com/v1".into());
@@ -860,7 +868,7 @@ async fn openai_test_responses_api_streaming() -> Result<(), anyhow::Error> {
 /// a call is replayed without it.
 const RESPONSES_TOOL_USE_MODELS: [(&str, &str); 2] = [
     ("gpt-4o-mini", "openai_model"),
-    ("gpt-5-mini", "openai_reasoning_model"),
+    ("gpt-6.1-terra", "openai_reasoning_model"),
 ];
 
 /// A model with Spice tools and no system prompt: the default system prompt names `taxi_trips`, so
@@ -1516,17 +1524,24 @@ async fn openai_test_responses_api_tool_history_replay() -> Result<(), anyhow::E
                         );
                     }
 
-                    // And the model quotes the query it ran in turn 1.
-                    let query = serde_json::from_str::<Value>(
-                        calls[0]["arguments"].as_str().unwrap_or_default(),
-                    )?["query"]
-                        .as_str()
-                        .map(normalized_sql)
-                        .unwrap_or_default();
+                    // And the model quotes a query it ran in turn 1. A reasoning model may run
+                    // several, such as a catalog lookup and then the query that answers, and
+                    // quotes the one that answered, so any of them counts.
+                    let queries = calls
+                        .iter()
+                        .filter_map(|call| {
+                            serde_json::from_str::<Value>(call["arguments"].as_str()?)
+                                .ok()?["query"]
+                                .as_str()
+                                .map(normalized_sql)
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(!queries.is_empty(), "{label}: no query in {calls:#?}");
                     let text = extract_text(&turn_2).unwrap_or_default();
+                    let quoted = normalized_sql(&text);
                     assert!(
-                        normalized_sql(&text).contains(&query),
-                        "{label}: turn 2 did not quote {query:?}: {text}"
+                        queries.iter().any(|query| quoted.contains(query)),
+                        "{label}: turn 2 did not quote any of {queries:?}: {text}"
                     );
                 }
             }

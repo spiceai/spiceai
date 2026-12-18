@@ -98,8 +98,12 @@ impl Storage {
     ) -> CayenneTableProviderBuilder {
         match self {
             Self::Local(_) => CayenneTableProviderBuilder::new(catalog, runtime_env),
+            // The deletion vectors are objects, never inline in the record,
+            // so the merge leaves vector objects to reclaim as it does on a
+            // local directory.
             Self::Store { config, .. } => {
                 common::table_builder_on_store(catalog, runtime_env, config.clone())
+                    .with_inline_deletion_vectors(cayenne::provider::InlineDeletionVectors::Never)
             }
         }
     }
@@ -117,7 +121,13 @@ impl Storage {
                     };
                     for entry in entries {
                         let entry = entry?;
-                        let meta = entry.metadata()?;
+                        // Reclamation can delete an entry between the
+                        // directory read and this call; it is then not stored.
+                        let meta = match entry.metadata() {
+                            Ok(meta) => meta,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        };
                         if meta.is_dir() {
                             pending.push(entry.path());
                         } else {

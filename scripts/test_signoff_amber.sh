@@ -239,7 +239,7 @@ chmod +x "$W/bin/amber-cli" "$W/bin/gh"
 # `cargo metadata` goes to the real cargo: the runner's target/ upkeep
 # resolves the stub workspace's features with it (the runner half requires one).
 real_cargo=$(command -v cargo || true)
-printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { [ -z "${STUB_NO_NEXTEST:-}" ] || exit 101; echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\nexit 0\n' \
+printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { [ -z "${STUB_NO_NEXTEST:-}" ] || exit 101; echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\n[ "$1" = fetch ] && { echo "$* CARGO_HOME=${CARGO_HOME:-} LD_PRELOAD=${LD_PRELOAD:-} PWD=$PWD" >>"$STUB_W/cargo.log"; [ -z "${STUB_FETCH_FAILS:-}" ] || exit 101; }\nexit 0\n' \
   "${real_cargo:-false}" >"$W/bin/cargo"
 printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
 # The box image's own protoc. A download (curl) gets bytes that match no pin,
@@ -555,6 +555,20 @@ else
     "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R17/log")" "$(tail -n 8 "$W/box/.spiceai-signoff/runs/R17/log")"
   # Back to the suite's own tools, as the tests below were built with.
   runner R16 "$s"
+
+  # The checks start with every crate fetched, once, in their checkout, into
+  # their CARGO_HOME and outside nss_wrapper: cargo crashed at its first
+  # download under it, which the checks run in.
+  : >"$W/cargo.log"
+  s=$(commit_signoff '[ "$(grep -c . "$STUB_W/cargo.log")" = 1 ] && grep -Fqx "fetch --locked -q CARGO_HOME=$CARGO_HOME LD_PRELOAD= PWD=$PWD" "$STUB_W/cargo.log" && echo "checks found the crates fetched"; exit 0')
+  runner R21 "$s"
+  check "the crates in Cargo.lock are fetched once, in the checks' checkout and CARGO_HOME, before the checks" \
+    "$(holds grep -q "checks found the crates fetched" "$W/box/.spiceai-signoff/runs/R21/log")" "$(cat "$W/cargo.log"; tail -n 5 "$W/box/.spiceai-signoff/runs/R21/log")"
+  : >"$W/cargo.log"
+  STUB_FETCH_FAILS=1 runner R22 "$s"
+  if [ "$(grep -c '^fetch ' "$W/cargo.log")" -eq 3 ] && grep -q "Going on: the checks will download" "$W/box/.spiceai-signoff/runs/R22/log" \
+    && grep -q "verify exited 0" "$W/box/.spiceai-signoff/runs/R22/log"; then ok=0; else ok=1; fi
+  check "…and a fetch that keeps failing is tried three times, then left to the checks" "$ok" "$(cat "$W/cargo.log"; tail -n 6 "$W/box/.spiceai-signoff/runs/R22/log")"
 
   # The checks build with SIGNOFF_AMBER_CARGO_JOBS when the launcher sent
   # one, and otherwise one job per 4 GiB of the box's memory (at most one per

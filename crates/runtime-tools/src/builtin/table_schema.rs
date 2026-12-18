@@ -52,6 +52,7 @@ use tracing_futures::Instrument;
 
 /// A tool to retrieve the schema of one or more available SQL tables.
 #[derive(Debug, Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableSchemaToolParams {
     /// Which tables to return the schema of: fully qualified names from `list_datasets`.
     tables: Vec<String>,

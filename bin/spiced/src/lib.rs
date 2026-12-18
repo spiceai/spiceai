@@ -121,6 +121,7 @@ use podswatcher::PodsWatcher;
 use runtime::cluster::ResolvedClusterConfig;
 use runtime::config::{ClusterRole, Role};
 use runtime::datafusion::DataFusion;
+use runtime::otel_push_exporter::otlp_target;
 use runtime::spice_metrics;
 use runtime::{Runtime, auth::EndpointAuth, extension::ExtensionFactory};
 use runtime_async::ManagedTokioRuntime;
@@ -229,6 +230,9 @@ pub enum Error {
         "Both `runtime.allowed_hosts` and the deprecated `runtime.mcp.allowed_hosts` are set. Remove `runtime.mcp.allowed_hosts`; `runtime.allowed_hosts` applies to `/v1/mcp` as well. See https://spiceai.org/docs/reference/spicepod/runtime#allowed_hosts"
     ))]
     BothAllowedHostsSet,
+
+    #[snafu(display("{message}"))]
+    InvalidOtelExporter { message: String },
 
     #[snafu(display("Unable to initialize tracing: {source}"))]
     UnableToInitializeTracing {
@@ -434,6 +438,13 @@ fn declare_vortex_parallelism() {
     }
 }
 
+/// Frees the models the runtime's own engines still hold, for a process about to exit: ggml
+/// aborts one that exits with memory allocated on an Apple GPU.
+pub fn unload_models() {
+    #[cfg(feature = "llamacpp")]
+    llms_llamacpp::unload_all();
+}
+
 /// Run the runtime. `open_file_limit` is what raising the open file limit at
 /// startup did, logged once the runtime's subscriber is installed.
 pub async fn run(
@@ -503,6 +514,10 @@ pub async fn run(
         let config = runtime_config
             .map(|rt| rt.telemetry.clone())
             .unwrap_or_default();
+        if let Some(exporter) = &config.otel_exporter {
+            runtime::otel_push_exporter::validate_exporter(exporter)
+                .map_err(|message| Error::InvalidOtelExporter { message })?;
+        }
         let _ = telemetry_config.set(config);
     }
 
@@ -699,22 +714,28 @@ pub async fn run(
         Some("sql_engine") | None => {
             // This needs to be created after tracing is set up, or else task_history events aren't emitted.
             //
-            // A pod that streams changes runs its analytical queries at nice 5, so on a
-            // saturated host the change apply, key lookups and the HTTP runtime (nice 0)
-            // keep running promptly while analytics take the CPU they leave, and
-            // compaction and refresh (nice 10) still yield to analytics.
-            let cpu_runtime = if runtime::builder::streams_cdc_changes(app.as_ref()) {
-                ManagedTokioRuntime::builder().with_nice(5).build()
-            } else {
-                ManagedTokioRuntime::try_new()
-            }
-            .boxed()
-            .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+            // A pod that streams CDC changes or ingests OTLP logs runs its analytical
+            // queries at nice 5, so on a saturated host ingest writes, key lookups and
+            // the HTTP/gRPC runtime (nice 0) keep running promptly while analytics take
+            // the CPU they leave, and compaction and refresh (nice 10) still yield to
+            // analytics.
+            let ingests_otlp_logs = runtime::builder::ingests_otlp_logs(app.as_ref());
+            let cpu_runtime =
+                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_logs {
+                    if ingests_otlp_logs {
+                        runtime::builder::warm_global_rayon_pool();
+                    }
+                    ManagedTokioRuntime::builder().with_nice(5).build()
+                } else {
+                    ManagedTokioRuntime::try_new()
+                }
+                .boxed()
+                .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 
             rt.datafusion().set_cpu_runtime(cpu_runtime);
 
             // Queries that read a bounded set of rows by primary key run on their own
-            // small runtime, so a lookup does not queue behind the analytical queries
+            // runtime, so a lookup does not queue behind the analytical queries
             // that keep the CPU runtime's workers busy.
             let interactive_runtime = ManagedTokioRuntime::builder()
                 .with_thread_name("query-interactive")
@@ -904,6 +925,7 @@ pub async fn run(
         // apply path when ingest falls behind.
         accelerator_cayenne::register_cayenne_telemetry();
     }
+    accelerator_cayenne::check_test_settings();
 
     // The global meter provider is now final: either `init_metrics` replaced the
     // startup noop provider above, or metrics are not configured and the noop one
@@ -925,6 +947,16 @@ pub async fn run(
     )
     .await
     .context(UnableToInitializeTlsSnafu)?;
+
+    // Where other instances send this one what only the writer of an
+    // acceleration shared through `runtime.state.location` commits: the
+    // internal address it serves `PublisherService` at, when it serves it
+    // (`Runtime::serves_publisher`: `runtime.params.cayenne_vnext: enabled`,
+    // over cluster mTLS or under `--allow-insecure-connections`). Recorded before any
+    // dataset opens, so every writer lease it takes names it.
+    if let Some(endpoint) = rt.publisher_endpoint() {
+        util::instance_id::set_instance_endpoint(endpoint);
+    }
 
     // Wire SIGHUP -> tls_control.reload_all() once. Both public and
     // cluster TLS register on the same `TlsControl`, so a single signal
@@ -1658,7 +1690,7 @@ fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
     Resource::builder().with_attributes(resolved).build()
 }
 
-/// Starts exporting logs to `exporter.endpoint` and reports the outcome.
+/// Starts exporting logs to the collector `exporter` names and reports the outcome.
 ///
 /// A failure is logged and leaves logging on stdout only: the runtime starts
 /// either way, as it does when the metrics exporter cannot start.
@@ -1672,12 +1704,13 @@ async fn start_otel_logs(
     let resource = exporter_resource(telemetry_properties(properties));
     match otel_logs::start(sink, exporter, headers, resource) {
         Ok(()) => {
-            let protocol = if exporter.is_http() { "http" } else { "grpc" };
-            tracing::info!(
-                endpoint = %redact::redact_url_credentials(&exporter.endpoint),
-                protocol = protocol,
-                "OTEL logs exporter enabled"
-            );
+            if let Ok(target) = otlp_target(exporter, OtelSignal::Logs) {
+                tracing::info!(
+                    endpoint = %redact::redact_url_credentials(&target.endpoint),
+                    protocol = target.protocol.as_str(),
+                    "OTEL logs exporter enabled"
+                );
+            }
         }
         Err(e) => tracing::error!("Failed to initialize OTEL logs exporter: {e}"),
     }
@@ -1809,14 +1842,15 @@ fn init_metrics(
         match create_otel_reader(config, resolved_otel_headers) {
             Ok(otel_reader) => {
                 provider_builder = provider_builder.with_reader(otel_reader);
-                let protocol = if config.is_http() { "http" } else { "grpc" };
-                tracing::info!(
-                    endpoint = %redact::redact_url_credentials(&config.endpoint),
-                    protocol = protocol,
-                    push_interval = %config.push_interval,
-                    temporality = ?config.temporality,
-                    "OTEL metrics exporter enabled"
-                );
+                if let Ok(target) = otlp_target(config, OtelSignal::Metrics) {
+                    tracing::info!(
+                        endpoint = %redact::redact_url_credentials(&target.endpoint),
+                        protocol = target.protocol.as_str(),
+                        push_interval = %config.push_interval,
+                        temporality = ?config.temporality,
+                        "OTEL metrics exporter enabled"
+                    );
+                }
             }
             Err(e) => {
                 tracing::error!("Failed to initialize OTEL metrics exporter: {e}");

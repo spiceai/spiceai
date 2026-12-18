@@ -34,8 +34,8 @@ use crate::{
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 pub(crate) use data_accelerator_api::CayenneOptimizerRules;
-use data_accelerator_api::DataAccelerator;
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
+use data_accelerator_api::{AccelerationRead, DataAccelerator};
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;
@@ -78,6 +78,7 @@ use runtime_datafusion::{
 use runtime_datafusion_index::analyzer::IndexTableScanExtensionPlanner;
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_object_store::registry::SpiceObjectStoreRegistry;
+use runtime_search::text_match::{TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME, TextMatchToIndexScan};
 use spicepod::component::runtime::{
     CteMaterialization, QueryErrorLogging, SpillCompression as SpiceSpillCompression,
 };
@@ -1208,6 +1209,9 @@ impl DataFusionBuilder {
             query_cancel_registry: Arc::new(super::query::registry::QueryCancelRegistry::new()),
             plan_capture: OnceLock::new(),
             drasi_forwarders: OnceLock::new(),
+            staged_commit_admission: Arc::new(tokio::sync::Semaphore::new(
+                crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS,
+            )),
             write_stats_notify: tokio::sync::Notify::new(),
             accelerated_tables: TokioRwLock::new(HashSet::new()),
             snapshot_notifications: Arc::new(
@@ -1273,8 +1277,10 @@ fn with_spice_logical_optimizers(
             cayenne_optimizer_rules,
             cte_materialization,
             Arc::new(is_cayenne_accelerated_table_provider),
+            Arc::new(acceleration_read),
         );
     }
+    insert_text_match_to_index_scan(&mut optimizer_rules);
     if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
         insert_cayenne_join_reorder_rule(&mut optimizer_rules);
     }
@@ -1302,6 +1308,29 @@ fn insert_regexp_match_null_check_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule 
     }
 }
 
+fn insert_text_match_to_index_scan(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
+    if rules
+        .iter()
+        .any(|rule| rule.name() == TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME)
+    {
+        return;
+    }
+    // Immediately before `push_down_filter`: the rule removes `text_match` from a filter and
+    // swaps the table scan for an index-backed one, and `push_down_filter` then pushes the
+    // remaining predicates into that new scan. Installed after the accelerator's rules so none
+    // of them sits between the two.
+    let insert_at = rules
+        .iter()
+        .position(|rule| rule.name() == "push_down_filter")
+        .unwrap_or(rules.len());
+    rules.insert(
+        insert_at,
+        Arc::new(TextMatchToIndexScan::new(
+            crate::search::util::RuntimeTableProviderExplorer,
+        )),
+    );
+}
+
 fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
     // Cost-based left-deep join reordering (IK84). It must run *after* the
     // inner-join graph is fully formed AND base-table predicates are pushed to
@@ -1322,6 +1351,13 @@ fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send
         .map_or(rules.len(), |position| position + 1);
         rules.insert(insert_at, Arc::new(ReorderJoinRule::default()));
     }
+}
+
+/// The accelerated table a scan of `provider` reads through, past layers that
+/// change no row, column or type.
+fn acceleration_read(provider: &dyn TableProvider) -> Option<&dyn AccelerationRead> {
+    spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Passthrough)
+        .map(|table| table as &dyn AccelerationRead)
 }
 
 fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
@@ -2061,6 +2097,16 @@ mod tests {
         DataFusionBuilder::new(status, registry, handle).accelerator_engine(Some(Arc::new(
             accelerator_cayenne::CayenneAccelerator::default(),
         )))
+    }
+
+    /// The logical rule the Cayenne engine installs whatever rules are selected:
+    /// rewriting JSON reads to key columns answers the same rows, so it is not one
+    /// of the rules `CayenneOptimizerRules` selects.
+    const CAYENNE_JSON_KEY_REWRITE: &str = "cayenne_json_key_rewrite";
+
+    /// Whether `name` is a Cayenne logical rule `CayenneOptimizerRules` selects.
+    fn is_selectable_cayenne_logical_rule(name: &str) -> bool {
+        name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
     }
 
     use arrow::datatypes::{DataType, Field, Schema};
@@ -4116,6 +4162,41 @@ mod tests {
         );
     }
 
+    /// `text_match_to_index_scan` must run before `push_down_filter`, so the predicates it leaves
+    /// in the filter are pushed into the index-backed scan it creates.
+    #[test]
+    fn test_text_match_rule_runs_before_push_down_filter() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let handle = rt.handle().clone();
+
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            handle,
+        )
+        .build();
+
+        let state = df.ctx.state();
+        let rule_names: Vec<&str> = state.optimizers().iter().map(|r| r.name()).collect();
+        let text_match_position = rule_names
+            .iter()
+            .position(|name| {
+                *name == runtime_search::text_match::TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME
+            })
+            .expect("text_match rule should be registered");
+        let push_down_position = rule_names
+            .iter()
+            .position(|name| *name == "push_down_filter")
+            .expect("DataFusion push_down_filter rule should be registered");
+        assert!(
+            text_match_position < push_down_position,
+            "text_match_to_index_scan must run before push_down_filter"
+        );
+    }
+
     #[test]
     fn test_built_datafusion_uses_conservative_cayenne_optimizer_defaults() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -4136,7 +4217,7 @@ mod tests {
             .optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("cayenne_"))
+            .filter(|name| is_selectable_cayenne_logical_rule(name))
             .collect();
         let physical_rule_names: Vec<&str> = state
             .physical_optimizers()
@@ -4159,6 +4240,7 @@ mod tests {
                 "CayenneDynamicFilterSharing",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
+                "CayenneFileAggregateCacheRewriter",
                 "CayenneAntiJoinSortMergeRewriter",
             ],
             "Default Cayenne physical optimizer selection should preserve prior safe defaults (now including the metadata-only stats aggregate fold) without re-enabling the exact join filter"
@@ -4260,8 +4342,15 @@ mod tests {
             !state
                 .optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("cayenne_")),
+                .any(|r| is_selectable_cayenne_logical_rule(r.name())),
             "No Cayenne logical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_JSON_KEY_REWRITE),
+            "The Cayenne engine installs the JSON key rewrite whatever rules are selected"
         );
         assert!(
             !state
@@ -4382,7 +4471,10 @@ mod tests {
             (
                 stats_aggregate,
                 vec![],
-                vec!["CayenneStatsAggregateRewriter"],
+                vec![
+                    "CayenneStatsAggregateRewriter",
+                    "CayenneFileAggregateCacheRewriter",
+                ],
             ),
             (
                 anti_join_sort_merge,
@@ -4963,7 +5055,9 @@ mod tests {
             .map(|rule| rule.name().to_string())
             // Cayenne-gated logical rules are `cayenne_*`, plus `reorder_join`
             // (the join-reorder rule, which keeps its DataFusion-style name).
-            .filter(|rule_name| rule_name.starts_with("cayenne_") || rule_name == "reorder_join")
+            .filter(|rule_name| {
+                is_selectable_cayenne_logical_rule(rule_name) || rule_name == "reorder_join"
+            })
             .collect();
         let physical_rule_names = state
             .physical_optimizers()

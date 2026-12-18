@@ -264,6 +264,14 @@ NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtim
 #   SSB lanes take seconds and stay in the gate.
 # - `sim_regret_report`, which prints a report of the tuning simulation and
 #   asserts nothing.
+# - The two lookup-index readiness checks, that a first bulk load with repeated
+#   keys and a large overwrite are fully indexed when they become visible. Each
+#   has to write more than the 1,048,576 rows a write may leave for its index to
+#   finish in the background, so each spent 141-316s in a contended sign-off
+#   (35s and 19s alone). They guard when a write becomes fully indexed, not
+#   query results: a lookup scans a file its index does not cover yet, and the
+#   other lookup-index tests, which stay in the gate, compare lookup results
+#   with an unindexed table. No issue records a gate failure of either.
 #
 # Only `test(=…)` terms: nextest rejects a `binary_id(=…)` that matches no built
 # binary, which a narrowed run (NEXTEST_FILTER_EXTRA) that does not build
@@ -273,7 +281,7 @@ NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtim
 # than it names. `nextest-packages`, sign-off's targeted pre-check, leaves them
 # out too: `sim_regret_report` is a `cayenne` unit test, which it would
 # otherwise run whenever a branch touches `cayenne`.
-NEXTEST_POST_MERGE_FILTER := test(=result_correctness_vs_duckdb_test::chbench_sf1_load_mode_matrix_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpcds_and_clickbench_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::spicebench_sf1_tpch_scenario_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpch_full_result_parity_vs_duckdb) | test(=result_correctness_vs_sqlite_test::tpcds_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::tpch_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::chbench_full_result_parity_vs_sqlite) | test(=provider::tuning_sim::sim_regret_report)
+NEXTEST_POST_MERGE_FILTER := test(=result_correctness_vs_duckdb_test::chbench_sf1_load_mode_matrix_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpcds_and_clickbench_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::spicebench_sf1_tpch_scenario_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpch_full_result_parity_vs_duckdb) | test(=result_correctness_vs_sqlite_test::tpcds_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::tpch_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::chbench_full_result_parity_vs_sqlite) | test(=provider::tuning_sim::sim_regret_report) | test(=bulk_load_index_coverage_test::bulk_load_with_repeats_is_indexed_when_it_returns_impl_on_data_store) | test(=lookup_index_test::a_large_overwrite_is_covered_when_it_becomes_visible)
 # Extra narrowing for callers that can't run everything (CI lacks credentials
 # for some tests). It has to *intersect* the expression above rather than sit
 # beside it: nextest unions repeated `-E` flags, so a second `-E 'not (…)'` would
@@ -497,6 +505,9 @@ lint-rust:
 	## Cayenne data-path guard (fast, no compile): data files go through each dataset's ObjectStore, so no new std::fs/tokio::fs call may enter crates/cayenne/src/provider
 	$(PYTHON) scripts/test_check_cayenne_data_path_fs.py
 	$(PYTHON) scripts/check_cayenne_data_path_fs.py
+	## Column-name guard (fast, no compile): DataFusion col() lowercases and splits a name on '.', so a name from a schema or user must use ident(name)
+	$(PYTHON) scripts/test_check_column_names.py
+	$(PYTHON) scripts/check_column_names.py
 	## Fork-pin guard (fast, no compile): a moved fork pin must come with a re-audit of that fork's patches. See docs/dev/fork_patches.md
 	## Its parsers are exercised first: with both sides empty the guard would report agreement, so a regex regression would pass unnoticed
 	$(PYTHON) scripts/test_check_fork_patches.py

@@ -2357,11 +2357,13 @@ impl SharedSource {
     }
 }
 
-/// Logged when a dataset stops consuming its replication slot because another
-/// Spice instance writes it now ([`crate::cdc::release_dataset`]).
+/// Logged when a dataset stops consuming its replication slot because this instance
+/// no longer writes it ([`crate::cdc::release_dataset`]): another instance took it
+/// over, or this instance's writer lease lapsed before it could renew it. The two
+/// look the same here, so the message names both.
 fn released_member_message(dataset: &str, slot: &str) -> String {
     format!(
-        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because this instance no longer writes it: another Spice instance took it over, or this instance could not renew its writer lease in the state location in time. The instance that writes it next resumes the slot from the last saved change."
     )
 }
 
@@ -2574,6 +2576,9 @@ async fn attach_member(
     apply_slot_setup(source, &setup, &metrics).await;
     if let (Some(previous), Some(outcome)) = (&params.previous_slot, &setup.previous_slot) {
         super::previous_slot::report(&dataset_name, previous, outcome);
+    }
+    if let Some(found) = &setup.other_inactive_slots {
+        super::previous_slot::report_inactive_generated_slots(&dataset_name, found);
     }
 
     let rejoining = lock(&source.detached).remove(&member_key);
@@ -4875,7 +4880,7 @@ mod tests {
     fn a_released_member_departs_without_a_stall() {
         assert_eq!(
             super::released_member_message("orders", "spice_orders_ab12"),
-            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because this instance no longer writes it: another Spice instance took it over, or this instance could not renew its writer lease in the state location in time. The instance that writes it next resumes the slot from the last saved change."
         );
         let dataset = "released_member_departs_without_a_stall";
         assert!(
@@ -5032,6 +5037,7 @@ mod tests {
             column_type_oids: HashMap::new(),
             publication_tables: tables.iter().map(|t| key(t)).collect(),
             previous_slot: None,
+            other_inactive_slots: None,
         }
     }
 

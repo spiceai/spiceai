@@ -190,6 +190,5 @@ steps:
         (SELECT id, date_updated FROM data_drop GROUP BY id, date_updated HAVING count(*) > 1) AS d
     expect: { rows: [['0']] }
     only: indexes-only
-  # A refresh in flight when SIGTERM arrives can log this as an ERROR,
-  # though the shutdown is clean and no data is affected.
-  - assert-log: { clean: true, allow: ['ERROR runtime_table::accelerated::refresh_task: Failed to provide stats on the amount of data written into data_(full|drop|upsert) *$'] }
+  # No ERROR or panic, including from a refresh that SIGTERM cancelled after its write.
+  - assert-log: { clean: true }

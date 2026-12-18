@@ -41,7 +41,7 @@ const ERROR_GRACE: Duration = Duration::from_secs(20);
 /// reported as loading.
 const SETTLE_AFTER_READY: Duration = Duration::from_secs(30);
 
-/// How long a `/metrics` scrape waits out `spiced`'s scrape limit (100 a
+/// How long a `/metrics` scrape waits out `spiced`'s scrape limit (1,200 a
 /// minute) before failing: past a full minute's refill, a `429` is not a
 /// burst the harness caused.
 const METRICS_THROTTLE_WAIT: Duration = Duration::from_secs(90);
@@ -156,6 +156,9 @@ fn container_user(rootless: bool, uid: u32, gid: u32) -> String {
         format!("{uid}:{gid}")
     }
 }
+
+/// An HTTP response: its status, its headers (names lowercased) and its body.
+pub type HttpResponse = (u16, Vec<(String, String)>, String);
 
 /// Which API key a request presents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,7 +678,7 @@ impl Spiced {
 
     /// The Prometheus exposition from `/metrics`.
     ///
-    /// `spiced` limits `/metrics` to 100 scrapes a minute and answers past it
+    /// `spiced` limits `/metrics` to 1,200 scrapes a minute and answers past it
     /// with `429` and a plain-text body, which reads as a scrape with no series
     /// at all: a `mark-metrics` taken then records every counter as 0. A `429`
     /// therefore waits for its `Retry-After` and scrapes again, for up to
@@ -1216,7 +1219,20 @@ impl Spiced {
         headers: &[(String, String)],
         body: Option<&str>,
         key: &Key,
-    ) -> Result<(u16, Vec<(String, String)>, String)> {
+    ) -> Result<HttpResponse> {
+        self.http_request(method, path, headers, body, key)?.await
+    }
+
+    /// [`Self::http`]'s request, owning everything it needs, so it can be
+    /// sent from a task of its own while later steps run.
+    pub fn http_request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Option<&str>,
+        key: &Key,
+    ) -> Result<impl std::future::Future<Output = Result<HttpResponse>> + Send + 'static> {
         let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.http);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("'{method}' is not an HTTP method"))?;
@@ -1231,23 +1247,25 @@ impl Spiced {
         if let Some(body) = body {
             request = request.body(body.to_string());
         }
-        let response = request.send().await?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_ascii_lowercase(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        let body = response
-            .text()
-            .await
-            .context("connection lost while reading the response body")?;
-        Ok((status, headers, body))
+        Ok(async move {
+            let response = request.send().await?;
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_ascii_lowercase(),
+                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            let body = response
+                .text()
+                .await
+                .context("connection lost while reading the response body")?;
+            Ok((status, headers, body))
+        })
     }
 
     /// Runs a statement through `/v1/sql`, which unlike a Flight ticket accepts

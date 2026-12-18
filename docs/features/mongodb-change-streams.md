@@ -17,7 +17,7 @@ Opening the Change Stream before the snapshot prevents gaps between the snapshot
 ## Prerequisites
 
 - MongoDB Change Streams must be supported and enabled on the source deployment. MongoDB requires a replica set or sharded cluster for Change Streams.
-- The dataset must be accelerated with an engine that supports upsert behavior. Use `cayenne`, `sqlite`, or `postgres`.
+- The dataset must be accelerated with `engine: cayenne`, which supports upsert behavior.
 - Configure `acceleration.primary_key: _id`. MongoDB delete events only include the document key, so Spice requires `_id` to route deletes correctly.
 - Configure `acceleration.on_conflict` on `_id` with `upsert` behavior so update and replacement events replace existing accelerator rows instead of appending duplicates.
 
@@ -71,7 +71,7 @@ The token is written once after the initial collection snapshot completes (piggy
 
 On restart with a persisted token, Spice resumes the Change Stream from that token and skips the collection snapshot. If MongoDB rejects the token (typical codes `ChangeStreamHistoryLost` 286 or `ChangeStreamFatalError` 280, e.g. when the oplog window has rolled past the token's position), the behavior is governed by `mongodb_resume_token_invalid_behavior` above. Re-snapshotting a large collection is opt-in by default.
 
-Datasets that are not file-accelerated (in-memory Arrow, etc.) do not get a sidecar row; restarts re-bootstrap from a fresh snapshot.
+Datasets that are not file-accelerated (Cayenne `mode: memory`) do not get a sidecar row; restarts re-bootstrap from a fresh snapshot.
 
 ## Event mapping
 

@@ -9,7 +9,7 @@ embeddings:
   - name: potion
     from: model2vec:minishlab/potion-base-8M
 datasets:
-  - from: s3://spiceai-demo-datasets/tpch/supplier/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/supplier/
     name: supplier
     description: TPC-H suppliers (10,000 rows, public S3)
     params: { file_format: parquet }

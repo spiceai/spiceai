@@ -29,16 +29,20 @@ limitations under the License.
 //! - [`lease`]: which process holds a piece of shared state, when that holder
 //!   counts as gone, and the generation that fences out a former holder.
 //! - [`cleanup`]: the schedule and age rules of state cleanup.
+//! - [`unfinished_uploads`]: lists and aborts the multipart uploads a stopped
+//!   writer left, which no listing shows.
 
 mod capabilities;
 pub mod cleanup;
 mod conditional;
 pub mod headlog;
+mod immutable;
 pub mod lease;
 pub mod local_conditional_put;
 mod retry;
 mod state;
 pub mod store;
+pub mod unfinished_uploads;
 pub mod wal;
 
 use snafu::Snafu;
@@ -47,10 +51,12 @@ pub use capabilities::{
     ConditionalWriteSupport, Enforcement, is_probe_object, probe_conditional_writes,
 };
 pub use conditional::{ConditionalWriteError, Expected, conditional_put, refused_as_conflict};
+pub use immutable::put_immutable;
 pub use local_conditional_put::LocalConditionalPut;
 pub use object_store::UpdateVersion;
 pub use retry::{Attempt, ConflictRetry, RetryOnConflictError, retry_on_conflict};
 pub use state::{Change, InsertResult, ModifyError, ObjectState, UpdateResult};
+pub use unfinished_uploads::{UnfinishedUpload, UnfinishedUploads};
 
 /// Errors that can occur during object state operations.
 #[derive(Debug, Snafu)]

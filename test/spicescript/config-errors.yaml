@@ -5,7 +5,8 @@ description: >
   with a message that names it and what is wrong — an unknown connector
   (listing the known ones), an unreachable host, a rejected password, a
   primary key, time column or partition naming no column, refresh_sql over
-  another table, a missing file, a missing table — while a healthy dataset
+  another table, a missing file (under a quoted mixed-case name too), a
+  missing table — while a healthy dataset
   beside them serves. A partitioned Cayenne dataset serves, with
   `runtime.params.cayenne_vnext` enabled too. A Cayenne dataset that still names the retired Turso
   metastore loads on the SQLite metastore it shares with a healthy one, and
@@ -49,6 +50,7 @@ spicepod:
     - { from: 'postgres:public.t', name: partitioned_cayenne, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, partition_by: [{ bucket: 'bucket(2, id)' }], params: { cayenne_metadata_dir: '${instance.dir}/meta' } } }
     - { from: 'postgres:public.t', name: bad_refresh_sql, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, refresh_sql: 'SELECT * FROM somewhere_else' } }
     - { from: 'file:/no/such/file.parquet', name: bad_file }
+    - { from: 'file:/no/such/file.parquet', name: '"BadFile"' }
     - { from: 'postgres:public.no_such_table', name: bad_table, params: '${sources.src.params}' }
     - { from: 'postgres:public.t', name: healthy_cayenne, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_metastore: sqlite, cayenne_file_path: '${instance.dir}/healthy_cayenne', cayenne_metadata_dir: '${instance.dir}/meta' } } }
     - { from: 'postgres:public.t', name: turso_param, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_metastore: turso, cayenne_file_path: '${instance.dir}/turso_param', cayenne_metadata_dir: '${instance.dir}/meta' } } }
@@ -95,6 +97,8 @@ steps:
   - assert-status: { dataset: bad_refresh_sql, status: Error, message-contains: "Table name in refresh_sql should be bad_refresh_sql, is somewhere_else" }
     eventually: 30s
   - assert-status: { dataset: bad_file, status: Error, message-contains: "No data files are yet available for the dataset bad_file (file)" }
+    eventually: 30s
+  - assert-status: { dataset: '"BadFile"', status: Error, message-contains: "No data files are yet available for the dataset BadFile (file)" }
     eventually: 30s
   - assert-status: { dataset: bad_table, status: Error, message-contains: "Failed to load the dataset bad_table (postgres). The table, 'public.no_such_table', was not found." }
     eventually: 30s

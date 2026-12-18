@@ -2087,14 +2087,16 @@ impl Runtime {
     /// stopped one's metastore connections to files since replaced.
     pub(crate) async fn reload_on_writer_changes(
         runtime: std::sync::Weak<Self>,
-        mut changes: tokio::sync::mpsc::UnboundedReceiver<TableReference>,
+        mut changes: tokio::sync::mpsc::UnboundedReceiver<crate::datafusion::WriterRoleChange>,
     ) {
+        use crate::datafusion::WriterRoleChange;
+
         let mut queued = std::collections::VecDeque::new();
         loop {
-            let name = match queued.pop_front() {
+            let change = match queued.pop_front() {
                 Some(name) => name,
                 None => match changes.recv().await {
-                    Some(name) => name,
+                    Some(change) => change,
                     None => return,
                 },
             };
@@ -2107,6 +2109,21 @@ impl Runtime {
             if this.status.is_shutdown() {
                 return;
             }
+            let name = match change {
+                WriterRoleChange::Dataset(name) => name,
+                WriterRoleChange::View(name, instance) => {
+                    if let Some(instance) = instance.get().cloned() {
+                        tokio::spawn(async move {
+                            this.reload_view_on_writer_change(&name, &instance).await;
+                        });
+                    } else {
+                        tracing::debug!(
+                            "Skipping writer-change reload for accelerated view '{name}' because the table has not finished opening."
+                        );
+                    }
+                    continue;
+                }
+            };
             let Some(app) = this.read_app().await else {
                 continue;
             };
@@ -2144,9 +2161,15 @@ impl Runtime {
             // role asks again), so they are answered; a table that still
             // serves the wrong role asks again later.
             while let Ok(next) = changes.try_recv() {
-                if next != name && !queued.contains(&next) {
-                    queued.push_back(next);
+                if let WriterRoleChange::Dataset(dataset) = &next
+                    && (*dataset == name
+                        || queued.iter().any(|change| {
+                            matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
+                        }))
+                {
+                    continue;
                 }
+                queued.push_back(next);
             }
         }
     }
@@ -2158,6 +2181,27 @@ impl Runtime {
     ) -> Option<AcceleratorBootstrap> {
         self.update_dataset_with_reload(ds, bootstrap, ReloadCause::Configuration)
             .await
+    }
+
+    /// The engine if `source` waits to drop its acceleration for `mode: file_create`
+    /// (see `DataAccelerator::recreate_awaits_writer`) and this instance now
+    /// writes it.
+    pub(super) async fn recreate_awaits_writer_and_writes(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Option<Arc<dyn crate::dataaccelerator::DataAccelerator>> {
+        let acceleration = source.acceleration()?;
+        let engine = self
+            .df
+            .accelerator_engine_registry()
+            .get_accelerator_engine(acceleration.engine)
+            .await?;
+        (engine.recreate_awaits_writer(source)
+            && engine
+                .writer_role(source)
+                .await
+                .is_some_and(|role| *role.writes.borrow()))
+        .then_some(engine)
     }
 
     /// Returns the bootstrap to load the dataset with, retrying, when the full
@@ -2198,6 +2242,16 @@ impl Runtime {
         // starts after it and still lands on the old registration.
         self.invalidate_cached_results_for(&ds.name).await;
 
+        // A `mode: file_create` that waited for this instance to write the
+        // dataset drops the acceleration now that it does: the accelerator
+        // initializes the dataset again, rather than the table being swapped
+        // for one over the same committed state.
+        let recreate = cause == ReloadCause::WriterChanged
+            && self
+                .recreate_awaits_writer_and_writes(ds.as_ref())
+                .await
+                .is_some();
+
         match Arc::clone(&self)
             .load_dataset_connector(Arc::clone(&ds))
             .await
@@ -2210,7 +2264,8 @@ impl Runtime {
                 // acceleration shared through one location, which the table it
                 // replaces has stopped writing: the replacement is built while
                 // that table keeps serving queries, so none fails meanwhile.
-                if self.df.table_exists(&ds.name)
+                if !recreate
+                    && self.df.table_exists(&ds.name)
                     && (cause == ReloadCause::WriterChanged
                         || Self::accelerated_dataset_supports_hot_reload(&ds, &*connector))
                 {
@@ -2254,7 +2309,7 @@ impl Runtime {
 
                 // A consumed bootstrap cannot describe storage after a failed replacement.
                 // Drain that generation and initialize a fresh one rather than reuse its status.
-                let bootstrap = if bootstrap.is_consumed() {
+                let bootstrap = if bootstrap.is_consumed() || recreate {
                     if !Arc::clone(&self)
                         .remove_dataset(
                             ds.name.clone(),
@@ -2265,14 +2320,18 @@ impl Runtime {
                     {
                         return None;
                     }
-                    let Some(Ok(bootstrap)) = self
+                    // The dataset is removed now, so a failed initialization
+                    // is retried as at startup when it is transient, rather
+                    // than leave the dataset unloaded until the next restart.
+                    match self
                         .initialize_datasets_accelerators(std::slice::from_ref(&ds))
                         .await
                         .remove(&ds.name)
-                    else {
-                        return None;
-                    };
-                    bootstrap
+                    {
+                        Some(Ok(bootstrap)) => bootstrap,
+                        Some(Err(err)) => return self.retried_initialization(&ds, &err),
+                        None => return None,
+                    }
                 } else {
                     bootstrap
                 };
@@ -3808,7 +3867,7 @@ fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str)
 /// as `runtime.state.location` being unreachable at startup, or a read waiting
 /// for reconciliation of a write whose outcome is unknown. The latter retries
 /// initialization, never the original write.
-fn retries_initialization(err: &Error) -> bool {
+pub(super) fn retries_initialization(err: &Error) -> bool {
     matches!(err, Error::AcceleratorInitializationFailed { .. })
         && (runtime_acceleration::is_transient_object_store_failure(err)
             || std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source())
@@ -6676,6 +6735,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             _is_engine_table: Arc<
                 dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
             >,
+            _acceleration_read: data_accelerator_api::AccelerationReadLookup,
         ) {
         }
         fn install_physical_rules(
@@ -6696,6 +6756,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -6751,9 +6812,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         fn configure(&self, _: &data_accelerator_api::EngineConfig<'_>) {}
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
-        fn inline_buffer_defaults(&self) -> (u64, u64) {
-            (0, 0)
-        }
         fn set_compaction_runtime(
             &self,
             _: tokio::runtime::Handle,
@@ -6795,6 +6853,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         ) -> Option<data_accelerator_api::WriterRole> {
             // Only this instance writes this engine's accelerations.
             None
+        }
+
+        fn recreate_awaits_writer(
+            &self,
+            _source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> bool {
+            false
         }
 
         async fn shared_location_id(

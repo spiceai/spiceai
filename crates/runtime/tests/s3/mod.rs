@@ -73,7 +73,7 @@ async fn s3_federation() -> Result<(), anyhow::Error> {
         .scope(async {
             let app = AppBuilder::new("s3_federation")
                 .with_dataset(get_s3_dataset(
-                    "s3://spiceai-demo-datasets/taxi_trips/2024/",
+                    "s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/",
                     "taxi_trips",
                 ))
                 .with_dataset(get_s3_dataset(
@@ -609,13 +609,12 @@ async fn s3_url_table_dataframe_api() -> Result<(), anyhow::Error> {
             assert_eq!(batches[0].num_rows(), 10, "Should have 10 rows");
 
             // Test that DataFrame API allows filtering
-            // Use col() with proper identifier to preserve case sensitivity
             let df = rt
                 .datafusion()
                 .ctx
                 .table("s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.parquet")
                 .await?
-                .filter(col("\"VendorID\"").eq(lit(1)))?
+                .filter(datafusion::logical_expr::ident("VendorID").eq(lit(1)))?
                 .limit(0, Some(5))?;
 
             let batches = df.collect().await?;

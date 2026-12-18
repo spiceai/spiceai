@@ -104,7 +104,10 @@ The design needs two conditional primitives, which `object_store` and
   spilled records) and for transaction decisions: S3 `If-None-Match: *`, GCS
   `ifGenerationMatch=0`, and locally a staged file, then `link`. A create that
   fails, even with a transport error, reads the object back and accepts equal
-  bytes.
+  bytes. The head log uses `put_immutable` for these exclusively immutable
+  keys. Locally this bypasses mutable publication locks; an equal-byte retry
+  establishes file and directory durability before it succeeds. Ordinary
+  `PutMode::Create` remains on the guarded mutable path.
 - **Compare-and-swap on a version** for the head and leases. At open,
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
   them.
@@ -133,12 +136,13 @@ bounded by the byte budget H:
 | Field | Meaning | Why it is there |
 |---|---|---|
 | `format` | The encoding version of the head, records and batches. | A reader that does not know it refuses the dataset (I11), and every sealer must produce identical batch bytes. |
-| `features` | The named features the records use, beyond those `format` implies. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`. |
+| `features` | The named features the records use, beyond those `format` implies. Today one: `paged-checkpoints`, listed from the first floor whose checkpoint lists its root as pages. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`: a reader that cannot assemble pages refuses the log rather than read an empty root. |
 | `incarnation` | A random 16-byte id fixed when the log is created. | A dataset recreated under the same name never mixes with the old one's objects or attempts. |
 | `commit` | The commit number of the newest accepted record. | Names the current state. Readers, recovery and GC compare commit numbers. |
 | `window` | The newest accepted records, ending at `commit`, oldest first, each as its original bytes. | One-request polls, two-round-trip commits, and records leave in batches. |
 | `batches` | The last commit number of each sealed batch, in order, covering `floor + 1` to the window's first commit − 1. A batch is named by its first commit. | Variable-length batches cannot be named by arithmetic, and readers fetch only what is listed. |
 | `floor` | The commit number of the newest published checkpoint. | Readers start from it, and GC reclaims below it. |
+| `floor_checkpoint` | The BLAKE3 digest of the floor's checkpoint object. | A collector and a reader trust only that object: once a collection deletes a checkpoint, a fenced writer's delayed upload can create it again with other bytes. |
 | `lease` | The generation of the dataset's writer lease. Whoever takes the lease raises it, with one CAS of the head. | A stale writer learns it must stop, and a takeover changes the head even with nothing committed. Other leased units, such as maintenance units, keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). |
 
 Each record holds the attempt id, the writer's lease generation, and its
@@ -159,10 +163,12 @@ Internal constants, not head fields and not user settings:
 | B, K | Batch byte budget and record-count limit | 64 KiB, 64 records |
 | R | Largest record | 32 KiB; a record above 16 KiB stores its payload as an object |
 | M | Head content outside the window (fields, envelopes, the batch index at its largest, 1,024 entries) | Derived |
-| Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
+| Checkpoint cadence | Batches above the floor before the writer checkpoints | 8 |
+| Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Staleness bound for a head confirmation | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -209,13 +215,29 @@ retry, so a dataset completes about one head replacement per round trip.
 **Local directories: each durable write does its own full flush.** A local
 directory is the local and on-prem path, for development, testing and getting
 started. Its state survives a process crash or kill, with no promise for an OS
-crash or a power loss. A local create or CAS syncs its staged file, links or
-renames it into place, then syncs the directory, both with `sync_all`, which
-Rust's standard library implements with `F_FULLFSYNC` on macOS: two full
-flushes per write (`LocalConditionalPut`). A head is written only after every
-object it references has returned. A `file://` location uses the same writes,
-and so do local data files ([Storage](#storage-one-store-per-dataset)). A
-prototype's durable local CAS measured P99 14.4 ms and P99.9 19.3 ms
+crash or a power loss. An explicit immutable create syncs its staged file,
+links it into place, then syncs the directory. A mutable put or CAS also
+persists the timestamp floor that protects native inode/time/size ETags from
+reuse; its floor and staged-file syncs run concurrently before publication.
+Cold floor names and directory ancestry require additional synchronization.
+All use `sync_all`, which Rust's standard library implements with
+`F_FULLFSYNC` on macOS. These syncs run outside publication locks. A short
+reservation precedes them; the final per-object lock protects the version
+recheck and rename/link. Contended acquisition is rescheduled and bounded,
+but this does not revoke a frozen holder or bound filesystem I/O. See
+[`object_store_occ` concurrency control](../../crates/object_store_occ/README.md#concurrency-control)
+for compatibility and stable-directory requirements.
+These barriers implement the local backend's conditional-write contract; they
+do not extend Cayenne's deployment guarantee to OS crashes or power loss.
+
+A head is written only after every object it references has returned. Local
+reads used to resolve commit evidence sync the returned file descriptor and
+its directory ancestry before accepting a visible head after an uncertain
+write. These backend rules implement the store contract below; the head CAS,
+lease fencing, and log recovery protocol remain the same. A `file://` location
+uses the same store, as do local data files
+([Storage](#storage-one-store-per-dataset)). An earlier two-flush prototype's
+durable local CAS measured P99 14.4 ms and P99.9 19.3 ms
 (n = 10,000), less than an S3 PUT, so Cayenne has to perform well at
 object-store latency anyway. The cost is cut by committing less often, not by a
 faster flush.
@@ -285,8 +307,9 @@ lost record from one that never existed, because every number from the floor to
   [budgets](#protocol-constants). A sealer copies each record's original bytes.
 - **The floor moves only to a batch end,** so a batch is wholly retained or
   wholly reclaimable.
-- **A checkpoint bounds the batch index.** The writer checkpoints after each
-  sealed batch today, well before the index reaches its 1,024 entries.
+- **A checkpoint bounds the batch index.** The writer checkpoints once the
+  head lists eight sealed batches, or half of what it can list when that is
+  fewer, well before the index reaches its 1,024 entries.
 
 Model: `window-storage*`, `commits-commit-no-copy-2-exhaust`, `commits-commit-no-observed-2-exhaust`, `window-storage-no-exists-5-exhaust`, `window-storage-no-stable-cut-5-exhaust`, `window-storage-no-final-5-exhaust`, `window-storage-no-range-5-exhaust`.
 
@@ -362,8 +385,10 @@ The holder of a slot's unit also holds each member's own `leases/writer.json`,
 all or none, so instances that disagree on the grouping never both write one
 dataset: the one that finds a member's own lease held elsewhere releases its own
 and writes none of the unit (model: `write-units-grouping`).
-An instance asks for a unit by writing `<lease>-request.json` beside it, and the
-holder hands it over at a commit boundary, naming the requester in the lease.
+An instance asks for a unit by writing `<lease>-request.json` beside it, naming
+the holder it asks; only that holder answers, so a unit that moved since the
+requester read its holder stays put. The holder hands it over at a commit
+boundary, naming the requester in the lease.
 Every older writer's CAS is conditioned on an earlier version and fails; on
 re-reading the head, the generation tells it to stop. Nothing about ownership is
 checked at replay, and the old writer's unacknowledged buffer is discarded.
@@ -377,7 +402,8 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   keeps counting through a host suspend, cannot have lapsed; the gate closes a
   twelfth of the lease duration early to cover clock-rate differences
   (direction document, decision G1). Past the gate, writes are refused with
-  an error naming the writer.
+  an error naming the writer. The runtime is told this instance stopped
+  writing only if no renewal lands within one more lease duration.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
@@ -392,13 +418,48 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   which keeps two live instances from fencing each other back and forth. The
   lapse is judged on the observer's monotonic clock, so skew cannot expire a
   live holder.
+- **A restart takes its own lease over at once.** A lease names the instance
+  identity (`SPICE_INSTANCE_ID`, else the host name) and the process. The first
+  time a process decides on a unit's lease, or on a member dataset's own lease,
+  it takes over a live lease under its own identity that another process wrote
+  and that names no other instance as its handoff target. It does not wait for
+  that lease to lapse. That process is the instance's previous run, such as a
+  pod restarted after a crash, or a live process misconfigured with the same
+  identity. The takeover raises the generation in the head, so the other
+  process commits nothing after it. A live duplicate finds the lease changed at
+  its next renewal. It has seen that lease before, so it stands by and logs the
+  duplicate identity rather than take the lease back. Each process takes a lease
+  over this way at most once, so two duplicates cannot flap. Only one of them
+  ever commits, which is the "never both write" guarantee
+  ([#16977](https://github.com/spiceai/spiceai/issues/16977)).
+  A live duplicate keeps uploading until it learns. Its uploads have unique keys
+  and no commit names them, so they are orphans. Its other effects wait for a
+  commit:
+  - Sources acknowledge only after a commit.
+  - The orphan sweep retires files only through a commit.
+  - A PostgreSQL slot admits one active consumer.
+  "Decides" covers any acquisition that reads the lease and gets an answer.
+  A failed read or write, or conflicts on every attempt, leaves the first
+  sight for the next acquisition. The sight is kept per process, per state
+  location and per lease path. Snapshot writer leases keep waiting for the
+  lapse, as their uploads are not fenced by a head generation. The model
+  checks the safety of such takeovers, not the at-most-once rule:
+  - It lets a restarted instance take over its identity's live lease at any
+    point until it first acquires a lease, which allows more than the code
+    does.
+  - `standby-restart` keeps every timed property.
+  - `standby-restart-dup` lets every instance share one identity and stays
+    safe.
+  - `standby-restart-dup-no-generation` drops the head generation and accepts
+    a stale commit.
+  Lease unit tests check the at-most-once rule and that no lease flaps.
 - **Lease timing affects availability only.** A standby that takes the lease
   early, while the holder still renews, makes two instances ingest briefly, but
   the generation in the head fences the old one, and no safety property breaks.
   After the holder fails, some instance is ingesting again within the lease
   duration.
 
-Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-early-acquire`, `standby-no-renew`.
+Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`.
 
 ### Instances sharing a location
 
@@ -415,6 +476,59 @@ source follows three rules:
 - *replay after takeover:* PostgreSQL resumes from the committed position; SQS
   redelivers undeleted messages, so the new holder skips files the log already
   records.
+
+The name registry is a unit of its own, never balanced, and only its holder
+registers a dataset. Instances started together with one Spicepod all load
+each dataset, and the holder creates it. So an instance that loads a dataset
+the registry does not name waits while the registry still gains datasets, and
+one renewal period after the last one, for up to four lease durations. When the
+registry stays the same that long, or keeps changing longer, the holder may not
+load the dataset at all. That happens in a rolling
+update that adds a dataset, while the holder still runs the previous Spicepod.
+So the instance asks for the registry with a handoff request, repeated each
+lease duration, naming the holder it last read. The holder hands the registry
+over at its next renewal, at a commit boundary; a request naming a holder that
+has since handed it on is ignored, and the next one names the new holder. The instance then opens every dataset registered meanwhile
+and creates the dataset under its own lease. After four lease durations without
+the dataset, the registry, or a dataset newly registered within the first four,
+the load fails with an error that names the holder.
+
+Each request has its own id. When the instance stops waiting, also when the
+wait is cancelled, it withdraws every request it wrote that may still be
+stored, and a graceful shutdown retries a withdrawal that failed. So no holder
+later hands the registry to an instance that no longer asks for it, with two
+exceptions. A request another instance writes between the withdrawal's read
+and its delete is deleted too, and its requester asks again a lease duration
+later. A request whose write lands after the withdrawal's read is left, as is
+the request of an instance that stops without a graceful shutdown. A holder
+that reads such a request hands the registry to that instance, and when it
+does not take it, the registry's lease lapses a lease duration later. Only the
+holder a request names answers it, and it deletes the request it answered.
+Each failed delete can cost one more lease duration.
+Balancing requests have the same bound.
+
+A create's registration commits only while the registry still names no folder
+for the dataset, and holds exactly the bookkeeping the create moved into its
+log. Both are checked against the state the commit applies to. A create on an
+instance that no longer holds the registry is fenced by the registry head's
+generation, and the instance starts the create again in a new folder, since the
+log it created keeps its own, waiting for the dataset or the registry. A create
+that began before the registry changed writer can also resume after its instance
+holds the registry again. It then finds the dataset registered and opens that
+copy, as a create that loses the race does. Either way, and whenever the create
+fails after creating its log, that log stays unnamed: its write unit stops
+counting it and hands its lease back, so the folder ages, and a later open
+reclaims it. The `registry-create` run moves the registry between two instances,
+up to three times, while either creates the dataset, in a rolling update and
+with one Spicepod on both. A registered folder is never replaced, and every
+serving instance reads it. Its control `registry-create-unconditional` registers
+without the check and replaces the folder the other instance registered (model:
+`registry-create`, `registry-create-unconditional`; the handoff itself:
+`standby-handoff`, `standby-handoff-three`). The integration test
+`a_create_resumed_after_the_registry_moved_away_and_back_opens_the_registered_copy`
+replays that schedule through the catalog, and
+`a_create_fenced_by_a_registry_handoff_starts_again_in_a_new_folder` the one
+where the other instance does not load the dataset.
 
 A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
@@ -440,18 +554,28 @@ same way; see
 
 ## Readers
 
-- **A replica confirms the head when a query needs it.** By default every query
-  serves at least each commit acknowledged before it started: it waits for the
-  first scan view whose head read was sent after the query arrived, and shares
-  that read with the queries around it. A confirmation is a conditional GET
+- **A replica confirms the head when a query needs it.** Every query serves at
+  least each commit acknowledged S (the view lag) before it started: it reuses
+  a scan view whose head read was sent at most S before the query arrived, or
+  else waits for the first view whose head read was sent after it arrived, and
+  shares that read with the queries around it. S is the lag a read-only
+  `changes` dataset's writer reuses a view for, and it applies to every
+  dataset a replica follows, whatever its refresh mode. While queries use the
+  table, a background refresh confirms the head every S/2, so a queried table
+  costs a replica about two head reads per S whatever its query rate. With
+  S = 0 every query waits for a read sent after it arrived, and a write
+  statement's reads always do, so a write never reads a view older than a
+  commit acknowledged before it started. A replica reuses a view only at its
+  own current state, so an instance whose writer lease lapsed still serves its
+  own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets.
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
-  confirming read has not returned within S of its send fails rather than answer
+  confirming read has not returned within G of its send fails rather than answer
   from a state it could not confirm (`HEAD_CONFIRM_DEADLINE`). Model:
-  `reads-bounded`, `reads-linearizable`; counting from the response fails:
+  `reads-bounded` (S = 1), `reads-linearizable` (S = 0); counting from the response fails:
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
@@ -515,7 +639,10 @@ A checkpoint at commit n is one immutable object, `checkpoints/<n>`, holding:
 
 - **the root:** the whole dataset state at n, encoded as one record of actions
   that rebuilds it from an empty state (`state_as_root`), so loading a
-  checkpoint is applying one record;
+  checkpoint is applying one record. The checkpoint lists the root as pages,
+  in order, each by its BLAKE3 digest, length and the commit of the
+  checkpoint that wrote it, and the root is their concatenation
+  ([Paged checkpoints](#paged-checkpoints));
 - **attempt evidence:** the accepted attempt ids within the evidence horizon,
   each with the store time it was first seen;
 - the log's incarnation and the commit n.
@@ -543,20 +670,75 @@ flowchart LR
 *Diagram 3: dataset state. The head names a checkpoint and the batches after it, and holds the newest records inline; `apply` folds them into the in-memory state queries read. Edge numbers give the load order: queries can start at step 4, and blobs and data files load when first used.*
 
 **Writing a checkpoint at commit n,** a batch end: encode the state at n, upload
-it by create-if-absent, and record its floor in the next commit's CAS, which
-also trims the batch index. A writer's checkpoint costs no CAS of its own; a
-separate maintenance process would need one. Two checkpoints at one commit are
-identical, because `apply` is deterministic and a commit number names one state.
+its new pages and then the checkpoint by create-if-absent, and record its floor
+in the next commit's CAS, which also trims the batch index. A writer's
+checkpoint costs no CAS of its own; a separate maintenance process would need
+one. Two checkpoints at one commit hold the same state, because `apply` is
+deterministic and a commit number names one state. The encoding and upload run
+beside the commits, on a blocking thread, and one checkpoint uploads at a time:
+its floor is recorded at the first commit after the upload finishes, and a
+commit waits for it only once the head lists half its batch index (at most 32
+batches) above its floor.
 
-**Where it is going: chunked, incremental checkpoints** (decision S1). A
-one-object checkpoint rewrites the whole state at each checkpoint, so its cost
-grows with the dataset's file count, not with what changed. The direction is a
-small root plus sorted, size-bounded pages per collection (live files, deletion
-vectors, the PK index), re-emitting only the pages that changed and loading
-pages when first needed. Pages behave like LSM levels: appends land in key order
-and are cheap, but a scattered change, such as compaction removing files across
-every key range, rewrites most pages. When to switch, and whether pages need
-deltas, are [open decisions](#open-decisions).
+A checkpoint uploads every page that changed since the last one, and a table's
+write buffer is state: its entries hold the rows of appends not yet in data
+files, and a flush replaces them all every few dozen commits. A checkpoint after
+each batch would therefore write most buffered rows a second time, so the writer
+checkpoints after eight batches: one upload per 512 commits at the batch record
+limit. A log that opens replays the batches above its floor: eight in the steady
+state, and up to the 32 a commit lets an upload fall behind. A writer whose head
+can list fewer than sixteen batches checkpoints at half of what it can list, so
+the batch index never fills first. Each commit still folds the records of the
+batch it sealed into the state the next checkpoint encodes, also while a
+checkpoint uploads, so a commit folds one batch (the first after an open, every
+batch the open replayed) and no record is held in memory past its batch. The
+pages upload 32 at a time to an object store and two at a time to a
+local directory, which makes each page durable with a flush the device takes
+one at a time: more at once only form a queue that the next commit's own writes
+wait behind.
+
+#### Paged checkpoints
+
+A one-object checkpoint rewrites the whole state at each checkpoint, so its
+upload grows with the dataset's file count, not with what changed (decision
+S1). The root is cut into pages instead, and a checkpoint uploads only the
+pages its floor's checkpoint does not list.
+
+- **Pages are cut by content.** The root is a run of items (its actions, with
+  each collection's entries one action apiece, `cayenne-metastore-actions/src/pages.rs`).
+  A page ends after an item with probability item bytes over 16 KiB, drawn from
+  the item's BLAKE3 hash, so the same run of items always cuts into the same
+  pages, and a change perturbs only the pages around it. Each page encodes a
+  record of its items, and the pages concatenated decode as one record.
+- **Encoding is incremental.** The writer keeps, from the state it last
+  encoded, each item's draw and length and each page's digest, and finds the
+  entries a collection changed with `imbl`'s diff, which skips the subtrees two
+  versions share. It re-encodes only changed items and the items of the pages
+  they fall in. A failed upload or a replaced floor state resets it, and the
+  next checkpoint encodes every page.
+- **A page is reused only from the floor.** A new page is uploaded to
+  `pages/<at>-<blake3 hex>`, named by the checkpoint at `at` that wrote it, so
+  no two attempts share a name. A page whose digest and length the floor's
+  checkpoint lists is listed again under its old name, without an upload; a
+  page found present but not listed by the floor is never reused, since a
+  collector may be deleting it. A page without bytes that the floor does not
+  list fails the upload. Readers fetch every page, check its length and digest,
+  and refuse one that does not match.
+- **The head declares it.** The first floor whose checkpoint has pages
+  publishes `paged-checkpoints` in the head's `features`, so a build that
+  cannot assemble pages refuses the log (I11).
+- **Collection follows the chain of floors** ([Log objects below the floor](#log-objects-below-the-floor)).
+
+What is left of decision S1 is loading pages when first needed and keeping
+each collection in key order, so a reader fetches only what it uses; today a
+reader fetches every page at open. That remains an [open decision](#open-decisions).
+
+Model: `checkpoint-pages` (holds), and the controls `checkpoint-pages-reuse-found-present`,
+`checkpoint-pages-reuse-older-floor`, `checkpoint-pages-collect-ignores-floor`,
+`checkpoint-pages-collect-ignores-listing` and
+`checkpoint-pages-collect-trusts-recreated` (a collector that trusts a
+checkpoint a fenced writer created again at its floor), which each fail
+"retained checkpoints are whole".
 
 Model: `naming`, `naming-no-commit-number`, `commits-storage-no-published-2-exhaust`, `dataset-byte-window-metadata-prefix*`.
 
@@ -585,7 +767,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `SetGroup` and removed by `RemoveGroups`.
 - **Deletion vectors:** path, kind (key or position), the target file of a
   position delete, `seq`, reinsert `seq`, count and size. `AddDeleteFiles` adds
-  them; `RemoveDeleteFiles` removes them by id or at and below a `seq` cutoff.
+  vectors stored as objects, and `AddInlineDeleteFiles` adds small vectors whose
+  deletes the entry carries itself ([Deletion vectors under CDC](#deletion-vectors-under-cdc));
+  `RemoveDeleteFiles` removes either by id or at and below a `seq` cutoff.
   A cutoff clear is safe only under **coverage**: every live file, cold files
   included, that could hold a row the deletes hide has applied them, and no
   inline row with a `seq` at or below the cutoff remains. `apply` does not
@@ -596,6 +780,28 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     read the key twice. The clear waits for the checkpoint that moves the shadow
     into a file. The engine's bake prunes at the lowest of the delete fence, the
     highest `seq` it folds and its cold-tier cap, which keeps the delete.
+  - *A key-list delete hides inline rows without rewriting them.* A delete whose
+    key vectors name every key of its filter (a change stream's `pk IN (...)`)
+    leaves the small writes' inline entries as they were; the vectors hide
+    those keys' inline rows, and the writer takes them out of its cached inline
+    view when it publishes the delete. Rewriting each entry that held a deleted
+    row instead copied those entries whole into the record: about 38 entries
+    per commit in a CDC churn, and in the churn measured under
+    [Deletion vectors under CDC](#deletion-vectors-under-cdc), leaving them
+    cut the bytes a commit uploads from 239 KB to 125 KB and change lag P99.9
+    from about 436 ms to about 337 ms. So the orphaned-vector sweep, the bake
+    and the cold tier's clear each cap their cutoff one below the lowest `seq`
+    of an inline row (`inline_rows_floor`), and a flush writes only the rows
+    the vectors leave visible. Inside a same-record scope the delete publishes
+    only after the scope's record commits, so the scope's later writes read its
+    unpublished key deletes as applied at their sequence, as readers will: a
+    later exact `DELETE` of a key the scope already deleted counts nothing. A
+    delete found by scanning the data files, a position-based table, and an
+    `on_conflict: do nothing` table still rewrite the entries: the scan does
+    not see inline rows, positions cannot address them, and that table's key
+    set must stay exact. Model:
+    `delete-coverage-inline` holds; `delete-coverage-inline-no-inline-floor`
+    finds a cleared delete bringing an inline row back.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge
@@ -876,9 +1082,9 @@ Model: `source-positions`, `source-ack-before-acceptance`, `source-position-befo
 Decisions D1 to D4 set how data files are written and found, and decision
 G1 reclaims them. This section gives the rules and the evidence for them;
 reclamation is under
-[Garbage collection](#data-files-retirement-and-orphans). The node disk cache
+[Garbage collection](#data-files-retirement-and-orphans). The node warm tier
 in front of the location is
-[a design of its own](object-native-disk-cache-technical.md).
+[a design of its own](object-native-warm-tier-technical.md).
 
 ### Storage: one store per dataset
 
@@ -920,7 +1126,7 @@ in front of the location is
   store and credentials (`runtime.state.params`). Datasets are kept apart by
   prefix.
 
-**Evidence: the interface costs nothing; the flush tier and the layout do.** A
+**Historical prototype evidence, before the timestamp-floor durability barrier.** A
 microbenchmark wrote one 1 MiB data file per operation under each design,
 arms interleaved, n = 10,000 per arm, on a macOS APFS SSD:
 
@@ -1062,7 +1268,8 @@ write, the object-native placement did not show the file. The same test counted
   `object_store` client does not expose it. With every write at its final key,
   no write needs a rename.
 - **Uploads that never commit** are orphans for the
-  [orphan sweep](#data-files-retirement-and-orphans).
+  [orphan sweep](#data-files-retirement-and-orphans), and so are multipart
+  uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
 
@@ -1080,6 +1287,31 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   A reader without the `delete_sequence` column would read every key at the
   file's highest sequence, so the merged file is written only for data with a
   dataset store, which no release without the flag reads.
+- **Small sets inline in the record.** A set whose encoding is at most 4 KiB
+  (`INLINE_DELETES_MAX_BYTES`) has no object: its `DvEntry` carries the deletes
+  (`InlineDeletes`, an encoding and a payload), and a reader decodes them
+  instead of fetching. Keys are encoded sorted and distinct, each as a varint
+  length and its bytes; positions as varint deltas. A decoder refuses a payload
+  that is not exactly that, and a set whose keys carry their own sequences is
+  always an object. An inline vector's path (`inline:<uuid>`) names it but
+  locates nothing, so it is never a live key, never retired, and never deleted:
+  removing its entry is its reclamation. Only the object-native metastore
+  records one; the SQLite metastore refuses it.
+  - *Its own action.* An inline vector is added by `AddInlineDeleteFiles`, never
+    by `AddDeleteFiles`, and `apply` refuses an entry in the other form's action
+    or an encoding it does not know. A build that predates inline vectors
+    refuses the unknown action ([Encoding](#encoding)) instead
+    of reading the path as an object it cannot find.
+  - *Why inline.* Under CDC most sets are small: in a churn of 20,000 rows, 363
+    of 365 sets held at most 256 keys, with a median of 34. As objects, each
+    cost a PUT at commit and a GET at every cold open. Measured with a
+    PostgreSQL source into a state location behind S3 Standard latency, 300 s
+    of churn at 4 rounds/s (about 1,400 commits, 245,000 changed rows per run,
+    four interleaved runs per arm): change lag P99 680 to 698 ms as objects,
+    302 to 332 ms inline, and P99.9 771 to 818 ms against 336 to 387 ms; PUTs
+    per commit 3.27 to 3.29 against 2.33 to 2.35; the head's P99 size 103 KB
+    against 8.8 KB; and a cold open made 2,561 to 2,726 requests against 1,214
+    to 1,382.
 - **Read concurrently at open.** A table with a dataset store fetches up to 64
   deletion vectors at a time from an object store, and 8 from local disk, and
   decodes them in catalog order (`read_deletion_vectors`,
@@ -1201,12 +1433,30 @@ list:
   batch end), spilled payloads at or below it, and checkpoints below it. The
   current checkpoint carries the attempt evidence, so resolving an uncertain
   commit never needs a deleted object.
+- It deletes the checkpoint pages written at or below the floor that the
+  floor's checkpoint does not list: those only older checkpoints list, and
+  those of attempts that never recorded. Every
+  recorded checkpoint was staged on the floor below it and reuses only pages
+  that floor lists, so an old page any later checkpoint lists is listed by
+  every floor between, the one collected at included. A page written above the
+  floor may belong to an upload still running. If the floor's checkpoint is
+  gone, a collection at a higher floor deleted it, and deletes these pages
+  too, so the collector skips the pages that time.
+- A checkpoint is created only if absent, which holds only while it exists:
+  after a collection at a higher floor deletes it, a fenced writer's delayed
+  upload can create it again, listing other pages, and a collector whose floor
+  is older than another collector's can read that one. So the head publishes
+  each floor with its checkpoint object's BLAKE3 digest (`floor_checkpoint`).
+  A collector keeps the digest from the head it first saw the floor in, and
+  reads pages against the floor's checkpoint only if it matches; otherwise it
+  skips the pages, as for a checkpoint that is gone. A reader refuses a floor
+  checkpoint that does not match its head's digest.
 - Only cold opens and polls read these objects, so the log retention (ten
   minutes) is shorter than T. A cold open that finds a listed object gone while
   the floor has moved starts over from the newer head. The catalog runs one
   collection per log at a time beside its commits, after each checkpoint.
 
-Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector.
+Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)).
 
 **Blobs are not reclaimed yet.** A schema, statistics or PK-index blob that no
 state references any more stays in `objects/blobs/`. They follow decision G1
@@ -1215,10 +1465,12 @@ listing of what is live.
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within S, **counted from when the
-confirming GET was sent**. Every data file that state references was live at
-the confirmation, so the sweep deletes it no earlier than T after a later
-removal, and the query can read for at least T − S. After that it gets its rows
+A query starts from a state confirmed current within max(S, G), **counted from
+when the confirming GET was sent**: a reused view's GET was sent at most S
+before the query arrived, and a query that waits for a GET is answered within
+G of its send. Every data file that state references was live at the
+confirmation, so the sweep deletes it no earlier than T after a later removal,
+and the query can read for at least T − max(S, G). After that it gets its rows
 or an error, never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.
@@ -1269,6 +1521,115 @@ their own (decision D2). The sweeps run in the writer's process.
   a carried file is never removed, so it is never retired. A snapshot-level rule
   that keeps only the files live snapshots reference is not enough once files
   are shared ([Data-files model](#data-files-model)).
+
+**Replaced snapshots: kept as deltas, forgotten after T.**
+
+A query captures a snapshot and resolves its manifest (each file's entry and the
+commit-sequence range the snapshot tags it with) for up to T. So the state keeps
+a snapshot a record replaces until T has passed. Keeping it as a full manifest
+grows the state, and every checkpoint, with replaced snapshots times live files
+(#17333): a compaction carries most files into its new snapshot and stamps one
+merged range on all of them, so each replaced snapshot repeats nearly every
+live file's entry with an older range. And since only files are retired,
+nothing ever forgot a replaced snapshot's entries for files still live.
+
+- **Live snapshots keep full manifests.** A record that replaces snapshot S
+  keeps S as a delta from the table's current snapshot N after the record: the
+  paths N names that S does not (`added`), S's range for the files both name
+  with the same entry, and S's whole entry for every other file S names (`own`:
+  the files the record retires and those whose entry N changed). The ranges are
+  one default plus per-file exceptions, or, when that needs fewer exceptions,
+  N's own range for each file plus exceptions: a compaction stamps one range on
+  what it carries, and a restat keeps each file's range. S resolves through N,
+  and N may be replaced later, so through a chain of deltas to a live manifest.
+  A delta's maps are shared like the state's, so rebasing one copies only what
+  changes. A protected snapshot shares few files with N, so its delta keeps
+  most of its entries until it is forgotten.
+- **A change in place rebases the deltas.** Appends, upserts and removals
+  change the current snapshot's manifest in place. For each such record, `apply`
+  rebases every older delta that resolves through that snapshot, for the files
+  whose entry the record changed (it compares the manifest before and after
+  the record, so a removal that re-adds the files it keeps rebases only the
+  one it removed): a file it adds goes into the delta's `added`, and a file
+  whose entry it replaces or removes goes into the delta's `own` with the
+  delta's range. No later record changes what a replaced snapshot resolves to.
+- **A record that adds a snapshot carries what it shares with the current
+  one.** Before it commits a record, the writer replaces each `AddFiles` of a
+  new snapshot that is not an upsert with `AddFilesFrom`: a delta from the
+  table's current snapshot, in the same form as a kept delta, holding only
+  the entries and ranges that differ. It encodes each against a copy of its
+  state advanced action by action, which is the state the record applies to,
+  and keeps the `AddFiles` unless the delta resolves to exactly its files.
+  Buffered commits publish joined into one record, whose own steps (restoring
+  a replaced snapshot made current, rebasing deltas) run once around the whole
+  record, so a later commit could resolve its source otherwise on replay than
+  where the writer encoded it: only a commit that publishes first for its
+  tables is carried. So a carried compaction record holds only what changed. A build
+  that does not know the action refuses the record.
+- **Next: a carry planned on another node.** A compaction planned remotely
+  publishes `AddFiles` today. A carry it builds would name the source's
+  version, which each in-place change bumps, and `apply` would refuse a stale
+  one, so a plan made before an append re-plans: carried as `apply` finds the
+  snapshot, a file appended after the plan would take a range that does not
+  cover its sequence.
+- **A replaced snapshot made live again** (protected, or made current) is
+  refused while it names a retired file, as before; otherwise `apply` restores
+  its rows from its delta as it resolved before the record, and drops the
+  delta. Each departure keeps its delta under a new generation, a per-table
+  counter the checkpoint states, so a snapshot replaced a second time is timed
+  afresh.
+- **A record that writes a replaced snapshot's files** (adds them, or removes
+  them by snapshot, as clearing a snapshot's cached metadata does) first
+  restores its rows from its delta, so it changes the manifest the snapshot
+  resolves to; `apply` then rebases the deltas that resolve through it and
+  keeps it again as a delta from N, under the generation it was kept under,
+  since it has not been live since. Removing every snapshot's files, or all
+  but some, forgets the kept snapshots it selects, as it drops their rows; a
+  kept snapshot it leaves out that resolves through one it selects is
+  restored to rows first and kept again from N, so it keeps its manifest. A
+  record restores all the snapshots it touches from the state before any is
+  restored, so one restore never cuts another's chain, and a kept delta that
+  does not resolve refuses the record.
+- **The sweep forgets a replaced snapshot after T.** It observes replaced
+  snapshots like retired files, on in-memory timers keyed by snapshot and
+  generation, and once T plus a twelfth has passed it commits
+  `ForgetSnapshots`, for a snapshot still kept under the generation it timed.
+  A table whose files the sweep does not delete by name still forgets them. `apply` also forgets every kept
+  snapshot that resolves through a forgotten one, so no delta names a missing
+  snapshot; with one timer per pass that cascade never fires, because a
+  snapshot that resolves through S was replaced before S. Forgetting a retired
+  file removes it from every delta's `own`. Per-snapshot file statistics are
+  a cache kept only for snapshots that are live or hold rows: a replaced
+  snapshot keeps none, `SetFileStats` for one is dropped (the catalog skips
+  its upload), removing a snapshot's rows drops its statistics, and a record
+  that stores statistics for a snapshot it leaves neither live nor holding
+  rows (one it made live and took out again) drops them. A replaced
+  snapshot also keeps its own entries (the files only it names) without their
+  recorded statistics, which were most of a checkpoint's bytes: the files it
+  shares with its successor resolve with the successor's. A scan plans on a
+  live snapshot, so one of a replaced snapshot is rare; it reads those files'
+  footers, as for a file recorded without statistics, or loses only pruning.
+  A replaced snapshot made live again keeps those entries without statistics
+  too, and its scans read the same footers.
+- **Checkpoints state each kept delta** (`SetSnapshotDelta`), so a checkpoint
+  grows with live files plus what changed within T. Protected snapshots still
+  repeat the files they share with the current one.
+- *Alternative, not taken yet: entry ids.* The state could hold each file
+  entry once, by id, and a snapshot as runs of ids with their ranges. That
+  would drop the deltas' chains, rebases and cascades, but each snapshot would
+  list a run per gap in its ids, and in a long-lived table with scattered
+  compactions the gaps may approach its live files, which brings back
+  snapshots times live files. Keeping deltas bounds the size by what changed
+  within T; ids are worth revisiting if a simulation of a mature table shows
+  their lists stay small.
+
+Model: `snapshot-deltas`, `snapshot-deltas-revival`,
+`snapshot-deltas-forget-at-departure`,
+`snapshot-deltas-forget-ignores-retention`, `snapshot-deltas-drops-ranges`,
+`snapshot-deltas-drops-changed`, `snapshot-deltas-no-rebase`,
+`snapshot-deltas-carry-no-version-check`, `snapshot-deltas-timer-by-id`,
+`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival` (hold:
+the cascade is not required).
 
 **The retirement sweep.**
 
@@ -1348,10 +1709,66 @@ their own (decision D2). The sweeps run in the writer's process.
   with the record and the lease alone (`data-files-intent`; with a fenced writer
   that keeps sweeping from its stale view, `data-files-retire`, and the control
   `data-files-retire-orphan-deletes-directly`), and the floor is a backstop.
-- **Unfinished multipart uploads are not aborted.** A listing does not show
-  them, they cost storage, and S3 Express directory buckets have no lifecycle
-  rule that would remove them
-  ([#16688](https://github.com/spiceai/spiceai/issues/16688)).
+- **Unfinished multipart uploads are aborted.** A write that stops between
+  starting a multipart upload and completing it (a crash, a kill, a lost
+  connection) leaves the upload's parts in the store. A listing of objects
+  does not show them, yet they cost storage until the upload is aborted
+  ([#16688](https://github.com/spiceai/spiceai/issues/16688)). After its
+  listing of objects, the sweep lists the dataset's unfinished uploads (on S3,
+  `ListMultipartUploads` under the table's prefix; in a local directory, the
+  `<key>#<n>` staging files with `n` ≥ 1, never the `#0` lock) and aborts each
+  that is older than the floor, measured from its start date on the store's
+  clock (in a local directory, the staging file's last write) to the head's
+  `LastModified`. It keeps an upload that a write of this process holds open:
+  every multipart upload is registered in the writer's record before its first
+  request and leaves it when its handle drops, completed or not, so a write
+  slower than the floor keeps its uploads. A single PUT is registered too,
+  while its caller awaits it, because a local directory stages it the same way
+  as a multipart upload, under a `<key>#<n>` name the listing returns. A
+  caller that drops a PUT or an upload's handle unfinished gives the write up,
+  and the sweep may abort what it left once that is older than the floor. Only
+  the instance that writes the table aborts: its write gate must be open
+  before each abort, and before its first, one read of the dataset's head must
+  still show this instance's lease generation. The sweep takes the uploads as
+  the store lists them, a page of `ListMultipartUploads` or one local
+  directory at a time, and aborts each before it lists the next page, so it
+  holds one page (locally, one directory's uploads and the paths of the
+  directories still to read) and a count of what it aborted, however large the
+  backlog. A directory bucket's page continues by key alone; a truncated page
+  with no key marker, or one that repeats the last, stops the pass with an
+  error rather than skipping the rest.
+- **A stopped write aborts its own uploads.** An upload handle dropped before
+  it completed or was aborted (a write that failed, or a refresh a graceful
+  shutdown cancelled) aborts the upload from a task, and the upload stays open
+  in the writer's record until that abort ends. An upload counts for the
+  shutdown's wait until it completes, is aborted, or that abort ends. A
+  graceful shutdown waits, after the runtime has stopped its writes and before
+  the catalogs close, for every upload of this process to end, for at most 10
+  seconds; it aborts nothing itself, so a write still running keeps its
+  uploads. An upload still open at the bound, or left by a process that was
+  killed, is the sweep's, once it is older than the floor. This is an abort by
+  the uploading process of an upload whose completion it never saw, which the
+  model's abort by any process at any time already covers
+  (`data-files-retire-abort-uploads`).
+- **An abort needs no fence.** An abort can only make an upload fail to
+  complete: an upload that has completed is an object, which an abort leaves
+  whole (S3 answers `NoSuchUpload`, and the local abort removes only the
+  staging file). A commit names a file only after its upload completed, so no
+  abort can remove a committed file; the worst case is a write that fails and
+  retries. The model checks this with an abort by any process at any time,
+  lease or not (`data-files-retire-abort-uploads`; the control
+  `data-files-retire-abort-removes-object` lets an abort remove an upload that
+  completed). The checks only keep an instance from failing writes: the
+  writer's record keeps its own, and the gate and the head read keep it off
+  the uploads of an instance that has taken the table over, including when
+  its own clock stood still while its lease lapsed. A takeover that publishes
+  between the head read and an abort can still fail one of the new writer's
+  writes, which retries.
+- **Failures.** A store that cannot list or abort uploads (missing
+  `s3:ListBucketMultipartUploads` or `s3:AbortMultipartUpload`) gets one
+  warning per table naming the permissions, or a bucket lifecycle rule as the
+  alternative, and the rest of the sweep still runs. Memory mode has no
+  uploads.
 - **When it runs.** Once when the table opens, then at most once every 15
   minutes per table, after a commit or on the maintenance tick. It does not run
   while the table's state cannot be read, while a commit's outcome is unknown,
@@ -1454,7 +1871,8 @@ Model: `window-storage*`.
     head                                   # mutable, CAS only: commit, window, batch index, floor, lease generation
     wal/<first commit>                     # batches: immutable records first..last, in order
     records/<commit>-<attempt>             # a record's payload above the spill bound
-    checkpoints/<commit>                   # the state at that commit, as one record, plus attempt evidence
+    checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
+    pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
     objects/blobs/<blake3>                 # schemas, statistics, PK index, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
@@ -1580,7 +1998,10 @@ high-water mark, below every buffered delete. Coverage needs no cap beyond the
 
 A maintenance record that loses a race re-validates against the new head (inputs
 live, coverage on its outputs, the `Prepare` cap, its lease) and retries, or
-re-plans. A losing ingest writer retries its unchanged actions with their
+re-plans. Once compactions carry files by reference (next, see
+[replaced snapshots](#data-files-retirement-and-orphans)), such a record must
+name the version it read, so a writer's append to that snapshot is never
+compatible with it. A losing ingest writer retries its unchanged actions with their
 original `seq`s. File-set leases avoid duplicate work; correctness rests on the
 publication-time guards. Fencing follows decision C2: a unit's lease turnover
 is a head commit, a retry checks the unit's generation in the head it lost to,
@@ -1613,6 +2034,14 @@ target committed earlier:
 | keyed write | commute | blind upserts: commute (the later commit's `seq`s win); a write whose form depended on a read: retryable | commute (outputs inherit input sequences) | commute |
 | maintenance | commute | commute | conflict iff inputs intersect | rebasable: remap its positions onto my outputs |
 | position delete | commute | commute | rebasable: remap onto its outputs | commute |
+
+A position delete that leaves no row in a file takes the file out of the
+snapshot in the same record instead of writing a vector for it. Against
+maintenance that read that file it is retryable, not rebasable: there are no
+positions to remap, so the maintenance re-plans without the file. Until a
+removal names only the files it takes out, its record restates the files it
+keeps, read from the manifest, so it is never replayed unchanged after a lost
+race: the delete fails and the table reloads from the head.
 
 **Remapping a position delete.** A position delete that loses to a compaction
 follows the compaction's row mapping from (input file, position) to the same
@@ -1792,7 +2221,7 @@ The direction document links here; this is the one list.
 |---|---|
 | Partitioned datasets (`partition_by`), refused under the flag: how a partitioned table maps onto logs, and how a write across partitions stays atomic | A design for partitioned tables over the head log, with its protocol model |
 | What replaces per-dataset `mode: memory` (preferred: nothing; Cayenne holds a small table in memory) | Small tables against `mode: memory` on the same data and hardware (load time, resident memory, query P99 and P99.9), then [#16979](https://github.com/spiceai/spiceai/issues/16979) |
-| Chunked, incremental checkpoints: when the one-object checkpoint gives way to pages (decision S1), and whether pages need deltas | Checkpoint bytes per committed metadata byte, and open time, as file counts grow |
+| Paged checkpoints loaded on demand: whether pages keep each collection in key order so a reader fetches only what it uses (decision S1) | Open time and bytes fetched at open, as file counts grow |
 | Whether sealed rows move from inline records to data files (about 11 MB of log per minute at 2,000 rows/s inline, against 2.2 MB with a 7× slower reopen as files) | Log bytes per minute under CDC |
 | One durable local store for data and the metastore: its flush tier, a shared directory flush per commit, and whether its flushes survive a power loss | Commit latency at P99 and P99.9 on macOS and Linux; a power-loss promise only with a production local mode |
 | An S3 Express directory bucket as the location | Request cost, latency and prefix count on real S3 Express ([#16135](https://github.com/spiceai/spiceai/issues/16135)) |

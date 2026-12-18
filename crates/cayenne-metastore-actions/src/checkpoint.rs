@@ -23,6 +23,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
         vortex_config_json: s.vortex_config_json.clone(),
         current_snapshot_id: s.current_snapshot_id.clone(),
         seq: s.seq,
+        snapshot_departures: s.snapshot_departures,
     }))];
     // Before any file, whose partition values are checked against it.
     if let Some(fields) = &s.partition_spec {
@@ -46,12 +47,6 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             upsert: false,
         })));
     }
-    for stat in s.file_stats.values() {
-        actions.push(Action::new(Kind::SetFileStats(p::SetFileStats {
-            table_id: t(),
-            stat: Some((**stat).clone()),
-        })));
-    }
     for (snapshot, seq) in &s.groups {
         actions.push(Action::new(Kind::SetGroup(p::SetGroup {
             table_id: t(),
@@ -59,10 +54,33 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             seq: *seq,
         })));
     }
-    actions.push(Action::new(Kind::AddDeleteFiles(p::AddDeleteFiles {
-        table_id: t(),
-        files: s.delete_files.values().cloned().collect(),
-    })));
+    // After the groups: statistics are kept for live snapshots and ones with
+    // rows only.
+    for stat in s.file_stats.values() {
+        actions.push(Action::new(Kind::SetFileStats(p::SetFileStats {
+            table_id: t(),
+            stat: Some((**stat).clone()),
+        })));
+    }
+    // After the live snapshots, which they may not name.
+    for (snapshot, delta) in &s.replaced {
+        actions.push(Action::new(Kind::SetSnapshotDelta(
+            delta.to_proto(table_id, snapshot),
+        )));
+    }
+    let (inline, in_objects): (Vec<_>, Vec<_>) = s
+        .delete_files
+        .values()
+        .cloned()
+        .partition(|file| file.inline.is_some());
+    actions.push(crate::state::add_delete_files_action(
+        &t(),
+        in_objects,
+        false,
+    ));
+    if !inline.is_empty() {
+        actions.push(crate::state::add_delete_files_action(&t(), inline, true));
+    }
     // After every entry that makes a file live: a retired key is live nowhere.
     if !s.retired.is_empty() {
         actions.push(Action::new(Kind::RetireFiles(p::FileKeys {
@@ -106,6 +124,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             id: id.clone(),
             partition_key: row.partition_key.clone(),
             payload: row.raw_payload.to_vec(),
+            encoding: row.encoding,
             count: row.count,
             seq: row.seq,
         })));
@@ -190,6 +209,7 @@ pub fn state_as_root(state: &crate::DatasetState) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::state_as_root_pages;
     use crate::state::{Inlined, InlinedDel, Partition, TableStats};
     use crate::{DatasetState, ObjRef};
     use std::sync::Arc;
@@ -251,6 +271,22 @@ mod tests {
                 ..Default::default()
             },
         );
+        // An inline vector: the checkpoint restates it with
+        // `AddInlineDeleteFiles`, which refuses entries in objects.
+        s.delete_files.insert(
+            "dv-inline".into(),
+            p::DvEntry {
+                id: "dv-inline".into(),
+                path: "inline:dv-inline".into(),
+                seq: 9,
+                count: 1,
+                inline: Some(p::InlineDeletes {
+                    encoding: p::InlineDeletesEncoding::SortedKeys as i32,
+                    payload: vec![1, 7],
+                }),
+                ..Default::default()
+            },
+        );
         s.cold.insert(
             "url".into(),
             p::ColdEntry {
@@ -275,6 +311,7 @@ mod tests {
                 partition_key: Some("p".into()),
                 payload: ObjRef::of(b"data"),
                 raw_payload: b"data".as_slice().into(),
+                encoding: crate::proto::InlineEncoding::ArrowIpcZstdFramed as i32,
                 count: 1,
                 seq: 10,
             },
@@ -311,5 +348,24 @@ mod tests {
         let mut rebuilt = DatasetState::default();
         rebuilt.apply(&record).expect("checkpoint applies");
         assert_eq!(rebuilt.tables["id"], s);
+
+        // Paged: the concatenated pages rebuild the same state, whatever the
+        // page size: one item per page, a few per page, and one page.
+        let mut whole = DatasetState::default();
+        whole.tables.insert("id".into(), s.clone());
+        for (target, at_least) in [(1, 20), (64, 2), (u64::MAX, 1)] {
+            let pages = state_as_root_pages(&whole, target);
+            assert!(
+                pages.len() >= at_least,
+                "{} pages at target {target}",
+                pages.len()
+            );
+            let bytes: Vec<u8> = pages.concat();
+            let record = <Record as prost::Message>::decode(bytes.as_slice()).expect("decodes");
+            let mut rebuilt = DatasetState::default();
+            rebuilt.apply(&record).expect("paged checkpoint applies");
+            assert_eq!(rebuilt.tables["id"], s, "target {target}");
+            assert_eq!(pages, state_as_root_pages(&whole, target), "deterministic");
+        }
     }
 }
