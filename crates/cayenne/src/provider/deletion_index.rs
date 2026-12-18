@@ -1023,17 +1023,6 @@ where
         }
     }
 
-    /// Fuse `active` + `runs` (filtered by `applicable`) for `key`, per-side max.
-    #[inline]
-    fn fuse(
-        active: &PersistentHashMap<K, TombstoneEntry, S>,
-        runs: &[Arc<RunData<K, S>>],
-        key: &K,
-        applicable: impl Fn(&RunData<K, S>) -> bool,
-    ) -> Option<TombstoneEntry> {
-        Self::fuse_runs(active.get(key).copied(), runs, key, key.run_hash(), applicable)
-    }
-
     /// Fuse `key`'s `active` entry, already looked up, with `runs` (filtered by
     /// `applicable`), per-side max.
     #[inline]
@@ -1231,14 +1220,20 @@ where
                 "real sequences are non-negative"
             );
             // Counter/bloom/range flags vs the FUSED pre-state (active + all runs).
-            let fused = Self::fuse(&active, &runs, &key, |_| true);
+            // A run's bloom holds every key it has a delete for, so a run it
+            // rejects can only hold the key as insert-only, and a run without
+            // insert-only entries can't hold it at all.
+            let bloom_hash = bloom_hash_of(&key);
+            let fused = Self::fuse_runs(active.get(&key).copied(), &runs, &key, key.run_hash(), |run| {
+                run.has_insert_only_entries || run.bloom.might_contain(bloom_hash)
+            });
             let outcome = merged_entry(fused, delete_seq, insert_seq);
             if outcome.new_key {
                 entry_count += 1;
             }
             if outcome.new_delete {
                 delete_count += 1;
-                new_delete_hashes.push(bloom_hash_of(&key));
+                new_delete_hashes.push(bloom_hash);
                 if min_deleted_key.is_none_or(|min| key < min) {
                     min_deleted_key = Some(key);
                 }
@@ -1313,18 +1308,21 @@ where
         // Freeze: active → newest frozen run once it crosses the threshold.
         let total_run_entries: usize = runs.iter().map(|r| r.map.len()).sum();
         if active.len() >= delta_merge_threshold(total_run_entries).min(FREEZE_CAP) {
+            // Walk `active` (a HAMT, slow to iterate) once, then work on the copy.
+            let entries: Vec<(K, TombstoneEntry)> =
+                active.iter().map(|(key, entry)| (*key, *entry)).collect();
             let mut run_max = SEQUENCE_ABSENT;
             // Size the per-run bloom by the DELETION-key count, not total entries:
             // only deletion keys are inserted below, so sizing by `active.len()`
             // (which includes insert-only entries) over-allocates the bloom on
             // insert-heavy runs and hurts the cache residency this refactor exists
             // to protect. Mirrors the global bloom's `bloom_capacity_for(delete…)`.
-            let active_deletes = active
+            let active_deletes = entries
                 .iter()
                 .filter(|(_, e)| e.delete_seq != SEQUENCE_ABSENT)
                 .count();
             let run_bloom = SplitBlockBloomFilter::new(bloom_capacity_for(active_deletes.max(1)));
-            for (key, entry) in active.iter() {
+            for (key, entry) in &entries {
                 if entry.delete_seq != SEQUENCE_ABSENT {
                     if entry.delete_seq > run_max {
                         run_max = entry.delete_seq;
@@ -1332,8 +1330,8 @@ where
                     run_bloom.insert(bloom_hash_of(key));
                 }
             }
-            let map: RunMap<K> =
-                RunMap::from_entries(active.iter().map(|(key, entry)| (*key, *entry)), active.len());
+            let len = entries.len();
+            let map: RunMap<K> = RunMap::from_entries(entries, len);
             runs.push(Arc::new(RunData {
                 map: Arc::new(map),
                 max_delete_seq: run_max,
@@ -2644,61 +2642,6 @@ impl KeyDeletionIndex {
 #[derive(Debug)]
 pub struct PrunedKeyDeletionPrefix {
     core: PrunedPrefix<u128, PrehashedBuildHasher>,
-}
-
-// ---- bench-only accessors (not in the repo): probe/extend by the stored u128
-// key hash, so the bench hashes composite keys once, outside the index, for every
-// candidate alike.
-impl KeyDeletionIndex {
-    pub fn extend_prehashed(&self, additions: impl IntoIterator<Item = (u128, i64)>) -> Self {
-        Self {
-            core: self.core.extend(
-                additions
-                    .into_iter()
-                    .map(|(h, s)| (h, s, SEQUENCE_ABSENT)),
-                |key_hash| bloom_half(*key_hash),
-            ),
-        }
-    }
-    #[inline]
-    pub fn get_prehashed(&self, key_hash: u128) -> Option<Tombstone> {
-        let bloom_hash = bloom_half(key_hash);
-        if !self.core.bloom.might_contain(bloom_hash) {
-            return None;
-        }
-        self.core.tombstone_of(&key_hash, bloom_hash, None)
-    }
-    pub fn deleted_key_range_prehashed(&self) -> Option<(u128, u128)> {
-        self.core.min_deleted_key.zip(self.core.max_deleted_key)
-    }
-    pub fn run_count(&self) -> usize { self.core.runs.len() }
-    /// Bench-only: the prefetching two-pass batch probe over keys already hashed
-    /// (the body of `get_batch_with_scratch` minus the hashing).
-    pub fn get_batch_prehashed(&self, keys: &[u128], mut on_hit: impl FnMut(usize, Tombstone)) {
-        if self.core.delete_count == 0 {
-            return;
-        }
-        let mut candidates: Vec<(u32, u64)> = Vec::with_capacity(BATCH_SWEEP_CHUNK.min(keys.len()));
-        for (ci, chunk) in keys.chunks(BATCH_SWEEP_CHUNK).enumerate() {
-            let base = ci * BATCH_SWEEP_CHUNK;
-            candidates.clear();
-            for (g, group) in chunk.chunks(PREFETCH_GROUP).enumerate() {
-                for &h in group {
-                    self.core.bloom.prefetch(bloom_half(h));
-                }
-                let gb = g * PREFETCH_GROUP;
-                for (j, &h) in group.iter().enumerate() {
-                    if self.core.bloom.might_contain(bloom_half(h)) {
-                        candidates.push(((gb + j) as u32, bloom_half(h)));
-                    }
-                }
-            }
-            self.core.tombstones_of_main_scan(chunk, &candidates, |i, t| on_hit(base + i as usize, t));
-        }
-    }
-}
-impl DeletionIndex {
-    pub fn run_count(&self) -> usize { self.core.runs.len() }
 }
 
 #[cfg(test)]

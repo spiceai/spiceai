@@ -48198,16 +48198,10 @@ impl CayenneTableProvider {
                     continue;
                 };
                 for &pk in &held.pk_i64 {
-                    maps.int64_pk
-                        .entry(pk)
-                        .and_modify(|current| *current = (*current).max(sequence))
-                        .or_insert(sequence);
+                    maps.int64_pk.insert_max(pk, sequence);
                 }
                 for key in &held.row_keys {
-                    maps.row_keys
-                        .entry(key.clone())
-                        .and_modify(|current| *current = (*current).max(sequence))
-                        .or_insert(sequence);
+                    maps.row_keys.insert_max(key.clone(), sequence);
                 }
             }
         }
