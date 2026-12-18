@@ -1034,9 +1034,24 @@ jobs:
           git config --global user.name 'Spice Snapshot Update Bot'
           git config --global user.email 'spiceaibot@spice.ai'
 
+      # download-artifact succeeds when no artifact matches the pattern, so check the
+      # checkout itself: the app token is minted only when there is something to push.
+      - name: Check for snapshot changes
+        id: snapshot_changes
+        if: steps.download_snapshots.outcome == 'success'
+        run: |
+          # A standalone assignment, so a failed `git status` fails the step instead of
+          # reading as no changes.
+          changes="$(git status --porcelain --untracked-files=all -- '*.snap')"
+          if [ -n "${changes}" ]; then
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "No snapshot changes to push."
+          fi
+
       - name: Get a snapshot app token
         id: app_token
-        if: steps.download_snapshots.outcome == 'success' && (github.ref_name == 'trunk' || startsWith(github.ref_name, 'release/'))
+        if: steps.snapshot_changes.outputs.changed == 'true' && (github.ref_name == 'trunk' || startsWith(github.ref_name, 'release/'))
         env:
           APP_ID: ${{ vars.BENCH_SNAPSHOT_APP_ID }}
           AZURE_CLIENT_ID: ${{ vars.BENCH_SNAPSHOT_AZURE_CLIENT_ID }}
@@ -1096,7 +1111,7 @@ jobs:
           echo "token=${token}" >> "${GITHUB_OUTPUT}"
 
       - name: Push snapshots to branch
-        if: steps.download_snapshots.outcome == 'success'
+        if: steps.snapshot_changes.outputs.changed == 'true'
         timeout-minutes: 10
         uses: $/.github/actions/push-snap-changes
         with:
