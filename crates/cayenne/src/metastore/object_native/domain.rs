@@ -2557,8 +2557,7 @@ impl BlobHolds {
         self.0
             .lock()
             .get(table_id)
-            .map(|keys| keys.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|keys| keys.iter().cloned().collect())
     }
 }
 

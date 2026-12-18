@@ -37783,8 +37783,7 @@ impl CayenneTableProvider {
             // synchronous statistics path consistent with the new snapshot.
             let covered_files = manifest_listed
                 .as_ref()
-                .map(|files| files.iter().map(|(key, _)| key.clone()).collect())
-                .unwrap_or_default();
+                .map_or_default(|files| files.iter().map(|(key, _)| key.clone()).collect());
             let statistics = self.begin_rewrite_statistics(input_epoch).await;
             // The survivors' files are read with the fence released, so scans
             // are not held behind the read.
@@ -47396,8 +47395,7 @@ impl CayenneTableProvider {
             .read()
             .carried_ndv
             .as_ref()
-            .map(|carried| carried.files.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|carried| carried.files.iter().cloned().collect());
         if let Err(error) = self
             .sketch_unsketched_files_except(&covered, ResketchPass::Background)
             .await
