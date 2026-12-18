@@ -34,14 +34,14 @@ use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions,
+    PutResult, RenameOptions, UpdateVersion,
 };
 use object_store_occ::{Enforcement, probe_conditional_writes};
 use serde::{Deserialize, Serialize};
 use snafu::prelude::*;
 use tokio::sync::watch;
 
-use crate::StateFeature;
+use crate::{StateFeature, canonical_location};
 
 /// The version of the layout Spice writes in a state location. `_spice/format.json`
 /// and the `format-version` of every snapshot `metadata.json` carry this number.
@@ -60,6 +60,24 @@ const SAFE_STORES: &str = "Use a store that enforces conditional writes (Amazon 
 struct FormatRecord {
     #[serde(rename = "format-version")]
     format_version: u32,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_location",
+        skip_serializing_if = "Option::is_none"
+    )]
+    location: Option<String>,
+}
+
+fn deserialize_location<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateLocationRole {
+    Writer,
+    ReadReplica { recorded_address: Arc<str> },
 }
 
 /// Why a `runtime.state` location did not pass its startup check.
@@ -113,10 +131,10 @@ impl CheckError {
     }
 }
 
-/// Checks the `runtime.state` location `location`, whose `_spice/` folder is
-/// `prefix` in `store`: its `format.json` is not newer than [`FORMAT_VERSION`],
-/// and the store refuses a write whose condition does not hold. Creates
-/// `format.json` when it is missing, with a create-only write.
+/// Identifies a copy of another state location before probing for write access.
+///
+/// Writers must pass the conditional-write probe before creating or upgrading
+/// the format file. If another writer publishes it first, use that record.
 ///
 /// # Errors
 ///
@@ -126,10 +144,87 @@ pub async fn check_location(
     store: &dyn ObjectStore,
     prefix: &Path,
     location: &str,
-) -> Result<(), CheckError> {
+) -> Result<StateLocationRole, CheckError> {
+    let address =
+        canonical_location(location).map_err(|err| CheckError::unfinished(err.to_string()))?;
     let format_path = prefix.clone().join(FORMAT_FILE);
-    let recorded = read_format_version(store, &format_path, location).await?;
+    let mut probed = false;
+    loop {
+        let existing = if let Some((bytes, version)) = read_format_file(store, &format_path).await?
+        {
+            let record = decode_format(&bytes, &format_path, location)?;
+            validate_version(record.format_version, location)?;
+            if let Some(recorded) = &record.location
+                && *recorded != address
+            {
+                return Ok(StateLocationRole::ReadReplica {
+                    recorded_address: recorded.as_str().into(),
+                });
+            }
+            Some((record, bytes, version))
+        } else {
+            None
+        };
 
+        if !probed {
+            check_conditional_writes(store, prefix, location).await?;
+            probed = true;
+        }
+
+        let (payload, mode) = match existing {
+            Some((record, bytes, version)) => {
+                if record.location.is_some() {
+                    return Ok(StateLocationRole::Writer);
+                }
+                // A conditional update must name the version from the read.
+                ensure!(
+                    version.e_tag.is_some() || version.version.is_some(),
+                    UnfinishedSnafu {
+                        cause: format!(
+                            "could not update '{format_path}': the store returned no version for the format file"
+                        ),
+                    }
+                );
+                (
+                    add_format_address(&bytes, &address, &format_path)?,
+                    PutMode::Update(version),
+                )
+            }
+            None => (
+                encode_format(
+                    &FormatRecord {
+                        format_version: FORMAT_VERSION,
+                        location: Some(address.clone()),
+                    },
+                    &format_path,
+                )?,
+                PutMode::Create,
+            ),
+        };
+        let updating = matches!(mode, PutMode::Update(_));
+        let result = store
+            .put_opts(&format_path, payload, PutOptions::from(mode))
+            .await;
+        match result {
+            Ok(_) => return Ok(StateLocationRole::Writer),
+            Err(ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. }) => {
+            }
+            Err(ObjectStoreError::NotFound { .. }) if updating => {}
+            Err(err) => {
+                let action = if updating { "update" } else { "create" };
+                return Err(CheckError::unfinished(format!(
+                    "could not {action} '{format_path}': {err}"
+                )));
+            }
+        }
+    }
+}
+
+async fn check_conditional_writes(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    location: &str,
+) -> Result<(), CheckError> {
     let support = probe_conditional_writes(store, prefix).await;
     if support.update == Enforcement::Ignored {
         return ConditionsIgnoredSnafu {
@@ -152,67 +247,84 @@ pub async fn check_location(
         return Err(CheckError::unfinished(reason));
     }
 
-    if recorded.is_none() {
-        create_format_file(store, &format_path, location).await?;
-    }
     Ok(())
 }
 
-/// The version `format.json` records, or `None` when there is no `format.json`.
-async fn read_format_version(
+async fn read_format_file(
     store: &dyn ObjectStore,
     path: &Path,
-    location: &str,
-) -> Result<Option<u32>, CheckError> {
-    let bytes = match store.get(path).await {
-        Ok(result) => result.bytes().await,
+) -> Result<Option<(Bytes, UpdateVersion)>, CheckError> {
+    let result = match store.get(path).await {
+        Ok(result) => result,
         Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
-        Err(err) => Err(err),
-    }
-    .map_err(|err| CheckError::unfinished(format!("could not read '{path}': {err}")))?;
-    let record: FormatRecord = serde_json::from_slice(&bytes).context(InvalidFormatFileSnafu {
-        location,
-        path: path.clone(),
-    })?;
-    ensure!(
-        record.format_version <= FORMAT_VERSION,
-        NewerFormatSnafu {
-            location,
-            version: record.format_version,
+        Err(err) => {
+            return Err(CheckError::unfinished(format!(
+                "could not read '{path}': {err}"
+            )));
         }
-    );
-    Ok(Some(record.format_version))
+    };
+    let version = UpdateVersion {
+        e_tag: result.meta.e_tag.clone(),
+        version: result.meta.version.clone(),
+    };
+    let bytes = result
+        .bytes()
+        .await
+        .map_err(|err| CheckError::unfinished(format!("could not read '{path}': {err}")))?;
+    Ok(Some((bytes, version)))
 }
 
-async fn create_format_file(
-    store: &dyn ObjectStore,
-    path: &Path,
-    location: &str,
-) -> Result<(), CheckError> {
-    let record = serde_json::to_vec(&FormatRecord {
-        format_version: FORMAT_VERSION,
-    })
-    .map_err(|err| CheckError::unfinished(format!("could not encode '{path}': {err}")))?;
-    match store
-        .put_opts(path, record.into(), PutOptions::from(PutMode::Create))
-        .await
-    {
-        Ok(_) => Ok(()),
-        // Another instance created it first: its version must be one this
-        // instance supports, too.
-        Err(ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. }) => {
-            read_format_version(store, path, location).await.map(|_| ())
-        }
-        Err(err) => Err(CheckError::unfinished(format!(
-            "could not create '{path}': {err}"
-        ))),
-    }
+fn decode_format(bytes: &[u8], path: &Path, location: &str) -> Result<FormatRecord, CheckError> {
+    serde_json::from_slice(bytes)
+        .and_then(|record| {
+            if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+                Ok(record)
+            } else {
+                Err(serde::de::Error::custom("expected a JSON object"))
+            }
+        })
+        .context(InvalidFormatFileSnafu {
+            location,
+            path: path.clone(),
+        })
+}
+
+fn validate_version(version: u32, location: &str) -> Result<(), CheckError> {
+    ensure!(
+        version <= FORMAT_VERSION,
+        NewerFormatSnafu { location, version }
+    );
+    Ok(())
+}
+
+fn encode_format(record: &FormatRecord, path: &Path) -> Result<PutPayload, CheckError> {
+    serde_json::to_vec(record)
+        .map(PutPayload::from)
+        .map_err(|err| CheckError::unfinished(format!("could not encode '{path}': {err}")))
+}
+
+fn add_format_address(bytes: &[u8], address: &str, path: &Path) -> Result<PutPayload, CheckError> {
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte == b'}')
+        .ok_or_else(|| {
+            CheckError::unfinished(format!(
+                "could not update '{path}': the format file is not a JSON object"
+            ))
+        })?;
+    // Preserve unknown fields, including numbers that cannot round-trip through f64.
+    let mut updated = bytes[..end].to_vec();
+    updated.extend_from_slice(br#","location":"#);
+    serde_json::to_writer(&mut updated, address)
+        .map_err(|err| CheckError::unfinished(format!("could not encode '{path}': {err}")))?;
+    updated.extend_from_slice(&bytes[end..]);
+    Ok(updated.into())
 }
 
 #[derive(Debug, Clone)]
 enum Outcome {
     Pending,
-    Passed,
+    Passed(StateLocationRole),
     Refused(Arc<str>),
 }
 
@@ -261,8 +373,8 @@ impl StateLocationCheck {
     }
 
     /// Wraps `feature`'s store in the location so that its writes wait until
-    /// the check has passed, and fail once it has refused the location. Reads
-    /// do not wait.
+    /// the check establishes a writer role. Writes fail for replicas and
+    /// refused locations. Reads do not wait.
     #[must_use]
     pub fn guard(
         self: &Arc<Self>,
@@ -277,8 +389,38 @@ impl StateLocationCheck {
         })
     }
 
-    pub fn pass(&self) {
-        self.outcome.send_replace(Outcome::Passed);
+    pub fn pass(&self, role: StateLocationRole) {
+        self.outcome.send_replace(Outcome::Passed(role));
+    }
+
+    /// The role of a location that has passed its check.
+    #[must_use]
+    pub fn role(&self) -> Option<StateLocationRole> {
+        match &*self.outcome.borrow() {
+            Outcome::Passed(role) => Some(role.clone()),
+            Outcome::Pending | Outcome::Refused(_) => None,
+        }
+    }
+
+    /// Waits for a role or returns the reason the location was refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal message when the location cannot be used.
+    pub async fn wait_for_role(&self) -> Result<StateLocationRole, Arc<str>> {
+        let mut outcome = self.outcome.subscribe();
+        loop {
+            match &*outcome.borrow_and_update() {
+                Outcome::Passed(role) => return Ok(role.clone()),
+                Outcome::Refused(reason) => return Err(Arc::clone(reason)),
+                Outcome::Pending => {}
+            }
+            // The sender is held by self while this future is pending.
+            outcome
+                .changed()
+                .await
+                .map_err(|err| Arc::from(err.to_string()))?;
+        }
     }
 
     /// Refuses the location for `reason`: guarded writes fail with it.
@@ -289,27 +431,42 @@ impl StateLocationCheck {
     /// Waits until the check has finished. Returns why it refused the
     /// location, or `None` when it passed.
     pub async fn finished(&self) -> Option<Arc<str>> {
-        let mut outcome = self.outcome.subscribe();
-        // `self` holds the sender, so the channel stays open while this waits.
-        let finished = outcome
-            .wait_for(|outcome| !matches!(outcome, Outcome::Pending))
-            .await
-            .ok()?;
-        match &*finished {
-            Outcome::Refused(reason) => Some(Arc::clone(reason)),
-            Outcome::Pending | Outcome::Passed => None,
-        }
+        self.wait_for_role().await.err()
     }
 
-    async fn wait_until_passed(&self) -> Result<(), ObjectStoreError> {
-        match self.finished().await {
-            None => Ok(()),
-            Some(reason) => Err(ObjectStoreError::Generic {
+    async fn wait_until_writable(&self) -> Result<(), ObjectStoreError> {
+        match self.wait_for_role().await {
+            Ok(StateLocationRole::Writer) => Ok(()),
+            Ok(StateLocationRole::ReadReplica { recorded_address }) => {
+                Err(ObjectStoreError::Generic {
+                    store: "runtime.state",
+                    source: Box::new(GuardError::ReadReplica {
+                        recorded_address,
+                        configured_address: self.location.clone(),
+                    }),
+                })
+            }
+            Err(reason) => Err(ObjectStoreError::Generic {
                 store: "runtime.state",
                 source: reason.to_string().into(),
             }),
         }
     }
+}
+
+#[derive(Debug, Snafu)]
+enum GuardError {
+    #[snafu(display("{}", replica_write_message(recorded_address, configured_address)))]
+    ReadReplica {
+        recorded_address: Arc<str>,
+        configured_address: String,
+    },
+}
+
+fn replica_write_message(recorded: &str, configured: &str) -> String {
+    format!(
+        "this instance is a read replica of '{recorded}' and does not write to the location '{configured}'"
+    )
 }
 
 /// A store whose writes wait for a [`StateLocationCheck`] to pass.
@@ -334,7 +491,7 @@ impl ObjectStore for GuardedStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult, ObjectStoreError> {
-        self.check.wait_until_passed().await?;
+        self.check.wait_until_writable().await?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -343,7 +500,7 @@ impl ObjectStore for GuardedStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
-        self.check.wait_until_passed().await?;
+        self.check.wait_until_writable().await?;
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -370,7 +527,7 @@ impl ObjectStore for GuardedStore {
         let inner = Arc::clone(&self.inner);
         let check = Arc::clone(&self.check);
         futures::stream::once(async move {
-            match check.wait_until_passed().await {
+            match check.wait_until_writable().await {
                 Ok(()) => inner.delete_stream(locations),
                 Err(err) => futures::stream::iter([Err(err)]).boxed(),
             }
@@ -407,7 +564,7 @@ impl ObjectStore for GuardedStore {
         to: &Path,
         options: CopyOptions,
     ) -> Result<(), ObjectStoreError> {
-        self.check.wait_until_passed().await?;
+        self.check.wait_until_writable().await?;
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -417,7 +574,7 @@ impl ObjectStore for GuardedStore {
         to: &Path,
         options: RenameOptions,
     ) -> Result<(), ObjectStoreError> {
-        self.check.wait_until_passed().await?;
+        self.check.wait_until_writable().await?;
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -427,7 +584,7 @@ mod tests {
     use super::*;
     use futures::TryStreamExt;
     use object_store::memory::InMemory;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     const LOCATION: &str = "s3://my-bucket/spice/";
@@ -447,15 +604,18 @@ mod tests {
             .expect("write format.json");
     }
 
-    async fn read_format(store: &dyn ObjectStore) -> serde_json::Value {
-        let bytes = store
+    async fn format_bytes(store: &dyn ObjectStore) -> Bytes {
+        store
             .get(&format_path())
             .await
             .expect("format.json exists")
             .bytes()
             .await
-            .expect("read format.json");
-        serde_json::from_slice(&bytes).expect("format.json is JSON")
+            .expect("read format.json")
+    }
+
+    async fn read_format(store: &dyn ObjectStore) -> serde_json::Value {
+        serde_json::from_slice(&format_bytes(store).await).expect("format.json is JSON")
     }
 
     async fn listed(store: &dyn ObjectStore) -> Vec<Path> {
@@ -467,13 +627,19 @@ mod tests {
             .expect("list")
     }
 
-    /// Accepts `If-None-Match`/`If-Match` and ignores them, or fails every write
-    /// while `fail_writes` is set.
+    /// Exercises the startup check against memory with controlled store failures
+    /// and concurrent format file writes.
     #[derive(Debug, Default)]
     struct TestStore {
         inner: InMemory,
         ignore_conditions: bool,
         fail_writes: AtomicBool,
+        writes: AtomicUsize,
+        deletes: AtomicUsize,
+        format_reads: AtomicUsize,
+        format_modes: parking_lot::Mutex<Vec<PutMode>>,
+        format_write_barrier: Option<tokio::sync::Barrier>,
+        replace_before_format_write: Option<&'static str>,
     }
 
     impl Display for TestStore {
@@ -516,7 +682,25 @@ mod tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> Result<PutResult, ObjectStoreError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
             self.write_error()?;
+            if *location == format_path() {
+                let attempt = {
+                    let mut modes = self.format_modes.lock();
+                    modes.push(opts.mode.clone());
+                    modes.len()
+                };
+                if attempt == 1
+                    && let Some(body) = self.replace_before_format_write
+                {
+                    put_format(&self.inner, body).await;
+                }
+                if attempt <= 2
+                    && let Some(barrier) = &self.format_write_barrier
+                {
+                    barrier.wait().await;
+                }
+            }
             let opts = if self.ignore_conditions {
                 PutOptions {
                     mode: PutMode::Overwrite,
@@ -533,6 +717,7 @@ mod tests {
             location: &Path,
             opts: PutMultipartOptions,
         ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
+            self.write_error()?;
             self.inner.put_multipart_opts(location, opts).await
         }
 
@@ -541,6 +726,9 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> Result<GetResult, ObjectStoreError> {
+            if *location == format_path() {
+                self.format_reads.fetch_add(1, Ordering::SeqCst);
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -548,7 +736,11 @@ mod tests {
             &self,
             locations: BoxStream<'static, Result<Path, ObjectStoreError>>,
         ) -> BoxStream<'static, Result<Path, ObjectStoreError>> {
-            self.inner.delete_stream(locations)
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            match self.write_error() {
+                Ok(()) => self.inner.delete_stream(locations),
+                Err(err) => futures::stream::iter([Err(err)]).boxed(),
+            }
         }
 
         fn list(
@@ -571,45 +763,203 @@ mod tests {
             to: &Path,
             options: CopyOptions,
         ) -> Result<(), ObjectStoreError> {
+            self.write_error()?;
             self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_check_does_not_write_or_delete() {
+        for fail_writes in [false, true] {
+            let store = TestStore::default();
+            put_format(
+                &store.inner,
+                r#"{"format-version":1,"location":"s3://original/spice"}"#,
+            )
+            .await;
+            store.fail_writes.store(fail_writes, Ordering::SeqCst);
+
+            let result = check_location(&store, &prefix(), LOCATION).await;
+
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                result.expect("the replica passes with read access"),
+                StateLocationRole::ReadReplica {
+                    recorded_address: "s3://original/spice".into(),
+                }
+            );
         }
     }
 
     #[tokio::test]
     async fn creates_format_file_when_missing_and_leaves_only_it() {
         let store = InMemory::new();
-        check_location(&store, &prefix(), LOCATION)
+        assert_eq!(
+            check_location(&store, &prefix(), LOCATION)
+                .await
+                .expect("an empty location passes"),
+            StateLocationRole::Writer,
+        );
+        assert_eq!(
+            format_bytes(&store).await,
+            Bytes::from_static(br#"{"format-version":1,"location":"s3://my-bucket/spice"}"#),
+        );
+        assert_eq!(listed(&store).await, [format_path()]);
+    }
+
+    #[tokio::test]
+    async fn adds_address_to_the_format_file_version_it_read() {
+        let store = TestStore::default();
+        put_format(
+            &store.inner,
+            r#"{"format-version":1,"extra":{"keep":[123456789012345678901234567890,null]}}"#,
+        )
+        .await;
+        let (before, version) = read_format_file(&store.inner, &format_path())
             .await
-            .expect("an empty location passes");
+            .expect("read seeded format file")
+            .expect("seeded format file exists");
 
         assert_eq!(
-            read_format(&store).await,
-            serde_json::json!({ "format-version": FORMAT_VERSION })
+            check_location(&store, &prefix(), LOCATION)
+                .await
+                .expect("version 1 passes"),
+            StateLocationRole::Writer
         );
-        assert_eq!(listed(&store).await, [format_path()]);
+        assert_eq!(*store.format_modes.lock(), [PutMode::Update(version)]);
+        assert_eq!(
+            format_bytes(&store.inner).await,
+            Bytes::from_static(br#"{"format-version":1,"extra":{"keep":[123456789012345678901234567890,null]},"location":"s3://my-bucket/spice"}"#)
+        );
+
+        assert_eq!(
+            serde_json::to_vec(
+                &decode_format(&before, &format_path(), LOCATION).expect("legacy file is readable")
+            )
+            .expect("encode legacy record"),
+            Bytes::from_static(br#"{"format-version":1}"#),
+        );
     }
 
     #[tokio::test]
-    async fn accepts_format_file_at_the_supported_version() {
-        let store = InMemory::new();
-        put_format(&store, r#"{"format-version": 1}"#).await;
-        check_location(&store, &prefix(), LOCATION)
+    async fn format_update_conflict_rereads_and_preserves_the_winners_content() {
+        let store = TestStore {
+            replace_before_format_write: Some(r#"{"format-version":1,"extra":"concurrent write"}"#),
+            ..TestStore::default()
+        };
+        put_format(&store.inner, r#"{"format-version":1,"extra":"original"}"#).await;
+
+        assert_eq!(
+            check_location(&store, &prefix(), LOCATION)
+                .await
+                .expect("retry the update"),
+            StateLocationRole::Writer
+        );
+        assert_eq!(store.format_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            read_format(&store.inner).await,
+            serde_json::json!({"format-version":1,"location":"s3://my-bucket/spice","extra":"concurrent write"})
+        );
+    }
+
+    #[tokio::test]
+    async fn format_write_conflict_uses_the_winners_address() {
+        const WINNER: &str = r#"{"format-version":1,"location":"s3://original/spice","extra":42}"#;
+        for existing in [None, Some(r#"{"format-version":1}"#)] {
+            let store = TestStore {
+                replace_before_format_write: Some(WINNER),
+                ..TestStore::default()
+            };
+            if let Some(existing) = existing {
+                put_format(&store.inner, existing).await;
+            }
+
+            assert_eq!(
+                check_location(&store, &prefix(), LOCATION)
+                    .await
+                    .expect("the winner names a replica"),
+                StateLocationRole::ReadReplica {
+                    recorded_address: "s3://original/spice".into()
+                }
+            );
+            assert_eq!(store.format_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(format_bytes(&store.inner).await, WINNER);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_write_one_format_file() {
+        for existing in [None, Some(r#"{"format-version":1}"#)] {
+            let store = TestStore {
+                format_write_barrier: Some(tokio::sync::Barrier::new(2)),
+                ..TestStore::default()
+            };
+            if let Some(existing) = existing {
+                put_format(&store.inner, existing).await;
+            }
+            let prefix = prefix();
+            let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    check_location(&store, &prefix, LOCATION),
+                    check_location(&store, &prefix, LOCATION),
+                )
+            })
             .await
-            .expect("version 1 passes");
-        assert_eq!(read_format(&store).await["format-version"], 1);
+            .expect("both checks can finish");
+
+            assert_eq!(
+                first.expect("first check passes"),
+                StateLocationRole::Writer
+            );
+            assert_eq!(
+                second.expect("second check passes"),
+                StateLocationRole::Writer
+            );
+            assert_eq!(store.format_reads.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                format_bytes(&store.inner).await,
+                Bytes::from_static(br#"{"format-version":1,"location":"s3://my-bucket/spice"}"#),
+            );
+            assert_eq!(listed(&store).await, [format_path()]);
+        }
     }
 
     #[tokio::test]
-    async fn concurrent_checks_create_one_format_file() {
-        let store = InMemory::new();
-        let prefix = prefix();
-        let (first, second) = tokio::join!(
-            check_location(&store, &prefix, LOCATION),
-            check_location(&store, &prefix, LOCATION),
+    async fn a_matching_canonical_address_still_requires_conditional_writes() {
+        let store = TestStore::default();
+        let body = r#"{"format-version":1,"location":"s3://my-bucket/spice"}"#;
+        put_format(&store.inner, body).await;
+
+        assert_eq!(
+            check_location(&store, &prefix(), "S3://MY-BUCKET/spice/")
+                .await
+                .expect("same location"),
+            StateLocationRole::Writer
         );
-        first.expect("first check passes");
-        second.expect("second check passes");
-        assert_eq!(listed(&store).await, [format_path()]);
+        assert_eq!(format_bytes(&store.inner).await, body);
+        assert!(store.format_modes.lock().is_empty());
+
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let err = check_location(&store, &prefix(), "s3://my-bucket/spice")
+            .await
+            .expect_err("a writer must pass the conditional write probe");
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("Access Denied"), "{err}");
+    }
+
+    #[test]
+    fn older_releases_read_a_format_record_with_an_address() {
+        #[derive(Deserialize)]
+        struct FormatVersion {
+            #[serde(rename = "format-version")]
+            format_version: u32,
+        }
+
+        let record: FormatVersion =
+            serde_json::from_str(r#"{"format-version":1,"location":"s3://my-bucket/spice"}"#)
+                .expect("a version-only reader accepts unfamiliar fields");
+        assert_eq!(record.format_version, 1);
     }
 
     #[tokio::test]
@@ -632,13 +982,16 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_an_invalid_format_file() {
-        let store = InMemory::new();
-        put_format(&store, "not json").await;
-        let err = check_location(&store, &prefix(), LOCATION)
-            .await
-            .expect_err("an unreadable format.json is refused");
-        assert!(matches!(err, CheckError::InvalidFormatFile { .. }));
-        assert!(!err.is_retryable());
+        for body in ["not json", r#"[1,"s3://original/spice"]"#] {
+            let store = TestStore::default();
+            put_format(&store.inner, body).await;
+            let err = check_location(&store, &prefix(), LOCATION)
+                .await
+                .expect_err("an invalid format.json is refused");
+            assert!(matches!(err, CheckError::InvalidFormatFile { .. }));
+            assert!(!err.is_retryable());
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -672,7 +1025,10 @@ mod tests {
         check_location(&store, &prefix(), LOCATION)
             .await
             .expect("the check passes once writes are allowed");
-        assert_eq!(read_format(&store).await["format-version"], FORMAT_VERSION);
+        assert_eq!(
+            read_format(&store).await,
+            serde_json::json!({"format-version":FORMAT_VERSION,"location":"s3://my-bucket/spice"})
+        );
     }
 
     #[tokio::test]
@@ -704,13 +1060,108 @@ mod tests {
             "the write has not reached the store"
         );
 
-        check.pass();
+        check.pass(StateLocationRole::Writer);
         write
             .await
             .expect("join")
             .expect("the write lands once the check passes");
         assert_eq!(check.features(), [StateFeature::Scheduler]);
         assert_eq!(check.guarded_features(), [StateFeature::Scheduler]);
+    }
+
+    #[tokio::test]
+    async fn replica_guard_refuses_each_mutation_and_allows_reads() {
+        let path = Path::from("original");
+        let other = Path::from("would-be-copy");
+        let inner = Arc::new(InMemory::new());
+        inner
+            .put(&path, "data".into())
+            .await
+            .expect("seed original");
+        let check = StateLocationCheck::new("s3://copy/spice");
+        let store = check.guard(
+            StateFeature::Scheduler,
+            Arc::clone(&inner) as Arc<dyn ObjectStore>,
+        );
+
+        assert_eq!(check.role(), None);
+        let recorded_address = Arc::from("s3://original/spice");
+        let expected_role = StateLocationRole::ReadReplica { recorded_address };
+        let mut wait = std::pin::pin!(check.wait_for_role());
+        assert!(futures::poll!(&mut wait).is_pending());
+        check.pass(expected_role.clone());
+        assert_eq!(check.role(), Some(expected_role.clone()));
+        assert_eq!(wait.await, Ok(expected_role));
+        assert_eq!(check.finished().await, None);
+
+        let errors = [
+            store.put(&path, "changed".into()).await.expect_err("put"),
+            store
+                .put_opts(&path, "changed".into(), PutOptions::default())
+                .await
+                .expect_err("put_opts"),
+            store
+                .put_multipart(&other)
+                .await
+                .expect_err("put_multipart"),
+            store
+                .put_multipart_opts(&other, PutMultipartOptions::default())
+                .await
+                .expect_err("put_multipart_opts"),
+            store.copy(&path, &other).await.expect_err("copy"),
+            store
+                .copy_if_not_exists(&path, &other)
+                .await
+                .expect_err("copy_if_not_exists"),
+            store
+                .copy_opts(&path, &other, CopyOptions::default())
+                .await
+                .expect_err("copy_opts"),
+            store.rename(&path, &other).await.expect_err("rename"),
+            store
+                .rename_if_not_exists(&path, &other)
+                .await
+                .expect_err("rename_if_not_exists"),
+            store
+                .rename_opts(&path, &other, RenameOptions::default())
+                .await
+                .expect_err("rename_opts"),
+            store.delete(&path).await.expect_err("delete"),
+            store
+                .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
+                .try_collect::<Vec<_>>()
+                .await
+                .expect_err("delete_stream"),
+        ];
+        for err in errors {
+            let ObjectStoreError::Generic {
+                store: "runtime.state",
+                source,
+            } = err
+            else {
+                panic!("expected runtime.state error, got {err}");
+            };
+            assert!(matches!(
+                source.downcast_ref(),
+                Some(GuardError::ReadReplica { .. })
+            ));
+            assert_eq!(
+                source.to_string(),
+                "this instance is a read replica of 's3://original/spice' and does not write to the location 's3://copy/spice'"
+            );
+        }
+
+        assert_eq!(listed(store.as_ref()).await, std::slice::from_ref(&path));
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .expect("get via guard")
+                .bytes()
+                .await
+                .expect("read seeded bytes"),
+            "data"
+        );
     }
 
     #[tokio::test]
