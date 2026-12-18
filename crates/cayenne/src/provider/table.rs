@@ -3067,6 +3067,10 @@ struct StoredDictionaries {
     columns: HashMap<String, bool>,
 }
 
+/// A listed file's statistics before deletes, and the deletion vector the
+/// listing applied to them, held weakly as an identity.
+type RawFileStatistics = (Arc<Statistics>, std::sync::Weak<PositionDeletionVector>);
+
 /// Unpruned snapshot-directory listing with per-file footer statistics.
 ///
 /// A PK point lookup still has to LIST the snapshot and fetch stats for every
@@ -3111,10 +3115,7 @@ struct CachedSnapshotListing {
     /// statistics before deletes. The next listing takes the statistics before
     /// deletes, and the applied ones as they are for a file whose vector is the
     /// same one.
-    raw_statistics: HashMap<
-        object_store::path::Path,
-        (Arc<Statistics>, std::sync::Weak<PositionDeletionVector>),
-    >,
+    raw_statistics: HashMap<object_store::path::Path, RawFileStatistics>,
 }
 
 impl ScanViewCache {
@@ -59311,10 +59312,7 @@ impl CayenneTableProvider {
         });
         let previous_files: HashMap<
             &object_store::path::Path,
-            (
-                &PartitionedFile,
-                Option<&(Arc<Statistics>, std::sync::Weak<PositionDeletionVector>)>,
-            ),
+            (&PartitionedFile, Option<&RawFileStatistics>),
         > = previous.as_ref().map_or_else(HashMap::new, |cached| {
             cached
                 .files

@@ -174,6 +174,7 @@ async fn delete_ids(provider: &CayenneTableProvider, ids: &[i64]) {
         .expect("execute the delete");
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "ROWS_PER_WRITE is 50")]
 const FULL: usize = ROWS_PER_WRITE as usize;
 
 #[tokio::test]
