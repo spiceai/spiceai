@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The process-wide Cayenne warm tier, a node disk cache of the Cayenne data
+//! The process-wide Cayenne warm tier, local-disk copies of the Cayenne data
 //! in an `s3://` `runtime.state.location`: deciding on it from
 //! `runtime.params` while the runtime is built, and opening it when the first
 //! object-native catalog needs it. Its log lines keep the `runtime::builder`
@@ -96,7 +96,6 @@ fn storage_limit_consulted(
 /// number of bytes, where the size rule would have used it: the warm tier is
 /// sized as if none were declared.
 fn storage_limit_ignored_warning(
-    location: &str,
     unparsable: Option<&str>,
     budget: DiskCacheBudget,
     sizing: SizingInputs,
@@ -105,7 +104,7 @@ fn storage_limit_ignored_warning(
     let value = unparsable?;
     storage_limit_consulted(budget, sizing, mount).then(|| {
         format!(
-            "The Cayenne warm tier for '{location}' ignores `{EPHEMERAL_STORAGE_LIMIT_ENV}`: '{value}' is not a number of bytes, so the warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: {CAYENNE_DOCS}"
+            "The Cayenne warm tier ignores invalid value '{value}' for `{EPHEMERAL_STORAGE_LIMIT_ENV}`; expected a whole number of bytes. See: {CAYENNE_DOCS}"
         )
     })
 }
@@ -293,7 +292,7 @@ impl DiskCacheBasis {
         }
     }
 
-    /// What follows "holds up to <size> at '<dir>', " in the line for a warm
+    /// What follows "uses up to <size> at '<dir>', " in the line for a warm
     /// tier that holds data.
     fn holds_data_tail(self) -> String {
         let mb = CAYENNE_WARM_TIER_MB_PARAM;
@@ -413,10 +412,9 @@ enum DiskCacheDecision {
     /// INFO, logged when the first object-native catalog is created.
     HoldsNothing { message: String, warn: bool },
     /// Open a warm tier sized by `budget` in `dir` for the Cayenne data in
-    /// `location`; `dir` is `runtime.params.cayenne_warm_tier_path` when
+    /// `runtime.state.location`; `dir` is `runtime.params.cayenne_warm_tier_path` when
     /// `dir_configured`.
     Open {
-        location: String,
         dir: std::path::PathBuf,
         dir_configured: bool,
         budget: DiskCacheBudget,
@@ -426,35 +424,48 @@ enum DiskCacheDecision {
     },
 }
 
-/// The warm tier settings the user gave, as the subject of a not-in-use line
-/// ("... is set") and as the fix that undoes them ("remove ..."); `None` when
-/// neither was given.
-fn disk_cache_settings_given(mb: bool, path: bool) -> Option<(String, String)> {
+/// The warm tier settings the user gave, named for a not-in-use line.
+struct DiskCacheSettingsGiven {
+    names: String,
+    both: bool,
+}
+
+impl DiskCacheSettingsGiven {
+    /// "... is set" or "... are set".
+    fn set(&self) -> String {
+        let verb = if self.both { "are" } else { "is" };
+        format!("{} {verb} set", self.names)
+    }
+
+    /// "... applies" or "... apply".
+    fn apply(&self) -> String {
+        let verb = if self.both { "apply" } else { "applies" };
+        format!("{} {verb}", self.names)
+    }
+}
+
+/// The warm tier settings the user gave; `None` when neither was given.
+fn disk_cache_settings_given(mb: bool, path: bool) -> Option<DiskCacheSettingsGiven> {
     let mb_param = CAYENNE_WARM_TIER_MB_PARAM;
     let path_param = CAYENNE_WARM_TIER_PATH_PARAM;
-    match (mb, path) {
-        (false, false) => None,
-        (true, false) => Some((
-            format!("`runtime.params.{mb_param}` is set"),
-            format!("remove `{mb_param}`"),
-        )),
-        (false, true) => Some((
-            format!("`runtime.params.{path_param}` is set"),
-            format!("remove `{path_param}`"),
-        )),
-        (true, true) => Some((
-            format!("`runtime.params.{mb_param}` and `{path_param}` are set"),
-            format!("remove `{mb_param}` and `{path_param}`"),
-        )),
-    }
+    let (names, both) = match (mb, path) {
+        (false, false) => return None,
+        (true, false) => (format!("`runtime.params.{mb_param}`"), false),
+        (false, true) => (format!("`runtime.params.{path_param}`"), false),
+        (true, true) => (
+            format!("`runtime.params.{mb_param}` and `{path_param}`"),
+            true,
+        ),
+    };
+    Some(DiskCacheSettingsGiven { names, both })
 }
 
 /// The warm tier holds copies of the Cayenne data files in an `s3://`
 /// `runtime.state.location`, which is where `cayenne_vnext: enabled` keeps
 /// them outside a cluster; anywhere else it does not apply. It is opened when
 /// the first object-native catalog gives it something to serve, sized by
-/// [`DiskCacheBudget`] (`0` in `runtime.params.cayenne_warm_tier_mb` makes it
-/// hold nothing); `dir` is `runtime.params.cayenne_warm_tier_path` (relative
+/// [`DiskCacheBudget`] (`0` in `runtime.params.cayenne_warm_tier_mb` disables
+/// it); `dir` is `runtime.params.cayenne_warm_tier_path` (relative
 /// to `working_dir`), else `warm` under `data_dir`, the Spice data directory.
 fn disk_cache_decision(
     params: &HashMap<String, String>,
@@ -468,58 +479,63 @@ fn disk_cache_decision(
     let configured_mb = params.get(CAYENNE_WARM_TIER_MB_PARAM);
     let configured_path = params.get(CAYENNE_WARM_TIER_PATH_PARAM);
     // Where the warm tier does not apply it is silent, unless a setting of it
-    // was given: that setting has no effect. A size of `0` alone asks for no
-    // warm tier, which is what happens.
-    let zero_size_alone = configured_path.is_none()
-        && configured_mb.is_some_and(|raw| raw.trim().parse::<u64>() == Ok(0));
-    let not_applicable = |message: &dyn Fn(&str, &str) -> String| match disk_cache_settings_given(
-        configured_mb.is_some() && !zero_size_alone,
-        configured_path.is_some(),
-    ) {
-        None => DiskCacheDecision::NotApplicable,
-        Some((subject, remove)) => DiskCacheDecision::NotApplicableWarning(format!(
-            "The Cayenne warm tier is not in use: {} See: {CAYENNE_DOCS}",
-            message(&subject, &remove)
-        )),
+    // was given: that setting has no effect. A size of `0` asks for no warm
+    // tier, which is what happens, so it is silent even with the path set.
+    let zero_size = configured_mb.is_some_and(|raw| raw.trim().parse::<u64>() == Ok(0));
+    let not_applicable = |message: &dyn Fn(&DiskCacheSettingsGiven) -> String| {
+        if zero_size {
+            return DiskCacheDecision::NotApplicable;
+        }
+        match disk_cache_settings_given(configured_mb.is_some(), configured_path.is_some()) {
+            None => DiskCacheDecision::NotApplicable,
+            Some(given) => DiskCacheDecision::NotApplicableWarning(format!(
+                "The Cayenne warm tier is disabled: {} See: {CAYENNE_DOCS}",
+                message(&given)
+            )),
+        }
     };
     // An invalid value is reported by the accelerator, which refuses it.
     if !matches!(cayenne::vnext_enabled(params), Ok(true)) {
-        return not_applicable(&|subject, remove| {
+        return not_applicable(&|given| {
             format!(
-                "{subject}, but the warm tier holds only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled`, so every read of Cayenne data goes to its local files. Enable `{CAYENNE_VNEXT_PARAM}`, or {remove}."
+                "{}, but the warm tier needs `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled`.",
+                given.set()
             )
         });
     }
     if cluster_role.is_some() {
-        return not_applicable(&|subject, remove| {
+        return not_applicable(&|given| {
             format!(
-                "{subject}, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the warm tier to hold. {}.",
-                capitalized(remove)
+                "{}, but the warm tier does not apply to a cluster scheduler or executor.",
+                given.set()
             )
         });
     }
-    let Some(location) = state.map(|state| state.location.clone()) else {
-        return not_applicable(&|subject, remove| {
+    // An unset location means Cayenne's local default, which is not S3.
+    let s3 = state.is_some_and(|state| {
+        url::Url::parse(&state.location).is_ok_and(|url| url.scheme() == "s3")
+    });
+    if !s3 {
+        return not_applicable(&|given| {
             format!(
-                "{subject}, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the warm tier to hold. Set `runtime.state.location` to an `s3://` location, or {remove}."
+                "{} only when `runtime.state.location` is an `s3://` location.",
+                given.apply()
             )
         });
-    };
-    let scheme = url::Url::parse(&location)
-        .map(|url| url.scheme().to_string())
-        .unwrap_or_default();
-    if scheme != "s3" {
-        return not_applicable(&|subject, remove| {
-            format!(
-                "{subject}, but `runtime.state.location` '{location}' is not an `s3://` location, and the warm tier holds only data in S3. Move `runtime.state.location` to S3, or {remove}."
-            )
-        });
+    }
+    // A size of `0` disables the warm tier whatever the path, even an empty
+    // one: an INFO, never a WARN.
+    if zero_size {
+        return DiskCacheDecision::HoldsNothing {
+            message: disk_cache_zero_size_message(),
+            warn: false,
+        };
     }
     let configured_dir = match configured_path {
         None => None,
         Some(raw) if raw.trim().is_empty() => {
             return DiskCacheDecision::HoldsNothing {
-                message: disk_cache_empty_path_message(&location),
+                message: disk_cache_empty_path_message(),
                 warn: true,
             };
         }
@@ -530,23 +546,11 @@ fn disk_cache_decision(
         None if dir_configured => DiskCacheBudget::MostOfVolume,
         None => DiskCacheBudget::HalfOfVolume,
         Some(raw) => match raw.trim().parse::<u64>() {
-            // The path cannot be honoured: a WARN.
-            Ok(0) if dir_configured => {
-                return DiskCacheDecision::HoldsNothing {
-                    message: disk_cache_path_with_zero_message(&location),
-                    warn: true,
-                };
-            }
-            Ok(0) => {
-                return DiskCacheDecision::HoldsNothing {
-                    message: disk_cache_zero_size_message(&location),
-                    warn: false,
-                };
-            }
+            // Never `0` here: a size of `0` returned above.
             Ok(mb) => DiskCacheBudget::Configured(mb.saturating_mul(MIB)),
             Err(_) => {
                 return DiskCacheDecision::HoldsNothing {
-                    message: disk_cache_invalid_size_message(&location, raw),
+                    message: disk_cache_invalid_size_message(raw),
                     warn: true,
                 };
             }
@@ -554,7 +558,6 @@ fn disk_cache_decision(
     };
     let dir = configured_dir.unwrap_or_else(|| data_dir.join("warm"));
     DiskCacheDecision::Open {
-        location,
         dir,
         dir_configured,
         budget,
@@ -563,15 +566,6 @@ fn disk_cache_decision(
             .get(CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM)
             .cloned(),
     }
-}
-
-/// `text` with its first letter in upper case, to start a sentence.
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
 }
 
 /// Creates the configured warm directory and its parents if missing.
@@ -633,72 +627,60 @@ fn probe_disk_cache_volume(
 }
 
 /// The WARN line for an empty `runtime.params.cayenne_warm_tier_path`.
-fn disk_cache_empty_path_message(location: &str) -> String {
+fn disk_cache_empty_path_message() -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` is empty, so every read of Cayenne data that misses memory goes to the object store. Set it to a directory on a local disk, or remove it to use the data directory. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` is empty. Set it to a directory on a local disk, or remove it to use the data directory. See: {CAYENNE_DOCS}"
     )
 }
 
-/// The WARN line for `runtime.params.cayenne_warm_tier_path` set while
-/// `runtime.params.cayenne_warm_tier_mb` is `0`.
-fn disk_cache_path_with_zero_message(location: &str) -> String {
+/// The INFO line for `runtime.params.cayenne_warm_tier_mb` set to `0`, with
+/// or without `runtime.params.cayenne_warm_tier_path`.
+fn disk_cache_zero_size_message() -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` is set, but `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0, so every read of Cayenne data that misses memory goes to the object store. Set `{CAYENNE_WARM_TIER_MB_PARAM}` above 0 to use the warm tier, or remove `{CAYENNE_WARM_TIER_PATH_PARAM}`. See: {CAYENNE_DOCS}"
-    )
-}
-
-/// The INFO line for `runtime.params.cayenne_warm_tier_mb` set to `0`.
-fn disk_cache_zero_size_message(location: &str) -> String {
-    format!(
-        "The Cayenne warm tier for '{location}' holds nothing: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0, so every read of Cayenne data that misses memory goes to the object store. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is 0. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN line for a `runtime.params.cayenne_warm_tier_mb` that is not a
 /// number of MiB.
-fn disk_cache_invalid_size_message(location: &str, value: &str) -> String {
+fn disk_cache_invalid_size_message(value: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` is '{value}', not a number of MiB, so every read of Cayenne data that misses memory goes to the object store. Set it to the most MiB the warm tier may use, or remove it for an automatic size. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: invalid value '{value}' for `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}`; expected a whole number of MiB. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN line for a `runtime.params.cayenne_warm_tier_path` that could not
 /// be created or is not a directory.
 fn disk_cache_unusable_path_message(
-    location: &str,
     dir: &std::path::Path,
     cause: &dyn std::fmt::Display,
 ) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` '{}' could not be created or is not a directory, so every read of Cayenne data that misses memory goes to the object store. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: {cause}. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier is disabled: `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` '{}' could not be created or is not a directory. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: {cause}. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
 
 /// The INFO line for a platform the warm tier does not support, with no warm
 /// tier setting given.
-fn disk_cache_unsupported_platform_message(location: &str) -> String {
+fn disk_cache_unsupported_platform_message() -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: it is not supported on this platform, so every read of Cayenne data that misses memory goes to the object store. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: it is not supported on this platform. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN line for a warm directory another warm tier holds.
-fn disk_cache_locked_message(location: &str, dir: &std::path::Path) -> String {
+fn disk_cache_locked_message(dir: &std::path::Path) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: another warm tier, in this or another process, uses '{}', so every read of Cayenne data that misses memory goes to the object store. Give each Spice process its own data directory, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}`. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier is disabled: '{}' is already in use by another Spice instance. Give each Spice process its own data directory, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}`. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
 
 /// The WARN line for a warm tier that failed to open.
-fn disk_cache_open_failed_message(
-    location: &str,
-    dir: &std::path::Path,
-    cause: &dyn std::fmt::Display,
-) -> String {
+fn disk_cache_open_failed_message(dir: &std::path::Path, cause: &dyn std::fmt::Display) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: failed to open it at '{}', so every read of Cayenne data that misses memory goes to the object store. Cause: {cause}. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier is disabled: failed to open it at '{}'. Cause: {cause}. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
@@ -720,14 +702,13 @@ fn disk_cache_failed_folder(
 /// open; they are kept, so the next start tries again. `dir` is the tier's
 /// root and `files` the folder (see `disk_cache_failed_folder`) to delete.
 fn disk_cache_files_failed_message(
-    location: &str,
     dir: &std::path::Path,
     files: &std::path::Path,
     cause: &dyn std::fmt::Display,
 ) -> String {
     let (dir, files) = (dir.display(), files.display());
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{files}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{files}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled for this run: failed to open its files at '{files}'. Check the disk that holds '{dir}', or delete '{files}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -753,7 +734,6 @@ fn format_bytes(bytes: u64) -> String {
 /// The INFO line for a warm tier opened in `dir` with `capacity` bytes of
 /// `budget_bytes`, on a volume with `space` and keeping `reserve` bytes free.
 fn disk_cache_opened_message(
-    location: &str,
     dir: &std::path::Path,
     budget_bytes: u64,
     budget: DiskCacheBasis,
@@ -765,19 +745,19 @@ fn disk_cache_opened_message(
     let basis = budget.describe();
     match (space, reserve) {
         (Some(space), Some(reserve)) if capacity == 0 => format!(
-            "The Cayenne warm tier for '{location}' holds nothing: '{dir}' has {} free, below the {} the warm tier leaves free on its volume, so every read of Cayenne data that misses memory goes to the object store until space frees up. Free space on that volume, or point `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` at a disk with room. See: {CAYENNE_DOCS}",
+            "The Cayenne warm tier is disabled until space frees up: '{dir}' has {} free, below the {} it leaves free on its volume. Free space on that volume, or point `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` at a disk with room. See: {CAYENNE_DOCS}",
             format_bytes(space.available),
             format_bytes(reserve),
         ),
         (Some(space), Some(reserve)) if capacity < budget_bytes => format!(
-            "The Cayenne warm tier for '{location}' holds up to {} at '{dir}', below its {} size ({basis}), as it leaves {} free on its volume ({} free now). See: {CAYENNE_DOCS}",
+            "The Cayenne warm tier uses up to {} at '{dir}', below its {} size ({basis}), as it leaves {} free on its volume ({} free now). See: {CAYENNE_DOCS}",
             format_bytes(capacity),
             format_bytes(budget_bytes),
             format_bytes(reserve),
             format_bytes(space.available),
         ),
         _ => format!(
-            "The Cayenne warm tier for '{location}' holds up to {} at '{dir}', {} See: {CAYENNE_DOCS}",
+            "The Cayenne warm tier uses up to {} at '{dir}', {} See: {CAYENNE_DOCS}",
             format_bytes(capacity),
             budget.holds_data_tail(),
         ),
@@ -809,10 +789,8 @@ fn disk_cache_reopen_message(
     }
 }
 
-/// The line for a warm tier in `dir` that holds nothing because of its
-/// volume.
+/// The line for a warm tier in `dir` that is disabled because of its volume.
 fn disk_cache_volume_refused_message(
-    location: &str,
     dir: &std::path::Path,
     refusal: &data_accelerator_api::storage::DiskCacheVolumeRefusal,
 ) -> String {
@@ -829,17 +807,17 @@ fn disk_cache_volume_refused_message(
         ),
     };
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: '{dir}' is {volume}, and {why}, so every read of Cayenne data that misses memory goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` to one. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: '{dir}' is {volume}, and {why}. Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_WARM_TIER_PATH_PARAM}` to one. See: {CAYENNE_DOCS}"
     )
 }
 
-/// The INFO line for the default warm tier, which holds nothing in a
+/// The INFO line for the default warm tier, which is disabled in a
 /// container whose `dir` is `volume`, on the node's disk (the container's
 /// root filesystem or an `emptyDir`), with no storage limit declared.
-fn disk_cache_node_disk_message(location: &str, dir: &std::path::Path, volume: &str) -> String {
+fn disk_cache_node_disk_message(dir: &std::path::Path, volume: &str) -> String {
     let dir = dir.display();
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing: '{dir}' is {volume}, whose free space is the node's disk, and no storage limit is declared for this pod, so every read of Cayenne data that misses memory goes to the object store. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '{dir}', or set `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` to the most MiB the warm tier may use here. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled: '{dir}' is {volume}, which uses the node's disk, and the pod declares no storage limit. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '{dir}', or set `runtime.params.{CAYENNE_WARM_TIER_MB_PARAM}` to the most MiB the warm tier may use here. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -848,18 +826,14 @@ fn disk_cache_node_disk_message(location: &str, dir: &std::path::Path, volume: &
 /// open. A volume whose type is unknown may be tmpfs or remote, so the warm
 /// tier then holds nothing.
 fn disk_cache_volume_verdict(
-    location: &str,
     dir: &std::path::Path,
     explicit: bool,
     probe: Result<Option<data_accelerator_api::storage::DiskCacheVolumeRefusal>, String>,
 ) -> Option<(bool, String)> {
     match probe {
         Ok(None) => None,
-        Ok(Some(refusal)) => Some((
-            explicit,
-            disk_cache_volume_refused_message(location, dir, &refusal),
-        )),
-        Err(cause) => Some((true, disk_cache_open_failed_message(location, dir, &cause))),
+        Ok(Some(refusal)) => Some((explicit, disk_cache_volume_refused_message(dir, &refusal))),
+        Err(cause) => Some((true, disk_cache_open_failed_message(dir, &cause))),
     }
 }
 
@@ -867,18 +841,17 @@ fn disk_cache_volume_verdict(
 /// budget in bytes and its basis to open it with, or the line to log when it
 /// holds nothing and whether that line is a warning.
 fn disk_cache_open_budget(
-    location: &str,
     dir: &std::path::Path,
     explicit: bool,
     budget: DiskCacheBudget,
     sizing: SizingInputs,
     checked: DiskCacheVolumeChecked,
 ) -> Result<(u64, DiskCacheBasis), (bool, String)> {
-    if let Some(nothing) = disk_cache_volume_verdict(location, dir, explicit, checked.refusal) {
+    if let Some(nothing) = disk_cache_volume_verdict(dir, explicit, checked.refusal) {
         return Err(nothing);
     }
     let budget = budget_for_mount(budget, sizing, checked.mount.as_ref())
-        .map_err(|volume| (false, disk_cache_node_disk_message(location, dir, &volume)))?;
+        .map_err(|volume| (false, disk_cache_node_disk_message(dir, &volume)))?;
     Ok(disk_cache_budget_bytes(budget, checked.total, sizing))
 }
 
@@ -908,7 +881,6 @@ fn register_disk_cache_decision(
             warn: false,
         } => cayenne::disk_cache::register_deferred_info(message),
         DiskCacheDecision::Open {
-            location,
             dir,
             dir_configured,
             budget,
@@ -916,7 +888,6 @@ fn register_disk_cache_decision(
             file_size_mb,
         } => cayenne::disk_cache::register_opener(move || {
             open_disk_cache(
-                location,
                 dir,
                 dir_configured,
                 budget,
@@ -955,11 +926,7 @@ fn node_cache_config(
 /// tier of `budget_bytes`: `Ok(None)` when unset (the automatic size), and
 /// `Err` with the WARN line when it is not a whole number of MiB from 2 to an
 /// eighth of the budget.
-fn blocks_file_bytes(
-    location: &str,
-    raw: Option<&str>,
-    budget_bytes: u64,
-) -> Result<Option<u64>, String> {
+fn blocks_file_bytes(raw: Option<&str>, budget_bytes: u64) -> Result<Option<u64>, String> {
     const MIB: u64 = 1 << 20;
     let Some(raw) = raw else {
         return Ok(None);
@@ -967,30 +934,16 @@ fn blocks_file_bytes(
     let max = budget_bytes / MIB / 8;
     match raw.trim().parse::<u64>() {
         Ok(mb) if (2..=max).contains(&mb) => Ok(Some(mb * MIB)),
-        _ => Err(blocks_file_size_ignored_message(
-            location,
-            raw,
-            max,
-            object_store_cache::default_file_bytes(budget_bytes),
-        )),
+        _ => Err(blocks_file_size_ignored_message(raw, max)),
     }
 }
 
 /// The WARN line for a `runtime.params.cayenne_warm_tier_blocks_file_size_mb`
-/// outside `2..=max` MiB or not a whole number; `auto_bytes` is the size the
-/// warm tier uses instead.
-fn blocks_file_size_ignored_message(
-    location: &str,
-    value: &str,
-    max: u64,
-    auto_bytes: u64,
-) -> String {
-    const MIB: u64 = 1 << 20;
-    let tenths = auto_bytes.saturating_mul(10) / MIB;
-    let auto = format!("{}.{}", tenths / 10, tenths % 10);
-    let auto = auto.strip_suffix(".0").unwrap_or(&auto);
+/// outside `2..=max` MiB or not a whole number; the warm tier then uses the
+/// automatic size.
+fn blocks_file_size_ignored_message(value: &str, max: u64) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' ignores `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`: '{value}' is not a whole number of MiB from 2 to {max} (an eighth of `{CAYENNE_WARM_TIER_MB_PARAM}`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier ignores invalid value '{value}' for `runtime.params.{CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM}`; expected a whole number of MiB from 2 to {max}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -998,7 +951,6 @@ fn blocks_file_size_ignored_message(
 /// cannot be opened. Never fails catalog creation: without the warm tier,
 /// reads go to the object store.
 async fn open_disk_cache(
-    location: String,
     dir: std::path::PathBuf,
     dir_configured: bool,
     budget: DiskCacheBudget,
@@ -1024,7 +976,7 @@ async fn open_disk_cache(
         Ok(DiskCacheVolumeProbe::Unusable(error)) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
-                disk_cache_unusable_path_message(&location, &dir, &error)
+                disk_cache_unusable_path_message(&dir, &error)
             );
             return;
         }
@@ -1039,7 +991,6 @@ async fn open_disk_cache(
     };
     if matches!(checked.refusal, Ok(None))
         && let Some(warning) = storage_limit_ignored_warning(
-            &location,
             unparsable_storage_limit.as_deref(),
             budget,
             sizing,
@@ -1049,7 +1000,7 @@ async fn open_disk_cache(
         tracing::warn!(target: "runtime::builder", "{warning}");
     }
     let (budget_bytes, basis) =
-        match disk_cache_open_budget(&location, &dir, explicit, budget, sizing, checked) {
+        match disk_cache_open_budget(&dir, explicit, budget, sizing, checked) {
             Ok(opened) => opened,
             Err((warn, message)) => {
                 if warn {
@@ -1060,8 +1011,8 @@ async fn open_disk_cache(
                 return;
             }
         };
-    let file_bytes = blocks_file_bytes(&location, file_size_mb.as_deref(), budget_bytes)
-        .unwrap_or_else(|warning| {
+    let file_bytes =
+        blocks_file_bytes(file_size_mb.as_deref(), budget_bytes).unwrap_or_else(|warning| {
             tracing::warn!(target: "runtime::builder", "{warning}");
             None
         });
@@ -1076,18 +1027,17 @@ async fn open_disk_cache(
     let cache = match object_store_cache::NodeCache::open(config).await {
         Ok(cache) => cache,
         Err(object_store_cache::Error::Locked { .. }) => {
-            tracing::warn!(target: "runtime::builder", "{}", disk_cache_locked_message(&location, &dir));
+            tracing::warn!(target: "runtime::builder", "{}", disk_cache_locked_message(&dir));
             return;
         }
         Err(object_store_cache::Error::UnsupportedPlatform) if !explicit => {
-            tracing::info!(target: "runtime::builder", "{}", disk_cache_unsupported_platform_message(&location));
+            tracing::info!(target: "runtime::builder", "{}", disk_cache_unsupported_platform_message());
             return;
         }
         Err(error @ object_store_cache::Error::Io { .. }) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
                 disk_cache_files_failed_message(
-                    &location,
                     &dir,
                     &disk_cache_failed_folder(&dir, &error),
                     &error
@@ -1098,7 +1048,7 @@ async fn open_disk_cache(
         Err(error) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
-                disk_cache_open_failed_message(&location, &dir, &error)
+                disk_cache_open_failed_message(&dir, &error)
             );
             return;
         }
@@ -1111,16 +1061,9 @@ async fn open_disk_cache(
     let reserve =
         space.map(|space| object_store_cache::volume_floor_bytes(space.total, uncapped_reserve));
     let capacity = stats.capacity_bytes;
-    if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone(), location.clone()) {
-        let message = disk_cache_opened_message(
-            &location,
-            &dir,
-            budget_bytes,
-            basis,
-            capacity,
-            space,
-            reserve,
-        );
+    if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone()) {
+        let message =
+            disk_cache_opened_message(&dir, budget_bytes, basis, capacity, space, reserve);
         // A setting the user gave that leaves no room is a problem to fix;
         // the default with no room is reported for information.
         if capacity == 0 && explicit {
@@ -1267,32 +1210,31 @@ mod test {
 
     /// The slab file size in MiB must be a whole number from 2 to an eighth of
     /// the budget; unset keeps the automatic size, and anything else is
-    /// reported with the automatic size named.
+    /// reported with the range expected.
     #[test]
     fn the_blocks_file_size_is_a_whole_number_of_mib_up_to_an_eighth_of_the_budget() {
-        let loc = "s3://bucket/state/";
-        let ok = |raw: Option<&str>, budget_mib: u64| blocks_file_bytes(loc, raw, budget_mib * MIB);
+        let ok = |raw: Option<&str>, budget_mib: u64| blocks_file_bytes(raw, budget_mib * MIB);
         assert_eq!(ok(None, 1024), Ok(None));
         assert_eq!(ok(Some("2"), 1024), Ok(Some(2 * MIB)));
         assert_eq!(ok(Some(" 8 "), 1024), Ok(Some(8 * MIB)));
         assert_eq!(ok(Some("128"), 1024), Ok(Some(128 * MIB)));
         assert_eq!(ok(Some("16"), 128), Ok(Some(16 * MIB)));
         assert_eq!(ok(Some("2"), 16), Ok(Some(2 * MIB)));
-        for (raw, budget_mib, max, auto) in [
-            ("abc", 1024, 128, "16"),
-            ("0", 1024, 128, "16"),
-            ("1", 1024, 128, "16"),
-            ("129", 1024, 128, "16"),
-            ("2.5", 1024, 128, "16"),
-            ("", 1024, 128, "16"),
-            ("2", 15, 1, "1.8"),
-            ("2", 8, 1, "1"),
+        for (raw, budget_mib, max) in [
+            ("abc", 1024, 128),
+            ("0", 1024, 128),
+            ("1", 1024, 128),
+            ("129", 1024, 128),
+            ("2.5", 1024, 128),
+            ("", 1024, 128),
+            ("2", 15, 1),
+            ("2", 8, 1),
         ] {
             let message = ok(Some(raw), budget_mib).expect_err(raw);
             assert_eq!(
                 message,
                 format!(
-                    "The Cayenne warm tier for 's3://bucket/state/' ignores `runtime.params.cayenne_warm_tier_blocks_file_size_mb`: '{raw}' is not a whole number of MiB from 2 to {max} (an eighth of `cayenne_warm_tier_mb`), so it uses {auto} MiB files. Set a value in that range, or remove it for the automatic size.{SEE}"
+                    "The Cayenne warm tier ignores invalid value '{raw}' for `runtime.params.cayenne_warm_tier_blocks_file_size_mb`; expected a whole number of MiB from 2 to {max}.{SEE}"
                 ),
                 "{raw} in {budget_mib} MiB"
             );
@@ -1333,11 +1275,10 @@ mod test {
     /// own and an unknown mount do not read it.
     #[test]
     fn an_unparsable_storage_limit_warns_only_where_it_would_size_the_warm_tier() {
-        let location = "s3://bucket/state/";
         let warn = |budget, container, mount: Option<&DiskCacheMount>| {
-            storage_limit_ignored_warning(location, Some("20Gi"), budget, sizing(container), mount)
+            storage_limit_ignored_warning(Some("20Gi"), budget, sizing(container), mount)
         };
-        let expected = "The Cayenne warm tier for 's3://bucket/state/' ignores `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`: '20Gi' is not a number of bytes, so the warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        let expected = "The Cayenne warm tier ignores invalid value '20Gi' for `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`; expected a whole number of bytes. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
         let overlay = overlay_root();
         let ext4 = DiskCacheMount::Root {
             fstype: "ext4".to_string(),
@@ -1379,7 +1320,6 @@ mod test {
         );
         assert_eq!(
             storage_limit_ignored_warning(
-                location,
                 None,
                 DiskCacheBudget::HalfOfVolume,
                 sizing(RUNTIME),
@@ -1395,8 +1335,8 @@ mod test {
     #[test]
     fn unsupported_platform_line_says_the_warm_tier_holds_nothing() {
         assert_eq!(
-            disk_cache_unsupported_platform_message("s3://bucket/state/"),
-            "The Cayenne warm tier for 's3://bucket/state/' holds nothing: it is not supported on this platform, so every read of Cayenne data that misses memory goes to the object store. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            disk_cache_unsupported_platform_message(),
+            "The Cayenne warm tier is disabled: it is not supported on this platform. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -1450,7 +1390,6 @@ mod test {
         sizing: SizingInputs,
     ) -> DiskCacheDecision {
         DiskCacheDecision::Open {
-            location: "s3://bucket/state/".to_string(),
             dir: PathBuf::from(dir),
             dir_configured,
             budget,
@@ -1941,14 +1880,13 @@ mod test {
     #[test]
     fn open_budget_follows_the_volume_checks_and_the_mount() {
         let dir = Path::new("/scratch/warm");
-        let location = "s3://bucket/state/";
         let checked = |mount: Option<DiskCacheMount>| DiskCacheVolumeChecked {
             refusal: Ok(None),
             mount,
             total: Some(TIB),
         };
         let open = |budget, sizing, mount| {
-            disk_cache_open_budget(location, dir, false, budget, sizing, checked(mount))
+            disk_cache_open_budget(dir, false, budget, sizing, checked(mount))
         };
         let empty_dir = Some(DiskCacheMount::EmptyDir);
         assert_eq!(
@@ -1959,7 +1897,7 @@ mod test {
             ),
             Err((
                 false,
-                disk_cache_node_disk_message(location, dir, "on a Kubernetes emptyDir volume")
+                disk_cache_node_disk_message(dir, "on a Kubernetes emptyDir volume")
             ))
         );
         assert_eq!(
@@ -2017,7 +1955,6 @@ mod test {
         ] {
             assert_eq!(
                 disk_cache_open_budget(
-                    location,
                     dir,
                     explicit,
                     budget,
@@ -2028,10 +1965,7 @@ mod test {
                         total: None,
                     },
                 ),
-                Err((
-                    explicit,
-                    disk_cache_volume_refused_message(location, dir, &tmpfs)
-                )),
+                Err((explicit, disk_cache_volume_refused_message(dir, &tmpfs))),
                 "{budget:?}"
             );
         }
@@ -2041,12 +1975,11 @@ mod test {
     fn node_disk_line_says_why_and_how_to_fix_it() {
         assert_eq!(
             disk_cache_node_disk_message(
-                "s3://bucket/state/",
                 Path::new("/app/.spice/data/warm"),
                 "on the container's root filesystem (overlay)"
             ),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: '/app/.spice/data/warm' is on the container's root filesystem (overlay), whose free space is the node's disk, and no storage limit is declared for this pod, so every read of Cayenne data that misses memory goes to the object store. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '/app/.spice/data/warm', or set `runtime.params.cayenne_warm_tier_mb` to the most MiB the warm tier may use here.{SEE}"
+                "The Cayenne warm tier is disabled: '/app/.spice/data/warm' is on the container's root filesystem (overlay), which uses the node's disk, and the pod declares no storage limit. Set an ephemeral-storage limit on the pod (the Helm chart passes it to Spice), mount a volume at '/app/.spice/data/warm', or set `runtime.params.cayenne_warm_tier_mb` to the most MiB the warm tier may use here.{SEE}"
             )
         );
     }
@@ -2109,63 +2042,31 @@ mod test {
         }
     }
 
-    /// Where the warm tier does not apply, a size of `0` alone asks for what
-    /// happens anyway and is silent; with the path also set, the path has no
-    /// effect and gets the WARN.
+    /// Where the warm tier does not apply, a size of `0` asks for what
+    /// happens anyway and is silent, with or without the path.
     #[test]
-    fn size_zero_alone_is_silent_where_the_warm_tier_does_not_apply() {
+    fn size_zero_is_silent_where_the_warm_tier_does_not_apply() {
         type Case<'a> = (
             &'a str,
             bool,
             Option<&'a RuntimeState>,
             Option<&'a ClusterRole>,
-            String,
         );
         let s3 = state("s3://bucket/state/");
         let file = state("file:///srv/state/");
-        let both =
-            "`runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` are set, but";
-        let remove = "remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`.";
         let cases: [Case; 4] = [
-            (
-                "cayenne_vnext not enabled",
-                false,
-                Some(&s3),
-                None,
-                format!(
-                    "{both} the warm tier holds only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files. Enable `cayenne_vnext`, or {remove}"
-                ),
-            ),
+            ("cayenne_vnext not enabled", false, Some(&s3), None),
             (
                 "cluster role",
                 true,
                 Some(&s3),
                 Some(&ClusterRole::Executor),
-                format!(
-                    "{both} a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the warm tier to hold. Remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`."
-                ),
             ),
-            (
-                "no location",
-                true,
-                None,
-                None,
-                format!(
-                    "{both} `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the warm tier to hold. Set `runtime.state.location` to an `s3://` location, or {remove}"
-                ),
-            ),
-            (
-                "location not s3://",
-                true,
-                Some(&file),
-                None,
-                format!(
-                    "{both} `runtime.state.location` 'file:///srv/state/' is not an `s3://` location, and the warm tier holds only data in S3. Move `runtime.state.location` to S3, or {remove}"
-                ),
-            ),
+            ("no location", true, None, None),
+            ("location not s3://", true, Some(&file), None),
         ];
         let path = (CAYENNE_WARM_TIER_PATH_PARAM, "/mnt/nvme/spice");
-        for (reason, vnext, state, role, warning) in cases {
+        for (reason, vnext, state, role) in cases {
             for zero in ["0", " 0 "] {
                 let mut entries = vec![(CAYENNE_WARM_TIER_MB_PARAM, zero)];
                 if vnext {
@@ -2178,8 +2079,8 @@ mod test {
                 );
                 entries.push(path);
                 assert_eq!(
-                    not_in_use(decide(&entries, state, role)),
-                    format!("The Cayenne warm tier is not in use: {warning}{SEE}"),
+                    decide(&entries, state, role),
+                    DiskCacheDecision::NotApplicable,
                     "{reason}, size {zero:?} and the path"
                 );
             }
@@ -2206,45 +2107,33 @@ mod test {
         }
     }
 
-    /// A size of `0` makes a warm tier that holds nothing: an INFO line,
-    /// logged when the first object-native catalog is created. With the path
-    /// set as well, the path cannot be honoured: a WARN.
+    /// A size of `0` makes a warm tier that is disabled: an INFO line,
+    /// logged when the first object-native catalog is created, with or
+    /// without the path, even an empty one.
     #[test]
     fn size_zero_holds_nothing() {
         let s3 = state("s3://bucket/state/");
-        for zero in ["0", " 0 "] {
-            assert_eq!(
-                holds_nothing(decide(
-                    &[VNEXT, (CAYENNE_WARM_TIER_MB_PARAM, zero)],
-                    Some(&s3),
-                    None
-                )),
-                (
-                    format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' holds nothing: `runtime.params.cayenne_warm_tier_mb` is 0, so every read of Cayenne data that misses memory goes to the object store.{SEE}"
-                    ),
-                    false
-                ),
-                "{zero:?}"
-            );
-        }
-        assert_eq!(
-            holds_nothing(decide(
-                &[
-                    VNEXT,
-                    (CAYENNE_WARM_TIER_MB_PARAM, "0"),
-                    (CAYENNE_WARM_TIER_PATH_PARAM, "/mnt/nvme/spice")
-                ],
-                Some(&s3),
-                None
-            )),
-            (
-                format!(
-                    "The Cayenne warm tier for 's3://bucket/state/' holds nothing: `runtime.params.cayenne_warm_tier_path` is set, but `runtime.params.cayenne_warm_tier_mb` is 0, so every read of Cayenne data that misses memory goes to the object store. Set `cayenne_warm_tier_mb` above 0 to use the warm tier, or remove `cayenne_warm_tier_path`.{SEE}"
-                ),
-                true
-            )
+        let info = (
+            format!(
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_mb` is 0.{SEE}"
+            ),
+            false,
         );
+        // With a path, empty or not, the decision is still the INFO, never
+        // `Open`, so the path's directory is not created.
+        for path in [None, Some("/mnt/nvme/spice"), Some(""), Some("  ")] {
+            for zero in ["0", " 0 ", "0 "] {
+                let mut entries = vec![VNEXT, (CAYENNE_WARM_TIER_MB_PARAM, zero)];
+                if let Some(path) = path {
+                    entries.push((CAYENNE_WARM_TIER_PATH_PARAM, path));
+                }
+                assert_eq!(
+                    holds_nothing(decide(&entries, Some(&s3), None)),
+                    info,
+                    "size {zero:?}, path {path:?}"
+                );
+            }
+        }
     }
 
     /// A setting given where the warm tier does not apply has no effect and
@@ -2284,7 +2173,7 @@ mod test {
         assert_eq!(
             not_in_use(decide(&[path], Some(&s3), None)),
             format!(
-                "The Cayenne warm tier is not in use: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier holds only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files. Enable `cayenne_vnext`, or remove `cayenne_warm_tier_path`.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier needs `runtime.params.cayenne_vnext: enabled`.{SEE}"
             )
         );
         assert_eq!(
@@ -2294,13 +2183,13 @@ mod test {
                 Some(&ClusterRole::Executor)
             )),
             format!(
-                "The Cayenne warm tier is not in use: `runtime.params.cayenne_warm_tier_path` is set, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the warm tier to hold. Remove `cayenne_warm_tier_path`.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` is set, but the warm tier does not apply to a cluster scheduler or executor.{SEE}"
             )
         );
         assert_eq!(
             not_in_use(decide(&[path, VNEXT], None, None)),
             format!(
-                "The Cayenne warm tier is not in use: `runtime.params.cayenne_warm_tier_path` is set, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the warm tier to hold. Set `runtime.state.location` to an `s3://` location, or remove `cayenne_warm_tier_path`.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` applies only when `runtime.state.location` is an `s3://` location.{SEE}"
             )
         );
         assert_eq!(
@@ -2310,7 +2199,7 @@ mod test {
                 None
             )),
             format!(
-                "The Cayenne warm tier is not in use: `runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` are set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location, and the warm tier holds only data in S3. Move `runtime.state.location` to S3, or remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` apply only when `runtime.state.location` is an `s3://` location.{SEE}"
             )
         );
         // A size that is not a number, where the warm tier does not apply,
@@ -2322,7 +2211,7 @@ mod test {
                 None
             )),
             format!(
-                "The Cayenne warm tier is not in use: `runtime.params.cayenne_warm_tier_mb` is set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location, and the warm tier holds only data in S3. Move `runtime.state.location` to S3, or remove `cayenne_warm_tier_mb`.{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_mb` applies only when `runtime.state.location` is an `s3://` location.{SEE}"
             )
         );
         for empty in ["", "  "] {
@@ -2334,7 +2223,7 @@ mod test {
                 )),
                 (
                     format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' holds nothing: `runtime.params.cayenne_warm_tier_path` is empty, so every read of Cayenne data that misses memory goes to the object store. Set it to a directory on a local disk, or remove it to use the data directory.{SEE}"
+                        "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` is empty. Set it to a directory on a local disk, or remove it to use the data directory.{SEE}"
                     ),
                     true
                 ),
@@ -2398,39 +2287,38 @@ mod test {
     #[test]
     fn open_failure_lines_name_the_directory_and_the_fix() {
         let dir = Path::new("/mnt/nvme/spice");
-        let location = "s3://bucket/state/";
         let cause = std::io::Error::other("Permission denied (os error 13)");
         assert_eq!(
-            disk_cache_unusable_path_message(location, dir, &cause),
+            disk_cache_unusable_path_message(dir, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: `runtime.params.cayenne_warm_tier_path` '/mnt/nvme/spice' could not be created or is not a directory, so every read of Cayenne data that misses memory goes to the object store. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier is disabled: `runtime.params.cayenne_warm_tier_path` '/mnt/nvme/spice' could not be created or is not a directory. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let dir = Path::new("/srv/.spice/data/warm");
         assert_eq!(
-            disk_cache_locked_message(location, dir),
+            disk_cache_locked_message(dir),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: another warm tier, in this or another process, uses '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Give each Spice process its own data directory, or set `runtime.params.cayenne_warm_tier_path`.{SEE}"
+                "The Cayenne warm tier is disabled: '/srv/.spice/data/warm' is already in use by another Spice instance. Give each Spice process its own data directory, or set `runtime.params.cayenne_warm_tier_path`.{SEE}"
             )
         );
         assert_eq!(
-            disk_cache_open_failed_message(location, dir, &cause),
+            disk_cache_open_failed_message(dir, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: failed to open it at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier is disabled: failed to open it at '/srv/.spice/data/warm'. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let root_files = Path::new("/srv/.spice/data/warm");
         assert_eq!(
-            disk_cache_files_failed_message(location, dir, root_files, &cause),
+            disk_cache_files_failed_message(dir, root_files, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier is disabled for this run: failed to open its files at '/srv/.spice/data/warm'. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let blocks = Path::new("/srv/.spice/data/warm/blocks");
         assert_eq!(
-            disk_cache_files_failed_message(location, dir, blocks, &cause),
+            disk_cache_files_failed_message(dir, blocks, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm/blocks', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier is disabled for this run: failed to open its files at '/srv/.spice/data/warm/blocks'. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
         );
         let io = |path: &str| object_store_cache::Error::Io {
@@ -2455,29 +2343,26 @@ mod test {
     #[test]
     fn volume_refusal_gives_the_reason_that_applies() {
         let dir = Path::new("/srv/.spice/data/warm");
-        let location = "s3://bucket/state/";
         assert_eq!(
             disk_cache_volume_refused_message(
-                location,
                 dir,
                 &DiskCacheVolumeRefusal::InMemory {
                     fstype: "tmpfs".to_string()
                 }
             ),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: '/srv/.spice/data/warm' is in memory (tmpfs), and a warm tier there takes memory queries need, so every read of Cayenne data that misses memory goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
+                "The Cayenne warm tier is disabled: '/srv/.spice/data/warm' is in memory (tmpfs), and a warm tier there takes memory queries need. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
             )
         );
         assert_eq!(
             disk_cache_volume_refused_message(
-                location,
                 dir,
                 &DiskCacheVolumeRefusal::Remote {
                     fstype: "nfs4".to_string()
                 }
             ),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: '/srv/.spice/data/warm' is on a network or remote filesystem (nfs4), and a warm tier there is no faster than the object store, so every read of Cayenne data that misses memory goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
+                "The Cayenne warm tier is disabled: '/srv/.spice/data/warm' is on a network or remote filesystem (nfs4), and a warm tier there is no faster than the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_warm_tier_path` to one.{SEE}"
             )
         );
     }
@@ -2489,15 +2374,14 @@ mod test {
     #[test]
     fn failed_volume_probe_leaves_the_cache_off() {
         let dir = Path::new("/srv/.spice/data/warm");
-        let location = "s3://bucket/state/";
         let cause = "failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/warm': Permission denied (os error 13)";
         for explicit in [false, true] {
             assert_eq!(
-                disk_cache_volume_verdict(location, dir, explicit, Err(cause.to_string())),
+                disk_cache_volume_verdict(dir, explicit, Err(cause.to_string())),
                 Some((
                     true,
                     format!(
-                        "The Cayenne warm tier for 's3://bucket/state/' holds nothing: failed to open it at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Cause: failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/warm': Permission denied (os error 13).{SEE}"
+                        "The Cayenne warm tier is disabled: failed to open it at '/srv/.spice/data/warm'. Cause: failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/warm': Permission denied (os error 13).{SEE}"
                     )
                 )),
                 "explicit: {explicit}"
@@ -2511,16 +2395,13 @@ mod test {
                 },
             ] {
                 assert_eq!(
-                    disk_cache_volume_verdict(location, dir, explicit, Ok(Some(refusal.clone()))),
-                    Some((
-                        explicit,
-                        disk_cache_volume_refused_message(location, dir, &refusal)
-                    )),
+                    disk_cache_volume_verdict(dir, explicit, Ok(Some(refusal.clone()))),
+                    Some((explicit, disk_cache_volume_refused_message(dir, &refusal))),
                     "explicit: {explicit} {refusal:?}"
                 );
             }
             assert_eq!(
-                disk_cache_volume_verdict(location, dir, explicit, Ok(None)),
+                disk_cache_volume_verdict(dir, explicit, Ok(None)),
                 None,
                 "explicit: {explicit}"
             );
@@ -2594,12 +2475,10 @@ mod test {
         let space = |total, available| Some(object_store_cache::Space { total, available });
         let dir = Path::new("/srv/.spice/data/warm");
         let pod_dir = Path::new("/app/.spice/data/warm");
-        let location = "s3://bucket/state/";
         let roomy = space(4 * TIB, 3 * TIB);
         let cases = [
             (
                 disk_cache_opened_message(
-                    location,
                     dir,
                     tib_1_6,
                     DiskCacheBasis::HalfOfVolume,
@@ -2607,11 +2486,10 @@ mod test {
                     roomy,
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 1.6 TiB at '/srv/.spice/data/warm', half of its volume. Set `runtime.params.cayenne_warm_tier_mb` to change the size, or `cayenne_warm_tier_path` to use another disk.",
+                "The Cayenne warm tier uses up to 1.6 TiB at '/srv/.spice/data/warm', half of its volume. Set `runtime.params.cayenne_warm_tier_mb` to change the size, or `cayenne_warm_tier_path` to use another disk.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     pod_dir,
                     10 * GIB,
                     DiskCacheBasis::HalfOfStorageLimit(LIMIT),
@@ -2619,11 +2497,10 @@ mod test {
                     roomy,
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 10.0 GiB at '/app/.spice/data/warm', half of this pod's 20.0 GiB ephemeral-storage limit. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
+                "The Cayenne warm tier uses up to 10.0 GiB at '/app/.spice/data/warm', half of this pod's 20.0 GiB ephemeral-storage limit. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     Path::new("/app/warm"),
                     8 * GIB,
                     DiskCacheBasis::EighthOfMemory,
@@ -2631,11 +2508,10 @@ mod test {
                     roomy,
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 8.0 GiB at '/app/warm', an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit and no limit is declared for this pod. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
+                "The Cayenne warm tier uses up to 8.0 GiB at '/app/warm', an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit and no limit is declared for this pod. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     dir,
                     8 * GIB,
                     DiskCacheBasis::EighthOfMemoryUnderMemoryLimit,
@@ -2643,11 +2519,10 @@ mod test {
                     roomy,
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 8.0 GiB at '/srv/.spice/data/warm', an eighth of memory, because Spice runs under a memory limit, as in a container, where the volume it sees can be larger than its storage limit. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
+                "The Cayenne warm tier uses up to 8.0 GiB at '/srv/.spice/data/warm', an eighth of memory, because Spice runs under a memory limit, as in a container, where the volume it sees can be larger than its storage limit. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     Path::new("/mnt/nvme/spice"),
                     170 * GIB,
                     DiskCacheBasis::MostOfVolume,
@@ -2655,11 +2530,10 @@ mod test {
                     space(200 * GIB, 199 * GIB),
                     Some(30 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 170.0 GiB at '/mnt/nvme/spice', most of its volume. Set `runtime.params.cayenne_warm_tier_mb` to limit it.",
+                "The Cayenne warm tier uses up to 170.0 GiB at '/mnt/nvme/spice', most of its volume. Set `runtime.params.cayenne_warm_tier_mb` to limit it.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     dir,
                     2 * GIB,
                     DiskCacheBasis::Configured,
@@ -2667,11 +2541,10 @@ mod test {
                     None,
                     None,
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 2.0 GiB at '/srv/.spice/data/warm', set by `runtime.params.cayenne_warm_tier_mb`.",
+                "The Cayenne warm tier uses up to 2.0 GiB at '/srv/.spice/data/warm', set by `runtime.params.cayenne_warm_tier_mb`.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     dir,
                     tib_1_6,
                     DiskCacheBasis::HalfOfVolume,
@@ -2679,11 +2552,10 @@ mod test {
                     space(4 * TIB, 64 * GIB + GIB / 2),
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 512 MiB at '/srv/.spice/data/warm', below its 1.6 TiB size (half of its volume), as it leaves 64.0 GiB free on its volume (64.5 GiB free now).",
+                "The Cayenne warm tier uses up to 512 MiB at '/srv/.spice/data/warm', below its 1.6 TiB size (half of its volume), as it leaves 64.0 GiB free on its volume (64.5 GiB free now).",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     pod_dir,
                     10 * GIB,
                     DiskCacheBasis::HalfOfStorageLimit(LIMIT),
@@ -2691,11 +2563,10 @@ mod test {
                     space(4 * TIB, 614 * GIB + GIB / 2),
                     Some(614 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 512 MiB at '/app/.spice/data/warm', below its 10.0 GiB size (half of this pod's 20.0 GiB ephemeral-storage limit), as it leaves 614.0 GiB free on its volume (614.5 GiB free now).",
+                "The Cayenne warm tier uses up to 512 MiB at '/app/.spice/data/warm', below its 10.0 GiB size (half of this pod's 20.0 GiB ephemeral-storage limit), as it leaves 614.0 GiB free on its volume (614.5 GiB free now).",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     dir,
                     tib_1_6,
                     DiskCacheBasis::HalfOfVolume,
@@ -2703,11 +2574,10 @@ mod test {
                     space(4 * TIB, 36 * GIB),
                     Some(64 * GIB),
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing: '/srv/.spice/data/warm' has 36.0 GiB free, below the 64.0 GiB the warm tier leaves free on its volume, so every read of Cayenne data that misses memory goes to the object store until space frees up. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room.",
+                "The Cayenne warm tier is disabled until space frees up: '/srv/.spice/data/warm' has 36.0 GiB free, below the 64.0 GiB it leaves free on its volume. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room.",
             ),
             (
                 disk_cache_opened_message(
-                    location,
                     dir,
                     8 * GIB,
                     DiskCacheBasis::EighthOfMemoryVolumeUnknown,
@@ -2715,7 +2585,7 @@ mod test {
                     None,
                     None,
                 ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 8.0 GiB at '/srv/.spice/data/warm', an eighth of memory, because the size of its volume could not be read. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
+                "The Cayenne warm tier uses up to 8.0 GiB at '/srv/.spice/data/warm', an eighth of memory, because the size of its volume could not be read. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
             ),
         ];
         for (got, spec) in cases {

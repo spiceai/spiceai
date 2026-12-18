@@ -11,13 +11,13 @@ description: >
   for the same read after a clean restart, memory for a repeat in the same
   process, and the store on a new disk; never the store after the restart.
   With `cayenne_warm_tier_mb` set to 0 it
-  holds nothing: spiced says so once per start at INFO, publishes its
+  is disabled: spiced says so once per start at INFO, publishes its
   capacity and resident bytes at 0 and no other warm tier series, and
   creates no warm directory. With data in a local location the warm tier does
   not apply: spiced creates no warm directory, publishes no warm tier metric
   and logs nothing about it, at any start or shutdown. With
   `cayenne_warm_tier_mb` set but `cayenne_vnext` off, spiced warns at startup
-  that the warm tier is not in use and why. Every answer is checked against
+  that the warm tier is disabled and why. Every answer is checked against
   the rows written.
 
 sources:
@@ -81,18 +81,18 @@ steps:
   - mark-metrics: loaded
   # The warm tier keeps 15 % of its volume free (at most 64 GiB unless a
   # container runtime or a memory limit on an image root is found), at least
-  # 4 GiB, and holds nothing on a volume that has less free: the work
+  # 4 GiB, and is disabled on a volume that has less free: the work
   # directory's volume needs more than that free for this script. The line
   # names the directory, its free space and the space the warm tier keeps
   # free.
   - assert-log:
-      lacks: ["The Cayenne warm tier for '[^']+' holds nothing"]
+      lacks: ["The Cayenne warm tier is disabled"]
     only: disk-cache
   - &query
     query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT v) AS d FROM items
     expect: { rows: [['200000', '20000100000', '200000']] }
   - assert-log:
-      contains: ["The Cayenne warm tier for 's3://[^']+' holds up to [0-9.]+ [MGT]iB at '[^']+'"]
+      contains: ["The Cayenne warm tier uses up to [0-9.]+ [MGT]iB at '[^']+'"]
     only: disk-cache
   # The load wrote its data files through the warm tier, so the first read
   # after it is served from the local disk. A block the load has not written
@@ -115,7 +115,7 @@ steps:
   # automatic size finds no room it may use, nothing; either way it says so
   # and publishes its capacity.
   - assert-log:
-      contains: ["INFO .*The Cayenne warm tier for 's3://[^']+' holds (up to|nothing)"]
+      contains: ["INFO .*The Cayenne warm tier (uses up to|is disabled)"]
       lacks: ['WARN .*The Cayenne warm tier']
     only: default-on
   - wait-metric: { name: cayenne_capacity_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
@@ -125,8 +125,8 @@ steps:
   - &zero-log
     assert-log:
       contains:
-        - "INFO .*The Cayenne warm tier for 's3://[^']+' holds nothing: `runtime\\.params\\.cayenne_warm_tier_mb` is 0, so every read of Cayenne data that misses memory goes to the object store\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
-      lacks: ['The Cayenne warm tier for .* holds up to', 'WARN .*The Cayenne warm tier']
+        - "INFO .*The Cayenne warm tier is disabled: `runtime\\.params\\.cayenne_warm_tier_mb` is 0\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
+      lacks: ['The Cayenne warm tier uses up to', 'WARN .*The Cayenne warm tier']
     only: zero-size
   - &zero-capacity
     wait-metric: { name: cayenne_capacity_bytes, labels: { tier: warm }, below: 1, timeout: 5s }
@@ -172,8 +172,9 @@ steps:
     only: *off
   - assert-log:
       contains:
-        - 'WARN .*The Cayenne warm tier is not in use: `runtime\.params\.cayenne_warm_tier_mb` is set, but the warm tier holds only data Cayenne keeps in `runtime\.state\.location`, which needs `runtime\.params\.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files\. Enable `cayenne_vnext`, or remove `cayenne_warm_tier_mb`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
-      lacks: ['The Cayenne warm tier for']
+        - 'WARN .*The Cayenne warm tier is disabled: `runtime\.params\.cayenne_warm_tier_mb` is set, but the warm tier needs `runtime\.params\.cayenne_vnext: enabled`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
+      # The WARN above is the only line about the warm tier's state.
+      count: { 'The Cayenne warm tier (uses up to|ignores|is disabled)': 1 }
     only: vnext-off
 
   # The load wrote its data files through the warm tier. A clean restart
