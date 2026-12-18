@@ -29,7 +29,12 @@ pub mod tool;
 
 pub use catalog::attach_mcp_schema_snapshot;
 
-use std::{collections::HashMap, str::FromStr, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
 use http::{HeaderName, HeaderValue, header::AUTHORIZATION};
 use rmcp::ErrorData as McpError;
@@ -86,6 +91,19 @@ pub enum Error {
     InvalidTransportSecurity { tool: String, value: String },
 
     #[snafu(display(
+        "Invalid param '{TOOL_ALLOWLIST_PARAM}': it names no tools. Give a comma-separated list of tool names, or remove the param to expose all tools."
+    ))]
+    EmptyToolAllowlist,
+    #[snafu(display(
+        "Invalid param '{MCP_CALL_TIMEOUT_PARAM}': '{value}' {source}. Use a duration such as `30s`, `10m` or `1h`, or remove the param to use the default of {} minutes.",
+        MCP_CALL_TOOL_TIMEOUT.as_secs() / 60
+    ))]
+    InvalidMcpCallTimeout {
+        value: String,
+        source: InvalidCallTimeout,
+    },
+
+    #[snafu(display(
         "Error occurred in underlying communication to MCP tool. Error: {}",
         source
     ))]
@@ -108,6 +126,8 @@ impl Error {
             self,
             Error::InvalidMCPDirective { .. }
                 | Error::InvalidMcpArgs { .. }
+                | Error::EmptyToolAllowlist
+                | Error::InvalidMcpCallTimeout { .. }
                 | Error::PlaintextToRemoteHost { .. }
                 | Error::PlaintextToWildcard { .. }
                 | Error::TransportSecurityOnStdio { .. }
@@ -147,8 +167,9 @@ pub const MCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_mins(2);
 /// Longest wait for a `tools/list` or `ping` answer.
 pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Longest wait for one `tools/call`. Tools do real work, so this is longer than
-/// [`MCP_REQUEST_TIMEOUT`]; it exists so that a stalled server cannot hold a caller forever.
+/// Default longest wait for one `tools/call`, which [`MCP_CALL_TIMEOUT_PARAM`] overrides. Tools
+/// do real work, so this is longer than [`MCP_REQUEST_TIMEOUT`]; it exists so that a stalled
+/// server cannot hold a caller forever.
 pub const MCP_CALL_TOOL_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Largest MCP response, in bytes, Spice accepts from an MCP server over
@@ -235,6 +256,115 @@ fn check_transport_security(tool: &str, url: &url::Url, security: TransportSecur
 /// connector's `http_headers`. If the value contains `;`, only `;` separates
 /// headers (so values may contain `,`); otherwise `,` separates them.
 const MCP_HEADERS_PARAM: &str = "mcp_headers";
+/// Comma-separated names of the MCP server's tools that the component exposes.
+const TOOL_ALLOWLIST_PARAM: &str = "tool_allowlist";
+
+/// The tools of an MCP server that a `from: mcp:` component exposes.
+///
+/// Tools that the filter rejects are dropped when Spice lists the server's
+/// tools, so they are never cached, listed, looked up, or called.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum McpToolFilter {
+    /// No `tool_allowlist` param: expose every tool the server lists.
+    #[default]
+    All,
+    /// Expose only these tool names, as the MCP server spells them.
+    Only(Arc<HashSet<String>>),
+}
+
+impl McpToolFilter {
+    fn from_params(params: &HashMap<String, SecretString>) -> Result<Self> {
+        let Some(value) = params.get(TOOL_ALLOWLIST_PARAM) else {
+            return Ok(Self::All);
+        };
+        let names: HashSet<String> = value
+            .expose_secret()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if names.is_empty() {
+            return Err(Error::EmptyToolAllowlist);
+        }
+        Ok(Self::Only(Arc::new(names)))
+    }
+
+    pub(crate) fn allows(&self, tool_name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(names) => names.contains(tool_name),
+        }
+    }
+
+    /// Allowed names that `listed` does not contain, sorted.
+    pub(crate) fn missing_from(&self, listed: &[rmcp::model::Tool]) -> Vec<String> {
+        let Self::Only(names) = self else {
+            return Vec::new();
+        };
+        let mut missing: Vec<String> = names
+            .iter()
+            .filter(|name| !listed.iter().any(|tool| tool.name == name.as_str()))
+            .cloned()
+            .collect();
+        missing.sort();
+        missing
+    }
+}
+
+/// Longest wait for one upstream `tools/call`, as a duration such as `30m`.
+const MCP_CALL_TIMEOUT_PARAM: &str = "mcp_call_timeout";
+
+/// Why a [`MCP_CALL_TIMEOUT_PARAM`] value is not a usable timeout.
+#[derive(Debug, Snafu)]
+pub enum InvalidCallTimeout {
+    #[snafu(display("is not a duration: {source}"))]
+    Unparsable { source: fundu::ParseError },
+    #[snafu(display("is zero, so every call would time out"))]
+    Zero,
+    /// `fundu` reads `inf`/`infinity`, and values too large to represent, as [`Duration::MAX`].
+    #[snafu(display("is not finite"))]
+    Infinite,
+}
+
+/// Longest wait for one upstream `tools/call` of an MCP tool component.
+///
+/// When it elapses, Spice fails the call and sends `notifications/cancelled` to the MCP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McpCallTimeout(Duration);
+
+impl Default for McpCallTimeout {
+    fn default() -> Self {
+        Self(MCP_CALL_TOOL_TIMEOUT)
+    }
+}
+
+impl McpCallTimeout {
+    /// Reads [`MCP_CALL_TIMEOUT_PARAM`]; unset is [`MCP_CALL_TOOL_TIMEOUT`].
+    pub(crate) fn from_params(params: &HashMap<String, SecretString>) -> Result<Self> {
+        let Some(value) = params.get(MCP_CALL_TIMEOUT_PARAM) else {
+            return Ok(Self::default());
+        };
+        let value = value.expose_secret();
+        Self::parse(value).context(InvalidMcpCallTimeoutSnafu { value })
+    }
+
+    fn parse(value: &str) -> Result<Self, InvalidCallTimeout> {
+        let timeout = fundu::parse_duration(value.trim()).context(UnparsableSnafu)?;
+        if timeout.is_zero() {
+            return Err(InvalidCallTimeout::Zero);
+        }
+        if timeout == Duration::MAX {
+            return Err(InvalidCallTimeout::Infinite);
+        }
+        Ok(Self(timeout))
+    }
+
+    #[must_use]
+    pub fn duration(self) -> Duration {
+        self.0
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -662,6 +792,51 @@ mod tests {
         }
     }
 
+    fn tools_param(value: &str) -> HashMap<String, SecretString> {
+        HashMap::from([(TOOL_ALLOWLIST_PARAM.to_string(), SecretString::from(value))])
+    }
+
+    #[test]
+    fn mcp_tool_filter_without_param_allows_every_tool() {
+        let filter = McpToolFilter::from_params(&HashMap::new()).expect("no param is valid");
+        assert_eq!(filter, McpToolFilter::All);
+        assert!(filter.allows("anything"));
+    }
+
+    #[test]
+    fn mcp_tool_filter_allows_only_listed_names() {
+        let filter = McpToolFilter::from_params(&tools_param(" list_issues, get_issue ,,"))
+            .expect("valid tool_allowlist");
+        assert!(filter.allows("list_issues"));
+        assert!(filter.allows("get_issue"));
+        assert!(!filter.allows("create_issue"));
+        // Names match exactly, as the MCP server spells them.
+        assert!(!filter.allows("List_Issues"));
+    }
+
+    #[test]
+    fn mcp_tool_filter_rejects_a_param_that_names_no_tools() {
+        for value in ["", " ", " , ,"] {
+            let err = McpToolFilter::from_params(&tools_param(value))
+                .expect_err("an empty tool_allowlist must not expose zero or all tools");
+            assert!(matches!(err, Error::EmptyToolAllowlist), "{value:?}: {err}");
+            assert!(err.is_configuration_error());
+        }
+    }
+
+    #[test]
+    fn mcp_tool_filter_reports_names_the_server_does_not_list() {
+        let filter =
+            McpToolFilter::from_params(&tools_param("b, a, listed")).expect("valid tool_allowlist");
+        let listed = [rmcp::model::Tool::new_with_raw(
+            "listed",
+            None,
+            serde_json::Map::new(),
+        )];
+        assert_eq!(filter.missing_from(&listed), vec!["a", "b"]);
+        assert_eq!(McpToolFilter::All.missing_from(&[]), Vec::<String>::new());
+    }
+
     #[test]
     fn mcp_config_from_https_collects_auth_token() {
         let url = url::Url::parse("https://example.com/v1/mcp").expect("valid url");
@@ -718,6 +893,60 @@ mod tests {
                 );
             }
             MCPConfig::Stdio { .. } => panic!("expected https config"),
+        }
+    }
+
+    fn call_timeout_params(value: &str) -> HashMap<String, SecretString> {
+        HashMap::from([(
+            MCP_CALL_TIMEOUT_PARAM.to_string(),
+            SecretString::from(value),
+        )])
+    }
+
+    #[test]
+    fn mcp_call_timeout_defaults_to_ten_minutes() {
+        let timeout = McpCallTimeout::from_params(&HashMap::new()).expect("no param is valid");
+        assert_eq!(timeout.duration(), Duration::from_mins(10));
+        assert_eq!(timeout, McpCallTimeout::default());
+    }
+
+    #[test]
+    fn mcp_call_timeout_reads_a_duration() {
+        for (value, expected) in [
+            ("30m", Duration::from_mins(30)),
+            ("45s", Duration::from_secs(45)),
+            (" 2h ", Duration::from_mins(120)),
+            ("1500ms", Duration::from_millis(1500)),
+        ] {
+            let timeout = McpCallTimeout::from_params(&call_timeout_params(value))
+                .unwrap_or_else(|e| panic!("'{value}' is a valid timeout: {e}"));
+            assert_eq!(timeout.duration(), expected, "value '{value}'");
+        }
+    }
+
+    #[test]
+    fn mcp_call_timeout_rejects_unusable_values_as_configuration_errors() {
+        for (value, reason) in [
+            ("0", "is zero"),
+            ("0s", "is zero"),
+            ("inf", "is not finite"),
+            ("infinity", "is not finite"),
+            ("ten minutes", "is not a duration"),
+            ("", "is not a duration"),
+            ("-5m", "is not a duration"),
+        ] {
+            let Err(e) = McpCallTimeout::from_params(&call_timeout_params(value)) else {
+                panic!("'{value}' must be rejected");
+            };
+            assert!(
+                e.is_configuration_error(),
+                "'{value}' must be a configuration error, got: {e}"
+            );
+            let message = e.to_string();
+            assert!(
+                message.contains(MCP_CALL_TIMEOUT_PARAM) && message.contains(reason),
+                "'{value}': the error must name the param and say it {reason}, got: {message}"
+            );
         }
     }
 
