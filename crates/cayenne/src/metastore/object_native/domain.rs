@@ -1143,7 +1143,10 @@ impl Inner {
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = match inline_table_stats(&stats.statistics_blob) {
+        let blob = match inline_table_stats(
+            &stats.statistics_blob,
+            self.config.log.spill_above_bytes,
+        ) {
             Some(inline) => inline,
             None => {
                 self.stats_blob(&stats.table_id, &stats.statistics_blob)
@@ -2585,16 +2588,20 @@ impl Drop for BlobHold {
 /// record, so stored as an object they would leave one object per record
 /// until the retirement sweep deletes it; carried in the record, the record
 /// that replaces them leaves nothing. Their size grows with the table's
-/// columns; a table wider than this stores them as an object. Half the head
-/// log's spill threshold (`HeadLogConfig::spill_above_bytes`), so the record
-/// that carries them, with its envelope and the files it names, stays in the
-/// log's window instead of spilling to an object of its own.
-pub const INLINE_TABLE_STATS_MAX_BYTES: usize = 8 * 1024;
+/// columns; a table wider than this stores them as an object. At most half
+/// the head log's spill threshold ([`inline_table_stats`]), so a statistics
+/// record that carries them stays in the log's window instead of spilling to
+/// an object of its own. A record that also names many sketched files can
+/// still spill, but only a record that publishes new NDV sketches names any,
+/// and those publish only as their estimates move.
+pub(super) const INLINE_TABLE_STATS_MAX_BYTES: usize = 8 * 1024;
 
 /// The reference a statistics record carries column statistics `bytes` in,
-/// when they are small enough ([`INLINE_TABLE_STATS_MAX_BYTES`]).
-pub(super) fn inline_table_stats(bytes: &[u8]) -> Option<ObjRef> {
-    (bytes.len() <= INLINE_TABLE_STATS_MAX_BYTES).then(|| ObjRef::carrying(bytes))
+/// when they are small enough: [`INLINE_TABLE_STATS_MAX_BYTES`], and at most
+/// half the log's `spill_above_bytes`.
+pub(super) fn inline_table_stats(bytes: &[u8], spill_above_bytes: usize) -> Option<ObjRef> {
+    (bytes.len() <= INLINE_TABLE_STATS_MAX_BYTES.min(spill_above_bytes / 2))
+        .then(|| ObjRef::carrying(bytes))
 }
 
 /// The action that sets `stats`, whose blobs are stored as `blob` and `ndv`.
@@ -2985,17 +2992,21 @@ fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
-    /// A statistics record that carries its column statistics stays under
-    /// the head log's spill threshold, with room for the rest of the record.
+    /// Column statistics carried in a record take at most half the head
+    /// log's spill threshold, leaving room for the rest of the record: the
+    /// default threshold carries up to the cap, a smaller one less.
     #[test]
     fn carried_column_statistics_leave_room_under_the_spill_threshold() {
-        let config = object_store_occ::headlog::HeadLogConfig::default();
-        assert!(
-            2 * super::INLINE_TABLE_STATS_MAX_BYTES <= config.spill_above_bytes,
-            "{} bytes of column statistics against a spill threshold of {}",
-            super::INLINE_TABLE_STATS_MAX_BYTES,
-            config.spill_above_bytes
-        );
+        let spill = object_store_occ::headlog::HeadLogConfig::default().spill_above_bytes;
+        assert!(2 * super::INLINE_TABLE_STATS_MAX_BYTES <= spill);
+        let carried = |len: usize, spill: usize| {
+            super::inline_table_stats(&vec![0; len], spill)
+                .is_some_and(|reference| reference.inline.is_some())
+        };
+        assert!(carried(super::INLINE_TABLE_STATS_MAX_BYTES, spill));
+        assert!(!carried(super::INLINE_TABLE_STATS_MAX_BYTES + 1, spill));
+        assert!(carried(50, 100));
+        assert!(!carried(51, 100));
     }
 
     use super::super::unit::Units;

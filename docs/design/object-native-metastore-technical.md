@@ -1404,9 +1404,10 @@ hint (`statistics_to_inexact`).
   writes (`SetTableStats`). The NDV sketches (4 KiB per sketched column) are
   a blob. The min and max and the null counts change with nearly every
   record, so the record carries them itself (`ObjRef.inline`) up to 8 KiB
-  (`INLINE_TABLE_STATS_MAX_BYTES`, half the head log's spill threshold, so the
-  record stays in the log's window), and a record that replaces them leaves no
-  object; a table too wide for that stores them as a blob. They describe the latest state
+  (`INLINE_TABLE_STATS_MAX_BYTES`, at most half the head log's spill
+  threshold, so a record of one statistics update stays in the log's window),
+  and a record that replaces them leaves no object; a table too wide for that
+  stores them as a blob. They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
   A schema change that invalidates them clears them in the same record.
 - **Publishing NDV sketches.** A record republishes the published sketches

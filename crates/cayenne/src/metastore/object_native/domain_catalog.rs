@@ -1875,10 +1875,14 @@ impl Domain {
     async fn blobs(
         &self,
         table_id: &str,
-    ) -> CatalogResult<(Blobs, Option<object_store::path::Path>)> {
+    ) -> CatalogResult<(Blobs, Option<object_store::path::Path>, usize)> {
         let inner = self.inner.take().await;
         inner.ensure_accepting()?;
-        Ok((inner.blobs(), inner.reader.table_dir(table_id)))
+        Ok((
+            inner.blobs(),
+            inner.reader.table_dir(table_id),
+            inner.config.log.spill_above_bytes,
+        ))
     }
 
     /// `stats`, with the blobs the table's stored statistics do not already
@@ -1892,7 +1896,7 @@ impl Domain {
         stats: &'a TableStatistics,
     ) -> CatalogResult<StagedStats<'a>> {
         let dataset = self.read().await?;
-        let (blobs, dir) = self.blobs(&stats.table_id).await?;
+        let (blobs, dir, spill_above_bytes) = self.blobs(&stats.table_id).await?;
         let holds = &self.inner.held_blobs;
         let stage = async |bytes: &[u8]| -> CatalogResult<(Option<ObjRef>, Option<BlobHold>)> {
             if dataset
@@ -1907,7 +1911,7 @@ impl Domain {
             Ok((Some(reference), hold))
         };
         let column_stats = async {
-            match inline_table_stats(&stats.statistics_blob) {
+            match inline_table_stats(&stats.statistics_blob, spill_above_bytes) {
                 Some(inline) => Ok((Some(inline), None)),
                 None => stage(&stats.statistics_blob).await,
             }
