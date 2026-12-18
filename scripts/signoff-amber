@@ -633,14 +633,14 @@ trap drop_reservation EXIT
 # is; nothing that is not pinned here is downloaded. One line each:
 #   KIND NAME SHA256 URL
 #
-# - rust-1.99.1: the toolchain rust-toolchain.toml names, as rustup's minimal
+# - rust-1.100.1: the toolchain rust-toolchain.toml names, as rustup's minimal
 #   profile plus the clippy and rustfmt components it lists. The hashes are the
-#   xz_hash entries of https://static.rust-lang.org/dist/channel-rust-1.99.1.toml,
-#   whose own SHA-256 (fb152be8…) matches the channel-rust-1.99.1.toml.sha256
+#   xz_hash entries of https://static.rust-lang.org/dist/channel-rust-1.100.1.toml,
+#   whose own SHA-256 (5b7037ae…) matches the channel-rust-1.100.1.toml.sha256
 #   rust-lang publishes beside it. A new toolchain needs its lines here first.
 # - protoc-36.2: the asset digests GitHub reports for the release
 #   (gh api repos/protocolbuffers/protobuf/releases/tags/v36.2).
-# - nextest-0.9.89 (.github/actions/setup-nextest's version): the .sha256
+# - nextest-0.9.154 (.github/actions/setup-nextest's version): the .sha256
 #   files the nextest release publishes beside each archive.
 # - deb-native: what .github/actions/setup-cc installs on CI's runners
 #   (DEB_NATIVE_FOR), for an x86_64 Debian 12 box as Amber's fleet makes them
@@ -655,13 +655,13 @@ trap drop_reservation EXIT
 readonly DEB_NATIVE_FOR="build-essential cmake pkg-config libssl-dev unixodbc unixodbc-dev libclang-dev libnfs-dev mold lld clang zlib1g-dev"
 pins() {
   cat <<'PINS'
-rust-1.99.1 rustc 2ff05ff9c08a90861e7f6e4065b40a8b87463b4576186fd613871c3e37f2091f https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-x86_64-unknown-linux-gnu.tar.xz
-rust-1.99.1 rust-std 109b074225bf5b9ea3820890876bfdf4ed161adbfaf94b2b4b5984c85ee5d958 https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-x86_64-unknown-linux-gnu.tar.xz
-rust-1.99.1 cargo 53f3521949404d595efb06a55c12c5658d4ed1c75566f33d3d514eaebe70bd8a https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-x86_64-unknown-linux-gnu.tar.xz
-rust-1.99.1 clippy 458339712a058e52cc4522ff9ef8b59cd1ea1340312216cd94194c464a3f6dc5 https://static.rust-lang.org/dist/2026-10-15/clippy-1.99.1-x86_64-unknown-linux-gnu.tar.xz
-rust-1.99.1 rustfmt e3b36c4c7ec3486c059d8067ff48787676612007123aad7a4e8ec12c48ee9ba2 https://static.rust-lang.org/dist/2026-10-15/rustfmt-1.99.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.100.1 rustc e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.100.1 rust-std 27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1 https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.100.1 cargo f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638 https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.100.1 clippy b52b5e99cefde12a46f861c39f335a4fc441e5c56bddf1f4884536ebf29a6fd7 https://static.rust-lang.org/dist/2026-11-27/clippy-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.100.1 rustfmt 26c96dbf9253c9be9c340233d91ca9e385095335fd8a97a2698373e188620461 https://static.rust-lang.org/dist/2026-11-27/rustfmt-1.100.1-x86_64-unknown-linux-gnu.tar.xz
 protoc-36.2 protoc 121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278 https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-x86_64.zip
-nextest-0.9.89 cargo-nextest d90785677e767a0b8b50fbaffc465f3ab2d67d1f692137898130ae9d338070b9 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.89/cargo-nextest-0.9.89-x86_64-unknown-linux-gnu.tar.gz
+nextest-0.9.154 cargo-nextest 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz
 deb-native cmake 257a11063855f09e48696057fdb1ba2bcf1069502e0302576831dc2fb1571d7f https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/c/cmake/cmake_3.25.1-1_amd64.deb
 deb-native cmake-data 8371f9694da94fd551a3ea653e2e25d99747471ca0b48cc029bf5c792ea590a3 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/c/cmake/cmake-data_3.25.1-1_all.deb
 deb-native libobjc-12-dev bcfd08e8824bfcfd464c0ab94316d9120fbb6eb81cf4f914cd88ff83978d89cd https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/g/gcc-12/libobjc-12-dev_12.2.0-14%2bdeb12u1_amd64.deb
@@ -1019,11 +1019,13 @@ def remove(p, inodes):
         os.unlink(p)
 
 
-def fingerprint_dirs(pdir):
-    """(name, hash, fingerprint dir, unit dir or None) for each unit in a profile.
+def cargo_units(pdir):
+    """(name, hash, fingerprint dir or None, unit dir or None) for each unit in a profile.
 
     Both layouts: <pdir>/.fingerprint/<name>-<hash> (cargo through 1.99, no unit
-    directory) and <pdir>/build/<name>/<hash>/fingerprint (from 1.100).
+    directory) and <pdir>/build/<name>/<hash>/, its fingerprint in fingerprint/
+    (from 1.100). A unit directory with no fingerprint/ is listed with None:
+    cargo rebuilds it, and the upkeep must still see what it holds.
     """
     fp = os.path.join(pdir, ".fingerprint")
     if os.path.isdir(fp):
@@ -1039,14 +1041,15 @@ def fingerprint_dirs(pdir):
                 continue
             for h in os.listdir(nd):
                 ud = os.path.join(nd, h)
-                if UNIT.fullmatch(h) and os.path.isdir(os.path.join(ud, "fingerprint")):
-                    yield name, h, os.path.join(ud, "fingerprint"), ud
+                if UNIT.fullmatch(h) and os.path.isdir(ud) and not os.path.islink(ud):
+                    fp = os.path.join(ud, "fingerprint")
+                    yield name, h, fp if os.path.isdir(fp) else None, ud
 
 
 def profiles(target):
     for prof in sorted(os.listdir(target)):
         pdir = os.path.join(target, prof)
-        if os.path.isdir(os.path.join(pdir, ".fingerprint")) or next(fingerprint_dirs(pdir), None) is not None:
+        if os.path.isdir(os.path.join(pdir, ".fingerprint")) or next(cargo_units(pdir), None) is not None:
             yield pdir
 
 
@@ -1057,7 +1060,7 @@ def units(pdir):
     def unit(h, name):
         return out.setdefault(h, {"name": name, "fingerprint": None, "outputs": [], "dir": None})
 
-    for name, h, fp, ud in fingerprint_dirs(pdir):
+    for name, h, fp, ud in cargo_units(pdir):
         u = unit(h, name)
         u["fingerprint"] = fp
         if ud is not None:
@@ -1108,11 +1111,16 @@ def unit_graph(pdir):
     so the edges are cargo's own: a build script's compile and run units are
     their own nodes, as are host and target copies of one package.
     """
-    found = list(fingerprint_dirs(pdir))
+    found = list(cargo_units(pdir))
     own, needs, hashless = {}, collections.defaultdict(set), set()
     named = collections.defaultdict(set)  # unit -> its dependencies' crate names
     pkg = {}  # unit -> its package's name
     for name, h, d, _ in found:
+        if d is None:
+            # A unit directory with no fingerprint: cargo rebuilds it, as it
+            # does a unit whose hash file is gone.
+            hashless.add(h)
+            continue
         if not os.path.isdir(d):
             continue
         hashless.add(h)
