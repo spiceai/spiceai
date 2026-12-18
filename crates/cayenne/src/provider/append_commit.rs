@@ -173,6 +173,14 @@ impl PreparedResolvedAppend {
             )
             .await
             .map_err(Failure::discard)?;
+        let lookup_runs = self
+            .table
+            .stage_lookup_runs(
+                &self.snapshot_id,
+                &self.table.uncommitted_files().files(&self.snapshot_id),
+            )
+            .await
+            .map_err(Failure::discard)?;
         // Held until the publish below, released if the commit did not happen,
         // and kept after an unknown outcome (see `hold_tombstone_until_publish`).
         let held_tombstone = (prepared.tombstone_activation
@@ -182,8 +190,14 @@ impl PreparedResolvedAppend {
         if let Some(inlined_id) = held_tombstone.as_deref() {
             self.table.hold_tombstone_until_publish(inlined_id);
         }
-        if let Err(failure) =
-            commit_metadata(catalog, &mut prepared, &manifest, full_text_run.as_ref()).await
+        if let Err(failure) = commit_metadata(
+            catalog,
+            &mut prepared,
+            &manifest,
+            full_text_run.as_ref(),
+            &lookup_runs,
+        )
+        .await
         {
             if !failure.keep_files
                 && let Some(inlined_id) = held_tombstone.as_deref()
@@ -241,6 +255,7 @@ async fn commit_metadata(
     prepared: &mut PreparedOnConflictDeletionPublish,
     files: &[crate::metadata::SnapshotFile],
     full_text_run: Option<&crate::metadata::IndexRunRecord>,
+    lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> std::result::Result<(), Failure> {
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {
         let publications: Vec<_> = prepared
@@ -249,6 +264,7 @@ async fn commit_metadata(
             .map(|mut publication| {
                 publication.files = files;
                 publication.full_text_run = full_text_run;
+                publication.lookup_runs = lookup_runs;
                 publication
             })
             .collect();

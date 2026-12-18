@@ -215,6 +215,13 @@ impl CayenneStagedUpsert {
                 &self.table.uncommitted_files().files(&self.new_snapshot_id),
             )
             .await?;
+        let lookup_runs = self
+            .table
+            .stage_lookup_runs(
+                &self.new_snapshot_id,
+                &self.table.uncommitted_files().files(&self.new_snapshot_id),
+            )
+            .await?;
         // Held until `finish` publishes the replacement, released by
         // `rollback`, and kept after an unknown outcome, so readers see the
         // rows from before the write until the table is reloaded.
@@ -228,6 +235,7 @@ impl CayenneStagedUpsert {
             new_snapshot_id: self.new_snapshot_id,
             manifest,
             full_text_run,
+            lookup_runs,
             validated_keys: self.validated_keys,
             stats: self.stats,
             row_count: self.row_count,
@@ -350,6 +358,7 @@ pub struct PreparedTxnCommit {
     /// Empty for a table outside the object-native location.
     manifest: Vec<crate::metadata::SnapshotFile>,
     full_text_run: Option<crate::metadata::IndexRunRecord>,
+    lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
 impl PreparedTxnCommit {
@@ -357,6 +366,7 @@ impl PreparedTxnCommit {
         self.publish.catalog_publication().map(|mut publication| {
             publication.files = &self.manifest;
             publication.full_text_run = self.full_text_run.as_ref();
+            publication.lookup_runs = &self.lookup_runs;
             if self.table.is_durable_write_back() {
                 publication.dirty_pk_bytes = self
                     .validated_keys

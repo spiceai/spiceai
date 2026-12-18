@@ -3722,6 +3722,10 @@ fn additional_runs() -> Vec<Run> {
     for (name, failure) in [
         ("index-runs", ""),
         (
+            "index-runs-split-data-commit",
+            "indexed data commits with its run",
+        ),
+        (
             "index-runs-delete-while-live",
             "registered run's file exists",
         ),

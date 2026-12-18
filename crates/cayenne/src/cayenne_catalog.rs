@@ -2946,10 +2946,9 @@ impl MetadataCatalog for CayenneCatalog {
         &self,
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<()> {
-        if publications
-            .iter()
-            .any(|publication| publication.full_text_run.is_some())
-        {
+        if publications.iter().any(|publication| {
+            publication.full_text_run.is_some() || !publication.lookup_runs.is_empty()
+        }) {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Full-text run publication requires the object-native catalog".to_owned(),
             });
@@ -3440,7 +3439,13 @@ impl MetadataCatalog for CayenneCatalog {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
+        if manifest.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
         // Same transaction/retry envelope as `commit_compaction`: the pointer and
         // the replaced snapshot's files are read inside the transaction that
         // swaps it, so a replacement or a commit into the snapshot landing in
@@ -3710,7 +3715,7 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
-        if commit.full_text_run.is_some() {
+        if commit.full_text_run.is_some() || !commit.lookup_runs.is_empty() {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Full-text run publication requires the object-native catalog".to_owned(),
             });
@@ -4494,7 +4499,13 @@ impl MetadataCatalog for CayenneCatalog {
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
+        if manifest.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
         // Same transaction/retry envelope as `commit_compaction`; only the
         // in-txn mutation differs (sequence/id-bounded instead of wholesale).
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
@@ -4572,8 +4583,14 @@ impl MetadataCatalog for CayenneCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
+        if manifest.is_some_and(|m| m.full_text_run.is_some() || !m.lookup_runs.is_empty()) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Index run publication requires the object-native catalog".to_owned(),
+            });
+        }
+        let files = manifest.map(|m| m.files);
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -4658,10 +4675,12 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
-        if manifest.is_some_and(|manifest| manifest.full_text_run.is_some()) {
+        if manifest.is_some_and(|manifest| {
+            manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty()
+        }) {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Full-text runs require the object-native catalog".to_owned(),
             });
@@ -11963,6 +11982,7 @@ mod tests {
                 i64::MAX,
                 &[],
                 None,
+                None,
             )
             .await;
         let pointer_only = catalog
@@ -11970,6 +11990,7 @@ mod tests {
                 &table_id,
                 &compacted_from,
                 &uuid::Uuid::now_v7().to_string(),
+                None,
                 None,
             )
             .await;

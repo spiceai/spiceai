@@ -835,7 +835,17 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
   `ClearColdFiles`, `ClearColdStats`).
 - **Index runs and partitions:** `AddIndexRun`, `RemoveIndexRun` and
-  `AddPartition`.
+  `AddPartition`. A write that builds a lookup-index run finishes it and
+  uploads its object before publishing the data. The record that makes the
+  files live carries `AddIndexRun` for the uploaded run, alongside any
+  full-text run. If its upload fails, the record is not published. If the
+  lookup build cannot complete or its memory admission is refused, the data
+  can commit without coverage and the uncovered files are read in full.
+  A run produced by a read-back build or a background merge is uploaded and
+  registered in a separate record. A replica can therefore load a write's run
+  as soon as it follows the data commit (model: `index-runs`). The split
+  publication control observes live data without its uploaded run
+  (model: `index-runs-split-data-commit`).
 - **Small writes:** the inline tier's rows and deletes, and the insert records
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,
   `RemoveInlinedData`, `AddInlinedDelete`, `SetInlinedDeletesPublished`,

@@ -1011,22 +1011,6 @@ impl CayenneCdcWrite {
             validated_file_keys: std::mem::take(&mut self.validated_file_keys),
             held: None,
         };
-        // The tombstone commits active in the record that makes its replacement
-        // live. Until the publish adds the replacement to the scanned
-        // snapshots, inline-view rebuilds skip it.
-        if let Some(inlined_id) = prepared.inlined_delete_id.clone()
-            && let Some(tombstone) = prepared
-                .durable_payload
-                .as_mut()
-                .and_then(|payload| payload.inline_tombstone.as_mut())
-        {
-            tombstone.published = true;
-            prepared.tombstone_activation = TombstoneActivation::Committed;
-            table
-                .inlined_tombstones_awaiting_publish
-                .lock()
-                .insert(inlined_id);
-        }
         if prepared.catalog_publication().is_none() {
             prepared.retain_files_for_wal_recovery();
             return Err(Error::Internal {
@@ -1049,6 +1033,28 @@ impl CayenneCdcWrite {
                 &publish.prepared_append.final_key_files(),
             )
             .await?;
+        let lookup_runs = table
+            .stage_lookup_runs(
+                publish.prepared_append.staging_snapshot_id(),
+                &publish.prepared_append.final_key_files(),
+            )
+            .await?;
+        // The tombstone commits active in the record that makes its replacement
+        // live. Until the publish adds the replacement to the scanned
+        // snapshots, inline-view rebuilds skip it.
+        if let Some(inlined_id) = prepared.inlined_delete_id.clone()
+            && let Some(tombstone) = prepared
+                .durable_payload
+                .as_mut()
+                .and_then(|payload| payload.inline_tombstone.as_mut())
+        {
+            tombstone.published = true;
+            prepared.tombstone_activation = TombstoneActivation::Committed;
+            table
+                .inlined_tombstones_awaiting_publish
+                .lock()
+                .insert(inlined_id);
+        }
         let catalog = Arc::clone(table.catalog());
 
         if let Some(scope) = crate::catalog::same_record_scope_id()
@@ -1065,6 +1071,7 @@ impl CayenneCdcWrite {
                 &prepared,
                 &manifest_rows,
                 full_text_run.as_ref(),
+                &lookup_runs,
             )
             .await
             {
@@ -1134,7 +1141,7 @@ impl CayenneCdcWrite {
         tokio::spawn(async move {
             let _permit = permit;
             let commit_start = Instant::now();
-            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, full_text_run.as_ref())
+            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, full_text_run.as_ref(), &lookup_runs)
                 .await
             {
                 Ok(()) => {
@@ -1190,6 +1197,7 @@ async fn commit_one_record(
     prepared: &PreparedOnConflictDeletionPublish,
     files: &[SnapshotFile],
     full_text_run: Option<&crate::metadata::IndexRunRecord>,
+    lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> CatalogResult<()> {
     let Some(mut publication) = prepared.catalog_publication() else {
         return Err(CatalogError::InvalidOperationNoSource {
@@ -1199,6 +1207,7 @@ async fn commit_one_record(
     };
     publication.files = files;
     publication.full_text_run = full_text_run;
+    publication.lookup_runs = lookup_runs;
     catalog
         .commit_publications(std::slice::from_ref(&publication))
         .await
@@ -6764,6 +6773,7 @@ struct CheckpointCommitExtras {
     /// See [`MemTierDurableCommit::manifest_files`].
     manifest_files: Vec<SnapshotFile>,
     full_text_run: Option<crate::metadata::IndexRunRecord>,
+    lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
 /// Outcome of a best-effort [`CayenneTableProvider::try_checkpoint_mem_tier`].
@@ -10686,6 +10696,7 @@ impl CayenneTableProvider {
         scope: &RewriteScope,
         cold_cap: Option<i64>,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let clear_through = Self::rewrite_tombstone_clear_bound(scope, cold_cap);
         let cleared_delete_files: Vec<_> = match self
@@ -10714,6 +10725,7 @@ impl CayenneTableProvider {
         // rewrite whose writer has not recorded its output yet records it now,
         // with the conservative `[0, current sequence]` range.
         if self.data_in_object_native_location()
+            && manifest.is_none()
             && self.uncommitted_files.holds_snapshot(new_snapshot_id)
         {
             self.upsert_snapshot_manifest_from_files(
@@ -10732,6 +10744,7 @@ impl CayenneTableProvider {
                 scope,
                 clear_through,
                 read_files,
+                manifest,
             )
             .await;
         if committed.is_ok() {
@@ -10758,6 +10771,7 @@ impl CayenneTableProvider {
         scope: &RewriteScope,
         clear_through: Option<i64>,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         match scope {
             RewriteScope::AllTombstonesFoldedSnapshots { folded } => {
@@ -10777,6 +10791,7 @@ impl CayenneTableProvider {
                         clear_through.unwrap_or(i64::MAX),
                         &folded_ids,
                         read_files,
+                        manifest,
                     )
                     .await
             }
@@ -10794,6 +10809,7 @@ impl CayenneTableProvider {
                         clear_through.unwrap_or(*cutoff),
                         &folded_ids,
                         read_files,
+                        manifest,
                     )
                     .await
             }
@@ -13301,7 +13317,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_full_text_run(snapshot_id, files, sequence, None, false)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], false)
             .await
     }
 
@@ -13349,16 +13365,16 @@ impl CayenneTableProvider {
         Ok(rows)
     }
 
-    /// Records `files` in the manifest of `snapshot_id`, with the full-text
-    /// `run` over them (when given) in the same commit. With
+    /// Records `files` in the manifest of `snapshot_id`, with the uploaded index runs in the same commit. With
     /// `requires_current`, the commit lands only while the catalog still
     /// points at `snapshot_id`.
-    async fn record_files_with_full_text_run(
+    async fn record_files_with_index_runs(
         &self,
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
-        run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        lookup_runs: &[crate::metadata::IndexRunRecord],
         requires_current: bool,
     ) -> Result<()> {
         if files.is_empty() {
@@ -13367,9 +13383,18 @@ impl CayenneTableProvider {
         let rows = self
             .snapshot_file_rows(snapshot_id, files, sequence)
             .await?;
-        let recorded = if let Some(run) = run {
+        let recorded = if full_text_run.is_some() || !lookup_runs.is_empty() {
             self.catalog
-                .append_with_full_text_run(snapshot_id, &rows, run, requires_current)
+                .append_with_index_runs(
+                    snapshot_id,
+                    self.table_id(),
+                    crate::catalog::SnapshotManifest {
+                        files: &rows,
+                        full_text_run,
+                        lookup_runs,
+                    },
+                    requires_current,
+                )
                 .await
         } else if requires_current {
             self.catalog
@@ -13404,7 +13429,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_full_text_run(snapshot_id, files, sequence, None, true)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], true)
             .await
     }
 
@@ -13435,6 +13460,18 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
     ) -> Result<Vec<SnapshotFile>> {
         self.snapshot_file_rows(snapshot_id, files, None).await
+    }
+
+    /// Stage lookup runs for the data files this write will publish.
+    pub(crate) async fn stage_lookup_runs(
+        &self,
+        write_key: &str,
+        files: &[(String, u64)],
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        match &self.lookup_index {
+            Some(index) => index.stage_write_runs(write_key, files).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Build the run over this publication's final file keys and upload it
@@ -15585,14 +15622,22 @@ impl CayenneTableProvider {
             .fail();
         }
         let files = self.uncommitted_files.files(write_key);
-        let index_run = match self
-            .stage_full_text_run(write_key, target_snapshot_id, &files)
-            .await
-        {
+        let staged = async {
+            let full_text_run = self
+                .stage_full_text_run(write_key, target_snapshot_id, &files)
+                .await?;
+            let lookup_runs = if position.is_none() {
+                self.stage_lookup_runs(write_key, &files).await?
+            } else {
+                Vec::new()
+            };
+            Ok((full_text_run, lookup_runs))
+        };
+        let (index_run, lookup_runs) = match staged.await {
             Ok(run) => run,
             Err(error) => {
                 if let Err(cleanup) = self.clear_staging_snapshot_dir(write_key).await {
-                    tracing::debug!(table = self.table_name(), %cleanup, "Full-text write cleanup deferred to orphan collection");
+                    tracing::debug!(table = self.table_name(), %cleanup, "Index write cleanup deferred to orphan collection");
                 }
                 return Err(error);
             }
@@ -15612,21 +15657,23 @@ impl CayenneTableProvider {
                 .await
             }
             (None, StagingWalTargetKind::CurrentSnapshot) => {
-                self.record_files_with_full_text_run(
+                self.record_files_with_index_runs(
                     target_snapshot_id,
                     &files,
                     sequence,
                     index_run.as_ref(),
+                    &lookup_runs,
                     true,
                 )
                 .await
             }
             (None, StagingWalTargetKind::ProtectedSnapshot) => {
-                self.record_files_with_full_text_run(
+                self.record_files_with_index_runs(
                     target_snapshot_id,
                     &files,
                     sequence,
                     index_run.as_ref(),
+                    &lookup_runs,
                     false,
                 )
                 .await
@@ -18043,42 +18090,32 @@ impl CayenneTableProvider {
         &self,
         snapshot_id: &str,
         sequence_number: i64,
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        lookup_runs: &[crate::metadata::IndexRunRecord],
     ) -> CatalogResult<()> {
         self.sync_local_snapshot_dir(snapshot_id).await?;
-        self.set_new_protected_snapshot_sequence(snapshot_id, sequence_number)
-            .await
-    }
-
-    /// Records `snapshot_id`, a protected snapshot this write has just written
-    /// under a new id, at `sequence`, naming its files in the same commit for a
-    /// table in the object-native location: committed apart, a crash between the
-    /// two leaves the files of a snapshot that never became live named, where no
-    /// sweep reclaims them.
-    async fn set_new_protected_snapshot_sequence(
-        &self,
-        snapshot_id: &str,
-        sequence: i64,
-    ) -> CatalogResult<()> {
         let files = self
-            .new_protected_snapshot_manifest(snapshot_id, sequence)
+            .new_protected_snapshot_manifest(snapshot_id, sequence_number)
             .await?;
-        let full_text_run = self
-            .stage_full_text_run(
-                snapshot_id,
-                snapshot_id,
-                &self.uncommitted_files.files(snapshot_id),
-            )
-            .await?;
-        if let Some(run) = full_text_run {
+        if full_text_run.is_some() || !lookup_runs.is_empty() {
             self.catalog
-                .publish_protected_with_full_text_run(snapshot_id, sequence, &files, &run)
+                .publish_protected_with_index_runs(
+                    snapshot_id,
+                    sequence_number,
+                    self.table_id(),
+                    crate::catalog::SnapshotManifest {
+                        files: &files,
+                        full_text_run,
+                        lookup_runs,
+                    },
+                )
                 .await?;
         } else {
             self.catalog
                 .set_snapshot_sequence(
                     &self.table_metadata.table_id,
                     snapshot_id,
-                    sequence,
+                    sequence_number,
                     (!files.is_empty()).then_some(files.as_slice()),
                 )
                 .await?;
@@ -18966,7 +19003,7 @@ impl CayenneTableProvider {
         // The write's files are complete; its caller makes them visible next.
         if let Some((state, observer)) = index_observer {
             // A rewrite replaces files: it is covered before its caller swaps it in.
-            state.finish_write(&observer).await;
+            state.finish_write(&observer, Some(snapshot_id)).await;
         }
 
         Ok((total_rows, writer_ops, stats_accumulator))
@@ -26625,6 +26662,7 @@ impl CayenneTableProvider {
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
                 full_text_run: extras.full_text_run,
+                lookup_runs: extras.lookup_runs,
                 // The files are a protected snapshot's, which is not current.
                 requires_current_snapshot: None,
             },
@@ -30806,17 +30844,10 @@ impl CayenneTableProvider {
             )?
         };
 
-        // Author the new snapshot's manifest BEFORE the commit, so the
-        // publish-before-clear invariant holds when the post-commit prune drops
-        // the old current snapshot's rows (a crash between commit and prune then
-        // leaves the new file set already recorded). This subset rewrite carries
-        // exactly `source_snapshot_id`'s live files forward (unpicked hardlinks +
-        // the re-encoded candidate), so its true range is the merged commit-seq
-        // range over `source_snapshot_id`; fall back to the conservative
-        // `[0, current table sequence]` when the source manifest is unavailable,
-        // which keeps the output always bake-eligible (`min = 0`). Best-effort:
-        // a manifest failure must not fail the compaction, so log and continue —
-        // the scan still resolves files from the directory listing.
+        // Use the merged sequence range of the source snapshot for the
+        // rewritten output and the files it carries forward. A missing input
+        // manifest falls back to [0, current sequence] so the output stays
+        // eligible for a later bake.
         let source_ids = [source_snapshot_id.to_string()];
         let (merged_min, merged_max) = self
             .merged_sequence_range_over_snapshots(&source_ids)
@@ -30826,8 +30857,8 @@ impl CayenneTableProvider {
         // tier's bound, when the manifest listed them.
         let mut new_snapshot_files = None;
         let mut new_snapshot_eligible = None;
-        let manifest_authored = match self
-            .upsert_snapshot_manifest_carrying(
+        let (manifest_authored, native_manifest) = match self
+            .prepare_rewrite_manifest(
                 &new_snapshot_id,
                 ManifestSequenceTag::Uniform {
                     min: merged_min,
@@ -30837,7 +30868,7 @@ impl CayenneTableProvider {
             )
             .await
         {
-            Ok(listed) => {
+            Ok((listed, manifest)) => {
                 new_snapshot_files = Some(listed.len());
                 let tiers = self.context.compaction_picker_config().tiers;
                 new_snapshot_eligible = Some(
@@ -30848,7 +30879,7 @@ impl CayenneTableProvider {
                         })
                         .count(),
                 );
-                true
+                (true, manifest)
             }
             // A table in the object-native location scans only its manifest, so
             // its compaction does not commit a snapshot the manifest lacks.
@@ -30866,9 +30897,19 @@ impl CayenneTableProvider {
                     "Failed to author snapshot manifest before subset small-file compaction commit; \
                      scan falls back to directory listing"
                 );
-                false
+                (false, None)
             }
         };
+
+        let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
+        let native_manifest =
+            native_manifest
+                .as_deref()
+                .map(|files| crate::catalog::SnapshotManifest {
+                    files,
+                    full_text_run: None,
+                    lookup_runs: &lookup_runs,
+                });
 
         // The vector rows the commit retires, read with writers held, so they are the
         // rows it clears; their files are removed once it lands.
@@ -30991,6 +31032,7 @@ impl CayenneTableProvider {
                     },
                     None,
                     fenced_files,
+                    native_manifest,
                 )
                 .await
             } else {
@@ -31000,6 +31042,7 @@ impl CayenneTableProvider {
                         source_snapshot_id,
                         &new_snapshot_id,
                         fenced_files,
+                        native_manifest,
                     )
                     .await
             };
@@ -31033,6 +31076,9 @@ impl CayenneTableProvider {
                 return Err(Error::Catalog { source: e });
             }
 
+            if native_manifest.is_some() {
+                self.uncommitted_files.forget(&new_snapshot_id);
+            }
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             outcome.disarm();
@@ -35116,6 +35162,39 @@ impl CayenneTableProvider {
         Ok(files)
     }
 
+    // Native rewrites name their files in the pointer commit. The directory-backed
+    // catalog keeps its existing manifest preparation and fallback.
+    async fn prepare_rewrite_manifest(
+        &self,
+        snapshot: &str,
+        tag: ManifestSequenceTag,
+        carried: Vec<SnapshotFile>,
+    ) -> CatalogResult<(Vec<(String, u64)>, Option<Vec<SnapshotFile>>)> {
+        let (files, rows) = self.snapshot_manifest_rows(snapshot, tag, carried).await?;
+        if self.data_in_object_native_location() {
+            Ok((files, Some(rows)))
+        } else {
+            self.record_snapshot_manifest(snapshot, &rows).await?;
+            Ok((files, None))
+        }
+    }
+
+    async fn stage_rewrite_lookup_runs(
+        &self,
+        snapshot: &str,
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        match self
+            .stage_lookup_runs(snapshot, &self.uncommitted_files.files(snapshot))
+            .await
+        {
+            Ok(runs) => Ok(runs),
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(snapshot).await;
+                Err(error)
+            }
+        }
+    }
+
     /// The files of `snapshot_id` and its complete manifest rows, as
     /// [`Self::upsert_snapshot_manifest_carrying`] records them.
     async fn snapshot_manifest_rows(
@@ -36936,19 +37015,9 @@ impl CayenneTableProvider {
             &self.pk_deletion_strategy,
         )?;
 
-        // Manifest snapshot model (phase 1c): record the new snapshot's COMPLETE
-        // data-file set BEFORE the commit clears this table's tombstones.
-        // `commit_snapshot_rewrite` drops the delete file / insert record /
-        // snapshot-sequence rows this rewrite folded in, in one transaction, so
-        // the manifest must be durable first to honour the publish-before-clear
-        // invariant (a new file set is published before the old deletions are
-        // cleared). The prune (`prune_snapshot_manifest_to`) is deferred to
-        // AFTER the commit succeeds, so a failed commit leaves the still-current
-        // OLD snapshot's manifest rows intact (only harmless orphan rows for the
-        // abandoned new snapshot remain, which the next successful prune
-        // removes). Best-effort: a manifest failure must not resurrect deleted
-        // rows or lose the rewrite, so log and continue — the scan still reads
-        // the directory until the manifest becomes the file source.
+        // Keep the complete manifest with the replacement. The native catalog
+        // makes the data and lookup runs visible in the pointer commit. The
+        // legacy catalog records the manifest before clearing tombstones.
         //
         // Merged range: this rewrite materializes the FULL visible stream
         // (`visible_file_stream_for_rewrite` = the whole `scan`, i.e. the current
@@ -37000,17 +37069,18 @@ impl CayenneTableProvider {
             }
         }
 
-        let manifest_listed = match self
-            .upsert_snapshot_manifest_from_files(
+        let (manifest_listed, native_manifest) = match self
+            .prepare_rewrite_manifest(
                 &new_snapshot_id,
                 ManifestSequenceTag::Uniform {
                     min: merged_min,
                     max: merged_max,
                 },
+                Vec::new(),
             )
             .await
         {
-            Ok(files) => Some(files),
+            Ok((files, manifest)) => (Some(files), manifest),
             // A table in the object-native location scans only its manifest, so
             // its compaction does not commit a snapshot the manifest lacks.
             Err(error) if self.data_in_object_native_location() => {
@@ -37027,9 +37097,19 @@ impl CayenneTableProvider {
                     "Failed to populate snapshot manifest before compaction commit; \
                      scan falls back to directory listing"
                 );
-                None
+                (None, None)
             }
         };
+
+        let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
+        let native_manifest =
+            native_manifest
+                .as_deref()
+                .map(|files| crate::catalog::SnapshotManifest {
+                    files,
+                    full_text_run: None,
+                    lookup_runs: &lookup_runs,
+                });
 
         // --- Commit: concurrent-append guard + fenced catalog commit + in-memory
         // swap, all under one `listing_fence.write()` so the append guard is
@@ -37192,6 +37272,7 @@ impl CayenneTableProvider {
                     &scope,
                     cold_cap,
                     read_files.as_deref(),
+                    native_manifest,
                 )
                 .await
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
@@ -37261,6 +37342,9 @@ impl CayenneTableProvider {
                     return Ok(false);
                 }
                 return Err(Error::Catalog { source: e });
+            }
+            if native_manifest.is_some() {
+                self.uncommitted_files.forget(&new_snapshot_id);
             }
             #[cfg(test)]
             self.run_test_post_catalog_commit_hook().await;
@@ -40366,6 +40450,7 @@ impl CayenneTableProvider {
                 "subset-compaction",
             )
             .await?;
+        let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
 
         // --- Phase 3: CAS commit. ---
         let phase2_rewrite_ms = phase2_start.elapsed().as_millis();
@@ -40377,7 +40462,13 @@ impl CayenneTableProvider {
                 &old_ids,
                 &new_snapshot_id,
                 fence_max_delete_seq,
-                manifest.as_deref(),
+                manifest
+                    .as_deref()
+                    .map(|files| crate::catalog::SnapshotManifest {
+                        files,
+                        full_text_run: None,
+                        lookup_runs: &lookup_runs,
+                    }),
             )
             .await
         {
@@ -41350,6 +41441,7 @@ impl CayenneTableProvider {
                 "seq-prefix-bake",
             )
             .await?;
+        let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
         let swapped = match self
@@ -41359,7 +41451,13 @@ impl CayenneTableProvider {
                 &old_ids,
                 &new_snapshot_id,
                 fence_max_delete_seq,
-                manifest.as_deref(),
+                manifest
+                    .as_deref()
+                    .map(|files| crate::catalog::SnapshotManifest {
+                        files,
+                        full_text_run: None,
+                        lookup_runs: &lookup_runs,
+                    }),
             )
             .await
         {
@@ -52364,11 +52462,23 @@ impl CayenneTableProvider {
                 let full_text_run = self
                     .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
                     .await?;
-                self.record_files_with_full_text_run(
+                let lookup_runs = match self.stage_lookup_runs(&current_snapshot_id, &written).await
+                {
+                    Ok(runs) => runs,
+                    Err(error) => {
+                        self.uncommitted_files.drop_files(
+                            &current_snapshot_id,
+                            written.iter().map(|(name, _)| name.as_str()),
+                        );
+                        return Err(error);
+                    }
+                };
+                self.record_files_with_index_runs(
                     &current_snapshot_id,
                     &written,
                     None,
                     full_text_run.as_ref(),
+                    &lookup_runs,
                     true,
                 )
                 .await?;
@@ -52475,6 +52585,20 @@ impl CayenneTableProvider {
                 )
                 .await?;
 
+            let lookup_runs = match self
+                .stage_lookup_runs(
+                    &new_snapshot_id,
+                    &self.uncommitted_files.files(&new_snapshot_id),
+                )
+                .await
+            {
+                Ok(runs) => runs,
+                Err(error) => {
+                    self.uncommitted_files.forget(&new_snapshot_id);
+                    return Err(error);
+                }
+            };
+
             // The snapshot holds every row of the inline corpus and of a seal
             // shadow, both of which the source was acknowledged for when they
             // were written, so no replay would remove a second copy: the commit
@@ -52541,6 +52665,7 @@ impl CayenneTableProvider {
                         keep_file_statistics_of: Some(self.get_current_snapshot_id()),
                         manifest_files,
                         full_text_run,
+                        lookup_runs,
                     },
                 )
                 .await;
@@ -55177,6 +55302,9 @@ impl CayenneTableProvider {
             commit.insert_records = insert_records;
             commit.manifest_files = manifest_files;
             commit.full_text_run = full_text_run;
+            commit.lookup_runs = self
+                .stage_lookup_runs(snapshot_id, &self.uncommitted_files.files(snapshot_id))
+                .await?;
             self.catalog.commit_mem_tier_durable(commit).await?;
             self.catalog.commit_pending_for(&table_id).await?;
             Ok::<_, Error>(())
@@ -55315,6 +55443,9 @@ impl CayenneTableProvider {
         let full_text_run = self
             .stage_full_text_run(staging_snapshot_id, &target_snapshot_id, &final_key_files)
             .await?;
+        let lookup_runs = self
+            .stage_lookup_runs(staging_snapshot_id, &final_key_files)
+            .await?;
         let publication = InlineFlushPublication::begin(self);
         let committed = if final_key_directory.is_some() {
             // The files and the removal of the entries whose rows they hold are
@@ -55332,6 +55463,7 @@ impl CayenneTableProvider {
                 Ok(manifest_files) => {
                     commit.manifest_files = manifest_files;
                     commit.full_text_run = full_text_run;
+                    commit.lookup_runs = lookup_runs;
                     let (buffered, after) = crate::catalog::with_same_record_commits(async {
                         self.catalog.commit_mem_tier_durable(commit).await?;
                         #[cfg(test)]
@@ -67665,6 +67797,7 @@ mod tests {
                 &RewriteScope::AllTombstonesFoldedSnapshots {
                     folded: folded.clone(),
                 },
+                None,
                 None,
                 None,
             )
@@ -91826,6 +91959,7 @@ mod tests {
                 &table_id,
                 &provider.get_current_snapshot_id(),
                 &new_snapshot,
+                None,
                 None,
             )
             .await
