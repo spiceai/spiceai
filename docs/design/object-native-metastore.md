@@ -75,21 +75,26 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
 - **A replica's query sees every commit acknowledged at least S (the view
-  lag) before it started.** S is the dataset's scan view lag, the one a
-  read-only `changes` dataset's writer reuses a view for
+  lag) before it started, except while loading lookup index runs.** A replica
+  serves a new version once it has loaded its lookup index runs. Until then it
+  serves the previous version even past S, and
+  `dataset_acceleration_replica_lag_ms` reports the gap. With S = 0, the query
+  waits for the new version and its lookup index under the head-read deadline.
+  S is the dataset's scan view lag, the one a read-only `changes` dataset's
+  writer reuses a view for
   (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the
   freshness goal the tuner runs toward when that is shorter), and it applies
-  to every dataset a replica follows; with S = 0 replicas are strict. A query
-  serves a state confirmed by a conditional GET of the head sent at most S
-  before the query arrived, or else sent after it arrived and shared with the
+  to every dataset a replica follows. A query normally serves a state confirmed
+  by a conditional GET of the head sent at most S before the query arrived, or
+  else sent after it arrived and shared with the
   queries around it. A write statement's reads always take the second path. A
   background refresh confirms the head every S/2 while the table is queried,
   so a queried table costs each replica about two head reads per S, however
   many queries it serves. A query with no such state whose GET has not
   returned within G (the head-read deadline, 10 s) of its send fails with an
   error rather than answer from a state it could not confirm, so while the
-  destination is unreachable replicas fail queries once their state is older
-  than S, instead of serving old state (model: `reads-bounded`, a staleness
+  destination is unreachable replicas without a confirmed head awaiting its
+  index fail queries once their state is older than S (model: `reads-bounded`, a staleness
   bound of one tick, and `reads-linearizable`, S = 0). A query that runs past
   the retention T may find a file reclaimed and fails with an error, never
   other rows (model: `dataset-query-expiry*`).
@@ -110,7 +115,8 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   confirms the latest head before it serves sees every write acknowledged
   before the query started, wherever it was made; replicas do this with a zero
   view lag, and by default serve every write acknowledged at least the lag
-  before the query (above). The writing node serves its own state instead, including buffered
+  before the query, subject to the lookup index load above. The writing node
+  serves its own state, including buffered
   writes, which are queryable before they commit, as today. So a read there
   can see a value that a crash, a fence or an unresolved commit then drops; that
   value was never acknowledged. The writer could serve only committed state

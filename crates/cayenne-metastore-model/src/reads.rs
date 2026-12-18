@@ -4,7 +4,10 @@
 //! Read freshness against real time. A writer completes commits; a reader
 //! keeps a cached head with the time its GET was sent and answers queries from
 //! it when it is fresh for the staleness bound S, otherwise it waits for a
-//! newer GET. Several queries may share one GET. A GET observes the head when
+//! newer GET. A confirmed head that needs lookup index runs waits for their
+//! load. While it waits, a bounded replica may still answer from its previous
+//! cache, even after S; a strict replica still requires a fresh served head.
+//! Several queries may share one GET. A GET observes the head when
 //! it is sent, the worst case for freshness, and responses can arrive late and
 //! out of order. With S = 0, events within one tick are ordered, so a query must
 //! see a commit that completed earlier in its tick; with S > 0 times compare by
@@ -38,8 +41,10 @@ fn times(s: &mut State) -> impl Iterator<Item = &mut Time> {
         let from = q.from.as_mut().map(|c| [&mut c.sent, &mut c.received]);
         std::iter::once(&mut q.start).chain(from.into_iter().flatten())
     });
+    let loading = s.loading.as_mut().map(|c| [&mut c.sent, &mut c.received]);
     cache
         .into_iter()
+        .chain(loading.into_iter().flatten())
         .chain(&mut s.completed)
         .chain(gets)
         .chain(queries)
@@ -89,6 +94,7 @@ struct Query {
     from: Option<Copy>,
     /// A GET response arrived after the query started and before it was served.
     waited: bool,
+    waiting_for_index: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[expect(
@@ -103,6 +109,7 @@ pub(crate) struct State {
     /// Completion time of each commit, in commit order.
     completed: Vec<Time>,
     cache: Copy,
+    loading: Option<Copy>,
     /// GETs in flight: the head they observed and when they were sent.
     gets: Vec<(u8, Time)>,
     sent: u8,
@@ -122,6 +129,7 @@ pub(crate) enum Action {
     Commit,
     Send,
     Deliver(usize),
+    IndexReady,
     Start(usize),
     Serve(usize),
 }
@@ -178,6 +186,7 @@ mod tests {
             served: None,
             from: None,
             waited: false,
+            waiting_for_index: false,
         };
         let cache = Copy {
             commit: 0,
@@ -197,6 +206,7 @@ impl Model for Protocol {
             head: 0,
             completed: vec![],
             cache: Copy::default(),
+            loading: None,
             gets: vec![],
             sent: 0,
             queries: vec![None; QUERIES],
@@ -212,6 +222,9 @@ impl Model for Protocol {
         a.extend([Action::Tick, Action::Commit, Action::Send]);
         for j in 0..s.gets.len() {
             a.push(Action::Deliver(j));
+        }
+        if s.loading.is_some() {
+            a.push(Action::IndexReady);
         }
         for q in 0..QUERIES {
             a.extend([Action::Start(q), Action::Serve(q)]);
@@ -248,11 +261,20 @@ impl Model for Protocol {
                 next.gets.remove(j);
                 if commit >= s.cache.commit {
                     // A reader never adopts a lower head.
-                    next.cache = Copy {
+                    let received = Copy {
                         commit,
                         sent,
                         received: now,
                     };
+                    if self.has("index-load") && commit > s.cache.commit {
+                        // One load at a time. The next GET can confirm the
+                        // newer head again after this load completes.
+                        if s.loading.is_none() {
+                            next.loading = Some(received);
+                        }
+                    } else {
+                        next.cache = received;
+                    }
                     for q in next.queries.iter_mut().flatten() {
                         if q.served.is_none() {
                             q.waited = true;
@@ -261,6 +283,9 @@ impl Model for Protocol {
                 } else {
                     next.late_ignored = true;
                 }
+            }
+            Action::IndexReady => {
+                next.cache = next.loading.take()?;
             }
             Action::Start(q) => {
                 if s.queries[q].is_some() {
@@ -274,11 +299,14 @@ impl Model for Protocol {
                     served: None,
                     from: None,
                     waited: false,
+                    waiting_for_index: false,
                 });
             }
             Action::Serve(q) => {
                 let query = s.queries[q]?;
-                if query.served.is_some() || !self.fresh(s.cache, query) {
+                let waiting_for_index =
+                    s.loading.is_some() && self.s > 0 && !self.fresh(s.cache, query);
+                if query.served.is_some() || (!waiting_for_index && !self.fresh(s.cache, query)) {
                     return None;
                 }
                 next.cached_answer |= !query.waited;
@@ -290,6 +318,7 @@ impl Model for Protocol {
                 next.queries[q] = Some(Query {
                     served: Some(s.cache.commit),
                     from: Some(s.cache),
+                    waiting_for_index,
                     ..query
                 });
             }
@@ -308,6 +337,7 @@ impl Model for Protocol {
             Action::Commit => "the writer completes a commit".into(),
             Action::Send => "the reader sends a head GET".into(),
             Action::Deliver(i) => format!("GET response {i} arrives"),
+            Action::IndexReady => "lookup index load completes".into(),
             Action::Start(q) => format!("query {q} starts"),
             Action::Serve(q) => format!("query {q} is answered from the cache"),
         }
@@ -361,6 +391,13 @@ impl Model for Protocol {
                 Tone::Actor,
             ),
         ];
+        if let Some(loading) = last.loading {
+            boxes.push((
+                "LOOKUP INDEX LOAD".into(),
+                vec![format!("commit {}", loading.commit)],
+                Tone::Staged,
+            ));
+        }
         if !last.gets.is_empty() {
             boxes.push((
                 "GETS IN FLIGHT".into(),
@@ -422,10 +459,17 @@ impl Model for Protocol {
                         )
                         .to(reader)
                         .tone(Tone::Gone)
+                    } else if self.has("index-load") && c > before.cache.commit {
+                        Event::on(head, format!("response: commit {c} needs lookup indexes"))
+                            .to(reader)
                     } else {
                         Event::on(head, format!("response: cache now commit {c}")).to(reader)
                     }
                 }
+                Action::IndexReady => Event::on(
+                    reader,
+                    format!("index ready: cache now commit {}", after.cache.commit),
+                ),
                 Action::Start(q) => Event::on(3 + q, "start").tone(Tone::Actor),
                 Action::Serve(q) => {
                     let served = after.queries[q].and_then(|x| x.served).unwrap_or(0);
@@ -450,7 +494,7 @@ impl Model for Protocol {
                                 .iter()
                                 .filter(|&&t| !within(t, m.s, q.start))
                                 .count();
-                            usize::from(v) >= required
+                            (m.s > 0 && q.waiting_for_index) || usize::from(v) >= required
                         })
                     })
                 },
@@ -487,6 +531,23 @@ impl Model for Protocol {
                         .iter()
                         .flatten()
                         .all(|q| q.served.is_none_or(|v| v >= q.token))
+                },
+            ));
+        }
+        if self.s > 0 && self.has("index-load") {
+            p.push(Property::sometimes(
+                "query serves past S while a newer head waits for its lookup index",
+                |m: &Protocol, s: &State| {
+                    s.queries.iter().flatten().any(|q| {
+                        q.waiting_for_index
+                            && q.served.is_some_and(|version| {
+                                usize::from(version)
+                                    < s.completed
+                                        .iter()
+                                        .filter(|&&t| !within(t, m.s, q.start))
+                                        .count()
+                            })
+                    })
                 },
             ));
         }

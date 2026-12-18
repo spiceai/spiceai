@@ -696,7 +696,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-linearizable",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 0,
             seed: None,
             failure: "",
@@ -704,7 +704,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-bounded",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 1,
             seed: None,
             failure: "",

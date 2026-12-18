@@ -50,6 +50,7 @@ spicepod:
         mode: file
         refresh_mode: changes
         primary_key: o_id
+        indexes: { o_id: enabled }
         params:
           # Commit the in-memory CDC tier on every tick, so the replica sees
           # each change soon after the writer applies it.
@@ -118,10 +119,29 @@ steps:
   - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
     only: a
 
+  # The new file is indexed on B before any point lookup can trigger read-back.
+  - wait-metric: { name: cayenne_lookup_index_files, labels: { table: orders, shape: o_id, coverage: covered }, above: 0, timeout: 30s }
+    only: b
+  - mark-metrics: before_append
+    only: b
+  - source-exec:
+      src: INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1001, 1500) AS i;
+    only: a
+  - query: SELECT count(*) AS n FROM orders WHERE o_id BETWEEN 1001 AND 1500
+    expect: { rows: [['500']] }
+    eventually: 60s
+    only: b
+  - wait-metric: { name: cayenne_lookup_index_files, labels: { table: orders, shape: o_id, coverage: covered }, increases: true, since: before_append, timeout: 30s }
+    only: b
+  - explain: SELECT o_id, o_total FROM orders WHERE o_id = 1379
+    contains: ['lookup_index=o_id', 'uncovered_files=0']
+    only: b
+  - query: SELECT o_id, o_total FROM orders WHERE o_id = 1379
+    only: b
+
   # Changes A applies reach B.
   - source-exec:
       src: |
-        INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1001, 1500) AS i;
         UPDATE orders SET o_status = 'F', o_total = o_total + 1 WHERE o_id % 7 = 0;
         DELETE FROM orders WHERE o_id % 11 = 0;
     only: a
