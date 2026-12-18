@@ -2589,9 +2589,8 @@ impl Drop for BlobHold {
 /// columns; a table wider than this stores them as an object. At most half
 /// the head log's spill threshold ([`inline_table_stats`]), so a statistics
 /// record that carries them stays in the log's window instead of spilling to
-/// an object of its own. A record that also names many sketched files can
-/// still spill, but only a record that publishes new NDV sketches names any,
-/// and those publish only as their estimates move.
+/// an object of its own. A record that also names many files its NDV
+/// sketches newly cover can still spill.
 pub(super) const INLINE_TABLE_STATS_MAX_BYTES: usize = 8 * 1024;
 
 /// The reference a statistics record carries column statistics `bytes` in,

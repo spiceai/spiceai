@@ -1406,8 +1406,8 @@ hint (`statistics_to_inexact`).
   record, so the record carries them itself (`ObjRef.inline`) up to 8 KiB
   (`INLINE_TABLE_STATS_MAX_BYTES`, at most half the head log's spill
   threshold, so a record of one statistics update usually stays in the log's
-  window; one that also publishes NDV sketches names the files they cover and
-  can still spill), and a record that replaces them leaves no object; a table
+  window; one that also names many files its NDV sketches newly cover can
+  still spill), and a record that replaces them leaves no object; a table
   too wide for that
   stores them as a blob. They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
