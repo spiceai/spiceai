@@ -232,8 +232,6 @@ x509-certificate.workspace = true
 vortex.workspace = true
 vortex-datafusion.workspace = true
 
-[build-dependencies]
-
 [dev-dependencies]
 cayenne = { path = "../cayenne" }
 anyhow.workspace = true
