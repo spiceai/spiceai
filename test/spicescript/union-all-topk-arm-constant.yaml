@@ -1,0 +1,84 @@
+name: union-all-topk-arm-constant
+duration: 4s
+description: >
+  `ORDER BY <arm constant>, <column> LIMIT n` over a `UNION ALL` whose arms tag
+  their rows with different constants returns the first rows of the arm with
+  the smallest tag, matching DuckDB, on multi-file Parquet read in place and
+  accelerated into Cayenne. The partitioned TopK under the merge keeps the
+  per-arm constant in its sort key, so a threshold one arm learns on the column
+  alone cannot discard the rows another arm needs (spiceai/datafusion#338). The
+  last query is the one the MCP `sample_distinct_columns` tool runs.
+
+sources:
+  lake: { kind: files }
+  # The oracle: the same generated rows, loaded into DuckDB.
+  ref: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: union-all-topk-arm-constant
+  datasets:
+    - from: 'file://${sources.lake.path}/t/'
+      name: t
+      params: { file_format: parquet }
+
+defaults:
+  expect:
+    oracle: ref
+  compare-variants: false
+
+steps:
+  - generate:
+      lake:
+        table: t
+        rows: 20000
+        seed: 11
+        primary-key: id
+        format: parquet
+        files: 8
+        columns:
+          - { name: id, sequence: 0 }
+          - { name: status, choice: [cancelled, new, paid, refunded, shipped] }
+    mirror: ref
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['20000']] }
+  # Each query once with the answer SQL semantics give, once against DuckDB.
+  # The tag-5 arm holds the smallest ids; only tag-1 rows may come back.
+  - query: >-
+      SELECT 5 AS c0, id AS c1 FROM t
+      UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE id >= 15000
+      ORDER BY c0, c1 LIMIT 3
+    expect: { rows: [['1', '15000'], ['1', '15001'], ['1', '15002']] }
+  - query: >-
+      SELECT 5 AS c0, id AS c1 FROM t
+      UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE id >= 15000
+      ORDER BY c0, c1 LIMIT 3
+  # The key the bug dropped: the partitioned TopK sorts on the arm's constant first.
+  - explain: >-
+      SELECT 5 AS c0, id AS c1 FROM t
+      UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE id >= 15000
+      ORDER BY c0, c1 LIMIT 3
+    contains: ['TopK(fetch=3), expr=[c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST], preserve_partitioning=[true]']
+  - query: >-
+      SELECT 5 AS c0, id AS c1 FROM t
+      UNION ALL SELECT 3 AS c0, id AS c1 FROM t WHERE id >= 10000
+      UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE id >= 15000
+      ORDER BY c0, c1 LIMIT 3
+  - query: >-
+      SELECT status, priority FROM (
+        SELECT status, 1 AS priority FROM (SELECT DISTINCT status FROM t)
+        UNION ALL SELECT status, 2 AS priority FROM t
+      ) combined ORDER BY priority, status LIMIT 6
+    expect:
+      rows: [['cancelled', '1'], ['new', '1'], ['paid', '1'], ['refunded', '1'], ['shipped', '1'], ['cancelled', '2']]
+  - query: >-
+      SELECT status, priority FROM (
+        SELECT status, 1 AS priority FROM (SELECT DISTINCT status FROM t)
+        UNION ALL SELECT status, 2 AS priority FROM t
+      ) combined ORDER BY priority, status LIMIT 6
