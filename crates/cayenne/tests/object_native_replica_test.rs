@@ -1685,3 +1685,965 @@ async fn a_leased_standby_is_in_the_writers_own_location() {
     assert!(standby.copy_of().is_none());
     assert!(writer.copy_of().is_none());
 }
+
+async fn copy_test_rows(instance: &Instance) -> datafusion::error::Result<Vec<(i64, i64)>> {
+    let batches = instance
+        .ctx
+        .sql("SELECT id, v FROM orders ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            let values = |column| {
+                batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+            };
+            (0..batch.num_rows()).map(move |row| (values(0).value(row), values(1).value(row)))
+        })
+        .collect())
+}
+
+async fn copy_test_replica(
+    catalog: &Arc<ObjectNativeCatalog>,
+    store: &Arc<dyn ObjectStore>,
+) -> Instance {
+    let path = catalog
+        .get_table(TABLE)
+        .await
+        .expect("replica metadata")
+        .path;
+    let replica = Instance {
+        catalog: Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    let table = replica
+        .builder(store, &path)
+        .open(TABLE)
+        .await
+        .expect("open table");
+    replica.register(table);
+    replica
+}
+
+#[derive(Debug)]
+struct GateCopyHead {
+    inner: Arc<dyn ObjectStore>,
+    path: parking_lot::Mutex<Option<Path>>,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl std::fmt::Display for GateCopyHead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GateCopyHead")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for GateCopyHead {
+    async fn get_opts(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let hold = options.head && {
+            let mut chosen = self.path.lock();
+            if chosen.as_ref() == Some(path) {
+                chosen.take();
+                true
+            } else {
+                false
+            }
+        };
+        if hold {
+            self.entered.add_permits(1);
+            self.release
+                .acquire()
+                .await
+                .expect("gate stays open")
+                .forget();
+        }
+        self.inner.get_opts(path, options).await
+    }
+
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Uses separate stores to deliver data, WAL and heads in either order.
+#[tokio::test]
+async fn a_copy_serves_complete_commits_as_objects_arrive() {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    let writer_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let copy_objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let requests = Arc::new(FaultStore::new(Arc::clone(&copy_objects)));
+    let gate = Arc::new(GateCopyHead {
+        inner: Arc::clone(&requests) as Arc<dyn ObjectStore>,
+        path: parking_lot::Mutex::new(None),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let copy_store = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+    let (writer, url) = Instance::open(&writer_store, Access::Writer).await;
+    writer.register(
+        writer
+            .builder(&writer_store, &url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: url,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create writer table"),
+    );
+    writer.insert(1, 1).await.expect("first commit");
+
+    let prefix = writer
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("writer catalog")
+        .dataset_log(TABLE)
+        .expect("dataset log");
+    let head = prefix.clone().join("head");
+    let source_head = || async {
+        writer_store
+            .get(&head)
+            .await
+            .expect("writer head")
+            .bytes()
+            .await
+            .expect("head bytes")
+    };
+    let list = || async {
+        writer_store
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list writer objects")
+    };
+    let replicate = |key: Path| {
+        let source = Arc::clone(&writer_store);
+        let destination = Arc::clone(&copy_objects);
+        async move {
+            let bytes = source
+                .get(&key)
+                .await
+                .expect("source object")
+                .bytes()
+                .await
+                .expect("bytes");
+            destination
+                .put(&key, bytes.into())
+                .await
+                .expect("replicate object");
+        }
+    };
+    let initial_head = source_head().await;
+    let initial: HashSet<_> = list().await.into_iter().collect();
+    for key in &initial {
+        if key != &head {
+            replicate(key.clone()).await;
+        }
+    }
+    copy_objects
+        .put(&head, initial_head.clone().into())
+        .await
+        .expect("replicate initial head");
+    let copy = Arc::new(
+        open_copy(Arc::clone(&copy_store))
+            .await
+            .expect("open initial copy"),
+    );
+    let (first, second) = tokio::join!(
+        copy_test_replica(&copy, &copy_store),
+        copy_test_replica(&copy, &copy_store)
+    );
+    let read_copy_commit = || async {
+        object_store_occ::headlog::Reader::open_copy(Arc::clone(&copy_objects), prefix.clone())
+            .await
+            .expect("read the replicated log")
+            .0
+            .state()
+            .head
+            .commit
+    };
+    let initial_commit = read_copy_commit().await;
+    assert_eq!(
+        copy_test_rows(&first).await.expect("initial copy rows"),
+        [(1, 10)]
+    );
+    assert_eq!(
+        copy_test_rows(&second).await.expect("initial copy rows"),
+        [(1, 10)]
+    );
+    writer.insert(2, 2).await.expect("second commit");
+    let middle: HashSet<_> = list().await.into_iter().collect();
+    let second_data: Vec<_> = middle
+        .difference(&initial)
+        .filter(|key| key.as_ref().ends_with(".vortex"))
+        .cloned()
+        .collect();
+    assert_eq!(second_data.len(), 1);
+    for key in middle.difference(&initial) {
+        replicate(key.clone()).await;
+    }
+    assert_eq!(
+        copy_test_rows(&first).await.expect("data before head"),
+        [(1, 10)]
+    );
+    writer.insert(3, 3).await.expect("third commit");
+    // Select the head before listing the immutable objects it may reference.
+    let third_head = source_head().await;
+    let final_keys = list().await;
+    let third_data: Vec<_> = final_keys
+        .iter()
+        .filter(|key| !middle.contains(*key) && key.as_ref().ends_with(".vortex"))
+        .cloned()
+        .collect();
+    assert_eq!(third_data.len(), 1);
+    for key in final_keys {
+        if !middle.contains(&key) && !third_data.contains(&key) {
+            replicate(key).await;
+        }
+    }
+    *gate.path.lock() = Some(third_data[0].clone());
+    copy_objects
+        .put(&head, third_head.clone().into())
+        .await
+        .expect("replicate metadata before the third file");
+    let expect_rows = |wanted: Vec<(i64, i64)>| {
+        let first = &first;
+        let second = &second;
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let (a, b) = tokio::join!(copy_test_rows(first), copy_test_rows(second));
+                    let a = a.expect("query on first copy table");
+                    let b = b.expect("query on second copy table");
+                    if a == wanted && b == wanted {
+                        return;
+                    }
+                    assert!(
+                        wanted.starts_with(&a) && wanted.starts_with(&b),
+                        "{a:?} {b:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("both replica tables catch up");
+        }
+    };
+    expect_rows(vec![(1, 10), (2, 20)]).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("the background follower starts checking the pending file")
+        .expect("gate stays open")
+        .forget();
+    let provider = first.ctx.table_provider(TABLE).await.expect("copy table");
+    let provider = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("Cayenne provider");
+    let waiting = provider.replica_lag().expect("waiting lag");
+    let waiting = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            assert_eq!(
+                copy_test_rows(&first)
+                    .await
+                    .expect("query while the presence check is held"),
+                [(1, 10), (2, 20)]
+            );
+            let lag = provider.replica_lag().expect("waiting lag");
+            if lag >= waiting + Duration::from_millis(25) {
+                break lag;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("queries return while the presence check is held and lag grows");
+    gate.release.add_permits(1);
+
+    copy_objects
+        .put(&head, initial_head.into())
+        .await
+        .expect("older head arrives out of order");
+    assert_eq!(
+        copy_test_rows(&first).await.expect("lower head"),
+        [(1, 10), (2, 20)]
+    );
+    replicate(third_data[0].clone()).await;
+    copy_objects
+        .put(&head, third_head.into())
+        .await
+        .expect("restore the latest head");
+    let expected_revision = read_copy_commit().await - initial_commit;
+    expect_rows(vec![(1, 10), (2, 20), (3, 30)]).await;
+    let table_id = copy.get_table(TABLE).await.expect("copy table").table_id;
+    let mut last_revision = 0;
+    let caught_up = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = copy
+                .follow_commits(&table_id, expected_revision)
+                .await
+                .expect("confirm copy head");
+            if status.revision == expected_revision {
+                break;
+            }
+            assert!(status.revision < expected_revision);
+            last_revision = status.revision;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        caught_up.is_ok(),
+        "served revision {last_revision}, expected {expected_revision}; failed presence checks: {:?}",
+        requests
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Head && request.result.is_err())
+            .map(|request| request.path.as_ref())
+            .collect::<HashSet<_>>(),
+    );
+    let settled = provider.replica_lag().expect("served lag");
+    assert!(settled >= waiting, "{settled:?} < {waiting:?}");
+    assert_eq!(
+        copy_test_rows(&first).await.expect("another query"),
+        [(1, 10), (2, 20), (3, 30)]
+    );
+    assert_eq!(provider.replica_lag(), Some(settled));
+    let log = requests.log();
+    for key in [&second_data[0], &third_data[0]] {
+        assert_eq!(
+            log.iter()
+                .filter(|call| call.op == Op::Head && &call.path == key && call.result.is_ok())
+                .count(),
+            1,
+            "one successful presence check for {key}"
+        );
+    }
+
+    Box::pin(copy_missing_file_and_recovery(
+        &writer,
+        &first,
+        &copy,
+        &writer_store,
+        &copy_objects,
+        &requests,
+        replicate,
+    ))
+    .await;
+    assert_no_mutations(&requests, 0);
+}
+
+async fn copy_missing_file_and_recovery<F, Fut>(
+    writer: &Instance,
+    replica: &Instance,
+    copy: &ObjectNativeCatalog,
+    source: &Arc<dyn ObjectStore>,
+    destination: &Arc<dyn ObjectStore>,
+    requests: &FaultStore,
+    replicate: F,
+) where
+    F: Fn(Path) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    use std::time::Duration;
+
+    async fn keys(store: &dyn ObjectStore) -> std::collections::HashSet<Path> {
+        store
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .expect("list objects")
+    }
+    let head = copy.dataset_log(TABLE).expect("dataset log").join("head");
+    let source_head = || async {
+        source
+            .get(&head)
+            .await
+            .expect("writer head")
+            .bytes()
+            .await
+            .expect("head bytes")
+    };
+    let before = keys(source.as_ref()).await;
+    writer
+        .run("INSERT OVERWRITE orders VALUES (4, 40)")
+        .await
+        .expect("replace rows");
+    let replacement_head = source_head().await;
+    let with_replacement = keys(source.as_ref()).await;
+    let replacement: Vec<_> = with_replacement
+        .difference(&before)
+        .filter(|key| key.as_ref().ends_with(".vortex"))
+        .cloned()
+        .collect();
+    assert_eq!(replacement.len(), 1);
+    // A later commit can reuse an immutable blob uploaded between deliveries.
+    // Compare with the destination so those objects are delivered too.
+    let delivered = keys(destination.as_ref()).await;
+    for key in with_replacement.difference(&delivered) {
+        replicate(key.clone()).await;
+    }
+    destination
+        .put(&head, replacement_head.into())
+        .await
+        .expect("replicate replacement head");
+
+    let snapshot = writer
+        .catalog
+        .get_table(TABLE)
+        .await
+        .expect("writer table")
+        .current_snapshot_id;
+    let adopted = tokio::time::timeout(Duration::from_secs(10), async {
+        while copy
+            .get_table(TABLE)
+            .await
+            .expect("copy table")
+            .current_snapshot_id
+            != snapshot
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        adopted.is_ok(),
+        "replica did not adopt snapshot {snapshot}, replacement {replacement:?}, failed HEADs {:?}, copied log {:?}",
+        requests
+            .log()
+            .iter()
+            .filter(|call| call.op == Op::Head && call.result.is_err())
+            .map(|call| (&call.path, &call.result))
+            .collect::<Vec<_>>(),
+        object_store_occ::headlog::Reader::open_copy(
+            Arc::clone(destination),
+            copy.dataset_log(TABLE).expect("dataset log")
+        )
+        .await
+        .map(|(reader, _)| (reader.state().head.commit, reader.state().head.floor)),
+    );
+
+    writer
+        .run("INSERT OVERWRITE orders VALUES (5, 50)")
+        .await
+        .expect("replace the file that will be deleted");
+    let latest_head = source_head().await;
+    source
+        .delete(&replacement[0])
+        .await
+        .expect("writer reclaims the replaced file");
+    destination
+        .delete(&replacement[0])
+        .await
+        .expect("replicate a delete");
+    let expected = "Failed to query dataset 'orders' (cayenne): the copy in 's3://copy/state' is missing files that 's3://bucket/state' has already replaced, so the query fails rather than return partial results. Check replication for the bucket; queries resume when the copy catches up.";
+    let error = copy_test_rows(replica)
+        .await
+        .expect_err("missing served data fails the query");
+    assert!(error.to_string().ends_with(expected), "{error}");
+
+    let delivered = keys(destination.as_ref()).await;
+    for key in keys(source.as_ref()).await.difference(&delivered) {
+        replicate(key.clone()).await;
+    }
+    destination
+        .put(&head, latest_head.into())
+        .await
+        .expect("replicate the next head");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match copy_test_rows(replica).await {
+                Ok(rows) => {
+                    assert_eq!(rows, [(5, 50)]);
+                    return;
+                }
+                Err(error) => assert!(error.to_string().ends_with(expected), "{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("serve the next complete version");
+}
+
+#[tokio::test]
+async fn a_cold_copy_selects_the_complete_creation_commit() {
+    Box::pin(check_cold_copy_creation_commit()).await;
+}
+
+async fn check_cold_copy_creation_commit() {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+
+    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (writer, url) = Instance::open(&source, Access::Writer).await;
+    writer.register(
+        writer
+            .builder(&source, &url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: url,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create writer table"),
+    );
+    writer.insert(1, 1).await.expect("write row");
+    let keys = source
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list source");
+    let mut data = Vec::new();
+    for key in keys {
+        let bytes = source
+            .get(&key)
+            .await
+            .expect("source object")
+            .bytes()
+            .await
+            .expect("bytes");
+        if key.as_ref().ends_with(".vortex") {
+            data.push((key, bytes));
+        } else {
+            target
+                .put(&key, bytes.into())
+                .await
+                .expect("replicate metadata");
+        }
+    }
+    assert_eq!(data.len(), 1);
+    // The table's creation commit is complete: an empty table is a valid
+    // served position even though the first INSERT has not arrived.
+    let copy = Arc::new(
+        open_copy(Arc::clone(&target))
+            .await
+            .expect("open complete creation commit"),
+    );
+    let replica = copy_test_replica(&copy, &target).await;
+    assert_eq!(copy_test_rows(&replica).await.expect("creation commit"), []);
+    for (key, bytes) in data {
+        target
+            .put(&key, bytes.into())
+            .await
+            .expect("replicate data");
+    }
+    let copy = Arc::new(
+        open_copy(Arc::clone(&target))
+            .await
+            .expect("open complete insert"),
+    );
+    let replica = copy_test_replica(&copy, &target).await;
+    assert_eq!(
+        copy_test_rows(&replica).await.expect("insert commit"),
+        [(1, 10)]
+    );
+}
+
+/// A checkpoint written after an append can name data the copy lacks. An
+/// overwrite later in the same history can retire that data entirely.
+#[tokio::test]
+async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
+    use bytes::Bytes;
+    use cayenne_metastore_actions::{DatasetState, Record, state_as_root};
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    use object_store_occ::headlog::{Group, HeadLogConfig, Outcome, Reader, Writer};
+    use prost::Message;
+    use std::{collections::HashSet, time::Duration};
+
+    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let requests = Arc::new(FaultStore::new(Arc::clone(&target)));
+    let replica_store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let log = HeadLogConfig {
+        batch_max_records: 1,
+        ..HeadLogConfig::default()
+    };
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&source),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                log,
+                checkpoint_after_batches: 100,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("writer catalog"),
+    );
+    let data_path = crate::common::location_data_url(&catalog, TABLE);
+    let writer = Instance {
+        catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    writer.register(
+        writer
+            .builder(&source, &data_path)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                base_path: data_path,
+                primary_key: Vec::new(),
+                on_conflict: None,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create table"),
+    );
+    writer.insert(1, 1).await.expect("first append");
+    let prefix = catalog.dataset_log(TABLE).expect("dataset log");
+    let (initial, _) = Reader::open(Arc::clone(&source), prefix.clone())
+        .await
+        .expect("initial head");
+    let initial_commit = initial.state().head.commit;
+    let list = || async {
+        source
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<HashSet<_>>()
+            .await
+            .expect("list")
+    };
+    let replicate = |key: Path| {
+        let source = Arc::clone(&source);
+        let target = Arc::clone(&target);
+        async move {
+            let bytes = source
+                .get(&key)
+                .await
+                .expect("source object")
+                .bytes()
+                .await
+                .expect("bytes");
+            target.put(&key, bytes.into()).await.expect("replicate");
+        }
+    };
+    let initial_keys = list().await;
+    for key in &initial_keys {
+        replicate(key.clone()).await;
+    }
+    let copy = Arc::new(
+        open_copy(Arc::clone(&replica_store))
+            .await
+            .expect("initial copy"),
+    );
+    let replica = copy_test_replica(&copy, &replica_store).await;
+    assert_eq!(
+        copy_test_rows(&replica).await.expect("initial rows"),
+        [(1, 10)]
+    );
+
+    writer.insert(2, 2).await.expect("second append");
+    let after_append = list().await;
+    let hidden: Vec<_> = after_append
+        .difference(&initial_keys)
+        .filter(|key| key.as_ref().ends_with(".vortex"))
+        .cloned()
+        .collect();
+    assert_eq!(hidden.len(), 1);
+
+    // Seal the append at a batch boundary so the checkpoint includes both rows.
+    let mut raw = Writer::take_over(
+        Arc::clone(&source),
+        prefix.clone(),
+        log,
+        initial.state().head.lease + 1,
+    )
+    .await
+    .expect("take over the test dataset log");
+    let empty_payload = || {
+        Bytes::from(
+            Group {
+                payloads: vec![Bytes::from(
+                    Record {
+                        committed_unix_ms: 0,
+                        actions: Vec::new(),
+                    }
+                    .encode_to_vec(),
+                )],
+            }
+            .encode_to_vec(),
+        )
+    };
+    for _ in 0..3 {
+        let attempt = raw.prepare(empty_payload()).await.expect("prepare");
+        let next = raw.state().head.commit + 1;
+        assert_eq!(
+            raw.commit(&attempt).await.expect("seal a batch"),
+            Outcome::Accepted { commit: next }
+        );
+        raw.wait_for_sealing().await;
+    }
+    let floor = *raw.state().head.batches.last().expect("sealed batch");
+    assert!(floor > initial_commit);
+    let (_, opened) = Reader::open(Arc::clone(&source), prefix.clone())
+        .await
+        .expect("replay to checkpoint");
+    assert_eq!(opened.floor, 0);
+    let mut checkpoint = DatasetState::default();
+    for entry in opened
+        .records
+        .into_iter()
+        .take_while(|entry| entry.commit <= floor)
+    {
+        for payload in Group::decode(entry.record.payload).expect("group").payloads {
+            checkpoint
+                .apply(&Record::decode(payload).expect("record"))
+                .expect("apply");
+        }
+    }
+    let table = checkpoint.tables.values().next().expect("checkpoint table");
+    assert_eq!(table.live_files().len(), 2);
+    raw.publish_checkpoint(
+        floor,
+        Bytes::from(state_as_root(&checkpoint).encode_to_vec()),
+    )
+    .await
+    .expect("checkpoint past served position");
+    let publish = raw
+        .prepare(empty_payload())
+        .await
+        .expect("prepare publication");
+    let next = raw.state().head.commit + 1;
+    assert_eq!(
+        raw.commit(&publish).await.expect("publish floor"),
+        Outcome::Accepted { commit: next }
+    );
+    assert_eq!(raw.state().head.floor, floor);
+
+    let head = prefix.join("head");
+    let from = requests.log().len();
+    for key in list().await {
+        if !initial_keys.contains(&key) && !hidden.contains(&key) {
+            replicate(key).await;
+        }
+    }
+    replicate(head.clone()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if requests.log()[from..]
+                .iter()
+                .any(|call| call.op == Op::Head && call.path == hidden[0])
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the follower checks the new floor's missing file");
+    assert_eq!(
+        copy_test_rows(&replica)
+            .await
+            .expect("old state during floor move"),
+        [(1, 10)]
+    );
+    let cold = open_copy(Arc::clone(&replica_store))
+        .await
+        .expect("registry can open while dataset waits");
+    assert!(
+        matches!(cold.get_table(TABLE).await, Err(cayenne::CatalogError::TableNotFound { table_name }) if table_name == TABLE)
+    );
+
+    replicate(hidden[0].clone()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = copy_test_rows(&replica)
+                .await
+                .expect("query during floor recovery");
+            if rows == [(1, 10), (2, 20)] {
+                break;
+            }
+            assert_eq!(rows, [(1, 10)]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("serve the complete state after the floor move");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while matches!(
+            cold.get_table(TABLE).await,
+            Err(cayenne::CatalogError::TableNotFound { .. })
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the catalog that opened without a complete dataset becomes ready");
+    let initialized_late = copy_test_replica(&Arc::new(cold), &replica_store).await;
+    assert_eq!(
+        copy_test_rows(&initialized_late)
+            .await
+            .expect("rows after late initialization"),
+        [(1, 10), (2, 20)]
+    );
+
+    // A committed removal can retire both files, leaving a complete state
+    // after the floor even when neither file from the checkpoint remains.
+    let (id, table) = checkpoint.tables.iter().next().expect("table identity");
+    let retirement = Record {
+        committed_unix_ms: 0,
+        actions: vec![cayenne_metastore_actions::Action::new(
+            cayenne_metastore_actions::Kind::RemoveFiles(
+                cayenne_metastore_actions::proto::RemoveBySnapshot {
+                    table_id: id.clone(),
+                    select: cayenne_metastore_actions::proto::Select::Listed as i32,
+                    snapshot_ids: vec![table.current_snapshot_id.clone()],
+                },
+            ),
+        )],
+    };
+    let retire = raw
+        .prepare(Bytes::from(
+            Group {
+                payloads: vec![Bytes::from(retirement.encode_to_vec())],
+            }
+            .encode_to_vec(),
+        ))
+        .await
+        .expect("prepare retirement");
+    let next = raw.state().head.commit + 1;
+    assert_eq!(
+        raw.commit(&retire).await.expect("retire checkpoint files"),
+        Outcome::Accepted { commit: next }
+    );
+    for key in list().await {
+        if key.as_ref().ends_with(".vortex") {
+            target.delete(&key).await.expect("replicated deletion");
+        } else {
+            replicate(key).await;
+        }
+    }
+    let cold = Arc::new(
+        open_copy(Arc::clone(&replica_store))
+            .await
+            .expect("open with retired checkpoint data"),
+    );
+    let cold = copy_test_replica(&cold, &replica_store).await;
+    assert_eq!(
+        copy_test_rows(&cold).await.expect("newest complete commit"),
+        []
+    );
+    assert_no_mutations(&requests, 0);
+}
+
+#[tokio::test]
+async fn a_same_location_replica_keeps_the_last_adoption_delay() {
+    use std::time::Duration;
+
+    let (writer, replica, table, requests) =
+        writer_and_replica_with(ScanViewReuse::UntilInvalidated, Some(Duration::ZERO)).await;
+    assert_eq!(table.replica_lag(), Some(Duration::ZERO));
+
+    requests.gate_polls(|path| path.filename() == Some("head"));
+    writer
+        .insert(101, 101)
+        .await
+        .expect("commit an additional row");
+    let rows = replica.count_and_sum();
+    tokio::pin!(rows);
+    let hold = async {
+        tokio::time::timeout(Duration::from_secs(5), requests.wait_gated(1))
+            .await
+            .expect("replica tries to confirm the commit");
+        // The commit time is real, so intentionally hold the read until a
+        // measurable commit-to-serve delay has elapsed.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        requests.open_reads();
+    };
+    let (rows, ()) = tokio::join!(rows, hold);
+    assert_eq!(rows, expected(1..=101));
+    let delay = table.replica_lag().expect("settled replica delay");
+    assert!(delay >= Duration::from_millis(30), "{delay:?}");
+    assert_eq!(replica.count_and_sum().await, expected(1..=101));
+    assert_eq!(table.replica_lag(), Some(delay));
+}

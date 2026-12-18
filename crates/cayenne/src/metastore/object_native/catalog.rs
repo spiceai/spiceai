@@ -79,7 +79,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
     fn data_write_gate(&self, table_id: &str) -> crate::catalog::DataWriteGate {
         self.for_table(table_id)
             .data_write_gate(table_id)
-            .with_copy(self.copy_of().is_some())
+            .with_copy(self.copy_of())
     }
     async fn follow_commits(
         &self,
@@ -219,6 +219,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .await
     }
     async fn get_table(&self, table_name: &str) -> CatalogResult<TableMetadata> {
+        if self.copy_of().is_some() {
+            self.discover_copy_dataset(table_name).await?;
+        }
         self.for_name(table_name).get_table(table_name).await
     }
     async fn get_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {

@@ -42,6 +42,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct DatasetStateReader {
     pub(crate) state: DatasetState,
     empty: TableState,
+    copy: Option<(Arc<str>, Arc<super::object_native::ReplicatedLocation>)>,
     pub(crate) store: Arc<dyn ObjectStore>,
     pub(crate) prefix: Path,
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
@@ -89,6 +90,7 @@ impl DatasetStateReader {
         Self {
             state,
             empty: TableState::default(),
+            copy: None,
             store,
             prefix,
             anchor: None,
@@ -114,34 +116,61 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
-    async fn blob(&self, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
+    pub(crate) fn set_copy(
+        &mut self,
+        dataset: &str,
+        location: Arc<super::object_native::ReplicatedLocation>,
+    ) {
+        self.copy = Some((Arc::from(dataset), location));
+    }
+
+    pub(crate) fn blob_path(&self, reference: &ObjRef) -> CatalogResult<Option<Path>> {
         // Clearing cold statistics records the digest of the empty byte string.
         if reference == &ObjRef::of(&[]) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let digest =
             blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
                 .to_hex();
-        let path = self
-            .prefix
-            .clone()
-            .join("objects")
-            .join("blobs")
-            .join(digest.as_str());
+        Ok(Some(
+            self.prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(digest.as_str()),
+        ))
+    }
+
+    async fn blob(&self, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
+        let Some(path) = self.blob_path(reference)? else {
+            return Ok(Vec::new());
+        };
         let bytes = self
             .store
             .get(&path)
             .await
-            .map_err(invalid)?
+            .map_err(|error| self.blob_read_failure(error))?
             .bytes()
             .await
-            .map_err(invalid)?;
+            .map_err(|error| self.blob_read_failure(error))?;
         if &ObjRef::of(&bytes) != reference {
             return Err(invalid(format!(
                 "metastore blob {path} failed integrity validation"
             )));
         }
         Ok(bytes.to_vec())
+    }
+
+    fn blob_read_failure(&self, error: object_store::Error) -> CatalogError {
+        if matches!(error, object_store::Error::NotFound { .. })
+            && let Some((dataset, location)) = &self.copy
+        {
+            return invalid(crate::dataset_storage::DataFileError::MissingOnCopy {
+                dataset: dataset.to_string(),
+                location: Arc::clone(location),
+            });
+        }
+        invalid(error)
     }
 }
 

@@ -3029,6 +3029,7 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(crate::catalog::FollowedCommits {
             revision: 0,
             oldest_unserved_ms: None,
+            timed_revision: None,
         })
     }
 

@@ -269,6 +269,35 @@ fn slug(name: &str) -> String {
     }
 }
 
+async fn open_registered_domain(
+    store: Arc<dyn ObjectStore>,
+    prefix: Path,
+    config: NativeCatalogConfig,
+    anchor: Option<Arc<str>>,
+    name: &str,
+    units: Option<&Arc<super::unit::Units>>,
+    copy: Option<super::ReplicatedLocation>,
+) -> CatalogResult<Option<Domain>> {
+    if let Some(copy) = copy {
+        return match Domain::open_copy(store, prefix, config, anchor, name, copy).await {
+            Ok(domain) => Ok(Some(domain)),
+            Err(CatalogError::CopyDatasetNotArrived { .. }) => Ok(None),
+            Err(error) => Err(error),
+        };
+    }
+    Domain::open_with_config(
+        store,
+        prefix,
+        config,
+        config.commit_each_change,
+        anchor,
+        name,
+        units,
+    )
+    .await
+    .map(Some)
+}
+
 /// Delete every object under `prefix`.
 pub(super) async fn delete_under(store: &Arc<dyn ObjectStore>, prefix: &Path) -> CatalogResult<()> {
     let locations = store
@@ -434,6 +463,7 @@ impl ObjectNativeCatalog {
             let datasets = datasets.clone();
             let anchor = anchor.clone();
             let units = units.clone();
+            let copy_of = copy_of.clone();
             async move {
                 let folder = registered_folder(&name, &folder)?;
                 let prefix = datasets.join(folder.as_str());
@@ -443,18 +473,23 @@ impl ObjectNativeCatalog {
                     Err(object_store::Error::NotFound { .. }) => return Ok((name, None)),
                     Err(error) => return Err(store_error(error)),
                 }
-                let mut domain = Domain::open_with_config(
+                let domain = open_registered_domain(
                     store,
                     prefix,
                     config,
-                    config.commit_each_change,
                     anchor,
                     &name,
                     units.as_ref(),
+                    copy_of,
                 )
                 .await?;
-                domain.folder = folder;
-                Ok::<_, CatalogError>((name, Some(domain)))
+                Ok::<_, CatalogError>((
+                    name,
+                    domain.map(|mut domain| {
+                        domain.folder = folder;
+                        domain
+                    }),
+                ))
             }
         }))
         .await?;
@@ -467,6 +502,7 @@ impl ObjectNativeCatalog {
             let domain = Arc::new(domain);
             domain.join_unit().await;
             routes.refresh(&domain, domain.tables().await);
+            domain.start_copy_following();
             routes.datasets.insert(name, domain);
         }
         if let Some(units) = &units {
@@ -563,8 +599,12 @@ impl ObjectNativeCatalog {
             && !self.routes.read().by_name.contains_key(dataset)
             && !self.registry.data_writes.allows()
         {
-            self.registry.follow_commits("", 0).await?;
-            self.open_new_dataset_logs().await?;
+            if self.copy_of.is_some() {
+                self.discover_copy_dataset(dataset).await?;
+            } else {
+                self.registry.follow_commits("", 0).await?;
+                self.open_new_dataset_logs().await?;
+            }
         }
         Ok(self.for_key(key))
     }
@@ -1436,16 +1476,28 @@ impl ObjectNativeCatalog {
         copy_of: Option<super::ReplicatedLocation>,
     ) -> CatalogResult<Self> {
         let units = units_for(&store, &prefix, config, groups, shown.as_ref());
-        let registry = Domain::open_with_config(
-            Arc::clone(&store),
-            prefix.clone(),
-            config,
-            true,
-            anchor.clone(),
-            "",
-            units.as_ref(),
-        )
-        .await?;
+        let registry = if let Some(copy) = copy_of.clone() {
+            Domain::open_copy(
+                Arc::clone(&store),
+                prefix.clone(),
+                config,
+                anchor.clone(),
+                "",
+                copy,
+            )
+            .await?
+        } else {
+            Domain::open_with_config(
+                Arc::clone(&store),
+                prefix.clone(),
+                config,
+                true,
+                anchor.clone(),
+                "",
+                units.as_ref(),
+            )
+            .await?
+        };
         Self::assemble(store, prefix, config, registry, anchor, units, copy_of).await
     }
     /// The store the catalog's logs are in.
@@ -1564,25 +1616,59 @@ impl ObjectNativeCatalog {
             }
         }
         for (name, folder, prefix) in pending {
-            let mut domain = Domain::open_with_config(
+            let Some(mut domain) = open_registered_domain(
                 Arc::clone(&self.store),
                 prefix,
                 self.config,
-                self.config.commit_each_change,
                 self.anchor.clone(),
                 &name,
                 self.units.as_ref(),
+                self.copy_of.clone(),
             )
-            .await?;
+            .await?
+            else {
+                continue;
+            };
             domain.folder = folder;
             let domain = Arc::new(domain);
             domain.join_unit().await;
             let tables = domain.tables().await;
+            domain.start_copy_following();
             let mut routes = self.routes.write();
             routes.refresh(&domain, tables);
             routes.datasets.insert(name, domain);
         }
         Ok(())
+    }
+
+    pub(super) async fn discover_copy_dataset(&self, name: &str) -> CatalogResult<()> {
+        if self.routes.read().by_name.contains_key(name) {
+            return Ok(());
+        }
+        let existing = self.routes.read().datasets.get(name).cloned();
+        if let Some(domain) = existing {
+            if domain.copy.as_ref().is_some_and(|copy| copy.ready()) {
+                let tables = domain.tables().await;
+                self.routes.write().refresh(&domain, tables);
+            }
+            return Ok(());
+        }
+        self.registry.follow_commits("", 0).await?;
+        self.open_new_dataset_logs().await
+    }
+
+    pub(crate) fn copy_lag(&self, table_id: &str) -> Option<std::time::Duration> {
+        self.for_table(table_id)
+            .copy
+            .as_ref()
+            .map(|copy| copy.lag())
+    }
+
+    pub(crate) fn copy_publication(&self, table_id: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        self.for_table(table_id)
+            .copy
+            .as_ref()
+            .map(|copy| Arc::clone(&copy.publication))
     }
 
     /// Wait until dataset `name` is registered, following the registry and
@@ -1628,8 +1714,12 @@ impl ObjectNativeCatalog {
                 // them a second time.
                 return self.open_new_dataset_logs().await;
             }
-            self.registry.follow_commits("", 0).await?;
-            self.open_new_dataset_logs().await?;
+            if self.copy_of.is_some() {
+                self.discover_copy_dataset(name).await?;
+            } else {
+                self.registry.follow_commits("", 0).await?;
+                self.open_new_dataset_logs().await?;
+            }
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());
             }
@@ -1722,6 +1812,9 @@ impl ObjectNativeCatalog {
     /// committed state cannot yet be read.
     #[doc(hidden)]
     pub async fn contains_table_for_initialization(&self, name: &str) -> CatalogResult<bool> {
+        if self.copy_of.is_some() {
+            self.discover_copy_dataset(name).await?;
+        }
         Ok(self
             .for_name(name)
             .read_for_initialization()

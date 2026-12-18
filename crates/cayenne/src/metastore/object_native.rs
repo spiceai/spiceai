@@ -25,6 +25,7 @@ use slot::StateSlot;
 use std::sync::Arc;
 
 mod catalog;
+mod copy;
 mod domain;
 mod domain_catalog;
 mod group_commit;
@@ -58,6 +59,7 @@ pub struct IndexRunFile<'a> {
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
+    copy: Option<Box<copy::CopyDomain>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -219,6 +221,7 @@ struct Inner {
     /// commit that revision added (Unix milliseconds on its clock). Bounded by
     /// [`FOLLOWED_REVISIONS_KEPT`].
     followed_revisions: std::collections::VecDeque<(u64, u64)>,
+    timed_followed_revision: Option<(u64, u64)>,
     /// A batch of followed records failed to apply, and the reader's cursor
     /// already covers it: the next follow reads the log again rather than
     /// resume from there.

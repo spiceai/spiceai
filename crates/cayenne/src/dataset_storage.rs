@@ -125,6 +125,16 @@ pub fn missing_file_message(
     )
 }
 
+fn missing_copy_file_message(
+    dataset: &str,
+    location: &crate::metastore::object_native::ReplicatedLocation,
+) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): the copy in '{}' is missing files that '{}' has already replaced, so the query fails rather than return partial results. Check replication for the bucket; queries resume when the copy catches up.",
+        location.configured_address, location.recorded_address,
+    )
+}
+
 /// The message for a file `dataset`'s committed state names that exists but cannot
 /// be read, for `cause`.
 #[must_use]
@@ -157,6 +167,13 @@ pub enum DataFileError {
         /// The dataset's data path.
         location: String,
     },
+    /// A file referenced by the served state is missing from a replicated copy.
+    MissingOnCopy {
+        /// The dataset queried.
+        dataset: String,
+        /// The source and destination addresses.
+        location: Arc<crate::metastore::object_native::ReplicatedLocation>,
+    },
     /// The object is in the store but cannot be read as committed.
     Unreadable {
         /// The dataset whose committed state names the file.
@@ -181,6 +198,9 @@ impl Display for DataFileError {
                 object,
                 location,
             } => f.write_str(&missing_file_message(dataset, *kind, object, location)),
+            Self::MissingOnCopy { dataset, location } => {
+                f.write_str(&missing_copy_file_message(dataset, location))
+            }
             Self::Unreadable {
                 dataset,
                 kind,
@@ -286,6 +306,7 @@ pub struct DatasetStorage {
     data_root: String,
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`).
     recorded_authority: String,
+    copy_of: Option<Arc<crate::metastore::object_native::ReplicatedLocation>>,
     /// The dataset's name and its data path as recorded, for the errors that name
     /// a file it cannot read.
     dataset: Arc<str>,
@@ -350,6 +371,7 @@ impl DatasetStorage {
         let table_path: Arc<str> = Arc::from(table_path.trim_end_matches('/'));
         let open_uploads = Arc::new(OpenUploads::default());
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
+        let copy_of = writes.copy_of().cloned();
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
             prefix: prefix.clone(),
@@ -363,6 +385,7 @@ impl DatasetStorage {
         Ok(Self {
             removals,
             store: scoped,
+            copy_of,
             in_location,
             prefix,
             local_root,
@@ -427,6 +450,12 @@ impl DatasetStorage {
     /// missing from the store.
     #[must_use]
     pub fn missing(&self, kind: DataFileKind, location: &Path) -> DataFileError {
+        if let Some(copy) = &self.copy_of {
+            return DataFileError::MissingOnCopy {
+                dataset: self.dataset.to_string(),
+                location: Arc::clone(copy),
+            };
+        }
         DataFileError::Missing {
             dataset: self.dataset.to_string(),
             kind,
@@ -1074,6 +1103,17 @@ impl DatasetScopedStore {
         needed_until: Option<u64>,
         error: ObjectStoreError,
     ) -> ObjectStoreError {
+        if let ObjectStoreError::NotFound { ref path, .. } = error
+            && let Some(copy) = self.writes.copy_of()
+        {
+            return ObjectStoreError::NotFound {
+                path: path.clone(),
+                source: Box::new(DataFileError::MissingOnCopy {
+                    dataset: self.dataset.to_string(),
+                    location: Arc::clone(copy),
+                }),
+            };
+        }
         let Some(kind) = DataFileKind::of(location.as_ref()) else {
             return error;
         };

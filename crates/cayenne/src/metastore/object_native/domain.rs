@@ -444,6 +444,7 @@ impl Domain {
     /// The state is the committed one, unless the caller reads the buffered
     /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        self.ensure_copy_ready()?;
         let buffered = crate::catalog::reads_buffered();
         let published = if buffered {
             self.inner.published_buffered()
@@ -461,12 +462,22 @@ impl Domain {
     /// while unresolved recovery needs the location to return. Watch lease
     /// returns too: recovery can begin while this read waits for the state.
     pub(super) async fn read_for_initialization(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        self.ensure_copy_ready()?;
         if let Some(published) = self.inner.published() {
             return Ok(published);
         }
         Ok(Arc::clone(
             &self.take_serving_with_retry(true).await?.reader,
         ))
+    }
+
+    fn ensure_copy_ready(&self) -> CatalogResult<()> {
+        if let Some(copy) = &self.copy
+            && !copy.ready()
+        {
+            return Err(copy.not_ready(self.dataset_name()));
+        }
+        Ok(())
     }
 
     /// The state, once the log serves reads. A log stopped by a commit whose
@@ -596,7 +607,9 @@ impl Domain {
     async fn take_followed(&self) -> CatalogResult<StateLease<'_>> {
         let mut inner = self.take_serving().await?;
         let served = inner.revision;
-        inner.follow(served).await?;
+        if self.copy.is_none() {
+            inner.follow(served).await?;
+        }
         Ok(inner)
     }
 
@@ -696,19 +709,91 @@ impl Domain {
             None,
         )
         .await?;
-        let mut inner = inner;
+        Ok(Self::from_opened(
+            inner,
+            opened,
+            data_writes,
+            unit,
+            writer,
+            None,
+        ))
+    }
+
+    pub(super) async fn open_copy(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        mut config: NativeCatalogConfig,
+        anchor: Option<Arc<str>>,
+        dataset: &str,
+        location: super::ReplicatedLocation,
+    ) -> CatalogResult<Self> {
+        config.access = Access::Replica;
+        let (copy, state, replayed) = super::copy::CopyDomain::open(
+            Arc::clone(&store),
+            prefix.clone(),
+            anchor.clone(),
+            dataset,
+            location,
+        )
+        .await?;
+        let reader = copy.head();
+        let (mut inner, mut opened) = Inner::assemble(
+            store,
+            prefix,
+            config,
+            dataset.is_empty() || config.commit_each_change,
+            anchor,
+            Arc::from(dataset),
+            (
+                Head::Replica(Box::new((*reader).clone())),
+                reader.state().head.lease,
+                Replayed {
+                    state,
+                    floor_state: DatasetState::default(),
+                    since_floor: Vec::new(),
+                },
+            ),
+        );
+        opened.replayed = replayed;
+        Arc::make_mut(&mut inner.reader).set_copy(dataset, Arc::new(copy.location().clone()));
+        Ok(Self::from_opened(
+            inner,
+            opened,
+            crate::catalog::DataWriteGate::closed(),
+            None,
+            tokio::sync::watch::Sender::new(None),
+            Some(Box::new(copy)),
+        ))
+    }
+
+    fn from_opened(
+        mut inner: Inner,
+        opened: OpenSummary,
+        data_writes: crate::catalog::DataWriteGate,
+        unit: Option<Arc<super::unit::UnitLease>>,
+        writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+        copy: Option<Box<super::copy::CopyDomain>>,
+    ) -> Self {
+        let immediate = inner.immediate;
+        let name = Arc::clone(&inner.dataset);
+        let published = if copy.is_some() {
+            Some(Arc::clone(inner.readers_state()))
+        } else {
+            None
+        };
         inner.data_writes = data_writes.clone();
         inner.retake = if unit.is_some() {
             super::Retake::ByLease
         } else {
             super::Retake::Reopen
         };
-        Ok(Self {
+        Self {
             opened,
+            copy,
             folder: String::new(),
             data_writes,
             unit,
-            name: Arc::from(dataset),
+            name,
             writer,
             declined: std::sync::atomic::AtomicBool::new(false),
             reopens: tokio::sync::watch::Sender::new(0),
@@ -718,7 +803,7 @@ impl Domain {
                 immediate,
                 reserved: std::sync::atomic::AtomicBool::new(false),
                 inner: Mutex::new(Some(inner)),
-                published: arc_swap::ArcSwapOption::empty(),
+                published: arc_swap::ArcSwapOption::from(published),
                 published_buffered: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
@@ -732,7 +817,7 @@ impl Domain {
                 #[cfg(test)]
                 in_commit_return: Mutex::new(None),
             }),
-        })
+        }
     }
 }
 pub(super) struct Replayed {
@@ -797,14 +882,9 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     let floor_state = state.clone();
     let mut since_floor = Vec::with_capacity(opened.records.len());
     for entry in opened.records {
-        let mut records = Vec::new();
-        for payload in Group::decode(entry.record.payload)
-            .map_err(invalid)?
-            .payloads
-        {
-            let record = Record::decode(payload).map_err(invalid)?;
-            state.apply(&record).map_err(invalid)?;
-            records.push(record);
+        let records = commit_records(entry.record.payload)?;
+        for record in &records {
+            state.apply(record).map_err(invalid)?;
         }
         since_floor.push((entry.commit, records));
     }
@@ -816,6 +896,23 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         floor_state,
         since_floor,
     })
+}
+
+pub(super) fn commit_records(payload: bytes::Bytes) -> CatalogResult<Vec<Record>> {
+    Group::decode(payload)
+        .map_err(invalid)?
+        .payloads
+        .into_iter()
+        .map(|payload| Record::decode(payload).map_err(invalid))
+        .collect()
+}
+
+pub(super) fn commit_time(records: &[Record]) -> Option<u64> {
+    records
+        .iter()
+        .map(|record| record.committed_unix_ms)
+        .filter(|ms| *ms > 0)
+        .min()
 }
 
 /// Most batches the head may list above its floor while a checkpoint uploads
@@ -2509,6 +2606,7 @@ impl Inner {
                 head,
                 revision: 0,
                 followed_revisions: std::collections::VecDeque::new(),
+                timed_followed_revision: None,
                 reread: false,
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
@@ -2580,23 +2678,23 @@ impl Inner {
             reader.poll().await.map_err(super::read_failure)?
         };
         match poll {
-            Poll::Unchanged => {}
+            Poll::Unchanged | Poll::NotArrived => {}
             Poll::Records(entries) => {
                 if entries.is_empty() {
                     return Ok(self.followed(served));
                 }
-                let oldest =
-                    Self::oldest_committed(&entries).unwrap_or_else(|| reader.published_ms());
-                self.revision += 1;
-                self.note_followed_revision(oldest);
-                // Applied to a copy, so the state published for reads holds
-                // either none of the batch or all of it.
+                // A failed replay publishes none of the batch.
                 let mut state = self.reader.state.clone();
-                if let Err(error) = Self::apply_followed(&mut state, entries) {
-                    self.reread = true;
-                    return Err(error);
-                }
+                let (oldest, latest) = match Self::apply_followed(&mut state, entries) {
+                    Ok(times) => times,
+                    Err(error) => {
+                        self.reread = true;
+                        return Err(error);
+                    }
+                };
                 Arc::make_mut(&mut self.reader).state = state;
+                self.revision += 1;
+                self.note_followed_revision(oldest, latest);
                 // A replica's state is what the writer committed.
                 self.committed = None;
             }
@@ -2640,49 +2738,49 @@ impl Inner {
         Ok(self.followed(served))
     }
 
-    /// When the writer built the oldest of `entries` to commit it, among records
-    /// whose writers recorded that time.
-    fn oldest_committed(entries: &[object_store_occ::headlog::RecordWithCommit]) -> Option<u64> {
-        let mut oldest = None;
-        for entry in entries {
-            for payload in Group::decode(entry.record.payload.clone()).ok()?.payloads {
-                let record = Record::decode(payload).ok()?;
-                if record.committed_unix_ms > 0 {
-                    oldest = Some(oldest.map_or(record.committed_unix_ms, |ms: u64| {
-                        ms.min(record.committed_unix_ms)
-                    }));
-                }
-            }
-        }
-        oldest
-    }
-
     /// Remember when the writer built the current revision's oldest record to
     /// commit it, at `oldest_ms`.
-    fn note_followed_revision(&mut self, oldest_ms: u64) {
-        if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
-            self.followed_revisions.pop_front();
+    fn note_followed_revision(&mut self, oldest_ms: Option<u64>, latest_ms: Option<u64>) {
+        if let Some(oldest_ms) = oldest_ms {
+            if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
+                self.followed_revisions.pop_front();
+            }
+            self.followed_revisions
+                .push_back((self.revision, oldest_ms));
         }
-        self.followed_revisions
-            .push_back((self.revision, oldest_ms));
+        if let Some(latest_ms) = latest_ms {
+            self.timed_followed_revision = Some((self.revision, latest_ms));
+        }
     }
 
     /// The revision, and when the writer built the oldest unserved record to
     /// commit it, for a table serving revision `served`.
-    fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
+    pub(super) fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
         let oldest_unserved_ms = if served == self.revision {
             None
         } else {
             self.followed_revisions
                 .iter()
                 .find(|(revision, _)| *revision > served)
-                .or_else(|| self.followed_revisions.back())
+                .or_else(|| {
+                    (served == u64::MAX)
+                        .then(|| self.followed_revisions.back())
+                        .flatten()
+                })
                 .map(|(_, ms)| *ms)
         };
         crate::catalog::FollowedCommits {
             revision: self.revision,
             oldest_unserved_ms,
+            timed_revision: self.timed_followed_revision,
         }
+    }
+
+    pub(super) fn adopt_copy(&mut self, state: DatasetState, committed_ms: Option<u64>) {
+        Arc::make_mut(&mut self.reader).state = state;
+        self.committed = None;
+        self.revision += 1;
+        self.note_followed_revision(committed_ms, committed_ms);
     }
 
     /// Read the committed log again from its head and follow it from there as
@@ -2700,12 +2798,18 @@ impl Inner {
         // The records after the floor carry their commit times. Commits folded
         // into the checkpoint are older, so a lag measured from these is a
         // lower bound.
-        let oldest =
-            Self::oldest_committed(&opened.records).unwrap_or_else(|| reader.published_ms());
         let replayed = replay_state(opened)?;
+        let oldest = replayed
+            .since_floor
+            .iter()
+            .find_map(|(_, records)| commit_time(records));
+        let latest = replayed
+            .since_floor
+            .last()
+            .and_then(|(_, records)| commit_time(records));
         self.replace_state(replayed.state);
         self.revision += 1;
-        self.note_followed_revision(oldest);
+        self.note_followed_revision(oldest, latest);
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         // An upload staged from the replaced floor state is not recorded.
@@ -2715,21 +2819,23 @@ impl Inner {
         Ok(landed)
     }
 
-    /// Apply records followed from the writer, in order.
+    /// Apply records followed from the writer and retain the oldest and
+    /// newest commit times for lag reporting.
     fn apply_followed(
         state: &mut DatasetState,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<(Option<u64>, Option<u64>)> {
+        let mut oldest = None;
+        let mut latest = None;
         for entry in entries {
-            for payload in Group::decode(entry.record.payload)
-                .map_err(invalid)?
-                .payloads
-            {
-                let record = Record::decode(payload).map_err(invalid)?;
-                state.apply(&record).map_err(invalid)?;
+            let records = commit_records(entry.record.payload)?;
+            latest = commit_time(&records);
+            oldest = oldest.or(latest);
+            for record in &records {
+                state.apply(record).map_err(invalid)?;
             }
         }
-        Ok(())
+        Ok((oldest, latest))
     }
 }
 
