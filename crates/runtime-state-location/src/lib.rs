@@ -849,7 +849,10 @@ mod tests {
                 "S3://user:password@US-BUCKET:9000/spice%20data/%252F/?region=test#fragment",
                 "s3://us-bucket/spice%20data/%252F",
             ),
-            ("gs://GCS-BUCKET/spice%2Fdata/", "gs://gcs-bucket/spice%2Fdata"),
+            (
+                "gs://GCS-BUCKET/spice%2Fdata/",
+                "gs://gcs-bucket/spice%2Fdata",
+            ),
             ("s3://bucket/team//spice/", "s3://bucket/team/spice"),
             ("s3://bucket/team/./spice/", "s3://bucket/team/spice"),
             ("gcs://GCS-BUCKET/", "gs://gcs-bucket"),
