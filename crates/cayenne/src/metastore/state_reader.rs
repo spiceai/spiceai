@@ -357,11 +357,14 @@ impl DatasetStateReader {
             .collect()
     }
     /// The reference to the table's stored statistics or NDV sketches that
-    /// holds exactly `bytes`, so a record that sets them again uploads nothing.
+    /// holds exactly `bytes` as an object, so a record that sets them again
+    /// uploads nothing. A reference that carries its bytes is not one: reusing
+    /// it would carry bytes the writer chose to store as an object.
     pub(crate) fn stored_table_stats_blob(&self, table_id: &str, bytes: &[u8]) -> Option<ObjRef> {
         let stats = self.rows(table_id).stats.as_ref()?;
         std::iter::once(&stats.blob)
             .chain(stats.ndv.as_ref())
+            .filter(|stored| stored.inline.is_none())
             .find(|stored| stored.holds(bytes))
             .cloned()
     }
@@ -384,7 +387,7 @@ impl DatasetStateReader {
             sketched_files: Vec::new(),
         }))
     }
-    /// The table's data files whose rows are in no published NDV sketch.
+
     /// The live data files whose rows are in no published NDV sketch. A file
     /// of a snapshot not yet live (a compaction's output before its commit)
     /// is left out: its rows are another live file's.

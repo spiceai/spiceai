@@ -17,10 +17,11 @@ limitations under the License.
 //! The record format of the object-native Cayenne metastore.
 //!
 //! A record is the list of typed actions one metastore transaction committed.
-//! Large values (schemas, statistics, PK-index blobs, bloom filters) are
-//! immutable objects under their table's directory that an action names by key,
-//! BLAKE3 digest and length; small inline payloads (the inline tier's Arrow IPC
-//! rows) travel in the record.
+//! Large values (schemas, NDV sketches, PK-index blobs, bloom filters, and
+//! column statistics too large to carry) are immutable objects under their
+//! table's directory that an action names by key, BLAKE3 digest and length;
+//! small inline payloads (the inline tier's Arrow IPC rows, a table's column
+//! statistics: [`ObjRef::inline`]) travel in the record.
 //!
 //! Protocol rules from the design: no map fields (sorted repeated entries), no
 //! floating point, and a field whose zero differs from "absent" is `optional`.

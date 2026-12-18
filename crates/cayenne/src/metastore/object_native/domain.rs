@@ -2585,8 +2585,11 @@ impl Drop for BlobHold {
 /// record, so stored as an object they would leave one object per record
 /// until the retirement sweep deletes it; carried in the record, the record
 /// that replaces them leaves nothing. Their size grows with the table's
-/// columns; a table wider than this stores them as an object.
-pub(super) const INLINE_TABLE_STATS_MAX_BYTES: usize = 16 * 1024;
+/// columns; a table wider than this stores them as an object. Half the head
+/// log's spill threshold (`HeadLogConfig::spill_above_bytes`), so the record
+/// that carries them, with its envelope and the files it names, stays in the
+/// log's window instead of spilling to an object of its own.
+pub const INLINE_TABLE_STATS_MAX_BYTES: usize = 8 * 1024;
 
 /// The reference a statistics record carries column statistics `bytes` in,
 /// when they are small enough ([`INLINE_TABLE_STATS_MAX_BYTES`]).
@@ -2982,6 +2985,19 @@ fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    /// A statistics record that carries its column statistics stays under
+    /// the head log's spill threshold, with room for the rest of the record.
+    #[test]
+    fn carried_column_statistics_leave_room_under_the_spill_threshold() {
+        let config = object_store_occ::headlog::HeadLogConfig::default();
+        assert!(
+            2 * super::INLINE_TABLE_STATS_MAX_BYTES <= config.spill_above_bytes,
+            "{} bytes of column statistics against a spill threshold of {}",
+            super::INLINE_TABLE_STATS_MAX_BYTES,
+            config.spill_above_bytes
+        );
+    }
+
     use super::super::unit::Units;
     use super::super::{LeaseSettings, WriteUnits};
     use super::{

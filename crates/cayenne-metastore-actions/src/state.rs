@@ -256,8 +256,10 @@ impl TableState {
     }
 
     /// The keys of the blobs the table's state references and stores under
-    /// the table: its schema, statistics, NDV sketches, PK index, and each cold
-    /// file's statistics and bloom filter. A record that drops a reference
+    /// the table: its schema, column statistics too large to carry in the
+    /// record, NDV sketches, PK index, and each cold file's statistics and
+    /// bloom filter. A reference that carries its bytes has no key. A record
+    /// that drops a reference
     /// retires its key, as it retires a data file it takes out of the live set.
     pub fn blob_keys(&self) -> impl Iterator<Item = &str> {
         self.schema

@@ -822,7 +822,7 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `MarkDirty` is in **the same record** as the write it tracks; `ClearDelivered`
   removes a marker only if no newer one exists for that key ("latest wins").
 - **Table statistics:** the column statistics (carried in the record up to
-  16 KiB, else a blob reference), a blob reference to the NDV sketches, the
+  8 KiB, else a blob reference), a blob reference to the NDV sketches, the
   row count and an exact flag (`SetTableStats`, `ClearTableStats`). See
   [Statistics](#statistics).
 - **Unsketched files:** the keys of the data files whose rows are in no
@@ -1403,8 +1403,9 @@ hint (`statistics_to_inexact`).
   flag, and NDV sketches (HyperLogLog) that the writer builds from the rows it
   writes (`SetTableStats`). The NDV sketches (4 KiB per sketched column) are
   a blob. The min and max and the null counts change with nearly every
-  record, so the record carries them itself (`ObjRef.inline`) up to 16 KiB
-  (`INLINE_TABLE_STATS_MAX_BYTES`), and a record that replaces them leaves no
+  record, so the record carries them itself (`ObjRef.inline`) up to 8 KiB
+  (`INLINE_TABLE_STATS_MAX_BYTES`, half the head log's spill threshold, so the
+  record stays in the log's window), and a record that replaces them leaves no
   object; a table too wide for that stores them as a blob. They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
   A schema change that invalidates them clears them in the same record.

@@ -3880,7 +3880,9 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let orders = create(&catalog, "orders").await;
     let before = dataset_head_commit(&store, "orders").await;
 
-    let statistics_blob = b"statistics whose upload is held".to_vec();
+    // Column statistics too large to carry in the record, so they upload.
+    let statistics_blob =
+        vec![b's'; cayenne::metastore::object_native::INLINE_TABLE_STATS_MAX_BYTES + 1];
     let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
     // Hold both blob uploads, so a commit waiting on either one shows. A rule
     // holds one request, so each blob gets its own. Each is created once under
