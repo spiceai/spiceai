@@ -9,8 +9,8 @@ description: >
   and on aggregates, filters, a CTE read twice and a window over those tables,
   with NULLs, a zero divisor and a product with no category in the data.
   String comparisons avoid values whose match depends on case, which MySQL
-  ignores (#15545). MySQL draws a volatile output of a limited derived table
-  once for each row.
+  ignores (#15545). A volatile output of a limited derived table is one
+  value for each row over MySQL too.
 
 sources:
   pg: { kind: postgres }
@@ -139,10 +139,10 @@ steps:
 
   # `r` is one `uuid()` per row, so both arguments of `nullif` are equal and `d` is
   # NULL. MySQL merges a derived table into the query that reads it, and then draws
-  # `uuid()` once per reference. A LIMIT inside the derived table is what stops the
-  # merge, also with an OFFSET and when the volatile call is one derived table further
-  # down (spiceai/datafusion#343). The two `concat` calls differ because MySQL can hand
-  # both arguments the same buffer, where `nullif(r, r)` is NULL for two values too.
+  # `uuid()` once per reference, so the MySQL connector computes the call in Spice
+  # over the rows of the limited derived table, also with an OFFSET and when the call
+  # is one derived table further down. The two `concat` calls differ because MySQL can
+  # hand both arguments the same buffer, where `nullif(r, r)` is NULL for two values too.
   - query: >-
       SELECT item_id, nullif(concat(r, 'a'), concat(r, 'a', '')) AS d FROM
       (SELECT item_id, uuid() AS r FROM order_items ORDER BY item_id LIMIT 3) x

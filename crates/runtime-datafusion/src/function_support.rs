@@ -424,8 +424,8 @@ pub const SQLITE_DENIED_BUILTINS: &[&str] = &[
 /// federated scan instead. That costs the pushdown for those plans and returns
 /// the right rows, which is the trade the deny-list exists to make.
 ///
-/// Casts, `LIKE`/`ILIKE`, grouping sets and decimal aggregates are gated by
-/// [`sqlite_can_evaluate_expression`]. Aggregates and windows `SQLite` cannot
+/// Casts, `LIKE`/`ILIKE`, grouping sets, decimal aggregates and volatile calls
+/// are gated by [`sqlite_can_evaluate_expression`]. Aggregates and windows `SQLite` cannot
 /// evaluate are gated by [`sqlite_can_translate_aggregate`] and
 /// [`sqlite_can_translate_window`].
 #[must_use]
@@ -507,8 +507,15 @@ fn names_one_of(name: &str, names: &[&str]) -> bool {
     names.iter().any(|listed| name.eq_ignore_ascii_case(listed))
 }
 
-/// Whether `SQLite` evaluates this non-function expression node the way
-/// `DataFusion` does.
+/// Whether `SQLite` evaluates this expression node the way `DataFusion` does.
+///
+/// A volatile call such as `random()` or `uuid()` stays local. `SQLite`
+/// flattens a derived table into the query that reads it and evaluates the
+/// call once for each reference, so `SELECT r AS s, r AS u FROM (SELECT
+/// random() AS r FROM t)` shows two values in every row (measured on `SQLite`
+/// 3.54). Its `random()` is also a 64-bit integer where `DataFusion`'s is a
+/// float in [0, 1), so `random() * 10 < 1` kept about half the rows instead of
+/// a tenth, and it has no `uuid()`.
 ///
 /// `SQLite` has no `TRY_CAST`, so a federated one fails the query with a
 /// syntax error; it always stays local (issue #14398).
@@ -533,6 +540,9 @@ fn names_one_of(name: &str, names: &[&str]) -> bool {
 /// admitted beyond that set (see [`sqlite_date_literal_is_canonical`]).
 #[must_use]
 pub fn sqlite_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) -> bool {
+    if expr.is_volatile_node() {
+        return false;
+    }
     match expr {
         // `TRY_CAST` is not SQLite SQL (issue #14398). `LIKE` folds ASCII
         // case (`'alice' LIKE '%ALICE%'` is true) and `ILIKE` does not exist,
@@ -658,6 +668,11 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
 /// So does every `DataFusion` array, list and map function: `MySQL` has none of
 /// those types, so `range`, `make_array` and the rest fail there, and an
 /// `UNNEST` over one goes with them (`ERROR 1064 … near 'range(0, 100))'`).
+///
+/// A volatile call such as `uuid()` or `random()` stays local as well, by the
+/// same gate: `MySQL` merges a derived table into the query that reads it and
+/// evaluates the call once for each reference, so one row would show two
+/// values of one call.
 #[must_use]
 pub fn deny_spice_functions_for_mysql_table_providers() -> FunctionSupport {
     FunctionSupportBuilder::new()
@@ -762,6 +777,49 @@ mod tests {
             Field::new("start", DataType::Int64, true),
         ]);
         table_scan(Some("t"), &schema, None).expect("scan t")
+    }
+
+    /// `MySQL` and `SQLite` merge a derived table into the query that reads it
+    /// and evaluate a volatile call once for each reference, and `SQLite`'s
+    /// `random()` is an integer, so the call stays local on every route to
+    /// either: the `MySQL` connector's policy, and the engine gate an ADBC driver,
+    /// an ODBC profile or an ODBC `sql_dialect` for either engine gets. A filter
+    /// that can be repeated keeps its pushdown.
+    #[test]
+    fn a_volatile_call_stays_local_where_the_engine_merges_derived_tables() {
+        use datafusion::prelude::{random, uuid};
+        let gate = |engine| {
+            runtime_udfs_api::and_expression_support(
+                function_support(),
+                expression_support_for_engine(engine).expect("the engine has a gate"),
+            )
+        };
+        for (route, support) in [
+            (
+                "MySQL connector",
+                deny_spice_functions_for_mysql_table_providers(),
+            ),
+            ("MySQL engine gate", gate("mysql")),
+            ("SQLite engine gate", gate("sqlite")),
+        ] {
+            for plan in [
+                plan_projecting(uuid()),
+                plan_projecting(random()),
+                plan_filtering(random().lt(lit(0.5_f64))),
+            ] {
+                assert!(
+                    contains_unsupported_functions(&plan, &support)
+                        .expect("the support check must not error"),
+                    "{route}: {plan} must stay local"
+                );
+            }
+            let repeatable = plan_filtering(col("start").gt(lit(5_i64)));
+            assert!(
+                !contains_unsupported_functions(&repeatable, &support)
+                    .expect("the support check must not error"),
+                "{route}: {repeatable} must keep its pushdown"
+            );
+        }
     }
 
     /// Regression test for #14444. `DataFusion`'s own cast built-ins must be

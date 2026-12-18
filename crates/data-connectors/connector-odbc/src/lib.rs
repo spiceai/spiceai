@@ -166,7 +166,9 @@ impl ODBCProfile {
     /// engine, and for a driver no profile recognizes also volatile calls kept
     /// in Spice. That driver gets the generic dialect while its engine is not
     /// known, and an engine such as `MySQL` merges a derived table and draws
-    /// `uuid()` once per reference, so one row would show two values.
+    /// `uuid()` once per reference, so one row would show two values. The
+    /// `MySQL` and `SQLite` profiles keep them in Spice by the gate of their
+    /// engine.
     fn function_support(&self) -> FunctionSupport {
         let support = function_support_for_engine(self.engine());
         match self {
@@ -545,8 +547,10 @@ mod test {
 
     /// A driver no profile recognizes gets the generic dialect while its engine
     /// is not known, so a volatile call stays in Spice: `MySQL` behind such a
-    /// driver showed two values of one `uuid()` in a row. A recognized profile
-    /// keeps the pushdown, and so does everything else on the unknown one.
+    /// driver showed two values of one `uuid()` in a row. The `MySQL` and
+    /// `SQLite` profiles keep the call in Spice by the gate of their engine, for
+    /// the same reason. The other recognized profiles keep the pushdown, and so
+    /// does everything else on the unknown one.
     #[test]
     fn a_volatile_call_stays_local_on_an_unrecognized_odbc_driver() {
         use datafusion::logical_expr::LogicalPlanBuilder;
@@ -566,14 +570,14 @@ mod test {
         let unknown = ODBCProfile::from("driver={warehouse}");
         assert_eq!(unknown, ODBCProfile::Unknown);
         for call in [random(), uuid(), random().lt(lit(0.1_f64))] {
-            assert!(
-                stays_local(&unknown, call.clone()),
-                "{call} must stay local on a driver no profile recognizes"
-            );
+            for profile in [&unknown, &ODBCProfile::MySql, &ODBCProfile::Sqlite] {
+                assert!(
+                    stays_local(profile, call.clone()),
+                    "{call} must stay local on the {profile:?} profile"
+                );
+            }
             for profile in [
-                ODBCProfile::MySql,
                 ODBCProfile::PostgreSql,
-                ODBCProfile::Sqlite,
                 ODBCProfile::Databricks,
                 ODBCProfile::Athena,
             ] {

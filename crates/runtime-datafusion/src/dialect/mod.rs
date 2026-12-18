@@ -492,8 +492,13 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
     !matches!(expr, Expr::WindowFunction(window) if window.params.distinct)
 }
 
-/// Whether `MySQL` evaluates this non-function expression node the way
-/// `DataFusion` does. [`integer_cast_is_renderable`] refuses a cast from a
+/// Whether `MySQL` evaluates this expression node the way `DataFusion` does.
+/// A volatile call such as `uuid()` or `random()` is refused: `MySQL` merges a
+/// derived table into the query that reads it and evaluates the call once for
+/// each reference, so `SELECT r AS s, r AS u FROM (SELECT uuid() AS r FROM t)`
+/// shows two values in every row (measured on `MySQL` 9.7), and it has no
+/// `random()`. Spice reads the rows and computes the call, so a row has one
+/// value. [`integer_cast_is_renderable`] refuses a cast from a
 /// fractional value into an integer, which `MySQL` rounds where `DataFusion`
 /// truncates; [`string_timestamp_cast_is_renderable`] refuses a string read as
 /// a timestamp; [`divides_a_decimal`] refuses a decimal `/`, whose last digit
@@ -510,7 +515,8 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// `MySQL` reads as an escape.
 #[must_use]
 pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
-    integer_cast_is_renderable(expr, scope)
+    !expr.is_volatile_node()
+        && integer_cast_is_renderable(expr, scope)
         && string_timestamp_cast_is_renderable(expr, scope)
         && !divides_a_decimal(expr, scope)
         && !divides_by_a_possible_zero(expr)
