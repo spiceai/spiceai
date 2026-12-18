@@ -31,26 +31,24 @@ limitations under the License.
 mod phrase_query;
 mod plan;
 mod postings;
+mod scoring;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
-use tantivy::Term;
 use tantivy::collector::TopNComputer;
 use tantivy::collector::sort_key::NaturalComparator;
-use tantivy::fieldnorm::FieldNormReader;
-use tantivy::query::{Bm25StatisticsProvider, Bm25Weight};
-use tantivy::schema::Field;
 use tantivy::tokenizer::TextAnalyzer;
 
 use crate::{Input, WORD};
 use phrase_query::{phrase_count, prefix_phrase_count};
 use plan::{Leaf, Match, Phrase, Plan};
 use postings::{FilePostings, candidate_rows, read_postings};
+use scoring::Weights;
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -448,154 +446,6 @@ fn match_leaf(plan: &Plan, file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf)
         Leaf::Expansion(id) if has_any(file, hit.row, &plan.expansions[id].terms) => Match::Yes,
         Leaf::PrefixPhrase(id) if hit.prefix_phrases[id].matched > 0 => Match::Yes,
         _ => Match::No,
-    }
-}
-
-struct Statistics {
-    docs: u64,
-    field_bytes: u64,
-    frequencies: HashMap<Term, u64>,
-}
-
-impl Bm25StatisticsProvider for Statistics {
-    fn total_num_tokens(&self, _field: Field) -> tantivy::Result<u64> {
-        // The v1 format measures field length in UTF-8 bytes.
-        Ok(self.field_bytes)
-    }
-
-    fn total_num_docs(&self) -> tantivy::Result<u64> {
-        Ok(self.docs)
-    }
-
-    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
-        self.frequencies.get(term).copied().ok_or_else(|| {
-            tantivy::TantivyError::InvalidArgument("Missing full-text term frequency".to_owned())
-        })
-    }
-}
-
-struct Weights {
-    terms: Vec<Bm25Weight>,
-    phrases: Vec<Bm25Weight>,
-    /// BM25 over the exact terms of each prefix phrase. `None` for a single
-    /// exact term, which Tantivy scores as a constant 1.
-    prefix_phrases: Vec<Option<Bm25Weight>>,
-}
-
-impl Weights {
-    fn new<'a, 'snapshot>(
-        plan: &Plan,
-        files: impl Iterator<Item = &'a FilePostings<'snapshot>>,
-        docs: u64,
-        field_bytes: u64,
-    ) -> Result<Self>
-    where
-        'snapshot: 'a,
-    {
-        let field = Field::from_field_id(0);
-        let terms = plan
-            .terms
-            .iter()
-            .map(|term| Term::from_field_text(field, term))
-            .collect::<Vec<_>>();
-        let mut frequencies = vec![0; terms.len()];
-        for file in files {
-            for (frequency, postings) in frequencies.iter_mut().zip(&file.terms) {
-                // Every posting is for one live row, with at most one posting
-                // per row and term. The total live count was checked first.
-                *frequency += postings.len() as u64;
-            }
-        }
-        ensure!(
-            field_bytes > 0 || frequencies.iter().all(|&freq| freq == 0),
-            InvalidSnapshotSnafu {
-                reason: "zero field bytes with live postings"
-            }
-        );
-        let statistics = Statistics {
-            docs,
-            field_bytes,
-            frequencies: terms.iter().cloned().zip(frequencies).collect(),
-        };
-        let weight =
-            |terms: &[Term]| Bm25Weight::for_terms(&statistics, terms).context(ScoringSnafu);
-        let term_weights = terms
-            .iter()
-            .map(|term| weight(std::slice::from_ref(term)))
-            .collect::<Result<Vec<_>>>()?;
-        let phrase_weights = plan
-            .phrases
-            .iter()
-            .map(|phrase| {
-                let phrase_terms = phrase
-                    .terms
-                    .iter()
-                    .map(|&(id, _)| terms[id].clone())
-                    .collect::<Vec<_>>();
-                weight(&phrase_terms)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let prefix_weights = plan
-            .prefix_phrases
-            .iter()
-            .map(|prefix| {
-                if prefix.terms.len() < 2 {
-                    return Ok(None);
-                }
-                let phrase_terms = prefix
-                    .terms
-                    .iter()
-                    .map(|&(id, _)| terms[id].clone())
-                    .collect::<Vec<_>>();
-                weight(&phrase_terms).map(Some)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            terms: term_weights,
-            phrases: phrase_weights,
-            prefix_phrases: prefix_weights,
-        })
-    }
-
-    fn score(
-        &self,
-        plan: &Plan,
-        file: &FilePostings<'_>,
-        hit: &Candidate,
-        length: u64,
-    ) -> Result<f32> {
-        // Tantivy quantizes all lengths above its largest fieldnorm to the same
-        // ID, including lengths above the u32 input range of the encoder.
-        let norm = FieldNormReader::fieldnorm_to_id(u32::try_from(length).unwrap_or(u32::MAX));
-        let score = plan
-            .expr
-            .score(&|leaf| match_leaf(plan, file, hit, leaf), &|leaf| {
-                let (weight, frequency) = match leaf {
-                    // Tantivy's range, set, regex and match-all queries score 1.
-                    Leaf::All | Leaf::Expansion(_) => return Ok(1.0),
-                    Leaf::PrefixPhrase(id) => match &self.prefix_phrases[id] {
-                        Some(weight) => (weight, hit.prefix_phrases[id].phrase),
-                        None => return Ok(1.0),
-                    },
-                    Leaf::Term(term) => match file.posting(hit.row, term) {
-                        Some(posting) => (&self.terms[term], posting.frequency()),
-                        None => return Ok(0.0),
-                    },
-                    Leaf::Phrase(id) => (&self.phrases[id], hit.phrases[id]),
-                };
-                if length == 0 {
-                    return Err(invalid_payload("zero-length field with a matching term"));
-                }
-                let frequency = u32::try_from(frequency).ok().context(OverflowSnafu)?;
-                Ok(weight.score(norm, frequency))
-            })?;
-        ensure!(
-            score.is_finite(),
-            InvalidSnapshotSnafu {
-                reason: "non-finite score"
-            }
-        );
-        Ok(score)
     }
 }
 
