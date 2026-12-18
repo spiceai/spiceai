@@ -59301,6 +59301,15 @@ impl CayenneTableProvider {
         // capture lists a few files, which cost less to look up than a map of the
         // whole listing.
         let statistics_generation = self.scan_file_statistics_flights.generation();
+        let diag_before = self.scan_file_statistics_counters();
+        let diag_slot = match self.cached_snapshot_listing.load_full() {
+            None => "empty",
+            Some(cached) if cached.statistics_generation != statistics_generation => "statistics-generation",
+            Some(cached) if cached.statistics_schema != request.file_statistics_schema => "schema",
+            Some(cached) if cached.listing_epoch != self.listing_cache_epoch.load(Ordering::Acquire) => "expired",
+            Some(cached) if cached.dir_generation != dir_generation => "older-dir-generation",
+            Some(_) => "current",
+        };
         let previous = self.cached_snapshot_listing.load_full().filter(|cached| {
             collect_stats
                 && request
@@ -59454,6 +59463,19 @@ impl CayenneTableProvider {
                     });
             }
         }
+        let diag_after = self.scan_file_statistics_counters();
+        let diag_held = self.cached_snapshot_listing.load_full();
+        tracing::info!(
+            table = %self.table_metadata.table_name,
+            files = files.len(),
+            captured = request.captured_files.is_some(),
+            footer_reads = diag_after.footer_reads - diag_before.footer_reads,
+            persisted_rows = diag_after.persisted_hits - diag_before.persisted_hits,
+            slot_before = diag_slot,
+            stored = diag_held.as_ref().is_some_and(|held| Arc::ptr_eq(&held.files, &files)),
+            current,
+            "f003diag listing build"
+        );
         Ok((files, current))
     }
 
