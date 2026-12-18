@@ -1568,6 +1568,10 @@ async fn a_copy_without_a_registry_head_creates_nothing() {
         ),
         "{error}"
     );
+    assert_eq!(
+        error.to_string(),
+        "The accelerated datasets have not arrived in 's3://copy/state' yet. Check that replication into this location is running; the instance retries."
+    );
     assert!(matches!(
         store.head(&head).await,
         Err(object_store::Error::NotFound { .. })
@@ -1584,6 +1588,137 @@ async fn a_copy_without_a_registry_head_creates_nothing() {
         .head(&head)
         .await
         .expect("writer creates the registry");
+}
+
+#[tokio::test]
+async fn a_copy_waits_for_the_head_of_a_registered_dataset() {
+    use object_store::ObjectStoreExt;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (writer, base_path) = Instance::open(&store, Access::Writer).await;
+    let options = CreateTableOptions {
+        table_name: TABLE.to_string(),
+        schema: Arc::new(Schema::new(vec![
+            Field::new("OrderId", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ])),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path,
+        partition_column: None,
+        vortex_config: VortexConfig::default(),
+    };
+    let table = Arc::new(
+        writer
+            .builder(&store, &options.base_path)
+            .create(options.clone())
+            .await
+            .expect("create writer table"),
+    );
+    writer
+        .ctx
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register writer table");
+    writer
+        .run("INSERT INTO orders VALUES (2, 29), (1, 11)")
+        .await
+        .expect("commit test rows");
+    table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("settle writer maintenance");
+    let native = writer
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native writer");
+    let head = native.dataset_log(TABLE).expect("orders log").join("head");
+    drop(table);
+    drop(writer);
+
+    let head_contents = store
+        .get(&head)
+        .await
+        .expect("writer's head")
+        .bytes()
+        .await
+        .expect("read writer's head");
+    store
+        .delete(&head)
+        .await
+        .expect("hide the dataset head from the copy");
+    let registry_head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+    assert_eq!(
+        store
+            .head(&registry_head)
+            .await
+            .expect("registry is present")
+            .location,
+        registry_head
+    );
+
+    let requests = Arc::new(FaultStore::new(Arc::clone(&store)));
+    let replica_store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let opened = open_copy(Arc::clone(&replica_store)).await;
+    assert_no_mutations(&requests, 0);
+    let Err(error) = opened else {
+        panic!("a registered dataset without its head must keep the copy from opening");
+    };
+    assert!(
+        matches!(
+            &error,
+            cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
+                if dataset == TABLE && location.as_ref() == COPY_LOCATION
+        ),
+        "{error}"
+    );
+
+    store
+        .put(&head, head_contents.into())
+        .await
+        .expect("deliver the dataset head");
+    let copy = open_copy(Arc::clone(&replica_store))
+        .await
+        .expect("open after delivery");
+    copy.init().await.expect("initialize the copy");
+    let stored = copy.get_table(TABLE).await.expect("replicated orders");
+    let instance = Instance {
+        catalog: Arc::new(copy),
+        ctx: SessionContext::new(),
+    };
+    instance.register(
+        instance
+            .builder(&replica_store, &stored.path)
+            .create(CreateTableOptions {
+                base_path: stored.path,
+                ..options
+            })
+            .await
+            .expect("open replicated orders"),
+    );
+    let batches = instance
+        .ctx
+        .sql("SELECT \"OrderId\", v FROM orders ORDER BY \"OrderId\"")
+        .await
+        .expect("plan replicated rows")
+        .collect()
+        .await
+        .expect("read replicated rows");
+    let rows: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ints = |column| {
+                batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+            };
+            (0..batch.num_rows()).map(move |row| (ints(0).value(row), ints(1).value(row)))
+        })
+        .collect();
+    assert_eq!(rows, [(1, 11), (2, 29)]);
+    assert_no_mutations(&requests, 0);
 }
 
 #[tokio::test]

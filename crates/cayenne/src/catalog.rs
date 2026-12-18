@@ -31,6 +31,12 @@ use snafu::Snafu;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn copy_catalog_not_arrived_message(location: &str) -> String {
+    format!(
+        "The accelerated datasets have not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+    )
+}
+
 /// Error type for catalog operations.
 #[expect(missing_docs)]
 #[derive(Debug, Snafu)]
@@ -47,8 +53,14 @@ pub enum CatalogError {
     },
 
     /// The copy has received the location's format record but no catalog head.
-    #[snafu(display("The Cayenne catalog has not arrived in the copy at '{location}' yet."))]
+    #[snafu(display("{}", copy_catalog_not_arrived_message(location)))]
     CopyCatalogNotArrived { location: Arc<str> },
+
+    /// The registry arrived before this dataset's log head.
+    #[snafu(display(
+        "Accelerated dataset '{dataset}' has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+    ))]
+    CopyDatasetNotArrived { dataset: String, location: Arc<str> },
 
     /// Database error
     #[snafu(display("Database error: {message}"))]
