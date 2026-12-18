@@ -1007,6 +1007,12 @@ mod disk_cache_metrics_tests {
     }
 }
 
+/// Reads Cayenne's test-only settings at startup, so one that is set but
+/// ignored is logged once, before any write.
+pub fn check_test_settings() {
+    cayenne::check_staged_test_settings();
+}
+
 /// Register the Cayenne write-path backpressure gauges (pull-based observable
 /// gauges on the global `cayenne` meter) so `/metrics` localizes *where* the CDC
 /// apply path is stalling: the process-global encode budget, the in-memory CDC
@@ -2689,7 +2695,9 @@ impl CayenneAccelerator {
             })
     }
 
-    fn get_unsupported_type_action(source: &dyn AccelerationSource) -> UnsupportedTypeAction {
+    pub(crate) fn get_unsupported_type_action(
+        source: &dyn AccelerationSource,
+    ) -> UnsupportedTypeAction {
         // Check if unsupported_type_action is specified in acceleration params
         if let Some(acceleration) = source.acceleration()
             && let Some(action_str) = acceleration
@@ -4029,6 +4037,14 @@ impl CayenneAccelerator {
             .with_schema_indexes(&schema);
         if layout == PartitionLayout::FileTags {
             builder = builder.with_partition_key(partition_key_fields(source, partition_by)?);
+        }
+        // The dataset's writer moves a large write buffer into data files before
+        // it serves. A `refresh_mode: snapshot` dataset serves state restored
+        // from another writer, whose next restore brings the same rows back.
+        if !source.acceleration().is_some_and(|acceleration| {
+            resolved_refresh_mode(source, acceleration) == RefreshMode::Snapshot
+        }) {
+            builder = builder.with_inline_backlog_drain();
         }
         if let Some(retention_builder) = time_retention_filter_builder {
             builder = builder.with_time_retention_filter_builder(retention_builder);
@@ -6652,6 +6668,22 @@ impl DataAccelerator for CayenneAccelerator {
     }
 
     async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The runtime has stopped the writes by now (a cancelled refresh drops
+        // its uploads, which abort themselves), so the parts they sent are
+        // released before the process exits rather than left for the orphan
+        // sweep and its age floor. Bounded: an upload still open at the bound
+        // is left to the sweep.
+        let open = cayenne::dataset_storage::wait_for_open_uploads(
+            cayenne::dataset_storage::OPEN_UPLOADS_AT_SHUTDOWN,
+        )
+        .await;
+        if open > 0 {
+            tracing::debug!(
+                open,
+                "Cayenne accelerator shutdown: multipart uploads still open after {:?}; the orphan sweep aborts them once they are older than its age floor",
+                cayenne::dataset_storage::OPEN_UPLOADS_AT_SHUTDOWN
+            );
+        }
         tracing::debug!("Cayenne accelerator shutdown: starting catalog shutdown");
         let result = self.shutdown_catalogs().await;
         // After the catalogs close, so the next instance never opens a

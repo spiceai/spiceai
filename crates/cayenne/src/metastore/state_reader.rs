@@ -259,6 +259,10 @@ impl DatasetStateReader {
                 deletion_type: DeletionType::default(),
                 sequence_number: d.seq,
                 reinsert_sequence: d.reinsert,
+                inline: d
+                    .inline
+                    .as_ref()
+                    .and_then(super::actions::inline_deletes_from),
             })
             .collect()
     }
@@ -458,6 +462,40 @@ impl DatasetStateReader {
         rows.sort_by_key(|r| r.sequence_number);
         rows
     }
+    /// [`crate::catalog::MetadataCatalog::get_inlined_data_range`]: copies the
+    /// payloads of the page's entries only.
+    pub(crate) fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> Vec<InlinedData> {
+        let mut page: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(_, r)| r.seq > after_sequence && r.seq <= through_sequence)
+            .collect();
+        page.sort_by_key(|(_, r)| r.seq);
+        let end = crate::catalog::inlined_page_end(
+            page.iter().map(|(_, r)| (r.seq, r.raw_payload.len())),
+            max_bytes,
+        );
+        page.into_iter()
+            .filter(|(_, r)| end.is_some_and(|end| r.seq <= end))
+            .map(|(id, r)| InlinedData {
+                inlined_id: id.clone(),
+                table_id: table_id.to_string(),
+                partition_key: r.partition_key.clone(),
+                data_ipc: r.raw_payload.to_vec(),
+                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
+                record_count: r.count,
+                sequence_number: r.seq,
+                created_at: r.created_at.clone(),
+            })
+            .collect()
+    }
     pub(crate) fn get_inlined_data_for_partition(
         &self,
         table_id: &str,
@@ -487,6 +525,7 @@ impl DatasetStateReader {
                 .values()
                 .map(|r| count(r.raw_payload.len()))
                 .collect::<CatalogResult<Vec<_>>>()?)?,
+            min_sequence: t.inlined_data.values().map(|r| r.seq).min(),
         })
     }
     pub(crate) fn get_inlined_deletes(&self, table_id: &str) -> Vec<InlinedDelete> {

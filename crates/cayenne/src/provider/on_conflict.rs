@@ -142,6 +142,7 @@ impl PreparedOnConflictDeletionPublish {
                 pending_durable_flips: &payload.pending_durable_flips,
                 dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                 files: &[],
+                full_text_run: None,
             })
     }
 
@@ -738,11 +739,28 @@ impl DeletionSink for InlineAwareDeletionSink {
             }
         };
 
-        let (inline_rewrite, inlined_deleted) = self
-            .table
-            .prepare_inlined_rows_matching_filters(&self.filters)
-            .await?;
         let mut prepared_file_delete = file_sink.prepare_delete().await?;
+        // A delete whose key vectors name every key its filter names hides the
+        // inline rows of those keys through the vectors, so it leaves the inline
+        // entries as they are instead of rewriting each one that holds a deleted
+        // row: the rewrite copies those entries whole into the commit record. The
+        // publish below takes the rows out of the cached inline view
+        // (`hide_inline_rows_of_key_delete`). Its count is not exact, which only
+        // a filter that was not a key list needs. Kept for an `on_conflict: do
+        // nothing` table, whose key set must stay exact (a stale key would drop a
+        // later insert of it), and which a rewrite's row count clears.
+        let key_vectors_hide_inline_rows = !position_based
+            && self.table.upsert_bloom_eligible()
+            && prepared_file_delete
+                .as_ref()
+                .is_some_and(|prepared| prepared.inline_removal().is_some());
+        let (inline_rewrite, inlined_deleted) = if key_vectors_hide_inline_rows {
+            (InlinedDataRewrite::default(), 0)
+        } else {
+            self.table
+                .prepare_inlined_rows_matching_filters(&self.filters)
+                .await?
+        };
         let file_deleted = prepared_file_delete
             .as_ref()
             .map_or(0, super::delete::PreparedDeletionPublish::deleted_count);
@@ -751,7 +769,7 @@ impl DeletionSink for InlineAwareDeletionSink {
         let replaced_vectors = match &prepared_file_delete {
             Some(prepared) if prepared.replaces_earlier_deletion_vectors() => {
                 file_sink
-                    .position_deletion_vectors_replaced_by(prepared.delete_files())
+                    .position_deletion_vectors_replaced_by(prepared)
                     .await?
             }
             _ => Vec::new(),
@@ -761,6 +779,17 @@ impl DeletionSink for InlineAwareDeletionSink {
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
+            let removed_files = prepared_file_delete
+                .as_ref()
+                .map(|prepared| prepared.removed_data_files().clone())
+                .unwrap_or_default();
+            // Held from before the commit through the publish when the delete takes
+            // data files out of the snapshot (see `lock_delete_publish`).
+            let removal_fences = if removed_files.is_empty() {
+                None
+            } else {
+                Some(self.table.lock_delete_publish().await)
+            };
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -773,7 +802,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
-            if let Err(error) = self
+            let commit = self
                 .table
                 .metadata_catalog()
                 .commit_delete_files_with_inlined_rewrite(
@@ -785,19 +814,41 @@ impl DeletionSink for InlineAwareDeletionSink {
                         .iter()
                         .map(|row| row.delete_file_id.clone())
                         .collect(),
-                )
-                .await
-            {
-                if let Some(prepared) = &mut prepared_file_delete {
-                    prepared.catalog_commit_returned_error();
+                    removed_files,
+                );
+            // Declared after the fences, so it drops before them.
+            let committed: std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> =
+                match &removal_fences {
+                    Some(fences) => self
+                        .table
+                        .commit_file_removing_delete(fences, commit)
+                        .await
+                        .map(Some)
+                        .map_err(|error| match error {
+                            super::Error::Catalog { source } => Box::new(source) as _,
+                            error => Box::new(error) as _,
+                        }),
+                    None => commit
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| Box::new(error) as _),
+                };
+            let outcome = match committed {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let Some(prepared) = &mut prepared_file_delete {
+                        prepared.catalog_commit_returned_error();
+                    }
+                    self.table
+                        .release_replaced_inlined_entries(&awaiting_publish);
+                    return Err(error);
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
-                return Err(Box::new(error));
-            }
+            };
             if let Some(prepared) = &mut prepared_file_delete {
                 prepared.mark_catalog_committed();
             }
+            #[cfg(test)]
+            self.table.run_test_after_delete_commit_hook().await;
             if crate::catalog::commit_left_to_scope_owner() {
                 // Buffered: the scope's owner commits the record, then runs this
                 // publish, so no reader sees the delete before it is durable.
@@ -821,9 +872,25 @@ impl DeletionSink for InlineAwareDeletionSink {
                         table.remove_dropped_deletion_vector_files(replaced_vectors);
                     })
                     .await;
+            } else if let Some(fences) = removal_fences {
+                self.table.publish_delete_under_fences(
+                    &fences,
+                    prepared_file_delete,
+                    &inline_rewrite,
+                    &awaiting_publish,
+                );
+                if let Some(outcome) = outcome {
+                    outcome.disarm();
+                }
+                drop(fences);
+                file_sink.remove_replaced_deletion_vector_files(replaced_vectors);
             } else {
                 if let Some(prepared) = prepared_file_delete {
+                    let inline_removal = prepared.inline_removal();
                     prepared.publish()?;
+                    if let Some(removal) = inline_removal {
+                        self.table.hide_inline_rows_of_key_delete(removal);
+                    }
                 }
                 self.table
                     .release_replaced_inlined_entries(&awaiting_publish);
@@ -850,7 +917,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
         );
 
-        if deleted > 0 {
+        // Rows the key vectors hid from the inline tier are deleted rows the
+        // count does not include.
+        if deleted > 0 || key_vectors_hide_inline_rows {
             // Keyset clear-on-delete avoidance (cycle-4 incremental lever) — see
             // the detailed rationale on `PkKeysetInvalidatingDeletionSink::delete_from`.
             // This is a FILTER-based DELETE, so the deleted PK set is not in hand

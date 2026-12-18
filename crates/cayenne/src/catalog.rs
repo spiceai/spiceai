@@ -444,6 +444,25 @@ pub enum ColdTombstoneKeep<'a> {
     },
 }
 
+/// The data files a delete takes out of a snapshot whole, because it deletes
+/// every row they hold. Each path is a row of the snapshot's manifest, as
+/// [`MetadataCatalog::get_snapshot_files`] returns it.
+#[derive(Debug, Clone, Default)]
+pub struct RemovedDataFiles {
+    /// The snapshot the files leave, which must still be the table's current one.
+    pub snapshot_id: String,
+    /// The manifest paths of the files.
+    pub paths: Vec<String>,
+}
+
+impl RemovedDataFiles {
+    /// Whether no file is removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 /// Snapshot sequence metadata to commit atomically with a related catalog mutation.
 #[derive(Debug, Clone)]
 pub struct SnapshotSequenceCommit {
@@ -795,6 +814,8 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
+    /// Full-text run for the Vortex files written by this checkpoint.
+    pub full_text_run: Option<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
     /// land, when it names files in that snapshot's manifest: the commit fails
     /// with [`CatalogError::SnapshotReplaced`], changing nothing, once another
@@ -861,6 +882,8 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
+    /// Full-text run covering the newly published data files.
+    pub full_text_run: Option<&'a IndexRunRecord>,
 }
 
 /// Fails with [`CatalogError::SnapshotFilesChanged`] when `manifest`, the
@@ -942,6 +965,27 @@ pub(crate) fn ensure_table_state_read<'a>(
     Ok(())
 }
 
+/// The last sequence number of a page of inline entries, given each entry's
+/// sequence number and stored bytes in sequence order: that of the first entry
+/// that brings the page to `max_bytes`, or of the last entry. An entry with the
+/// same sequence number as the last one taken is always taken too, since the
+/// entries of one write share its sequence number. `None` when there is none.
+pub(crate) fn inlined_page_end(
+    entries: impl IntoIterator<Item = (i64, usize)>,
+    max_bytes: usize,
+) -> Option<i64> {
+    let mut bytes = 0_usize;
+    let mut end = None;
+    for (sequence, size) in entries {
+        if bytes >= max_bytes && end.is_some_and(|end| end != sequence) {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        end = Some(sequence);
+    }
+    end
+}
+
 /// Fails unless every row of `files` belongs to `table_id` and `snapshot_id`,
 /// for a commit that names files in one snapshot's manifest.
 pub(crate) fn ensure_manifest_rows_match(
@@ -976,8 +1020,10 @@ enum CommitScope {
 
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
-    static AFTER_COMMIT: Arc<AfterCommit>;
     static SCOPE_CHANGES: Arc<ScopeChanges>;
+    static AFTER_COMMIT: Arc<AfterCommit>;
+    static READS_BUFFERED: ();
+    static GROUPED_INLINE: Arc<GroupedInline>;
 }
 
 /// A check a commit makes of a snapshot, inside the transaction or state
@@ -1017,18 +1063,36 @@ pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
     }
 }
 
-/// What a catalog that buffers changes tells the deferred scope it buffered
-/// them for ([`with_deferred_commits`], [`with_same_record_commits`]): that it
-/// dropped some of them without committing them. A scope's buffered changes
-/// commit with any change to the same table made outside a scope, and a
-/// commit that does not land drops them all once the catalog reads its state
-/// back. The scope's later changes and its acknowledgement points are then
-/// refused with the error of that commit, so it never acknowledges what
-/// depends on the dropped changes, nor commits the rest of its changes
-/// without them. A scope nested in another shares the outer scope's.
+/// The changes a deferred scope buffered, as the catalogs that buffered them
+/// report on them ([`with_deferred_commits`], [`with_same_record_commits`]).
+///
+/// - Each change a log buffered for the scope and has not yet seen
+///   committed, under the log that buffered it, named by that log's outcome
+///   notifier. A flush in the scope waits for them as well as for what is
+///   buffered when it starts: a change the log dropped before the flush
+///   began, say by reopening from what committed, is then answered with its
+///   recorded failure, never taken as committed because nothing is left to
+///   wait for.
+/// - Whether a catalog dropped some of them without committing them. A
+///   scope's buffered changes commit with any change to the same table made
+///   outside a scope, and a commit that does not land drops them all once the
+///   catalog reads its state back. The scope's later changes and its
+///   acknowledgement points are then refused with the error of that commit,
+///   so it never acknowledges what depends on the dropped changes, nor
+///   commits the rest of its changes without them.
+///
+/// A scope nested in another shares the outer scope's.
 #[derive(Debug, Default)]
-pub(crate) struct ScopeChanges {
+pub struct ScopeChanges {
+    changes: parking_lot::Mutex<Vec<ScopeChange>>,
     dropped: std::sync::OnceLock<String>,
+}
+
+#[derive(Debug)]
+struct ScopeChange {
+    log: Arc<tokio::sync::Notify>,
+    id: u64,
+    tables: std::collections::BTreeSet<String>,
 }
 
 impl ScopeChanges {
@@ -1048,11 +1112,173 @@ impl ScopeChanges {
             None => Ok(()),
         }
     }
+
+    /// Take over `other`'s changes and whether they were dropped, when a
+    /// scope's steps join another's ([`AfterCommit::extend`]).
+    fn absorb(&self, other: &Self) {
+        let mut changes = std::mem::take(&mut *other.changes.lock());
+        self.changes.lock().append(&mut changes);
+        if let Some(message) = other.dropped.get() {
+            self.dropped_by(message);
+        }
+    }
 }
 
 /// The changes of the deferred scope the current task is in, if any.
 pub(crate) fn scope_changes() -> Option<Arc<ScopeChanges>> {
     SCOPE_CHANGES.try_with(Arc::clone).ok()
+}
+
+/// Note, in the current deferred scope, that the log named by `log` buffered
+/// change `id` for `tables`. Nothing outside a deferred scope.
+pub(crate) fn note_scope_change(
+    log: &Arc<tokio::sync::Notify>,
+    id: u64,
+    tables: &std::collections::BTreeSet<String>,
+) {
+    let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
+        changes.changes.lock().push(ScopeChange {
+            log: Arc::clone(log),
+            id,
+            tables: tables.clone(),
+        });
+    });
+}
+
+/// The ids of the current scope's changes on the log named by `log` that a
+/// flush for `table` commits (every one when `None`): each of the table's,
+/// and each no table owns.
+pub(crate) fn scope_changes_due(log: &Arc<tokio::sync::Notify>, table: Option<&str>) -> Vec<u64> {
+    SCOPE_CHANGES
+        .try_with(|changes| {
+            changes
+                .changes
+                .lock()
+                .iter()
+                .filter(|change| Arc::ptr_eq(&change.log, log))
+                .filter(|change| {
+                    table.is_none_or(|table| {
+                        change.tables.contains(table) || change.tables.contains("")
+                    })
+                })
+                .map(|change| change.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Forget the current scope's changes `ids` on the log named by `log`, once
+/// a flush saw them committed.
+pub(crate) fn forget_scope_changes(
+    log: &Arc<tokio::sync::Notify>,
+    ids: &std::collections::BTreeSet<u64>,
+) {
+    let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
+        changes
+            .changes
+            .lock()
+            .retain(|change| !(Arc::ptr_eq(&change.log, log) && ids.contains(&change.id)));
+    });
+}
+
+/// The current task's [`ScopeChanges`], or a new one when it has none: a
+/// nested scope's changes are its enclosing scope's too.
+fn current_scope_changes() -> Arc<ScopeChanges> {
+    SCOPE_CHANGES.try_with(Arc::clone).unwrap_or_default()
+}
+
+/// `work` inside the current task's [`ScopeChanges`], or a new one.
+async fn with_scope_changes<F: std::future::Future>(work: F) -> F::Output {
+    CommitReceipts::default().within(work).await
+}
+
+/// The changes deferred scopes run [`within`](Self::within) these receipts
+/// buffered, for a commit run within them to answer for: one the catalog
+/// dropped before that commit began fails it, though nothing of the scopes is
+/// left to commit. For a deferred scope ([`with_deferred_commits`]) whose
+/// commit runs after the scope returns. A new value joins the current task's
+/// receipts, when it has any.
+#[derive(Clone)]
+pub struct CommitReceipts(Arc<ScopeChanges>);
+
+impl Default for CommitReceipts {
+    fn default() -> Self {
+        Self(current_scope_changes())
+    }
+}
+
+impl CommitReceipts {
+    /// Run `work` within these receipts.
+    pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
+        SCOPE_CHANGES.scope(Arc::clone(&self.0), work).await
+    }
+}
+
+/// Run `work`, which defers changes ([`with_deferred_commits`]) and commits
+/// them after the deferred scope returns, within one [`CommitReceipts`].
+pub async fn with_commit_receipts<F: std::future::Future>(work: F) -> F::Output {
+    with_scope_changes(work).await
+}
+
+/// Run `work` with its catalog reads served from the writer's buffered state,
+/// which holds changes not yet committed, instead of the committed state
+/// readers see. Only a write's own view of the rows it rewrites reads it: a
+/// cache readers share must never be built inside `work`.
+pub(crate) async fn read_buffered<F: std::future::Future>(work: F) -> F::Output {
+    READS_BUFFERED.scope((), work).await
+}
+
+/// Whether the current task reads the buffered state: inside
+/// [`read_buffered`], or inside a scope whose changes are buffered for its
+/// owner to commit ([`with_deferred_commits`], [`with_same_record_commits`]).
+/// A later write of such a scope decides what it writes from what the
+/// scope's earlier writes changed, which only the buffered state holds: an
+/// upsert that read the committed state would not find the row an earlier
+/// write of its batch stored for the same key, and store a second one.
+pub(crate) fn reads_buffered() -> bool {
+    READS_BUFFERED.try_with(|()| ()).is_ok() || commits_deferred()
+}
+
+/// What an inline write inside [`with_grouped_inline`] left for its caller:
+/// its changes are buffered, and the caller commits them, then publishes them.
+#[derive(Default)]
+pub(crate) struct GroupedInline {
+    after_commit: parking_lot::Mutex<Option<AfterCommit>>,
+}
+
+impl GroupedInline {
+    /// The steps left by the inline write, if it buffered one.
+    pub(crate) fn take(&self) -> Option<AfterCommit> {
+        self.after_commit.lock().take()
+    }
+
+    pub(crate) fn leave(&self, after_commit: AfterCommit) {
+        let mut slot = self.after_commit.lock();
+        match slot.as_ref() {
+            Some(earlier) => earlier.extend(after_commit),
+            None => *slot = Some(after_commit),
+        }
+    }
+}
+
+/// Run `work`, a write that may go inline, so an inline write inside it
+/// buffers its catalog change rather than committing it under the table's
+/// write lock, and leaves its publish in `grouped` for the caller to run after
+/// committing. Writes that do not go inline commit as they would outside it.
+pub(crate) async fn with_grouped_inline<F: std::future::Future>(
+    grouped: Arc<GroupedInline>,
+    work: F,
+) -> F::Output {
+    GROUPED_INLINE.scope(grouped, work).await
+}
+
+/// The [`with_grouped_inline`] an inline write is inside, unless it is in a
+/// deferred scope already, whose owner commits.
+pub(crate) fn grouped_inline() -> Option<Arc<GroupedInline>> {
+    if commits_deferred() {
+        return None;
+    }
+    GROUPED_INLINE.try_with(Arc::clone).ok()
 }
 
 /// One step a write inside [`with_same_record_commits`] left for the scope's
@@ -1097,7 +1323,7 @@ impl Default for AfterCommit {
     fn default() -> Self {
         Self::in_scope(
             NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            scope_changes().unwrap_or_default(),
+            current_scope_changes(),
         )
     }
 }
@@ -1121,6 +1347,29 @@ impl AfterCommit {
             publishes: parking_lot::Mutex::new(Vec::new()),
             deletes: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Commit the changes pending for `table_id` on `catalog`, as
+    /// [`MetadataCatalog::commit_pending_for`] does, answering for every
+    /// change this scope buffered: one the catalog dropped before this commit
+    /// began fails it, though nothing of the scope is left to commit. The
+    /// owner of a [`with_same_record_commits`] scope commits through this.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the commit is not accepted, or when a change
+    /// of this scope will never commit.
+    pub async fn commit_pending_for(
+        &self,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        SCOPE_CHANGES
+            .scope(
+                Arc::clone(&self.changes),
+                catalog.commit_pending_for(table_id),
+            )
+            .await
     }
 
     /// Publish the writes' rows, in the order the writes left them, then send
@@ -1154,6 +1403,9 @@ impl AfterCommit {
         self.publishes.lock().append(&mut publishes);
         let mut deletes = std::mem::take(&mut *other.deletes.lock());
         self.deletes.lock().append(&mut deletes);
+        if !Arc::ptr_eq(&self.changes, &other.changes) {
+            self.changes.absorb(&other.changes);
+        }
         // Empty now, so dropping it abandons nothing.
         drop(other);
     }
@@ -1173,25 +1425,9 @@ impl AfterCommit {
         .await
     }
 
-    /// Commit `table_id`'s pending changes, as the acknowledgement point of
-    /// this scope: part of it, so a catalog that dropped a change it buffered
-    /// for the scope refuses the commit rather than commit the scope's other
-    /// changes without it ([`ScopeChanges`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns the catalog's error when the commit is not accepted.
-    pub async fn commit_pending_for(
-        &self,
-        catalog: &dyn MetadataCatalog,
-        table_id: &str,
-    ) -> CatalogResult<()> {
-        SCOPE_CHANGES
-            .scope(
-                Arc::clone(&self.changes),
-                catalog.commit_pending_for(table_id),
-            )
-            .await
+    /// The scope's id, as the tables it writes know it.
+    pub(crate) fn scope(&self) -> u64 {
+        self.scope
     }
 
     fn take(&self) -> Self {
@@ -1271,9 +1507,8 @@ pub(crate) fn commit_left_to_scope_owner() -> bool {
 /// instead of one commit per change. The caller must call `commit_pending`
 /// before acknowledging anything that depends on them.
 pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output {
-    let changes = scope_changes().unwrap_or_default();
     DEFERRED_COMMITS
-        .scope(CommitScope::Deferred, SCOPE_CHANGES.scope(changes, work))
+        .scope(CommitScope::Deferred, with_scope_changes(work))
         .await
 }
 
@@ -1349,6 +1584,24 @@ pub struct FollowedCommits {
     /// when the caller serves every commit read (or this instance alone
     /// writes the metastore).
     pub oldest_unserved_ms: Option<u64>,
+}
+
+/// Files and full-text run for a replacement snapshot.
+#[derive(Clone, Copy)]
+pub struct OverwriteManifest<'a> {
+    /// Physical files in the new snapshot.
+    pub files: &'a [SnapshotFile],
+    /// The uploaded full-text run, when the table indexes text.
+    pub full_text_run: Option<&'a IndexRunRecord>,
+}
+
+impl<'a> From<&'a [SnapshotFile]> for OverwriteManifest<'a> {
+    fn from(files: &'a [SnapshotFile]) -> Self {
+        Self {
+            files,
+            full_text_run: None,
+        }
+    }
 }
 
 /// Trait for metadata catalog operations.
@@ -1566,6 +1819,15 @@ pub trait MetadataCatalog: Send + Sync {
     /// from its data file replaces the earlier ones for that file. They are
     /// removed in the same transaction, so no reader sees a file's deletions
     /// missing or counted from two rows.
+    ///
+    /// `removed_files` names data files the delete takes out of the current
+    /// snapshot whole, in the same commit; their earlier vectors must be among
+    /// `replaced_delete_file_ids`. The commit fails, changing nothing, with
+    /// [`CatalogError::SnapshotReplaced`] once the snapshot is no longer current
+    /// and with [`CatalogError::InvalidOperationCausedBy`] when it does not name
+    /// one of the files. Only a catalog that keeps the retirement record
+    /// ([`Self::keeps_retirement_record`]) removes files; any other refuses a
+    /// non-empty `removed_files`.
     async fn commit_delete_files_with_inlined_rewrite(
         &self,
         delete_files: Vec<DeleteFile>,
@@ -1573,6 +1835,7 @@ pub trait MetadataCatalog: Send + Sync {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: RemovedDataFiles,
     ) -> CatalogResult<()>;
 
     /// Atomically persist all metadata effects of one mem-tier seal or checkpoint.
@@ -1955,7 +2218,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
@@ -2186,6 +2449,36 @@ pub trait MetadataCatalog: Send + Sync {
             .await
     }
 
+    /// Publish a protected snapshot, its files and its uploaded full-text run.
+    ///
+    /// Catalog wrappers must forward this method through their write fence.
+    async fn publish_protected_with_full_text_run(
+        &self,
+        _snapshot_id: &str,
+        _sequence: i64,
+        _files: &[SnapshotFile],
+        _run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Full-text run publication requires the object-native catalog".to_owned(),
+        })
+    }
+
+    /// Name the appended files and their uploaded run in the same mutation.
+    ///
+    /// Catalog wrappers must forward this method through their write fence.
+    async fn append_with_full_text_run(
+        &self,
+        _snapshot_id: &str,
+        _files: &[SnapshotFile],
+        _run: &IndexRunRecord,
+        _requires_current: bool,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Full-text run publication requires the object-native catalog".to_owned(),
+        })
+    }
+
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured
     /// consistently with the warm snapshot and deletion snapshot.
@@ -2321,6 +2614,36 @@ pub trait MetadataCatalog: Send + Sync {
     ) -> CatalogResult<Vec<InlinedData>> {
         let mut all = self.get_inlined_data(table_id).await?;
         all.retain(|entry| entry.sequence_number > after_sequence);
+        Ok(all)
+    }
+
+    /// A page of a table's inlined data entries, ordered by
+    /// `sequence_number`: the oldest whose `sequence_number` is above
+    /// `after_sequence` and at most `through_sequence`, up to about `max_bytes`
+    /// of stored payload ([`inlined_page_end`]). The page ends at a sequence
+    /// number boundary, so it holds every entry of each write it holds.
+    ///
+    /// An inline flush that cannot use the decoded inline view reads the corpus
+    /// in these pages, so it never holds every entry's payload at once. The
+    /// default implementation reads the full corpus; implementors override it
+    /// to read only the page.
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        let mut all = self.get_inlined_data(table_id).await?;
+        all.retain(|entry| {
+            entry.sequence_number > after_sequence && entry.sequence_number <= through_sequence
+        });
+        let end = inlined_page_end(
+            all.iter()
+                .map(|entry| (entry.sequence_number, entry.data_ipc.len())),
+            max_bytes,
+        );
+        all.retain(|entry| end.is_some_and(|end| entry.sequence_number <= end));
         Ok(all)
     }
 
