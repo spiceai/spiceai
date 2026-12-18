@@ -55,9 +55,15 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use datafusion_expr::ScalarFunctionArgs;
-use search::generation::text_search::{
-    index::FullTextDatabaseIndex,
-    text_match::{InMemoryTextMatcher, TantivyTextMatchBackend, TextMatchProvider, TextMatchQuery},
+use search::{
+    generation::text_search::{
+        index::FullTextDatabaseIndex,
+        text_match::{
+            InMemoryTextMatcher, NativeTextMatchBackend, TantivyTextMatchBackend,
+            TextMatchProvider, TextMatchQuery,
+        },
+    },
+    index::native_text::{NativeTextIndex, NativeTextRequest},
 };
 
 use crate::table_provider_explorer::TableProviderExplorer;
@@ -338,6 +344,15 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
         call: TextMatchCall,
     ) -> DataFusionResult<Option<TextMatchProvider>> {
         let column = call.column.name.as_str();
+        // An index the accelerator owns returns the matching rows itself. A table that is not
+        // loaded yet keeps the plain scan, which reports that.
+        if let Some((indexes, _)) = self.explorer.find_index::<NativeTextIndex>(table)
+            && let Some(index) = indexes.into_iter().find(|index| index.column() == column)
+            && self.explorer.not_ready_error(table).is_none()
+        {
+            let backend = NativeTextMatchBackend::new(index.clone(), table.schema());
+            return TextMatchProvider::try_new(Arc::new(backend), call.query).map(Some);
+        }
         let index = self
             .explorer
             .find_index::<FullTextDatabaseIndex>(table)
@@ -385,6 +400,7 @@ impl<E: TableProviderExplorer> OptimizerRule for TextMatchToIndexScan<E> {
 mod tests {
     use std::sync::Arc;
 
+    use arrow::array::AsArray;
     use arrow::array::{BooleanArray, Int64Array, RecordBatch, record_batch};
     use datafusion::{
         catalog::TableProvider,
@@ -735,6 +751,63 @@ mod tests {
             .await;
             assert_eq!(indexed, fallback, "query {query}");
         }
+    }
+
+    /// The requests a fake accelerator index received, with their query text.
+    type NativeCalls = Arc<std::sync::Mutex<Vec<(String, NativeTextRequest)>>>;
+
+    /// `native_logs`: the rows of [`logs_batch`], with a [`NativeTextIndex`] on `body` whose
+    /// fake accelerator returns the rows whose `body` contains the query word.
+    fn native_logs_table(calls: &NativeCalls) -> Arc<dyn TableProvider> {
+        let batch = logs_batch();
+        let base: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).expect("valid test table"),
+        );
+        let calls = Arc::clone(calls);
+        let index = NativeTextIndex::new("body".to_string(), move |text, request| {
+            calls
+                .lock()
+                .expect("lock")
+                .push((text.to_string(), request));
+            let body = batch.column(2).as_string::<i32>();
+            let keep: BooleanArray = body.iter().map(|b| b.map(|b| b.contains(text))).collect();
+            let hits = datafusion::arrow::compute::filter_record_batch(&batch, &keep)?;
+            Ok(
+                Arc::new(MemTable::try_new(hits.schema(), vec![vec![hits]])?)
+                    as Arc<dyn TableProvider>,
+            )
+        });
+        SpiceTable::over(
+            Arc::new(IndexLayer::with_indexes(vec![Arc::new(index)])),
+            base,
+        ) as Arc<dyn TableProvider>
+    }
+
+    #[tokio::test]
+    async fn reads_text_match_from_a_native_index() {
+        let calls = NativeCalls::default();
+        let ctx = context().await;
+        ctx.register_table("native_logs", native_logs_table(&calls))
+            .expect("table registers");
+        let sql =
+            "SELECT id FROM native_logs WHERE text_match(body, 'failed') AND service = 'checkout'";
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("query plans")
+            .into_optimized_plan()
+            .expect("plan optimizes");
+        assert!(scans_text_match_provider(&plan));
+        // Rows 1 and 3 contain "failed"; only row 1 is in "checkout".
+        assert_eq!(ids(&ctx, sql).await, vec![1]);
+        // text_match asks for every matching row, unscored.
+        assert!(
+            calls
+                .lock()
+                .expect("lock")
+                .iter()
+                .all(|call| call == &("failed".to_string(), NativeTextRequest::Match))
+        );
     }
 
     #[test]

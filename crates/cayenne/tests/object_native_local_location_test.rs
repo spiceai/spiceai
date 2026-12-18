@@ -1077,3 +1077,99 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(table.table_id(), table_id);
     assert_eq!(runs(catalog).await, after_overwrite);
 }
+
+/// `text_match` on the native index returns every matching row with the table's schema,
+/// across data files, and evaluates regex clauses. `text_search` reads a regex as words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_match_returns_every_match_and_evaluates_regexes() {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    // Three appends: three data files, each with its own index run.
+    for sql in [
+        "INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue sky'), (3, 'red car')",
+        "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'rod iron')",
+        "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'blue brick')",
+    ] {
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
+    }
+
+    let ids = |provider: Arc<dyn TableProvider>| {
+        let ctx = &ctx;
+        async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+
+    let red = table.local_text_match("red").expect("native text match");
+    assert_eq!(red.schema(), table.table_schema(), "no _score column");
+    assert_eq!(ids(red).await, vec![1, 3, 4, 7]);
+    let regex = table.local_text_match("body:/r.d/").expect("regex match");
+    assert_eq!(ids(regex).await, vec![1, 3, 4, 6, 7]);
+    let regex = table
+        .local_text_match("body:/bl.*/")
+        .expect("prefix regex match");
+    assert_eq!(ids(regex).await, vec![2, 9]);
+    // text_search keeps Tantivy's query parser rule: without regexes allowed, the clause is
+    // read as words, and no row contains them.
+    let search = table
+        .local_text_search("body:/bl.*/", None, false)
+        .expect("native text search");
+    assert_eq!(ids(search).await, Vec::<i64>::new());
+}
