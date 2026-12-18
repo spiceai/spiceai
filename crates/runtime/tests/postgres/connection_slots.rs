@@ -153,3 +153,131 @@ async fn concurrent_queries_wait_while_postgres_has_no_connection_slot_free()
         })
         .await
 }
+
+/// As many queries on each dataset as its pool may open connections for.
+const QUERIES_PER_DATASET: usize = 4;
+
+/// Two roles, so that the server can tell the two pools apart.
+const ROLES: [&str; 2] = ["reader_a", "reader_b"];
+
+/// A dataset on the view of [`SEED`], with a pool of its own for `role`.
+fn dataset_for(role: &str, port: u16) -> Dataset {
+    let mut ds = Dataset::new(
+        "postgres:public.slow_source".to_string(),
+        format!("slow_{role}"),
+    );
+    ds.params = Some(Params::from_string_map(
+        get_pg_params(usize::from(port))
+            .into_iter()
+            .map(|(k, v)| (k, v.expose_secret().to_string()))
+            .chain([
+                ("pg_user".to_string(), role.to_string()),
+                (
+                    "connection_pool_size".to_string(),
+                    QUERIES_PER_DATASET.to_string(),
+                ),
+            ])
+            .collect::<HashMap<String, String>>(),
+    ));
+    ds
+}
+
+/// Two datasets on one server are two pools that draw on the same connection slots. With
+/// every slot taken, the queries of each dataset wait for a connection of their own pool,
+/// at the same time as those of the other.
+#[tokio::test]
+async fn queries_on_two_datasets_wait_while_their_postgres_has_no_connection_slot_free()
+-> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container =
+                common::start_postgres_docker_container_with_max_connections(MAX_CONNECTIONS)
+                    .await?;
+            let scenario = async {
+                let port = container.host_port(5432)?;
+                let admin = common::connect(port).await?;
+                admin.batch_execute(SEED).await?;
+                for role in ROLES {
+                    admin
+                        .batch_execute(&format!(
+                            "CREATE ROLE {role} LOGIN PASSWORD '{}';
+                             GRANT SELECT ON slow_source TO {role};",
+                            common::PG_PASSWORD
+                        ))
+                        .await?;
+                }
+
+                register_test_connectors().await;
+                // Every query has to reach its pool: a cached answer would hide the checkout.
+                let app = AppBuilder::new("postgres_connection_slots_two_datasets")
+                    .with_dataset(dataset_for(ROLES[0], port))
+                    .with_dataset(dataset_for(ROLES[1], port))
+                    .with_sql_cache(SQLResultsCacheConfig {
+                        enabled: false,
+                        ..Default::default()
+                    })
+                    .build();
+                configure_test_datafusion();
+                let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_mins(2)) => {
+                        anyhow::bail!("Timed out waiting for the datasets to load");
+                    }
+                    () = Arc::clone(&rt).load_components() => {}
+                }
+                runtime_ready_check(&rt).await;
+
+                let held = fill(port).await?;
+                anyhow::ensure!(
+                    !held.is_empty(),
+                    "the test must take the slots that are left"
+                );
+                for role in ROLES {
+                    let pooled: i64 = admin
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity WHERE usename = $1",
+                            &[&role],
+                        )
+                        .await?
+                        .get(0);
+                    anyhow::ensure!(
+                        (1..QUERIES_PER_DATASET.try_into()?).contains(&pooled),
+                        "{QUERIES_PER_DATASET} queries of {role} must share fewer connections, \
+                         its pool holds {pooled}"
+                    );
+                }
+
+                // Interleaved, so that the two pools wait at the same time.
+                let sql: Vec<(&str, String)> = (0..QUERIES_PER_DATASET)
+                    .flat_map(|_| ROLES)
+                    .map(|role| (role, format!("SELECT n FROM slow_{role}")))
+                    .collect();
+                let outcomes =
+                    futures::future::join_all(sql.iter().map(|(_, sql)| run_query(&rt, sql))).await;
+                let mut failures = Vec::new();
+                for ((role, _), outcome) in sql.iter().zip(outcomes) {
+                    match outcome.and_then(|batches| single_count(&batches)) {
+                        Ok(3) => {}
+                        Ok(n) => {
+                            failures.push(format!("a query of {role} counted {n} rows, not 3"))
+                        }
+                        Err(e) => failures.push(format!("a query of {role} failed: {e}")),
+                    }
+                }
+                anyhow::ensure!(
+                    failures.is_empty(),
+                    "{} of {} queries failed with {} slots held elsewhere:\n{}",
+                    failures.len(),
+                    sql.len(),
+                    held.len(),
+                    failures.join("\n")
+                );
+                Ok(())
+            }
+            .await;
+            container.remove_after(scenario).await
+        })
+        .await
+}
