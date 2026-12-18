@@ -495,6 +495,8 @@ pub(crate) struct WritePolicy {
     pub(crate) fan_out: crate::provider::table::EncodeFanOut,
     pub(crate) encode_budget: EncodeBudgetUse,
     pub(crate) routing: ShardRouting,
+    /// Capture the physical rows for this write's full-text run.
+    pub(crate) observe_full_text: bool,
     /// Encode shards this write may run at most, whatever the table's write
     /// concurrency asks for. `None` leaves the fan-out to the table.
     pub(crate) max_shards: Option<usize>,
@@ -528,6 +530,7 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Sized,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
+        observe_full_text: true,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
@@ -540,6 +543,7 @@ impl WritePolicy {
     /// it is visible.
     pub(crate) const BULK_LOAD: Self = Self {
         routing: ShardRouting::WholeBatch,
+        observe_full_text: true,
         ..Self::MAINTENANCE
     };
 
@@ -550,6 +554,7 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Sized,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
+        observe_full_text: false,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
@@ -562,6 +567,7 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Serial,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
+        observe_full_text: false,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,

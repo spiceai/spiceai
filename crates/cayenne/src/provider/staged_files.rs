@@ -1713,6 +1713,7 @@ impl CayenneTableProvider {
                             &current,
                             &batch.files,
                             Some(sequence),
+                            None,
                             &position,
                         )
                         .await
@@ -1915,6 +1916,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         position: &SlicePosition<'_>,
     ) -> Result<()> {
         // The slice's file time commits with its files, so a retirement that
@@ -1936,6 +1938,7 @@ impl CayenneTableProvider {
             .native_catalog()?
             .add_new_snapshot_files_and_advance_counters_under(
                 &rows,
+                full_text_run,
                 &[
                     (
                         position.key.as_str(),
