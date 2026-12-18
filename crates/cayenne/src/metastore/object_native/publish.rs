@@ -655,7 +655,7 @@ impl Inner {
                     first_id = Some(file.delete_file_id.clone());
                 }
                 seen.insert(file.path.clone(), actions::dv(&file));
-                batch.push(actions::add_delete_files(
+                batch.extend(actions::add_delete_files(
                     &file.table_id,
                     std::slice::from_ref(&file),
                 ));

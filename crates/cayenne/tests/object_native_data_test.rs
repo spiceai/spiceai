@@ -32,6 +32,7 @@ use cayenne::metadata::{
     CdcDurability, CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig,
 };
 use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
@@ -244,6 +245,9 @@ struct Setup {
     faults: Arc<FaultStore>,
     data_url: String,
     data_prefix: String,
+    /// Whether the tables this setup builds carry small deletion vectors
+    /// inline in the record or always as objects.
+    deletion_vectors: InlineDeletionVectors,
 }
 
 fn schema() -> Arc<Schema> {
@@ -290,6 +294,7 @@ fn builder(
             store: Arc::clone(&setup.store),
         },
     )
+    .with_inline_deletion_vectors(setup.deletion_vectors)
 }
 
 async fn create(
@@ -331,6 +336,27 @@ async fn create_keyed_with_config(
     create_in(name, primary_key, on_conflict, vortex_config, "s3://bucket").await
 }
 
+/// [`create`] whose deletion vectors are always objects, never inline in the
+/// record, for a test of deletion-vector objects.
+async fn create_with_deletion_vector_objects(
+    name: &str,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    create_in_with_deletion_vectors(
+        name,
+        &[],
+        None,
+        vortex_config(),
+        "s3://bucket",
+        InlineDeletionVectors::Never,
+    )
+    .await
+}
+
 /// [`create_keyed_with_config`] in the state location under `root`
 /// (`s3://bucket`, or `file://` for a local directory).
 async fn create_in(
@@ -339,6 +365,31 @@ async fn create_in(
     on_conflict: Option<OnConflict>,
     vortex_config: VortexConfig,
     root: &str,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    create_in_with_deletion_vectors(
+        name,
+        primary_key,
+        on_conflict,
+        vortex_config,
+        root,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`create_in`] with how its tables carry deletion vectors.
+async fn create_in_with_deletion_vectors(
+    name: &str,
+    primary_key: &[&str],
+    on_conflict: Option<OnConflict>,
+    vortex_config: VortexConfig,
+    root: &str,
+    deletion_vectors: InlineDeletionVectors,
 ) -> (
     Setup,
     Arc<dyn MetadataCatalog>,
@@ -359,6 +410,7 @@ async fn create_in(
         faults,
         data_url: format!("{root}/{data_prefix}"),
         data_prefix,
+        deletion_vectors,
     };
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let ctx = SessionContext::new();
@@ -504,6 +556,7 @@ async fn add_dataset_with_retention(
             },
         )
         .with_retention_filters(retention)
+        .with_inline_deletion_vectors(setup.deletion_vectors)
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
@@ -837,7 +890,7 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
 /// without it would bring back the rows it deletes.
 #[tokio::test]
 async fn a_missing_deletion_vector_of_a_placed_dataset_is_an_error() {
-    let (setup, catalog, _table, _ctx) = create("unused").await;
+    let (setup, catalog, _table, _ctx) = create_with_deletion_vector_objects("unused").await;
     let (data_url, data_prefix, table, ctx) = add_dataset(&setup, &catalog, "keyed", &["id"]).await;
     run(&ctx, "INSERT INTO keyed VALUES (1, 10), (2, 20)").await;
     run(&ctx, "INSERT INTO keyed VALUES (1, 11)").await;
@@ -1390,6 +1443,7 @@ async fn sweep_with_failing_deletes(
         ctx.runtime_env(),
         config.clone(),
     )
+    .with_inline_deletion_vectors(InlineDeletionVectors::Never)
     .create(CreateTableOptions {
         table_name: name.to_string(),
         schema: schema(),
@@ -1430,6 +1484,7 @@ async fn sweep_with_failing_deletes(
     let table = Arc::new(
         crate::common::table_builder_on_store(Arc::clone(&catalog), ctx.runtime_env(), config)
             .with_context(CayenneContext::new(&merging, ctx.runtime_env(), name))
+            .with_inline_deletion_vectors(InlineDeletionVectors::Never)
             .open(name)
             .await
             .expect("reopen the table"),
@@ -1629,10 +1684,25 @@ struct KeyedSetup {
     bucket: Arc<InMemory>,
     data_url: String,
     data_prefix: String,
+    /// Whether the table carries small deletion vectors inline in the record
+    /// or always as objects.
+    deletion_vectors: InlineDeletionVectors,
 }
 
 impl KeyedSetup {
     async fn new(name: &str) -> (Self, ObjectNativeCatalog) {
+        Self::new_with_deletion_vectors(name, InlineDeletionVectors::default()).await
+    }
+
+    /// [`Self::new`] for a table whose deletion vectors are always objects.
+    async fn new_with_deletion_vector_objects(name: &str) -> (Self, ObjectNativeCatalog) {
+        Self::new_with_deletion_vectors(name, InlineDeletionVectors::Never).await
+    }
+
+    async fn new_with_deletion_vectors(
+        name: &str,
+        deletion_vectors: InlineDeletionVectors,
+    ) -> (Self, ObjectNativeCatalog) {
         let bucket = Arc::new(InMemory::new());
         let store: Arc<dyn ObjectStore> = Arc::clone(&bucket) as Arc<dyn ObjectStore>;
         let catalog = open_catalog(&store).await;
@@ -1643,6 +1713,7 @@ impl KeyedSetup {
                 bucket,
                 data_url: format!("s3://bucket/{data_prefix}"),
                 data_prefix,
+                deletion_vectors,
             },
             catalog,
         )
@@ -1675,6 +1746,7 @@ impl KeyedSetup {
                 store: Arc::clone(store),
             },
         )
+        .with_inline_deletion_vectors(self.deletion_vectors)
     }
 
     async fn create(
@@ -1969,6 +2041,321 @@ async fn a_file_durability_change_stream_reopens_from_the_store_alone() {
     change_stream_reopens_from_the_store_alone(CdcDurability::File).await;
 }
 
+/// The rows held inline, summed over the catalog's inline entries.
+async fn inline_row_count(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> i64 {
+    catalog
+        .get_inlined_data(table_id)
+        .await
+        .expect("read the inline entries")
+        .iter()
+        .map(|entry| entry.record_count)
+        .sum()
+}
+
+/// Delete `ids` the way the change sink does for a single-column key: one
+/// `IN` list, whose keys the delete names in its key vectors.
+async fn cdc_delete_key_list(table: &Arc<CayenneTableProvider>, ids: &[i64]) {
+    let filter = col("id").in_list(ids.iter().map(|id| lit(*id)).collect(), false);
+    assert!(
+        table
+            .delete_from_cdc_fast(std::slice::from_ref(&filter))
+            .await
+            .expect("key delete")
+            .is_some(),
+        "the key delete path handles a keyed table"
+    );
+}
+
+/// A change stream's key-list delete leaves the inline entries as they were: its
+/// key vectors hide the deleted keys' inline rows (#17073). The rows stay hidden
+/// in the cached inline view that scans read, after a later append extends that
+/// view, after the orphaned-vector sweep runs with a data file newer than the
+/// vectors, through a reopen from the store alone, and once a flush writes the
+/// inline rows into a data file. Expected rows come from a model of the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
+    let name = "cdc_inline_key_deletes";
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let store = setup.store(None);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let config = VortexConfig {
+        inline_max_rows: 100,
+        inline_max_bytes: 1 << 20,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..cdc_config(CdcDurability::File)
+    };
+    let (table, ctx) = setup
+        .create(name, &store, Arc::clone(&catalog), config)
+        .await;
+    let table_id = table.table_id().to_string();
+    let mut model: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let expected = |model: &std::collections::BTreeMap<i64, i64>| {
+        model.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>()
+    };
+
+    // Four source transactions, each an inline entry.
+    for entry in 0..4_i64 {
+        let rows: Vec<(i64, i64)> = (1..=25).map(|i| (entry * 25 + i, i)).collect();
+        cdc_upsert(&table, &rows).await;
+        model.extend(rows);
+    }
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        100,
+        "the rows are inline"
+    );
+    // Read once, so the delete must take its rows out of a cached inline view.
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "seeded rows"
+    );
+
+    // Keys from three of the entries, and one no row holds.
+    let deleted = [3, 30, 31, 77, 100, 5_000];
+    cdc_delete_key_list(&table, &deleted).await;
+    for id in deleted {
+        model.remove(&id);
+    }
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        100,
+        "the delete left the inline entries as they were"
+    );
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the delete"
+    );
+
+    // An append extends the cached view: deleted rows stay hidden, and a deleted
+    // key written again is visible.
+    cdc_upsert(&table, &[(30, -30), (200, 2)]).await;
+    model.insert(30, -30);
+    model.insert(200, 2);
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after an append"
+    );
+
+    // A write too large to inline is a data file newer than the delete's
+    // vectors, so only the inline rows they hide keep them from the sweep.
+    let vortex_before = setup.objects_ending_with(".vortex").await.len();
+    let large: Vec<(i64, i64)> = (10_000..10_500).map(|id| (id, id)).collect();
+    cdc_upsert(&table, &large).await;
+    model.extend(large);
+    assert!(
+        setup.objects_ending_with(".vortex").await.len() > vortex_before,
+        "the large write is a data file"
+    );
+    table.drain_orphan_dv_sweep(0).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the sweep"
+    );
+
+    table.quiesce().await;
+    drop((table, ctx));
+    let (table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after a reopen from the store alone"
+    );
+
+    table
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the inline rows");
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the flush"
+    );
+    table.quiesce().await;
+    drop((table, ctx));
+    let (_table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the flush and a reopen"
+    );
+}
+
+/// A seq-prefix bake after a change stream's key-list delete keeps the deleted
+/// keys' inline rows hidden: it prunes no tombstone at or above the oldest
+/// inline row, since the inline entries still hold the rows those tombstones
+/// hide (#17073). Expected rows come from a model of the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
+    let name = "cdc_inline_key_deletes_bake";
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let store = setup.store(None);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let config = VortexConfig {
+        inline_max_rows: 100,
+        inline_max_bytes: 1 << 20,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..cdc_config(CdcDurability::File)
+    };
+    let (table, ctx) = setup
+        .create(name, &store, Arc::clone(&catalog), config)
+        .await;
+    let table_id = table.table_id().to_string();
+    let mut model: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let expected = |model: &std::collections::BTreeMap<i64, i64>| {
+        model.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>()
+    };
+
+    for entry in 0..2_i64 {
+        let rows: Vec<(i64, i64)> = (1..=25).map(|i| (entry * 25 + i, i)).collect();
+        cdc_upsert(&table, &rows).await;
+        model.extend(rows);
+    }
+    let deleted = [3, 30, 31];
+    cdc_delete_key_list(&table, &deleted).await;
+    for id in deleted {
+        model.remove(&id);
+    }
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        50,
+        "the delete left the inline entries as they were"
+    );
+
+    // Writes too large to inline, each a data file in its own protected
+    // snapshot newer than the delete, so the bake's cutoff passes the delete.
+    for batch in 0..8_i64 {
+        let rows: Vec<(i64, i64)> = (0..500)
+            .map(|i| (10_000 + batch * 1_000 + i, batch))
+            .collect();
+        cdc_upsert(&table, &rows).await;
+        model.extend(rows);
+    }
+
+    // The first read is after the bake, so the inline view is built against
+    // the deletion index the bake pruned.
+    assert!(
+        table
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "the bake commits with this many protected snapshots"
+    );
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        50,
+        "the bake leaves the inline rows inline"
+    );
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the bake"
+    );
+    table.drain_orphan_dv_sweep(0).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the bake and the sweep"
+    );
+
+    table.quiesce().await;
+    drop((table, ctx));
+    let (_table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after a reopen from the store alone"
+    );
+}
+
+/// The rows a `DELETE FROM {name} WHERE id = {id}` statement reports deleting.
+async fn sql_delete_count(ctx: &SessionContext, name: &str, id: i64) -> u64 {
+    let batches = ctx
+        .sql(&format!("DELETE FROM {name} WHERE id = {id}"))
+        .await
+        .expect("plan the delete")
+        .collect()
+        .await
+        .expect("execute the delete");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::UInt64Array>()
+        .expect("count")
+        .value(0)
+}
+
+/// In one change-stream burst's same-record scope, a key-list delete that left
+/// the inline entries as they were is seen as applied by the scope's later
+/// writes: a later `DELETE` of a key it removed deletes nothing, while one of a
+/// live key deletes it (#17073). The expected counts are the serial order of the
+/// statements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
+    let name = "cdc_inline_scope_deletes";
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let store = setup.store(None);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let config = VortexConfig {
+        inline_max_rows: 100,
+        inline_max_bytes: 1 << 20,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..cdc_config(CdcDurability::File)
+    };
+    let (table, ctx) = setup
+        .create(name, &store, Arc::clone(&catalog), config)
+        .await;
+    let table_id = table.table_id().to_string();
+    cdc_upsert(&table, &[(1, 10), (2, 20), (3, 30)]).await;
+
+    let (counts, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        cdc_delete_key_list(&table, &[1]).await;
+        assert_eq!(
+            inline_row_count(&catalog, &table_id).await,
+            3,
+            "the delete left the inline entry as it was"
+        );
+        (
+            sql_delete_count(&ctx, name, 1).await,
+            sql_delete_count(&ctx, name, 2).await,
+        )
+    })
+    .await;
+    catalog
+        .commit_pending_for(&table_id)
+        .await
+        .expect("commit the scope");
+    after_commit.run().await;
+
+    assert_eq!(
+        counts,
+        (0, 1),
+        "rows a later delete of the scope removes: the deleted key, then a live one"
+    );
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        vec![(3, 30)],
+        "rows after the scope"
+    );
+    table.quiesce().await;
+    drop((table, ctx));
+    let (_table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        vec![(3, 30)],
+        "rows after a reopen from the store alone"
+    );
+}
+
 /// A checkpoint of a RAM tier that holds the deletes of many source transactions
 /// writes one deletion-vector object for its pure deletes and one for its
 /// re-inserted keys, not one per transaction, and the rows stay exact through a
@@ -2041,7 +2428,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
     const UPSERTS: i64 = 200;
     const DELAY: Duration = Duration::from_millis(20);
     let name = "dv_open";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     // No compaction, so every vector the upserts write is still there at open.
@@ -2104,7 +2491,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
 async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
     const UPSERTS: i64 = 20;
     let name = "dv_fault";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -4492,7 +4879,7 @@ async fn retention_of_a_placed_dataset_lists_nothing() {
 /// table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_placed_table_writes_flat_keys() {
-    let (setup, catalog, table, ctx) = create("flat").await;
+    let (setup, catalog, table, ctx) = create_with_deletion_vector_objects("flat").await;
     for first in [1, 1001] {
         run(
             &ctx,

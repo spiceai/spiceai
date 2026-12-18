@@ -52,7 +52,6 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Operator, Volatility};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -96,6 +95,7 @@ use super::file_aggregate_cache::{
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
 use super::scan::CayenneAccelerationExec;
+use crate::json_shred::reads_memory;
 
 /// Aggregate functions whose partial states the final aggregate merges the
 /// same way however the input rows were split, by name. Only an immutable
@@ -796,11 +796,9 @@ fn is_memory_only(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<RepartitionExec>()
         || plan.is::<UnionExec>()
         || plan.is::<EmptyExec>()
-        || plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| {
-            scan.data_source()
-                .downcast_ref::<MemorySourceConfig>()
-                .is_some()
-        });
+        || plan
+            .downcast_ref::<DataSourceExec>()
+            .is_some_and(|scan| reads_memory(scan.data_source().as_ref()));
     known && plan.children().into_iter().all(is_memory_only)
 }
 

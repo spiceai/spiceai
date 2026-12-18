@@ -391,6 +391,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_delete_files_with_inlined_rewrite(
@@ -399,6 +400,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 updated_data,
                 deleted_inlined_ids,
                 replaced_delete_file_ids,
+                removed_files,
             )
             .await
     }
