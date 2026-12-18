@@ -1,0 +1,175 @@
+# Identities on both sides of a sidecar. The application's callers present
+# API keys to the sidecar, whose results cache keeps each key's answers in a
+# namespace of its own (`Results-Cache-Scope: user`). Each sidecar dataset
+# presents its own credential to the upstream, which checks it: a dataset
+# with a wrong key, or none, fails to load with the upstream's refusal, and
+# never borrows another dataset's credential, cache entry or fragment. The
+# sidecar's catalog holds only what it declares, so an upstream table it does
+# not declare cannot be named through it.
+name: sidecar-isolation
+duration: 46s
+description: >
+  A sidecar with two application keys and its results cache on never serves
+  one key's cached answer to the other key, or to a caller with no key or a
+  wrong key, even under the same `Spice-Cache-Key`. A sidecar dataset with a
+  wrong upstream key, or none, is refused by the upstream, errors on every
+  query and in every join, and is never answered from a valid dataset's cache
+  entry or fragment. A failed query is not cached. An upstream table the
+  sidecar does not declare cannot be read through it.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream requires one of two keys, and has a table, `payroll`, that the
+# sidecar does not declare.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-isolation-upstream
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [isolation-upstream-one, isolation-upstream-two]
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.payroll', name: payroll, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-isolation-app
+    runtime:
+      auth:
+        api-key:
+          enabled: true
+          keys: [isolation-app-a, isolation-app-b]
+      caching:
+        sql_results:
+          enabled: true
+          max_size: 64MiB
+          item_ttl: 10m
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-one }
+      - from: spice.ai:orders
+        name: orders_two
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-two }
+      - from: spice.ai:orders
+        name: orders_bad
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-wrong }
+      - from: spice.ai:orders
+        name: orders_nokey
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+  api-key: isolation-app-a
+
+defaults:
+  api-key: isolation-upstream-one
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 2000
+        seed: 41
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 200], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+  - source-exec:
+      src: |
+        CREATE TABLE payroll (id integer PRIMARY KEY, salary integer NOT NULL);
+        INSERT INTO payroll VALUES (1, 100000), (2, 250000);
+        CREATE VIEW orders_two AS SELECT * FROM orders;
+  # Two of the sidecar's datasets never load, so the sidecar is never ready.
+  - start: { ready: false }
+  - wait-ready: {}
+
+  # The upstream refuses the wrong key and the missing one, and the sidecar
+  # reports why each of those datasets failed.
+  - assert-status: { dataset: orders, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: orders_two, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: orders_bad, status: Error, message-contains: Invalid credentials }
+    eventually: 30s
+  - assert-status: { dataset: orders_nokey, status: Error, message-contains: Missing authorization header }
+    eventually: 30s
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: '/*/error/code', equals: dataset.auth, count: 2 }
+
+  # Results cache: each application key has its own namespace. Key B's first
+  # read is a miss, though key A has the same SQL cached.
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS, results-cache-scope: user }, body-contains: shipped }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: HIT, results-cache-scope: user }, body-contains: shipped }
+  - http: { path: /v1/sql, api-key: isolation-app-b, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS, results-cache-scope: user }, body-contains: shipped }
+  - http: { path: /v1/sql, api-key: isolation-app-b, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: HIT, results-cache-scope: user }, body-contains: shipped }
+  # A caller with no key or a wrong key gets no cached answer.
+  - http: { path: /v1/sql, api-key: none, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 401, lacks-headers: [results-cache-status], body-lacks: shipped }
+  - http: { path: /v1/sql, api-key: isolation-app-wrong, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 401, lacks-headers: [results-cache-status], body-lacks: shipped }
+  # A client-chosen cache key names an entry within the caller's namespace,
+  # never one shared across callers.
+  - http: { path: /v1/sql, headers: { content-type: text/plain, Spice-Cache-Key: isolation-shared }, body: 'SELECT count(*) AS n FROM orders WHERE amount > 500' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, headers: { content-type: text/plain, Spice-Cache-Key: isolation-shared }, body: 'SELECT count(*) AS n FROM orders WHERE amount > 500' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { path: /v1/sql, api-key: isolation-app-b, headers: { content-type: text/plain, Spice-Cache-Key: isolation-shared }, body: 'SELECT count(*) AS n FROM orders WHERE amount > 500' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+
+  # Upstream credentials: the dataset with the second valid key answers as
+  # PostgreSQL does; those with a wrong key or none error on every query, in
+  # a join with a valid dataset too, and are never answered from the valid
+  # dataset's cached answer to the same query.
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders_two GROUP BY status
+  - query: SELECT count(*) AS n FROM orders o JOIN orders_two t ON o.id = t.id
+    oracle-sql: SELECT count(*) AS n FROM orders
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders' }
+    expect: { status: 200, body-contains: '"n":2000' }
+  - query: SELECT count(*) AS n FROM orders_bad
+    expect-error: orders_bad
+  - query: SELECT count(*) AS n FROM orders_nokey
+    expect-error: orders_nokey
+  - query: SELECT count(*) AS n FROM orders o JOIN orders_bad b ON o.id = b.id
+    expect-error: orders_bad
+  - query: SELECT count(*) AS n FROM orders o JOIN orders_nokey k ON o.id = k.id
+    expect-error: orders_nokey
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders_bad' }
+    expect: { status: 400, lacks-headers: [results-cache-status], body-lacks: '"n"' }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders_bad' }
+    expect: { status: 400, lacks-headers: [results-cache-status], body-lacks: '"n"' }
+
+  # A failed query is not cached: a read that fails while the upstream cannot
+  # reach its source answers once the source is back, as a miss.
+  - stop-source: src
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE amount < 100' }
+    expect: { status: 400, lacks-headers: [results-cache-status], body-lacks: '"n"' }
+  - start-source: src
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE amount < 100' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":' }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM orders WHERE amount < 100
+
+  # Only declared tables are reachable: the upstream has `payroll`, and the
+  # sidecar does not, under any name.
+  - query: SELECT id, salary FROM payroll
+    on: upstream
+  - query: SELECT id, salary FROM payroll
+    expect-error: payroll
+  - query: SELECT id, salary FROM spice.public.payroll
+    expect-error: payroll
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: SHOW TABLES }
+    expect: { status: 200, body-contains: orders_two, body-lacks: payroll }
