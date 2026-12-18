@@ -45716,11 +45716,7 @@ impl CayenneTableProvider {
     ///
     /// The caller holds `write_lock`, taken before the scan view's build
     /// admission: a rewrite takes them in that order too.
-    async fn confirm_head(
-        &self,
-        deadline: Option<tokio::time::Instant>,
-        strict_requested_at: Option<Instant>,
-    ) -> Result<HeadConfirmation> {
+    async fn confirm_head(&self, strict_requested_at: Option<Instant>) -> Result<HeadConfirmation> {
         let reload_incomplete = self
             .replica_catalog_reload_incomplete
             .load(Ordering::Acquire);
@@ -45739,18 +45735,20 @@ impl CayenneTableProvider {
         let loading = {
             let pending = self.replica_index_load.lock();
             if let Some(load) = pending.as_ref() {
-                if !*load.completion.borrow() && load.completion.has_changed().is_ok() {
+                let sender_open = load.completion.has_changed().is_ok();
+                let completed = *load.completion.borrow();
+                if sender_open && !completed {
                     return Ok(HeadConfirmation::Loading(load.completion.clone()));
                 }
-                Some((load.target.followed.revision, load.read))
+                Some((load.target.followed.revision, load.read, completed))
             } else {
                 None
             }
         };
-        // The strict query already has a head read sent after it arrived.
-        // Adopt that version now. The next refresh can follow later commits.
+        // A completed switch can use the head read sent after the strict query
+        // arrived. If the load task exited without signaling, confirm again.
         let ready_for_caller = loading
-            .filter(|&(_, read)| fresh_for_caller(read))
+            .filter(|&(_, read, completed)| completed && fresh_for_caller(read))
             .and_then(|_| self.replica_index_load.lock().take());
         if let Some(load) = ready_for_caller {
             let revision = load.target.followed.revision;
@@ -45764,7 +45762,7 @@ impl CayenneTableProvider {
         let loaded = self.loaded_revision.load(Ordering::Acquire);
         let read = ReplicaHeadRead::now();
         let (followed, view) = self
-            .follow_head_within_deadline(loading.map_or(loaded, |(revision, _)| revision), deadline)
+            .follow_head_within_deadline(loading.map_or(loaded, |(revision, _, _)| revision))
             .await?;
         let revision = followed.revision;
         if loaded == revision && !reload_incomplete {
@@ -45923,25 +45921,23 @@ impl CayenneTableProvider {
     }
 
     /// Confirm the head and return the catalog revision this table serves.
-    /// A replica uses it to rebuild sidecar search indexes.
+    /// A replica uses it to rebuild sidecar search indexes. Strict callers
+    /// wait for the version switch, including the lookup index load.
     ///
     /// # Errors
-    /// Returns an error if confirmation, reload, or the strict wait fails.
+    /// Returns an error if head confirmation or the catalog reload fails.
     pub async fn follow_committed_revision(&self) -> Result<u64> {
         let strict =
             self.replica_view_lag().is_zero() || self.replica_catalog_view.load().is_none();
         let requested_at = strict.then(Instant::now);
-        let mut deadline = None;
         loop {
-            let (confirmed, sent_at) = {
+            let confirmed = {
                 let _guard = self.write_lock.lock().await;
                 let _build_permit = self.scan_view_cache.build_lock.lock().await;
-                let sent_at = tokio::time::Instant::now();
-                (self.confirm_head(deadline, requested_at).await?, sent_at)
+                self.confirm_head(requested_at).await?
             };
             if strict && let HeadConfirmation::Loading(completion) = confirmed {
-                self.wait_replica_index(completion, &mut deadline, sent_at)
-                    .await?;
+                Self::wait_replica_index(completion).await;
             } else {
                 break;
             }
@@ -45949,27 +45945,9 @@ impl CayenneTableProvider {
         Ok(self.loaded_revision.load(Ordering::Acquire))
     }
 
-    async fn wait_replica_index(
-        &self,
-        mut completion: tokio::sync::watch::Receiver<bool>,
-        deadline: &mut Option<tokio::time::Instant>,
-        sent_at: tokio::time::Instant,
-    ) -> Result<()> {
-        let deadline =
-            *deadline.get_or_insert(sent_at + crate::metastore_layout::HEAD_CONFIRM_DEADLINE);
-        let _ = tokio::time::timeout_at(deadline, completion.wait_for(|done| *done))
-            .await
-            .map_err(|_| self.lookup_load_deadline())?;
-        Ok(())
-    }
-
-    fn lookup_load_deadline(&self) -> Error {
-        Error::QueryRead {
-            source: crate::dataset_storage::QueryReadError::LookupIndexLoadTimedOut {
-                dataset: self.table_metadata.table_name.clone(),
-                deadline: crate::metastore_layout::HEAD_CONFIRM_DEADLINE,
-            },
-        }
+    async fn wait_replica_index(mut completion: tokio::sync::watch::Receiver<bool>) {
+        // A closed channel also wakes the caller so it can confirm the head again.
+        let _ = completion.wait_for(|done| *done).await;
     }
 
     fn replica_location_unreachable(&self, cause: String) -> Error {
@@ -45992,7 +45970,6 @@ impl CayenneTableProvider {
     async fn follow_head_within_deadline(
         &self,
         served_revision: u64,
-        deadline: Option<tokio::time::Instant>,
     ) -> Result<(crate::catalog::FollowedCommits, Option<ReplicaCatalogView>)> {
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
@@ -46019,8 +45996,7 @@ impl CayenneTableProvider {
                 .map(|followed| (followed, None))
         });
         let timeout = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
-        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + timeout);
-        match tokio::time::timeout_at(deadline, follow).await {
+        match tokio::time::timeout(timeout, follow).await {
             Err(_) => Err(self.replica_location_unreachable(format!(
                 "no answer within {}",
                 crate::metastore_layout::describe_duration(timeout)
@@ -50640,7 +50616,7 @@ impl CayenneTableProvider {
                 last_idle_confirm = Some(now);
                 let _reload_guard = provider.write_lock.lock().await;
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
-                if let Err(error) = provider.confirm_head(None, None).await {
+                if let Err(error) = provider.confirm_head(None).await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
                         %error,
@@ -50657,7 +50633,7 @@ impl CayenneTableProvider {
                 // the reload awaits I/O under the structural mutation guard.
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
                 provider
-                    .confirm_head(None, None)
+                    .confirm_head(None)
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string())
@@ -50935,16 +50911,9 @@ impl CayenneTableProvider {
             }
         }
         let mut attempts = 0;
-        let mut index_deadline = None;
         loop {
             if let Some(view) = self
-                .try_capture_scan_view(
-                    reuse,
-                    confirm_head,
-                    requested_at,
-                    &mut attempts,
-                    &mut index_deadline,
-                )
+                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts)
                 .await?
             {
                 return Ok(view);
@@ -50953,15 +50922,15 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Returns `None` when a structural mutation overlapped the capture. A
-    /// writer may need build admission, so the caller waits outside this scope.
+    /// Returns `None` to retry after a replica index load or a structural
+    /// mutation. A writer may need build admission, so the caller waits for
+    /// structural stability outside this scope.
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
         requested_at: Instant,
         attempts: &mut u32,
-        index_deadline: &mut Option<tokio::time::Instant>,
     ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
         // current input after admission, and can reuse a view completed while
@@ -51007,14 +50976,11 @@ impl CayenneTableProvider {
         // `ReadDeadline`); taken here, not converted from `sent_at` later,
         // so a suspend during the read itself counts.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
-            let sent_at = Instant::now();
             // A former writer's caches can contain buffered writes. It can
             // fall back only after adopting its first committed replica view.
             let strict = matches!(reuse, ScanViewReuse::WithinLag(lag) if lag.is_zero())
                 || self.replica_catalog_view.load().is_none();
-            let confirmed = self
-                .confirm_head(*index_deadline, strict.then_some(requested_at))
-                .await;
+            let confirmed = self.confirm_head(strict.then_some(requested_at)).await;
             *self.failed_head_confirmation.lock() = match &confirmed {
                 Err(Error::QueryRead {
                     source:
@@ -51027,13 +50993,7 @@ impl CayenneTableProvider {
             drop(reload_guard);
             if strict && let HeadConfirmation::Loading(completion) = confirmed {
                 drop(build_permit);
-                self.wait_replica_index(
-                    completion,
-                    index_deadline,
-                    tokio::time::Instant::from_std(sent_at),
-                )
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                Self::wait_replica_index(completion).await;
                 return Ok(None);
             }
             // A scan served during a load keeps the prior version's

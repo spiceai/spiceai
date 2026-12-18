@@ -216,13 +216,6 @@ pub fn query_outlived_files_message(dataset: &str, retention: std::time::Duratio
     )
 }
 
-fn lookup_index_load_timeout_message(dataset: &str, deadline: std::time::Duration) -> String {
-    format!(
-        "Failed to query dataset '{dataset}' (cayenne): the lookup index for the new version did not load within {}. Retry when the load completes. If the delay persists, check `runtime.query.memory_limit` and the object store. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
-        crate::metastore_layout::describe_duration(deadline)
-    )
-}
-
 /// Why a query of a dataset in the object-native location stopped before it
 /// read the dataset's state or files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,13 +229,6 @@ pub enum QueryReadError {
         location: String,
         /// What the location answered, or that it did not answer in time.
         cause: String,
-    },
-    /// The newly confirmed version's lookup index is still loading.
-    LookupIndexLoadTimedOut {
-        /// The dataset queried.
-        dataset: String,
-        /// How long the confirmation and index load may take.
-        deadline: std::time::Duration,
     },
     /// The scan ran past the data-file retention (see
     /// [`query_outlived_files_message`]).
@@ -262,9 +248,6 @@ impl Display for QueryReadError {
                 location,
                 cause,
             } => f.write_str(&location_unreachable_message(dataset, location, cause)),
-            Self::LookupIndexLoadTimedOut { dataset, deadline } => {
-                f.write_str(&lookup_index_load_timeout_message(dataset, *deadline))
-            }
             Self::OutlivedFiles { dataset, retention } => {
                 f.write_str(&query_outlived_files_message(dataset, *retention))
             }
@@ -1464,18 +1447,6 @@ mod tests {
             }
             .to_string(),
             "Failed to query dataset 'orders' (cayenne): the query ran longer than 1 hour, the time files are kept after compaction, so it stopped rather than return partial results. Rerun the query."
-        );
-    }
-
-    #[test]
-    fn a_lookup_index_timeout_names_the_dataset_and_recovery() {
-        assert_eq!(
-            QueryReadError::LookupIndexLoadTimedOut {
-                dataset: "orders".to_string(),
-                deadline: std::time::Duration::from_secs(10),
-            }
-            .to_string(),
-            "Failed to query dataset 'orders' (cayenne): the lookup index for the new version did not load within 10 seconds. Retry when the load completes. If the delay persists, check `runtime.query.memory_limit` and the object store. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

@@ -76,13 +76,14 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   view only moves forward.
 - **A replica's query sees every commit acknowledged at least S (the view
   lag) before it started, except while a lookup index load is in progress.**
-  During the load a bounded replica serves the previous version even past S,
-  and `dataset_acceleration_replica_lag_ms` reports the gap. The previous
-  version keeps its original confirmation time. A run that cannot load leaves
-  its files readable in full at the new version, including when a load makes
-  no progress for G. With S = 0, a query waits under the head-read deadline for
-  a version confirmed after it arrived, even if a newer version is already
-  loading.
+  Loading the lookup index is part of switching to a new version. A bounded
+  replica serves the previous version until the switch completes, even past S,
+  and `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that fails to load or makes no
+  progress for G leaves its files readable in full at the new version. With
+  S = 0, a query waits for the switch to the version it confirmed after it
+  arrived, even if a newer version is already loading.
+  Bounding the switch by the freshness target is a possible follow-up.
   S is the dataset's scan view lag, the one a read-only `changes` dataset's
   writer reuses a view for
   (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the
@@ -655,11 +656,13 @@ decides only which long queries can fail, never which rows a query returns.
   store's clock.
 - *Pending removals are durable:* checkpoint roots carry them until the
   delete, and a takeover restarts their timers.
-- *Readers write nothing.* A query starts from a head whose GET was sent at
-  most max(S, G) earlier (the view lag, or the head-read deadline when it
-  waits for a GET), so every object it needs survives at least T − max(S, G).
-  One that outlives that may fail, with an error saying to rerun it; it never
-  gets other rows. A read-only node needs only read access. A replica's scan
+- *Readers write nothing.* A query normally starts from a head whose GET was
+  sent at most max(S, G) earlier (the view lag, or the head-read deadline
+  when it waits for a GET), so every object it needs survives at least
+  T − max(S, G). While a switch loads lookup indexes, a bounded query may
+  start from an older confirmation and a strict query may spend part of the
+  retention window waiting for the switch. A query that outlives its files
+  may fail with an error saying to rerun it. A read-only node needs only read access. A replica's scan
   stops before any read once T has passed on its own clock since its GET was
   sent, and reports any read error after that as having outlived its files; GC
   waits T plus a twelfth after first observing a removal, so a read meets a
