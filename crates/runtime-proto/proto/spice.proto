@@ -543,8 +543,9 @@ message RrfVectorSearchQuery {
 // acceleration's location, sent to the instance that publishes (writes) the
 // dataset for it to commit, in the `PublisherService.Publish` RPC.
 message PublishRequest {
-    // The wire format of this request and its reply; this build writes and
-    // reads 1.
+    // The wire format of this request: 1, or 2 for a request that sets
+    // `signal`, which a publisher that reads only 1 refuses before committing
+    // anything. Replies are format 1.
     uint32 format = 1;
     // The dataset the change is for.
     string dataset = 2;
@@ -569,6 +570,13 @@ message PublishRequest {
     // committed since the files were read.
     reserved 5;
     reserved "replace_files";
+    // The OpenTelemetry signal whose records the change holds (`logs`,
+    // `metrics` or `traces`), or empty for any other rows. The publisher
+    // refuses the change unless the dataset stores that signal, so records
+    // sent just before a Spicepod edit changed what the dataset stores are not
+    // committed into it, and their exporter retries them. A request that sets
+    // it is format 2.
+    string signal = 6;
 }
 
 // What the publisher did with a change. Each outcome is definite; a failure
