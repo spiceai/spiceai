@@ -439,9 +439,10 @@ impl FaultStore {
     }
 
     /// Hold plain GETs of matching paths before I/O until [`Self::open_reads`],
-    /// so a reader can read a head and fetch what it lists later.
+    /// or until a replacement predicate releases them.
     pub fn gate_reads(&self, predicate: impl Fn(&Path) -> bool + Send + Sync + 'static) {
         self.shared.state.lock().read_gate = Some(Arc::new(predicate));
+        self.shared.reads_opened.notify_waiters();
     }
 
     /// Hold conditional GETs (`If-None-Match` polls) of matching paths before

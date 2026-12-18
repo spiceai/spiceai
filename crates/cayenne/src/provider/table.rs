@@ -2622,6 +2622,35 @@ impl Drop for DropThreadProbe {
     }
 }
 
+type ReplicaCatalogView = crate::metastore::object_native::ReplicaCatalogView;
+
+#[derive(Clone, Copy)]
+struct ReplicaHeadRead {
+    sent_at: Instant,
+    boot_ns: Option<u64>,
+}
+
+impl ReplicaHeadRead {
+    fn now() -> Self {
+        Self {
+            sent_at: Instant::now(),
+            boot_ns: crate::boot_clock::now_ns(),
+        }
+    }
+}
+
+struct ReplicaIndexLoad {
+    target: ReplicaCatalogView,
+    read: ReplicaHeadRead,
+    completion: tokio::sync::watch::Receiver<bool>,
+    runs: Arc<ParkingMutex<Option<super::lookup_index::PreparedFollowedRuns>>>,
+}
+
+enum HeadConfirmation {
+    Current,
+    Loading(tokio::sync::watch::Receiver<bool>),
+}
+
 /// A completed, cached scan view plus its identity and ordering metadata. Held by
 /// [`ScanViewCache::latest_complete`].
 struct CompletedScanView {
@@ -3670,6 +3699,10 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    replica_catalog_view: Arc<ArcSwapOption<ReplicaCatalogView>>,
+    replica_index_load: Arc<ParkingMutex<Option<ReplicaIndexLoad>>>,
+    replica_served_read: Arc<ParkingMutex<Option<ReplicaHeadRead>>>,
+    replica_catalog_reload_incomplete: Arc<AtomicBool>,
     /// When the latest head confirmation that found the location unreachable
     /// gave up, and its error; `None` once a later one ends otherwise. A query
     /// that arrived before it gave up fails with it rather than make an
@@ -9931,21 +9964,16 @@ impl CayenneTableProvider {
     /// its live schema; any other change to the stored schema leaves it
     /// refusing queries until it reopens the dataset. Called from
     /// [`Self::confirm_head`], after the reload of the listing.
-    async fn adopt_committed_schema(&self) -> Result<()> {
-        let stored = self
-            .catalog
-            .get_table(&self.table_metadata.table_name)
-            .await
-            .map_err(|source| Error::Catalog { source })?;
+    async fn adopt_committed_schema(&self, stored: &SchemaRef) -> Result<()> {
         let current = self.table_schema();
-        if stored.schema.as_ref() == current.as_ref() {
+        if stored.as_ref() == current.as_ref() {
             return Ok(());
         }
         let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
             constraint_columns: &constraint_columns,
         };
-        let change = match classify(&current, &stored.schema, &ctx) {
+        let change = match classify(&current, stored, &ctx) {
             SchemaEvolution::Identical => return Ok(()),
             SchemaEvolution::Widening(plan) => plan.describe(),
             SchemaEvolution::Incompatible { reason } => {
@@ -9962,7 +9990,7 @@ impl CayenneTableProvider {
         let index_shapes = self
             .lookup_index
             .as_ref()
-            .map(|state| state.shapes_for(&stored.schema))
+            .map(|state| state.shapes_for(stored))
             .transpose()
             .map_err(|message| Error::InvalidConfiguration {
                 table: self.table_metadata.table_name.clone(),
@@ -9974,7 +10002,7 @@ impl CayenneTableProvider {
             // The cold manifest and the statistics are read again from the
             // catalog at the new width by the reload that follows.
             self.cold_manifest.store(Arc::new(None));
-            self.install_schema_under_held_fence(&stored.schema, index_shapes)
+            self.install_schema_under_held_fence(stored, index_shapes)
                 .await?;
         }
         tracing::info!(
@@ -15037,6 +15065,23 @@ impl CayenneTableProvider {
         let mut orphans_reclaimed = RetiredDirReclaim::default();
         let mut failed = 0_u64;
         for batch in due.chunks(crate::dataset_storage::DELETE_BATCH) {
+            let allowed;
+            let batch = if self.table_writes.allows() {
+                batch
+            } else {
+                allowed = batch
+                    .iter()
+                    .filter(|key| {
+                        key.split_once('/')
+                            .is_none_or(|(dir, _)| dir != LOOKUP_INDEX_DIR_NAME)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if allowed.is_empty() {
+                    continue;
+                }
+                &allowed
+            };
             let mut orphans: Vec<(ObjectStorePath, u64)> = Vec::new();
             let mut retired: Vec<(ObjectStorePath, u64)> = Vec::new();
             {
@@ -16868,6 +16913,73 @@ impl CayenneTableProvider {
         runtime_env: Arc<RuntimeEnv>,
         options: CayenneTableProviderOpenOptions,
     ) -> CatalogResult<Self> {
+        let mut metadata = catalog.get_table(table_name).await?;
+        // Bind the same lease generation to opening the catalog and to the
+        // provider's storage and sequence allocator.
+        let table_writes = catalog.data_write_gate(&metadata.table_id).for_table();
+        let replica_view = if options.index_persistence == IndexPersistence::Enabled
+            && !metadata.vortex_config.memory_mode
+            && crate::metastore_layout::is_object_native_data_path(&metadata.path)
+            && !table_writes.allows()
+            && !validated_lookup_index_keys(
+                table_name,
+                &metadata.schema,
+                &options.secondary_indexes,
+                false,
+                &options.automatic_index_columns,
+            )?
+            .is_empty()
+            && let Some(native) = catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
+            ) {
+            // Pin all the reads opening this replica to the same committed
+            // files and registry, including reads while saved runs are loading.
+            let read = ReplicaHeadRead::now();
+            let view = tokio::time::timeout(
+                crate::metastore_layout::HEAD_CONFIRM_DEADLINE,
+                native.follow_replica_view(&metadata.table_id, u64::MAX),
+            )
+            .await
+            .map_err(|source| CatalogError::LocationUnreachable {
+                message: format!(
+                    "The location of table '{table_name}' did not answer before the read deadline"
+                ),
+                source: object_store::Error::Generic {
+                    store: "Cayenne",
+                    source: Box::new(source),
+                },
+            })??;
+            metadata = view.reader.get_table(table_name).await?;
+            Some((view, read))
+        } else {
+            None
+        };
+        let open = Box::pin(Self::new_internal_at_view(
+            table_name,
+            catalog,
+            runtime_env,
+            options,
+            metadata,
+            table_writes,
+            replica_view.clone(),
+        ));
+        if let Some((view, _)) = replica_view {
+            view.scope(open).await
+        } else {
+            open.await
+        }
+    }
+
+    async fn new_internal_at_view(
+        table_name: &str,
+        catalog: Arc<dyn MetadataCatalog>,
+        runtime_env: Arc<RuntimeEnv>,
+        options: CayenneTableProviderOpenOptions,
+        mut table_metadata: TableMetadata,
+        table_writes: crate::catalog::DataWriteGate,
+        replica_view: Option<(ReplicaCatalogView, ReplicaHeadRead)>,
+    ) -> CatalogResult<Self> {
         let CayenneTableProviderOpenOptions {
             retention_filters,
             time_retention_filter_builder,
@@ -16902,7 +17014,6 @@ impl CayenneTableProvider {
             catalog: _,
         } = taken_over;
 
-        let mut table_metadata = catalog.get_table(table_name).await?;
         let partition_key = super::partition_key::resolve_stored_partition_key(
             table_name,
             &table_metadata.schema,
@@ -16932,12 +17043,6 @@ impl CayenneTableProvider {
         // its own store, under a URL of its own (see `crate::dataset_storage`).
         // A `file://` table given no store (the `cayenne_vnext` flag off) keeps the
         // local data path, as it always has.
-        // Whether this table may write, bound once to the generation current
-        // now and shared by its data store, its sequence allocator and its
-        // reads (see `serves_from_writer`).
-        let table_writes = catalog
-            .data_write_gate(&table_metadata.table_id)
-            .for_table();
         let (object_store_config, dataset_storage) =
             if crate::is_object_store_path(&table_metadata.path)
                 && (object_store_config.is_some() || !table_metadata.path.starts_with("file://"))
@@ -17406,7 +17511,19 @@ impl CayenneTableProvider {
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
-            loaded_revision: Arc::new(AtomicU64::new(u64::MAX)),
+            loaded_revision: Arc::new(AtomicU64::new(
+                replica_view
+                    .as_ref()
+                    .map_or(u64::MAX, |(view, _)| view.followed.revision),
+            )),
+            replica_served_read: Arc::new(ParkingMutex::new(
+                replica_view.as_ref().map(|(_, read)| *read),
+            )),
+            replica_catalog_view: Arc::new(ArcSwapOption::from(
+                replica_view.map(|(view, _)| Arc::new(view)),
+            )),
+            replica_index_load: Arc::new(ParkingMutex::new(None)),
+            replica_catalog_reload_incomplete: Arc::new(AtomicBool::new(false)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
@@ -17755,11 +17872,13 @@ impl CayenneTableProvider {
 
         if index_persistence == IndexPersistence::Enabled {
             provider.open_persisted_lookup_index().await;
-        } else if let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
-            provider.data_root(),
-            &provider.table_metadata.table_id,
-            LOOKUP_INDEX_DIR_NAME,
-        )) {
+        } else if provider.table_writes.allows()
+            && let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
+                provider.data_root(),
+                &provider.table_metadata.table_id,
+                LOOKUP_INDEX_DIR_NAME,
+            ))
+        {
             super::lookup_index::PersistedRuns::fence(url.to_string()).await;
         }
 
@@ -17778,18 +17897,27 @@ impl CayenneTableProvider {
             return;
         };
         let Ok(store) = self.context.runtime_env().object_store(&url) else {
-            super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+            if self.table_writes.allows() {
+                super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+            }
             return;
         };
+        let table = super::lookup_index::PersistedTable {
+            catalog: Arc::clone(&self.catalog),
+            table_id: self.table_metadata.table_id.clone(),
+            in_flight: Arc::clone(&self.uncommitted_files),
+            writes: self.table_writes.clone(),
+        };
         let Some(state) = &self.lookup_index else {
+            if !self.table_writes.allows() {
+                return;
+            }
             super::lookup_index::PersistedRuns::remove_all(
                 self.table_metadata.table_name.clone(),
                 store,
-                Arc::clone(&self.catalog),
-                self.table_metadata.table_id.clone(),
+                table,
                 url.prefix().clone(),
                 url.to_string(),
-                Arc::clone(&self.uncommitted_files),
             )
             .await;
             return;
@@ -17816,20 +17944,19 @@ impl CayenneTableProvider {
                     .collect(),
                 Err(error) => {
                     tracing::debug!(table = %self.table_metadata.table_name, %error, "Persisted secondary index runs were not loaded: the table's files could not be listed");
-                    super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+                    if self.table_writes.allows() {
+                        super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+                    }
                     return;
                 }
             }
         };
+        let registered = self
+            .replica_catalog_view
+            .load_full()
+            .map(|view| view.reader.list_index_runs(&self.table_metadata.table_id));
         state
-            .open_persisted_runs(
-                store,
-                Arc::clone(&self.catalog),
-                self.table_metadata.table_id.clone(),
-                &url,
-                live,
-                Arc::clone(&self.uncommitted_files),
-            )
+            .open_persisted_runs(store, table, &url, live, registered)
             .await;
     }
 
@@ -20343,6 +20470,10 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            replica_catalog_view: Arc::clone(&self.replica_catalog_view),
+            replica_index_load: Arc::clone(&self.replica_index_load),
+            replica_served_read: Arc::clone(&self.replica_served_read),
+            replica_catalog_reload_incomplete: Arc::clone(&self.replica_catalog_reload_incomplete),
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
@@ -32421,6 +32552,9 @@ impl CayenneTableProvider {
         table_prefix: &ObjectStorePath,
         objects: &[ObjectMeta],
     ) -> Result<Vec<String>> {
+        if !self.table_writes.allows() {
+            return Ok(Vec::new());
+        }
         let registered: HashSet<(String, String)> = self
             .catalog
             .list_index_runs(table_id)
@@ -32488,7 +32622,7 @@ impl CayenneTableProvider {
             };
             unregistered.push((key, name, files, relative));
         }
-        if !unregistered.is_empty() {
+        if !unregistered.is_empty() && self.table_writes.allows() {
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
                 .map(
@@ -45478,9 +45612,18 @@ impl CayenneTableProvider {
             });
         }
 
+        if self.serves_from_writer()
+            && self
+                .lookup_index
+                .as_ref()
+                .is_some_and(|index| index.follows_persisted_runs())
+        {
+            self.follow_committed_revision().await?;
+            return Ok(());
+        }
         // Acquire the write lock so no insert/delete is in-flight while we reload state.
         let _write_guard = self.write_lock.lock().await;
-        self.reload_from_catalog().await
+        self.reload_from_catalog().await.map(|_| ())
     }
 
     /// Whether this table serves another instance's writes: its data is in an
@@ -45535,8 +45678,9 @@ impl CayenneTableProvider {
     }
 
     /// How long a replica's scan view serves queries before a query confirms
-    /// the head again: a query serves every commit acknowledged at least this
-    /// long before it started. Zero makes every query wait for the first view
+    /// the head again. A query serves commits acknowledged at least this
+    /// long before it started while no index load is in progress. Zero makes
+    /// every query wait for the first view
     /// whose head read was sent after it arrived, shared with the queries
     /// around it.
     pub(crate) fn replica_view_lag(&self) -> Duration {
@@ -45569,52 +45713,249 @@ impl CayenneTableProvider {
     ///
     /// The caller holds `write_lock`, taken before the scan view's build
     /// admission: a rewrite takes them in that order too.
-    async fn confirm_head(&self) -> Result<()> {
-        let loaded = self.loaded_revision.load(Ordering::Acquire);
-        let followed = self.follow_head_within_deadline(loaded).await?;
-        let revision = followed.revision;
-        if loaded != revision {
-            // Not served until the reload below completes; a reload that
-            // fails leaves it unserved, and the replica's lag grows from the
-            // oldest commit it has not served.
-            let prepared_ms = followed
-                .oldest_unserved_ms
-                .unwrap_or_else(unix_time_ms_now)
-                .min(u64::MAX - 1);
-            self.oldest_unserved_commit_ms
-                .fetch_min(prepared_ms, Ordering::AcqRel);
-            // A capture must pair the committed schema, listing, deletion view
-            // and inline cache from one reload, including background confirmations.
-            let _structural_guard = self.structural_version.begin_mutation();
-            // Remote commits do not feed this instance's maintained aggregates.
-            // Base-table scans remain authoritative until they are rebuilt.
-            self.mark_maintained_aggregates_stale();
-            self.reload_from_catalog().await?;
-            self.adopt_committed_schema().await?;
-            self.reload_cached_statistics_and_inline_state().await?;
-            self.loaded_revision.store(revision, Ordering::Release);
+    async fn confirm_head(&self, strict_requested_at: Option<Instant>) -> Result<HeadConfirmation> {
+        let reload_incomplete = self
+            .replica_catalog_reload_incomplete
+            .load(Ordering::Acquire);
+        let fresh_for_caller = |read: ReplicaHeadRead| {
+            strict_requested_at.is_some_and(|requested_at| read.sent_at >= requested_at)
+        };
+        if !reload_incomplete
+            && self
+                .replica_served_read
+                .lock()
+                .is_some_and(fresh_for_caller)
+        {
+            return Ok(HeadConfirmation::Current);
         }
+
+        let loading = {
+            let pending = self.replica_index_load.lock();
+            if let Some(load) = pending.as_ref() {
+                let sender_open = load.completion.has_changed().is_ok();
+                let completed = *load.completion.borrow();
+                if sender_open && !completed {
+                    return Ok(HeadConfirmation::Loading(load.completion.clone()));
+                }
+                Some((load.target.followed.revision, load.read, completed))
+            } else {
+                None
+            }
+        };
+        // A completed switch can use the head read sent after the strict query
+        // arrived. If the load task exited without signaling, confirm again.
+        let ready_for_caller = loading
+            .filter(|&(_, read, completed)| completed && fresh_for_caller(read))
+            .and_then(|_| self.replica_index_load.lock().take());
+        if let Some(load) = ready_for_caller {
+            let revision = load.target.followed.revision;
+            let runs = load.runs.lock().take();
+            self.adopt_followed(Some(&load.target), revision, runs)
+                .await?;
+            self.note_replica_current(load.read);
+            return Ok(HeadConfirmation::Current);
+        }
+
+        let loaded = self.loaded_revision.load(Ordering::Acquire);
+        let read = ReplicaHeadRead::now();
+        let (followed, view) = self
+            .follow_head_within_deadline(loading.map_or(loaded, |(revision, _, _)| revision))
+            .await?;
+        let revision = followed.revision;
+        if loaded == revision && !reload_incomplete {
+            self.note_replica_current(read);
+            return Ok(HeadConfirmation::Current);
+        }
+        let prepared_ms = followed
+            .oldest_unserved_ms
+            .unwrap_or_else(unix_time_ms_now)
+            .min(u64::MAX - 1);
+        self.oldest_unserved_commit_ms
+            .fetch_min(prepared_ms, Ordering::AcqRel);
+
+        let pending = self.replica_index_load.lock().take();
+        if let Some(load) = pending {
+            let runs = load.runs.lock().take();
+            self.adopt_followed(Some(&load.target), load.target.followed.revision, runs)
+                .await?;
+            if load.target.followed.revision == revision {
+                self.note_replica_current(read);
+                return Ok(HeadConfirmation::Current);
+            }
+            self.oldest_unserved_commit_ms
+                .store(prepared_ms, Ordering::Release);
+            *self.replica_served_read.lock() = Some(load.read);
+        }
+
+        // A cancelled or failed catalog reload may have partially updated the
+        // caches. Repair them before allowing any scan to use an older view.
+        if !reload_incomplete
+            && let Some(view) = &view
+            && let Some(index) = &self.lookup_index
+        {
+            let registered = view.reader.list_index_runs(&self.table_metadata.table_id);
+            let metadata = view
+                .reader
+                .get_table(&self.table_metadata.table_name)
+                .await?;
+            let schema = self.table_schema();
+            let changed_schema = (schema != metadata.schema).then_some(metadata.schema.as_ref());
+            let registered = index.followed_runs_to_load(registered, changed_schema);
+            if !registered.is_empty() {
+                let completion = self.start_replica_index_load(
+                    Arc::clone(index),
+                    view.clone(),
+                    read,
+                    registered,
+                    metadata,
+                );
+                return Ok(HeadConfirmation::Loading(completion));
+            }
+        }
+        self.adopt_followed(view.as_ref(), revision, None).await?;
+        self.note_replica_current(read);
+        Ok(HeadConfirmation::Current)
+    }
+
+    fn note_replica_current(&self, read: ReplicaHeadRead) {
+        *self.replica_served_read.lock() = Some(read);
         self.oldest_unserved_commit_ms
             .store(u64::MAX, Ordering::Release);
+    }
+
+    fn start_replica_index_load(
+        &self,
+        index: Arc<super::lookup_index::LookupIndexState>,
+        target: ReplicaCatalogView,
+        read: ReplicaHeadRead,
+        registered: Vec<crate::metadata::IndexRunRecord>,
+        metadata: TableMetadata,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let (done, completion) = tokio::sync::watch::channel(false);
+        let runs = Arc::new(ParkingMutex::new(None));
+        let reader = Arc::clone(&target.reader);
+        let result = Arc::clone(&runs);
+        let table_id = self.table_metadata.table_id.clone();
+        // Keyless native tables represent staged writes as protected groups.
+        let include_protected = !self.pk_deletion_strategy.is_position_based()
+            || self.table_metadata.primary_key.is_empty();
+        task::spawn(async move {
+            let mut snapshots = if include_protected {
+                reader.get_all_snapshot_sequences(&table_id)
+            } else {
+                HashMap::new()
+            };
+            snapshots.entry(metadata.current_snapshot_id).or_default();
+            let live = snapshots
+                .keys()
+                .flat_map(|snapshot| reader.get_snapshot_files(&table_id, snapshot))
+                .map(|file| super::lookup_index::file_name(&file.file_path).to_string())
+                .collect();
+            match index
+                .load_followed(registered, live, &metadata.schema)
+                .await
+            {
+                Ok(prepared) => *result.lock() = prepared,
+                Err(error) => {
+                    tracing::debug!(table = %metadata.table_name, %error,
+                        "Could not load the followed secondary index; uncovered files can be scanned");
+                }
+            }
+            done.send_replace(true);
+        });
+        *self.replica_index_load.lock() = Some(ReplicaIndexLoad {
+            target,
+            read,
+            completion: completion.clone(),
+            runs,
+        });
+        completion
+    }
+
+    async fn adopt_followed(
+        &self,
+        view: Option<&ReplicaCatalogView>,
+        revision: u64,
+        runs: Option<super::lookup_index::PreparedFollowedRuns>,
+    ) -> Result<()> {
+        let _structural_guard = self.structural_version.begin_mutation();
+        // Cancellation or I/O failure can interrupt the reload after a
+        // cache swap. Until a reload completes, don't capture a mixed view.
+        self.replica_catalog_reload_incomplete
+            .store(true, Ordering::Release);
+        self.mark_maintained_aggregates_stale();
+        let reload = async {
+            let metadata = self.reload_from_catalog().await?;
+            self.adopt_committed_schema(&metadata.schema).await?;
+            self.reload_cached_statistics_and_inline_state().await
+        };
+        if let Some(view) = view {
+            view.scope(reload).await?;
+        } else {
+            reload.await?;
+        }
+        if let (Some(index), Some(runs)) = (&self.lookup_index, runs) {
+            let index = Arc::clone(index);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                index.adopt_followed(runs, &cancel);
+            })
+            .await
+            {
+                tracing::debug!(table = %self.table_metadata.table_name, %error,
+                    "Could not publish the followed secondary index; uncovered files can be scanned");
+            }
+        }
+        if let Some(view) = view {
+            self.replica_catalog_view
+                .store(Some(Arc::new(view.clone())));
+        }
+        self.loaded_revision.store(revision, Ordering::Release);
+        self.replica_catalog_reload_incomplete
+            .store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Confirm the dataset head and return the catalog revision this table now
-    /// holds. A replica uses this to rebuild sidecar search indexes from the
-    /// committed contents the next scan would serve.
+    /// Confirm the head and return the catalog revision this table serves.
+    /// A replica uses it to rebuild sidecar search indexes. Strict callers
+    /// wait for the version switch, including the lookup index load.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the head cannot be read or the cached catalog
-    /// state cannot be reloaded.
+    /// Returns an error if head confirmation or the catalog reload fails.
     pub async fn follow_committed_revision(&self) -> Result<u64> {
-        let _guard = self.write_lock.lock().await;
-        // Match the query/rewrite lock order, as the replica view refresh does:
-        // keep scan-view captures out while the reload awaits I/O, so a capture
-        // never sees catalog state change under it and exhausts its retries.
-        let _build_permit = self.scan_view_cache.build_lock.lock().await;
-        self.confirm_head().await?;
+        let strict =
+            self.replica_view_lag().is_zero() || self.replica_catalog_view.load().is_none();
+        let requested_at = strict.then(Instant::now);
+        loop {
+            let confirmed = {
+                let _guard = self.write_lock.lock().await;
+                let _build_permit = self.scan_view_cache.build_lock.lock().await;
+                self.confirm_head(requested_at).await?
+            };
+            if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                Self::wait_replica_index(completion).await;
+            } else {
+                break;
+            }
+        }
         Ok(self.loaded_revision.load(Ordering::Acquire))
+    }
+
+    async fn wait_replica_index(mut completion: tokio::sync::watch::Receiver<bool>) {
+        // A closed channel also wakes the caller so it can confirm the head again.
+        let _ = completion.wait_for(|done| *done).await;
+    }
+
+    fn replica_location_unreachable(&self, cause: String) -> Error {
+        Error::QueryRead {
+            source: crate::dataset_storage::QueryReadError::LocationUnreachable {
+                dataset: self.table_metadata.table_name.clone(),
+                location: crate::metastore_layout::state_location_of(&self.table_metadata.path)
+                    .unwrap_or_else(|| self.table_metadata.path.clone()),
+                cause,
+            },
+        }
     }
 
     /// [`MetadataCatalog::follow_commits`] for this table, bounded by
@@ -45626,30 +45967,42 @@ impl CayenneTableProvider {
     async fn follow_head_within_deadline(
         &self,
         served_revision: u64,
-    ) -> Result<crate::catalog::FollowedCommits> {
-        let unreachable = |cause: String| Error::QueryRead {
-            source: crate::dataset_storage::QueryReadError::LocationUnreachable {
-                dataset: self.table_metadata.table_name.clone(),
-                location: crate::metastore_layout::state_location_of(&self.table_metadata.path)
-                    .unwrap_or_else(|| self.table_metadata.path.clone()),
-                cause,
-            },
-        };
+    ) -> Result<(crate::catalog::FollowedCommits, Option<ReplicaCatalogView>)> {
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
-        let follow =
-            task::spawn(async move { catalog.follow_commits(&table_id, served_revision).await });
-        let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
-        match tokio::time::timeout(deadline, follow).await {
-            Err(_) => Err(unreachable(format!(
+        let indexed_replica = self
+            .lookup_index
+            .as_ref()
+            .is_some_and(|index| index.follows_persisted_runs())
+            && self.serves_from_writer();
+        let follow = task::spawn(async move {
+            if indexed_replica
+                && let Some(native) = catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
+                )
+            {
+                let view = native
+                    .follow_replica_view(&table_id, served_revision)
+                    .await?;
+                return Ok((view.followed, Some(view)));
+            }
+            catalog
+                .follow_commits(&table_id, served_revision)
+                .await
+                .map(|followed| (followed, None))
+        });
+        let timeout = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+        match tokio::time::timeout(timeout, follow).await {
+            Err(_) => Err(self.replica_location_unreachable(format!(
                 "no answer within {}",
-                crate::metastore_layout::describe_duration(deadline)
+                crate::metastore_layout::describe_duration(timeout)
             ))),
             Ok(Err(join_error)) => Err(Error::Catalog {
                 source: CatalogError::TaskJoin { source: join_error },
             }),
             Ok(Ok(Err(CatalogError::LocationUnreachable { message, .. }))) => {
-                Err(unreachable(message))
+                Err(self.replica_location_unreachable(message))
             }
             Ok(Ok(Err(source))) => Err(Error::Catalog { source }),
             Ok(Ok(Ok(followed))) => Ok(followed),
@@ -45746,7 +46099,7 @@ impl CayenneTableProvider {
 
     /// Reload deletion vectors, protected snapshots, the current snapshot and the
     /// listing from the catalog. The caller holds `write_lock`.
-    async fn reload_from_catalog(&self) -> Result<()> {
+    async fn reload_from_catalog(&self) -> Result<TableMetadata> {
         // Reload deletion vectors from the catalog (SQLite) — the source of truth.
         // This picks up any deletions committed by writes that completed after the
         // source provider was opened.
@@ -45809,7 +46162,7 @@ impl CayenneTableProvider {
         }
         self.schedule_followed_retirement_release();
 
-        Ok(())
+        Ok(fresh_metadata)
     }
 
     /// Delete rows matching the given primary key values.
@@ -50258,7 +50611,8 @@ impl CayenneTableProvider {
                 }
                 last_idle_confirm = Some(now);
                 let _reload_guard = provider.write_lock.lock().await;
-                if let Err(error) = provider.confirm_head().await {
+                let _build_permit = provider.scan_view_cache.build_lock.lock().await;
+                if let Err(error) = provider.confirm_head(None).await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
                         %error,
@@ -50275,8 +50629,9 @@ impl CayenneTableProvider {
                 // the reload awaits I/O under the structural mutation guard.
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
                 provider
-                    .confirm_head()
+                    .confirm_head(None)
                     .await
+                    .map(|_| ())
                     .map_err(|error| error.to_string())
             } else {
                 // Rebuilt every round unless a query rebuilt it within the last
@@ -50563,8 +50918,9 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Returns `None` when a structural mutation overlapped the capture. A
-    /// writer may need build admission, so the caller waits outside this scope.
+    /// Returns `None` to retry after a replica index load or a structural
+    /// mutation. A writer may need build admission, so the caller waits for
+    /// structural stability outside this scope.
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
@@ -50616,9 +50972,11 @@ impl CayenneTableProvider {
         // `ReadDeadline`); taken here, not converted from `sent_at` later,
         // so a suspend during the read itself counts.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
-            let sent_at = Instant::now();
-            let sent_at_boot_ns = crate::boot_clock::now_ns();
-            let confirmed = self.confirm_head().await;
+            // A former writer's caches can contain buffered writes. It can
+            // fall back only after adopting its first committed replica view.
+            let strict = matches!(reuse, ScanViewReuse::WithinLag(lag) if lag.is_zero())
+                || self.replica_catalog_view.load().is_none();
+            let confirmed = self.confirm_head(strict.then_some(requested_at)).await;
             *self.failed_head_confirmation.lock() = match &confirmed {
                 Err(Error::QueryRead {
                     source:
@@ -50626,9 +50984,17 @@ impl CayenneTableProvider {
                 }) => Some((Instant::now(), source.clone())),
                 _ => None,
             };
-            confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let confirmed =
+                confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
-            Some((sent_at, sent_at_boot_ns))
+            if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                drop(build_permit);
+                Self::wait_replica_index(completion).await;
+                return Ok(None);
+            }
+            // A scan served during a load keeps the prior version's
+            // confirmation for both view reuse and file retention.
+            *self.replica_served_read.lock()
         } else {
             None
         };
@@ -50644,14 +51010,14 @@ impl CayenneTableProvider {
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
             // completed in between pass for already included.
-            let captured_at = confirmed_at.map_or_else(Instant::now, |(sent_at, _)| sent_at);
+            let captured_at = confirmed_at.map_or_else(Instant::now, |read| read.sent_at);
             // When the captured files were known current: when a head read
             // that this capture follows was sent, or, on the instance that
             // writes the table, now, its own state being the head. A capture
             // of a table that serves another instance's writes without a head
             // read proves nothing.
             let files_current_at = match confirmed_at {
-                Some((_, sent_at_boot_ns)) => sent_at_boot_ns,
+                Some(read) => read.boot_ns,
                 None if !self.serves_from_writer() => crate::boot_clock::now_ns(),
                 None => None,
             };
@@ -50663,7 +51029,14 @@ impl CayenneTableProvider {
             };
             let (structural_version, raw) = match self
                 .structural_version
-                .read_validated_async(|| self.capture_raw_scan_input())
+                .read_validated_async(|| async {
+                    let capture = self.capture_raw_scan_input();
+                    if confirm_head && let Some(view) = self.replica_catalog_view.load_full() {
+                        view.scope(capture).await
+                    } else {
+                        capture.await
+                    }
+                })
                 .await
             {
                 Some((v0, Ok(raw))) => (v0, raw),

@@ -169,8 +169,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
-| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started, except during a version switch that loads lookup indexes | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -572,8 +572,18 @@ same way; see
 ## Readers
 
 - **A replica confirms the head when a query needs it.** Every query serves at
-  least each commit acknowledged S (the view lag) before it started: it reuses
-  a scan view whose head read was sent at most S before the query arrived, or
+  least each commit acknowledged S (the view lag) before it started, except
+  during a version switch that loads lookup indexes. The switch publishes the
+  index together with the file list, schema, and statistics. A bounded replica
+  serves the previous version until the switch completes, even past S, and
+  `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that cannot load leaves its
+  files readable in full at the new version. A load with no bytes received or
+  run decoded for G drops its unfinished runs. S = 0 waits for the switch to
+  the confirmed version, even if a newer version is already loading. G limits
+  the confirming GET and serves as the run's idle window.
+  Bounding the switch by the freshness target is a possible follow-up.
+  A query reuses a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only
   `changes` dataset's writer reuses a view for, and it applies to every
@@ -596,8 +606,9 @@ same way; see
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
-  GET's send, on its own clock. A read error after that is reported as the
-  query having outlived its files
+  GET's send, on its own clock. While serving the previous version during an
+  index load, it keeps that version's deadline. A read error after that is
+  reported as the query having outlived its files
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Cost.** An unchanged head costs one GET with no body. Readers outnumber
   writers, which is why a poll is one GET. Every system surveyed (SlateDB, Lance,
@@ -1584,13 +1595,16 @@ Model: blob retirement is the data-file retirement the `data-files-retire*` runs
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within max(S, G), **counted from
-when the confirming GET was sent**: a reused view's GET was sent at most S
+A query normally starts from a state confirmed current within max(S, G),
+**counted from when the confirming GET was sent**. A reused view's GET was sent at most S
 before the query arrived, and a query that waits for a GET is answered within
 G of its send. Every data file that state references was live at the
 confirmation, so the sweep deletes it no earlier than T after a later removal,
-and the query can read for at least T − max(S, G). After that it gets its rows
-or an error, never other rows ([Readers](#readers)). A query that outlives the
+and the query can read for at least T − max(S, G). During a switch that
+loads lookup indexes, a bounded query keeps the previous version's
+confirmation time. A strict query's wait for the switch counts against
+retention from the confirming GET's send. After its deadline a query gets its rows or an error,
+never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.
 

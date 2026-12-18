@@ -522,6 +522,14 @@ impl ObjectNativeCatalog {
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
     }
 
+    pub(crate) async fn follow_replica_view(
+        &self,
+        table_id: &str,
+        served: u64,
+    ) -> CatalogResult<super::ReplicaCatalogView> {
+        self.for_table(table_id).follow_replica_view(served).await
+    }
+
     /// Whether the log of the dataset that holds `table_id` is reading its
     /// state back, so that a read or commit for the table would wait for that
     /// first. Sends nothing to the store and waits for nothing.
