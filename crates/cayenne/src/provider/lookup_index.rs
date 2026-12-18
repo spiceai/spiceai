@@ -1580,6 +1580,14 @@ impl LookupIndexState {
         self.scan_input_version.fetch_add(1, Ordering::Release);
     }
 
+    pub(super) fn schedule_persistence(&self) {
+        if let Some(persisted) = self.persisted_runs.get() {
+            // Keep a concurrent publish from scheduling a newer view first.
+            let _publishing = self.publish_lock.lock();
+            persisted.schedule(self.published().persisted_views());
+        }
+    }
+
     /// Writes every published run to disk and registers it, then holds off
     /// further syncs until the returned hold drops, so an acceleration snapshot
     /// taken meanwhile archives runs that cover the files it archives: the
@@ -2273,8 +2281,9 @@ impl LookupIndexState {
         })
     }
 
-    /// Finish a write's runs for publication. An incomplete build leaves
-    /// its files uncovered and available for a read-back build.
+    /// Finish a write's runs for publication. Pass its key when its data
+    /// commit can carry the runs. An incomplete build leaves its files
+    /// uncovered and available for a read-back build.
     pub(crate) async fn finish_write(
         self: &Arc<Self>,
         observer: &RunObserver,
@@ -2420,8 +2429,8 @@ impl LookupIndexState {
         };
         let mut owned = Vec::new();
         let mut records = Vec::new();
-        for indexed in indexed {
-            for WriteLookupRun { key, run } in &indexed.runs {
+        for group in &indexed {
+            for WriteLookupRun { key, run } in &group.runs {
                 let trim = !run.files().iter().all(|name| names.contains(name.as_ref()));
                 let scratch = self.build_reservation();
                 let run_bytes = run.heap_bytes();
@@ -2436,6 +2445,13 @@ impl LookupIndexState {
                     // The run is still useful to this writer. With no
                     // same-record registration, background sync can save it
                     // after the data commit releases its files.
+                    let dropped_runs = indexed.iter().map(|group| group.runs.len()).sum::<usize>();
+                    tracing::debug!(
+                        table = %self.table_name,
+                        dropped_runs,
+                        "Memory was refused for {dropped_runs} secondary index runs for dataset '{}', so the writer registers them later",
+                        self.table_name
+                    );
                     return Ok(Vec::new());
                 }
                 let keep = trim.then(|| {
@@ -3033,10 +3049,7 @@ impl Drop for WriteLookupRuns {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move {
-                let _publishing = state.publish_lock.lock();
-                if let Some(persisted) = state.persisted_runs.get() {
-                    persisted.schedule(state.index.load().persisted_views());
-                }
+                state.schedule_persistence();
             });
         }
     }
@@ -5465,9 +5478,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn lookup_index_encoding_refusal_logs_all_deferred_runs() {
+        use crate::provider::uncommitted_files::{UncommittedFiles, WrittenFileRecord};
+        use vortex_datafusion::VortexWriteObserver;
+
+        const CAPACITY: usize = 64 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(CAPACITY));
+        let state = keyed_state(&pool);
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/catalog"),
+            "s3://bucket/state",
+        )
+        .await
+        .expect("object-native catalog");
+        let in_flight = Arc::new(UncommittedFiles::default());
+        state
+            .open_persisted_runs(
+                store,
+                PersistedTable {
+                    catalog: Arc::new(catalog),
+                    table_id: "keyed".to_owned(),
+                    in_flight: Arc::clone(&in_flight),
+                    writes: DataWriteGate::open(),
+                },
+                &datafusion::datasource::listing::ListingTableUrl::parse("s3://bucket/keyed/")
+                    .expect("run location"),
+                Vec::new(),
+                Some(Vec::new()),
+            )
+            .await;
+
+        let file = "refused.vortex";
+        in_flight.note("snapshot", file, 1, WrittenFileRecord::default());
+        let observer = state.write_observer(false);
+        observer.batch_written(&path(file), 0, &keyed_batch(&[Some(1)], &[Some("a")]));
+        state.finish_write(&observer, Some("snapshot")).await;
+        assert_eq!(state.published().rows, 1);
+        let runs = in_flight.lookup_runs("snapshot", &HashSet::from([file]));
+        assert_eq!(runs.iter().map(|group| group.runs.len()).sum::<usize>(), 2);
+
+        let competing = MemoryConsumer::new("test competing query").register(&pool);
+        competing
+            .try_grow(CAPACITY - pool.reserved())
+            .expect("reserve the remaining pool capacity");
+        let log = tempfile::NamedTempFile::new().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(Arc::new(log.reopen().expect("open log writer")))
+            .finish();
+        // Registering a dispatcher makes tracing re-check which callsites are enabled,
+        // so the debug event below is not filtered by interest cached earlier.
+        let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let records = state
+            .stage_write_runs("snapshot", &[(file.to_owned(), 1)])
+            .await
+            .expect("memory refusal leaves the write eligible to commit");
+        assert_eq!(records.len(), 0);
+        assert_eq!(state.published().rows, 1);
+        let output = std::fs::read_to_string(log.path()).expect("read debug log");
+        let expected = "Memory was refused for 2 secondary index runs for dataset 'keyed', so the writer registers them later";
+        let observed: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains(expected))
+            .collect();
+        eprintln!("refusal debug events: {observed:?}");
+        assert_eq!(observed.len(), 1);
+    }
+
     /// A large append waits for sorting only when its runs can ride the data commit.
     #[test]
-    fn a_large_write_is_covered_even_before_it_is_visible() {
+    fn lookup_index_large_writes_wait_for_sorting_only_for_the_data_commit() {
         use vortex_datafusion::VortexWriteObserver;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5490,10 +5575,12 @@ mod tests {
             )
             .await
             .expect("object-native catalog");
-            let catalogs: [(&str, Option<Arc<dyn MetadataCatalog>>); 3] = [
-                ("object-native", Some(Arc::new(native))),
-                ("SQLite", Some(Arc::new(legacy))),
-                ("unpersisted", None),
+            let native: Arc<dyn MetadataCatalog> = Arc::new(native);
+            let catalogs: [(_, Option<Arc<dyn MetadataCatalog>>, _); 4] = [
+                ("object-native", Some(Arc::clone(&native)), Some("snapshot")),
+                ("staged", Some(native), None),
+                ("SQLite", Some(Arc::new(legacy)), Some("snapshot")),
+                ("unpersisted", None, Some("snapshot")),
             ];
 
             let rows = (1 << 20) + 1;
@@ -5501,7 +5588,7 @@ mod tests {
             let services = vec![Some("a"); rows];
             let batch = keyed_batch(&tenants, &services);
             let mut returned_while_blocked = Vec::new();
-            for (name, catalog) in catalogs {
+            for (name, catalog, commit_key) in catalogs {
                 let state = keyed_state(&unbounded_pool());
                 if let Some(catalog) = catalog {
                     state
@@ -5535,21 +5622,23 @@ mod tests {
                     held.recv().expect("release the worker");
                 });
                 entered.await.expect("blocking worker entered");
-                let finish = state.finish_write(&observer, Some("snapshot"));
+                let finish = state.finish_write(&observer, commit_key);
                 tokio::pin!(finish);
-                let returned = futures::poll!(finish.as_mut()).is_ready();
+                let ready = futures::poll!(finish.as_mut()).is_ready();
+                let rows_on_return = ready.then(|| state.published().rows);
                 release.send(()).expect("release the worker");
                 blocker.await.expect("join the worker");
-                returned_while_blocked.push((name, returned));
-
-                if !returned {
-                    finish.await;
-                    assert_eq!(
-                        state.published().rows,
-                        rows,
-                        "{name} finishes before returning"
-                    );
-                }
+                let rows_on_return = match rows_on_return {
+                    Some(published) => published,
+                    None => {
+                        finish.await;
+                        state.published().rows
+                    }
+                };
+                returned_while_blocked.push((name, ready));
+                let expected = if name == "object-native" { rows } else { 0 };
+                eprintln!("{name}: ready while sorting was blocked={ready}, rows published on return={rows_on_return}");
+                assert_eq!(rows_on_return, expected, "{name}: published rows on return");
 
                 tokio::time::timeout(Duration::from_secs(30), async {
                     while !state.published().covers("table/snapshot/large.vortex") {
@@ -5557,7 +5646,7 @@ mod tests {
                     }
                 })
                 .await
-                .expect("the run covers the file before it is visible");
+                .expect("the finished run covers the file");
                 assert_eq!(state.published().rows, rows, "{name} indexes every row");
             }
             eprintln!("Append returned while sorting was blocked: {returned_while_blocked:?}");
@@ -5565,6 +5654,7 @@ mod tests {
                 returned_while_blocked,
                 [
                     ("object-native", false),
+                    ("staged", true),
                     ("SQLite", true),
                     ("unpersisted", true)
                 ]

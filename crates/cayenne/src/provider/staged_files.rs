@@ -1119,6 +1119,7 @@ impl CayenneTableProvider {
                 None,
                 WritePolicy {
                     fan_out: EncodeFanOut::PerCaller,
+                    lookup_runs_in_commit: false,
                     ..WritePolicy::DELTA
                 },
             )
@@ -1782,7 +1783,8 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(_, batch, _)| batch.id.slice.as_str()),
         );
-        if published.iter().any(|(_, batch, _)| batch.rows > 0) {
+        let published_files = published.iter().any(|(_, batch, _)| batch.rows > 0);
+        if published_files {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }
@@ -1799,6 +1801,10 @@ impl CayenneTableProvider {
                 );
             }
             recorded.committed.push((reply, batch.id, batch.rows));
+        }
+        if published_files {
+            // A sync that finished while these files were held passed over their runs.
+            self.schedule_lookup_index_persistence();
         }
         if retention {
             self.clear_cached_pk_keyset();

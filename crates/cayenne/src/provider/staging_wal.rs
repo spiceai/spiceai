@@ -86,8 +86,6 @@ const STAGED_APPEND_IN_OBJECT_NATIVE_LOCATION: &str = "A staged append was begun
 /// Coordinates staged writes and the staging WAL lifecycle for a Cayenne table.
 ///
 /// This struct supports two usage patterns:
-/// - Granular orchestration via `write_wal`, `move_staged_files`,
-///   `remove_wal`, and `refresh_listing_table`
 /// - One-shot orchestration via `finalize_staged_write`
 /// - Two-phase commit via [`CayenneStagedAppend::prepare`] →
 ///   [`PreparedStagedAppend::apply_under_barrier`] → [`PreparedStagedAppend::finish`].
@@ -291,16 +289,6 @@ impl CayenneStagedAppend {
                 )
                 .await
         }
-    }
-
-    /// Moves staged files into the configured target snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if moving the staged files fails.
-    pub async fn move_staged_files(&self) -> Result<()> {
-        let lookup_runs = self.stage_lookup_runs().await?;
-        self.move_staged_files_with_lookup_runs(&lookup_runs).await
     }
 
     async fn stage_lookup_runs(&self) -> Result<Vec<crate::metadata::IndexRunRecord>> {

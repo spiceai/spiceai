@@ -13679,6 +13679,12 @@ impl CayenneTableProvider {
         self.snapshot_file_rows(snapshot_id, files, None).await
     }
 
+    pub(super) fn schedule_lookup_index_persistence(&self) {
+        if let Some(index) = &self.lookup_index {
+            index.schedule_persistence();
+        }
+    }
+
     /// Stage lookup runs for the data files this write will publish.
     pub(crate) async fn stage_lookup_runs(
         &self,
@@ -18484,11 +18490,10 @@ impl CayenneTableProvider {
     /// (see [`Self::overwrite_range_plan`]). A streaming write has no such view,
     /// passes `None`, and hashes as before.
     ///
-    /// On an indexed table every write also builds the secondary index's runs
-    /// for the files it writes, from each batch's file and file-local row
-    /// position as the sink writes it, and publishes them when the write
-    /// returns: so the files are indexed by the time the caller makes them
-    /// visible, whatever kind of write produced them.
+    /// On an indexed table the sink observes each batch's file and file-local
+    /// row positions to build lookup runs. Rewrites and writes that can add
+    /// runs to their object-native data commit wait for sorting. Large appends
+    /// whose runs are registered separately can finish in the background.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn write_to_snapshot_range_partitioned(
         &self,
@@ -18571,6 +18576,7 @@ impl CayenneTableProvider {
             encode_budget,
             routing,
             observe_full_text,
+            lookup_runs_in_commit,
             max_shards,
             sorted_input,
             marks_unsketched,
@@ -19219,7 +19225,8 @@ impl CayenneTableProvider {
         // The write's files are complete; its caller makes them visible next.
         if let Some((state, observer)) = index_observer {
             // A rewrite replaces files: it is covered before its caller swaps it in.
-            state.finish_write(&observer, Some(snapshot_id)).await;
+            let commit_key = lookup_runs_in_commit.then_some(snapshot_id);
+            state.finish_write(&observer, commit_key).await;
         }
 
         Ok((total_rows, writer_ops, stats_accumulator))
@@ -71225,16 +71232,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn position_checkpoint_preserves_concurrent_append_without_lookup_index() {
-        position_checkpoint_preserves_concurrent_append(false).await;
+    async fn staged_append_finishes_large_lookup_runs_in_the_background() {
+        let ctx = SessionContext::new();
+        let (provider, catalog, _) = create_object_native_test_table(
+            "staged_lookup_index",
+            &ctx,
+            VortexConfig::default(),
+            ["OrderId", "OrderValue"],
+            None,
+            vec![vec!["OrderValue".to_owned()]],
+        )
+        .await;
+        let rows = 1_048_577;
+        let schema = provider.table_schema();
+        let batch = id_value_batch(Arc::clone(&schema), &vec![1; rows], &vec![10; rows]);
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let staged = provider
+            .stage_append_files(
+                stream,
+                crate::provider::staged_files::StagedBatchId {
+                    slice: "orders".to_owned(),
+                    number: 1,
+                },
+            )
+            .await
+            .expect("stage a large append");
+        assert_eq!(staged.rows, rows as u64);
+        let names = staged.files.iter().map(|file| file.name.as_str()).collect();
+        let inline_runs = provider
+            .uncommitted_files
+            .lookup_runs(&staged.write_key, &names)
+            .len();
+        eprintln!(
+            "staged {} rows with {inline_runs} inline lookup-run groups",
+            staged.rows
+        );
+        assert_eq!(inline_runs, 0, "staged ingest does not finish runs inline");
+
+        let index = provider.lookup_index.as_ref().expect("lookup index");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !staged
+                .files
+                .iter()
+                .all(|file| index.published().covers(&file.name))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background finish covers every staged file");
+
+        // Force a sync while the file is still held so the commit must wake it.
+        drop(provider.persist_lookup_index_for_snapshot().await);
+        let registered_rows = || async {
+            catalog
+                .list_index_runs(provider.table_id())
+                .await
+                .expect("list registered staged lookup runs")
+                .iter()
+                .map(|run| run.row_count)
+                .sum::<u64>()
+        };
+        assert_eq!(registered_rows().await, 0);
+        assert!(matches!(
+            provider.commit_staged_files(staged).await.expect("commit the staged batch"),
+            crate::provider::staged_files::StagedCommit::Committed { rows: committed } if committed == rows as u64
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let registered = registered_rows().await;
+                if registered != 0 {
+                    assert_eq!(registered, rows as u64);
+                    eprintln!("registered {registered} rows after the staged batch committed");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background sync registers the now-committed staged run");
     }
 
     #[tokio::test]
-    async fn position_checkpoint_preserves_concurrent_append_with_lookup_index() {
-        position_checkpoint_preserves_concurrent_append(true).await;
+    async fn position_checkpoint_preserves_rows_without_lookup_index() {
+        position_checkpoint_preserves_rows_during_index_publication(false).await;
     }
 
-    async fn position_checkpoint_preserves_concurrent_append(indexed: bool) {
+    #[tokio::test]
+    async fn position_checkpoint_preserves_rows_during_lookup_index_publication() {
+        position_checkpoint_preserves_rows_during_index_publication(true).await;
+    }
+
+    async fn position_checkpoint_preserves_rows_during_index_publication(indexed: bool) {
+        use crate::provider::uncommitted_files::WrittenFileRecord;
+
         let ctx = SessionContext::new();
         let (provider, catalog, store) = create_object_native_test_table(
             "position_checkpoint",
@@ -71268,25 +71362,55 @@ mod tests {
         );
 
         let writer = provider.clone_for_write();
-        let (appended, append_result) = tokio::sync::oneshot::channel();
-        let appended = ParkingMutex::new(Some(appended));
+        let (published, publication_result) = tokio::sync::oneshot::channel();
+        let published = ParkingMutex::new(Some(published));
         *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
             let signal = (step == "PositionCheckpointBeforeIndexStage")
-                .then(|| appended.lock().take())
+                .then(|| published.lock().take())
                 .flatten();
             let writer = writer.clone_for_write();
             let schema = Arc::clone(&schema);
             Box::pin(async move {
+                if step == "CkCapture" {
+                    // Seed the residual row before the checkpoint starts encoding.
+                    let survivor = id_value_batch(Arc::clone(&schema), &[2], &[20]);
+                    let bytes = survivor.get_array_memory_size() as u64;
+                    assert_eq!(
+                        writer
+                            .append_to_mem_tier(
+                                vec![survivor],
+                                &OnConflictDeletions::default(),
+                                bytes,
+                                0
+                            )
+                            .await
+                            .expect("seed the survivor outside the captured corpus"),
+                        2
+                    );
+                }
                 if let Some(signal) = signal {
-                    let second = id_value_batch(schema, &[2], &[20]);
-                    let bytes = second.get_array_memory_size() as u64;
                     let before = writer.scan_input_version.load(Ordering::Acquire);
-                    let epoch = writer
-                        .append_to_mem_tier(vec![second], &OnConflictDeletions::default(), bytes, 0)
-                        .await
-                        .expect("append while the checkpoint is at index staging");
+                    if let Some(index) = &writer.lookup_index {
+                        // An observer can publish while its file is still held.
+                        writer.uncommitted_files.note(
+                            "observed-write",
+                            "observed.vortex",
+                            1,
+                            WrittenFileRecord::default(),
+                        );
+                        let observer = index.write_observer(false);
+                        observer.batch_written(
+                            &object_store::path::Path::from("observed.vortex"),
+                            0,
+                            &id_value_batch(schema, &[3], &[30]),
+                        );
+                        index.finish_write(&observer, None).await;
+                        assert!(index.published().covers("observed.vortex"));
+                    }
                     let advanced = writer.scan_input_version.load(Ordering::Acquire) > before;
-                    signal.send((epoch, advanced)).expect("send append outcome");
+                    signal
+                        .send(advanced)
+                        .expect("send index publication outcome");
                 }
             })
         }));
@@ -71298,10 +71422,10 @@ mod tests {
         .await
         .expect("checkpoint completes");
         *provider.test_mem_tier_step_hook.lock() = None;
-        assert_eq!(
-            append_result.await.expect("append ran during checkpoint"),
-            (2, true)
-        );
+        let index_advanced = publication_result
+            .await
+            .expect("index staging ran during checkpoint");
+        assert_eq!(index_advanced, indexed);
         let runs = catalog
             .list_index_runs(provider.table_id())
             .await
@@ -71322,11 +71446,11 @@ mod tests {
             })
             .count();
         eprintln!(
-            "indexed={indexed}: checkpoint={checkpoint:?}, stored lookup runs={stored_runs}, registered lookup runs={}",
+            "indexed={indexed}, index advanced scan input={index_advanced}: checkpoint={checkpoint:?}, stored lookup runs={stored_runs}, registered lookup runs={}",
             runs.len()
         );
         assert_eq!(
-            checkpoint.expect("checkpoint succeeds with concurrent append"),
+            checkpoint.expect("checkpoint succeeds during index publication"),
             1
         );
         assert_eq!(stored_runs, usize::from(indexed));

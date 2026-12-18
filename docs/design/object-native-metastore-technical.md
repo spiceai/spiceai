@@ -848,17 +848,18 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
   `ClearColdFiles`, `ClearColdStats`).
 - **Index runs and partitions:** `AddIndexRun`, `RemoveIndexRun` and
-  `AddPartition`. A write that builds a lookup-index run finishes it and
-  uploads its object before publishing the data. The record that makes the
-  files live carries `AddIndexRun` for the uploaded run, alongside any
-  full-text run. If its upload fails, the record is not published. If the
-  lookup build cannot complete or its memory admission is refused, the data
-  can commit without coverage and the uncovered files are read in full.
-  A run produced by a read-back build or a background merge is uploaded and
-  registered in a separate record. A replica can therefore load a write's run
-  as soon as it follows the data commit. The model checks that a registered
-  run's object exists and that every file covered by a data commit's run is
-  live in that record. Its control registers a run before its files go live
+  `AddPartition`. A write can upload its lookup-index run before publishing
+  the data. The record that makes the files live then carries `AddIndexRun`
+  for the uploaded run, alongside any full-text run. A replica can load those
+  runs as soon as it follows the data commit. Staged ingest registers lookup
+  runs in a separate record (#17654), as do read-back builds and background
+  merges. If the upload for the data commit fails, the record is not published.
+  If the lookup build cannot complete, the data can commit without coverage
+  and uncovered files are read in full. If memory is refused during upload,
+  the writer retains its coverage and registers the runs later. Until then,
+  replicas read the files in full. The model checks that a registered run's
+  object exists and that every file covered by a data commit's run is live in
+  that record. Its control registers a run before its files go live
   (model: `index-runs`, `index-runs-register-before-files-live`).
 - **Small writes:** the inline tier's rows and deletes, and the insert records
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,

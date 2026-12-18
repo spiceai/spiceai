@@ -497,6 +497,8 @@ pub(crate) struct WritePolicy {
     pub(crate) routing: ShardRouting,
     /// Capture the physical rows for this write's full-text run.
     pub(crate) observe_full_text: bool,
+    /// The caller can register observed lookup runs in its data commit.
+    pub(crate) lookup_runs_in_commit: bool,
     /// Encode shards this write may run at most, whatever the table's write
     /// concurrency asks for. `None` leaves the fan-out to the table.
     pub(crate) max_shards: Option<usize>,
@@ -534,6 +536,7 @@ impl WritePolicy {
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
         observe_full_text: true,
+        lookup_runs_in_commit: true,
         max_shards: None,
         sorted_input: false,
         marks_unsketched: true,
@@ -560,6 +563,7 @@ impl WritePolicy {
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
         observe_full_text: false,
+        lookup_runs_in_commit: true,
         max_shards: None,
         sorted_input: false,
         marks_unsketched: false,
@@ -573,6 +577,7 @@ impl WritePolicy {
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
         observe_full_text: false,
+        lookup_runs_in_commit: true,
         max_shards: None,
         sorted_input: false,
         marks_unsketched: false,
