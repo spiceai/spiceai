@@ -2330,22 +2330,25 @@ Replicating data, and the state one way, works with a single writer
   blobs stored by digest or under the table's directory. Inline payloads
   arrive with their records. The follower serves the target when its objects
   are present and selects the newest read commit if one is still ahead.
-  After a target has waited 15 minutes, the follower gives it up if it has
-  read a newer commit and selects the newest read commit.
+  A target is never given up: the follower waits for it however long its
+  objects take, and a long wait only logs the warning described under lag.
   It checks presence at most once every 10 seconds and can serve the target
   on any poll once its objects are confirmed.
   On cold open or after the log floor passes the served position, the follower
-  loads the checkpoint and the contiguous records present after it and checks
-  only the newest read commit in that window. A later record can retire a
-  checkpoint file that the writer has already deleted. The newest read
-  commit becomes the target and is served as soon as its whole state is
-  present. Until then the dataset stays unready at cold open, and queries
-  keep the old state after the floor passes the served position.
+  loads the checkpoint and the contiguous records present after it. A later
+  record can retire a checkpoint file that the writer has already deleted.
+  A target chosen before the floor moved is kept. Otherwise the newest read
+  commit in that window becomes the target and is served as soon as its whole
+  state is present. Until then the dataset stays unready at cold open, and
+  queries keep the old state after the floor passes the served position.
   A dataset that commits more often than the copy's delay can trail by up to
   about twice that delay. A replica that starts while the newest version is
   still arriving stays unready until it can serve its target, and a complete
-  commit behind an incomplete target waits until that target is served or
-  given up.
+  commit behind an incomplete target waits until that target is served.
+  A target with an object that never arrives, because the writer deleted it
+  before it was copied, is never served: the replica keeps its served state,
+  warns, and reports growing lag until it restarts and selects the newest
+  commit.
 - **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
   reports the time since the writer committed the oldest read commit that is
   waiting to be served. When a commit becomes served, the gauge holds its
@@ -2378,7 +2381,8 @@ Model: `replicated-copy` checks the background follower, read-only access,
 rows or an error, and catch-up when the final head remains visible or was read.
 The `replicated-copy-retired-tail` run checks the same rule when the checkpoint
 contains a deleted file and a later record leaves a complete state. Both runs
-reach a timeout followed by serving the final commit.
+reach a target that waits for an object a replicated delete has hidden, the
+one case catch-up excludes.
 The controls test the object checks, monotonic serving, and missing reads
 (model: `replicated-copy-no-frontier`, `replicated-copy-adopt-lower`,
 `replicated-copy-missing-as-empty`, `replicated-copy-unchecked-checkpoint`).

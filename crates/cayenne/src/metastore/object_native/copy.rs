@@ -71,7 +71,6 @@ struct Commit {
 struct Target {
     commit: Commit,
     keys: HashSet<Path>,
-    chosen_ms: u64,
     first_after: Option<CommitTime>,
     last_check_ms: Option<u64>,
 }
@@ -111,12 +110,10 @@ impl Target {
         commit: &Commit,
         context: &DatasetStateReader,
         location: &ReplicatedLocation,
-        now: u64,
     ) -> CatalogResult<Self> {
         Ok(Self {
             keys: referenced_objects(context, location, &commit.state)?,
             commit: commit.clone(),
-            chosen_ms: now,
             first_after: None,
             last_check_ms: None,
         })
@@ -177,7 +174,7 @@ impl CopyDomain {
                 error => read_failure(error),
             })?;
         let replayed = opened.records.len();
-        let (tip, first) = replay(opened, reader.published_ms())?;
+        let (tip, _) = replay(opened, reader.published_ms(), 0)?;
         let context = DatasetStateReader::from_state(DatasetState::default(), store, prefix)
             .with_anchor(anchor);
         let mut present = HashSet::new();
@@ -185,7 +182,7 @@ impl CopyDomain {
         let mut ready = false;
         if dataset.is_empty() || !tip.state.tables.is_empty() {
             let now = clock_ms();
-            let mut candidate = Target::new(&tip, &context, &location, now)?;
+            let mut candidate = Target::new(&tip, &context, &location)?;
             if candidate
                 .keys
                 .iter()
@@ -201,7 +198,7 @@ impl CopyDomain {
                 target = Some(candidate);
             }
         }
-        let oldest_unserved = if ready { None } else { first };
+        let oldest_unserved = (!ready && tip.number > 0).then_some(tip.time);
         let served = if ready { tip.number } else { 0 };
         let state = if ready {
             tip.state.clone()
@@ -316,12 +313,17 @@ impl CopyDomain {
                             && new.commit >= old.commit
                             && new.floor >= old.floor
                         {
-                            let (tip, first) = replay(opened, reader.published_ms())?;
+                            let after = follower
+                                .target
+                                .as_ref()
+                                .map_or(follower.served, |target| target.commit.number);
+                            let (tip, first) = replay(opened, reader.published_ms(), after)?;
                             follower.oldest_unserved = follower.oldest_unserved.or(first);
                             follower.unread_head = None;
+                            if let Some(target) = &mut follower.target {
+                                target.first_after = target.first_after.or(first);
+                            }
                             follower.tip = tip;
-                            follower.target = None;
-                            follower.present.clear();
                             follower.reader = reader;
                         }
                     }
@@ -336,11 +338,12 @@ impl CopyDomain {
                     Err(error) => return Err(read_failure(error)),
                 }
             }
-            Ok(Poll::NotArrived)
+            Ok(Poll::NotArrived) => follower.note_unread_head(now()),
+            // A missing head is not a version to wait for.
+            Ok(Poll::Unchanged)
             | Err(object_store_occ::headlog::Error::Storage {
                 source: object_store::Error::NotFound { .. },
-            }) => follower.note_unread_head(now()),
-            Ok(Poll::Unchanged) => {}
+            }) => {}
             Err(error) => return Err(read_failure(error)),
         }
         self.confirmation.store(Arc::new(follower.reader.clone()));
@@ -363,13 +366,8 @@ impl CopyDomain {
                 && (follower.served > 0
                     || domain.is_registry()
                     || !follower.tip.state.tables.is_empty());
-            // The wait exceeds any normal copy delay, so a busy dataset is still served.
-            let give_up = follower.target.as_ref().is_some_and(|target| {
-                follower.tip.number > target.commit.number
-                    && check_at.saturating_sub(target.chosen_ms) >= WAIT_WARNING_MS
-            });
-            if newer && (follower.target.is_none() || give_up) {
-                let target = Target::new(&follower.tip, context, &self.location, check_at)?;
+            if newer && follower.target.is_none() {
+                let target = Target::new(&follower.tip, context, &self.location)?;
                 follower.present.retain(|key| target.keys.contains(key));
                 follower.target = Some(target);
             }
@@ -384,7 +382,7 @@ impl CopyDomain {
             if missing > 0 {
                 return Ok(missing);
             }
-            self.publish(domain, follower, now()).await;
+            self.publish(domain, follower, &now).await;
         }
     }
 
@@ -424,13 +422,14 @@ impl CopyDomain {
     }
 
     /// Switches queries to the target, whose objects the caller found present.
-    async fn publish(&self, domain: &Domain, follower: &mut Follower, now: u64) {
+    async fn publish(&self, domain: &Domain, follower: &mut Follower, now: impl Fn() -> u64) {
         let Some(target) = follower.target.take() else {
             return;
         };
         let committed_ms = target.commit.time.committed_ms;
         let _publish = self.publication.write().await;
         let mut inner = domain.inner.take().await;
+        let switched_at = now();
         inner.adopt_copy(target.commit.state, committed_ms);
         drop(inner);
         let was_ready = self.ready.swap(true, Ordering::Release);
@@ -445,7 +444,7 @@ impl CopyDomain {
         follower.warned_while_waiting = false;
         let mut lag = self.lag.lock();
         if was_ready && let Some(ms) = committed_ms {
-            lag.settled_ms = now.saturating_sub(ms);
+            lag.settled_ms = switched_at.saturating_sub(ms);
         }
         lag.waiting_ms = follower.waiting().map(|time| time.waiting_since_ms);
     }
@@ -541,7 +540,11 @@ fn pending_open(dataset: &str, location: &ReplicatedLocation) -> CatalogError {
     }
 }
 
-fn replay(opened: Opened, published_ms: u64) -> CatalogResult<(Commit, Option<CommitTime>)> {
+fn replay(
+    opened: Opened,
+    published_ms: u64,
+    after: u64,
+) -> CatalogResult<(Commit, Option<CommitTime>)> {
     let mut tip = Commit {
         number: opened.floor,
         time: CommitTime::new(None, published_ms),
@@ -555,10 +558,12 @@ fn replay(opened: Opened, published_ms: u64) -> CatalogResult<(Commit, Option<Co
             return Err(invalid("unconverted actions in native catalog history"));
         }
     }
-    let mut first = (tip.number > 0).then_some(tip.time);
+    let mut first = (tip.number > after).then_some(tip.time);
     for entry in opened.records {
         tip.apply(entry, published_ms)?;
-        first.get_or_insert(tip.time);
+        if tip.number > after {
+            first.get_or_insert(tip.time);
+        }
     }
     Ok((tip, first))
 }
@@ -767,6 +772,41 @@ mod tests {
         Path::from("state/datasets/orders/data")
             .join(TABLE_ID)
             .join(name)
+    }
+
+    #[tokio::test]
+    async fn settled_lag_includes_waiting_for_the_publication_lock() {
+        use std::cell::Cell;
+
+        let (store, prefix, mut writer) = new_log().await;
+        let committed = 1_767_225_600_000;
+        commit(&mut writer, committed - 1_000, vec![create_table()]).await;
+        let domain = open_domain(store, prefix).await;
+        let copy = copy(&domain);
+        assert!(copy.ready());
+        commit(&mut writer, committed, Vec::new()).await;
+
+        let now = Cell::new(committed + 1_000);
+        let guard = copy.publication.read().await;
+        drop(
+            copy.publication
+                .try_read()
+                .expect("the initial guard allows a second reader"),
+        );
+        let (followed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(copy.advance(&domain, 0, || now.get()), async {
+                // A queued writer prevents new readers from acquiring the lock.
+                while copy.publication.try_read().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                now.set(committed + 5_000);
+                drop(guard);
+            })
+        })
+        .await
+        .expect("follower queues for publication and completes after the guard is released");
+        assert_eq!(followed.expect("publish commit").revision, 1);
+        assert_eq!(copy.lag_at(now.get() + 10_000), Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -1000,7 +1040,7 @@ mod tests {
         use tracing::instrument::WithSubscriber;
 
         let (store, prefix, mut writer) = new_log().await;
-        let first = clock_ms();
+        let first = 1_767_225_600_000;
         commit(&mut writer, first - 1_000, vec![create_table()]).await;
         let domain = open_domain(Arc::clone(&store), prefix).await;
         let copy = copy(&domain);
@@ -1015,9 +1055,9 @@ mod tests {
                 if i == 0 {
                     actions.insert(0, add_data_file("missing.vortex"));
                 }
-                commit(&mut writer, first + i, actions).await;
+                commit(&mut writer, first + i * 1_000, actions).await;
             }
-            let past_due = first + WAIT_WARNING_MS + 10;
+            let past_due = first + WAIT_WARNING_MS + 9_000;
             assert_eq!(
                 copy.advance(&domain, 0, || past_due)
                     .await
@@ -1037,17 +1077,9 @@ mod tests {
                     .iter()
                     .map(|line| line.trim())
                     .collect::<Vec<_>>(),
-                [format!(
-                    "WARN {}",
-                    warning_message(
-                        TABLE_ID,
-                        "s3://copy/state",
-                        CommitTime::new(Some(first), first),
-                        past_due,
-                        1
-                    )
-                    .expect("oldest warning")
-                )]
+                [
+                    "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
+                ]
             );
 
             store
@@ -1062,7 +1094,7 @@ mod tests {
                     .revision,
                 1
             );
-            let next = retry_at + 1;
+            let next = 1_767_226_520_000;
             commit(&mut writer, next, vec![add_data_file("next.vortex")]).await;
             assert_eq!(
                 copy.advance(&domain, 1, || next + WAIT_WARNING_MS - 1)
@@ -1083,17 +1115,7 @@ mod tests {
             assert_eq!(lines.len(), 2);
             assert_eq!(
                 lines[1].trim(),
-                format!(
-                    "WARN {}",
-                    warning_message(
-                        TABLE_ID,
-                        "s3://copy/state",
-                        CommitTime::new(Some(next), next),
-                        next + WAIT_WARNING_MS,
-                        1
-                    )
-                    .expect("second warning")
-                )
+                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:15:20Z to arrive in 's3://copy/state'. Check bucket replication."
             );
         }
         .with_subscriber(log.subscriber())
@@ -1130,7 +1152,8 @@ mod tests {
                 add_files("initial", vec![data_file("missing.vortex")]),
             ],
         };
-        let first = clock_ms();
+        let newest = 1_767_225_600_000;
+        let first = newest - 60_000;
         commit(&mut writer, first, root.actions.clone()).await;
         let batch_size =
             u64::try_from(HeadLogConfig::default().batch_max_records).expect("batch size fits u64");
@@ -1141,23 +1164,14 @@ mod tests {
             .publish_checkpoint(batch_size, root.encode_to_vec().into())
             .await
             .expect("upload the checkpoint at the sealed batch boundary");
-        commit(&mut writer, first + batch_size + 1, Vec::new()).await;
+        commit(&mut writer, newest, Vec::new()).await;
         assert_eq!(writer.state().head.floor, batch_size);
 
-        let head = store
-            .head(&prefix.clone().join("head"))
-            .await
-            .expect("published head");
-        let published =
-            u64::try_from(head.last_modified.timestamp_millis()).expect("positive timestamp");
-        let published_text = head
-            .last_modified
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let domain = open_domain(store, prefix).await;
         let copy = copy(&domain);
         assert!(!copy.ready());
         let log = WarningLog::default();
-        let now = published + 16 * 60 * 1_000;
+        let now = newest + WAIT_WARNING_MS;
         async {
             for check_at in [now, now + PRESENCE_RETRY_INTERVAL_MS] {
                 assert_eq!(
@@ -1176,10 +1190,213 @@ mod tests {
                 .iter()
                 .map(|line| line.trim())
                 .collect::<Vec<_>>(),
-            [format!(
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version published at {published_text} to arrive in 's3://copy/state'. Check bucket replication."
-            )]
+            [
+                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_reopen_keeps_the_target_and_its_known_objects() {
+        use object_store_sim::{Op, fault::FaultStore};
+
+        let (store, prefix, mut writer) = new_log().await;
+        let start = clock_ms();
+        commit(&mut writer, start, vec![create_table()]).await;
+        let requests = Arc::new(FaultStore::new(Arc::clone(&store)));
+        let checkpoint_directory = prefix.clone().join("checkpoints");
+        let domain = open_domain(Arc::clone(&requests) as Arc<dyn ObjectStore>, prefix).await;
+        let copy = copy(&domain);
+        let known = data_file_key("known.vortex");
+        store
+            .put(&known, "file".into())
+            .await
+            .expect("deliver one target file");
+        commit(
+            &mut writer,
+            start + 1,
+            replace_data_files(&["known.vortex", "withheld.vortex"]),
+        )
+        .await;
+        assert_eq!(
+            copy.advance(&domain, 0, || start + 1)
+                .await
+                .expect("choose the incomplete target")
+                .revision,
+            0
+        );
+        assert!(copy.follower.lock().await.present.contains(&known));
+
+        let floor =
+            u64::try_from(HeadLogConfig::default().batch_max_records).expect("batch size fits u64");
+        commit(
+            &mut writer,
+            start + 2,
+            replace_data_files(&["checkpoint.vortex"]),
+        )
+        .await;
+        for number in 4..=floor + 1 {
+            commit(&mut writer, start + number, Vec::new()).await;
+        }
+        let root = Record {
+            committed_unix_ms: 0,
+            actions: vec![
+                create_table(),
+                add_files("initial", vec![data_file("checkpoint.vortex")]),
+            ],
+        };
+        writer
+            .publish_checkpoint(floor, root.encode_to_vec().into())
+            .await
+            .expect("upload the checkpoint at the sealed batch boundary");
+        commit(&mut writer, start + floor + 2, Vec::new()).await;
+        assert_eq!(writer.state().head.floor, floor);
+        assert!(floor > 2);
+
+        let before = requests.log().len();
+        assert_eq!(
+            copy.advance(&domain, 0, || start + floor + 2)
+                .await
+                .expect("reopen above the served commit")
+                .revision,
+            0
+        );
+        assert_eq!(copy.head().state().head.floor, floor);
+        store
+            .put(&data_file_key("withheld.vortex"), "file".into())
+            .await
+            .expect("deliver the rest of the original target");
+        assert_eq!(
+            copy.advance(&domain, 0, || start + floor + 3)
+                .await
+                .expect("serve the original target after the reopen")
+                .revision,
+            1
+        );
+        assert_eq!(copy.follower.lock().await.served, 2);
+        assert_eq!(
+            served_files(&domain).await,
+            ["known.vortex", "withheld.vortex"]
+        );
+        assert_eq!(
+            copy.follower
+                .lock()
+                .await
+                .oldest_unserved
+                .map(|time| (time.committed_ms, time.waiting_since_ms)),
+            Some((None, copy.head().published_ms()))
+        );
+        assert_eq!(
+            requests.log()[before..]
+                .iter()
+                .filter(|request| request.op == Op::Head && request.path == known)
+                .count(),
+            0,
+            "the reopen and the next round can reuse the known file"
+        );
+
+        // A changed head at the same floor must be readable even while serving below it.
+        commit(
+            &mut writer,
+            start + floor + 4,
+            replace_data_files(&["latest.vortex"]),
+        )
+        .await;
+        assert_eq!(writer.state().head.floor, floor);
+        store
+            .put(&data_file_key("checkpoint.vortex"), "file".into())
+            .await
+            .expect("complete the reopened target");
+        store
+            .put(&data_file_key("latest.vortex"), "file".into())
+            .await
+            .expect("complete the newest commit");
+        let before = requests.log().len();
+        assert_eq!(
+            copy.advance(&domain, 0, || start + floor + 5)
+                .await
+                .expect("follow the log from the reopened reader")
+                .revision,
+            3
+        );
+        assert_eq!(copy.follower.lock().await.served, floor + 3);
+        assert_eq!(served_files(&domain).await, ["latest.vortex"]);
+        assert!(
+            requests.log()[before..]
+                .iter()
+                .all(|request| !request.path.prefix_matches(&checkpoint_directory)),
+            "continue from the reopened reader without reading its checkpoint again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_reopen_uses_the_first_commit_after_the_target() {
+        let config = HeadLogConfig {
+            batch_max_records: 3,
+            ..HeadLogConfig::default()
+        };
+        let (store, prefix, mut writer) = new_log_with_config(config).await;
+        let start = 1_800_000_000_000;
+        commit(&mut writer, start, vec![create_table()]).await;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+        for elapsed in 1..=2 {
+            commit(&mut writer, start + elapsed, Vec::new()).await;
+        }
+        commit(
+            &mut writer,
+            start + 3,
+            replace_data_files(&["target.vortex"]),
+        )
+        .await;
+        writer.wait_for_sealing().await;
+        assert_eq!(
+            copy.advance(&domain, 0, || start + 3)
+                .await
+                .expect("choose commit four as the target")
+                .revision,
+            0
+        );
+        let root = Record {
+            committed_unix_ms: 0,
+            actions: vec![create_table()],
+        };
+        writer
+            .publish_checkpoint(3, root.encode_to_vec().into())
+            .await
+            .expect("checkpoint between the served commit and the target");
+        commit(
+            &mut writer,
+            start + 4,
+            replace_data_files(&["latest.vortex"]),
+        )
+        .await;
+        assert_eq!(writer.state().head.floor, 3);
+
+        store
+            .put(&data_file_key("target.vortex"), "file".into())
+            .await
+            .expect("complete the target at commit four");
+        let now = start + 5;
+        assert_eq!(
+            copy.advance(&domain, 0, || now)
+                .await
+                .expect("reopen at commit three and publish commit four")
+                .revision,
+            1
+        );
+        assert_eq!(copy.head().state().head.floor, 3);
+        assert_eq!(copy.follower.lock().await.served, 4);
+        assert_eq!(served_files(&domain).await, ["target.vortex"]);
+        assert_eq!(
+            copy.follower
+                .lock()
+                .await
+                .oldest_unserved
+                .and_then(|time| time.committed_ms),
+            Some(start + 4)
+        );
+        assert_eq!(copy.lag_at(now), Duration::from_millis(1));
     }
 
     #[tokio::test]
@@ -1334,49 +1551,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stuck_target_is_replaced_at_fifteen_minutes() {
+    async fn a_long_delivery_delay_still_allows_repeated_switches() {
+        const ROUNDS: u64 = 180;
+        const COMMIT_INTERVAL: u64 = 5;
+        const DELIVERY_DELAY: u64 = 20;
+        const ROUND_MS: u64 = 60_000;
+
+        let (store, prefix, mut writer) = new_log().await;
+        let start = 1_800_000_000_000;
+        commit(&mut writer, start, vec![create_table()]).await;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+        let mut revision = 0;
+        let mut max_trailing_rounds = 0;
+
+        for round in 1..=ROUNDS {
+            let now = start + round * ROUND_MS;
+            if round.is_multiple_of(COMMIT_INTERVAL) {
+                commit(
+                    &mut writer,
+                    now,
+                    replace_data_files(&[&format!("{round}.vortex")]),
+                )
+                .await;
+            }
+            if round > DELIVERY_DELAY && (round - DELIVERY_DELAY).is_multiple_of(COMMIT_INTERVAL) {
+                let delivered = format!("{}.vortex", round - DELIVERY_DELAY);
+                store
+                    .put(&data_file_key(&delivered), "file".into())
+                    .await
+                    .expect("replicate the delayed file");
+            }
+            revision = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect("follow the writer with a twenty-minute delivery delay")
+                .revision;
+            let served_round = (copy.follower.lock().await.served - 1) * COMMIT_INTERVAL;
+            max_trailing_rounds = max_trailing_rounds.max(round - served_round);
+        }
+
+        // The first switch is in minute 25, and then a switch happens every
+        // 20 minutes. Just before each later switch the served commit is 39 minutes old.
+        assert_eq!((revision, max_trailing_rounds), (8, 2 * DELIVERY_DELAY - 1));
+        assert_eq!(copy.follower.lock().await.served, 30);
+        assert_eq!(served_files(&domain).await, ["145.vortex"]);
+    }
+
+    #[tokio::test]
+    async fn a_long_delivery_delay_warns_once_and_keeps_the_target() {
+        use tracing::instrument::WithSubscriber;
+
         let (store, prefix, mut writer) = new_log().await;
         let start = 1_800_000_000_000;
         commit(&mut writer, start - 1_000, vec![create_table()]).await;
         let domain = open_domain(Arc::clone(&store), prefix).await;
         let copy = copy(&domain);
+        let log = WarningLog::default();
 
         commit(&mut writer, start, replace_data_files(&["missing.vortex"])).await;
-        let chosen = start + 20_000;
-        let followed = copy
-            .advance(&domain, 0, || chosen)
-            .await
-            .expect("choose the incomplete target");
-        assert_eq!(followed.revision, 0);
+        assert_eq!(
+            copy.advance(&domain, 0, || start)
+                .await
+                .expect("choose the incomplete target")
+                .revision,
+            0
+        );
         store
             .put(&data_file_key("next.vortex"), "file".into())
             .await
-            .expect("deliver replacement file");
-        commit(
-            &mut writer,
-            chosen + 1,
-            replace_data_files(&["next.vortex"]),
-        )
-        .await;
-        let due = chosen + WAIT_WARNING_MS;
-        for now in [chosen + 1, start + WAIT_WARNING_MS, due - 1] {
-            let followed = copy
-                .advance(&domain, 0, || now)
-                .await
-                .expect("keep the incomplete target");
-            assert_eq!(followed.revision, 0, "before the target's deadline");
-            assert_eq!(copy.lag_at(now), Duration::from_millis(now - start));
-            assert_eq!(served_files(&domain).await, Vec::<String>::new());
-        }
+            .expect("deliver the newer commit's file");
+        let next = start + 1;
+        commit(&mut writer, next, replace_data_files(&["next.vortex"])).await;
 
-        let followed = copy
-            .advance(&domain, 0, || due)
+        let due = start + WAIT_WARNING_MS;
+        async {
+            for now in [due - 1, due, due + PRESENCE_RETRY_INTERVAL_MS] {
+                let revision = copy
+                    .advance(&domain, 0, || now)
+                    .await
+                    .expect("keep waiting for the original target")
+                    .revision;
+                assert_eq!(revision, 0, "at {} ms", now - start);
+                let follower = copy.follower.lock().await;
+                assert_eq!(
+                    follower.target.as_ref().map(|target| target.commit.number),
+                    Some(2)
+                );
+                assert_eq!(follower.tip.number, 3);
+                assert_eq!(copy.lag_at(now), Duration::from_millis(now - start));
+                assert_eq!(log.lines().len(), usize::from(now >= due));
+            }
+        }
+        .with_subscriber(log.subscriber())
+        .await;
+        assert_eq!(
+            log.lines()
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>(),
+            [
+                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2027-01-15T08:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
+            ]
+        );
+        assert_eq!(served_files(&domain).await, Vec::<String>::new());
+
+        store
+            .put(&data_file_key("missing.vortex"), "file".into())
             .await
-            .expect("replace the stuck target");
-        assert_eq!(followed.revision, 1);
+            .expect("deliver the original target's file");
+        let delivered = start + 20 * 60_000;
+        let followed = copy
+            .advance(&domain, 0, || delivered)
+            .await
+            .expect("serve the original target and then the newer commit");
+        assert_eq!(followed.revision, 2);
+        assert_eq!(followed.oldest_unserved_ms, Some(start));
+        assert_eq!(
+            domain.inner.take().await.followed(1).oldest_unserved_ms,
+            Some(next)
+        );
         assert_eq!(copy.follower.lock().await.served, 3);
         assert_eq!(served_files(&domain).await, ["next.vortex"]);
-        assert_eq!(copy.lag_at(due), Duration::from_millis(WAIT_WARNING_MS - 1));
+        assert_eq!(
+            copy.lag_at(delivered),
+            Duration::from_millis(delivered - next)
+        );
     }
 
     #[tokio::test]
@@ -1439,6 +1739,51 @@ mod tests {
             None
         );
         assert_eq!(copy.lag_at(served_at), Duration::from_millis(1_001));
+    }
+
+    #[tokio::test]
+    async fn cold_open_lag_and_warning_use_the_newest_commit_time() {
+        use tracing::instrument::WithSubscriber;
+
+        let (store, prefix, mut writer) = new_log().await;
+        let newest = 1_767_225_600_000;
+        commit(&mut writer, newest - 20 * 60_000, vec![create_table()]).await;
+        commit(&mut writer, newest - 10 * 60_000, Vec::new()).await;
+        commit(&mut writer, newest, vec![add_data_file("missing.vortex")]).await;
+        let domain = open_domain(store, prefix).await;
+        let copy = copy(&domain);
+        assert!(!copy.ready());
+        let opened_at = newest + 1_000;
+        let initial_lag = copy.lag_at(opened_at);
+        let due = newest + 15 * 60_000;
+        let log = WarningLog::default();
+        let mut warning_counts = Vec::new();
+        async {
+            for now in [opened_at, due - 1, due] {
+                let followed = copy
+                    .advance(&domain, 0, || now)
+                    .await
+                    .expect("wait for file");
+                assert_eq!(followed.revision, 0);
+                warning_counts.push(log.lines().len());
+            }
+        }
+        .with_subscriber(log.subscriber())
+        .await;
+
+        assert_eq!(
+            (initial_lag, warning_counts.as_slice()),
+            (Duration::from_secs(1), [0, 0, 1].as_slice())
+        );
+        assert_eq!(
+            log.lines()
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>(),
+            [
+                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
+            ]
+        );
     }
 
     #[tokio::test]

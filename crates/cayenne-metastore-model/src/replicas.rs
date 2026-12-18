@@ -39,7 +39,8 @@ pub(crate) const COPY_COLD: &str = "an open state has all referenced objects";
 pub(crate) const COPY_MONOTONE: &str = "the served position never decreases";
 pub(crate) const COPY_ROWS: &str = "a copy query returns all its rows or an error";
 pub(crate) const COPY_FULL_STATE: &str = "an adopted state has all referenced objects";
-pub(crate) const COPY_CATCH_UP: &str = "the reader eventually serves the last source commit";
+pub(crate) const COPY_CATCH_UP: &str =
+    "the reader eventually serves the last source commit unless its target can no longer arrive";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Protocol {
@@ -125,7 +126,6 @@ struct CopyReader {
     target: Option<u8>,
     checkpoint_missing: bool,
     frontier_missing: bool,
-    gave_up_target: bool,
     rejected_lower: bool,
     waiting_head: Option<u8>,
     retried_log: bool,
@@ -162,7 +162,6 @@ pub(crate) enum Action {
     CopyDelete(usize),
     PollCopy,
     AdoptCopy,
-    GiveUpCopyTarget,
     StartCopy,
 }
 /// The replica reader's box: its held and confirmed heads and its query, red
@@ -300,12 +299,7 @@ impl Protocol {
             a.push(Action::CopyHead(v));
             a.push(Action::CopyMetadata(v));
         }
-        a.extend([
-            Action::PollCopy,
-            Action::AdoptCopy,
-            Action::GiveUpCopyTarget,
-            Action::StartCopy,
-        ]);
+        a.extend([Action::PollCopy, Action::AdoptCopy, Action::StartCopy]);
     }
 
     fn poll_copy(&self, s: &State, n: &mut State) -> Option<()> {
@@ -318,9 +312,6 @@ impl Protocol {
             n.copy_reader.rejected_lower = true;
             return Some(());
         }
-        if n.copy_reader.target.is_some_and(|target| target < floor) {
-            n.copy_reader.target = None;
-        }
         let first = s
             .copy_reader
             .read
@@ -328,7 +319,8 @@ impl Protocol {
         let missing = (first..=head).find(|&v| s.copy_reader.metadata & bit(usize::from(v)) == 0);
         if let Some(missing) = missing {
             n.copy_reader.waiting_head = Some(head);
-            if missing > first {
+            // An open can use the readable prefix without waiting on the rest of the log.
+            if s.copy_reader.served.is_none_or(|served| served < floor) && missing > first {
                 n.copy_reader.read = Some(missing - 1);
             }
         } else {
@@ -359,6 +351,14 @@ impl Protocol {
         // Following may carry forward a confirmed file hidden by a replicated delete.
         let carried = s.copy_reader.served.map_or(0, |v| s.live[usize::from(v)]);
         missing & !(carried & s.copy_reader.deletes)
+    }
+
+    /// The target is never given up, so one that waits for an object hidden by a
+    /// replicated delete stays the target.
+    fn copy_target_hidden(&self, s: &State) -> bool {
+        s.copy_reader
+            .target
+            .is_some_and(|target| self.copy_missing(s, target) & s.copy_reader.deletes != 0)
     }
 
     fn adopt_copy(&self, s: &State, n: &mut State) -> Option<()> {
@@ -397,18 +397,6 @@ impl Protocol {
         Some(())
     }
 
-    fn give_up_copy_target(&self, s: &State, n: &mut State) -> Option<()> {
-        let target = s.copy_reader.target?;
-        let read = s.copy_reader.read?;
-        // Abstract expiry: the 15-minute delay is independent of retention ticks.
-        if read <= target || self.copy_missing(s, target) == 0 {
-            return None;
-        }
-        n.copy_reader.target = Some(read);
-        n.copy_reader.gave_up_target = true;
-        Some(())
-    }
-
     fn copy_properties(&self) -> Vec<Property<Self>> {
         let mut properties = vec![
             Property::always(COPY_ADOPTION, |_, s: &State| {
@@ -432,12 +420,6 @@ impl Protocol {
             Property::sometimes("a lower replicated head is ignored", |_, s: &State| {
                 s.copy_reader.rejected_lower
             }),
-            Property::sometimes(
-                "the reader gives up a target and serves the last source commit",
-                |_, s: &State| {
-                    s.copy_reader.gave_up_target && s.copy_reader.served == Some(COPY_LAST)
-                },
-            ),
             Property::sometimes(
                 "a query returns rows while the copy trails the source",
                 |_, s: &State| s.lagging && s.result == Some(true),
@@ -479,11 +461,16 @@ impl Protocol {
                 COPY_CATCH_UP,
                 |m: &Self, s: &State| {
                     s.copy_reader.served == Some(COPY_LAST)
+                        || m.copy_target_hidden(s)
                         || (!m.has("every-final-head")
                             && s.arrived == COPY_ALL_VERSIONS
                             && s.replica_head < COPY_LAST
                             && s.copy_reader.read != Some(COPY_LAST))
                 },
+            ));
+            properties.push(Property::sometimes(
+                "the reader waits for a target whose object a replicated delete has hidden",
+                |m: &Self, s: &State| m.copy_target_hidden(s),
             ));
             properties.push(Property::sometimes(
                 "the reader serves the last source commit",
@@ -650,7 +637,6 @@ impl Model for Protocol {
             }
             Action::PollCopy => self.poll_copy(s, &mut n)?,
             Action::AdoptCopy => self.adopt_copy(s, &mut n)?,
-            Action::GiveUpCopyTarget => self.give_up_copy_target(s, &mut n)?,
             Action::StartCopy => {
                 let served = s.copy_reader.served?;
                 if s.query.is_some() {
@@ -788,11 +774,7 @@ impl Model for Protocol {
         if self.replicated_copy()
             && matches!(
                 a,
-                Action::PollCopy
-                    | Action::AdoptCopy
-                    | Action::GiveUpCopyTarget
-                    | Action::StartCopy
-                    | Action::Get(_)
+                Action::PollCopy | Action::AdoptCopy | Action::StartCopy | Action::Get(_)
             )
         {
             n.copy_reader.wrote |= (n.source, n.replica, n.version, n.replica_head)
@@ -821,7 +803,6 @@ impl Model for Protocol {
                 "the replica reader polls the copy head and listed log objects".into()
             }
             Action::AdoptCopy => "the replica reader adopts its target from the copy log".into(),
-            Action::GiveUpCopyTarget => "the replica reader gives up its timed-out target".into(),
             Action::StartCopy => "a query pins the served state on the copy".into(),
             Action::Adopt => "the replica reader adopts the replicated head".into(),
             Action::Confirm => {
@@ -960,10 +941,9 @@ impl Model for Protocol {
                 }
                 Action::Confirm => Event::on(reader, label).to(source).tone(Tone::Staged),
                 Action::Respond => Event::on(source, label).to(reader),
-                Action::PollCopy
-                | Action::AdoptCopy
-                | Action::GiveUpCopyTarget
-                | Action::StartCopy => Event::on(reader, label).to(replica).tone(Tone::Actor),
+                Action::PollCopy | Action::AdoptCopy | Action::StartCopy => {
+                    Event::on(reader, label).to(replica).tone(Tone::Actor)
+                }
                 Action::Start => Event::on(reader, label).tone(Tone::Actor),
                 Action::Get(o) => {
                     let (text, tone) = crate::explorer::fetch_event(
