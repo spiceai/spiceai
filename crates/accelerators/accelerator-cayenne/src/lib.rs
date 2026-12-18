@@ -1043,7 +1043,7 @@ pub fn register_cayenne_telemetry() {
     let _ = meter
         .u64_observable_gauge("dataset_acceleration_replica_lag_ms")
         .with_description(
-            "Elapsed time since the oldest waiting commit, or the most recent commit-to-serve delay when caught up, for each replica dataset.",
+            "Time from the writer's commit of a dataset version until this replica serves it; grows while a version waits.",
         )
         .with_unit("ms")
         .with_callback(|obs| {
