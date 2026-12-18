@@ -1012,9 +1012,7 @@ fn publish_request(dataset: &str, change: Change, signal: Option<OtlpSignal>) ->
         },
         dataset: dataset.to_string(),
         change: Some(change),
-        signal: signal
-            .map(|signal| signal.name().to_string())
-            .unwrap_or_default(),
+        signal: signal.map_or_default(|signal| signal.name().to_string()),
     }
 }
 
