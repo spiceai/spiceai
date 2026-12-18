@@ -8622,3 +8622,190 @@ async fn an_inline_flush_races_a_held_rows_commit() {
     store.expect_rows(&expected, "after the flush").await;
     store.expect_rows_after_restart(&expected).await;
 }
+
+/// The builder of the table that replaces `fixture`'s, as the runtime opens
+/// one while the replaced table stays registered: over the replaced table's
+/// pins and the catalog the two share.
+fn replacement_of(fixture: &Fixture, ctx: &SessionContext) -> CayenneTableProviderBuilder {
+    CayenneTableProviderBuilder::new(Arc::clone(fixture.provider.catalog()), ctx.runtime_env())
+        .with_object_store(Fixture::store_config(&fixture.bucket, &fixture.data_url))
+        .with_partition_key(fixture.key.clone())
+        .with_snapshot_dir_pins(fixture.provider.snapshot_dir_pins())
+}
+
+/// Whether `answer` refuses a batch as sent to a table that was replaced.
+fn refused_as_replaced(answer: &Result<StagedCommit>, table: &str) -> bool {
+    matches!(answer, Err(crate::provider::Error::WriteConflict { table: named }) if named == table)
+}
+
+/// A batch sent to a table after another table replaced it is refused as a
+/// write conflict before it changes anything, whether it carries its rows or
+/// names data files, so its sender sends it to the replacement, where it
+/// commits once. Committed through the replaced table instead, its rows would
+/// be in the catalog and not in what the replacement reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_sent_to_a_replaced_table_is_refused_and_commits_through_its_replacement() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_replaced",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let replaced = &fixture.provider;
+    let name = fixture.name;
+    let a1 = rows_batch(replaced, &[10, 11], "a", 1, Some(STAGED_AT))
+        .await
+        .encode();
+    assert_eq!(
+        commit_encoded(replaced, &a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    // Staged through the table before it is replaced, and sent after.
+    let rows = rows_batch(replaced, &[20, 21], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+    let files = stage_as(replaced, &[30, 31, 32], "b", 1).await.encode();
+
+    let replacement = replacement_of(&fixture, &ctx)
+        .open(name)
+        .await
+        .expect("open the replacement over the replaced table's pins");
+    assert!(
+        replaced.is_handed_over(),
+        "precondition: the replacement took the table over"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &replacement, name).await,
+        rows_of([10, 11]),
+        "precondition: the replacement reads what committed before it opened"
+    );
+
+    for (form, batch) in [("its rows", &rows), ("data files", &files)] {
+        let answer = commit_encoded(replaced, batch).await;
+        assert!(
+            refused_as_replaced(&answer, name),
+            "a batch carrying {form} sent to the replaced table is refused as a write conflict, got: {answer:?}"
+        );
+    }
+    assert_eq!(
+        slice_positions(&replacement).await,
+        vec![slice_position("a", 1)],
+        "the refused batches advanced no slice"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &replacement, name).await,
+        rows_of([10, 11]),
+        "the refused batches added no row"
+    );
+
+    assert_eq!(
+        commit_encoded(&replacement, &rows)
+            .await
+            .expect("commit the rows through the replacement"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        commit_encoded(&replacement, &files)
+            .await
+            .expect("commit the files through the replacement"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    let all = rows_of([10, 11, 20, 21, 30, 31, 32]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &replacement, name).await,
+        all,
+        "the replacement reads each batch once"
+    );
+    replacement.quiesce().await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.reopen(&ctx).await, name).await,
+        all,
+        "each batch reads back once after a restart"
+    );
+}
+
+/// A batch whose commit is still running through a table when its replacement
+/// opens is in what the replacement reads: the open waits for the commit, and
+/// a batch sent to the replaced table meanwhile is refused. Opened without
+/// waiting, the replacement would read the table as it was before the batch,
+/// whose rows it would not serve until the table was next opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_opens_once_a_batch_still_committing_has_committed() {
+    let store = StalledStore::new("staged_replaced_committing", VortexConfig::default()).await;
+    let replaced = store.provider();
+    let name = store.fixture.name;
+    let a1 = rows_batch(replaced, &[1, 2], "a", 1, Some(STAGED_AT))
+        .await
+        .encode();
+    assert_eq!(
+        commit_encoded(replaced, &a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let a2 = rows_batch(replaced, &[10, 11, 12], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+    let a3 = rows_batch(replaced, &[20], "a", 3, Some(STAGED_AT))
+        .await
+        .encode();
+
+    let held = store.commit_held_at(HeldAt::HeadWrite, &a2).await;
+    let waits_for_writes = replaced.snapshot_dir_pins().hand_over.on_wait_for_writes();
+    let mut opening = tokio::spawn({
+        let builder = replacement_of(&store.fixture, &store.ctx);
+        async move { builder.open(name).await }
+    });
+    let open_waits = soon("the open waits for the commit, or ends", async {
+        tokio::select! {
+            reported = waits_for_writes => reported.is_ok(),
+            _ = &mut opening => false,
+        }
+    })
+    .await;
+    assert!(
+        open_waits,
+        "the replacement's open waits for the batch still committing through the table it replaces"
+    );
+    let late = commit_encoded(replaced, &a3).await;
+    assert!(
+        refused_as_replaced(&late, name),
+        "a batch sent to the replaced table while its replacement opens is refused as a write conflict, got: {late:?}"
+    );
+    assert!(
+        !opening.is_finished(),
+        "the open still waits while the store holds the commit"
+    );
+
+    assert_eq!(
+        store.release(held).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    let replacement = soon("the open ends once the batch has committed", opening)
+        .await
+        .expect("the open's task")
+        .expect("open the replacement over the replaced table's pins");
+    assert_eq!(
+        collect_id_value_pairs(&store.ctx, &replacement, name).await,
+        rows_of([1, 2, 10, 11, 12]),
+        "the replacement reads the batch that committed while it opened"
+    );
+    assert_eq!(
+        commit_encoded(&replacement, &a3)
+            .await
+            .expect("commit a3 through the replacement"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    let all = rows_of([1, 2, 10, 11, 12, 20]);
+    assert_eq!(
+        collect_id_value_pairs(&store.ctx, &replacement, name).await,
+        all,
+        "the replacement reads each batch once"
+    );
+    replacement.quiesce().await;
+    assert_eq!(
+        collect_id_value_pairs(&store.ctx, &store.fixture.reopen(&store.ctx).await, name).await,
+        all,
+        "each batch reads back once after a restart"
+    );
+}

@@ -72,8 +72,10 @@ pub enum PublishOutcome {
     /// batch `position`, short of the batch before it; sent again once its
     /// predecessors have committed, it commits.
     OutOfOrder { position: u64, reason: String },
-    /// This instance does not write the dataset, so it committed nothing:
-    /// the batch is for the instance that does.
+    /// This instance does not write the dataset, or the table the batch
+    /// reached has handed the dataset over to the one replacing it, so it
+    /// committed nothing: the batch is for the instance, and the table, that
+    /// does. Sent again as it is, it commits there.
     NotPublisher,
     /// The batch was not committed, for `reason`: the dataset changed after
     /// the batch was staged (its schema, or the files the batch was staged

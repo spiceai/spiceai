@@ -2571,6 +2571,19 @@ impl Runtime {
         let (ds, assigned) = self.resolve_executor_partition_scoping(ds).await;
         let initial_partition_filters = assigned.map(combine_partition_exprs);
 
+        // A change of writer replaces a table that may still write: this
+        // instance may hold the dataset's writer lease again by now, having
+        // lost it only for as long as its location could not be reached. The
+        // engine hands the table over to its replacement, so a write still
+        // running through the registered table ends before the replacement
+        // reads the stored state, and the registered table refuses the writes
+        // sent to it afterwards. Held until the replacement is created.
+        let hand_over = if cause == ReloadCause::WriterChanged {
+            self.hand_over_registered_acceleration(&ds).await
+        } else {
+            None
+        };
+
         // create new accelerated table for updated data connector
         let accelerated_table = self
             .df
@@ -2586,6 +2599,7 @@ impl Runtime {
             .context(UnableToCreateAcceleratedTableSnafu {
                 dataset: ds.name.clone(),
             })?;
+        drop(hand_over);
 
         let refresher = accelerated_table.table().refresher();
 
@@ -2642,6 +2656,33 @@ impl Runtime {
 
         // A configuration reload has waited for its initial load above.
         Ok(cause == ReloadCause::Configuration || refresher.initial_load_completed())
+    }
+
+    /// Ask the engine that accelerates `ds` to make the table it creates next
+    /// for `ds` take over from the one registered for it
+    /// ([`data_accelerator_api::DataAccelerator::hand_over_to_next_table`]).
+    /// `None` when no accelerated table is registered for `ds`, which leaves
+    /// nothing to take over from.
+    async fn hand_over_registered_acceleration(
+        &self,
+        ds: &Dataset,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        let acceleration = ds.acceleration.as_ref()?;
+        let engine = self
+            .df
+            .accelerator_engine_registry()
+            .get_accelerator_engine(acceleration.engine)
+            .await?;
+        let registered = self
+            .df
+            .get_accelerated_table_provider(&ds.name.to_string())
+            .await
+            .ok()?;
+        let accelerated = spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            registered.as_ref(),
+            spice_table::LayerWalk::Read,
+        )?;
+        Some(engine.hand_over_to_next_table(ds, &accelerated.get_accelerator()))
     }
 
     /// Whether the acceleration registered for `dataset` has completed its
@@ -8097,6 +8138,63 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             }
             assert_eq!(reopening.setups.load(Ordering::SeqCst), setups);
             assert!(runtime.df.table_instance_is_current(&reopened).await);
+
+            runtime.status.mark_shutdown();
+        }
+
+        /// The table registered before a change of writer may still write: an
+        /// instance that lost its lease only while its location could not be
+        /// reached holds it again, and writes on. The reload therefore hands
+        /// that table over to its replacement, so it admits no write once the
+        /// replacement has read the stored state; a write committed through
+        /// it after that would be stored, and missing from what the
+        /// replacement serves.
+        #[tokio::test]
+        async fn a_change_of_writer_hands_the_registered_table_over_to_its_replacement() {
+            let (runtime, _reopening) = serving_orders().await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let served = runtime.df.capture_table_instance(&orders()).await;
+            let registered = {
+                let provider = runtime
+                    .df
+                    .get_accelerated_table_provider("orders")
+                    .await
+                    .expect("orders is accelerated");
+                spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+                    provider.as_ref(),
+                    spice_table::LayerWalk::Read,
+                )
+                .expect("orders is served by an accelerated table")
+                .get_accelerator()
+            };
+            let replaced = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+                registered.as_ref(),
+                spice_table::LayerWalk::Write,
+            )
+            .expect("orders is accelerated by a Cayenne table");
+            assert!(
+                !replaced.is_handed_over(),
+                "premise: the registered table admits writes before the reload"
+            );
+
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let reopened =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.df.table_instance_is_current(&served).await
+                })
+                .await;
+            assert!(reopened, "the dataset must reopen for the change of writer");
+            assert!(
+                replaced.is_handed_over(),
+                "the table the reload replaced must have handed the dataset over to its replacement"
+            );
+            expect_orders(&runtime).await;
 
             runtime.status.mark_shutdown();
         }

@@ -990,6 +990,10 @@ struct QueuedBatch {
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
     inline: Option<Result<CheckedRows>>,
+    /// The batch's admission as a write of the table
+    /// ([`CayenneTableProvider::admit_write`]), which the round that commits
+    /// it takes and holds until it has answered every batch.
+    admitted: Option<super::hand_over::WritePermit>,
     reply: Reply,
 }
 
@@ -2013,6 +2017,12 @@ impl CayenneTableProvider {
         // Until the batch is checked, a stager's hold ends whenever this
         // returns or is cancelled, leaving the files to the orphan sweep.
         self.ensure_stages_files()?;
+        // Admitted before the batch is checked or queued, and held until its
+        // round has answered it: a table opened over this one's pins waits
+        // for that round, so the batch is in the state it loads, and a batch
+        // sent here once it took the table over is refused before anything
+        // changed, for its sender to send to the replacement.
+        let admitted = self.admit_write()?;
         let number = self.staged_batch_number(&id, rows)?;
         // Staged by this table, under the key it declares, and still held by
         // its stager: the files are the ones this process wrote for it. Bound
@@ -2063,6 +2073,7 @@ impl CayenneTableProvider {
             sizes,
             written_not_before_ms,
             inline,
+            admitted: Some(admitted),
             reply,
         };
         // The commit runs to its end in a task of its own, holding the write
@@ -2132,6 +2143,24 @@ impl CayenneTableProvider {
         })?
     }
 
+    /// [`Self::commit_admitted_round`], holding the admission of each batch
+    /// of `round` until every batch is answered, so a table opened over this
+    /// one's pins reads the table only after the round's commit and its
+    /// publish. The round runs within those admissions, so a write it starts
+    /// on this table is part of them even once such a table closed this one
+    /// to new writes.
+    async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
+        let admitted: Vec<super::hand_over::WritePermit> = round
+            .iter_mut()
+            .filter_map(|queued| queued.admitted.take())
+            .collect();
+        if let Some(permit) = admitted.first() {
+            permit.within(self.commit_admitted_round(round)).await;
+        } else {
+            self.commit_admitted_round(round).await;
+        }
+    }
+
     /// Commit `round`, batches queued for the write lock this task holds, in
     /// one record, and answer each batch: its checks run one batch at a time,
     /// in slice and number order, against the positions the log has committed
@@ -2142,7 +2171,7 @@ impl CayenneTableProvider {
     /// refused for naming its files) becomes the record's error when the
     /// record does not commit; a second copy of a batch is answered as already
     /// committed only when its first copy committed.
-    async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
+    async fn commit_admitted_round(&self, mut round: Vec<QueuedBatch>) {
         let round_started = Instant::now();
         let batches = round.len();
         round.sort_by(|a, b| (a.id.slice.as_str(), a.number).cmp(&(b.id.slice.as_str(), b.number)));
