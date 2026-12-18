@@ -72,7 +72,7 @@ pub use sbbf::SplitBlockBloomFilter;
 /// of them, so the group's cache misses overlap instead of running one after
 /// another. It only hints: it never faults, changes no memory, and is a no-op
 /// on targets without a prefetch instruction.
-#[inline(always)]
+#[inline]
 pub fn prefetch_read<T>(value: &T) {
     let pointer: *const T = value;
     #[cfg(target_arch = "aarch64")]

@@ -337,7 +337,11 @@ pub(crate) trait RunBucket<K>: Copy + Default + std::fmt::Debug {
 const OFFSET_ABSENT: u32 = u32::MAX;
 
 #[inline]
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the run checked the range")]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the run checked the range"
+)]
 fn encode_offset(seq: i64, base: i64) -> u32 {
     if seq == SEQUENCE_ABSENT {
         OFFSET_ABSENT
@@ -396,7 +400,6 @@ macro_rules! wide_bucket {
                 self.last_hi
             }
             #[inline]
-            #[expect(clippy::cast_possible_truncation, reason = "keeps the high half")]
             fn push(&mut self, key: $key, entry: TombstoneEntry, mixed: u64, _base: i64) {
                 let slot = usize::from(self.len);
                 self.keys[slot] = key;
@@ -453,11 +456,13 @@ macro_rules! compact_bucket {
                 self.last_hi
             }
             #[inline]
-            #[expect(clippy::cast_possible_truncation, reason = "keeps the high half")]
             fn push(&mut self, key: $key, entry: TombstoneEntry, mixed: u64, base: i64) {
                 let slot = usize::from(self.len);
                 self.keys[slot] = key;
-                self.offsets[slot] = [encode_offset(entry.delete_seq, base), encode_offset(entry.insert_seq, base)];
+                self.offsets[slot] = [
+                    encode_offset(entry.delete_seq, base),
+                    encode_offset(entry.insert_seq, base),
+                ];
                 self.len += 1;
                 self.last_hi = (mixed >> 32) as u32;
             }
@@ -525,7 +530,10 @@ fn mixed_of(hash: u64) -> u64 {
 /// The home bucket of `mixed` among `homes`: a multiply-shift range reduction,
 /// monotone in `mixed`.
 #[inline]
-#[expect(clippy::cast_possible_truncation, reason = "the result is below `homes`")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the result is below `homes`"
+)]
 fn home_of(mixed: u64, homes: usize) -> usize {
     ((u128::from(mixed) * homes as u128) >> 64) as usize
 }
@@ -597,7 +605,11 @@ impl<B> Table<B> {
     }
 
     /// Lay out `sorted` (ascending `(mixed, key)`, unique keys), `len` of them.
-    fn build<K: RunKey>(sorted: impl Iterator<Item = (u64, K, TombstoneEntry)>, len: usize, base: i64) -> Self
+    fn build<K: RunKey>(
+        sorted: impl Iterator<Item = (u64, K, TombstoneEntry)>,
+        len: usize,
+        base: i64,
+    ) -> Self
     where
         B: RunBucket<K>,
     {
@@ -609,7 +621,10 @@ impl<B> Table<B> {
         for (mixed, key, entry) in sorted {
             #[cfg(debug_assertions)]
             {
-                debug_assert!(last.is_none_or(|last| last < (mixed, key)), "keys out of order");
+                debug_assert!(
+                    last.is_none_or(|last| last < (mixed, key)),
+                    "keys out of order"
+                );
                 last = Some((mixed, key));
             }
             let mut b = home_of(mixed, homes).max(frontier);
@@ -635,7 +650,6 @@ impl<B> Table<B> {
         B: RunBucket<K>,
     {
         let mixed = mixed_of(hash);
-        #[expect(clippy::cast_possible_truncation, reason = "keeps the high half")]
         let hi = (mixed >> 32) as u32;
         let mut b = home_of(mixed, self.homes);
         loop {
@@ -671,9 +685,9 @@ impl<B> Table<B> {
         B: RunBucket<K>,
     {
         let base = self.base;
-        self.buckets
-            .iter()
-            .flat_map(move |bucket| (0..bucket.len()).map(move |slot| (bucket.key(slot), bucket.entry(slot, base))))
+        self.buckets.iter().flat_map(move |bucket| {
+            (0..bucket.len()).map(move |slot| (bucket.key(slot), bucket.entry(slot, base)))
+        })
     }
 }
 
@@ -711,7 +725,11 @@ struct RunMap<K: RunKey> {
 }
 
 impl<K: RunKey> RunMap<K> {
-    fn build(sorted: impl Iterator<Item = (u64, K, TombstoneEntry)>, len: usize, range: Option<SeqRange>) -> Self {
+    fn build(
+        sorted: impl Iterator<Item = (u64, K, TombstoneEntry)>,
+        len: usize,
+        range: Option<SeqRange>,
+    ) -> Self {
         let wide = !SeqRange::fits_offsets(range);
         #[cfg(test)]
         count_run(wide);
@@ -732,7 +750,7 @@ impl<K: RunKey> RunMap<K> {
             range = SeqRange::add(range, &entry);
             (mixed_of(key.run_hash()), key, entry)
         }));
-        sorted.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        sorted.sort_unstable_by_key(|a| (a.0, a.1));
         let len = sorted.len();
         Self::build(sorted.into_iter(), len, range)
     }
@@ -752,21 +770,25 @@ impl<K: RunKey> RunMap<K> {
     /// max of both (as `merged_entry`): one sequential merge of the two. A
     /// merged entry's sequences come from the inputs, so its range is theirs.
     fn fold(older: &Self, newer: &Self) -> Self {
-        let mut a = older.sorted_iter().peekable();
-        let mut n = newer.sorted_iter().peekable();
+        let mut olds = older.sorted_iter().peekable();
+        let mut news = newer.sorted_iter().peekable();
         let merged = std::iter::from_fn(move || {
-            let order = match (a.peek(), n.peek()) {
+            let side = match (olds.peek(), news.peek()) {
                 (None, None) => return None,
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (Some(x), Some(y)) => (x.0, x.1).cmp(&(y.0, y.1)),
             };
-            match order {
-                std::cmp::Ordering::Less => a.next(),
-                std::cmp::Ordering::Greater => n
-                    .next()
-                    .map(|(mixed, key, entry)| (mixed, key, merged_entry(None, entry.delete_seq, entry.insert_seq).entry)),
-                std::cmp::Ordering::Equal => match (a.next(), n.next()) {
+            match side {
+                std::cmp::Ordering::Less => olds.next(),
+                std::cmp::Ordering::Greater => news.next().map(|(mixed, key, entry)| {
+                    (
+                        mixed,
+                        key,
+                        merged_entry(None, entry.delete_seq, entry.insert_seq).entry,
+                    )
+                }),
+                std::cmp::Ordering::Equal => match (olds.next(), news.next()) {
                     (Some((mixed, key, current)), Some((_, _, entry))) => Some((
                         mixed,
                         key,
@@ -1224,9 +1246,13 @@ where
             // rejects can only hold the key as insert-only, and a run without
             // insert-only entries can't hold it at all.
             let bloom_hash = bloom_hash_of(&key);
-            let fused = Self::fuse_runs(active.get(&key).copied(), &runs, &key, key.run_hash(), |run| {
-                run.has_insert_only_entries || run.bloom.might_contain(bloom_hash)
-            });
+            let fused = Self::fuse_runs(
+                active.get(&key).copied(),
+                &runs,
+                &key,
+                key.run_hash(),
+                |run| run.has_insert_only_entries || run.bloom.might_contain(bloom_hash),
+            );
             let outcome = merged_entry(fused, delete_seq, insert_seq);
             if outcome.new_key {
                 entry_count += 1;
@@ -2051,7 +2077,10 @@ impl DeletionIndex {
                 let base = g * PREFETCH_GROUP;
                 for (j, &hash) in group.iter().enumerate() {
                     if self.core.bloom.might_contain(hash) {
-                        #[expect(clippy::cast_possible_truncation, reason = "a chunk holds BATCH_SWEEP_CHUNK keys")]
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "a chunk holds BATCH_SWEEP_CHUNK keys"
+                        )]
                         candidates.push(((base + j) as u32, hash));
                     }
                 }
@@ -2503,7 +2532,10 @@ impl KeyDeletionIndex {
                 let base = g * PREFETCH_GROUP;
                 for (j, &key_hash) in group.iter().enumerate() {
                     if self.core.bloom.might_contain(bloom_half(key_hash)) {
-                        #[expect(clippy::cast_possible_truncation, reason = "a chunk holds BATCH_SWEEP_CHUNK keys")]
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "a chunk holds BATCH_SWEEP_CHUNK keys"
+                        )]
                         candidates.push((base + j) as u32);
                     }
                 }
@@ -3373,15 +3405,22 @@ mod tests {
                     *m.entry(v).or_insert(0) += 1;
                     m
                 });
-            let want_listed = naive.values().fold(std::collections::BTreeMap::new(), |mut m, v| {
-                *m.entry(*v).or_insert(0) += 1;
-                m
-            });
-            assert_eq!(listed, want_listed, "seed {seed:#x} step {step}: iter_entries");
+            let want_listed = naive
+                .values()
+                .fold(std::collections::BTreeMap::new(), |mut m, v| {
+                    *m.entry(*v).or_insert(0) += 1;
+                    m
+                });
+            assert_eq!(
+                listed, want_listed,
+                "seed {seed:#x} step {step}: iter_entries"
+            );
         }
         let after = runs_built();
         let built = [after[0] - before[0], after[1] - before[1]];
-        eprintln!("seed {seed:#x}: runs built [compact, wide] = {built:?}, multi-run states {multi_run_states}");
+        eprintln!(
+            "seed {seed:#x}: runs built [compact, wide] = {built:?}, multi-run states {multi_run_states}"
+        );
         assert!(
             built[0] >= 10 && built[1] >= 10 && multi_run_states >= 50,
             "seed {seed:#x}: both run layouts and several runs must be exercised: built {built:?}, multi-run states {multi_run_states}"
@@ -3433,8 +3472,8 @@ mod tests {
         for step in 0..300 {
             match rng() % 10 {
                 0 => {
-                    let cutoff = i64::try_from(rng() % (u64::try_from(seq).unwrap_or(0) + 1))
-                        .unwrap_or(0);
+                    let cutoff =
+                        i64::try_from(rng() % (u64::try_from(seq).unwrap_or(0) + 1)).unwrap_or(0);
                     idx = idx.prune_deletes_at_or_below(cutoff, |pk| hash_key_i64(*pk));
                     for (d, i) in naive.values_mut() {
                         if *d != SEQUENCE_ABSENT && *d <= cutoff {
@@ -3504,8 +3543,14 @@ mod tests {
                 insert_only_run_states += 1;
             }
         }
-        assert!(multi_run_states > 150, "only {multi_run_states} multi-run states");
-        assert!(insert_only_run_states > 20, "only {insert_only_run_states} states with an insert-only run");
+        assert!(
+            multi_run_states > 150,
+            "only {multi_run_states} multi-run states"
+        );
+        assert!(
+            insert_only_run_states > 20,
+            "only {insert_only_run_states} states with an insert-only run"
+        );
     }
 
     /// A main-scan probe must read a run holding an insert-only entry even when that
