@@ -167,8 +167,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started, except while loading lookup index runs | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
-| G | Head-read deadline: how long a query waits for its confirming GET and, at S = 0, its lookup index | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started, except while a lookup index load is in progress | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET and, at S = 0, an in-progress lookup index load | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -556,11 +556,11 @@ same way; see
 
 - **A replica confirms the head when a query needs it.** Every query serves at
   least each commit acknowledged S (the view lag) before it started, except
-  while loading lookup index runs. A replica serves the new version once its runs
-  have loaded. Until then it serves the previous version even past S, and
-  `dataset_acceleration_replica_lag_ms` reports the gap. A missing or invalid
-  run leaves its files readable in full. S = 0 waits for the new version and
-  its lookup index under the head-read deadline. A query reuses
+  while a lookup index load is in progress. During the load a bounded replica
+  serves the previous version even past S, and
+  `dataset_acceleration_replica_lag_ms` reports the gap. A run that cannot load
+  leaves its files readable in full at the new version. S = 0 waits for the
+  new version and any in-progress load under the head-read deadline. A query reuses
   a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only

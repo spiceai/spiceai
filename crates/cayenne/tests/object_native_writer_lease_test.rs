@@ -2306,7 +2306,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
     assert!(a.writes_dataset());
     assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
-    if matches!(check, ReplicaIndexCheck::Loading) {
+    if check.starts_with_saved_run() {
         a.insert(1, 100).await.expect("write the initial file");
         wait_for_runs(&a, &objects, &table_id, "persist initial run", |r, _| {
             r.len() == 1
@@ -2379,11 +2379,25 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         return;
     }
 
+    let missing_at_open = if matches!(check, ReplicaIndexCheck::ConcurrentBuild) {
+        registered_runs(&a, &table_id).await.into_iter().next()
+    } else {
+        None
+    };
     match check {
-        ReplicaIndexCheck::Loading => a
-            .insert(101, 200)
-            .await
-            .expect("A appends to the initial file"),
+        ReplicaIndexCheck::Loading | ReplicaIndexCheck::ConcurrentBuild => {
+            a.insert(101, 200)
+                .await
+                .expect("A appends to the initial file");
+        }
+        ReplicaIndexCheck::StuckFetch | ReplicaIndexCheck::StrictFetch => {
+            a.insert(101, 150).await.expect("A appends a second file");
+            wait_for_runs(&a, &objects, &table_id, "persist the second run", |r, _| {
+                r.len() == 2
+            })
+            .await;
+            a.insert(151, 200).await.expect("A appends a third file");
+        }
         _ => a.insert(1, 100).await.expect("A writes the first file"),
     }
     if compact {
@@ -2395,7 +2409,9 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         .iter()
         .filter(|request| uploaded_data_file(request))
         .count();
-    let expected_files = if compact || matches!(check, ReplicaIndexCheck::Loading) {
+    let expected_files = if check.fails_fetch() {
+        3
+    } else if compact || check.starts_with_saved_run() {
         2
     } else {
         1
@@ -2408,7 +2424,10 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         "A saves and registers its runs",
         |r, f| {
             r.len() == expected_files
-                && r.iter().all(|run| f.iter().any(|file| file.ends_with(run)))
+                && r.iter().all(|run| {
+                    Some(run) == missing_at_open.as_ref()
+                        || f.iter().any(|file| file.ends_with(run))
+                })
         },
     )
     .await;
@@ -2446,6 +2465,20 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         eprintln!("A's registered run after compaction: {after:?}");
         signal_index_test_step(directory, "compact-run-registered").await;
     }
+    if matches!(check, ReplicaIndexCheck::Corrupt) {
+        for version in 1..=3 {
+            wait_for_index_test_step(directory, &format!("corrupt-checked-{}", version - 1)).await;
+            a.insert(100 + version, 100 + version)
+                .await
+                .expect("commit a new version while the corrupt run is registered");
+            wait_for_runs(&a, &objects, &table_id, "persist the new run", |runs, _| {
+                runs.len() == usize::try_from(version + 1).expect("positive run count")
+                    && runs.contains(&before[0])
+            })
+            .await;
+            signal_index_test_step(directory, &format!("new-version-{version}")).await;
+        }
+    }
     wait_for_index_test_step(directory, "replica-checked").await;
 }
 
@@ -2455,6 +2488,10 @@ enum ReplicaIndexCheck {
     NoWrites,
     Compaction,
     Loading,
+    ConcurrentBuild,
+    StuckFetch,
+    StrictFetch,
+    RefusedRun,
     Missing,
     Corrupt,
     Ranged,
@@ -2462,6 +2499,14 @@ enum ReplicaIndexCheck {
 }
 
 impl ReplicaIndexCheck {
+    fn starts_with_saved_run(self) -> bool {
+        matches!(self, Self::Loading | Self::ConcurrentBuild) || self.fails_fetch()
+    }
+
+    fn fails_fetch(self) -> bool {
+        matches!(self, Self::StuckFetch | Self::StrictFetch)
+    }
+
     fn lease(self) -> Duration {
         match self {
             Self::Merge => Duration::from_secs(3),
@@ -2473,6 +2518,7 @@ impl ReplicaIndexCheck {
 async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     use crate::common::lookup_index::poll_until;
 
+    const POOL_BYTES: usize = 64 * 1024 * 1024;
     let compact = matches!(check, ReplicaIndexCheck::Compaction);
     if let Some(directory) = std::env::var_os(INDEX_WRITER_DIRECTORY) {
         write_saved_indexes(&PathBuf::from(directory), check).await;
@@ -2496,7 +2542,25 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     wait_for_index_test_step(path, "table-created").await;
 
     let objects = index_test_store(path);
-    let b = Instance::start(&objects, "b", check.lease()).await;
+    let initial_runs = if check.starts_with_saved_run() {
+        let runs = stored_run_files(&objects).await;
+        assert_eq!(runs.len(), 1);
+        if matches!(check, ReplicaIndexCheck::ConcurrentBuild) {
+            objects
+                .delete(&Path::from(runs[0].as_str()))
+                .await
+                .expect("lose the initial persisted run before opening the replica");
+        }
+        runs
+    } else {
+        Vec::new()
+    };
+    let mut b = Instance::start(&objects, "b", check.lease()).await;
+    if matches!(check, ReplicaIndexCheck::RefusedRun) {
+        let (runtime, _) = crate::common::lookup_index::runtime_with_pool(POOL_BYTES);
+        b.ctx =
+            SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), runtime);
+    }
     let data_url = b.catalog.get_table(TABLE).await.expect("A's table").path;
     let replica = Arc::new(
         index_test_builder(&b, &data_url)
@@ -2509,12 +2573,19 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         .expect("register B's table");
     assert!(!b.writes_dataset());
     assert_eq!(b.named_writer().as_deref(), Some("a"));
-    if matches!(check, ReplicaIndexCheck::Loading) {
+    if check.starts_with_saved_run() {
         assert_eq!(b.count_and_sum().await, expected(1..=100));
         replica.set_replica_view_lag(Duration::from_millis(1));
-        b.requests.gate_reads(is_lookup_run);
     } else {
         assert_eq!(b.count_and_sum().await, (0, 0));
+    }
+    if check.starts_with_saved_run()
+        || matches!(
+            check,
+            ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
+        )
+    {
+        b.requests.gate_reads(is_lookup_run);
     }
     signal_index_test_step(path, "replica-open").await;
     wait_for_index_test_step(path, "runs-registered").await;
@@ -2574,17 +2645,34 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .expect("the scan did not wait for the blocked run");
             assert!(replica.replica_lag().expect("replica lag") > Duration::ZERO);
             replica.set_replica_view_lag(Duration::ZERO);
+            let error = tokio::time::timeout(
+                cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE + Duration::from_secs(3),
+                async {
+                    b.ctx
+                        .sql(&format!("SELECT \"OrderId\", v FROM {TABLE}"))
+                        .await?
+                        .collect()
+                        .await
+                },
+            )
+            .await
+            .expect("strict scan reaches the head-read deadline")
+            .expect_err("a strict query cannot use the prior version during a blocked GET");
+            let deadline = cayenne::metastore_layout::describe_duration(
+                cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE,
+            );
             assert!(
-                tokio::time::timeout(Duration::from_millis(100), assert_replica_rows(&b, 200))
-                    .await
-                    .is_err(),
-                "strict scans wait for the run"
+                error.to_string().contains(&format!(
+                    "the secondary index did not load within {deadline}"
+                )),
+                "{error}",
             );
             replica.set_replica_view_lag(Duration::from_millis(1));
             tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&b, 100))
                 .await
                 .expect("the previous view is still available past the lag bound");
             b.requests.open_reads();
+            replica.set_replica_view_lag(Duration::ZERO);
             poll_until(
                 Duration::from_secs(10),
                 Duration::from_millis(10),
@@ -2598,12 +2686,128 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 |revision| format!("replica stayed at revision {revision}"),
             )
             .await;
-            replica.set_replica_view_lag(Duration::ZERO);
             assert_replica_rows(&b, 200).await;
+            eprintln!(
+                "Strict scan reached the {deadline} deadline; after release the replica served rows 1..=200"
+            );
             assert_replica_reuses_saved_index(&b, &replica, 137).await;
         }
+        ReplicaIndexCheck::ConcurrentBuild => {
+            replica
+                .follow_committed_revision()
+                .await
+                .expect("start following");
+            tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                .await
+                .expect("the follow load captured its index view");
+            tokio::time::timeout(Duration::from_secs(10), replica.catch_up_lookup_index())
+                .await
+                .expect("the read-back build publishes while the load is blocked");
+            assert_eq!(
+                crate::common::lookup_index::counters(&replica).builds_published,
+                1
+            );
+            assert_replica_rows(&b, 100).await;
+            b.requests.open_reads();
+            replica.set_replica_view_lag(Duration::ZERO);
+            assert_replica_rows(&b, 200).await;
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("verify the live and loaded runs against the data files");
+            assert_eq!((coverage.files, coverage.uncovered_files), (2, 0));
+            assert!(coverage.agrees(), "{coverage:?}");
+            assert_replica_point_lookup(&b, 37).await;
+            assert_replica_point_lookup(&b, 137).await;
+            assert_eq!(
+                crate::common::lookup_index::counters(&replica).builds_started,
+                1
+            );
+            eprintln!(
+                "Replica adopted rows 1..=200 with both files covered and one read-back build"
+            );
+        }
+        ReplicaIndexCheck::StuckFetch | ReplicaIndexCheck::StrictFetch => {
+            let table_id = b
+                .catalog
+                .get_table(TABLE)
+                .await
+                .expect("writer's table")
+                .table_id;
+            let expected_revision = b
+                .catalog
+                .follow_commits(&table_id, 0)
+                .await
+                .expect("read the committed revision from the writer's head")
+                .revision;
+            let new_runs: Vec<_> = stored_run_files(&objects)
+                .await
+                .into_iter()
+                .filter(|name| !initial_runs.contains(name))
+                .collect();
+            assert_eq!(new_runs.len(), 2);
+            let failed_run = Path::from(new_runs[0].as_str());
+            b.requests
+                .fail_while(Op::Get, move |path| *path == failed_run);
+            b.requests.open_reads();
+            if matches!(check, ReplicaIndexCheck::StrictFetch) {
+                replica.set_replica_view_lag(Duration::ZERO);
+                assert_eq!(
+                    replica
+                        .follow_committed_revision()
+                        .await
+                        .expect("strict follow despite a failed GET"),
+                    expected_revision,
+                );
+            } else {
+                poll_until(
+                    Duration::from_secs(2),
+                    Duration::from_millis(10),
+                    async || {
+                        let revision = replica
+                            .follow_committed_revision()
+                            .await
+                            .expect("bounded follow despite a failed GET");
+                        (revision == expected_revision).then_some(()).ok_or(revision)
+                    },
+                    |revision| format!("replica serves revision {revision}; writer committed {expected_revision}"),
+                ).await;
+            }
+            assert_replica_rows(&b, 200).await;
+            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("verify the successful run was kept");
+            assert_eq!((coverage.files, coverage.uncovered_files), (2, 1));
+            eprintln!(
+                "Replica adopted revision {expected_revision} with rows 1..=200, two indexed files, one uncovered file and zero lag"
+            );
+            assert_replica_index_writes(&b, &replica).await;
+        }
+        ReplicaIndexCheck::RefusedRun => {
+            use datafusion::execution::memory_pool::MemoryConsumer;
+
+            let runtime = b.ctx.runtime_env();
+            let blocker =
+                MemoryConsumer::new("test lookup index admission").register(&runtime.memory_pool);
+            blocker
+                .try_grow(POOL_BYTES - runtime.memory_pool.reserved() - 4096)
+                .expect("leave less than the run's minimum 8 KiB admission");
+            b.requests.open_reads();
+            let followed = replica.follow_committed_revision().await;
+            drop(blocker);
+            followed.expect("adopt the data when the run cannot fit in memory");
+            assert_replica_rows(&b, 100).await;
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("verify coverage after admission refusal");
+            assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
+            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            eprintln!("Replica adopted rows 1..=100 with one uncovered file after memory refusal");
+        }
         ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt => {
-            b.requests.gate_reads(is_lookup_run);
             let follow = tokio::spawn({
                 let replica = Arc::clone(&replica);
                 async move { replica.follow_committed_revision().await }
@@ -2645,6 +2849,34 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .await
                 .expect("compare the uncovered file with Vortex");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
+            if matches!(check, ReplicaIndexCheck::Corrupt) {
+                let full_gets = || {
+                    b.requests
+                        .log()
+                        .iter()
+                        .filter(|r| {
+                            r.op == Op::Get && r.path == run_path && r.mode.contains("range: None")
+                        })
+                        .count()
+                };
+                assert_eq!(full_gets(), 1, "the replica fetched the corrupt run once");
+                for version in 1..=3 {
+                    signal_index_test_step(path, &format!("corrupt-checked-{}", version - 1)).await;
+                    wait_for_index_test_step(path, &format!("new-version-{version}")).await;
+                    assert_replica_rows(&b, 100 + version).await;
+                }
+                let coverage = replica
+                    .verify_lookup_index_against_read_back()
+                    .await
+                    .expect("compare the new runs with Vortex");
+                assert_eq!((coverage.files, coverage.uncovered_files), (3, 1));
+                assert_eq!(
+                    full_gets(),
+                    1,
+                    "the replica must not refetch the corrupt run"
+                );
+                eprintln!("Replica fetched the corrupt run once across three later versions");
+            }
             assert_replica_index_writes(&b, &replica).await;
         }
         ReplicaIndexCheck::Ranged => {
@@ -3024,6 +3256,41 @@ async fn a_replica_serves_the_previous_version_while_a_saved_run_loads() {
         "object_native_writer_lease_test::a_replica_serves_the_previous_version_while_a_saved_run_loads",
         ReplicaIndexCheck::Loading,
     ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_keeps_a_build_published_during_follow() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_keeps_a_build_published_during_follow",
+        ReplicaIndexCheck::ConcurrentBuild,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_despite_persistent_run_get_failure() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_despite_persistent_run_get_failure",
+        ReplicaIndexCheck::StuckFetch,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_despite_persistent_run_get_failure_in_strict_mode() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_despite_persistent_run_get_failure_in_strict_mode",
+        ReplicaIndexCheck::StrictFetch,
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_when_run_memory_is_refused() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_when_run_memory_is_refused",
+        ReplicaIndexCheck::RefusedRun,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

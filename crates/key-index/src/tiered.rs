@@ -1432,18 +1432,6 @@ impl TieredIndex {
         }
     }
 
-    /// An independently mutable index over the runs pinned by `view`.
-    /// The shared Bloom filter can acquire extra keys but never loses one.
-    #[must_use]
-    pub fn from_view(view: &IndexView) -> Self {
-        Self {
-            encoder: Arc::clone(&view.encoder),
-            layers: ArcSwap::new(Arc::clone(&view.layers)),
-            swap: Mutex::new(()),
-            merging: Mutex::new(()),
-        }
-    }
-
     /// Call `f` with every candidate row for the encoded `key` in the current
     /// layers, as [`IndexView::candidates`] does.
     pub fn candidates(&self, key: &[u8], f: impl FnMut(Candidate<'_>)) {

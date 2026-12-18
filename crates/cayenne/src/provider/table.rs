@@ -2529,12 +2529,11 @@ struct ReplicaIndexLoad {
     target: ReplicaCatalogView,
     read_boot_ns: Option<u64>,
     completion: tokio::sync::watch::Receiver<bool>,
-    runs: Arc<ParkingMutex<Option<Result<super::lookup_index::PreparedFollowedRuns>>>>,
+    runs: Arc<ParkingMutex<Option<super::lookup_index::PreparedFollowedRuns>>>,
 }
 
 enum HeadConfirmation {
     Current,
-    Behind,
     Loading(tokio::sync::watch::Receiver<bool>),
 }
 
@@ -3583,7 +3582,7 @@ pub struct CayenneTableProvider {
     replica_catalog_view: Arc<ArcSwapOption<ReplicaCatalogView>>,
     replica_index_load: Arc<ParkingMutex<Option<ReplicaIndexLoad>>>,
     replica_served_boot_ns: Arc<AtomicU64>,
-    replica_reload_incomplete: Arc<AtomicBool>,
+    replica_catalog_reload_incomplete: Arc<AtomicBool>,
     /// When the latest head confirmation that found the location unreachable
     /// gave up, and its error; `None` once a later one ends otherwise. A query
     /// that arrived before it gave up fails with it rather than make an
@@ -17279,7 +17278,7 @@ impl CayenneTableProvider {
                 replica_view.map(|(view, _)| Arc::new(view)),
             )),
             replica_index_load: Arc::new(ParkingMutex::new(None)),
-            replica_reload_incomplete: Arc::new(AtomicBool::new(false)),
+            replica_catalog_reload_incomplete: Arc::new(AtomicBool::new(false)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
@@ -20205,7 +20204,7 @@ impl CayenneTableProvider {
             replica_catalog_view: Arc::clone(&self.replica_catalog_view),
             replica_index_load: Arc::clone(&self.replica_index_load),
             replica_served_boot_ns: Arc::clone(&self.replica_served_boot_ns),
-            replica_reload_incomplete: Arc::clone(&self.replica_reload_incomplete),
+            replica_catalog_reload_incomplete: Arc::clone(&self.replica_catalog_reload_incomplete),
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
@@ -45045,8 +45044,9 @@ impl CayenneTableProvider {
     }
 
     /// How long a replica's scan view serves queries before a query confirms
-    /// the head again: a query serves every commit acknowledged at least this
-    /// long before it started. Zero makes every query wait for the first view
+    /// the head again. A query serves commits acknowledged at least this
+    /// long before it started while no index load is in progress. Zero makes
+    /// every query wait for the first view
     /// whose head read was sent after it arrived, shared with the queries
     /// around it.
     pub(crate) fn replica_view_lag(&self) -> Duration {
@@ -45087,10 +45087,6 @@ impl CayenneTableProvider {
             let pending = self.replica_index_load.lock();
             if let Some(load) = pending.as_ref() {
                 if !*load.completion.borrow() && load.completion.has_changed().is_ok() {
-                    if deadline.is_none() && self.replica_reload_incomplete.load(Ordering::Acquire)
-                    {
-                        return Err(self.replica_reload_error());
-                    }
                     return Ok(HeadConfirmation::Loading(load.completion.clone()));
                 }
                 Some(load.target.followed.revision)
@@ -45104,7 +45100,10 @@ impl CayenneTableProvider {
             .follow_head_within_deadline(loading_revision.unwrap_or(loaded), deadline)
             .await?;
         let revision = followed.revision;
-        if loaded == revision && !self.replica_reload_incomplete.load(Ordering::Acquire) {
+        let reload_incomplete = self
+            .replica_catalog_reload_incomplete
+            .load(Ordering::Acquire);
+        if loaded == revision && !reload_incomplete {
             self.note_replica_current(read_boot_ns);
             return Ok(HeadConfirmation::Current);
         }
@@ -45117,66 +45116,46 @@ impl CayenneTableProvider {
 
         let pending = self.replica_index_load.lock().take();
         if let Some(load) = pending {
-            let runs = load.runs.lock().take().unwrap_or_else(|| {
-                Err(Error::Internal {
-                    table: self.table_metadata.table_name.clone(),
-                    message: "The replica's secondary index load did not complete".to_string(),
-                })
-            });
-            let runs = match runs {
-                Ok(runs) => runs,
-                Err(error)
-                    if deadline.is_none()
-                        && !self.replica_reload_incomplete.load(Ordering::Acquire) =>
-                {
-                    tracing::debug!(table = %self.table_metadata.table_name, %error,
-                        "Could not load the followed secondary index; the next confirmation retries");
-                    return Ok(HeadConfirmation::Behind);
-                }
-                Err(error) => return Err(error),
-            };
-            self.adopt_followed(
-                Some(&load.target),
-                load.target.followed.revision,
-                Some(runs),
-            )
-            .await?;
-            if load.target.followed.revision != revision {
-                self.oldest_unserved_commit_ms
-                    .store(prepared_ms, Ordering::Release);
-                if let Some(time) = load.read_boot_ns {
-                    self.replica_served_boot_ns.store(time, Ordering::Release);
-                }
-                return Ok(HeadConfirmation::Behind);
+            let runs = load.runs.lock().take();
+            self.adopt_followed(Some(&load.target), load.target.followed.revision, runs)
+                .await?;
+            if load.target.followed.revision == revision {
+                self.note_replica_current(read_boot_ns);
+                return Ok(HeadConfirmation::Current);
             }
-        } else {
-            if let Some(view) = &view
-                && let Some(index) = &self.lookup_index
-            {
-                let registered = view.reader.list_index_runs(&self.table_metadata.table_id);
-                let metadata = view
-                    .reader
-                    .get_table(&self.table_metadata.table_name)
-                    .await?;
-                let schema = self.table_schema();
-                let changed_schema =
-                    (schema != metadata.schema).then_some(metadata.schema.as_ref());
-                if index.needs_followed_runs(&registered, changed_schema) {
-                    let completion = self.start_replica_index_load(
-                        view.clone(),
-                        read_boot_ns,
-                        registered,
-                        metadata,
-                    );
-                    if deadline.is_none() && self.replica_reload_incomplete.load(Ordering::Acquire)
-                    {
-                        return Err(self.replica_reload_error());
-                    }
-                    return Ok(HeadConfirmation::Loading(completion));
-                }
+            self.oldest_unserved_commit_ms
+                .store(prepared_ms, Ordering::Release);
+            if let Some(time) = load.read_boot_ns {
+                self.replica_served_boot_ns.store(time, Ordering::Release);
             }
-            self.adopt_followed(view.as_ref(), revision, None).await?;
         }
+
+        // A cancelled or failed catalog reload may have partially updated the
+        // caches. Repair them before allowing any scan to use an older view.
+        if !reload_incomplete
+            && let Some(view) = &view
+            && let Some(index) = &self.lookup_index
+        {
+            let registered = view.reader.list_index_runs(&self.table_metadata.table_id);
+            let metadata = view
+                .reader
+                .get_table(&self.table_metadata.table_name)
+                .await?;
+            let schema = self.table_schema();
+            let changed_schema = (schema != metadata.schema).then_some(metadata.schema.as_ref());
+            let registered = index.followed_runs_to_load(registered, changed_schema);
+            if !registered.is_empty() {
+                let completion = self.start_replica_index_load(
+                    Arc::clone(index),
+                    view.clone(),
+                    read_boot_ns,
+                    registered,
+                    metadata,
+                );
+                return Ok(HeadConfirmation::Loading(completion));
+            }
+        }
+        self.adopt_followed(view.as_ref(), revision, None).await?;
         self.note_replica_current(read_boot_ns);
         Ok(HeadConfirmation::Current)
     }
@@ -45191,6 +45170,7 @@ impl CayenneTableProvider {
 
     fn start_replica_index_load(
         &self,
+        index: Arc<super::lookup_index::LookupIndexState>,
         target: ReplicaCatalogView,
         read_boot_ns: Option<u64>,
         registered: Vec<crate::metadata::IndexRunRecord>,
@@ -45198,28 +45178,34 @@ impl CayenneTableProvider {
     ) -> tokio::sync::watch::Receiver<bool> {
         let (done, completion) = tokio::sync::watch::channel(false);
         let runs = Arc::new(ParkingMutex::new(None));
-        let table = self.clone_for_write();
-        let reader = target.clone();
+        let reader = Arc::clone(&target.reader);
         let result = Arc::clone(&runs);
+        let table_id = self.table_metadata.table_id.clone();
+        // Keyless native tables represent staged writes as protected groups.
+        let include_protected = !self.pk_deletion_strategy.is_position_based()
+            || self.table_metadata.primary_key.is_empty();
         task::spawn(async move {
-            let prepared = async {
-                let index = table.lookup_index.as_ref().ok_or_else(|| Error::Internal {
-                    table: table.table_metadata.table_name.clone(),
-                    message: "The replica's secondary index is missing".to_string(),
-                })?;
-                let live = table
-                    .followed_lookup_files(&reader, &metadata.current_snapshot_id)
-                    .await?;
-                index
-                    .load_followed(registered, live, &metadata.schema)
-                    .await
-                    .map_err(|error| Error::Internal {
-                        table: table.table_metadata.table_name.clone(),
-                        message: error.to_string(),
-                    })
+            let mut snapshots = if include_protected {
+                reader.get_all_snapshot_sequences(&table_id)
+            } else {
+                HashMap::new()
+            };
+            snapshots.entry(metadata.current_snapshot_id).or_default();
+            let live = snapshots
+                .keys()
+                .flat_map(|snapshot| reader.get_snapshot_files(&table_id, snapshot))
+                .map(|file| super::lookup_index::file_name(&file.file_path).to_string())
+                .collect();
+            match index
+                .load_followed(registered, live, &metadata.schema)
+                .await
+            {
+                Ok(prepared) => *result.lock() = prepared,
+                Err(error) => {
+                    tracing::debug!(table = %metadata.table_name, %error,
+                        "Could not load the followed secondary index; uncovered files can be scanned");
+                }
             }
-            .await;
-            *result.lock() = Some(prepared);
             done.send_replace(true);
         });
         *self.replica_index_load.lock() = Some(ReplicaIndexLoad {
@@ -45231,30 +45217,6 @@ impl CayenneTableProvider {
         completion
     }
 
-    async fn followed_lookup_files(
-        &self,
-        view: &ReplicaCatalogView,
-        current_snapshot_id: &str,
-    ) -> CatalogResult<HashSet<String>> {
-        let table_id = &self.table_metadata.table_id;
-        let mut snapshots = view
-            .scope(Self::load_protected_snapshots(
-                Arc::clone(&self.catalog),
-                table_id,
-                &self.pk_deletion_strategy,
-                self.table_metadata.primary_key.is_empty(),
-            ))
-            .await?;
-        snapshots
-            .entry(current_snapshot_id.to_string())
-            .or_default();
-        Ok(snapshots
-            .keys()
-            .flat_map(|snapshot| view.reader.get_snapshot_files(table_id, snapshot))
-            .map(|file| super::lookup_index::file_name(&file.file_path).to_string())
-            .collect())
-    }
-
     async fn adopt_followed(
         &self,
         view: Option<&ReplicaCatalogView>,
@@ -45264,7 +45226,7 @@ impl CayenneTableProvider {
         let _structural_guard = self.structural_version.begin_mutation();
         // Cancellation or I/O failure can interrupt the reload after a
         // cache swap. Until a reload completes, don't capture a mixed view.
-        self.replica_reload_incomplete
+        self.replica_catalog_reload_incomplete
             .store(true, Ordering::Release);
         self.mark_maintained_aggregates_stale();
         let reload = async {
@@ -45277,27 +45239,27 @@ impl CayenneTableProvider {
         } else {
             reload.await?;
         }
-        if let (Some(index), Some(runs)) = (&self.lookup_index, runs)
-            && !index.adopt_followed(runs)
-        {
-            return Err(self.replica_reload_error());
+        if let (Some(index), Some(runs)) = (&self.lookup_index, runs) {
+            let index = Arc::clone(index);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                index.adopt_followed(runs, &cancel);
+            })
+            .await
+            {
+                tracing::debug!(table = %self.table_metadata.table_name, %error,
+                    "Could not publish the followed secondary index; uncovered files can be scanned");
+            }
         }
         if let Some(view) = view {
             self.replica_catalog_view
                 .store(Some(Arc::new(view.clone())));
         }
         self.loaded_revision.store(revision, Ordering::Release);
-        self.replica_reload_incomplete
+        self.replica_catalog_reload_incomplete
             .store(false, Ordering::Release);
         Ok(())
-    }
-
-    fn replica_reload_error(&self) -> Error {
-        Error::Internal {
-            table: self.table_metadata.table_name.clone(),
-            message: "The replica has not finished reloading the dataset's committed state"
-                .to_string(),
-        }
     }
 
     /// Confirm the head and return the catalog revision this table serves.
@@ -45316,15 +45278,11 @@ impl CayenneTableProvider {
                 let sent_at = tokio::time::Instant::now();
                 (self.confirm_head(deadline).await?, sent_at)
             };
-            if !strict || matches!(confirmed, HeadConfirmation::Current) {
+            if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                self.wait_replica_index(completion, &mut deadline, sent_at)
+                    .await?;
+            } else {
                 break;
-            }
-            let deadline =
-                *deadline.get_or_insert(sent_at + crate::metastore_layout::HEAD_CONFIRM_DEADLINE);
-            if let HeadConfirmation::Loading(completion) = confirmed {
-                self.wait_replica_index(completion, deadline).await?;
-            } else if tokio::time::Instant::now() >= deadline {
-                return Err(self.lookup_load_deadline());
             }
         }
         Ok(self.loaded_revision.load(Ordering::Acquire))
@@ -45333,8 +45291,11 @@ impl CayenneTableProvider {
     async fn wait_replica_index(
         &self,
         mut completion: tokio::sync::watch::Receiver<bool>,
-        deadline: tokio::time::Instant,
+        deadline: &mut Option<tokio::time::Instant>,
+        sent_at: tokio::time::Instant,
     ) -> Result<()> {
+        let deadline =
+            *deadline.get_or_insert(sent_at + crate::metastore_layout::HEAD_CONFIRM_DEADLINE);
         let _ = tokio::time::timeout_at(deadline, completion.wait_for(|done| *done))
             .await
             .map_err(|_| self.lookup_load_deadline())?;
@@ -49939,29 +49900,16 @@ impl CayenneTableProvider {
             let confirmed =
                 confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
-            if strict && !matches!(confirmed, HeadConfirmation::Current) {
-                let deadline = *index_deadline.get_or_insert(
-                    tokio::time::Instant::from_std(sent_at)
-                        + crate::metastore_layout::HEAD_CONFIRM_DEADLINE,
-                );
-                match confirmed {
-                    HeadConfirmation::Current => {}
-                    HeadConfirmation::Behind => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(DataFusionError::External(Box::new(
-                                self.lookup_load_deadline(),
-                            )));
-                        }
-                        return Ok(None);
-                    }
-                    HeadConfirmation::Loading(completion) => {
-                        drop(build_permit);
-                        self.wait_replica_index(completion, deadline)
-                            .await
-                            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                        return Ok(None);
-                    }
-                }
+            if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                drop(build_permit);
+                self.wait_replica_index(
+                    completion,
+                    index_deadline,
+                    tokio::time::Instant::from_std(sent_at),
+                )
+                .await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                return Ok(None);
             }
             let files_at = if matches!(confirmed, HeadConfirmation::Current) {
                 sent_at_boot_ns

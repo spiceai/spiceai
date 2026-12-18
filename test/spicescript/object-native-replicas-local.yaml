@@ -24,13 +24,21 @@ variants:
   # location must agree on it.
   a:
     env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
-    # A writes each change to `orders` as a data file, so while it writes
-    # `orders` it retires and reclaims files within the run. B keeps the
-    # default, under which changes stay inline in the dataset's log until
+    # A writes the initial `orders` snapshot and each change as data files,
+    # so it saves lookup runs and retires and reclaims files within the run.
+    # B keeps the default, which leaves changes inline in the dataset's log until
     # hundreds wait there: once it takes `orders` over, it writes inline
     # changes and deletions over A's files, and A reads them as a replica.
-    datasets: { orders: { acceleration: { params: { cayenne_inline_flush_max_segments: '1' } } } }
-  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+    datasets:
+      orders:
+        acceleration:
+          params:
+            cayenne_inline_max_rows: '0'
+            cayenne_inline_flush_max_segments: '1'
+  b:
+    env:
+      SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20'
+      SPICED_LOG: 'info,cayenne=debug'
 
 spicepod:
   version: v1
@@ -96,6 +104,13 @@ steps:
     eventually: 60s
     only: a
 
+  - assert-objects:
+      source: state
+      prefix: cayenne/v1/datasets/
+      contains: /_lookup_index/
+    eventually: 30s
+    only: a
+
   # B serves A's rows from the location, consuming nothing: the source still
   # has exactly one slot.
   - start: {}
@@ -137,6 +152,11 @@ steps:
     contains: ['lookup_index=o_id', 'uncovered_files=0']
     only: b
   - query: SELECT o_id, o_total FROM orders WHERE o_id = 1379
+    expect: { oracle: src }
+    only: b
+  - assert-log:
+      contains: ['Refreshed in-memory state for table orders from catalog']
+      lacks: ['Indexing files no secondary index run covers']
     only: b
 
   # Changes A applies reach B.

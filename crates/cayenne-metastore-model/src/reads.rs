@@ -4,9 +4,10 @@
 //! Read freshness against real time. A writer completes commits; a reader
 //! keeps a cached head with the time its GET was sent and answers queries from
 //! it when it is fresh for the staleness bound S, otherwise it waits for a
-//! newer GET. A confirmed head that needs lookup index runs waits for their
-//! load. While it waits, a bounded replica may still answer from its previous
-//! cache, even after S; a strict replica still requires a fresh served head.
+//! newer GET. A bounded replica may answer from its previous cache even
+//! after S while a lookup index load is in progress. If the load fails, it
+//! adopts the confirmed head and reads the uncovered files in full. A strict
+//! replica still requires a fresh served head.
 //! Several queries may share one GET. A GET observes the head when
 //! it is sent, the worst case for freshness, and responses can arrive late and
 //! out of order. With S = 0, events within one tick are ordered, so a query must
@@ -109,6 +110,8 @@ pub(crate) struct State {
     /// Completion time of each commit, in commit order.
     completed: Vec<Time>,
     cache: Copy,
+    /// The current head was adopted after an index load failed.
+    scan_in_full: bool,
     loading: Option<Copy>,
     /// GETs in flight: the head they observed and when they were sent.
     gets: Vec<(u8, Time)>,
@@ -130,6 +133,7 @@ pub(crate) enum Action {
     Send,
     Deliver(usize),
     IndexReady,
+    IndexFailed,
     Start(usize),
     Serve(usize),
 }
@@ -206,6 +210,7 @@ impl Model for Protocol {
             head: 0,
             completed: vec![],
             cache: Copy::default(),
+            scan_in_full: false,
             loading: None,
             gets: vec![],
             sent: 0,
@@ -224,7 +229,7 @@ impl Model for Protocol {
             a.push(Action::Deliver(j));
         }
         if s.loading.is_some() {
-            a.push(Action::IndexReady);
+            a.extend([Action::IndexReady, Action::IndexFailed]);
         }
         for q in 0..QUERIES {
             a.extend([Action::Start(q), Action::Serve(q)]);
@@ -284,8 +289,9 @@ impl Model for Protocol {
                     next.late_ignored = true;
                 }
             }
-            Action::IndexReady => {
+            Action::IndexReady | Action::IndexFailed => {
                 next.cache = next.loading.take()?;
+                next.scan_in_full = action == Action::IndexFailed;
             }
             Action::Start(q) => {
                 if s.queries[q].is_some() {
@@ -338,6 +344,9 @@ impl Model for Protocol {
             Action::Send => "the reader sends a head GET".into(),
             Action::Deliver(i) => format!("GET response {i} arrives"),
             Action::IndexReady => "lookup index load completes".into(),
+            Action::IndexFailed => {
+                "lookup index load fails; adopt the head with full file reads".into()
+            }
             Action::Start(q) => format!("query {q} starts"),
             Action::Serve(q) => format!("query {q} is answered from the cache"),
         }
@@ -470,6 +479,13 @@ impl Model for Protocol {
                     reader,
                     format!("index ready: cache now commit {}", after.cache.commit),
                 ),
+                Action::IndexFailed => Event::on(
+                    reader,
+                    format!(
+                        "index unavailable: read files in full at commit {}",
+                        after.cache.commit
+                    ),
+                ),
                 Action::Start(q) => Event::on(3 + q, "start").tone(Tone::Actor),
                 Action::Serve(q) => {
                     let served = after.queries[q].and_then(|x| x.served).unwrap_or(0);
@@ -531,6 +547,18 @@ impl Model for Protocol {
                         .iter()
                         .flatten()
                         .all(|q| q.served.is_none_or(|v| v >= q.token))
+                },
+            ));
+        }
+        if self.has("index-load") {
+            p.push(Property::sometimes(
+                "query serves a new head after its index load fails",
+                |_, s: &State| {
+                    s.scan_in_full
+                        && s.queries
+                            .iter()
+                            .flatten()
+                            .any(|q| q.served == Some(s.cache.commit))
                 },
             ));
         }
