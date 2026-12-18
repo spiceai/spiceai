@@ -131,7 +131,10 @@ impl NativeTextQuery {
         view: &super::ScanView,
         catalog: &crate::metastore::object_native::ObjectNativeCatalog,
         store: &Arc<dyn ObjectStore>,
-    ) -> Result<(BTreeMap<String, LiveFile>, Vec<crate::metadata::IndexRunRecord>)> {
+    ) -> Result<(
+        BTreeMap<String, LiveFile>,
+        Vec<crate::metadata::IndexRunRecord>,
+    )> {
         let table = &self.table;
         let raw = &view.raw;
         let root = table
@@ -186,8 +189,7 @@ impl NativeTextQuery {
                     .map(|vector| vector.to_bitmap().iter().map(u64::from).collect())
                     .unwrap_or_default();
                 deleted.extend(
-                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule)
-                        .await?,
+                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
                 );
                 deleted.sort_unstable();
                 deleted.dedup();
@@ -274,7 +276,9 @@ impl NativeTextQuery {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let location = &live
                         .get(entry.key().as_str())
-                        .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
+                        .ok_or_else(|| {
+                            invalid("Native text hit names a file the scan does not read")
+                        })?
                         .location;
                     let rows = read_file(table, store, location, schema.fields()).await?;
                     entry.insert(rows)
@@ -313,7 +317,10 @@ fn relative_name(root: &Path, location: &Path) -> Result<String> {
     let parts = location
         .prefix_match(root)
         .ok_or_else(|| invalid("Native text search found a data file outside the table"))?;
-    Ok(parts.map(|part| part.as_ref().to_owned()).collect::<Vec<_>>().join("/"))
+    Ok(parts
+        .map(|part| part.as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 /// The physical rows of the file at `location` that the key tombstones in
@@ -335,17 +342,16 @@ async fn key_deleted_rows(
         return Ok(Vec::new());
     }
     let schema = table.table_schema();
-    let key_fields = table
-        .pk_column_indices
-        .iter()
-        .map(|&index| {
-            schema
-                .fields()
-                .get(index)
-                .cloned()
-                .ok_or_else(|| invalid("Native text search found a key column outside the schema"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let key_fields =
+        table
+            .pk_column_indices
+            .iter()
+            .map(|&index| {
+                schema.fields().get(index).cloned().ok_or_else(|| {
+                    invalid("Native text search found a key column outside the schema")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
     let batches = read_file(table, store, location, &Fields::from(key_fields)).await?;
     let mut deleted = Vec::new();
     let mut row = 0_u64;
