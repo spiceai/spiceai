@@ -2499,8 +2499,14 @@ impl CayenneTableProvider {
             Some(own) => (own.payload, Some((own.batches, own.stats))),
             None => (payload, None),
         };
-        let stream_len = crate::inline_payload::stream_len(encoding, &payload)
-            .map_err(|error| refused(format!("its rows cannot be read: {error}")))?;
+        // The length its header gives: a payload this table did not keep is
+        // read in full when it is decoded below.
+        let stream_len = crate::inline_payload::ipc_stream_len(encoding, &payload).ok_or_else(|| {
+            refused(
+                "its rows cannot be read: their encoding is not one this version reads, or their header is cut short"
+                    .to_string(),
+            )
+        })?;
         if stream_len != declared_len {
             return Err(refused(format!(
                 "its rows are a stream of {stream_len} bytes, not the {ipc_len} it declares"

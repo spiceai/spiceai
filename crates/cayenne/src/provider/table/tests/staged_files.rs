@@ -7527,8 +7527,8 @@ async fn a_small_batch_is_staged_as_rows_once_a_store_time_is_known() {
         "the rows are declared under the dataset's schema"
     );
     assert_eq!(
-        crate::inline_payload::stream_len(rows.encoding, &rows.payload).expect("the payload"),
-        usize::try_from(rows.ipc_len).expect("a stream length"),
+        crate::inline_payload::ipc_stream_len(rows.encoding, &rows.payload),
+        Some(usize::try_from(rows.ipc_len).expect("a stream length")),
         "the payload holds a stream of the length declared"
     );
     assert_eq!(
