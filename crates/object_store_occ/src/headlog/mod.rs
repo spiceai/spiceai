@@ -26,7 +26,7 @@ use snafu::Snafu;
 
 use crate::{Expected, conditional_put, probe_conditional_writes};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
-use format::{Batch, Checkpoint, decode_record};
+use format::{Batch, Checkpoint, decode_record, verified_payload};
 pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
 use futures::{StreamExt, TryStreamExt};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
@@ -136,7 +136,7 @@ impl HeadLog {
             ..Head::default()
         };
         let bytes = head.encode_to_vec();
-        check_budget(&bytes, config)?;
+        check_budget(bytes.len(), config)?;
         conditional_put(
             store.as_ref(),
             &prefix.clone().join("head"),
@@ -175,9 +175,20 @@ pub struct Writer {
     sealed: Option<u64>,
     /// At most one batch copy runs beside the writer, off the acknowledgement.
     sealing: Option<(u64, tokio::task::JoinHandle<Result<()>>)>,
+    /// The write of the object of the payload the head this writer last
+    /// prepared holds ([`Head::newest_payload`]).
+    payload_write: Option<PayloadWrite>,
     /// How long checkpoints keep an accepted attempt id, on the store time of
     /// the batch each checkpoint ends at.
     attempt_horizon: std::time::Duration,
+}
+
+/// The write of a spilled payload's object beside the head that holds the
+/// payload, named by the commit and the attempt of the payload's record.
+struct PayloadWrite {
+    commit: u64,
+    attempt_id: Vec<u8>,
+    write: tokio::task::JoinHandle<Result<()>>,
 }
 
 /// The attempt-evidence horizon a writer starts with. It must outlast every
@@ -205,9 +216,14 @@ impl Writer {
         if state.head.lease >= new_generation {
             return invalid("takeover generation must exceed head lease");
         }
+        // The head this one replaces may be the only place its newest
+        // record's payload is stored: the writer that committed it may have
+        // stopped before the payload's own object was written.
+        store_newest_payload(store.as_ref(), &prefix, &state.head).await?;
+        state.head.newest_payload = None;
         state.head.lease = new_generation;
         let bytes = state.head.encode_to_vec();
-        check_budget(&bytes, config)?;
+        check_budget(bytes.len(), config)?;
         let result = conditional_put(
             store.as_ref(),
             &prefix.clone().join("head"),
@@ -236,6 +252,7 @@ impl Writer {
             sealing_error: None,
             sealed: None,
             sealing: None,
+            payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
         })
     }
@@ -271,6 +288,7 @@ impl Writer {
             sealing_error: None,
             sealed: None,
             sealing: None,
+            payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
         })
     }
@@ -389,6 +407,9 @@ impl Writer {
         if self.pending.is_some() {
             return invalid("resolve the pending attempt before preparing another");
         }
+        // The head this attempt replaces drops the payload it holds, so that
+        // payload's own object has to exist first.
+        self.settle_newest_payload().await?;
         let attempt_id = uuid::Uuid::new_v4().as_bytes().to_vec();
         let mut record = Record {
             attempt_id: attempt_id.clone(),
@@ -398,8 +419,11 @@ impl Writer {
         };
         let mut encoded = record.encode_to_vec();
         // A large record would let a few records fill a batch; its payload
-        // goes to an immutable object before the CAS, and the window keeps
-        // only the reference.
+        // goes to an immutable object, and the window keeps only the
+        // reference. A payload within `newest_payload_max_bytes` also rides
+        // in this head, and its object is written beside the CAS; a larger
+        // one is written before the CAS.
+        let mut newest_payload = None;
         if encoded.len() > self.config.spill_above_bytes
             && self.config.spill_above_bytes < self.config.max_record_bytes
         {
@@ -408,13 +432,19 @@ impl Writer {
                 digest: digest.as_bytes().to_vec(),
                 len: record.payload.len() as u64,
             };
-            let commit = self.state.head.commit + 1;
-            immutable(
-                self.store.as_ref(),
-                &spilled_path(&self.prefix, commit, &attempt_id),
-                std::mem::take(&mut record.payload),
-            )
-            .await?;
+            let payload = std::mem::take(&mut record.payload);
+            let bound = self.config.newest_payload_max_bytes;
+            if bound != 0 && payload.len() <= bound {
+                newest_payload = Some(payload);
+            } else {
+                let commit = self.state.head.commit + 1;
+                immutable(
+                    self.store.as_ref(),
+                    &spilled_path(&self.prefix, commit, &attempt_id),
+                    payload,
+                )
+                .await?;
+            }
             record.spilled = Some(spilled);
             encoded = record.encode_to_vec();
         }
@@ -423,6 +453,10 @@ impl Writer {
         }
         let observed_start = self.state.head.window_start();
         let mut head = self.state.head.clone();
+        head.newest_payload = None;
+        if newest_payload.is_some() && !head.features.iter().any(|f| f == NEWEST_PAYLOAD) {
+            head.features.push(NEWEST_PAYLOAD.into());
+        }
         if let Some(floor) = self.checkpoint {
             head.floor = floor;
             head.batches.retain(|end| *end > floor);
@@ -450,9 +484,12 @@ impl Writer {
                 return invalid("batch index is full; publish a checkpoint before committing");
             }
         }
+        // The budget bounds the head without the payload it holds for this
+        // one commit.
+        check_budget(head.encoded_len(), self.config)?;
+        head.newest_payload.clone_from(&newest_payload);
         head.validate()?;
         let head_bytes = Bytes::from(head.encode_to_vec());
-        check_budget(&head_bytes, self.config)?;
         let observed = &self.state.head;
         let attempt = PreparedAttempt {
             prefix: self.prefix.to_string(),
@@ -464,6 +501,17 @@ impl Writer {
             version: self.state.version.version.clone(),
             head_bytes,
         };
+        // Nothing after this point fails, so the object is written only for
+        // an attempt that is returned.
+        if let Some(payload) = newest_payload {
+            let store = Arc::clone(&self.store);
+            let path = spilled_path(&self.prefix, head.commit, &attempt.attempt_id);
+            self.payload_write = Some(PayloadWrite {
+                commit: head.commit,
+                attempt_id: attempt.attempt_id.clone(),
+                write: tokio::spawn(async move { immutable(store.as_ref(), &path, payload).await }),
+            });
+        }
         self.pending = Some(attempt.attempt_id.clone());
         Ok(attempt)
     }
@@ -660,6 +708,32 @@ impl Writer {
         Ok(outcome)
     }
 
+    /// Make sure the payload the observed head holds for its newest record
+    /// is in that record's own object, where every later head refers to it:
+    /// wait for the write this writer started beside that head, or, when it
+    /// failed or another writer committed that head, write the object from
+    /// the head's copy.
+    async fn settle_newest_payload(&mut self) -> Result<()> {
+        let started = self.payload_write.take();
+        let head = &self.state.head;
+        if head.newest_payload.is_none() {
+            return Ok(());
+        }
+        if let Some(started) = started
+            && started.commit == head.commit
+            && head
+                .window
+                .last()
+                .map(|newest| decode_record(&newest.encoded))
+                .transpose()?
+                .is_some_and(|newest| newest.attempt_id == started.attempt_id)
+            && matches!(started.write.await, Ok(Ok(())))
+        {
+            return Ok(());
+        }
+        store_newest_payload(self.store.as_ref(), &self.prefix, &self.state.head).await
+    }
+
     /// Make sure the deterministic FINAL prefix of the observed head exists as
     /// a batch, with one create per batch. Returns its size.
     async fn seal_oldest(&mut self) -> Result<Option<usize>> {
@@ -848,7 +922,11 @@ impl Writer {
     ) -> impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let prefix = self.prefix.clone();
-        let head = self.state.head.clone();
+        // The upload reads the head's index, never its newest record's payload.
+        let head = Head {
+            newest_payload: None,
+            ..self.state.head.clone()
+        };
         let attempt_horizon = self.attempt_horizon;
         async move {
             let head = &head;
@@ -1055,11 +1133,36 @@ fn invalid<T>(reason: &str) -> Result<T> {
         reason: reason.into(),
     })
 }
-fn check_budget(bytes: &[u8], config: HeadLogConfig) -> Result<()> {
-    if bytes.len() > config.head_budget_bytes {
+/// `encoded_len` is the encoded length of a head without the payload of its
+/// newest record ([`Head::newest_payload`]).
+fn check_budget(encoded_len: usize, config: HeadLogConfig) -> Result<()> {
+    if encoded_len > config.head_budget_bytes {
         return invalid("encoded head exceeds head_budget_bytes; checkpoint required");
     }
     Ok(())
+}
+/// Write the payload `head` holds for its newest record to that record's own
+/// object, once the payload is shown to be the one the record refers to. The
+/// object is created only if absent, and one already there must hold the same
+/// bytes.
+async fn store_newest_payload(store: &dyn ObjectStore, prefix: &Path, head: &Head) -> Result<()> {
+    let Some(payload) = &head.newest_payload else {
+        return Ok(());
+    };
+    let newest = head.window.last().ok_or_else(|| Error::Invalid {
+        reason: "head holds a payload without a record".into(),
+    })?;
+    let newest = decode_record(&newest.encoded)?;
+    let spilled = newest.spilled.as_ref().ok_or_else(|| Error::Invalid {
+        reason: "head holds a payload its newest record does not refer to".into(),
+    })?;
+    let payload = verified_payload(spilled, payload.clone())?;
+    immutable(
+        store,
+        &spilled_path(prefix, head.commit, &newest.attempt_id),
+        payload,
+    )
+    .await
 }
 fn ensure_version(version: &UpdateVersion) -> Result<()> {
     if version.e_tag.is_none() {
@@ -1092,6 +1195,10 @@ const PAGES: &str = "pages";
 /// The head feature of a log whose floor checkpoint may list its root as
 /// pages rather than carry it.
 pub const PAGED_CHECKPOINTS: &str = "paged-checkpoints";
+
+/// The head feature of a log whose heads may hold the payload of their
+/// newest record ([`Head::newest_payload`]).
+pub const NEWEST_PAYLOAD: &str = "newest-payload";
 
 /// The object of a checkpoint page the checkpoint at `at` wrote.
 fn page_path(prefix: &Path, at: u64, digest: &[u8]) -> Path {

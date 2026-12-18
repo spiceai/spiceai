@@ -36,6 +36,9 @@ fn config() -> HeadLogConfig {
         // headlog_500_records_cold_open_and_lagging_poll lists 125 batches.
         max_listed_batches: 256,
         spill_above_bytes: 100,
+        // A spilled payload's object is written before its head, unless a
+        // test says otherwise.
+        newest_payload_max_bytes: 0,
     }
 }
 
@@ -1024,6 +1027,7 @@ async fn headlog_budget_below_b_plus_r_plus_m_is_refused_at_construction() {
             batch_max_records: 64,
             max_listed_batches: 16,
             spill_above_bytes: 100,
+            newest_payload_max_bytes: 0,
         };
         let error = HeadLog::create(Arc::clone(&backend.store), backend.prefix.clone(), bounds)
             .await
@@ -1282,8 +1286,18 @@ async fn numbered(backend: &Backend, directory: &str) -> Vec<u64> {
 /// writer with the second batch end staged as a checkpoint and published by a
 /// thirteenth record, with that floor.
 async fn spilling_log(backend: &Backend) -> (Writer, Vec<Bytes>, Vec<PreparedAttempt>, u64) {
+    spilling_log_with(backend, 0).await
+}
+
+/// [`spilling_log`] whose spilled payloads of at most `newest_payload_max_bytes`
+/// ride in the head that commits their record.
+async fn spilling_log_with(
+    backend: &Backend,
+    newest_payload_max_bytes: usize,
+) -> (Writer, Vec<Bytes>, Vec<PreparedAttempt>, u64) {
     let spilling = HeadLogConfig {
         spill_above_bytes: 70,
+        newest_payload_max_bytes,
         ..config()
     };
     HeadLog::create(Arc::clone(&backend.store), backend.prefix.clone(), spilling)
@@ -1322,8 +1336,14 @@ async fn spilling_log(backend: &Backend) -> (Writer, Vec<Bytes>, Vec<PreparedAtt
 /// current checkpoint and the evidence that resolves an older commit stay.
 #[tokio::test]
 async fn headlog_collects_objects_below_the_floor_after_the_retention() {
-    for backend in backends() {
-        let (mut writer, payloads, receipts, floor) = spilling_log(&backend).await;
+    // With each spilled payload's object written before its head, and beside it.
+    for (backend, newest_payload_max_bytes) in backends()
+        .into_iter()
+        .map(|backend| (backend, 0))
+        .chain(backends().into_iter().map(|backend| (backend, 4096)))
+    {
+        let (mut writer, payloads, receipts, floor) =
+            spilling_log_with(&backend, newest_payload_max_bytes).await;
         assert_eq!(floor, 8, "batches of four end at 4 and 8");
         // A second checkpoint, so one checkpoint is below the floor.
         for commit in 14..=16_u8 {
@@ -2472,5 +2492,430 @@ async fn headlog_refuses_restaging_a_commit_in_the_other_form() {
             writer.state().head.features,
             vec![PAGED_CHECKPOINTS.to_string()]
         );
+    }
+}
+
+/// A log whose spilled payloads of at most 4,096 bytes ride in the head that
+/// commits their record.
+fn newest_payload_config() -> HeadLogConfig {
+    HeadLogConfig {
+        spill_above_bytes: 70,
+        newest_payload_max_bytes: 4096,
+        ..config()
+    }
+}
+
+/// A new log with [`newest_payload_config`] behind a store whose requests a
+/// test can hold or fail, and its first writer.
+async fn newest_payload_log(backend: &Backend) -> (Arc<GatedStore>, Writer) {
+    let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+    HeadLog::create(
+        Arc::clone(&store),
+        backend.prefix.clone(),
+        newest_payload_config(),
+    )
+    .await
+    .expect("create");
+    let writer = Writer::take_over(store, backend.prefix.clone(), newest_payload_config(), 1)
+        .await
+        .expect("owner");
+    (gated, writer)
+}
+
+/// The object of the spilled payload of `receipt`'s record at `commit`.
+fn spilled_object(backend: &Backend, commit: u64, receipt: &PreparedAttempt) -> Path {
+    backend
+        .prefix
+        .clone()
+        .join("records")
+        .join(format!("{commit:020}-{}", hex(receipt.attempt_id())))
+}
+
+/// Matches the objects of a log's spilled payloads.
+fn spilled_objects(backend: &Backend) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
+    let records = backend.prefix.clone().join("records");
+    move |path| path.prefix_matches(&records)
+}
+
+/// Whether each window record of `writer`'s head is spilled, and its payload's
+/// length in the window.
+fn window_forms(writer: &Writer) -> Vec<(bool, usize)> {
+    writer
+        .state()
+        .head
+        .window
+        .iter()
+        .map(|entry| {
+            let record = Record::decode(entry.encoded.as_slice()).expect("record");
+            (record.spilled.is_some(), record.payload.len())
+        })
+        .collect()
+}
+
+async fn object_bytes(backend: &Backend, path: &Path) -> Option<Bytes> {
+    match backend.store.get(path).await {
+        Ok(result) => Some(result.bytes().await.expect("bytes")),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(error) => panic!("read {path}: {error}"),
+    }
+}
+
+async fn opened_payloads(backend: &Backend) -> Vec<Bytes> {
+    let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+        .await
+        .expect("open");
+    opened
+        .records
+        .into_iter()
+        .map(|entry| entry.record.payload)
+        .collect()
+}
+
+/// A spilled payload within the bound rides in the head that commits its
+/// record, beyond the head budget, while its own object is written beside
+/// that head: a reader that opens or polls before the object exists takes the
+/// payload from the head. The next head refers to the object and holds no
+/// payload.
+#[tokio::test]
+async fn headlog_newest_payload_is_read_from_its_head_before_its_object_exists() {
+    for backend in backends() {
+        let (gated, mut writer) = newest_payload_log(&backend).await;
+        let (mut polling, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open before the commit");
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Hold,
+        );
+        let large = Bytes::from(vec![7_u8; 4000]);
+        let receipt = append(&mut writer, large.clone()).await;
+        let held = gated.wait_held(None).await;
+        let object = spilled_object(&backend, 1, &receipt);
+
+        assert_eq!(writer.state().head.newest_payload, Some(large.clone()));
+        assert_eq!(window_forms(&writer), vec![(true, 0)]);
+        assert_eq!(writer.state().head.features, vec!["newest-payload"]);
+        let stored = object_bytes(&backend, &backend.prefix.clone().join("head"))
+            .await
+            .expect("head");
+        assert!(
+            stored.len() > newest_payload_config().head_budget_bytes,
+            "the stored head of {} bytes holds the payload outside its budget",
+            stored.len()
+        );
+        assert_eq!(object_bytes(&backend, &object).await, None);
+        assert_eq!(opened_payloads(&backend).await, vec![large.clone()]);
+        match polling.poll().await.expect("poll") {
+            Poll::Records(records) => assert_eq!(
+                records
+                    .into_iter()
+                    .map(|entry| (entry.commit, entry.record.payload))
+                    .collect::<Vec<_>>(),
+                vec![(1, large.clone())]
+            ),
+            other => panic!("expected the record, got {other:?}"),
+        }
+
+        gated.deliver(held).await.expect("the object lands");
+        gated.respond(held).expect("answer its write");
+        let small = Bytes::from_static(b"small");
+        append(&mut writer, small.clone()).await;
+        assert_eq!(writer.state().head.newest_payload, None);
+        assert_eq!(window_forms(&writer), vec![(true, 0), (false, 5)]);
+        assert_eq!(object_bytes(&backend, &object).await, Some(large.clone()));
+        assert_eq!(opened_payloads(&backend).await, vec![large, small]);
+    }
+}
+
+/// The write of a payload's object beside its head fails: the commit stands,
+/// and the next commit writes the object from the head's copy before its head
+/// drops the payload. When that write fails too, no later head is prepared
+/// and the head goes on holding the payload, until a write succeeds.
+#[tokio::test]
+async fn headlog_newest_payload_object_is_written_before_a_head_drops_the_payload() {
+    for backend in backends() {
+        let (gated, mut writer) = newest_payload_log(&backend).await;
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Fail,
+        );
+        let first = Bytes::from(vec![1_u8; 3000]);
+        let first_receipt = append(&mut writer, first.clone()).await;
+        // Both writes of the second payload's object fail: the one beside
+        // its head, and the next commit's.
+        for _ in 0..2 {
+            gated.arm_put(
+                object_store_sim::Op::Create,
+                |_, payload| {
+                    payload
+                        .iter()
+                        .next()
+                        .is_some_and(|chunk| chunk.first() == Some(&2))
+                },
+                object_store_sim::fault::Fault::Fail,
+            );
+        }
+        let second = Bytes::from(vec![2_u8; 3000]);
+        let second_receipt = append(&mut writer, second.clone()).await;
+        let first_object = spilled_object(&backend, 1, &first_receipt);
+        assert_eq!(
+            object_bytes(&backend, &first_object).await,
+            Some(first.clone()),
+            "the second commit wrote the first payload's object"
+        );
+        let applied = gated
+            .log()
+            .into_iter()
+            .filter(|applied| applied.path == first_object)
+            .map(|applied| applied.op)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            applied
+                .iter()
+                .filter(|op| **op == object_store_sim::Op::Create)
+                .count(),
+            1,
+            "created once, by the second commit, after the write beside its head failed: {applied:?}"
+        );
+        assert_eq!(writer.state().head.newest_payload, Some(second.clone()));
+
+        let error = writer
+            .prepare(Bytes::from_static(b"third"))
+            .await
+            .expect_err("no head drops a payload whose object is not written");
+        assert!(
+            matches!(error, object_store_occ::headlog::Error::Storage { .. }),
+            "{error}"
+        );
+        assert_eq!(writer.state().head.commit, 2);
+        assert_eq!(
+            object_bytes(&backend, &spilled_object(&backend, 2, &second_receipt)).await,
+            None
+        );
+        assert_eq!(
+            opened_payloads(&backend).await,
+            vec![first.clone(), second.clone()]
+        );
+
+        let third = Bytes::from_static(b"third");
+        append(&mut writer, third.clone()).await;
+        assert_eq!(
+            object_bytes(&backend, &spilled_object(&backend, 2, &second_receipt)).await,
+            Some(second.clone())
+        );
+        assert_eq!(opened_payloads(&backend).await, vec![first, second, third]);
+    }
+}
+
+/// A writer stops after its head committed a payload and before the payload's
+/// object was written. The next writer writes the object from the head it
+/// takes over, and its own head holds no payload; a writer resumed at the same
+/// generation writes it before its first commit.
+#[tokio::test]
+async fn headlog_next_writer_writes_the_newest_payload_object_a_stopped_writer_left() {
+    for backend in backends() {
+        let (gated, mut first) = newest_payload_log(&backend).await;
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Hold,
+        );
+        let large = Bytes::from(vec![9_u8; 2500]);
+        let receipt = append(&mut first, large.clone()).await;
+        gated.wait_held(None).await;
+        drop(first);
+        let object = spilled_object(&backend, 1, &receipt);
+        assert_eq!(object_bytes(&backend, &object).await, None);
+
+        // Resumed at its own generation, the writer finds the payload in the
+        // head and no write of its own to wait for.
+        let mut resumed = Writer::resume(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            1,
+        )
+        .await
+        .expect("resume");
+        assert_eq!(resumed.state().head.newest_payload, Some(large.clone()));
+        let prepared = resumed
+            .prepare(Bytes::from_static(b"never sent"))
+            .await
+            .expect("prepare");
+        assert_eq!(object_bytes(&backend, &object).await, Some(large.clone()));
+        drop((resumed, prepared));
+        backend.store.delete(&object).await.expect("delete");
+
+        let mut second = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        )
+        .await
+        .expect("take over");
+        assert_eq!(second.state().head.lease, 2);
+        assert_eq!(second.state().head.newest_payload, None);
+        assert_eq!(window_forms(&second), vec![(true, 0)]);
+        assert_eq!(object_bytes(&backend, &object).await, Some(large.clone()));
+        assert_eq!(opened_payloads(&backend).await, vec![large.clone()]);
+        let small = Bytes::from_static(b"after the takeover");
+        append(&mut second, small.clone()).await;
+        assert_eq!(opened_payloads(&backend).await, vec![large, small]);
+    }
+}
+
+/// A head whose payload is not the one its newest record refers to is refused
+/// by a reader and by a writer taking the log over, which writes nothing; so
+/// is a head that holds a payload without listing the feature.
+#[tokio::test]
+async fn headlog_head_payload_that_does_not_match_its_record_is_refused() {
+    for backend in backends() {
+        let (gated, mut writer) = newest_payload_log(&backend).await;
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Hold,
+        );
+        let receipt = append(&mut writer, Bytes::from(vec![5_u8; 1000])).await;
+        gated.wait_held(None).await;
+        drop(writer);
+        let head_path = backend.prefix.clone().join("head");
+        let stored = object_bytes(&backend, &head_path).await.expect("head");
+        let head = object_store_occ::headlog::Head::decode(stored).expect("decode");
+
+        let mut other_payload = head.clone();
+        other_payload.newest_payload = Some(Bytes::from(vec![6_u8; 1000]));
+        backend
+            .store
+            .put(&head_path, other_payload.encode_to_vec().into())
+            .await
+            .expect("replace the head");
+        let refused = "Invalid head log: spilled payload does not match its reference";
+        let error = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect_err("a reader refuses the payload");
+        assert_eq!(error.to_string(), refused);
+        let error = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        )
+        .await
+        .err()
+        .expect("a takeover refuses the payload");
+        assert_eq!(error.to_string(), refused);
+        assert_eq!(
+            object_bytes(&backend, &spilled_object(&backend, 1, &receipt)).await,
+            None,
+            "the refused takeover wrote no object"
+        );
+
+        for broken in [
+            object_store_occ::headlog::Head {
+                features: vec![],
+                ..head.clone()
+            },
+            object_store_occ::headlog::Head {
+                newest_payload: Some(Bytes::from(vec![5_u8; 999])),
+                ..head.clone()
+            },
+        ] {
+            backend
+                .store
+                .put(&head_path, broken.encode_to_vec().into())
+                .await
+                .expect("replace the head");
+            let error = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect_err("an inconsistent head is refused");
+            assert_eq!(
+                error.to_string(),
+                "Invalid head log: head holds a payload its newest record does not refer to"
+            );
+        }
+    }
+}
+
+/// The record that fills a batch holds its payload in the head: the batch is
+/// copied with the record's reference while the payload's object is still
+/// unwritten, no head lists the batch until that object exists, and a reader
+/// gets every payload before and after.
+#[tokio::test]
+async fn headlog_batch_of_a_record_whose_payload_the_head_holds() {
+    for backend in backends() {
+        let (gated, mut writer) = newest_payload_log(&backend).await;
+        let mut payloads = vec![];
+        for small in [b"one", b"two"] {
+            payloads.push(Bytes::from_static(small));
+            append(&mut writer, Bytes::from_static(small)).await;
+        }
+        payloads.push(Bytes::from_static(b"three"));
+        append(&mut writer, Bytes::from_static(b"three")).await;
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Hold,
+        );
+        let large = Bytes::from(vec![4_u8; 3500]);
+        payloads.push(large.clone());
+        let receipt = append(&mut writer, large.clone()).await;
+        let held = gated.wait_held(None).await;
+        writer.wait_for_sealing().await;
+        assert!(writer.sealing_error().is_none());
+        let batch = backend
+            .prefix
+            .clone()
+            .join("wal")
+            .join(format!("{:020}", 1));
+        assert!(
+            object_bytes(&backend, &batch).await.is_some(),
+            "the batch of commits 1 to 4 is copied"
+        );
+        let object = spilled_object(&backend, 4, &receipt);
+        assert_eq!(object_bytes(&backend, &object).await, None);
+        assert_eq!(writer.state().head.batches, Vec::<u64>::new());
+        assert_eq!(opened_payloads(&backend).await, payloads);
+
+        gated.deliver(held).await.expect("the object lands");
+        gated.respond(held).expect("answer its write");
+        payloads.push(Bytes::from_static(b"five"));
+        append(&mut writer, Bytes::from_static(b"five")).await;
+        assert_eq!(writer.state().head.batches, vec![4]);
+        assert_eq!(writer.state().head.newest_payload, None);
+        assert_eq!(object_bytes(&backend, &object).await, Some(large));
+        assert_eq!(opened_payloads(&backend).await, payloads);
+    }
+}
+
+/// A spilled payload above the bound is written before the head that commits
+/// its record, which holds no payload.
+#[tokio::test]
+async fn headlog_payload_above_the_bound_is_written_before_its_head() {
+    for backend in backends() {
+        let (gated, mut writer) = newest_payload_log(&backend).await;
+        let large = Bytes::from(vec![8_u8; 4097]);
+        let receipt = append(&mut writer, large.clone()).await;
+        assert_eq!(writer.state().head.newest_payload, None);
+        assert_eq!(writer.state().head.features, Vec::<String>::new());
+        let object = spilled_object(&backend, 1, &receipt);
+        let log = gated.log();
+        let written = log
+            .iter()
+            .position(|applied| applied.path == object)
+            .expect("the payload's object is written");
+        let committed = log
+            .iter()
+            .rposition(|applied| applied.path == backend.prefix.clone().join("head"))
+            .expect("the head is written");
+        assert!(
+            written < committed,
+            "object at {written}, head at {committed}"
+        );
+        assert_eq!(opened_payloads(&backend).await, vec![large]);
     }
 }
