@@ -46,6 +46,10 @@ impl Domain {
         &self.name
     }
 
+    pub(super) fn is_registry(&self) -> bool {
+        self.name.is_empty()
+    }
+
     /// Where the log is, for what it reports.
     pub(super) async fn location(&self) -> String {
         self.inner.take().await.location()
