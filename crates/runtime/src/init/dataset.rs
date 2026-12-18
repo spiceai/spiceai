@@ -935,10 +935,17 @@ impl Runtime {
             StoredReplicaTable::Present {
                 schema,
                 primary_key,
+                recorded_address,
             } => {
                 let replaces_table = self.df.table_exists(&ds.name);
                 self.df
-                    .register_read_replica(ds, schema, primary_key, self.secrets())
+                    .register_read_replica(
+                        ds,
+                        schema,
+                        primary_key,
+                        recorded_address,
+                        self.secrets(),
+                    )
                     .await
                     .inspect_err(|source| {
                         warn_spaced!(
@@ -959,25 +966,25 @@ impl Runtime {
                 }
                 Ok(())
             }
-            StoredReplicaTable::NotArrived => {
-                let message = status::dataset_waiting_for_copy_message(&ds.name.to_string());
-                if let Some(runtime_state_location::StateLocationRole::ReadReplica {
-                    recorded_address,
-                }) = self.state_location_check().and_then(|check| check.role())
-                {
-                    if self.status.dataset_waiting_for_copy(&ds.name).is_none() {
-                        tracing::info!("{message}");
-                    }
-                    self.status
-                        .set_dataset_read_replica(&ds.name, recorded_address, true);
+            StoredReplicaTable::NotArrived {
+                recorded_address,
+                configured_address,
+            } => {
+                let error = Error::ReplicaTableNotArrived {
+                    dataset: ds.name.clone(),
+                    configured_address,
+                };
+                let message = error.to_string();
+                if self.status.dataset_waiting_for_copy(&ds.name).is_none() {
+                    tracing::info!("{message}");
                 }
+                self.status
+                    .set_dataset_read_replica(&ds.name, recorded_address, Some(message));
                 if !self.df.table_exists(&ds.name) {
                     self.status
                         .update_dataset(&ds.name, status::ComponentStatus::Initializing);
                 }
-                Err(Error::ReplicaTableNotArrived {
-                    dataset: ds.name.clone(),
-                })
+                Err(error)
             }
             StoredReplicaTable::NotReplicated => Ok(()),
         }
@@ -3817,16 +3824,18 @@ impl Runtime {
 
                 // A copy's load retries catalog and table arrival. Initializing
                 // here would run writer bootstrap before those retries start.
-                use data_accelerator_api::StoredReplicaTable;
                 match self.stored_replica_table(&ds).await {
-                    Ok(StoredReplicaTable::NotReplicated) => {}
-                    Ok(StoredReplicaTable::Present { .. } | StoredReplicaTable::NotArrived) => {
-                        if let Some(runtime_state_location::StateLocationRole::ReadReplica {
-                            recorded_address,
-                        }) = self.state_location_check().and_then(|check| check.role())
-                        {
-                            status.set_dataset_read_replica(&ds.name, recorded_address, false);
+                    Ok(data_accelerator_api::StoredReplicaTable::NotReplicated) => {}
+                    Ok(
+                        data_accelerator_api::StoredReplicaTable::Present {
+                            recorded_address, ..
                         }
+                        | data_accelerator_api::StoredReplicaTable::NotArrived {
+                            recorded_address,
+                            ..
+                        },
+                    ) => {
+                        status.set_dataset_read_replica(&ds.name, recorded_address, None);
                         return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
                     }
                     Err(source) => {
@@ -5625,6 +5634,7 @@ mod tests {
     };
     use crate::parameters::ParameterSpec;
     use async_trait::async_trait;
+    use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
     use datafusion::datasource::TableProvider;
     use std::any::Any;
     use std::future::Future;
@@ -5920,8 +5930,10 @@ mod tests {
             "late table remains initializing while it arrives"
         );
         assert_eq!(
-            replica.status.dataset_waiting_for_copy(&late).as_deref(),
-            Some("Dataset 'orders_late' (cayenne) has not arrived in the copy yet.")
+            replica.status.dataset_waiting_for_copy(&late),
+            Some(format!(
+                "Dataset 'orders_late' (cayenne) has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+            ))
         );
         assert_eq!(
             replica.status.get_dataset_statuses().get(&late),
@@ -7535,11 +7547,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             &self,
             _source: &dyn runtime_acceleration::AccelerationSource,
             _declared_from: &str,
-        ) -> std::result::Result<
-            data_accelerator_api::StoredReplicaTable,
-            data_accelerator_api::StoredReplicaTableError,
-        > {
-            Err(data_accelerator_api::StoredReplicaTableError::Unsupported)
+        ) -> std::result::Result<StoredReplicaTable, StoredReplicaTableError> {
+            Err(StoredReplicaTableError::Unsupported)
         }
 
         fn supports_scan_replanning(

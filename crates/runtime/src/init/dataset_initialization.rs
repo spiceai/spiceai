@@ -523,6 +523,7 @@ pub(super) mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use async_trait::async_trait;
+    use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
     use data_components::arrow::write::MemTable;
     use datafusion::datasource::TableProvider;
 
@@ -976,10 +977,7 @@ pub(super) mod tests {
             &self,
             source: &dyn runtime_acceleration::AccelerationSource,
             declared_from: &str,
-        ) -> std::result::Result<
-            data_accelerator_api::StoredReplicaTable,
-            data_accelerator_api::StoredReplicaTableError,
-        > {
+        ) -> std::result::Result<StoredReplicaTable, StoredReplicaTableError> {
             self.inner.stored_replica_table(source, declared_from).await
         }
 

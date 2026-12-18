@@ -2259,7 +2259,9 @@ mod replica_open_tests {
         let replica_source = source(directory.path(), "replica", &check);
         assert!(matches!(
             replica.stored_replica_table(&replica_source, "sink:").await,
-            Ok(StoredReplicaTable::NotArrived)
+            Ok(StoredReplicaTable::NotArrived { recorded_address, configured_address })
+                if recorded_address.as_ref() == recorded
+                    && configured_address == location.as_str()
         ));
 
         let catalog_prefix = prefix.join("cayenne").join("v1").join("catalog");
@@ -2326,7 +2328,9 @@ mod replica_open_tests {
             .expect("the dataset head arrived");
         assert!(matches!(
             replica.stored_replica_table(&replica_source, "sink:").await,
-            Ok(StoredReplicaTable::NotArrived)
+            Ok(StoredReplicaTable::NotArrived { recorded_address, configured_address })
+                if recorded_address.as_ref() == recorded
+                    && configured_address == location.as_str()
         ));
     }
 
@@ -2621,6 +2625,7 @@ mod replica_open_tests {
         let data_accelerator_api::StoredReplicaTable::Present {
             schema,
             primary_key,
+            recorded_address: stored_writer,
         } = replica
             .stored_replica_table(&replica_source, "sink:")
             .await
@@ -2633,6 +2638,7 @@ mod replica_open_tests {
             &Schema::new(vec![Field::new("OrderId", DataType::Int64, false)])
         );
         assert_eq!(primary_key, ["OrderId"]);
+        assert_eq!(stored_writer, recorded_address);
         let role = replica
             .writer_role(&replica_source)
             .await

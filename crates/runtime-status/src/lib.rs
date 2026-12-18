@@ -176,8 +176,10 @@ pub fn read_replica_status_message(recorded_address: &str) -> String {
 
 /// Why a dataset on a replicated location remains initializing.
 #[must_use]
-pub fn dataset_waiting_for_copy_message(dataset: &str) -> String {
-    format!("Dataset '{dataset}' (cayenne) has not arrived in the copy yet.")
+pub fn dataset_waiting_for_copy_message(dataset: &str, location: &str) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+    )
 }
 
 /// Refusal of a refresh sent to a dataset served from a copy.
@@ -257,7 +259,7 @@ enum WriterEntry {
     Shared(DatasetWriter),
     ReadReplica {
         recorded_address: Arc<str>,
-        waiting: bool,
+        waiting_message: Option<String>,
     },
     NotShared,
 }
@@ -485,7 +487,7 @@ impl RuntimeStatus {
         &self,
         dataset: &TableReference,
         recorded_address: Arc<str>,
-        waiting: bool,
+        waiting_message: Option<String>,
     ) {
         self.dataset_writers
             .write()
@@ -494,7 +496,7 @@ impl RuntimeStatus {
                 dataset.clone(),
                 WriterEntry::ReadReplica {
                     recorded_address,
-                    waiting,
+                    waiting_message,
                 },
             );
     }
@@ -502,14 +504,17 @@ impl RuntimeStatus {
     /// The loading reason for a dataset waiting for its table to arrive.
     #[must_use]
     pub fn dataset_waiting_for_copy(&self, dataset: &TableReference) -> Option<String> {
-        matches!(
-            self.dataset_writers
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(dataset),
-            Some(WriterEntry::ReadReplica { waiting: true, .. })
-        )
-        .then(|| dataset_waiting_for_copy_message(&dataset.to_string()))
+        match self
+            .dataset_writers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(dataset)
+        {
+            Some(WriterEntry::ReadReplica {
+                waiting_message, ..
+            }) => waiting_message.clone(),
+            _ => None,
+        }
     }
 
     /// The recorded writer address for a dataset on a replicated copy.
@@ -1396,8 +1401,8 @@ mod tests {
             "This instance is a read replica of 's3://us-bucket/spice'."
         );
         assert_eq!(
-            dataset_waiting_for_copy_message("orders"),
-            "Dataset 'orders' (cayenne) has not arrived in the copy yet."
+            dataset_waiting_for_copy_message("orders", "s3://eu-bucket/spice"),
+            "Dataset 'orders' (cayenne) has not arrived in 's3://eu-bucket/spice' yet. Check that replication into this location is running; the instance retries."
         );
     }
 

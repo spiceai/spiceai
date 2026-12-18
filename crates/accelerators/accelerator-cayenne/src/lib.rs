@@ -4801,6 +4801,10 @@ impl DataAccelerator for CayenneAccelerator {
                 });
             }
         };
+        let not_arrived = || StoredReplicaTable::NotArrived {
+            recorded_address: Arc::clone(&recorded_address),
+            configured_address: check.location().to_owned(),
+        };
 
         let catalog = match self.shared_native_catalog(source).await {
             Ok(Some(catalog))
@@ -4818,7 +4822,7 @@ impl DataAccelerator for CayenneAccelerator {
             }
             Ok(None) => return Ok(StoredReplicaTable::NotReplicated),
             Err(error) if Self::copy_table_not_arrived(error.as_ref()) => {
-                return Ok(StoredReplicaTable::NotArrived);
+                return Ok(not_arrived());
             }
             Err(error) => return Err(StoredReplicaTableError::Storage { source: error }),
         };
@@ -4850,10 +4854,13 @@ impl DataAccelerator for CayenneAccelerator {
             Ok(table) => Ok(StoredReplicaTable::Present {
                 schema: table.schema,
                 primary_key: table.primary_key,
+                recorded_address,
             }),
-            Err(cayenne::CatalogError::TableNotFound { .. }) => Ok(StoredReplicaTable::NotArrived),
-            Err(error) if Self::copy_table_not_arrived(&error) => {
-                Ok(StoredReplicaTable::NotArrived)
+            Err(error)
+                if matches!(&error, cayenne::CatalogError::TableNotFound { .. })
+                    || Self::copy_table_not_arrived(&error) =>
+            {
+                Ok(not_arrived())
             }
             Err(error) => Err(StoredReplicaTableError::Storage {
                 source: Box::new(error),

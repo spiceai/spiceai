@@ -573,12 +573,16 @@ impl AcceleratorEngineRegistry {
 pub enum StoredReplicaTable {
     /// The dataset's acceleration is not on a replicated copy.
     NotReplicated,
-    /// The catalog or table has not arrived at the copy.
-    NotArrived,
-    /// The copy records the table's Arrow schema and primary key column names.
+    /// The catalog or table has not arrived. Carries the writer and copy addresses.
+    NotArrived {
+        recorded_address: Arc<str>,
+        configured_address: String,
+    },
+    /// The table's Arrow schema and primary key column names, with the writer's address.
     Present {
         schema: SchemaRef,
         primary_key: Vec<String>,
+        recorded_address: Arc<str>,
     },
 }
 

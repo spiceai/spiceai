@@ -2489,9 +2489,22 @@ impl DataFusion {
         Ok(is_ready)
     }
 
+    fn dataset_read_replica(&self, name: &TableReference) -> Option<Arc<str>> {
+        if self.state_location_check.as_ref().is_none_or(|check| {
+            matches!(
+                check.role(),
+                Some(runtime_state_location::StateLocationRole::Writer)
+            )
+        }) {
+            return None;
+        }
+        // A pending check can finish and publish a replica before this lookup.
+        self.runtime_status.dataset_read_replica(name)
+    }
+
     /// Check for a replicated acceleration before any write routing or buffering.
     pub(crate) fn refuse_read_replica_write(&self, name: &TableReference) -> Result<()> {
-        if let Some(recorded_address) = self.runtime_status.dataset_read_replica(name) {
+        if let Some(recorded_address) = self.dataset_read_replica(name) {
             return Err(Error::WriteOnReadReplica {
                 dataset: name.to_string(),
                 recorded_address,
@@ -2501,7 +2514,7 @@ impl DataFusion {
     }
 
     fn refuse_read_replica_refresh(&self, name: &TableReference) -> Result<()> {
-        if let Some(recorded_address) = self.runtime_status.dataset_read_replica(name) {
+        if let Some(recorded_address) = self.dataset_read_replica(name) {
             return Err(Error::RefreshOnReadReplica {
                 dataset: name.to_string(),
                 recorded_address,
@@ -4505,6 +4518,7 @@ impl DataFusion {
         dataset: &Dataset,
         schema: SchemaRef,
         primary_key: Vec<String>,
+        recorded_address: Arc<str>,
         secrets: Arc<TokioRwLock<Secrets>>,
     ) -> Result<()> {
         let name = &dataset.name;
@@ -4564,22 +4578,6 @@ impl DataFusion {
                     )
                     .await
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                let recorded_address = df
-                    .accelerator_engine_registry
-                    .get_accelerator_engine(settings.engine)
-                    .await
-                    .ok_or_else(|| {
-                        DataFusionError::Execution("Cayenne accelerator is unavailable".into())
-                    })?
-                    .writer_role(&source)
-                    .await
-                    .filter(|role| !*role.writes.borrow())
-                    .and_then(|role| role.read_replica_of)
-                    .ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "The stored Cayenne table did not open on the copy".into(),
-                        )
-                    })?;
                 let federated = FederatedTable::read_replica(
                     schema,
                     constraints,
@@ -7127,7 +7125,7 @@ impl DataFusion {
                 writers.remove(&dataset.name);
             }
             self.runtime_status
-                .set_dataset_read_replica(&dataset.name, recorded_address, false);
+                .set_dataset_read_replica(&dataset.name, recorded_address, None);
         } else if let Some(writers) = &mut writers {
             tracing::warn!(
                 "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
@@ -9828,6 +9826,47 @@ mod tests {
     use crate::builder::RuntimeBuilder;
 
     use super::*;
+
+    #[tokio::test]
+    async fn read_replica_refusals_skip_lookup_on_writer_and_without_state_location() {
+        use runtime_state_location::{StateLocationCheck, StateLocationRole};
+
+        let mut df = DataFusion::builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            Handle::current(),
+        )
+        .build();
+        let dataset = TableReference::bare("Orders");
+        let recorded_address = "s3://writer/state";
+        // Seed an entry whose lookup would reject both operations.
+        df.runtime_status
+            .set_dataset_read_replica(&dataset, recorded_address.into(), None);
+        let writer = StateLocationCheck::new(recorded_address);
+        writer.pass(StateLocationRole::Writer);
+
+        let outcomes = [None, Some(writer)].map(|check| {
+            df.state_location_check = check;
+            [
+                df.refuse_read_replica_write(&dataset),
+                df.refuse_read_replica_refresh(&dataset),
+            ]
+            .map(|result| result.map_err(|error| error.to_string()))
+        });
+        assert_eq!(outcomes, [[Ok(()), Ok(())], [Ok(()), Ok(())]]);
+
+        df.state_location_check = Some(StateLocationCheck::new("s3://copy/state"));
+        assert!(matches!(
+            df.refuse_read_replica_write(&dataset),
+            Err(Error::WriteOnReadReplica { dataset, recorded_address })
+                if dataset == "Orders" && recorded_address.as_ref() == "s3://writer/state"
+        ));
+        assert!(matches!(
+            df.refuse_read_replica_refresh(&dataset),
+            Err(Error::RefreshOnReadReplica { dataset, recorded_address })
+                if dataset == "Orders" && recorded_address.as_ref() == "s3://writer/state"
+        ));
+    }
 
     /// An append cancelled while the job measuring it waits for a CPU thread
     /// keeps none of its rows alive: the job holds them only weakly, and does
