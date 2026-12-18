@@ -169,8 +169,9 @@ steps:
   - query: SELECT c.c_segment, count(*), sum(o.o_total) FROM orders o JOIN customers c ON o.o_custkey = c.c_id GROUP BY c.c_segment
     eventually: 30s
 
-  # Data in an S3 state location: deletion vectors are objects in the bucket,
-  # none is on local disk, and nothing is at a local `s3:` path.
+  # Data in an S3 state location: the deletion vectors too large to carry in
+  # the metastore record are objects in the bucket, none is on local disk, and
+  # nothing is at a local `s3:` path.
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, min: 1 }
   - assert-files: { lacks: ['(^|/)s3:', '\.arrow$'] }
 
@@ -182,10 +183,10 @@ steps:
   # 180 s of CDC updates and deletes at a fixed rate: the dataset's objects in
   # the state location, sampled every 10 s, stay under a bound, the data files
   # and deletion vectors stay within their bounds afterwards, and the table
-  # still matches the source (#16133). The samples also trend upward, which
-  # the ledger records: a retired file is deleted only after the one-hour data
-  # file retention, so every file the churn retires is still stored when the
-  # samples are taken.
+  # still matches the source (#16133). A retired file is deleted only after
+  # the one-hour data file retention, so every file the churn retires is still
+  # stored when the samples are taken; the churn's small deletion vectors add
+  # no object (#17073).
   - background:
       id: churn
       source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991" }
@@ -203,7 +204,7 @@ steps:
   # After 20 s with no further change.
   - sleep: 20s
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, min: 1, max: 400 }
-  # Each CDC commit writes its deletion vectors as their own objects, so the
-  # churn leaves more than this bound; the ledger expects that until #17073.
+  # A CDC commit's small deletion vectors ride in its metastore record rather
+  # than as their own objects, so the churn adds none (#17073).
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
   - assert-log: { lacks: ['falling back to full snapshot rewrite'] }

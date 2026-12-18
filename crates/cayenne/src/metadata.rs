@@ -230,6 +230,41 @@ pub struct DeleteFile {
     /// sequence. Legacy rows (pre-feature) and pure deletes leave this `None` and
     /// fall back to the `cayenne_insert_record` table.
     pub reinsert_sequence: Option<i64>,
+    /// The deletes themselves, for a vector the metastore carries in its commit
+    /// record instead of an object at `path`, which is then a name only and is
+    /// never read, written or deleted. Only a table whose data is in the
+    /// object-native location writes one; the `SQLite` metastore refuses it.
+    #[serde(default)]
+    pub inline: Option<InlineDeletes>,
+}
+
+impl DeleteFile {
+    /// Whether the deletes are carried in the metastore rather than an object.
+    #[must_use]
+    pub fn is_inline(&self) -> bool {
+        self.inline.is_some()
+    }
+}
+
+/// The deletes of a deletion vector carried in the metastore commit record
+/// (`cayenne_metastore_actions::proto::InlineDeletes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineDeletes {
+    /// How `payload` is encoded.
+    pub encoding: InlineDeletesEncoding,
+    /// The encoded keys or positions.
+    pub payload: Vec<u8>,
+}
+
+/// How [`InlineDeletes::payload`] is encoded
+/// (`cayenne_metastore_actions::proto::InlineDeletesEncoding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InlineDeletesEncoding {
+    /// Row keys, distinct and ascending, each a varint length then its bytes.
+    SortedKeys,
+    /// File-local row positions, distinct and ascending, each a varint
+    /// difference from the one before.
+    SortedPositions,
 }
 
 /// Metadata about a partition in a table.
@@ -2702,6 +2737,8 @@ pub struct InlinedDataStats {
     pub tombstone_entry_count: i64,
     /// Total serialized tombstone-key bytes stored inline.
     pub tombstone_ipc_bytes: i64,
+    /// The lowest sequence of an inline entry; `None` with none.
+    pub min_sequence: Option<i64>,
 }
 
 /// Metastore bytes a `cayenne_inlined_delete` row costs beyond its `delete_ipc`

@@ -1,0 +1,54 @@
+name: null-safe-correlated-aggregates
+duration: 3s
+description: Null-safe correlated scalar, EXISTS and NOT EXISTS aggregates must match PostgreSQL, including
+  an unmatched key.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: null-safe-correlated-aggregates
+  datasets:
+  - from: postgres:public.t
+    name: t
+    params: ${sources.src.params}
+  - from: postgres:public.u
+    name: u
+    params: ${sources.src.params}
+sources:
+  src:
+    kind: postgres
+variants:
+  cayenne:
+    datasets:
+      '*':
+        acceleration:
+          enabled: true
+          engine: cayenne
+          mode: file
+defaults:
+  expect:
+    oracle: src
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+steps:
+- source-exec:
+    src: |-
+      CREATE TABLE t(id bigint PRIMARY KEY,k bigint);
+      INSERT INTO t VALUES (1,1),(2,NULL),(3,2);
+      CREATE TABLE u(k bigint);
+      INSERT INTO u VALUES (1),(NULL);
+- start: {}
+- query: SELECT o.id,(SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k) AS z FROM t o
+  protocols:
+  - flight
+  - http
+- query: SELECT count(*) AS n FROM t o WHERE EXISTS (SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT
+    FROM o.k)
+  protocols:
+  - flight
+  - http
+- query: SELECT count(*) AS n FROM t o WHERE NOT EXISTS (SELECT count(*) AS z FROM u i WHERE i.k IS NOT
+    DISTINCT FROM o.k)
+  protocols:
+  - flight
+  - http
