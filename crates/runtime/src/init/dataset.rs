@@ -5993,8 +5993,7 @@ mod tests {
                     .df
                     .refresh_table(&table_ref, None)
                     .await
-                    .err()
-                    .expect("refuse API refresh")
+                    .expect_err("refuse API refresh")
                     .to_string(),
                 refresh_error
             );
@@ -6010,8 +6009,7 @@ mod tests {
                 accelerated
                     .trigger_reload()
                     .await
-                    .err()
-                    .expect("refuse direct reload trigger")
+                    .expect_err("refuse direct reload trigger")
                     .to_string(),
                 refresh_error
             );
