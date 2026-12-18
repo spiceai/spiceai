@@ -1,5 +1,5 @@
 name: state-location-down-at-start
-duration: 120s
+duration: 119s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
   metastore from `runtime.state.location` while its accelerator initializes.
@@ -133,12 +133,14 @@ steps:
   # Down while spiced starts: the store comes back once the dataset's
   # initialization has failed reading it. Only a start with the store down
   # fails that way; the outages above fail the dataset's creation, or its
-  # initialization for another reason.
+  # initialization for another reason, which the first check confirms. The
+  # store client gives up after up to 180 s of retries.
+  - assert-log: { count: { 'Acceleration initialization failed: Generic S3 error': 0 } }
   - kill-spiced: {}
   - stop-source: lake
   - start: { wait: false }
   - assert-log: { count: { 'Acceleration initialization failed: Generic S3 error': '>=1' } }
-    eventually: 60s
+    eventually: 180s
   - start-source: lake
   - query: SELECT * FROM items
     eventually: 180s
