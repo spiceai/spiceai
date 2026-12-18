@@ -2444,12 +2444,506 @@
       "type": "timeseries"
     },
     {
-      "collapsed": true,
+      "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 58
+      },
+      "id": 1000,
+      "panels": [],
+      "title": "\ud83e\udd16 AI Models",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 59
+      },
+      "id": 1001,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model) (increase(llm_requests{instance=~\"($instances)\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Requests by Model",
+      "type": "timeseries",
+      "description": "Requests sent to each model."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 59
+      },
+      "id": 1002,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile($percentile, sum by (le, model) (rate(llm_internal_request_duration_ms_bucket{instance=~\"($instances)\"}[$__rate_interval])))",
+          "legendFormat": "{{model}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Request Duration by Model",
+      "type": "timeseries",
+      "description": "Time to the complete response, at the selected percentile. For a streamed request, time to its last chunk."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 59
+      },
+      "id": 1003,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model) (increase(llm_failures{instance=~\"($instances)\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Failures by Model",
+      "type": "timeseries",
+      "description": "Requests to each model that returned an error."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 67
+      },
+      "id": 1004,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model) (increase(llm_prompt_tokens_total{instance=~\"($instances)\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Prompt Tokens by Model",
+      "type": "timeseries",
+      "description": "Input tokens consumed, as reported by the model provider."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 67
+      },
+      "id": 1005,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model) (increase(llm_completion_tokens_total{instance=~\"($instances)\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Completion Tokens by Model",
+      "type": "timeseries",
+      "description": "Output tokens produced, as reported by the model provider."
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 74
       },
       "id": 600,
       "panels": [
@@ -2514,7 +3008,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 59
+            "y": 75
           },
           "id": 601,
           "options": {
@@ -2610,7 +3104,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 59
+            "y": 75
           },
           "id": 602,
           "options": {
@@ -2654,7 +3148,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 59
+        "y": 75
       },
       "id": 700,
       "panels": [
@@ -2719,7 +3213,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 67
+            "y": 83
           },
           "id": 701,
           "options": {
@@ -2815,7 +3309,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 67
+            "y": 83
           },
           "id": 702,
           "options": {
@@ -2911,7 +3405,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 67
+            "y": 83
           },
           "id": 703,
           "options": {
@@ -3020,7 +3514,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 74
+            "y": 90
           },
           "id": 704,
           "options": {
@@ -3115,7 +3609,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 74
+            "y": 90
           },
           "id": 705,
           "options": {
@@ -3159,7 +3653,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 60
+        "y": 76
       },
       "id": 906,
       "panels": [
@@ -3228,7 +3722,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 82
+            "y": 98
           },
           "id": 908,
           "options": {
@@ -3325,7 +3819,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 82
+            "y": 98
           },
           "id": 909,
           "options": {
@@ -3367,7 +3861,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 61
+        "y": 77
       },
       "id": 800,
       "panels": [
@@ -3432,7 +3926,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 90
+            "y": 106
           },
           "id": 801,
           "options": {
@@ -3527,7 +4021,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 90
+            "y": 106
           },
           "id": 802,
           "options": {
@@ -3622,7 +4116,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 97
+            "y": 113
           },
           "id": 803,
           "options": {
@@ -3717,7 +4211,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 97
+            "y": 113
           },
           "id": 804,
           "options": {
@@ -3761,7 +4255,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 62
+        "y": 78
       },
       "id": 915,
       "panels": [
@@ -3830,7 +4324,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 105
+            "y": 121
           },
           "id": 916,
           "options": {
@@ -3927,7 +4421,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 105
+            "y": 121
           },
           "id": 917,
           "options": {
@@ -4024,7 +4518,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 105
+            "y": 121
           },
           "id": 918,
           "options": {
@@ -4066,7 +4560,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 63
+        "y": 79
       },
       "id": 920,
       "panels": [
@@ -4131,7 +4625,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 113
+            "y": 129
           },
           "id": 921,
           "options": {
@@ -4228,7 +4722,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 113
+            "y": 129
           },
           "id": 922,
           "options": {
@@ -4347,7 +4841,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 121
+            "y": 137
           },
           "id": 923,
           "options": {
@@ -4444,7 +4938,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 121
+            "y": 137
           },
           "id": 924,
           "options": {
@@ -4541,7 +5035,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 121
+            "y": 137
           },
           "id": 925,
           "options": {
@@ -4638,7 +5132,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 129
+            "y": 145
           },
           "id": 926,
           "options": {
@@ -4735,7 +5229,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 129
+            "y": 145
           },
           "id": 927,
           "options": {
@@ -4832,7 +5326,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 129
+            "y": 145
           },
           "id": 928,
           "options": {
@@ -4889,7 +5383,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 64
+        "y": 80
       },
       "id": 914,
       "panels": [
@@ -4957,7 +5451,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 137
+            "y": 153
           },
           "id": 910,
           "options": {
@@ -5055,7 +5549,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 137
+            "y": 153
           },
           "id": 911,
           "options": {
@@ -5153,7 +5647,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 145
+            "y": 161
           },
           "id": 912,
           "options": {
@@ -5251,7 +5745,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 145
+            "y": 161
           },
           "id": 913,
           "options": {
@@ -5294,7 +5788,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 65
+        "y": 81
       },
       "id": 900,
       "panels": [
@@ -5358,7 +5852,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 336
+            "y": 352
           },
           "id": 901,
           "options": {
@@ -5453,7 +5947,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 336
+            "y": 352
           },
           "id": 902,
           "options": {
@@ -5548,7 +6042,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 336
+            "y": 352
           },
           "id": 903,
           "options": {
@@ -5643,7 +6137,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 343
+            "y": 359
           },
           "id": 904,
           "options": {
@@ -5770,7 +6264,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 343
+            "y": 359
           },
           "id": 905,
           "options": {
