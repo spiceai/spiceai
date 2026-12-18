@@ -40,6 +40,25 @@ use prost::Message;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+tokio::task_local! {
+    static REPLICA_CATALOG_VIEW: ReplicaCatalogView;
+}
+
+/// The catalog state a provider has adopted for scans, even when the shared
+/// log has already followed another commit.
+#[derive(Clone)]
+pub(crate) struct ReplicaCatalogView {
+    pub(crate) followed: crate::catalog::FollowedCommits,
+    pub(crate) reader: Arc<DatasetStateReader>,
+    domain: Arc<Domain>,
+}
+
+impl ReplicaCatalogView {
+    pub(crate) async fn scope<F: std::future::Future>(&self, read: F) -> F::Output {
+        REPLICA_CATALOG_VIEW.scope(self.clone(), read).await
+    }
+}
+
 impl Domain {
     /// The dataset this log holds; empty for the name registry.
     pub(super) fn dataset_name(&self) -> &str {
@@ -444,6 +463,11 @@ impl Domain {
     /// The state is the committed one, unless the caller reads the buffered
     /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        if let Ok(Some(reader)) = REPLICA_CATALOG_VIEW.try_with(|view| {
+            std::ptr::eq(self, Arc::as_ptr(&view.domain)).then(|| Arc::clone(&view.reader))
+        }) {
+            return Ok(reader);
+        }
         let buffered = crate::catalog::reads_buffered();
         let published = if buffered {
             self.inner.published_buffered()
@@ -455,6 +479,19 @@ impl Domain {
         }
         // A returned lease of a log that serves reads holds the state it published.
         Ok(Arc::clone(self.take_serving().await?.state_for_read()))
+    }
+
+    pub(super) async fn follow_replica_view(
+        self: &Arc<Self>,
+        served: u64,
+    ) -> CatalogResult<ReplicaCatalogView> {
+        let mut inner = self.inner.take().await;
+        let followed = inner.follow(served).await?;
+        Ok(ReplicaCatalogView {
+            followed,
+            reader: Arc::clone(inner.readers_state()),
+            domain: Arc::clone(self),
+        })
     }
 
     /// Initialization owns its retry loop, so it must not wait inside a read

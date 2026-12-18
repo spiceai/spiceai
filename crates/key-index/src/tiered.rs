@@ -1432,6 +1432,18 @@ impl TieredIndex {
         }
     }
 
+    /// An independently mutable index over the runs pinned by `view`.
+    /// The shared Bloom filter can acquire extra keys but never loses one.
+    #[must_use]
+    pub fn from_view(view: &IndexView) -> Self {
+        Self {
+            encoder: Arc::clone(&view.encoder),
+            layers: ArcSwap::new(Arc::clone(&view.layers)),
+            swap: Mutex::new(()),
+            merging: Mutex::new(()),
+        }
+    }
+
     /// Call `f` with every candidate row for the encoded `key` in the current
     /// layers, as [`IndexView::candidates`] does.
     pub fn candidates(&self, key: &[u8], f: impl FnMut(Candidate<'_>)) {
@@ -1489,6 +1501,7 @@ impl TieredIndex {
             },
             |_| FileState::Pending(0),
             |_| true,
+            false,
             prefilled,
         );
     }
@@ -1500,7 +1513,7 @@ impl TieredIndex {
     /// between its write and this call) is retired at once instead of being
     /// covered forever. A run none of whose files is live is dropped.
     pub fn publish_visible(&self, add: Vec<IndexRun>, live: &HashSet<&str>) {
-        self.publish_visible_runs(add, live, None);
+        self.publish_visible_runs(add, live, false, None);
     }
 
     /// [`Self::publish_visible`] of runs whose keys [`Self::prefill`] inserted.
@@ -1510,13 +1523,20 @@ impl TieredIndex {
         live: &HashSet<&str>,
         prefilled: &Prefilled,
     ) {
-        self.publish_visible_runs(add, live, Some(prefilled));
+        self.publish_visible_runs(add, live, false, Some(prefilled));
+    }
+
+    /// Keep an existing owner's postings for each already-covered file, and
+    /// admit the new run only for its remaining live files.
+    pub fn publish_followed(&self, add: Vec<IndexRun>, live: &HashSet<&str>) {
+        self.publish_visible_runs(add, live, true, None);
     }
 
     fn publish_visible_runs(
         &self,
         add: Vec<IndexRun>,
         live: &HashSet<&str>,
+        keep_existing_coverage: bool,
         prefilled: Option<&Prefilled>,
     ) {
         self.publish_runs(
@@ -1530,6 +1550,7 @@ impl TieredIndex {
                 }
             },
             RunEntry::any_live,
+            keep_existing_coverage,
             prefilled,
         );
     }
@@ -1541,14 +1562,16 @@ impl TieredIndex {
     /// words ([`IndexRun::encoding`]), and none of its files is already
     /// covered by a live run (including one added before it in `add`): each
     /// live file is covered by one run, so a lookup returns each of its rows
-    /// once. A run that fails either is dropped whole, and those of its files
-    /// no other run covers are read in full.
+    /// once. A followed run can contribute only files without an existing
+    /// owner. Other publications reject overlapping runs as a whole, and
+    /// files no other run covers are read in full.
     fn publish_runs(
         &self,
         add: Vec<IndexRun>,
         retire: impl Fn(&str, FileState) -> FileState,
         initial: impl Fn(&str) -> FileState,
         admit: impl Fn(&[FileState]) -> bool,
+        keep_existing_coverage: bool,
         prefilled: Option<&Prefilled>,
     ) {
         let _swap = self.swap.lock();
@@ -1569,13 +1592,22 @@ impl TieredIndex {
             .collect();
         let mut admitted: Vec<(IndexRun, Arc<[FileState]>)> = Vec::with_capacity(add.len());
         for run in add.into_iter().filter(|run| run.encoding == encoding) {
-            let states: Arc<[FileState]> = run.files.iter().map(|file| initial(file)).collect();
-            let overlaps = run
+            let mut overlaps = false;
+            let states: Arc<[FileState]> = run
                 .files
                 .iter()
-                .zip(states.iter())
-                .any(|(file, state)| state.is_live() && covered.contains(file));
-            if overlaps || !admit(&states) {
+                .map(|file| {
+                    let state = initial(file);
+                    if state.is_live() && covered.contains(file) {
+                        overlaps = true;
+                        if keep_existing_coverage {
+                            return FileState::Retired;
+                        }
+                    }
+                    state
+                })
+                .collect();
+            if (overlaps && !keep_existing_coverage) || !admit(&states) {
                 continue;
             }
             covered.extend(
@@ -1727,6 +1759,30 @@ impl TieredIndex {
         self.layers
             .store(Arc::new(Layers::new(runs, Arc::clone(&now.filter))));
         Ok(true)
+    }
+
+    /// Reconcile a committed replica listing. A retained run may already
+    /// contain a file that became visible in this revision. Its postings can
+    /// become active if no other run owns that file.
+    pub fn reconcile_followed(&self, live: &HashSet<&str>) -> bool {
+        let _swap = self.swap.lock();
+        let current = self.layers.load_full();
+        let mut newly_covered = HashSet::new();
+        let (runs, changed) = transition_runs(&current.runs, |file, state| {
+            let Some(&name) = live.get(file) else {
+                return FileState::Retired;
+            };
+            if state.is_live() || (!current.covered.contains(file) && newly_covered.insert(name)) {
+                FileState::Seen
+            } else {
+                FileState::Retired
+            }
+        });
+        if changed {
+            self.layers
+                .store(Arc::new(Layers::new(runs, Arc::clone(&current.filter))));
+        }
+        changed
     }
 
     /// Bring the index in line with `live`, the complete set of files a

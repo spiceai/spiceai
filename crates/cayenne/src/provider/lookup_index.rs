@@ -87,7 +87,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::memory_account::{CayenneMemoryAccount, LookupIndexReservation};
-use crate::catalog::MetadataCatalog;
+use crate::catalog::{DataWriteGate, MetadataCatalog};
 use crate::metadata::IndexRunRecord;
 use arc_swap::ArcSwap;
 use arrow::array::{Array, ArrayRef, AsArray};
@@ -665,6 +665,17 @@ impl LookupIndexView {
             .iter()
             .map(|shape| shape.persisted_dir())
             .zip(self.views.iter().cloned())
+            .collect()
+    }
+
+    fn held_runs(&self) -> HashSet<RunId> {
+        self.persisted_views()
+            .into_iter()
+            .flat_map(|(key, view)| {
+                view.run_list()
+                    .into_iter()
+                    .map(move |run| (key.clone(), run_file_name(&run)))
+            })
             .collect()
     }
 
@@ -1576,6 +1587,9 @@ impl LookupIndexState {
     /// an error when they could not all be written.
     pub(crate) async fn persist_for_snapshot(&self) -> Option<Result<PersistedRunsHold, String>> {
         let persisted_runs = Arc::clone(self.persisted_runs.get()?);
+        if !persisted_runs.writes.allows() {
+            return None;
+        }
         Some(
             persisted_runs
                 .flush(|| self.index.load().persisted_views())
@@ -1591,16 +1605,22 @@ impl LookupIndexState {
     pub(crate) async fn open_persisted_runs(
         self: &Arc<Self>,
         store: Arc<dyn ObjectStore>,
-        catalog: Arc<dyn MetadataCatalog>,
-        table_id: String,
+        table: PersistedTable,
         location: &datafusion::datasource::listing::ListingTableUrl,
         live: Vec<String>,
-        in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
+        registered: Option<Vec<IndexRunRecord>>,
     ) {
         let coordinator = PersistenceCoordinator::for_location(location.to_string());
-        let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
         let owner = Arc::new(());
-        *generation = Arc::downgrade(&owner);
+        let generation = if table.writes.allows() {
+            let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
+            if table.writes.allows() {
+                *generation = Arc::downgrade(&owner);
+            }
+            Some(generation)
+        } else {
+            None
+        };
         let root = location.prefix().clone();
         let keys: Vec<String> = self
             .shapes
@@ -1615,11 +1635,7 @@ impl LookupIndexState {
         let persisted_runs = Arc::new(PersistedRuns::new(
             self.table_name.clone(),
             store,
-            PersistedTable {
-                catalog,
-                table_id,
-                in_flight,
-            },
+            table,
             root,
             keys,
             (coordinator, owner),
@@ -1630,7 +1646,9 @@ impl LookupIndexState {
         let result = tokio::spawn(
             async move {
                 let _generation = generation;
-                state.open_persisted_runs_owned(persisted_runs, live).await;
+                state
+                    .open_persisted_runs_owned(persisted_runs, live, registered)
+                    .await;
             }
             .instrument(tracing::Span::current())
             .with_current_subscriber(),
@@ -1645,6 +1663,7 @@ impl LookupIndexState {
         self: &Arc<Self>,
         persisted_runs: Arc<PersistedRuns>,
         live: Vec<String>,
+        registered: Option<Vec<IndexRunRecord>>,
     ) {
         if self
             .persisted_runs
@@ -1656,11 +1675,25 @@ impl LookupIndexState {
         // A failed load leaves syncing off for this open, as if the table did
         // not persist: its files are indexed in the background, and the runs
         // stay where they are for the next open.
-        let live: HashSet<&str> = live.iter().map(|path| file_name(path)).collect();
-        *self.live_files.lock() = Some(Arc::new(
-            live.iter().map(|&name| name.to_string()).collect(),
-        ));
-        let mut loaded = match persisted_runs.load(Some(&self.account)).await {
+        let live: HashSet<String> = live
+            .iter()
+            .map(|path| file_name(path).to_string())
+            .collect();
+        *self.live_files.lock() = Some(Arc::new(live.clone()));
+        let loaded = if let Some(registered) = registered {
+            persisted_runs
+                .load_registered(
+                    &persisted_runs.keys,
+                    registered,
+                    Some(&self.account),
+                    &HashSet::new(),
+                    None,
+                )
+                .await
+        } else {
+            persisted_runs.load(Some(&self.account)).await
+        };
+        let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
                 if matches!(error, PersistedReadError::BudgetRefused) {
@@ -1671,71 +1704,241 @@ impl LookupIndexState {
                 return;
             }
         };
-        let loaded_count: usize = loaded.runs.iter().map(Vec::len).sum();
+        let bytes = loaded.bytes;
+        let state = Arc::clone(self);
+        let covered = tokio::task::spawn_blocking(move || {
+            let files = live.len();
+            let published =
+                state.publish_loaded(loaded, &live, persisted_runs.native_catalog().is_some());
+            if published {
+                persisted_runs.loaded.store(true, Ordering::Release);
+                persisted_runs.schedule(state.published().persisted_views());
+            }
+            let view = state.published();
+            (files, live.iter().filter(|name| view.covers(name)).count())
+        })
+        .await;
+        if bytes > 0
+            && let Ok((files, covered)) = covered
         {
-            let publishing = self.publish_lock.lock();
-            // Publishing can temporarily duplicate the existing run metadata.
-            // Reserve that scratch before changing any visible view.
-            let Some(scratch) = self.run_bytes().checked_mul(8) else {
-                self.report_refusal();
-                return;
-            };
-            let Some(reservation) = loaded.reservation.as_mut() else {
-                self.report_refusal();
-                return;
-            };
-            let Some(peak) = reservation.bytes().checked_add(scratch) else {
-                self.report_refusal();
-                return;
-            };
-            if !reservation.try_resize(peak) {
-                self.report_refusal();
-                return;
-            }
-            let Some(reservation) = loaded.reservation.take() else {
-                self.report_refusal();
-                return;
-            };
-            let transferred = {
-                let mut held = self.reservation.lock();
-                if let Some(held) = held.as_mut() {
-                    held.absorb(reservation)
-                } else {
-                    *held = Some(reservation);
-                    Ok(())
-                }
-            };
-            if let Err(reservation) = transferred {
-                loaded.reservation = Some(reservation);
-                self.report_refusal();
-                return;
-            }
-            for (shape, runs) in self.shapes.load().iter().zip(loaded.runs) {
-                shape.index.publish_visible(runs, &live);
-            }
-            // From here every change to the runs is persisted, and the first
-            // sync removes the persisted runs of files that are gone.
-            persisted_runs.loaded.store(true, Ordering::Release);
-            self.repin();
-            // Encoded buffers, decode scratch and replaced local views are
-            // gone. Each decode bound includes its run and table-filter share,
-            // and existing resident bytes retain extra publication headroom,
-            // so settling to the published bytes only shrinks the charge.
-            let settled = self.charge(self.run_bytes());
-            debug_assert!(settled, "published runs fit their admitted decode bounds");
-            drop(publishing);
-            self.report_coverage();
-        }
-        if loaded_count > 0 {
-            // A file counts as covered once every key's runs hold it.
-            let view = self.published();
-            let covered = live.iter().filter(|file| view.covers(file)).count();
             tracing::info!(
                 table = %self.table_name,
                 "{}",
-                persisted_runs_loaded_message(&self.table_name, loaded.bytes, covered, live.len())
+                persisted_runs_loaded_message(&self.table_name, bytes, covered, files)
             );
         }
+    }
+
+    fn fork_shapes(shapes: impl Iterator<Item = Shape>, previous: &LookupIndexView) -> Shapes {
+        Arc::new(
+            shapes
+                .map(|mut shape| {
+                    if let Some((_, view)) = previous
+                        .shapes
+                        .iter()
+                        .zip(&previous.views)
+                        .find(|(old, _)| old.persisted_dir() == shape.persisted_dir())
+                    {
+                        shape.index = Arc::new(TieredIndex::from_view(view));
+                    }
+                    Arc::new(shape)
+                })
+                .collect(),
+        )
+    }
+
+    /// Loads and prepares a replacement view without holding provider
+    /// publication or scan locks. Old scans keep their own pinned layers.
+    pub(crate) async fn load_followed(
+        &self,
+        registered: Vec<IndexRunRecord>,
+        live: HashSet<String>,
+        schema: &arrow_schema::Schema,
+    ) -> Result<PreparedFollowedRuns, PersistedReadError> {
+        let persisted = self.persisted_runs.get().ok_or_else(|| {
+            PersistedReadError::unreadable("Persisted lookup index is unavailable")
+        })?;
+        let before = self.published();
+        let shapes = Self::fork_shapes(
+            self.shapes_for(schema)
+                .map_err(PersistedReadError::unreadable)?
+                .0
+                .into_iter(),
+            &before,
+        );
+        let view = LookupIndexView::of(shapes);
+        let keys: Vec<_> = view
+            .shapes
+            .iter()
+            .map(|shape| shape.persisted_dir())
+            .collect();
+        let held = view.held_runs();
+        let registered_ids: HashSet<_> = registered
+            .iter()
+            .map(|run| (run.index_key.clone(), run.run_name.clone()))
+            .collect();
+        persisted
+            .skipped
+            .lock()
+            .retain(|id, _| registered_ids.contains(id));
+        let loaded = match persisted
+            .load_registered(
+                &keys,
+                registered,
+                Some(&self.account),
+                &held,
+                Some((&view, &live)),
+            )
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if matches!(error, PersistedReadError::BudgetRefused) {
+                    self.report_refusal();
+                }
+                return Err(error);
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let live_names: HashSet<_> = live.iter().map(String::as_str).collect();
+            for (shape, runs) in view.shapes.iter().zip(loaded.runs) {
+                shape.index.reconcile_followed(&live_names);
+                shape.index.publish_followed(runs, &live_names);
+            }
+            PreparedFollowedRuns {
+                view: Arc::new(LookupIndexView::of(view.shapes)),
+                live: Arc::new(live),
+                reservation: loaded.reservation,
+            }
+        })
+        .await
+        {
+            Ok(prepared) => Ok(prepared),
+            Err(error) => Err(PersistedReadError::Interrupted {
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    pub(crate) fn follows_persisted_runs(&self) -> bool {
+        self.persisted_runs.get().is_some()
+    }
+
+    pub(crate) fn needs_followed_runs(
+        &self,
+        registered: &[IndexRunRecord],
+        schema: Option<&arrow_schema::Schema>,
+    ) -> bool {
+        let Some(persisted) = self.persisted_runs.get() else {
+            return false;
+        };
+        let before = self.published();
+        let held = before.held_runs();
+        let keys = if let Some(schema) = schema {
+            let Ok(shapes) = self.shapes_for(schema) else {
+                return false;
+            };
+            shapes
+                .0
+                .iter()
+                .map(Shape::persisted_dir)
+                .collect::<HashSet<_>>()
+        } else {
+            before
+                .shapes
+                .iter()
+                .map(|shape| shape.persisted_dir())
+                .collect()
+        };
+        let skipped = persisted.skipped.lock();
+        registered.iter().any(|run| {
+            if !keys.contains(&run.index_key) {
+                return false;
+            }
+            let id = (run.index_key.clone(), run.run_name.clone());
+            !held.contains(&id)
+                && skipped.get(&id).is_none_or(|files| {
+                    !before
+                        .shapes
+                        .iter()
+                        .zip(&before.views)
+                        .any(|(shape, view)| {
+                            shape.persisted_dir() == run.index_key
+                                && files.iter().all(|file| view.covers(file))
+                        })
+                })
+        })
+    }
+
+    pub(crate) fn adopt_followed(&self, mut prepared: PreparedFollowedRuns) -> bool {
+        let publishing = self.publish_lock.lock();
+        if !self.absorb_loaded(prepared.reservation.take()) {
+            return false;
+        }
+        let bytes = prepared
+            .view
+            .views
+            .iter()
+            .map(IndexView::run_heap_bytes)
+            .sum();
+        let current_bytes = self.run_bytes();
+        if !self.charge(bytes) {
+            self.charge(current_bytes);
+            self.report_refusal();
+            return false;
+        }
+        self.shapes.store(Arc::clone(&prepared.view.shapes));
+        *self.live_files.lock() = Some(prepared.live);
+        self.index.store(prepared.view);
+        self.scan_input_version.fetch_add(1, Ordering::Release);
+        drop(publishing);
+        self.report_coverage();
+        true
+    }
+
+    fn absorb_loaded(&self, reservation: Option<LookupIndexReservation>) -> bool {
+        let Some(reservation) = reservation else {
+            self.report_refusal();
+            return false;
+        };
+        let mut held = self.reservation.lock();
+        if let Some(held) = held.as_mut() {
+            if let Err(reservation) = held.absorb(reservation) {
+                drop(reservation);
+                return false;
+            }
+        } else {
+            *held = Some(reservation);
+        }
+        true
+    }
+
+    fn publish_loaded(
+        &self,
+        mut loaded: LoadedRuns,
+        live: &HashSet<String>,
+        followed: bool,
+    ) -> bool {
+        let publishing = self.publish_lock.lock();
+        let live_names: HashSet<&str> = live.iter().map(String::as_str).collect();
+        *self.live_files.lock() = Some(Arc::new(live.clone()));
+        if !self.absorb_loaded(loaded.reservation.take()) {
+            return false;
+        }
+        for (shape, runs) in self.shapes.load().iter().zip(loaded.runs) {
+            if followed {
+                shape.index.reconcile(&live_names);
+                shape.index.publish_followed(runs, &live_names);
+            } else {
+                shape.index.publish_visible(runs, &live_names);
+            }
+        }
+        self.repin();
+        let settled = self.charge(self.run_bytes());
+        debug_assert!(settled, "published runs fit their admitted decode bounds");
+        drop(publishing);
+        self.report_coverage();
+        true
     }
 
     /// Reports, per key, how many of the table's current data files its runs
@@ -1876,6 +2079,13 @@ impl LookupIndexState {
     /// filter once it is overfull (a publish never rebuilds it, so no write
     /// waits for that). One at a time.
     fn maybe_merge(self: &Arc<Self>) {
+        if self
+            .persisted_runs
+            .get()
+            .is_some_and(|runs| !runs.writes.allows())
+        {
+            return;
+        }
         let busy = self.shapes.load().iter().any(|shape| {
             shape.index.view().runs() > MERGE_ABOVE_RUNS || shape.index.filter_overfull()
         });
@@ -1936,14 +2146,20 @@ impl LookupIndexState {
         *self.live_files.lock() = Some(Arc::new(
             live.iter().map(|&name| name.to_string()).collect(),
         ));
+        let followed = self
+            .persisted_runs
+            .get()
+            .is_some_and(|runs| runs.native_catalog().is_some() && !runs.writes.allows());
         let publishing = self.publish_lock.lock();
-        let retired: usize = self
-            .shapes
-            .load()
-            .iter()
-            .map(|shape| shape.index.reconcile(&live))
-            .sum();
-        if retired > 0 {
+        let mut changed = false;
+        for shape in self.shapes.load().iter() {
+            changed |= if followed {
+                shape.index.reconcile_followed(&live)
+            } else {
+                shape.index.reconcile(&live) > 0
+            };
+        }
+        if changed {
             self.charge(self.run_bytes());
             self.repin();
         }
@@ -2659,6 +2875,7 @@ pub(crate) struct PersistedRuns {
     /// registered run has a complete file.
     catalog: Arc<dyn MetadataCatalog>,
     table_id: String,
+    writes: DataWriteGate,
     /// The directory every key's run directory sits in.
     root: object_store::path::Path,
     /// Per key, the name of the directory its runs persist in.
@@ -2681,6 +2898,7 @@ pub(crate) struct PersistedRuns {
     /// registered, loaded or kept covers, by `(key, run name)`. Lock before
     /// `kept` when holding both.
     covering: Mutex<HashMap<RunId, CoveredFiles>>,
+    skipped: Mutex<HashMap<RunId, CoveredFiles>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
     /// built again and register the same file. Each sync retires those whose
@@ -2696,13 +2914,20 @@ type CoveredFiles = Arc<[String]>;
 
 /// The table a [`PersistedRuns`] persists for: its metastore, id, and the
 /// files its writes hold uncommitted.
-struct PersistedTable {
-    catalog: Arc<dyn MetadataCatalog>,
-    table_id: String,
-    in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
+pub(crate) struct PersistedTable {
+    pub(crate) catalog: Arc<dyn MetadataCatalog>,
+    pub(crate) table_id: String,
+    pub(crate) in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
+    pub(crate) writes: DataWriteGate,
 }
 
 /// Field order keeps decoded runs charged until their allocations are freed.
+pub(crate) struct PreparedFollowedRuns {
+    view: Arc<LookupIndexView>,
+    live: Arc<HashSet<String>>,
+    reservation: Option<LookupIndexReservation>,
+}
+
 struct LoadedRuns {
     runs: Vec<Vec<IndexRun>>,
     bytes: u64,
@@ -2710,16 +2935,26 @@ struct LoadedRuns {
 }
 
 #[derive(Debug, snafu::Snafu)]
-enum PersistedReadError {
+pub(crate) enum PersistedReadError {
     #[snafu(display("The query memory pool refused persisted secondary index runs"))]
     BudgetRefused,
     #[snafu(display("Persisted index loading stopped: {message}"))]
     Interrupted { message: String },
     #[snafu(display("{message}"))]
     Unreadable { message: String },
+    #[snafu(display("Failed to read a persisted index run: {source}"))]
+    Transport { source: object_store::Error },
 }
 
 impl PersistedReadError {
+    fn store(source: object_store::Error) -> Self {
+        if matches!(source, object_store::Error::NotFound { .. }) {
+            Self::unreadable(source.to_string())
+        } else {
+            Self::Transport { source }
+        }
+    }
+
     fn unreadable(message: impl Into<String>) -> Self {
         Self::Unreadable {
             message: message.into(),
@@ -2740,6 +2975,7 @@ impl PersistedRuns {
             catalog,
             table_id,
             in_flight,
+            writes,
         } = table;
         Self {
             in_flight,
@@ -2749,12 +2985,14 @@ impl PersistedRuns {
             store,
             catalog,
             table_id,
+            writes,
             root,
             keys,
             loaded: AtomicBool::new(false),
             pending: Mutex::new(None),
             syncing: AtomicBool::new(false),
             covering: Mutex::new(HashMap::new()),
+            skipped: Mutex::new(HashMap::new()),
             kept: Mutex::new(HashSet::new()),
         }
     }
@@ -2765,24 +3003,21 @@ impl PersistedRuns {
     pub(crate) async fn remove_all(
         table_name: String,
         store: Arc<dyn ObjectStore>,
-        catalog: Arc<dyn MetadataCatalog>,
-        table_id: String,
+        table: PersistedTable,
         root: object_store::path::Path,
         location: String,
-        in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
     ) {
         let coordinator = PersistenceCoordinator::for_location(location);
         let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
+        if !table.writes.allows() {
+            return;
+        }
         let owner = Arc::new(());
         *generation = Arc::downgrade(&owner);
         let runs = Self::new(
             table_name.clone(),
             store,
-            PersistedTable {
-                catalog,
-                table_id,
-                in_flight,
-            },
+            table,
             root,
             Vec::new(),
             (coordinator, owner),
@@ -2807,7 +3042,8 @@ impl PersistedRuns {
     /// Persists `views`' runs in the background, coalescing with any sync
     /// already running.
     fn schedule(self: &Arc<Self>, views: Vec<(String, IndexView)>) {
-        if !self.loaded.load(Ordering::Acquire)
+        if !self.writes.allows()
+            || !self.loaded.load(Ordering::Acquire)
             || !distinct_dirs(views.iter().map(|(dir, _)| dir.as_str()))
         {
             return;
@@ -2873,6 +3109,9 @@ impl PersistedRuns {
     }
 
     async fn sync_views(&self, views: &[(String, IndexView)]) -> Result<(), String> {
+        if !self.writes.allows() {
+            return Ok(());
+        }
         let registered = self
             .catalog
             .list_index_runs(&self.table_id)
@@ -2907,10 +3146,16 @@ impl PersistedRuns {
                     size_bytes: bytes.len() as u64,
                 };
                 let path = self.path(key, &name);
+                if !self.writes.allows() {
+                    return Ok(());
+                }
                 self.store
                     .put(&path, bytes.into())
                     .await
                     .map_err(|e| format!("write {path}: {e}"))?;
+                if !self.writes.allows() {
+                    return Ok(());
+                }
                 // In the object-native location a run is registered only while
                 // every data file it covers can still be read and its file is
                 // not retired: its name then cannot be one a delete in flight
@@ -2964,6 +3209,9 @@ impl PersistedRuns {
     /// Elsewhere it is unregistered, then its file deleted; an orphan left by a
     /// failed deletion is eligible for cleanup during a successful open.
     async fn remove(&self, key: &str, name: &str) -> Result<(), String> {
+        if !self.writes.allows() {
+            return Ok(());
+        }
         let path = self.path(key, name);
         let Some(native) = self.native_catalog() else {
             self.catalog
@@ -2984,6 +3232,9 @@ impl PersistedRuns {
             Some(files) => Some(files),
             None => self.describe(&path, name).await.map(Into::into),
         };
+        if !self.writes.allows() {
+            return Ok(());
+        }
         if let Some(files) = &files
             && native
                 .retire_index_run(
@@ -3001,6 +3252,9 @@ impl PersistedRuns {
             self.kept.lock().remove(&id);
             return Ok(());
         }
+        if !self.writes.allows() {
+            return Ok(());
+        }
         self.catalog
             .remove_index_run(&self.table_id, key, name)
             .await
@@ -3015,6 +3269,9 @@ impl PersistedRuns {
     /// Retires the kept run files one of whose data files has gone since, in
     /// one commit that judges once which data files are gone.
     async fn retire_kept(&self) -> Result<(), String> {
+        if !self.writes.allows() {
+            return Ok(());
+        }
         let Some(native) = self.native_catalog() else {
             return Ok(());
         };
@@ -3083,90 +3340,159 @@ impl PersistedRuns {
         &self,
         account: Option<&Arc<CayenneMemoryAccount>>,
     ) -> Result<LoadedRuns, PersistedReadError> {
-        let reservation = match account {
-            Some(account) => Some(
-                account
-                    .try_reserve_lookup_index(0)
-                    .ok_or(PersistedReadError::BudgetRefused)?,
-            ),
-            None => None,
-        };
-        let mut loaded = LoadedRuns {
-            runs: self.keys.iter().map(|_| Vec::new()).collect(),
-            bytes: 0,
-            reservation,
-        };
         let registered = self
             .catalog
             .list_index_runs(&self.table_id)
             .await
             .map_err(|e| PersistedReadError::unreadable(format!("list persisted runs: {e}")))?;
-        // A run whose removal failed may still be registered, so the orphan
-        // sweep must retain its file even when the run is not loaded.
-        let mut kept: HashSet<object_store::path::Path> = HashSet::new();
+        self.load_registered(&self.keys, registered, account, &HashSet::new(), None)
+            .await
+    }
+
+    async fn load_registered(
+        &self,
+        keys: &[String],
+        registered: Vec<IndexRunRecord>,
+        account: Option<&Arc<CayenneMemoryAccount>>,
+        held: &HashSet<RunId>,
+        replica: Option<(&LookupIndexView, &HashSet<String>)>,
+    ) -> Result<LoadedRuns, PersistedReadError> {
+        let mut loaded = LoadedRuns {
+            runs: keys.iter().map(|_| Vec::new()).collect(),
+            bytes: 0,
+            reservation: account.and_then(|account| account.try_reserve_lookup_index(0)),
+        };
+        let mut kept = HashSet::new();
+        let mut reads = Vec::new();
         for record in registered {
             if crate::full_text_index::owns_index_key(&record.index_key) {
                 continue;
             }
             let path = self.path(&record.index_key, &record.run_name);
-            let Some(slot) = self.keys.iter().position(|key| *key == record.index_key) else {
-                // Persisted for a key the table no longer has.
-                if let Err(error) = self.remove(&record.index_key, &record.run_name).await {
+            let Some(slot) = keys.iter().position(|key| *key == record.index_key) else {
+                if replica.is_none()
+                    && self.writes.allows()
+                    && let Err(error) = self.remove(&record.index_key, &record.run_name).await
+                {
                     tracing::debug!(table = %self.table_name, run_file = %path, %error, "A persisted secondary index run of a removed index was not deleted; the next sync retries");
                     kept.insert(path);
                 }
                 continue;
             };
-            let account = account.ok_or_else(|| {
-                PersistedReadError::unreadable("No memory account for persisted index loading")
-            })?;
-            match self.read(&path, account).await {
-                Ok((run, size_bytes, reservation)) => {
-                    let Some(held) = loaded.reservation.as_mut() else {
-                        drop(run);
-                        drop(reservation);
-                        return Err(PersistedReadError::BudgetRefused);
+            if held.contains(&(record.index_key.clone(), record.run_name.clone())) {
+                kept.insert(path);
+                continue;
+            }
+            reads.push((slot, path, record));
+        }
+        if !reads.is_empty() {
+            let account = account.ok_or(PersistedReadError::BudgetRefused)?;
+            // Finish a wave before retrying refused reservations, so its other
+            // reads have released their transient buffers and decode scratch.
+            for wave in reads.chunks(PARALLEL_RUN_READS) {
+                let mut pending = Vec::with_capacity(wave.len());
+                for (slot, path, record) in wave {
+                    pending.push(self.read_registered(*slot, path, record, account, replica));
+                }
+                let results = futures::future::join_all(pending).await;
+                for ((slot, path, record), result) in wave.iter().zip(results) {
+                    let result = if matches!(result, Err(PersistedReadError::BudgetRefused)) {
+                        self.read_registered(*slot, path, record, account, replica)
+                            .await
+                    } else {
+                        result
                     };
-                    if let Err(reservation) = held.absorb(reservation) {
-                        drop(run);
-                        drop(reservation);
-                        return Err(PersistedReadError::BudgetRefused);
-                    }
-                    kept.insert(path);
-                    if self.native_catalog().is_some() {
-                        self.covering.lock().insert(
-                            (record.index_key.clone(), record.run_name.clone()),
-                            run.files().iter().map(ToString::to_string).collect(),
-                        );
-                    }
-                    loaded.bytes = loaded.bytes.saturating_add(size_bytes);
-                    loaded.runs[slot].push(run);
-                }
-                Err(
-                    error @ (PersistedReadError::BudgetRefused
-                    | PersistedReadError::Interrupted { .. }),
-                ) => {
-                    // Valid runs remain registered and syncing stays disabled.
-                    // Drop all newly decoded runs without sweeping their files.
-                    return Err(error);
-                }
-                Err(error) => {
-                    tracing::debug!(table = %self.table_name, run_file = %path, %error, "Deleting a persisted secondary index run that cannot be read; its files are indexed again");
-                    if let Err(error) = self.remove(&record.index_key, &record.run_name).await {
-                        tracing::debug!(table = %self.table_name, run_file = %path, %error, "An unreadable persisted secondary index run was not deleted; the next sync retries");
-                        kept.insert(path);
+                    match result {
+                        Ok(Some((run, size_bytes, reservation))) => {
+                            let Some(held) = loaded.reservation.as_mut() else {
+                                return Err(PersistedReadError::BudgetRefused);
+                            };
+                            if let Err(reservation) = held.absorb(reservation) {
+                                drop(run);
+                                drop(reservation);
+                                return Err(PersistedReadError::BudgetRefused);
+                            }
+                            kept.insert(path.clone());
+                            if self.native_catalog().is_some() && self.writes.allows() {
+                                self.covering.lock().insert(
+                                    (record.index_key.clone(), record.run_name.clone()),
+                                    run.files().iter().map(ToString::to_string).collect(),
+                                );
+                            }
+                            loaded.bytes = loaded.bytes.saturating_add(size_bytes);
+                            loaded.runs[*slot].push(run);
+                        }
+                        Ok(None) => {}
+                        Err(
+                            error @ (PersistedReadError::BudgetRefused
+                            | PersistedReadError::Interrupted { .. }),
+                        ) => return Err(error),
+                        Err(error @ PersistedReadError::Transport { .. }) if replica.is_some() => {
+                            return Err(error);
+                        }
+                        Err(error) if replica.is_none() && self.writes.allows() => {
+                            tracing::debug!(table = %self.table_name, run_file = %path, %error, "Deleting a persisted secondary index run that cannot be read; its files are indexed again");
+                            if let Err(error) =
+                                self.remove(&record.index_key, &record.run_name).await
+                            {
+                                tracing::debug!(table = %self.table_name, run_file = %path, %error, "An unreadable persisted secondary index run was not deleted; the next sync retries");
+                                kept.insert(path.clone());
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(table = %self.table_name, run_file = %path, %error, "Persisted secondary index run unavailable; its files can be scanned");
+                        }
                     }
                 }
             }
         }
-        self.delete_unregistered(&kept).await;
+        if replica.is_none() && self.writes.allows() {
+            self.delete_unregistered(&kept).await;
+        }
         Ok(loaded)
+    }
+
+    async fn read_registered(
+        &self,
+        slot: usize,
+        path: &object_store::path::Path,
+        record: &IndexRunRecord,
+        account: &Arc<CayenneMemoryAccount>,
+        replica: Option<(&LookupIndexView, &HashSet<String>)>,
+    ) -> Result<Option<(IndexRun, u64, LookupIndexReservation)>, PersistedReadError> {
+        if let Some((view, live)) = replica {
+            let id = (record.index_key.clone(), record.run_name.clone());
+            let skipped = self.skipped.lock().get(&id).cloned();
+            let files: Option<CoveredFiles> = match skipped {
+                Some(files) => Some(files),
+                None => describe_run_file(self.store.as_ref(), path, &record.run_name)
+                    .await
+                    .map_err(PersistedReadError::store)?
+                    .map(Into::into),
+            };
+            if let Some(files) = files
+                && files
+                    .iter()
+                    .all(|file| !live.contains(file) || view.views[slot].covers(file))
+            {
+                self.skipped.lock().insert(id, files);
+                return Ok(None);
+            }
+        }
+        let loaded = self.read(path, account, record.size_bytes).await?;
+        if loaded.0.len() as u64 != record.row_count || loaded.0.file_name() != record.run_name {
+            return Err(PersistedReadError::unreadable(
+                "persisted run does not match its registry record",
+            ));
+        }
+        Ok(Some(loaded))
     }
 
     async fn read(
         &self,
         path: &object_store::path::Path,
         account: &Arc<CayenneMemoryAccount>,
+        registered_size: u64,
     ) -> Result<(IndexRun, u64, LookupIndexReservation), PersistedReadError> {
         let store = Arc::clone(&self.store);
         let path = path.clone();
@@ -3175,29 +3501,104 @@ impl PersistedRuns {
         // retain their reservations until the read and decode actually finish.
         tokio::spawn(async move {
             use futures::TryStreamExt;
-            let result = store
-                .get(&path)
-                .await
-                .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-            if result.range.start != 0 || result.range.end != result.meta.size {
-                return Err(PersistedReadError::unreadable("incomplete object range"));
+
+            enum RunBody {
+                Bytes(Vec<u8>),
+                Parts(Vec<bytes::Bytes>),
+                File(std::fs::File),
             }
-            let size_bytes = result.meta.size;
+
+            let reserved_bytes = |size: u64| {
+                usize::try_from(size)
+                    .ok()
+                    .and_then(|size| size.checked_mul(2))
+                    .and_then(|size| size.checked_add(8192))
+                    .ok_or(PersistedReadError::BudgetRefused)
+            };
+            let mut reservation = account
+                .try_reserve_lookup_index(reserved_bytes(registered_size)?)
+                .ok_or(PersistedReadError::BudgetRefused)?;
+            let split_fetch = registered_size >= RUN_RANGE_BYTES * PARALLEL_RUN_RANGES as u64;
+            let (result, size_bytes) = if split_fetch {
+                let meta = store.head(&path).await.map_err(PersistedReadError::store)?;
+                (None, meta.size)
+            } else {
+                let result = store.get(&path).await.map_err(PersistedReadError::store)?;
+                if result.range.start != 0 || result.range.end != result.meta.size {
+                    return Err(PersistedReadError::unreadable("incomplete object range"));
+                }
+                let size = result.meta.size;
+                (Some(result), size)
+            };
             let size =
                 usize::try_from(size_bytes).map_err(|_| PersistedReadError::BudgetRefused)?;
-            // A collected buffer can coexist with the stream's current chunk.
-            let read_bytes = size
-                .checked_mul(2)
-                .and_then(|size| size.checked_add(8192))
-                .ok_or(PersistedReadError::BudgetRefused)?;
-            let reservation = account
-                .try_reserve_lookup_index(read_bytes)
-                .ok_or(PersistedReadError::BudgetRefused)?;
-            let admitted = match result.payload {
-                object_store::GetResultPayload::File(mut file, _) => {
-                    // The blocking read owns the guard too: runtime shutdown
-                    // can cancel its waiter without stopping this closure.
-                    tokio::task::spawn_blocking(move || {
+            // A collected buffer can coexist with the current stream chunk
+            // or the ranged parts. Validate the actual object's size too.
+            if !reservation.try_resize(reserved_bytes(size_bytes)?) {
+                return Err(PersistedReadError::BudgetRefused);
+            }
+            let body = match result.map(|result| result.payload) {
+                None => {
+                    use futures::{StreamExt, stream};
+                    let ranges = std::iter::successors(Some(0_u64), |start| {
+                        start
+                            .checked_add(RUN_RANGE_BYTES)
+                            .filter(|&next| next < size_bytes)
+                    });
+                    let parts = stream::iter(ranges)
+                        .map(|start| {
+                            let end = start.saturating_add(RUN_RANGE_BYTES).min(size_bytes);
+                            let store = &store;
+                            let path = &path;
+                            async move {
+                                let part = store
+                                    .get_range(path, start..end)
+                                    .await
+                                    .map_err(PersistedReadError::store)?;
+                                if part.len() as u64 != end - start {
+                                    return Err(PersistedReadError::unreadable(
+                                        "incomplete object range",
+                                    ));
+                                }
+                                Ok::<_, PersistedReadError>(part)
+                            }
+                        })
+                        .buffered(PARALLEL_RUN_RANGES);
+                    RunBody::Parts(parts.try_collect().await?)
+                }
+                Some(object_store::GetResultPayload::File(file, _)) => RunBody::File(file),
+                Some(object_store::GetResultPayload::Stream(mut stream)) => {
+                    let mut bytes = Vec::with_capacity(size);
+                    while let Some(chunk) =
+                        stream.try_next().await.map_err(PersistedReadError::store)?
+                    {
+                        if chunk.len() > size.saturating_sub(bytes.len()) {
+                            return Err(PersistedReadError::unreadable(
+                                "object grew while reading",
+                            ));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if bytes.len() != size {
+                        return Err(PersistedReadError::unreadable("incomplete object body"));
+                    }
+                    RunBody::Bytes(bytes)
+                }
+            };
+            let admitted = (body, reservation);
+            tokio::task::spawn_blocking(move || {
+                // Keep the body charged even if a queued closure never runs.
+                let (body, mut reservation) = admitted;
+                let bytes = match body {
+                    RunBody::Bytes(bytes) => bytes,
+                    RunBody::Parts(parts) => {
+                        let mut bytes = Vec::with_capacity(size);
+                        for part in parts {
+                            bytes.extend_from_slice(&part);
+                        }
+                        bytes
+                    }
+                    RunBody::File(mut file) => {
                         use std::io::{Read, Seek, SeekFrom};
                         file.seek(SeekFrom::Start(0))
                             .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
@@ -3214,58 +3615,29 @@ impl PersistedRuns {
                                 "object grew while reading",
                             ));
                         }
-                        Ok((bytes, reservation))
-                    })
-                    .await
-                    .map_err(|error| PersistedReadError::Interrupted {
-                        message: error.to_string(),
-                    })??
-                }
-                object_store::GetResultPayload::Stream(mut stream) => {
-                    let mut bytes = Vec::with_capacity(size);
-                    while let Some(chunk) = stream
-                        .try_next()
-                        .await
-                        .map_err(|error| PersistedReadError::unreadable(error.to_string()))?
-                    {
-                        if chunk.len() > size.saturating_sub(bytes.len()) {
-                            return Err(PersistedReadError::unreadable(
-                                "object grew while reading",
-                            ));
-                        }
-                        bytes.extend_from_slice(&chunk);
+                        bytes
                     }
-                    if bytes.len() != size {
-                        return Err(PersistedReadError::unreadable("incomplete object body"));
-                    }
-                    (bytes, reservation)
-                }
-            };
-            tokio::task::spawn_blocking(move || {
-                // Capture the tuple whole, including when a queued closure is
-                // dropped before it runs: bytes must drop before their guard.
-                let mut admitted = admitted;
-                let decoded = IndexRun::decode_memory_bound(&admitted.0)
+                };
+                let decoded = IndexRun::decode_memory_bound(&bytes)
                     .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                let peak = admitted
-                    .0
+                let peak = bytes
                     .capacity()
                     .checked_add(decoded)
                     .ok_or(PersistedReadError::BudgetRefused)?;
-                if !admitted.1.try_resize(peak) {
+                if !reservation.try_resize(peak) {
                     return Err(PersistedReadError::BudgetRefused);
                 }
-                let run = IndexRun::from_bytes(&admitted.0)
+                let run = IndexRun::from_bytes(&bytes)
                     .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                drop(admitted.0);
+                drop(bytes);
                 // Decoder scratch is gone. Keep only resident bytes and the
                 // run's share of publication headroom while later runs load.
                 let publish = run
                     .publication_memory_bound()
                     .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
                 debug_assert!(publish <= decoded, "publication fits decode headroom");
-                admitted.1.try_resize(publish);
-                Ok((run, size_bytes, admitted.1))
+                reservation.try_resize(publish);
+                Ok((run, size_bytes, reservation))
             })
             .await
             .map_err(|error| PersistedReadError::Interrupted {
@@ -3334,7 +3706,7 @@ impl PersistedRuns {
                     Self::retired_key(key, name),
                 ));
             }
-            if unregistered.is_empty() {
+            if unregistered.is_empty() || !self.writes.allows() {
                 return;
             }
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
@@ -3440,6 +3812,13 @@ pub(crate) async fn describe_run_file(
         }
     }
 }
+
+// Four runs let a fetch overlap decode without unbounded query-pool demand.
+const PARALLEL_RUN_READS: usize = 4;
+// Four ranges per large run keep up to 32 MiB of parts in flight.
+const PARALLEL_RUN_RANGES: usize = 4;
+// Amortize request latency while keeping parts small relative to large runs.
+const RUN_RANGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The first read of a run file's start: the file list of a run over a few
 /// hundred files. A longer list is read in reads four times as long.
