@@ -56,9 +56,10 @@ pub enum CatalogError {
     #[snafu(display("{}", copy_catalog_not_arrived_message(location)))]
     CopyCatalogNotArrived { location: Arc<str> },
 
-    /// The registry arrived before this dataset's log head.
+    /// The copy does not hold a complete version of this dataset yet: its
+    /// log head or some of its files have not arrived.
     #[snafu(display(
-        "Accelerated dataset '{dataset}' has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+        "Dataset '{dataset}' (cayenne) has no complete version in '{location}' yet. Check that replication into this location is running; the instance retries."
     ))]
     CopyDatasetNotArrived { dataset: String, location: Arc<str> },
 
@@ -508,7 +509,7 @@ pub struct DataWriteGate {
     state: std::sync::Arc<GateState>,
     /// The generation a table's gate was bound at; `None` for the log's own.
     bound: Option<u64>,
-    on_copy: bool,
+    copy_of: Option<std::sync::Arc<crate::metastore::object_native::ReplicatedLocation>>,
 }
 
 #[derive(Debug)]
@@ -550,7 +551,7 @@ impl DataWriteGate {
                 names: std::sync::OnceLock::new(),
             }),
             bound: None,
-            on_copy: false,
+            copy_of: None,
         }
     }
 
@@ -566,13 +567,22 @@ impl DataWriteGate {
         Self::with(false)
     }
 
-    pub(crate) fn with_copy(mut self, on_copy: bool) -> Self {
-        self.on_copy = on_copy;
+    pub(crate) fn with_copy(
+        mut self,
+        location: Option<&crate::metastore::object_native::ReplicatedLocation>,
+    ) -> Self {
+        self.copy_of = location.cloned().map(std::sync::Arc::new);
         self
     }
 
     pub(crate) fn is_on_copy(&self) -> bool {
-        self.on_copy
+        self.copy_of.is_some()
+    }
+
+    pub(crate) fn copy_of(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::metastore::object_native::ReplicatedLocation>> {
+        self.copy_of.as_ref()
     }
 
     /// This gate for a table opening now: it allows writes only while the
@@ -586,7 +596,7 @@ impl DataWriteGate {
                     .generation
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
-            on_copy: self.on_copy,
+            copy_of: self.copy_of.clone(),
         }
     }
 
@@ -1612,6 +1622,8 @@ pub struct FollowedCommits {
     /// when the caller serves every commit read (or this instance alone
     /// writes the metastore).
     pub oldest_unserved_ms: Option<u64>,
+    /// The latest served revision with a recorded commit time, and that time.
+    pub timed_revision: Option<(u64, u64)>,
 }
 
 /// Files and full-text run for a replacement snapshot.
