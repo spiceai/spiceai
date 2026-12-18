@@ -45,6 +45,7 @@ limitations under the License.
 //! it afresh; `pause-source` freezes the store alone, leaving the proxy
 //! accepting connections that get no answer.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -276,7 +277,7 @@ impl ObjectStore {
 
     /// Relative keys and their ETags. JSON preserves whitespace in keys, and
     /// the AWS CLI combines all pages of the listing.
-    async fn objects(&self, prefix: &str) -> Result<BTreeMap<String, String>> {
+    async fn objects(&self, bucket: &str, prefix: &str) -> Result<BTreeMap<String, String>> {
         #[derive(serde::Deserialize)]
         struct Object {
             #[serde(rename = "Key")]
@@ -290,7 +291,7 @@ impl ObjectStore {
                 "s3api",
                 "list-objects-v2",
                 "--bucket",
-                SHARED_BUCKET,
+                bucket,
                 "--prefix",
                 prefix,
                 "--query",
@@ -313,7 +314,10 @@ impl ObjectStore {
     }
 
     async fn replicate(&self, from: &str, to: &str, exclusions: &[String]) -> Result<()> {
-        let (source, destination) = tokio::try_join!(self.objects(from), self.objects(to))?;
+        let (source, destination) = tokio::try_join!(
+            self.objects(SHARED_BUCKET, from),
+            self.objects(SHARED_BUCKET, to)
+        )?;
         let (copies, deletes) = replication_plan(&source, &destination, exclusions);
 
         // Drain every in-flight copy before returning an error or pruning keys.
@@ -1227,13 +1231,17 @@ impl Source for ObjectStore {
         Ok(())
     }
 
-    async fn query(&self, _namespace: &str, sql: &str) -> Result<TextResult> {
+    async fn query(&self, namespace: &str, sql: &str) -> Result<TextResult> {
         match sql.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["lease-holders", bucket, prefix, groups @ ..] => {
                 self.lease_holders(bucket, prefix, groups).await
             }
             ["keys-only-in", prefix, other, filter @ ..] => {
-                let contains = match *filter {
+                let (bucket, filter) = match filter.strip_suffix(&["instance"]) {
+                    Some(filter) => (Cow::Owned(bucket(namespace)), filter),
+                    None => (Cow::Borrowed(SHARED_BUCKET), filter),
+                };
+                let contains = match filter {
                     [] => "",
                     [option] => option.strip_prefix("contains=").with_context(|| {
                         format!("Expected contains=<substring>, got '{option}'")
@@ -1242,8 +1250,10 @@ impl Source for ObjectStore {
                 };
                 let prefix = directory_prefix(prefix)?;
                 let other = directory_prefix(other)?;
-                let (objects, others) =
-                    tokio::try_join!(self.objects(&prefix), self.objects(&other))?;
+                let (objects, others) = tokio::try_join!(
+                    self.objects(&bucket, &prefix),
+                    self.objects(&bucket, &other)
+                )?;
                 Ok(TextResult {
                     columns: vec!["key".into()],
                     rows: objects
@@ -1254,7 +1264,7 @@ impl Source for ObjectStore {
                 })
             }
             _ => bail!(
-                "an object store answers `keys-only-in <prefix> <other-prefix>` or `lease-holders <bucket> <prefix> [<consumer>=<dataset>,<dataset>...]...`, not `{sql}`"
+                "an object store answers `keys-only-in <prefix> <other-prefix> [contains=<substring>] [instance]` or `lease-holders <bucket> <prefix> [<consumer>=<dataset>,<dataset>...]...`, not `{sql}`"
             ),
         }
     }

@@ -2236,8 +2236,8 @@ Replicating data, and the state one way, works with a single writer
   waiting lag uses the head's publication time. Only recorded commit times
   contribute to the settled delay. A stalled copy with no newer commit read
   leaves the gauge at its last value. If following fails with a newer commit
-  pending, lag grows from the first failure. The follower logs one warning per
-  error streak. It warns when the oldest pending commit has waited 15 minutes
+  pending, lag keeps growing from that commit's time. The follower logs one
+  warning per error streak. It warns when the oldest pending commit has waited 15 minutes
   for files and can warn again after the served position advances.
 - **Retention.** The writer can delete a replaced file after T, and replicated
   deletes can reach a copy that still serves a state using that file. The

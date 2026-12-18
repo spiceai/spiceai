@@ -169,9 +169,10 @@ impl CopyDomain {
 
     fn lag_at(&self, now: u64) -> std::time::Duration {
         let lag = self.lag.lock();
-        std::time::Duration::from_millis(lag.waiting_ms.map_or(lag.settled_ms, |ms| {
-            now.saturating_sub(lag.failed_at_ms.unwrap_or(ms))
-        }))
+        std::time::Duration::from_millis(
+            lag.waiting_ms
+                .map_or(lag.settled_ms, |ms| now.saturating_sub(ms)),
+        )
     }
 
     pub(super) async fn advance(
@@ -939,7 +940,7 @@ mod tests {
             copy.follow_in_background(&domain, || now).await;
             assert_eq!(log.lines(), Vec::<String>::new());
 
-            for (i, first_failure) in [(1, now + 100), (2, now + 1_000)] {
+            for (i, first_failure, expected_lag_ms) in [(1, now + 100, 145), (2, now + 1_000, 1_045)] {
                 let file = format!("{i}.vortex");
                 let key = Path::from(format!("state/cold/{file}"));
                 commit(&mut writer, now - 20, vec![cold_file(&file)]).await;
@@ -947,7 +948,10 @@ mod tests {
                 faults.fail_while(Op::Head, move |path| path == &failed_key);
                 copy.follow_in_background(&domain, || first_failure).await;
                 copy.follow_in_background(&domain, || first_failure + 25).await;
-                assert_eq!(copy.lag_at(first_failure + 25), Duration::from_millis(25));
+                assert_eq!(
+                    copy.lag_at(first_failure + 25),
+                    Duration::from_millis(expected_lag_ms)
+                );
                 assert_eq!(log.lines().len(), i);
 
                 faults.clear_rules();
