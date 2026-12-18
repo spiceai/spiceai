@@ -20,11 +20,26 @@ use async_trait::async_trait;
 use datafusion::{datasource::TableProvider, error::DataFusionError};
 use spice_table::Index;
 
-type Query = dyn Fn(&str, Option<usize>, bool) -> Result<Arc<dyn TableProvider>, DataFusionError>
+/// What a native text query returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTextRequest {
+    /// `text_search`: the best hits by score, up to `limit`, with a `_score` column when
+    /// `include_score` is set.
+    Search {
+        limit: Option<usize>,
+        include_score: bool,
+    },
+    /// `text_match`: every matching row, unscored, with the table's schema. Regex clauses are
+    /// evaluated, as in the Tantivy-backed `text_match`.
+    Match,
+}
+
+type Query = dyn Fn(&str, NativeTextRequest) -> Result<Arc<dyn TableProvider>, DataFusionError>
     + Send
     + Sync;
 
 /// A native search provider whose accelerator owns index publication and row access.
+#[derive(Clone)]
 pub struct NativeTextIndex {
     column: String,
     query: Arc<Query>,
@@ -34,7 +49,7 @@ impl NativeTextIndex {
     #[must_use]
     pub fn new(
         column: String,
-        query: impl Fn(&str, Option<usize>, bool) -> Result<Arc<dyn TableProvider>, DataFusionError>
+        query: impl Fn(&str, NativeTextRequest) -> Result<Arc<dyn TableProvider>, DataFusionError>
         + Send
         + Sync
         + 'static,
@@ -60,7 +75,21 @@ impl NativeTextIndex {
         limit: Option<usize>,
         score: bool,
     ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
-        (self.query)(text, limit, score)
+        (self.query)(
+            text,
+            NativeTextRequest::Search {
+                limit,
+                include_score: score,
+            },
+        )
+    }
+
+    /// Create the provider for one `text_match`: every row that matches `text`, unscored.
+    ///
+    /// # Errors
+    /// Returns the accelerator's query construction error.
+    pub fn matches(&self, text: &str) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+        (self.query)(text, NativeTextRequest::Match)
     }
 }
 

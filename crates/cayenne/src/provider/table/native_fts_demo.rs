@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `text_search` over a Cayenne table's native full-text index runs, reading
-//! the rows an ordinary scan of the table reads.
+//! `text_search` and `text_match` over a Cayenne table's native full-text index runs,
+//! reading the rows an ordinary scan of the table reads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -49,9 +49,47 @@ struct NativeTextQuery {
     index_key: String,
     column: String,
     text: String,
-    limit: Option<usize>,
-    include_score: bool,
+    query: LocalTextQuery,
     schema: SchemaRef,
+}
+
+/// The rows a [`NativeTextQuery`] returns.
+#[derive(Debug, Clone, Copy)]
+enum LocalTextQuery {
+    /// `text_search`: the best hits by BM25 score, up to `limit`. Regex clauses are read as
+    /// words, as in Tantivy's query parser.
+    Search {
+        limit: Option<usize>,
+        include_score: bool,
+    },
+    /// `text_match`: every matching row, unscored. Regex clauses are evaluated, as in the
+    /// Tantivy-backed `text_match`.
+    Match,
+}
+
+impl LocalTextQuery {
+    fn include_score(self) -> bool {
+        matches!(
+            self,
+            Self::Search {
+                include_score: true,
+                ..
+            }
+        )
+    }
+
+    fn request<'a>(self, text: &'a str, column: &'a str) -> SearchRequest<'a> {
+        match self {
+            Self::Search { limit, .. } => {
+                SearchRequest::new(text, column, limit.unwrap_or(usize::MAX))
+            }
+            Self::Match => {
+                let mut request = SearchRequest::new(text, column, usize::MAX);
+                request.allow_regexes();
+                request
+            }
+        }
+    }
 }
 
 impl CayenneTableProvider {
@@ -72,6 +110,29 @@ impl CayenneTableProvider {
         limit: Option<usize>,
         include_score: bool,
     ) -> Result<Arc<dyn TableProvider>> {
+        self.local_text_query(
+            text,
+            LocalTextQuery::Search {
+                limit,
+                include_score,
+            },
+        )
+    }
+
+    /// Plan a `text_match` of the local demo index: every row that matches `text`, with the
+    /// table's schema.
+    ///
+    /// # Errors
+    /// Returns an error if the table lacks a local native text index.
+    pub fn local_text_match(self: &Arc<Self>, text: &str) -> Result<Arc<dyn TableProvider>> {
+        self.local_text_query(text, LocalTextQuery::Match)
+    }
+
+    fn local_text_query(
+        self: &Arc<Self>,
+        text: &str,
+        query: LocalTextQuery,
+    ) -> Result<Arc<dyn TableProvider>> {
         let config = self
             .full_text_write
             .as_ref()
@@ -81,7 +142,7 @@ impl CayenneTableProvider {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
         let schema = self.table_schema();
-        let schema = if include_score {
+        let schema = if query.include_score() {
             let mut fields = schema.fields().to_vec();
             fields.push(Arc::new(Field::new("_score", DataType::Float64, false)));
             Arc::new(Schema::new(fields))
@@ -93,8 +154,7 @@ impl CayenneTableProvider {
             index_key: config.index_key(),
             column: config.name.to_owned(),
             text: text.to_owned(),
-            limit,
-            include_score,
+            query,
             schema,
         }))
     }
@@ -255,7 +315,7 @@ impl NativeTextQuery {
                 total_field_bytes,
             },
             &mut demo_analyzer(),
-            &SearchRequest::new(&self.text, &self.column, self.limit.unwrap_or(usize::MAX)),
+            &self.query.request(&self.text, &self.column),
         )
         .await
         .map_err(external)?;
@@ -297,7 +357,7 @@ impl NativeTextQuery {
                 })
                 .ok_or_else(|| invalid("Native text hit points outside its Vortex file"))?;
             let mut columns = batch.slice(row, 1).columns().to_vec();
-            if self.include_score {
+            if self.query.include_score() {
                 columns.push(Arc::new(Float64Array::from(vec![f64::from(hit.score)])));
             }
             batches.push(RecordBatch::try_new(Arc::clone(&self.schema), columns)?);

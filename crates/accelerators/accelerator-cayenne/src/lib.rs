@@ -6281,8 +6281,14 @@ impl DataAccelerator for CayenneAccelerator {
                 let provider = Arc::clone(&cayenne_table);
                 Arc::new(search::index::native_text::NativeTextIndex::new(
                     column.to_owned(),
-                    move |query, limit, include_score| {
-                        provider.local_text_search(query, limit, include_score)
+                    move |query, request| match request {
+                        search::index::native_text::NativeTextRequest::Search {
+                            limit,
+                            include_score,
+                        } => provider.local_text_search(query, limit, include_score),
+                        search::index::native_text::NativeTextRequest::Match => {
+                            provider.local_text_match(query)
+                        }
                     },
                 )) as Arc<dyn Index + Send + Sync>
             });
