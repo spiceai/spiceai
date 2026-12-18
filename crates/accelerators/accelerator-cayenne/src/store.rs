@@ -133,10 +133,23 @@ impl AcceleratedStore for CayenneStore {
     }
 
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
-        staged_batch_outcome(match cayenne::provider::StagedBatch::decode(batch) {
+        let committed = match cayenne::provider::StagedBatch::decode(batch) {
             Ok(batch) => self.0.commit_staged_files(batch).await,
             Err(error) => Err(error),
-        })
+        };
+        // A table that handed the dataset over to its replacement refuses
+        // the batch before anything changed, and for nothing about the
+        // batch: sent again as it is, it commits through the replacement
+        // once that is the table the dataset's batches reach. So its sender
+        // is told to send it again, not to stage its rows again.
+        if matches!(
+            committed,
+            Err(cayenne::provider::Error::WriteConflict { .. })
+        ) && self.0.is_handed_over()
+        {
+            return Ok(PublishOutcome::NotPublisher);
+        }
+        staged_batch_outcome(committed)
     }
 
     fn is_durable_write_back(&self) -> bool {

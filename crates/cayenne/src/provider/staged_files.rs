@@ -990,6 +990,10 @@ struct QueuedBatch {
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
     inline: Option<Result<CheckedRows>>,
+    /// The batch's admission as a write of the table
+    /// ([`CayenneTableProvider::admit_write`]), which the round that commits
+    /// it takes and holds until it has answered every batch.
+    admitted: Option<super::hand_over::WritePermit>,
     reply: Reply,
 }
 
@@ -2013,6 +2017,12 @@ impl CayenneTableProvider {
         // Until the batch is checked, a stager's hold ends whenever this
         // returns or is cancelled, leaving the files to the orphan sweep.
         self.ensure_stages_files()?;
+        // Admitted before the batch is checked or queued, and held until its
+        // round has answered it: a table opened over this one's pins waits
+        // for that round, so the batch is in the state it loads, and a batch
+        // sent here once it took the table over is refused before anything
+        // changed, for its sender to send to the replacement.
+        let admitted = self.admit_write()?;
         let number = self.staged_batch_number(&id, rows)?;
         // Staged by this table, under the key it declares, and still held by
         // its stager: the files are the ones this process wrote for it. Bound
@@ -2063,6 +2073,7 @@ impl CayenneTableProvider {
             sizes,
             written_not_before_ms,
             inline,
+            admitted: Some(admitted),
             reply,
         };
         // The commit runs to its end in a task of its own, holding the write
@@ -2132,6 +2143,24 @@ impl CayenneTableProvider {
         })?
     }
 
+    /// [`Self::commit_admitted_round`], holding the admission of each batch
+    /// of `round` until every batch is answered, so a table opened over this
+    /// one's pins reads the table only after the round's commit and its
+    /// publish. The round runs within those admissions, so a write it starts
+    /// on this table is part of them even once such a table closed this one
+    /// to new writes.
+    async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
+        let admitted: Vec<super::hand_over::WritePermit> = round
+            .iter_mut()
+            .filter_map(|queued| queued.admitted.take())
+            .collect();
+        if let Some(permit) = admitted.first() {
+            permit.within(self.commit_admitted_round(round)).await;
+        } else {
+            self.commit_admitted_round(round).await;
+        }
+    }
+
     /// Commit `round`, batches queued for the write lock this task holds, in
     /// one record, and answer each batch: its checks run one batch at a time,
     /// in slice and number order, against the positions the log has committed
@@ -2142,7 +2171,7 @@ impl CayenneTableProvider {
     /// refused for naming its files) becomes the record's error when the
     /// record does not commit; a second copy of a batch is answered as already
     /// committed only when its first copy committed.
-    async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
+    async fn commit_admitted_round(&self, mut round: Vec<QueuedBatch>) {
         let round_started = Instant::now();
         let batches = round.len();
         round.sort_by(|a, b| (a.id.slice.as_str(), a.number).cmp(&(b.id.slice.as_str(), b.number)));
@@ -2499,8 +2528,14 @@ impl CayenneTableProvider {
             Some(own) => (own.payload, Some((own.batches, own.stats))),
             None => (payload, None),
         };
-        let stream_len = crate::inline_payload::stream_len(encoding, &payload)
-            .map_err(|error| refused(format!("its rows cannot be read: {error}")))?;
+        // The length its header gives: a payload this table did not keep is
+        // read in full when it is decoded below.
+        let stream_len = crate::inline_payload::ipc_stream_len(encoding, &payload).ok_or_else(|| {
+            refused(
+                "its rows cannot be read: their encoding is not one this version reads, or their header is cut short"
+                    .to_string(),
+            )
+        })?;
         if stream_len != declared_len {
             return Err(refused(format!(
                 "its rows are a stream of {stream_len} bytes, not the {ipc_len} it declares"
@@ -3726,6 +3761,17 @@ impl CayenneTableProvider {
                 "its files' statistics cannot be read for the dataset's schema".to_string(),
             ));
         };
+        // The commit records the batch's files unsketched, as every write
+        // that defers its sketches does, and the statistics record that
+        // publishes the batch's NDV sketches names them as sketched. A batch
+        // that carries no sketches is named only when the dataset sketches no
+        // column: otherwise its sender may have failed to serialize them, so
+        // its files stay unsketched and the next open sketches them again.
+        if ndv_sketches.is_some() || !stats.tracks_ndv() {
+            stats.record_sketched_files(files.iter().map(|file| file.name.clone()));
+        } else {
+            stats.record_counted_unsketched_files(files.iter().map(|file| file.name.clone()));
+        }
         let uncommitted = self.uncommitted_files();
         if staged_here {
             // The files its write closed are the batch.
@@ -3770,6 +3816,7 @@ impl CayenneTableProvider {
                 super::uncommitted_files::WrittenFileRecord {
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
+                    sketch_pending: true,
                 },
             );
         }

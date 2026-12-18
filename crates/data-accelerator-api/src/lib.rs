@@ -1073,6 +1073,30 @@ pub trait DataAccelerator: Send + Sync {
         }))
     }
 
+    /// Make the next table this engine creates for `source` take the table
+    /// over from `previous`, which keeps serving the dataset until the runtime
+    /// registers the new table in its place: writes still running through
+    /// `previous` end before the new table reads the stored state, and
+    /// `previous` refuses the writes sent to it afterwards, before they change
+    /// anything, for their senders to send again. Hold the returned guard
+    /// until the new table is created; dropped before, the next table created
+    /// takes nothing over.
+    ///
+    /// Without it, a write that commits through `previous` after the new
+    /// table read the stored state is stored and acknowledged, but not in what
+    /// the new table serves.
+    ///
+    /// The default takes nothing over, which suits an engine whose tables keep
+    /// nothing of the stored state in memory. A wrapper around an engine must
+    /// forward this to it.
+    fn hand_over_to_next_table(
+        &self,
+        _source: &dyn AccelerationSource,
+        _previous: &Arc<dyn TableProvider>,
+    ) -> Box<dyn Any + Send + Sync> {
+        Box::new(())
+    }
+
     /// Perform the engine's maintenance after a snapshot was restored and
     /// `provider` serves it: after the initial provider is installed, and after
     /// each reload's replacement is swapped in — never before a swap, since the

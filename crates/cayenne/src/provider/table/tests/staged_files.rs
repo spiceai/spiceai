@@ -137,7 +137,15 @@ impl Fixture {
             VortexConfig {
                 inline_max_rows: 0,
                 inline_max_bytes: 0,
-                compaction_background_interval_ms: 3_600_000,
+                // A background pass runs only in a test that asks for
+                // one by setting its own interval.
+                compaction_background_interval_ms: if config.compaction_background_interval_ms
+                    == VortexConfig::default().compaction_background_interval_ms
+                {
+                    3_600_000
+                } else {
+                    config.compaction_background_interval_ms
+                },
                 ..config
             },
             bucket,
@@ -1369,7 +1377,7 @@ async fn table_statistics(
     let ndv = stats
         .ndv_sketches
         .as_deref()
-        .and_then(crate::hll::NdvSketches::deserialize)
+        .and_then(|bytes| crate::hll::NdvSketches::deserialize(bytes).ok())
         .and_then(|sketches| sketches.estimate(0));
     (stats.num_rows, stats.num_rows_exact, columns, ndv)
 }
@@ -1511,6 +1519,261 @@ async fn an_encoded_batch_commits_on_the_writer_with_its_statistics() {
         merged,
         table_statistics(&local.provider).await,
         "and the table's statistics are still those of the local inserts"
+    );
+}
+
+/// A committed batch's files are unsketched until the statistics record that
+/// publishes its rows' sketches names them, whether this instance staged the
+/// batch or another one did: a publisher stopped between the two leaves them
+/// for the next open to sketch, and once the record lands none is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_batch_is_unsketched_until_its_statistics_record_names_its_files() {
+    for (name, oracle, staged_here) in [
+        ("staged_sketch_here", "staged_sketch_here_oracle", true),
+        ("staged_sketch_wire", "staged_sketch_wire_oracle", false),
+    ] {
+        let ctx = SessionContext::new();
+        let fixture = Fixture::new(name, &ctx).await;
+        let replica_ctx = SessionContext::new();
+        let batch = if staged_here {
+            stage_on(&fixture.provider, &[100, 101, 102, 103]).await
+        } else {
+            let replica = fixture.open_replica(&replica_ctx).await;
+            StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+                .expect("decode the replica's batch")
+        };
+        let files = names(&batch);
+        assert!(!files.is_empty(), "precondition: the batch declares files");
+        let unsketched = || async {
+            let mut files = fixture
+                .provider
+                .catalog()
+                .unsketched_files(fixture.provider.table_id())
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        };
+
+        fixture
+            .provider
+            .flush_pending_maintenance()
+            .await
+            .expect("drain maintenance");
+        let hold = fixture
+            .provider
+            .hold_post_write_maintenance()
+            .expect("hold maintenance");
+        fixture.commit(batch).await;
+        assert_eq!(
+            unsketched().await,
+            files,
+            "staged here: {staged_here}: the commit records its files as unsketched"
+        );
+
+        drop(hold);
+        fixture
+            .provider
+            .flush_pending_maintenance()
+            .await
+            .expect("record the batch's statistics");
+        assert_eq!(
+            unsketched().await,
+            Vec::<String>::new(),
+            "staged here: {staged_here}: the statistics record names the batch's files"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+            rows_of(100..104),
+            "staged here: {staged_here}: the writer reads the batch's rows"
+        );
+        // Oracle: the same rows inserted locally into a table of its own.
+        let local = Fixture::new(oracle, &ctx).await;
+        insert_batch(
+            &local.provider,
+            id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+        )
+        .await;
+        assert_eq!(
+            table_statistics(&fixture.provider).await,
+            table_statistics(&local.provider).await,
+            "staged here: {staged_here}: the published statistics are those of a local insert"
+        );
+    }
+}
+
+/// A batch that reaches the publisher without NDV sketches, on a dataset
+/// that sketches its columns, commits with its files unsketched and stays so
+/// after its statistics record: nothing shows its rows are in the published
+/// sketches. The next open sketches them, and the count, bounds and distinct
+/// count are then those of local inserts of the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_without_sketches_leaves_its_files_for_the_next_open_to_sketch() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_no_sketch", &ctx).await;
+    insert_batch(
+        &fixture.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    fixture
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("publish the first write's sketches");
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    let mut batch = StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+        .expect("decode the replica's batch");
+    assert!(
+        batch.ndv_sketches.is_some(),
+        "precondition: the batch was staged with its sketches"
+    );
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    let unsketched = |provider: &CayenneTableProvider| {
+        let catalog = Arc::clone(provider.catalog());
+        let table_id = provider.table_id().to_string();
+        async move {
+            let mut files = catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        }
+    };
+
+    fixture.commit(batch).await;
+    fixture
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("record the batch's statistics");
+    assert_eq!(
+        unsketched(&fixture.provider).await,
+        files,
+        "the statistics record does not name files whose sketches it never had"
+    );
+
+    let reopened = fixture.reopen(&ctx).await;
+    reopened
+        .sketch_unsketched_files()
+        .await
+        .expect("sketch the unsketched files");
+    reopened
+        .flush_pending_maintenance()
+        .await
+        .expect("record the sketched statistics");
+    assert_eq!(
+        unsketched(&reopened).await,
+        Vec::<String>::new(),
+        "the open sketched the batch's files"
+    );
+
+    // Oracle: the same rows inserted locally into a table of its own.
+    let local = Fixture::new("staged_no_sketch_oracle", &ctx).await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+    )
+    .await;
+    let (rows, exact, columns, ndv) = table_statistics(&reopened).await;
+    let (local_rows, local_exact, local_columns, local_ndv) =
+        table_statistics(&local.provider).await;
+    assert!(local_exact, "precondition: the local inserts count exactly");
+    assert_eq!(
+        (rows, columns, ndv),
+        (local_rows, local_columns, local_ndv),
+        "the count, bounds and distinct count are those of local inserts of the same rows"
+    );
+    // A re-sketch measures only the unsketched files, so the table no longer
+    // claims its count exact.
+    assert!(!exact, "the re-sketched count is not claimed exact");
+}
+
+/// The writer's periodic background pass sketches the files of a batch that
+/// arrived without sketches, with no further write and no reopen: the files
+/// leave the unsketched set, and the table's statistics are those of local
+/// inserts of the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_background_pass_sketches_a_batch_that_arrived_without_sketches() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        "staged_backfill_pass",
+        &ctx,
+        VortexConfig {
+            compaction_background_interval_ms: 50,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    insert_batch(
+        &fixture.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let mut batch = StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+        .expect("decode the replica's batch");
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    let catalog = Arc::clone(fixture.provider.catalog());
+    let table_id = fixture.provider.table_id().to_string();
+    let unsketched = || {
+        let catalog = Arc::clone(&catalog);
+        let table_id = table_id.clone();
+        async move {
+            let mut files = catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        }
+    };
+
+    // Background compaction, as the accelerator starts it for every table.
+    let periodic = Arc::new(fixture.provider.clone_for_write());
+    assert!(
+        periodic.spawn_background_compaction(Arc::new(tokio::sync::Semaphore::new(1))),
+        "background compaction"
+    );
+    fixture.commit(batch).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut left = unsketched().await;
+    while left.iter().any(|file| files.contains(file)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the background pass sketches the batch's files within 30 s; still unsketched: {left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        left = unsketched().await;
+    }
+    assert_eq!(left, Vec::<String>::new(), "no file is left unsketched");
+
+    // Oracle: the same rows inserted locally into a table of its own.
+    let local = Fixture::new("staged_backfill_pass_oracle", &ctx).await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+    )
+    .await;
+    assert_eq!(
+        table_statistics(&fixture.provider).await,
+        table_statistics(&local.provider).await,
+        "the statistics are those of local inserts of the same rows"
     );
 }
 
@@ -7527,8 +7790,8 @@ async fn a_small_batch_is_staged_as_rows_once_a_store_time_is_known() {
         "the rows are declared under the dataset's schema"
     );
     assert_eq!(
-        crate::inline_payload::stream_len(rows.encoding, &rows.payload).expect("the payload"),
-        usize::try_from(rows.ipc_len).expect("a stream length"),
+        crate::inline_payload::ipc_stream_len(rows.encoding, &rows.payload),
+        Some(usize::try_from(rows.ipc_len).expect("a stream length")),
         "the payload holds a stream of the length declared"
     );
     assert_eq!(
@@ -8624,4 +8887,191 @@ async fn an_inline_flush_races_a_held_rows_commit() {
     let expected = [1, 2, 10, 11, 12];
     store.expect_rows(&expected, "after the flush").await;
     store.expect_rows_after_restart(&expected).await;
+}
+
+/// The builder of the table that replaces `fixture`'s, as the runtime opens
+/// one while the replaced table stays registered: over the replaced table's
+/// pins and the catalog the two share.
+fn replacement_of(fixture: &Fixture, ctx: &SessionContext) -> CayenneTableProviderBuilder {
+    CayenneTableProviderBuilder::new(Arc::clone(fixture.provider.catalog()), ctx.runtime_env())
+        .with_object_store(Fixture::store_config(&fixture.bucket, &fixture.data_url))
+        .with_partition_key(fixture.key.clone())
+        .with_snapshot_dir_pins(fixture.provider.snapshot_dir_pins())
+}
+
+/// Whether `answer` refuses a batch as sent to a table that was replaced.
+fn refused_as_replaced(answer: &Result<StagedCommit>, table: &str) -> bool {
+    matches!(answer, Err(crate::provider::Error::WriteConflict { table: named }) if named == table)
+}
+
+/// A batch sent to a table after another table replaced it is refused as a
+/// write conflict before it changes anything, whether it carries its rows or
+/// names data files, so its sender sends it to the replacement, where it
+/// commits once. Committed through the replaced table instead, its rows would
+/// be in the catalog and not in what the replacement reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_sent_to_a_replaced_table_is_refused_and_commits_through_its_replacement() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_replaced",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let replaced = &fixture.provider;
+    let name = fixture.name;
+    let a1 = rows_batch(replaced, &[10, 11], "a", 1, Some(STAGED_AT))
+        .await
+        .encode();
+    assert_eq!(
+        commit_encoded(replaced, &a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    // Staged through the table before it is replaced, and sent after.
+    let rows = rows_batch(replaced, &[20, 21], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+    let files = stage_as(replaced, &[30, 31, 32], "b", 1).await.encode();
+
+    let replacement = replacement_of(&fixture, &ctx)
+        .open(name)
+        .await
+        .expect("open the replacement over the replaced table's pins");
+    assert!(
+        replaced.is_handed_over(),
+        "precondition: the replacement took the table over"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &replacement, name).await,
+        rows_of([10, 11]),
+        "precondition: the replacement reads what committed before it opened"
+    );
+
+    for (form, batch) in [("its rows", &rows), ("data files", &files)] {
+        let answer = commit_encoded(replaced, batch).await;
+        assert!(
+            refused_as_replaced(&answer, name),
+            "a batch carrying {form} sent to the replaced table is refused as a write conflict, got: {answer:?}"
+        );
+    }
+    assert_eq!(
+        slice_positions(&replacement).await,
+        vec![slice_position("a", 1)],
+        "the refused batches advanced no slice"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &replacement, name).await,
+        rows_of([10, 11]),
+        "the refused batches added no row"
+    );
+
+    assert_eq!(
+        commit_encoded(&replacement, &rows)
+            .await
+            .expect("commit the rows through the replacement"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        commit_encoded(&replacement, &files)
+            .await
+            .expect("commit the files through the replacement"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    let all = rows_of([10, 11, 20, 21, 30, 31, 32]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &replacement, name).await,
+        all,
+        "the replacement reads each batch once"
+    );
+    replacement.quiesce().await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.reopen(&ctx).await, name).await,
+        all,
+        "each batch reads back once after a restart"
+    );
+}
+
+/// A batch whose commit is still running through a table when its replacement
+/// opens is in what the replacement reads: the open waits for the commit, and
+/// a batch sent to the replaced table meanwhile is refused. Opened without
+/// waiting, the replacement would read the table as it was before the batch,
+/// whose rows it would not serve until the table was next opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_opens_once_a_batch_still_committing_has_committed() {
+    let store = StalledStore::new("staged_replaced_committing", VortexConfig::default()).await;
+    let replaced = store.provider();
+    let name = store.fixture.name;
+    let a1 = rows_batch(replaced, &[1, 2], "a", 1, Some(STAGED_AT))
+        .await
+        .encode();
+    assert_eq!(
+        commit_encoded(replaced, &a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let a2 = rows_batch(replaced, &[10, 11, 12], "a", 2, Some(STAGED_AT))
+        .await
+        .encode();
+    let a3 = rows_batch(replaced, &[20], "a", 3, Some(STAGED_AT))
+        .await
+        .encode();
+
+    let held = store.commit_held_at(HeldAt::HeadWrite, &a2).await;
+    let waits_for_writes = replaced.snapshot_dir_pins().hand_over.on_wait_for_writes();
+    let mut opening = tokio::spawn({
+        let builder = replacement_of(&store.fixture, &store.ctx);
+        async move { builder.open(name).await }
+    });
+    let open_waits = soon("the open waits for the commit, or ends", async {
+        tokio::select! {
+            reported = waits_for_writes => reported.is_ok(),
+            _ = &mut opening => false,
+        }
+    })
+    .await;
+    assert!(
+        open_waits,
+        "the replacement's open waits for the batch still committing through the table it replaces"
+    );
+    let late = commit_encoded(replaced, &a3).await;
+    assert!(
+        refused_as_replaced(&late, name),
+        "a batch sent to the replaced table while its replacement opens is refused as a write conflict, got: {late:?}"
+    );
+    assert!(
+        !opening.is_finished(),
+        "the open still waits while the store holds the commit"
+    );
+
+    assert_eq!(
+        store.release(held).await.expect("commit a2"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    let replacement = soon("the open ends once the batch has committed", opening)
+        .await
+        .expect("the open's task")
+        .expect("open the replacement over the replaced table's pins");
+    assert_eq!(
+        collect_id_value_pairs(&store.ctx, &replacement, name).await,
+        rows_of([1, 2, 10, 11, 12]),
+        "the replacement reads the batch that committed while it opened"
+    );
+    assert_eq!(
+        commit_encoded(&replacement, &a3)
+            .await
+            .expect("commit a3 through the replacement"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    let all = rows_of([1, 2, 10, 11, 12, 20]);
+    assert_eq!(
+        collect_id_value_pairs(&store.ctx, &replacement, name).await,
+        all,
+        "the replacement reads each batch once"
+    );
+    replacement.quiesce().await;
+    assert_eq!(
+        collect_id_value_pairs(&store.ctx, &store.fixture.reopen(&store.ctx).await, name).await,
+        all,
+        "each batch reads back once after a restart"
+    );
 }

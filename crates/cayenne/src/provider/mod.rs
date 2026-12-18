@@ -3284,6 +3284,7 @@ mod tests {
                 statistics_blob: vec![1, 2, 3],
                 num_rows: 1,
                 ndv_sketches: None,
+                sketched_files: Vec::new(),
                 num_rows_exact: true,
             })
             .await
