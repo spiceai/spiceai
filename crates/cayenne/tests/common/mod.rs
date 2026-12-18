@@ -1361,6 +1361,7 @@ pub fn one_file(table_id: &str, snapshot: &str) -> [cayenne::metadata::SnapshotF
         digest: None,
         recorded_statistics: None,
         partition_values: None,
+        sketch_pending: false,
     }]
 }
 
