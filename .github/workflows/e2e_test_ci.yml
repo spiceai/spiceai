@@ -682,6 +682,8 @@ jobs:
         run: |
           cp ./test/models/spicepod_openai.yml ./spicepod.yaml
           cat ./spicepod.yaml
+          # Fails the job unless the public demo bucket serves the pinned bytes the Spicepod reads.
+          python3 .github/scripts/verify_demo_datasets.py verify --spicepod ./spicepod.yaml
 
       # This job runs on the self-hosted pool, where several runner instances
       # share one host and therefore one network namespace, so spiced's default
@@ -804,6 +806,8 @@ jobs:
         run: |
           cp ./test/models/spicepod_openai.yml ./spicepod.yaml
           cat ./spicepod.yaml
+          # Fails the step unless the public demo bucket serves the pinned bytes the Spicepod reads.
+          python3 .github/scripts/verify_demo_datasets.py verify --spicepod ./spicepod.yaml
 
       # Several runner instances share one host and therefore one network namespace, so
       # spiced's default 8090/50051 cannot be assumed free (#12419).
@@ -851,6 +855,8 @@ jobs:
         run: |
           cp ./test/models/spicepod_hf.yml ./spicepod.yaml
           cat ./spicepod.yaml
+          # Fails the step unless the public demo bucket serves the pinned bytes the Spicepod reads.
+          python3 .github/scripts/verify_demo_datasets.py verify --spicepod ./spicepod.yaml
 
       - name: 'huggingface model: authenticate the Hugging Face cache'
         id: hf-auth

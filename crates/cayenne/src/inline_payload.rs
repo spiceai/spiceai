@@ -320,6 +320,22 @@ pub fn ipc_stream(encoding: Encoding, payload: &[u8]) -> Result<Cow<'_, [u8]>, A
     Ok(Cow::Owned(stream))
 }
 
+/// The length of the Arrow IPC stream `payload` holds ([`ipc_stream`]), read
+/// from its header without decompressing it: `payload`'s own length for a
+/// raw stream. `None` for an encoding this build does not know, or a
+/// compressed payload whose header is truncated.
+#[must_use]
+pub fn ipc_stream_len(encoding: Encoding, payload: &[u8]) -> Option<usize> {
+    match encoding {
+        Encoding::ArrowIpc => Some(payload.len()),
+        Encoding::ArrowIpcZstdFramed => {
+            let (stream_len, _) = payload.split_first_chunk::<8>()?;
+            usize::try_from(u64::from_le_bytes(*stream_len)).ok()
+        }
+        Encoding::Unrecognized(_) => None,
+    }
+}
+
 /// A compressed payload's frames, each with the length of the chunk it
 /// decompresses to.
 type FrameTable<'a> = Vec<(&'a [u8], usize)>;
@@ -377,13 +393,13 @@ fn frame_table(payload: &[u8]) -> Result<(usize, FrameTable<'_>), ArrowError> {
 /// The error for an entry whose recorded encoding this build does not know.
 fn unrecognized(value: i32) -> ArrowError {
     ArrowError::IpcError(format!(
-        "A write-buffer entry's stored rows use encoding {value}, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
+        "A write-buffer entry's stored rows use encoding {value}, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` or `otlp` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
     ))
 }
 
 fn corrupt(what: &str) -> ArrowError {
     ArrowError::IpcError(format!(
-        "A write-buffer entry's stored rows are corrupt: {what}. Reload the dataset from its source to rewrite them. A `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
+        "A write-buffer entry's stored rows are corrupt: {what}. Reload the dataset from its source to rewrite them. A `sink` or `otlp` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
     ))
 }
 
@@ -395,6 +411,35 @@ mod tests {
     fn compressible(len: usize) -> Vec<u8> {
         let line = b"2026-12-05T04:10:00Z INFO checkout-service pod=checkout-7f9c request completed status=200 path=/api/cart\n";
         line.iter().copied().cycle().take(len).collect()
+    }
+
+    #[test]
+    fn a_payloads_stream_length_is_the_length_of_the_stream_it_reads_as() {
+        let ipc: Vec<u8> = (0..3 * CHUNK_BYTES + 17)
+            .map(|i| u8::try_from(i % 7).expect("fits u8"))
+            .collect();
+        let compressed = compress(ipc.clone());
+        assert_eq!(compressed.encoding, Encoding::ArrowIpcZstdFramed);
+        assert!(
+            compressed.bytes.len() < ipc.len(),
+            "premise: the stream compresses"
+        );
+        for stored in [Stored::raw(ipc.clone()), compressed] {
+            let read = ipc_stream(stored.encoding, &stored.bytes).expect("the stream reads");
+            assert_eq!(read.as_ref(), ipc.as_slice());
+            assert_eq!(
+                ipc_stream_len(stored.encoding, &stored.bytes),
+                Some(read.len()),
+                "{:?}",
+                stored.encoding
+            );
+        }
+        assert_eq!(
+            ipc_stream_len(Encoding::ArrowIpcZstdFramed, &[1, 2, 3]),
+            None,
+            "a truncated header has no length"
+        );
+        assert_eq!(ipc_stream_len(Encoding::Unrecognized(9), &ipc), None);
     }
 
     /// Bytes zstd cannot shrink: a xorshift sequence from a fixed seed.
@@ -669,7 +714,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 error,
-                "Ipc error: A write-buffer entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
+                "Ipc error: A write-buffer entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` or `otlp` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
             );
         }
     }
@@ -692,7 +737,7 @@ mod tests {
 
         assert_eq!(
             message(&[]),
-            "Ipc error: A write-buffer entry's stored rows are corrupt: its header is truncated. Reload the dataset from its source to rewrite them. A `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
+            "Ipc error: A write-buffer entry's stored rows are corrupt: its header is truncated. Reload the dataset from its source to rewrite them. A `sink` or `otlp` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
         );
         assert!(message(&stored[..HEADER_BYTES - 1]).contains("its header is truncated"));
         assert!(message(&stored[..HEADER_BYTES + 3]).contains("its frame table is truncated"));

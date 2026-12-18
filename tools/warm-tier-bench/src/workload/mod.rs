@@ -665,6 +665,7 @@ async fn open_cache(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Resul
             available: 1 << 50,
         }),
         in_container: false,
+        file_bytes: None,
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

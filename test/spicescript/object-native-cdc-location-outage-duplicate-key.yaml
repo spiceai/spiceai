@@ -1,0 +1,179 @@
+# Regression test for #17341: after a 60 s state-location outage while a
+# change is being stored, a PostgreSQL CDC dataset kept two rows for the
+# updated key (the versions before and after the update), stored in the
+# location, so they survived a restart and the instance that took over served
+# them too.
+name: object-native-cdc-location-outage-duplicate-key
+duration: 394s
+description: >
+  A PostgreSQL CDC dataset (`refresh_mode: changes`, `primary_key: id`) in an
+  S3 state location, while the source keeps inserting, updating and deleting
+  rows, and the location stops answering for 60 s. Once the location answers
+  again and the source stops changing, every instance answers with exactly
+  the rows PostgreSQL holds, one row per key, before and after a restart, with
+  one instance and with two.
+
+sources:
+  # One database for every instance: they share its replication slot.
+  src: { kind: postgres, shared: true }
+  # Every instance reaches the state location through the proxy, so cutting it
+  # cuts them all.
+  lake: { kind: rustfs, latency: 1ms }
+
+matrix:
+  instances: [one, two]
+
+variants:
+  a: {}
+  b: { when: { instances: two } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-cdc-writer-stuck
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    # Defaults only, as a user writes it.
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+    # The source table itself, unaccelerated, to compare values row by row.
+    - from: postgres:public.orders
+      name: orders_source
+      params: ${sources.src.params}
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, amount numeric(12, 2) NOT NULL, status text NOT NULL);
+        INSERT INTO orders SELECT i, i * 0.25, 'new' FROM generate_series(1, 50000) AS i;
+    only: a
+
+  # A starts first and writes `orders`; B joins as a replica.
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n, sum(amount) AS total FROM orders
+    eventually: 90s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT count(*) AS n, sum(amount) AS total FROM orders
+    eventually: 90s
+    only: b
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+
+  # The writer applies changes before the outage.
+  - source-exec:
+      src: |
+        UPDATE orders SET status = 'upd', amount = amount + 1 WHERE id % 7 = 0;
+        DELETE FROM orders WHERE id % 11 = 0;
+    only: a
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status ORDER BY status
+    eventually: 60s
+
+  # Changes keep flowing (upserts, updates, deletes) through the outage.
+  - background:
+      id: changes
+      every: 100ms
+      source-exec:
+        src: >-
+          INSERT INTO orders VALUES (100000 + ${round}, ${round} % 97, 'new')
+          ON CONFLICT (id) DO UPDATE SET amount = excluded.amount;
+          UPDATE orders SET status = 'upd', amount = amount + 1 WHERE id = (${round} * 37) % 50000 + 1;
+          DELETE FROM orders WHERE id = (${round} * 53) % 50000 + 1;
+    only: a
+  - sleep: 5s
+    only: a
+
+  # The location stops answering every instance for 60 s.
+  - source-exec: { lake: proxy-disable }
+    only: a
+  - sleep: 60s
+    only: a
+  # The path under test ran: the outage disrupted the writer's CDC stream.
+  # Either a change write failed, or the writer lost its lease, left the
+  # replication slot, and later resumed from its last commit.
+  - assert-log: { contains: ["Error writing change for orders|Dataset 'orders' stopped consuming PostgreSQL replication slot"] }
+    only: a
+  - source-exec: { lake: proxy-enable }
+    only: a
+  - sleep: 20s
+    only: a
+  - stop-background: changes
+    only: a
+
+  # Once the location answers, every instance serves the source's rows again.
+  # The rows beyond one per key: 0 in the source. A count, not the row
+  # total, so a failure shows the same answer whatever the changes above add
+  # up to.
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders
+    comparison: exact
+    eventually: 180s
+  # Every key the source holds, and no other: a lost key fails here on its
+  # own, apart from any extra row. Not `SELECT DISTINCT id`: on a duplicated
+  # key it returns both rows.
+  - query: SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY id) AS copy FROM orders) WHERE copy = 1 ORDER BY id
+    comparison: exact
+    eventually: 30s
+  - query: SELECT id, amount, status FROM orders ORDER BY id
+    comparison: exact
+    eventually: 30s
+  # The rows, if any, that break the one-row-per-key contract.
+  - query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status
+    expect: { rows: [] }
+    expect-empty: true
+  # Every key with one row holds the source's values, so a wrong value fails
+  # here on its own, apart from any extra row.
+  - query: SELECT o.id, o.amount, o.status FROM orders o JOIN (SELECT id FROM orders GROUP BY id HAVING count(*) = 1) single ON o.id = single.id EXCEPT ALL SELECT id, amount, status FROM orders_source
+    expect: { rows: [] }
+    expect-empty: true
+  # Of a key's rows, the source's version is one; an extra row is the checks
+  # above.
+  - query: SELECT count(*) AS keys_without_source_version FROM (SELECT id FROM orders GROUP BY id EXCEPT SELECT o.id FROM orders o JOIN orders_source s ON o.id = s.id AND o.amount = s.amount AND o.status = s.status)
+    expect: { rows: [['0']] }
+
+  # Whether the answer is what the state location holds: a restart reloads it from there.
+  - restart: {}
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders
+    comparison: exact
+    eventually: 60s
+  - query: SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY id) AS copy FROM orders) WHERE copy = 1 ORDER BY id
+    comparison: exact
+    eventually: 30s
+  - query: SELECT id, amount, status FROM orders ORDER BY id
+    comparison: exact
+    eventually: 30s
+  - query: SELECT id, amount, status FROM orders WHERE id IN (SELECT id FROM orders GROUP BY id HAVING count(*) > 1) ORDER BY id, status
+    expect: { rows: [] }
+    expect-empty: true
+  # Every key with one row holds the source's values, so a wrong value fails
+  # here on its own, apart from any extra row.
+  - query: SELECT o.id, o.amount, o.status FROM orders o JOIN (SELECT id FROM orders GROUP BY id HAVING count(*) = 1) single ON o.id = single.id EXCEPT ALL SELECT id, amount, status FROM orders_source
+    expect: { rows: [] }
+    expect-empty: true
+  # Of a key's rows, the source's version is one; an extra row is the checks
+  # above.
+  - query: SELECT count(*) AS keys_without_source_version FROM (SELECT id FROM orders GROUP BY id EXCEPT SELECT o.id FROM orders o JOIN orders_source s ON o.id = s.id AND o.amount = s.amount AND o.status = s.status)
+    expect: { rows: [['0']] }

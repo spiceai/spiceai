@@ -640,6 +640,7 @@ impl MetadataCatalog for FencedCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -649,6 +650,7 @@ impl MetadataCatalog for FencedCatalog {
                 updated_data,
                 deleted_inlined_ids,
                 replaced_delete_file_ids,
+                removed_files,
             )
             .await
     }
@@ -867,7 +869,7 @@ impl MetadataCatalog for FencedCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
@@ -877,7 +879,7 @@ impl MetadataCatalog for FencedCatalog {
                 new_snapshot_id,
                 inlined,
                 delete_files,
-                files,
+                manifest,
                 table_statistics,
             )
             .await
@@ -899,6 +901,10 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>> {
         self.inner.get_table_statistics(table_id).await
+    }
+
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        self.inner.unsketched_files(table_id).await
     }
 
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
@@ -951,6 +957,32 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.upsert_snapshot_files(files).await
     }
 
+    async fn append_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+        requires_current: bool,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .append_with_full_text_run(snapshot_id, files, run, requires_current)
+            .await
+    }
+
+    async fn publish_protected_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+            .await
+    }
+
     async fn upsert_current_snapshot_files(
         &self,
         table_id: &str,
@@ -1000,6 +1032,10 @@ impl MetadataCatalog for FencedCatalog {
 
     fn keeps_retirement_record(&self) -> bool {
         self.inner.keeps_retirement_record()
+    }
+
+    fn saves_scan_file_statistics(&self) -> bool {
+        self.inner.saves_scan_file_statistics()
     }
 
     fn committed_files_below(
@@ -1201,6 +1237,18 @@ impl MetadataCatalog for FencedCatalog {
     ) -> CatalogResult<Vec<InlinedData>> {
         self.inner
             .get_inlined_data_above_sequence(table_id, after_sequence)
+            .await
+    }
+
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        self.inner
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
             .await
     }
 

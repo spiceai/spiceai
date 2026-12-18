@@ -50,6 +50,7 @@ fn write_routes() -> Vec<(Method, &'static str, bool)> {
         (Method::POST, "/v1/datasets/missing/cdc", false),
         (Method::POST, "/v1/metrics", false),
         (Method::POST, "/v1/logs", false),
+        (Method::POST, "/v1/traces", false),
         (
             Method::POST,
             "/v1/datasets/missing/acceleration/refresh",

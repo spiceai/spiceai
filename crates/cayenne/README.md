@@ -452,7 +452,7 @@ CDC apply observability surfaces these OpenTelemetry instruments (`crates/runtim
 
 ### 7. Compaction (`provider/compaction.rs`)
 
-Tiered small-files compaction picks the smallest eligible file tier whose total size and file count exceed thresholds, and rewrites just that picked file subset into a new snapshot through the same `write_to_snapshot` + `commit_compaction` path as writes (an incremental size-tiered pass — `compact_protected_snapshots_subset` — not a whole-snapshot rewrite). The picker is a pure function: it buckets files into `Small` (size `< target_file_size_bytes / 4`), `Mid` (below target), and "settled" (at or above target), and emits a `CompactionCandidate` whenever the smallest non-empty tier has at least `trigger_files` files whose combined size reaches that tier's byte threshold.
+Tiered small-files compaction picks an eligible file tier whose total size and file count exceed thresholds, and rewrites just that picked file subset into a new snapshot through the same `write_to_snapshot` + `commit_compaction` path as writes (an incremental size-tiered pass — `compact_protected_snapshots_subset` — not a whole-snapshot rewrite). The picker is a pure function: it buckets files into `Small` (size `< target_file_size_bytes / 4`), `Mid` (`< target_file_size_bytes / 2`), and "settled" (at or above half the target), and emits a `CompactionCandidate` when a tier has at least `trigger_files` files whose combined size reaches that tier's byte threshold: Small first, unless Mid holds more files. A Small merge leaves out a file that holds more than twice the bytes of the smaller files it would merge with, unless the merge leaves the tier, so a merge output is not rewritten with every few new files.
 
 Triggered by:
 

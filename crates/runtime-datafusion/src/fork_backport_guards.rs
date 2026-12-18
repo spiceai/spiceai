@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Guards for upstream `DataFusion` wrong-results fixes that the `spiceai-54` fork
-//! carries as backports (see `docs/dev/fork_patches.md`). Each test runs the
-//! fix's upstream regression query in a session built from the configuration
-//! every Spice session starts from, and fails if the backport is lost when the
+//! Guards for `DataFusion` wrong-results fixes that the `spiceai-55` fork
+//! carries, as backports or as its own patches (see `docs/dev/fork_patches.md`).
+//! Each test runs the fix's regression query in a session built from the
+//! configuration every Spice session starts from, and fails if the fix is lost when the
 //! fork is re-cut.
 //!
 //! It also guards fork patches whose loss changes no answer, only what a query
@@ -404,6 +404,83 @@ async fn a_cast_aggregate_is_not_answered_from_uncast_statistics() {
         )
         .await,
         Ok(owned(&["1,100"]))
+    );
+}
+
+/// spiceai/datafusion#262, for the class apache/datafusion#23095 tracks.
+/// `unwrap_cast` rewrote `CAST(price AS BIGINT) = 173665` over a `DECIMAL(15, 2)`
+/// column into `price = 173665.00`, as if a cast that truncates two fractional
+/// digits kept every value apart; the filter then kept only a row equal to the
+/// literal instead of the four whose truncated value is 173665 (#14969). A cast
+/// to a decimal of smaller scale rounds the same way. The cast to a larger scale
+/// is the control: it is injective, so that filter is still folded onto the
+/// column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_decimal_cast_that_drops_digits_keeps_the_cast() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE decimal_narrow(k INT, price DECIMAL(15, 2)) AS VALUES \
+          (1, 173664.94), (2, 173665.29), (3, 173665.47), (4, 173665.73), \
+          (5, 173665.91), (6, 173666.04), (7, 205623.50), (8, 193846.25)",
+        ],
+    )
+    .await;
+    let cases: [(&str, &[&str]); 8] = [
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) = 173665 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) > 173664 \
+             AND CAST(price AS BIGINT) < 173666 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <= 173665 ORDER BY k",
+            &["1", "2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <> 173665 ORDER BY k",
+            &["1", "6", "7", "8"],
+        ),
+        // Two members, because the simplifier folds a one-member list into `=`
+        // before the IN-list guard is consulted.
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS INT) IN (173665, 173666) ORDER BY k",
+            &["2", "3", "4", "5", "6"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 0)) = 173665 ORDER BY k",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 1)) = CAST(173665.5 AS DECIMAL(15, 1)) ORDER BY k",
+            &["3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4)) ORDER BY k",
+            &["2"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+    let plan = answer(
+        &ctx,
+        "EXPLAIN SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4))",
+    )
+    .await
+    .expect("explain runs")
+    .join("\n");
+    let filter = plan
+        .lines()
+        .find(|line| line.contains("Filter: "))
+        .expect("the logical plan keeps a Filter");
+    assert!(
+        filter.contains("decimal_narrow.price = ") && !filter.contains("CAST("),
+        "the widening cast still folds onto the column:\n{plan}"
     );
 }
 
@@ -1869,6 +1946,62 @@ async fn grouped_count_distinct_through_a_spilling_repartition()
             .sum(),
         spills,
     ))
+}
+
+/// spiceai/datafusion#335, a backport of apache/datafusion#26434. Pushing a
+/// `SortPreservingMergeExec`'s fetch into an ordered Parquet scan cleared the
+/// scan's `preserve_order`, which let limit pruning skip a row group that only
+/// partly matches the filter. Here that row group holds the smallest matching
+/// ids, so the query returned `4, 5, 6`. Spice reads Parquet with
+/// `pushdown_filters` on, which limit pruning needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 2;
+    });
+    // Row group 0 of `a.parquet` (ids 1 to 3) partly matches `passes = 1`, since
+    // id 1 does not; row group 1 (ids 4 to 6) fully matches.
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT value AS id, CASE WHEN value = 1 THEN 0 ELSE 1 END AS passes \
+                 FROM generate_series(1, 6)) TO '{}' STORED AS PARQUET \
+                 OPTIONS ('format.max_row_group_size' '3')",
+                dir.path().join("a.parquet").display()
+            ),
+            &format!(
+                "COPY (SELECT value AS id, 1 AS passes FROM generate_series(101, 103)) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '3')",
+                dir.path().join("b.parquet").display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE ordered_prune STORED AS PARQUET LOCATION '{}/' \
+                 WITH ORDER (id ASC)",
+                dir.path().display()
+            ),
+        ],
+    )
+    .await;
+    let sql = "SELECT id FROM ordered_prune WHERE passes = 1 ORDER BY id LIMIT 3";
+
+    // The plan the bug needs: the merge's fetch pushed into an ordered scan.
+    let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+        .await
+        .expect("the query plans")
+        .join("\n");
+    assert!(
+        plan.contains("SortPreservingMergeExec")
+            && plan.contains("limit=3")
+            && plan.contains("output_ordering=[id@0 ASC NULLS LAST]"),
+        "the merge's fetch is pushed into a scan that advertises `id ASC`:\n{plan}"
+    );
+    assert_eq!(
+        answer(&ctx, sql).await,
+        Ok(owned(&["2", "3", "4"])),
+        "the three smallest ids with `passes = 1`, in order"
+    );
 }
 
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
