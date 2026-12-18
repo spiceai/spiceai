@@ -3864,6 +3864,11 @@ pub struct CayenneTableProvider {
     /// Consumed on first fire.
     #[cfg(test)]
     test_after_inline_populate_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only bound on the rows a partitioned write holds for keys with no
+    /// open file, in place of [`MAX_BUFFERED_PARTITION_BYTES`] when nonzero, so a
+    /// test can reach the bound with a few rows.
+    #[cfg(test)]
+    pub(crate) test_max_buffered_partition_bytes: Arc<AtomicUsize>,
     /// Test-only probe of the writer-concurrent full rewrite's capture, so a test
     /// can order a staged write's publish against it. Consumed on first fire.
     #[cfg(test)]
@@ -7310,6 +7315,102 @@ fn deletion_bytes_over_ceiling(
     )]
     let over = resident_bytes as f64 > *limit as f64 * DELETION_INDEX_MEMORY_CEILING_FRACTION;
     over
+}
+
+/// The partition key a data file's manifest entry records, or `None` for a
+/// file that records none.
+fn file_partition_tags(file: &PartitionedFile) -> Option<Arc<[String]>> {
+    file.extensions
+        .get::<super::partition_key::FilePartitionTags>()
+        .map(|tags| Arc::clone(&tags.0))
+}
+
+/// The scan a rewrite reads an input's files with.
+#[derive(Clone, Copy)]
+enum RewriteScan {
+    /// A snapshot's scan, as the size-tier merge reads its inputs.
+    Snapshot,
+    /// The scan a seq-prefix bake reads the files it re-encodes with.
+    BakeFiles,
+}
+
+/// One input of a rewrite: files of a snapshot, read under the input's own
+/// deletion threshold.
+struct RewriteInput<'a> {
+    snapshot_id: &'a str,
+    threshold: i64,
+    files: &'a CapturedSnapshotFiles,
+}
+
+/// How a rewrite reads its inputs (see [`CayenneTableProvider::plan_rewrite_read`]).
+enum RewriteRead {
+    /// A plan per input, read together as one union.
+    Union(Vec<Arc<dyn ExecutionPlan>>),
+    /// A plan per group of the inputs' partition keys, read one after another.
+    KeyGroups(Vec<Arc<dyn ExecutionPlan>>),
+}
+
+impl RewriteRead {
+    /// Every plan the rewrite reads, whose deletion filters report what they
+    /// removed once it has.
+    fn plans(&self) -> &[Arc<dyn ExecutionPlan>] {
+        match self {
+            Self::Union(plans) | Self::KeyGroups(plans) => plans,
+        }
+    }
+}
+
+/// `plans` as one plan: the plan itself when there is one, else their union.
+fn union_of(
+    mut plans: Vec<Arc<dyn ExecutionPlan>>,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    if plans.len() == 1 {
+        Ok(plans.remove(0))
+    } else {
+        Ok(UnionExec::try_new(plans)?)
+    }
+}
+
+/// The rows of `plans`, each executed only once the one before it has ended.
+/// `plans` must not be empty: the stream takes the first one's schema.
+fn sequential_stream(
+    plans: Vec<Arc<dyn ExecutionPlan>>,
+    task_ctx: Arc<datafusion_execution::TaskContext>,
+) -> SendableRecordBatchStream {
+    let schema = plans[0].schema();
+    let batches = stream::iter(plans.into_iter().map(Ok::<_, DataFusionError>))
+        .and_then(move |plan| {
+            futures::future::ready(datafusion_physical_plan::execute_stream(
+                plan,
+                Arc::clone(&task_ctx),
+            ))
+        })
+        .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+}
+
+/// The partition keys a merge reads together, each as its files record it.
+type PartitionKeyGroup = HashSet<Option<Arc<[String]>>>;
+
+/// The partition keys of a merge's input `files`, in groups of at most `width`
+/// keys, or `None` when they hold no more than `width` keys and one read of
+/// them all writes each key once anyway.
+fn merge_partition_key_groups<'a>(
+    files: impl Iterator<Item = &'a [PartitionedFile]>,
+    width: usize,
+) -> Option<Vec<PartitionKeyGroup>> {
+    let mut keys: Vec<Option<Arc<[String]>>> = files.flatten().map(file_partition_tags).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let width = width.max(1);
+    if keys.len() <= width {
+        return None;
+    }
+    Some(
+        keys.chunks(width)
+            .map(|group| group.iter().cloned().collect())
+            .collect(),
+    )
 }
 
 /// Rows the key deletion filters anywhere in `plan` removed, once it has run:
@@ -17119,6 +17220,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_max_buffered_partition_bytes: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_post_capture_hook: Arc::new(ParkingMutex::new(None)),
@@ -19814,6 +19917,24 @@ impl CayenneTableProvider {
         }
     }
 
+    /// [`MAX_BUFFERED_PARTITION_BYTES`], or a test's bound in its place.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only a test build reads its bound")
+    )]
+    fn max_buffered_partition_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            let bytes = self
+                .test_max_buffered_partition_bytes
+                .load(Ordering::Relaxed);
+            if bytes > 0 {
+                return bytes;
+            }
+        }
+        MAX_BUFFERED_PARTITION_BYTES
+    }
+
     /// The intra-write shard configuration this write earns, or `None` for a
     /// single serial writer. Shared by [`Self::write_shard_format`] (default
     /// encoding) and the delta-encoding strategy-override path
@@ -19858,7 +19979,7 @@ impl CayenneTableProvider {
                 ),
                 max_partition_encoders: self
                     .partition_encoder_ceiling(session_target_partitions, fan_out),
-                max_buffered_partition_bytes: MAX_BUFFERED_PARTITION_BYTES,
+                max_buffered_partition_bytes: self.max_buffered_partition_bytes(),
                 ..WriteShardConfig::default()
             });
         }
@@ -20210,6 +20331,8 @@ impl CayenneTableProvider {
             test_after_delete_commit_hook: Arc::clone(&self.test_after_delete_commit_hook),
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::clone(&self.test_after_inline_populate_hook),
+            #[cfg(test)]
+            test_max_buffered_partition_bytes: Arc::clone(&self.test_max_buffered_partition_bytes),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::clone(&self.test_rewrite_capture_probe),
             #[cfg(test)]
@@ -37178,7 +37301,7 @@ impl CayenneTableProvider {
             let reclaimed =
                 held_before_clear.saturating_sub(self.pk_deletion_snapshot().delete_len());
             self.record_reclaim_yield(
-                &rewrite_plan,
+                rows_deleted_by(&rewrite_plan),
                 rewrite_position_deletes || held_tombstones_from_open,
                 reclaimed,
             );
@@ -40044,31 +40167,6 @@ impl CayenneTableProvider {
         let pk_indices = self.pk_column_indices.clone();
 
         let target_partitions_hint = state.config().target_partitions();
-        let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(inputs.len());
-        for (snapshot_id, threshold) in &inputs {
-            let plan = self
-                .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
-                .await?;
-            let filtered = self.apply_partial_deletion_filter(
-                plan,
-                &pk_indices,
-                *threshold,
-                &deletion_snapshot,
-            )?;
-            plans.push(filtered);
-        }
-
-        // Captured before `UnionExec` consumes `plans`: the inputs' own statistics
-        // are a histogram of the key, where the union's merged statistic is only
-        // its outer range. Cutting at equal row mass instead of equal width is
-        // what keeps every encoder fed when the key is skewed.
-        let input_statistics = merge_input_statistics(&plans);
-
-        let merged_plan: Arc<dyn ExecutionPlan> = if plans.len() == 1 {
-            plans.remove(0)
-        } else {
-            UnionExec::try_new(plans)?
-        };
         // The shard count the write will ACTUALLY use, resolved before the bounds
         // so they are cut for the encoders that exist.
         //
@@ -40097,15 +40195,56 @@ impl CayenneTableProvider {
             write_policy.fan_out,
         );
 
-        // Range-partition the merge on its shard key when the inputs can say where
-        // the rows are. This is the rewrite that produces the long-lived layout,
-        // and it is the only write with that view: a streaming CDC write knows
-        // nothing about the keys still to arrive, so it hashes. Hashing here would
-        // spread every key across every output file and leave a predicate on the
-        // key nothing to prune.
-        let range_bounds = self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
-        let merged_plan_for_metrics = Arc::clone(&merged_plan);
-        let stream = datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?;
+        let mut captures = Vec::with_capacity(inputs.len());
+        for (snapshot_id, _) in &inputs {
+            captures.push(self.capture_snapshot_files_under_fence(snapshot_id).await?);
+        }
+        let rewrite_inputs: Vec<RewriteInput<'_>> = inputs
+            .iter()
+            .zip(&captures)
+            .map(|((snapshot_id, threshold), files)| RewriteInput {
+                snapshot_id,
+                threshold: *threshold,
+                files,
+            })
+            .collect();
+        let read = self
+            .plan_rewrite_read(
+                &state,
+                &rewrite_inputs,
+                RewriteScan::Snapshot,
+                &pk_indices,
+                &deletion_snapshot,
+                self.maintenance_write_open_files(write_shards, write_policy),
+            )
+            .await?;
+        // Read once the stream is drained: what the deletion filters removed.
+        let merged_plans = read.plans().to_vec();
+        let (stream, range_bounds) = match read {
+            // A partitioned write cuts no range bounds for its encoders.
+            RewriteRead::KeyGroups(plans) => (sequential_stream(plans, state.task_ctx()), None),
+            RewriteRead::Union(plans) => {
+                // Captured before `UnionExec` consumes `plans`: the inputs' own
+                // statistics are a histogram of the key, where the union's merged
+                // statistic is only its outer range. Cutting at equal row mass
+                // instead of equal width is what keeps every encoder fed when the
+                // key is skewed.
+                let input_statistics = merge_input_statistics(&plans);
+                let merged_plan = union_of(plans)?;
+                // Range-partition the merge on its shard key when the inputs can say
+                // where the rows are. This is the rewrite that produces the
+                // long-lived layout, and it is the only write with that view: a
+                // streaming CDC write knows nothing about the keys still to arrive,
+                // so it hashes. Hashing here would spread every key across every
+                // output file and leave a predicate on the key nothing to prune.
+                let range_bounds =
+                    self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+                (
+                    datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?,
+                    range_bounds,
+                )
+            }
+        };
         let plan_build_ms = phase2_start.elapsed().as_millis();
 
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
@@ -40350,7 +40489,7 @@ impl CayenneTableProvider {
         // once the merge is published: an overwrite that discarded it above removed
         // the rows and the tombstones together.
         self.reclaim_yield_inputs
-            .record_rows_removed_before_reclaim(rows_deleted_by(&merged_plan_for_metrics));
+            .record_rows_removed_before_reclaim(merged_plans.iter().map(rows_deleted_by).sum());
 
         // The merged-away inputs are now unreferenced by the catalog: RETIRE
         // them for event-anchored deferred deletion and sweep whatever earlier
@@ -41072,56 +41211,6 @@ impl CayenneTableProvider {
         ))
         .await;
 
-        let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(selected.len());
-        if let Some(partition) = &partition {
-            for input in &partition.inputs {
-                if input.rewrite_names.is_empty() {
-                    continue;
-                }
-                let plan = self
-                    .scan_bake_files(&state, &input.snapshot_id, None, &input.rewrite)
-                    .await?;
-                plans.push(self.apply_partial_deletion_filter(
-                    plan,
-                    &pk_indices,
-                    input.threshold,
-                    &deletion_snapshot,
-                )?);
-            }
-        } else {
-            for (snapshot_id, threshold) in &selected {
-                let plan = self
-                    .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
-                    .await?;
-                let filtered = self.apply_partial_deletion_filter(
-                    plan,
-                    &pk_indices,
-                    *threshold,
-                    &deletion_snapshot,
-                )?;
-                plans.push(filtered);
-            }
-        }
-        let merged_plan: Arc<dyn ExecutionPlan> = match plans.len() {
-            // Every file is kept: the bake writes nothing and links them all.
-            0 => Arc::new(EmptyExec::new(self.table_schema())),
-            1 => plans.remove(0),
-            _ => UnionExec::try_new(plans)?,
-        };
-        // Kept to read its deletion filters' counts once the stream is drained.
-        let bake_plan = Arc::clone(&merged_plan);
-        let bake_position_deletes = self.holds_position_deletes();
-        let stream = datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?;
-        #[cfg(test)]
-        let stream = self.gate_bake_input_for_test(stream);
-
-        let new_snapshot_id = uuid::Uuid::now_v7().to_string();
-        let is_s3 = self.data_in_store();
-        if !is_s3 {
-            let snapshot_dir = self.snapshot_dir_path_for(&new_snapshot_id);
-            Self::ensure_snapshot_dir_exists(&snapshot_dir).await?;
-        }
-
         let target_size_bytes = self.context.target_file_size_bytes();
         // The bake is gated to key mode, so the position single-writer cases do
         // not apply; size the parallel-encode fan-out from the selected inputs'
@@ -41136,6 +41225,89 @@ impl CayenneTableProvider {
             state.config().target_partitions(),
             total_input_bytes,
         );
+        let bake_policy = super::delta_encoding::WritePolicy {
+            max_shards: super::write_budget::bake_encode_shard_cap(),
+            ..super::delta_encoding::WritePolicy::MAINTENANCE
+        };
+        let bake_shards = self.snapshot_shard_count(
+            target_partitions,
+            target_size_bytes,
+            estimated_bytes,
+            bake_policy.fan_out,
+        );
+
+        // Every selected input's files when the bake re-encodes them all, else
+        // the files of each input the deletion filter removes a row from.
+        let mut selected_captures = Vec::new();
+        if partition.is_none() {
+            for (snapshot_id, _) in &selected {
+                selected_captures.push(self.capture_snapshot_files_under_fence(snapshot_id).await?);
+            }
+        }
+        let (rewrite_inputs, scan): (Vec<RewriteInput<'_>>, RewriteScan) = match &partition {
+            Some(partition) => (
+                partition
+                    .inputs
+                    .iter()
+                    .filter(|input| !input.rewrite_names.is_empty())
+                    .map(|input| RewriteInput {
+                        snapshot_id: &input.snapshot_id,
+                        threshold: input.threshold,
+                        files: &input.rewrite,
+                    })
+                    .collect(),
+                RewriteScan::BakeFiles,
+            ),
+            None => (
+                selected
+                    .iter()
+                    .zip(&selected_captures)
+                    .map(|((snapshot_id, threshold), files)| RewriteInput {
+                        snapshot_id,
+                        threshold: *threshold,
+                        files,
+                    })
+                    .collect(),
+                RewriteScan::Snapshot,
+            ),
+        };
+        let read = self
+            .plan_rewrite_read(
+                &state,
+                &rewrite_inputs,
+                scan,
+                &pk_indices,
+                &deletion_snapshot,
+                self.maintenance_write_open_files(bake_shards, bake_policy),
+            )
+            .await?;
+        // Kept to read their deletion filters' counts once the stream is drained.
+        let bake_plans = read.plans().to_vec();
+        let key_groups = matches!(read, RewriteRead::KeyGroups(_));
+        let bake_position_deletes = self.holds_position_deletes();
+        let stream = match read {
+            RewriteRead::KeyGroups(plans) => sequential_stream(plans, state.task_ctx()),
+            // Every file is kept: the bake writes nothing and links them all.
+            RewriteRead::Union(plans) if plans.is_empty() => {
+                datafusion_physical_plan::execute_stream(
+                    Arc::new(EmptyExec::new(self.table_schema())),
+                    state.task_ctx(),
+                )?
+            }
+            RewriteRead::Union(plans) => {
+                datafusion_physical_plan::execute_stream(union_of(plans)?, state.task_ctx())?
+            }
+        };
+        #[cfg(test)]
+        let stream = self.gate_bake_input_for_test(stream);
+
+        let new_snapshot_id = uuid::Uuid::now_v7().to_string();
+        let is_s3 = self.data_in_store();
+        if !is_s3 {
+            let snapshot_dir = self.snapshot_dir_path_for(&new_snapshot_id);
+            Self::ensure_snapshot_dir_exists(&snapshot_dir).await?;
+        }
+
         let (range_inputs, range_subsets) = partition.as_ref().map_or_else(
             || (selected.clone(), None),
             |partition| {
@@ -41143,16 +41315,21 @@ impl CayenneTableProvider {
                 (inputs, Some(subsets))
             },
         );
-        // Boxed for the reason `snapshot_bytes_for_merge_budget` is.
-        let range_plan = Box::pin(self.bake_range_plan(
-            &state,
-            &range_inputs,
-            range_subsets.as_ref(),
-            target_partitions,
-            target_size_bytes,
-            estimated_bytes,
-        ))
-        .await;
+        // A partitioned write cuts no range bounds for its encoders.
+        let range_plan = if key_groups {
+            None
+        } else {
+            // Boxed for the reason `snapshot_bytes_for_merge_budget` is.
+            Box::pin(self.bake_range_plan(
+                &state,
+                &range_inputs,
+                range_subsets.as_ref(),
+                target_partitions,
+                target_size_bytes,
+                estimated_bytes,
+            ))
+            .await
+        };
         let write_result = self
             .write_to_snapshot_range_partitioned(
                 stream,
@@ -41160,10 +41337,7 @@ impl CayenneTableProvider {
                 &new_snapshot_id,
                 target_partitions,
                 estimated_bytes,
-                super::delta_encoding::WritePolicy {
-                    max_shards: super::write_budget::bake_encode_shard_cap(),
-                    ..super::delta_encoding::WritePolicy::MAINTENANCE
-                },
+                bake_policy,
                 range_plan.as_ref().map(OverwriteRangePlan::partitioning),
             )
             .await;
@@ -41362,7 +41536,7 @@ impl CayenneTableProvider {
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
             let rows_counted = self.record_reclaim_yield(
-                &bake_plan,
+                bake_plans.iter().map(rows_deleted_by).sum(),
                 bake_position_deletes || held_tombstones_from_open,
                 reclaimed,
             );
@@ -41372,7 +41546,7 @@ impl CayenneTableProvider {
                 table = self.table_metadata.table_name.as_str(),
                 held_before_prune,
                 tombstones_reclaimed = reclaimed,
-                rows_removed = rows_deleted_by(&bake_plan),
+                rows_removed = bake_plans.iter().map(rows_deleted_by).sum::<u64>(),
                 rows_counted = ?rows_counted,
                 yield_per_thousand = self.context.deletion_index_yield_per_thousand(),
                 effective_trigger = self.context.effective_bake_deletion_index_trigger(),
@@ -43712,13 +43886,13 @@ impl CayenneTableProvider {
     /// when it recorded none.
     fn record_reclaim_yield(
         &self,
-        plan: &Arc<dyn ExecutionPlan>,
+        rows_removed: u64,
         unmeasurable: bool,
         tombstones_reclaimed: usize,
     ) -> Option<u64> {
         let tombstones_reclaimed = u64::try_from(tombstones_reclaimed).unwrap_or(u64::MAX);
         let rows_counted = self.reclaim_yield_inputs.rows_for_reclaim(
-            rows_deleted_by(plan),
+            rows_removed,
             tombstones_reclaimed,
             unmeasurable,
         )?;
@@ -56662,6 +56836,158 @@ impl CayenneTableProvider {
         limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let captured = self.capture_snapshot_files_under_fence(snapshot_id).await?;
+        self.create_snapshot_scan_plan_captured(
+            state,
+            snapshot_id,
+            projection,
+            filters,
+            limit,
+            &captured,
+        )
+        .await
+    }
+
+    /// How a rewrite reads `inputs` for a write that keeps `open_files` files
+    /// open, each input under its own partial deletion filter.
+    ///
+    /// A partitioned write gives each key its own file, but only as many at
+    /// once as it keeps open. A union of the inputs read in parallel
+    /// interleaves every key the inputs hold, so a rewrite spanning more keys
+    /// than that writes each key as many small pieces, and the read fan-out
+    /// the rewrite exists to collapse grows instead. Reading the inputs a group
+    /// of keys at a time, no more keys than the write keeps open, writes each
+    /// key once.
+    async fn plan_rewrite_read(
+        &self,
+        state: &dyn Session,
+        inputs: &[RewriteInput<'_>],
+        scan: RewriteScan,
+        pk_indices: &[usize],
+        deletion_snapshot: &PkDeletionSnapshot,
+        open_files: usize,
+    ) -> datafusion_common::Result<RewriteRead> {
+        let groups = if self.partition_key.is_some() {
+            merge_partition_key_groups(
+                inputs.iter().map(|input| input.files.files.as_slice()),
+                open_files,
+            )
+        } else {
+            None
+        };
+        let Some(groups) = groups else {
+            let mut plans = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                plans.push(
+                    self.rewrite_input_plan(
+                        state,
+                        input,
+                        input.files,
+                        scan,
+                        pk_indices,
+                        deletion_snapshot,
+                    )
+                    .await?,
+                );
+            }
+            return Ok(RewriteRead::Union(plans));
+        };
+        let mut group_plans = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let mut plans = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let files: Vec<PartitionedFile> = input
+                    .files
+                    .files
+                    .iter()
+                    .filter(|file| group.contains(&file_partition_tags(file)))
+                    .cloned()
+                    .collect();
+                if files.is_empty() {
+                    continue;
+                }
+                plans.push(
+                    self.rewrite_input_plan(
+                        state,
+                        input,
+                        &input.files.narrowed_to(files),
+                        scan,
+                        pk_indices,
+                        deletion_snapshot,
+                    )
+                    .await?,
+                );
+            }
+            group_plans.push(union_of(plans)?);
+        }
+        Ok(RewriteRead::KeyGroups(group_plans))
+    }
+
+    /// The plan of `files`, some or all of `input`'s, under `input`'s partial
+    /// deletion filter.
+    async fn rewrite_input_plan(
+        &self,
+        state: &dyn Session,
+        input: &RewriteInput<'_>,
+        files: &CapturedSnapshotFiles,
+        scan: RewriteScan,
+        pk_indices: &[usize],
+        deletion_snapshot: &PkDeletionSnapshot,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let plan = match scan {
+            RewriteScan::Snapshot => {
+                self.create_snapshot_scan_plan_from_capture(state, input.snapshot_id, files)
+                    .await?
+            }
+            RewriteScan::BakeFiles => {
+                self.scan_bake_files(state, input.snapshot_id, None, files)
+                    .await?
+            }
+        };
+        self.apply_partial_deletion_filter(plan, pk_indices, input.threshold, deletion_snapshot)
+    }
+
+    /// The files a maintenance write under `policy`, sized at `shards`, keeps
+    /// open from its start: one per encode permit it is granted, and a
+    /// maintenance write is granted no more than the class's slice of the
+    /// encode budget, which on a small host is fewer than the shards it sized.
+    fn maintenance_write_open_files(
+        &self,
+        shards: usize,
+        policy: super::delta_encoding::WritePolicy,
+    ) -> usize {
+        let shards = shards.min(policy.max_shards.unwrap_or(usize::MAX)).max(1);
+        if matches!(
+            policy.encode_budget,
+            super::delta_encoding::EncodeBudgetUse::Shared
+        ) && !self.context.is_coupled_writer()
+        {
+            super::write_budget::maintenance_encode_grant(shards).min(shards)
+        } else {
+            shards
+        }
+    }
+
+    /// [`Self::create_snapshot_scan_plan`] over the files of `captured`, which
+    /// may be a [`CapturedSnapshotFiles::narrowed_to`] subset of the snapshot.
+    async fn create_snapshot_scan_plan_from_capture(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        captured: &CapturedSnapshotFiles,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.create_snapshot_scan_plan_captured(state, snapshot_id, None, &[], None, captured)
+            .await
+    }
+
+    async fn create_snapshot_scan_plan_captured(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        captured: &CapturedSnapshotFiles,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.create_snapshot_scan_plan_with_config(
             state,
             snapshot_id,
@@ -56682,7 +57008,7 @@ impl CayenneTableProvider {
             // Internal reads (compaction, keyset) also benefit from keeping small
             // groups whole: merging N small runs otherwise pays N × tp footer opens.
             Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-            Some(&captured),
+            Some(captured),
             None,
             None,
             None,
