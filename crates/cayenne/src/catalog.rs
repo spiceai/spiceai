@@ -229,12 +229,12 @@ pub enum CatalogError {
     NotImplemented { function: String },
 
     #[snafu(display(
-        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source. A `sink` dataset has no source, so clearing deletes its rows: run the version of Spice that wrote them instead, or restore a backup."
+        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source. A `sink` or `otlp` dataset has no source, so clearing deletes its rows: run the version of Spice that wrote them instead, or restore a backup."
     ))]
     SchemaMismatch { table: String },
 
     #[snafu(display(
-        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. A `sink` dataset has no source, so clearing deletes its rows: upgrade Spice instead, or restore a backup. See: https://spiceai.org/docs/components/data-accelerators"
+        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. A `sink` or `otlp` dataset has no source, so clearing deletes its rows: upgrade Spice instead, or restore a backup. See: https://spiceai.org/docs/components/data-accelerators"
     ))]
     IncompatibleSchemaVersion { found: i64, supported: i64 },
 
@@ -2253,6 +2253,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// Clear table-level aggregate statistics for a table.
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()>;
 
+    /// The table's data files whose rows are in no published NDV sketch,
+    /// which a writer opening the table sketches again (see
+    /// [`TableStatistics::sketched_files`]). Empty for a metastore that does
+    /// not track them.
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
+
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(
         &self,
@@ -2361,6 +2367,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// Whether this catalog keeps the durable retirement record that
     /// [`Self::retired_files`] reads.
     fn keeps_retirement_record(&self) -> bool;
+
+    /// Whether [`Self::upsert_snapshot_file_statistics`] saves the statistics
+    /// a scan read from a data file's footer. A catalog that records a file's
+    /// statistics only in the commit that adds it does not, and a scan does
+    /// not offer them.
+    fn saves_scan_file_statistics(&self) -> bool;
 
     /// How many committed files of snapshot `snapshot_id` of `table_id` are below
     /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's

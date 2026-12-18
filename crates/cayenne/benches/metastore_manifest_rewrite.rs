@@ -263,6 +263,7 @@ fn manifest(table_id: &str, snapshot_id: &str, n: usize) -> Vec<SnapshotFile> {
             digest: Some(format!("xxh3-128:{i:032x}")),
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         })
         .collect()
 }
@@ -280,6 +281,7 @@ fn table_stats(table_id: &str, num_rows: i64) -> TableStatistics {
         num_rows,
         num_rows_exact: true,
         ndv_sketches: Some(blob(16_384, num_rows as u8)),
+        sketched_files: Vec::new(),
     }
 }
 

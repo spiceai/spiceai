@@ -14,16 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP log exports stored through staged batches ([`crate::staged_ingest`]),
-//! so every instance takes exports the same way, whether or not it writes
-//! the logs dataset.
+//! OTLP log and trace exports stored through staged batches
+//! ([`crate::staged_ingest`]), so every instance takes exports the same way,
+//! whether or not it writes the dataset.
 //!
-//! Every export to a logs dataset whose acceleration takes staged batches (a
-//! keyless, unpartitioned Cayenne file table in the object-native location,
-//! with `runtime.params.cayenne_vnext: enabled`) is staged: an instance that
-//! writes the dataset commits its own batches, and one that does not sends
-//! them to the instance that does. Any other logs dataset, such as one
-//! without `cayenne_vnext`, is written directly.
+//! Every export to a logs or traces dataset whose acceleration takes staged
+//! batches (a keyless, unpartitioned Cayenne file table in the object-native
+//! location, with `runtime.params.cayenne_vnext: enabled`) is staged: an
+//! instance that writes the dataset commits its own batches, and one that
+//! does not sends them to the instance that does. Any other such dataset,
+//! such as one without `cayenne_vnext`, is written directly.
 //!
 //! Each dataset has up to [`MAX_LANES`] lanes, and its exports wait in one
 //! queue. A lane is a slice of its own (named for this process, so a
@@ -85,14 +85,15 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use datafusion::common::TableReference;
+use arrow::datatypes::SchemaRef;
+use datafusion::common::{ResolvedTableReference, TableReference};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
 use crate::datafusion::DataFusion;
-use crate::opentelemetry_logs::LOGS_STORE_SCHEMA;
+use crate::otlp_datasets::OtlpSignal;
 use crate::staged_ingest::{self, Sent};
 
 /// The most lanes a logs dataset opens. Lanes past the first stage only
@@ -184,9 +185,16 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
-/// The stagers of this process, by dataset. Each lives as long as the
-/// process.
-static STAGERS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Stager>>>> =
+/// Stagers by the table they stage for and signal.
+type Stagers = HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>;
+
+/// The stagers of this process, by the table they stage for and signal. Each
+/// lives as long as the process.
+///
+/// Keyed by the resolved table, not by how a Spicepod spells it: the slice
+/// names of two stagers of one table and signal would repeat each other's,
+/// and the publisher would take a new batch for one it already committed.
+static STAGERS: LazyLock<parking_lot::Mutex<Stagers>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 /// Reads the test settings now, so they are logged at startup.
@@ -216,6 +224,8 @@ struct Export {
 /// A dataset's lanes, and the exports waiting for them: see the module
 /// documentation.
 struct Stager {
+    /// The name its lanes stage and send batches under.
+    name: DatasetName,
     /// Exports waiting for a lane.
     waiting: parking_lot::Mutex<Waiting>,
     /// Wakes every lane waiting, when an export is queued or a batch's
@@ -226,6 +236,37 @@ struct Stager {
     /// One permit per batch staging or sent and not yet answered
     /// ([`IN_FLIGHT`]).
     turns: Arc<Semaphore>,
+}
+
+/// The name a stager stages and sends its dataset's batches under: the spelling the latest
+/// export routed to it gave, which the instance that writes the dataset is known by. Every
+/// spelling of one table shares a stager ([`STAGERS`]), so a spicepod that renames the dataset
+/// to another spelling of the same table changes the name each later staging and send uses,
+/// a send repeated until its outcome is known included.
+#[derive(Clone)]
+struct DatasetName(Arc<parking_lot::Mutex<String>>);
+
+impl DatasetName {
+    fn new(name: &str) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(name.to_string())))
+    }
+
+    fn get(&self) -> String {
+        self.0.lock().clone()
+    }
+
+    fn set(&self, name: &str) {
+        let mut current = self.0.lock();
+        if *current != name {
+            *current = name.to_string();
+        }
+    }
+}
+
+impl std::fmt::Display for DatasetName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.lock())
+    }
 }
 
 /// One of a dataset's [`IN_FLIGHT`] batches, held from staging until the
@@ -243,8 +284,9 @@ impl Drop for Turn {
     }
 }
 
-/// Stores `batches`, one export's rows, in `table` through a staged batch,
-/// and returns once that batch is committed.
+/// Stores `batches`, one export's rows of `signal` in `schema`, the columns
+/// `table` keeps, through a staged batch, and returns once that batch is
+/// committed.
 ///
 /// # Errors
 ///
@@ -254,26 +296,29 @@ impl Drop for Turn {
 pub(crate) async fn store_export(
     df: &Arc<DataFusion>,
     table: &TableReference,
+    signal: OtlpSignal,
+    schema: SchemaRef,
     batches: Vec<RecordBatch>,
 ) -> Result<(), Status> {
     let dataset = table.to_string();
-    df.ensure_sink_dataset(table.clone(), Arc::clone(&LOGS_STORE_SCHEMA))
+    let name = signal.name();
+    df.ensure_sink_dataset_storing(table.clone(), schema, Some(signal))
         .await
         .map_err(|error| {
             Status::unavailable(format!(
-                "Failed to load the OpenTelemetry logs dataset '{dataset}'; retry the export. Cause: {error}"
+                "Failed to load the OpenTelemetry {name} dataset '{dataset}'; retry the export. Cause: {error}"
             ))
         })?;
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let (stored, answer) = oneshot::channel();
-    let stager = stager(df, &dataset);
+    let stager = stager(df, &dataset, signal);
     let place = Arc::clone(&stager.places)
         .acquire_owned()
         .await
         .map_err(|_| {
             Status::unavailable(format!(
-                "The OpenTelemetry logs export was not stored in dataset '{dataset}': its stager stopped; retry the export"
+                "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
             ))
         })?;
     stager.queue(Export {
@@ -286,10 +331,10 @@ pub(crate) async fn store_export(
     match answer.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(cause)) => Err(Status::unavailable(format!(
-            "The OpenTelemetry logs export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
+            "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
         ))),
         Err(_) => Err(Status::unavailable(format!(
-            "The OpenTelemetry logs export was not stored in dataset '{dataset}': its stager stopped; retry the export"
+            "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
         ))),
     }
 }
@@ -323,15 +368,28 @@ impl Stager {
     }
 }
 
-/// `dataset`'s stager, started on first use. Its lanes run on the query
-/// runtime, as commits do: staging encodes the rows into data files.
-fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
+/// The stager of `dataset`'s `signal` exports, started on first use. Its lanes
+/// run on the query runtime, as commits do: staging encodes the rows into data
+/// files.
+///
+/// A dataset has one stager per signal, and its lanes stage and commit a
+/// batch only while the dataset stores that signal, so an edit that changes
+/// what the dataset stores refuses the exports of the old signal still
+/// waiting, as retryable. The lanes name their slices by signal, so two
+/// stagers of one dataset never share a slice.
+fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager> {
+    let key = (
+        crate::datafusion::resolve_table_reference(TableReference::from(dataset)),
+        signal,
+    );
     let mut stagers = STAGERS.lock();
-    if let Some(stager) = stagers.get(dataset) {
+    if let Some(stager) = stagers.get(&key) {
+        stager.name.set(dataset);
         return Arc::clone(stager);
     }
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
     let stager = Arc::new(Stager {
+        name: DatasetName::new(dataset),
         waiting: parking_lot::Mutex::new(Waiting::default()),
         changed: Notify::new(),
         places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
@@ -340,23 +398,25 @@ fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
             Arc::clone(df),
-            dataset.to_string(),
+            stager.name.clone(),
+            signal,
             lane,
             Arc::clone(&stager),
         ));
     }
-    stagers.insert(dataset.to_string(), Arc::clone(&stager));
+    stagers.insert(key, Arc::clone(&stager));
     stager
 }
 
 /// The name of a lane's slice: this process's, never reused by another run
 /// of the instance, whose batches would otherwise be taken for ones already
 /// committed.
-fn slice_name(lane: usize, generation: u64) -> String {
+fn slice_name(signal: OtlpSignal, lane: usize, generation: u64) -> String {
     format!(
-        "otlp-{}-{}-{lane}-{generation}",
+        "otlp-{}-{}-{}-{lane}-{generation}",
         util::instance_id::instance_id(),
-        util::instance_id::process_id().simple()
+        util::instance_id::process_id().simple(),
+        signal.name()
     )
 }
 
@@ -395,7 +455,10 @@ struct Staging {
 /// One lane's state: see the module documentation.
 struct Lane {
     df: Arc<DataFusion>,
-    dataset: String,
+    dataset: DatasetName,
+    /// The signal whose exports the lane stages: its batches are staged and
+    /// committed only while the dataset stores it.
+    signal: OtlpSignal,
     /// The lane's index among its dataset's lanes.
     index: usize,
     stager: Arc<Stager>,
@@ -422,10 +485,17 @@ struct Lane {
     last_staged: Option<tokio::time::Instant>,
 }
 
-async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc<Stager>) {
+async fn run_lane(
+    df: Arc<DataFusion>,
+    dataset: DatasetName,
+    signal: OtlpSignal,
+    lane: usize,
+    stager: Arc<Stager>,
+) {
     let mut state = Lane {
         df,
         dataset,
+        signal,
         index: lane,
         stager,
         generation: 0,
@@ -558,7 +628,7 @@ impl Lane {
     }
 
     fn slice(&self) -> String {
-        slice_name(self.index, self.generation)
+        slice_name(self.signal, self.index, self.generation)
     }
 
     /// Start a new slice when the current one has gone [`SLICE_IDLE_ROLL`]
@@ -586,7 +656,8 @@ impl Lane {
         let number = self.next;
         if number == 1 {
             tracing::debug!(
-                "Staging OpenTelemetry log exports of dataset '{}' as slice '{slice}'",
+                "Staging OpenTelemetry {} of dataset '{}' as slice '{slice}'",
+                exports_noun(self.signal),
                 self.dataset
             );
         }
@@ -594,12 +665,33 @@ impl Lane {
             .iter()
             .flat_map(|export| export.batches.iter().cloned())
             .collect();
+        // Every export of a dataset is built in the columns it keeps, so its batches share
+        // one schema; a lane takes only exports that hold rows. Exports queued on both sides
+        // of a reload that changed the dataset's `columns:` do not, and staging them as one
+        // stream would write some rows under another export's columns: the batch is refused
+        // instead, and each export is retried in the columns the dataset keeps now.
+        let schema = batches.first().map(RecordBatch::schema);
+        let mixed = schema.as_ref().is_some_and(|schema| {
+            batches
+                .iter()
+                .any(|batch| !Arc::ptr_eq(&batch.schema(), schema) && batch.schema() != *schema)
+        });
         let df = Arc::clone(&self.df);
-        let dataset = self.dataset.clone();
+        let dataset = self.dataset.get();
+        let signal = self.signal;
         let task = tokio::spawn(async move {
+            let Some(schema) = schema else {
+                return Err("the batch held no rows".to_string());
+            };
+            if mixed {
+                return Err(
+                    "its exports hold different columns, as the dataset's `columns:` changed while they waited"
+                        .to_string(),
+                );
+            }
             let data: datafusion::execution::SendableRecordBatchStream =
                 Box::pin(RecordBatchStreamAdapter::new(
-                    Arc::clone(&LOGS_STORE_SCHEMA),
+                    schema,
                     futures::stream::iter(
                         batches
                             .into_iter()
@@ -608,7 +700,7 @@ impl Lane {
                 ));
             tokio::time::timeout(
                 STAGE_DEADLINE,
-                staged_ingest::stage(&df, &dataset, data, &slice, number),
+                staged_ingest::stage(&df, &dataset, data, &slice, number, Some(signal)),
             )
             .await
             .unwrap_or_else(|_| {
@@ -674,6 +766,7 @@ impl Lane {
         let held = HOLD_SEND.filter(|(held, _)| *held == number);
         let df = Arc::clone(&self.df);
         let dataset = self.dataset.clone();
+        let signal = self.signal;
         let committed = self.committed.subscribe();
         let sending = tokio::spawn(async move {
             if let Some((_, hold)) = held {
@@ -693,6 +786,7 @@ impl Lane {
             send_until_definite(
                 df,
                 dataset,
+                signal,
                 StagedBatch {
                     slice,
                     number,
@@ -754,6 +848,16 @@ fn answer(exports: Vec<Export>, answer: &Result<(), String>) {
     }
 }
 
+/// How the lanes' log lines name a signal's exports: `log exports`,
+/// `metric exports` or `trace exports`.
+const fn exports_noun(signal: OtlpSignal) -> &'static str {
+    match signal {
+        OtlpSignal::Logs => "log exports",
+        OtlpSignal::Metrics => "metric exports",
+        OtlpSignal::Traces => "trace exports",
+    }
+}
+
 /// A staged batch: batch `number` of `slice`, encoded for its writer.
 struct StagedBatch {
     slice: String,
@@ -767,7 +871,8 @@ struct StagedBatch {
 /// predecessor, or after [`RESEND_PAUSE`].
 async fn send_until_definite(
     df: Arc<DataFusion>,
-    dataset: String,
+    dataset: DatasetName,
+    signal: OtlpSignal,
     batch: StagedBatch,
     deadline: Duration,
     mut committed: watch::Receiver<u64>,
@@ -782,8 +887,9 @@ async fn send_until_definite(
     let deadline = started + deadline;
     let give_up = |cause: String| {
         tracing::warn!(
-            "Gave up sending batch {number} of staged slice '{slice}' of dataset '{dataset}' after {}s, so its OpenTelemetry log exports, and those of the slice's later batches, were refused as retryable; the batch may still commit, and a retried export may then be stored twice. Cause: {cause}",
-            started.elapsed().as_secs()
+            "Gave up sending batch {number} of staged slice '{slice}' of dataset '{dataset}' after {}s, so its OpenTelemetry {}, and those of the slice's later batches, were refused as retryable; the batch may still commit, and a retried export may then be stored twice. Cause: {cause}",
+            started.elapsed().as_secs(),
+            exports_noun(signal)
         );
         Outcome::Failed(cause)
     };
@@ -793,8 +899,11 @@ async fn send_until_definite(
         // writer's answer): the deadline bounds it, and once the batch may
         // have been sent its outcome is unknown, as a commit already started
         // may still finish.
-        let Ok(sent) =
-            tokio::time::timeout_at(deadline, staged_ingest::send(&df, &dataset, &staged)).await
+        let Ok(sent) = tokio::time::timeout_at(
+            deadline,
+            staged_ingest::send(&df, &dataset.get(), &staged, Some(signal)),
+        )
+        .await
         else {
             return give_up(
                 "its send was not answered by the deadline, and a commit it started may still finish"
@@ -861,7 +970,8 @@ async fn send_until_definite(
         if !resent {
             resent = true;
             tracing::warn!(
-                "Sending batch {number} of staged slice '{slice}' of dataset '{dataset}' again until its outcome is known; its OpenTelemetry log exports wait. Cause: {cause}"
+                "Sending batch {number} of staged slice '{slice}' of dataset '{dataset}' again until its outcome is known; its OpenTelemetry {} wait. Cause: {cause}",
+                exports_noun(signal)
             );
         }
         tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RESEND_PAUSE)).await;
@@ -881,6 +991,7 @@ mod tests {
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {
         Arc::new(Stager {
+            name: DatasetName::new("ev"),
             waiting: parking_lot::Mutex::new(Waiting::default()),
             changed: Notify::new(),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
@@ -945,7 +1056,8 @@ mod tests {
         let stager = empty_stager();
         let mut lane = Lane {
             df,
-            dataset: "no_such_dataset".to_string(),
+            dataset: DatasetName::new("no_such_dataset"),
+            signal: OtlpSignal::Logs,
             index: 0,
             stager: Arc::clone(&stager),
             generation: 0,
@@ -1136,7 +1248,8 @@ mod tests {
             NEVER,
             send_until_definite(
                 df,
-                "ev".to_string(),
+                DatasetName::new("ev"),
+                OtlpSignal::Logs,
                 StagedBatch {
                     slice: "s".to_string(),
                     number: 1,

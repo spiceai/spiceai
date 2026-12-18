@@ -3714,6 +3714,16 @@ fn protected_snapshot<'a>(
 
 use crate::common::one_file;
 
+/// `keys` without the table's blobs (`blobs/<id>`), and how many blobs there
+/// were.
+fn split_blob_keys(
+    keys: std::collections::BTreeSet<String>,
+) -> (std::collections::BTreeSet<String>, usize) {
+    let (blobs, files): (std::collections::BTreeSet<String>, _) =
+        keys.into_iter().partition(|key| key.starts_with("blobs/"));
+    (files, blobs.len())
+}
+
 /// A retirement licenses deleting files only once it is committed. While the
 /// change that takes a protected snapshot's file out of the live set is
 /// buffered, the retired set is not answered; once committed it is, from
@@ -3744,9 +3754,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes live files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes live files, and the table's schema blob"
     );
 
     cayenne::catalog::with_deferred_commits(async {
@@ -3789,9 +3800,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes retired files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes retired files, and the table's schema blob"
     );
 
     // A successor reads the record from storage alone, and fences this catalog.
@@ -3869,21 +3881,35 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let orders = create(&catalog, "orders").await;
     let before = dataset_head_commit(&store, "orders").await;
 
-    let statistics_blob = b"statistics whose upload is held".to_vec();
+    // Column statistics too large to carry in the record (8 KiB at most), so
+    // they upload.
+    let statistics_blob = vec![b's'; 64 * 1024];
     let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
     // Hold both blob uploads, so a commit waiting on either one shows. A rule
-    // holds one request, so each blob gets its own.
-    for blob in [&statistics_blob, &ndv_sketches] {
-        let digest = blake3::hash(blob).to_hex().to_string();
+    // holds one request, so each blob gets its own. Each is created once under
+    // the table's `blobs/`.
+    let table_blobs = format!("/{orders}/blobs/");
+    for _ in 0..2 {
+        let table_blobs = table_blobs.clone();
         faults.arm(
-            Op::Put,
-            move |path| {
-                path.as_ref().contains("/objects/blobs/")
-                    && path.as_ref().ends_with(digest.as_str())
-            },
+            Op::Create,
+            move |path| path.as_ref().contains(&table_blobs),
             Fault::Hold,
         );
     }
+    let blob_keys = |keys: Option<std::collections::BTreeSet<String>>| {
+        keys.expect("settled state")
+            .into_iter()
+            .filter(|key| key.starts_with("blobs/"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let schema_only = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(schema_only.len(), 1, "the table's schema blob");
     let update = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let stats = TableStatistics {
@@ -3892,6 +3918,7 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
             num_rows: 7,
             num_rows_exact: true,
             ndv_sketches: Some(ndv_sketches.clone()),
+            sketched_files: Vec::new(),
         };
         async move { catalog.upsert_table_statistics(&stats).await }
     });
@@ -3919,6 +3946,19 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let mut still_held = faults.held_ids();
     still_held.sort_unstable();
     assert_eq!(still_held, held, "both uploads are still held");
+    // An upload no commit names yet counts as named, so the orphan sweep
+    // never retires it, whatever its age.
+    let while_held = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(
+        (while_held.len(), while_held.is_superset(&schema_only)),
+        (3, true),
+        "the schema blob and both held uploads: {while_held:?}"
+    );
     assert!(
         catalog
             .get_table_statistics(&orders)
@@ -3948,4 +3988,15 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     assert_eq!(stored.ndv_sketches, Some(ndv_sketches));
     assert_eq!(stored.num_rows, 7);
     assert!(stored.num_rows_exact);
+    // Once committed, the uploads are named by the state, not held.
+    assert_eq!(
+        blob_keys(
+            catalog
+                .committed_file_keys(&orders)
+                .await
+                .expect("read committed keys")
+        ),
+        while_held,
+        "the schema, statistics and NDV blobs, live"
+    );
 }

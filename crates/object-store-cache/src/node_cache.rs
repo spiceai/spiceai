@@ -2764,7 +2764,7 @@ impl Core {
             ErrorOp::Read,
             reads.len(),
             format!(
-                "A cache part read returned {} results for {} blocks",
+                "A read of warm tier blocks returned {} results for {} blocks",
                 parts.found.len(),
                 reads.len()
             ),
@@ -3171,7 +3171,7 @@ impl Core {
                 self.record_error(
                     ErrorOp::Fill,
                     format!(
-                        "failed to read the free space of the volume holding {}, so the cache does not grow until it can: {e}",
+                        "failed to read the free space of the volume holding {}, so the warm tier does not grow until it can: {e}",
                         self.config.dir.display()
                     ),
                 );
@@ -3910,15 +3910,15 @@ fn discard_marker_failed_message(
     source: &dyn std::fmt::Display,
 ) -> String {
     format!(
-        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: {source}",
+        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not remove. Check that the disk that holds the warm tier is writable: {source}",
         blocks.display()
     )
 }
 
-/// The error recorded when evicting the objects of namespace `ns` failed.
+/// The error recorded when removing the objects of namespace `ns` failed.
 fn eviction_failed_message(ns: &str, cause: &dyn std::fmt::Display) -> String {
     format!(
-        "Failed to evict objects of namespace '{ns}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}"
+        "Failed to remove objects of namespace '{ns}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}"
     )
 }
 
@@ -3934,11 +3934,11 @@ mod tests {
                 std::path::Path::new("/srv/.spice/data/warm/blocks"),
                 &"disk full"
             ),
-            "Failed to record in /srv/.spice/data/warm/blocks that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: disk full"
+            "Failed to record in /srv/.spice/data/warm/blocks that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not remove. Check that the disk that holds the warm tier is writable: disk full"
         );
         assert_eq!(
             eviction_failed_message("s3://bucket/state/", &"disk full"),
-            "Failed to evict objects of namespace 's3://bucket/state/' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: disk full"
+            "Failed to remove objects of namespace 's3://bucket/state/' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: disk full"
         );
     }
 
