@@ -875,9 +875,10 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
             .filter(|entry| Tier::classify(entry.size_bytes, &cfg.tiers) == Some(Tier::Small))
             .cloned()
             .collect();
-        // Qualifies at a full pick, or at the trigger when that is larger, and keeps at
-        // most a pick of paths, as `pick_from_bucket` does.
-        if small.len() < cfg.max_files_per_pick.max(cfg.trigger_files) {
+        // Qualifies at a full pick (the most files a pass takes, `pick_files`, so a pass
+        // limited to one merge qualifies at that many), or at the trigger when that is
+        // larger, and keeps at most a pick of paths, as `pick_from_bucket` does.
+        if small.len() < cfg.pick_files().max(cfg.trigger_files) {
             return None;
         }
         let picked = small_merge_window(&mut small, cfg.pick_files(), &cfg.tiers)?;
