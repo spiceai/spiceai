@@ -1108,10 +1108,12 @@ impl DatasetScopedStore {
         {
             return ObjectStoreError::NotFound {
                 path: path.clone(),
-                source: Box::new(DataFileError::MissingOnCopy {
-                    dataset: self.dataset.to_string(),
-                    location: Arc::clone(copy),
-                }),
+                source: Box::new(vortex_datafusion::FileReadDiagnostic(Arc::new(
+                    DataFileError::MissingOnCopy {
+                        dataset: self.dataset.to_string(),
+                        location: Arc::clone(copy),
+                    },
+                ))),
             };
         }
         let Some(kind) = DataFileKind::of(location.as_ref()) else {
@@ -1545,6 +1547,61 @@ mod tests {
         assert!(
             !staged.to_string().contains("Failed to query dataset"),
             "a staging file keeps the store's own error: {staged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vortex_scan_reports_the_copy_missing_file_message() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::collect;
+        use datafusion_datasource::file_groups::FileGroup;
+        use vortex::VortexSessionDefault;
+
+        let storage = DatasetStorage::new(
+            "append_rows",
+            "s3://shared/copy",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::new(InMemory::new()),
+            crate::catalog::DataWriteGate::closed().with_copy(Some(
+                &crate::metastore::object_native::ReplicatedLocation {
+                    configured_address: Arc::from("s3://shared/copy"),
+                    recorded_address: Arc::from("s3://shared/writer"),
+                },
+            )),
+        )
+        .expect("copy storage");
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(storage.url(), Arc::clone(storage.store()));
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("OrderId", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let source = Arc::new(vortex_datafusion::VortexSource::new(
+            schema.into(),
+            vortex::session::VortexSession::default(),
+        ));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse(storage.url().as_str()).expect("store URL"),
+            source,
+        )
+        .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+            "copy/t/s/missing.vortex".to_string(),
+            100,
+        )]))
+        .build();
+        let error = collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
+            .await
+            .expect_err("the file named by the scan is missing");
+
+        let text = error.strip_backtrace();
+        assert_eq!(
+            text.strip_prefix("Execution error: ")
+                .or_else(|| text.strip_prefix("External error: "))
+                .unwrap_or(&text),
+            "Failed to query dataset 'append_rows' (cayenne): the copy in 's3://shared/copy' is missing files that 's3://shared/writer' has already replaced, so the query fails rather than return partial results. Check replication for the bucket; queries resume when the copy catches up.",
         );
     }
 

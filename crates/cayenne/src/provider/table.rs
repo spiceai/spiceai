@@ -16729,13 +16729,19 @@ impl CayenneTableProvider {
             }
             _ => u64::MAX,
         };
-        let cold_object_store_config = if table_writes.is_on_copy()
+        let cold_object_store_config = if let Some(copy) = table_writes.copy_of()
             && table_metadata.vortex_config.cold_tier_enabled()
             && let Some(native) = native
         {
-            // A private store name keeps the cold scan on the copy's data client
-            // even when another table registered the same bucket with different settings.
-            let url = format!("cayenne://cold-copy-{}/", uuid::Uuid::now_v7());
+            // Scope the registration to this dataset on this copy so a reload
+            // can replace its client and scans use the copy's storage settings.
+            let identity = format!(
+                "{}/{}",
+                copy.configured_address.trim_end_matches('/'),
+                table_metadata.table_id
+            );
+            let store_id = blake3::hash(identity.as_bytes()).to_hex();
+            let url = format!("cayenne://cold-copy-{store_id}/");
             let url = url::Url::parse(&url).map_err(|source| Error::UrlParse { url, source })?;
             Some(crate::metadata::ObjectStoreConfig {
                 url,

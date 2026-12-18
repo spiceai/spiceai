@@ -28,6 +28,12 @@ use crate::{
 
 const FOLLOW_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const WAIT_WARNING_MS: u64 = 15 * 60 * 1000;
+/// Maximum number of unserved commit states a follower keeps between polls.
+const MAX_PENDING_COMMITS: usize = 256;
+/// Age of the oldest unserved commit after which presence checks slow down.
+const PRESENCE_BACKOFF_AFTER_MS: u64 = 60_000;
+/// Minimum interval between presence check rounds during a long wait.
+const PRESENCE_RETRY_INTERVAL_MS: u64 = 10_000;
 
 pub(super) struct CopyDomain {
     location: ReplicatedLocation,
@@ -50,19 +56,28 @@ struct Follower {
     reader: Reader,
     served: u64,
     pending: VecDeque<Commit>,
-    // A checkpoint past the served commit requires checking whole states until
+    oldest_unserved: Option<CommitTime>,
+    // Skipping commits requires checking whole states until
     // one can be published, starting with the newest available state.
     resetting: bool,
     present: HashSet<Path>,
     warned_while_waiting: bool,
-    absent_this_round: HashSet<Path>,
+    absent: HashSet<Path>,
+    last_presence_check_ms: Option<u64>,
+    checked_presence_this_round: bool,
+    presence_listing_pending: bool,
 }
 
 struct Commit {
     number: u64,
+    time: CommitTime,
+    state: DatasetState,
+}
+
+#[derive(Clone, Copy)]
+struct CommitTime {
     committed_ms: Option<u64>,
     waiting_since_ms: u64,
-    state: DatasetState,
 }
 
 impl Commit {
@@ -82,8 +97,10 @@ impl Commit {
         }
         Ok(Self {
             number: entry.commit,
-            committed_ms,
-            waiting_since_ms: committed_ms.unwrap_or(published_ms),
+            time: CommitTime {
+                committed_ms,
+                waiting_since_ms: committed_ms.unwrap_or(published_ms),
+            },
             state,
         })
     }
@@ -120,6 +137,8 @@ impl CopyDomain {
             || (0, DatasetState::default()),
             |commit| (commit.number, commit.state),
         );
+        let oldest_unserved = oldest_waiting(&pending).map(|commit| commit.time);
+        let skipped = trim_pending(&mut pending);
         retain_referenced(&mut present, &state, &pending, &context, &location)?;
         Ok((
             Self {
@@ -129,17 +148,21 @@ impl CopyDomain {
                 confirmation: ArcSwap::from_pointee(reader.clone()),
                 lag: parking_lot::Mutex::new(CopyLag {
                     settled_ms: 0,
-                    waiting_ms: oldest_waiting(&pending).map(|commit| commit.waiting_since_ms),
+                    waiting_ms: oldest_unserved.map(|time| time.waiting_since_ms),
                     failed_at_ms: None,
                 }),
                 follower: Mutex::new(Follower {
                     reader,
                     served: number,
                     pending,
-                    resetting: !ready,
+                    oldest_unserved,
+                    resetting: !ready || skipped,
                     present,
                     warned_while_waiting: false,
-                    absent_this_round: HashSet::new(),
+                    absent: HashSet::new(),
+                    last_presence_check_ms: None,
+                    checked_presence_this_round: false,
+                    presence_listing_pending: false,
                 }),
             },
             state,
@@ -182,7 +205,7 @@ impl CopyDomain {
         now: impl Fn() -> u64,
     ) -> CatalogResult<FollowedCommits> {
         let mut follower = self.follower.lock().await;
-        follower.absent_this_round.clear();
+        follower.checked_presence_this_round = false;
         let context = Arc::clone(domain.inner.take().await.readers_state());
         let mut reader = follower.reader.clone();
         let floor = reader.state().head.floor;
@@ -199,14 +222,36 @@ impl CopyDomain {
                     .back()
                     .map_or(&context.state, |commit| &commit.state)
                     .clone();
-                let mut commits = VecDeque::with_capacity(entries.len());
-                for entry in entries {
+                let skip = entries.len().saturating_sub(MAX_PENDING_COMMITS);
+                let mut commits = VecDeque::with_capacity(entries.len() - skip);
+                let mut oldest_unserved = follower.oldest_unserved;
+                for (i, entry) in entries.into_iter().enumerate() {
                     let commit = Commit::apply(&base, entry, reader.published_ms())?;
                     base = commit.state.clone();
-                    commits.push_back(commit);
+                    oldest_unserved.get_or_insert(commit.time);
+                    if i >= skip {
+                        commits.push_back(commit);
+                    }
                 }
-                follower.pending.extend(commits);
+                let follower = &mut *follower;
+                let drop_count = follower
+                    .pending
+                    .len()
+                    .saturating_sub(MAX_PENDING_COMMITS - commits.len());
+                follower.pending.drain(..drop_count);
+                follower.pending.append(&mut commits);
+                follower.oldest_unserved = oldest_unserved;
                 follower.reader = reader;
+                if skip > 0 || drop_count > 0 {
+                    follower.resetting = true;
+                    retain_referenced(
+                        &mut follower.present,
+                        &context.state,
+                        &follower.pending,
+                        &context,
+                        &self.location,
+                    )?;
+                }
             }
             Poll::Reopen => {
                 match Reader::open_copy(Arc::clone(&context.store), context.prefix.clone()).await {
@@ -220,18 +265,15 @@ impl CopyDomain {
                             && new.commit >= old.commit
                             && new.floor >= old.floor
                         {
-                            let pending = history(opened, reader.published_ms())?;
-                            let mut present =
-                                list_present(&context, &self.location, &pending).await?;
-                            retain_referenced(
-                                &mut present,
-                                &context.state,
-                                &pending,
-                                &context,
-                                &self.location,
-                            )?;
-                            follower.present = present;
+                            let mut pending = history(opened, reader.published_ms())?;
+                            let oldest_unserved = follower
+                                .oldest_unserved
+                                .or_else(|| oldest_waiting(&pending).map(|commit| commit.time));
+                            trim_pending(&mut pending);
+                            follower.present.clear();
+                            follower.presence_listing_pending = true;
                             follower.pending = pending;
+                            follower.oldest_unserved = oldest_unserved;
                             follower.reader = reader;
                             follower.resetting = true;
                         }
@@ -244,6 +286,20 @@ impl CopyDomain {
         }
         self.confirmation.store(Arc::new(follower.reader.clone()));
         self.lag.lock().waiting_ms = waiting_time(&follower);
+        let check_at = now();
+        if follower.presence_listing_pending && follower.presence_check_due(check_at) {
+            follower.begin_presence_check(check_at);
+            let mut present = list_present(&context, &self.location, &follower.pending).await?;
+            retain_referenced(
+                &mut present,
+                &context.state,
+                &follower.pending,
+                &context,
+                &self.location,
+            )?;
+            follower.present = present;
+            follower.presence_listing_pending = false;
+        }
         let index = if follower.resetting {
             let mut complete = newest_complete(
                 &follower.pending,
@@ -261,7 +317,7 @@ impl CopyDomain {
                         Err(error) => return Err(error),
                     }
                 }
-                follower.check(&context, keys).await?;
+                follower.check(&context, keys, now()).await?;
                 complete = newest_complete(
                     &follower.pending,
                     &context,
@@ -284,7 +340,7 @@ impl CopyDomain {
                 break;
             };
             let keys = referenced_objects(&context, &self.location, &commit.state)?;
-            if follower.check(&context, keys).await? != 0 {
+            if follower.check(&context, keys, now()).await? != 0 {
                 break;
             }
             self.publish(domain, &context, &mut follower, 0, now())
@@ -331,11 +387,16 @@ impl CopyDomain {
     ) -> CatalogResult<()> {
         if !follower.warned_while_waiting
             && let Some(commit) = oldest_waiting(&follower.pending)
-            && let Some(committed_ms) = commit.committed_ms
+            && let Some(committed_ms) = follower.oldest_unserved.and_then(|time| time.committed_ms)
             && now.saturating_sub(committed_ms) >= WAIT_WARNING_MS
         {
             let keys = referenced_objects(context, &self.location, &commit.state)?;
-            let missing = follower.check(context, keys).await?;
+            let missing = if follower.presence_check_due(now) {
+                follower.check(context, keys, now).await?
+            } else {
+                // Use the last observed misses while the next check is deferred.
+                keys.intersection(&follower.absent).count()
+            };
             if let Some(message) = warning_message(
                 dataset,
                 &self.location.configured_address,
@@ -377,7 +438,7 @@ impl CopyDomain {
             .drain(..=index)
             .next_back()
             .ok_or_else(|| invalid("copy commit missing"))?;
-        inner.adopt_copy(commit.state, commit.committed_ms);
+        inner.adopt_copy(commit.state, commit.time.committed_ms);
         drop(inner);
         let was_ready = self.ready.swap(true, Ordering::Release);
         if !was_ready {
@@ -386,9 +447,11 @@ impl CopyDomain {
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
         follower.served = commit.number;
+        follower.oldest_unserved = oldest_waiting(&follower.pending).map(|commit| commit.time);
         follower.warned_while_waiting = false;
+        follower.presence_listing_pending = false;
         let mut lag = self.lag.lock();
-        if was_ready && let Some(ms) = commit.committed_ms {
+        if was_ready && let Some(ms) = commit.time.committed_ms {
             lag.settled_ms = now.saturating_sub(ms);
         }
         lag.waiting_ms = waiting_time(follower);
@@ -402,7 +465,14 @@ fn oldest_waiting(pending: &VecDeque<Commit>) -> Option<&Commit> {
 }
 
 fn waiting_time(follower: &Follower) -> Option<u64> {
-    oldest_waiting(&follower.pending).map(|commit| commit.waiting_since_ms)
+    follower.oldest_unserved.map(|time| time.waiting_since_ms)
+}
+
+fn trim_pending(pending: &mut VecDeque<Commit>) -> bool {
+    let drop_count = pending.len().saturating_sub(MAX_PENDING_COMMITS);
+    pending.drain(..drop_count);
+    pending.shrink_to(MAX_PENDING_COMMITS);
+    drop_count > 0
 }
 
 fn clock_ms() -> u64 {
@@ -433,16 +503,37 @@ fn warning_message(
 }
 
 impl Follower {
+    fn presence_check_due(&self, now: u64) -> bool {
+        self.checked_presence_this_round
+            || waiting_time(self)
+                .is_none_or(|waiting| now.saturating_sub(waiting) < PRESENCE_BACKOFF_AFTER_MS)
+            || self
+                .last_presence_check_ms
+                .is_none_or(|last| now.saturating_sub(last) >= PRESENCE_RETRY_INTERVAL_MS)
+    }
+
+    fn begin_presence_check(&mut self, now: u64) {
+        if !self.checked_presence_this_round {
+            self.absent.clear();
+            self.checked_presence_this_round = true;
+        }
+        self.last_presence_check_ms = Some(now);
+    }
+
     async fn check(
         &mut self,
         context: &DatasetStateReader,
         keys: HashSet<Path>,
+        now: u64,
     ) -> CatalogResult<usize> {
+        if !self.presence_check_due(now) {
+            return Ok(keys.difference(&self.present).count());
+        }
         let mut missing = 0;
         let candidates = keys
             .into_iter()
             .filter(|key| {
-                if self.absent_this_round.contains(key) {
+                if self.checked_presence_this_round && self.absent.contains(key) {
                     missing += 1;
                     false
                 } else {
@@ -450,6 +541,10 @@ impl Follower {
                 }
             })
             .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(missing);
+        }
+        self.begin_presence_check(now);
         let mut reads = futures::stream::iter(candidates.into_iter().map(|key| async move {
             let result = context.store.head(&key).await;
             (key, result)
@@ -462,7 +557,7 @@ impl Follower {
                     self.present.insert(key);
                 }
                 Err(object_store::Error::NotFound { .. }) => {
-                    self.absent_this_round.insert(key);
+                    self.absent.insert(key);
                     missing += 1;
                 }
                 Err(error) => {
@@ -532,8 +627,10 @@ fn history(opened: Opened, published_ms: u64) -> CatalogResult<VecDeque<Commit>>
     let mut history = VecDeque::with_capacity(opened.records.len() + 1);
     history.push_back(Commit {
         number: opened.floor,
-        committed_ms: None,
-        waiting_since_ms: published_ms,
+        time: CommitTime {
+            committed_ms: None,
+            waiting_since_ms: published_ms,
+        },
         state,
     });
     for entry in opened.records {
@@ -734,7 +831,7 @@ fn copy_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{WAIT_WARNING_MS, warning_message};
+    use super::{PRESENCE_RETRY_INTERVAL_MS, WAIT_WARNING_MS, warning_message};
 
     use super::{CopyDomain, Domain, Path, ReplicatedLocation, clock_ms};
     use crate::metastore::object_native::NativeCatalogConfig;
@@ -1030,14 +1127,15 @@ mod tests {
                 .put(&Path::from("state/cold/missing.vortex"), "file".into())
                 .await
                 .expect("deliver the shared file");
+            let retry_at = past_due + PRESENCE_RETRY_INTERVAL_MS;
             assert_eq!(
-                copy.advance(&domain, 0, || past_due + 2)
+                copy.advance(&domain, 0, || retry_at)
                     .await
                     .expect("serve all ten commits")
                     .revision,
                 10
             );
-            let next = past_due + 3;
+            let next = retry_at + 1;
             commit(&mut writer, next, vec![cold_file("next.vortex")]).await;
             assert_eq!(
                 copy.advance(&domain, 10, || next + WAIT_WARNING_MS - 1)
@@ -1075,6 +1173,144 @@ mod tests {
         })))
         .chain(names.iter().map(|name| cold_file(name)))
         .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stuck_copy_bounds_pending_commits_and_keeps_the_oldest_wait_time() {
+        let (store, prefix, mut writer) = new_log().await;
+        let first = 1_800_000_000_000;
+        commit(&mut writer, first - 1_000, vec![create_table()]).await;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+        let now = first + 2_000;
+        for i in 0..1_000 {
+            let mut actions = vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
+                table_id: TABLE_ID.to_string(),
+                to: i64::try_from(i + 1).expect("sequence"),
+            }))];
+            if i == 0 {
+                actions.push(cold_file("missing.vortex"));
+            }
+            commit(&mut writer, first + i, actions).await;
+            if i % 100 == 99 {
+                assert_eq!(
+                    copy.advance(&domain, 0, || now)
+                        .await
+                        .expect("read commits while the first file is missing")
+                        .revision,
+                    0,
+                );
+            }
+        }
+        {
+            let follower = copy.follower.lock().await;
+            assert_eq!(follower.pending.len(), 256);
+            assert_eq!(
+                follower.pending.front().map(|commit| commit.number),
+                Some(746)
+            );
+        }
+        assert_eq!(copy.lag_at(now), Duration::from_secs(2));
+
+        store
+            .put(&Path::from("state/cold/missing.vortex"), "file".into())
+            .await
+            .expect("deliver the missing file");
+        let served_at = now + 1_000;
+        assert_eq!(
+            copy.advance(&domain, 0, || served_at)
+                .await
+                .expect("serve the newest complete commit")
+                .revision,
+            1,
+        );
+        assert_eq!(copy.follower.lock().await.served, 1_001);
+        assert_eq!(copy.lag_at(served_at), Duration::from_millis(2_001));
+    }
+
+    #[tokio::test]
+    async fn a_long_wait_backs_off_missing_object_checks() {
+        use object_store_sim::{Op, fault::FaultStore};
+
+        let (store, prefix, mut writer) = new_log().await;
+        let first = 1_800_000_000_000;
+        let cold = Path::from("state/cold");
+        store
+            .put(&cold.clone().join("present.vortex"), "file".into())
+            .await
+            .expect("deliver one file before opening the copy");
+        commit(
+            &mut writer,
+            first - 1_000,
+            vec![create_table(), cold_file("present.vortex")],
+        )
+        .await;
+        let requests = Arc::new(FaultStore::new(store));
+        let domain = open_domain(Arc::clone(&requests) as Arc<dyn ObjectStore>, prefix).await;
+        let copy = copy(&domain);
+        commit(
+            &mut writer,
+            first,
+            (0..20)
+                .map(|i| cold_file(&format!("missing-{i}.vortex")))
+                .collect(),
+        )
+        .await;
+
+        let heads = || {
+            requests
+                .log()
+                .iter()
+                .filter(|request| request.op == Op::Head && request.path.prefix_matches(&cold))
+                .count()
+        };
+        let before = heads();
+        let mut first_minute = 0;
+        for second in 0..120 {
+            assert_eq!(
+                copy.advance(&domain, 0, || first + second * 1_000)
+                    .await
+                    .expect("poll with twenty missing objects")
+                    .revision,
+                0,
+            );
+            if second == 59 {
+                first_minute = heads() - before;
+            }
+        }
+
+        assert_eq!(
+            (first_minute, heads() - before - first_minute),
+            (1_200, 120)
+        );
+
+        // A newer complete state can supersede the stalled one without a HEAD.
+        for i in 1..256 {
+            commit(
+                &mut writer,
+                first + 119_001,
+                vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
+                    table_id: TABLE_ID.to_string(),
+                    to: i,
+                }))],
+            )
+            .await;
+        }
+        commit(
+            &mut writer,
+            first + 119_002,
+            replace_cold_files(&["present.vortex"]),
+        )
+        .await;
+        assert_eq!(
+            copy.advance(&domain, 0, || first + 119_003)
+                .await
+                .expect("publish from confirmed presence during the wait")
+                .revision,
+            1,
+        );
+        assert_eq!(copy.follower.lock().await.served, 258);
+        assert_eq!(heads() - before, 1_320);
     }
 
     #[tokio::test]

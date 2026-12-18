@@ -2227,7 +2227,12 @@ Replicating data, and the state one way, works with a single writer
   A later record can retire a checkpoint file that the writer has already
   deleted. The dataset stays unready until a complete state exists. If the floor
   moves past the served position, the follower uses the same rule on the new
-  window and serves the old state until it finds a complete one.
+  window and serves the old state until it finds a complete one. A follower
+  keeps at most 256 unserved states and uses the same rule if it drops older
+  ones. The oldest unserved commit still sets the lag and warning time until
+  the follower serves another commit. After 60 seconds of waiting, the follower
+  checks presence at most once every 10 seconds. It can still serve a complete
+  version on any poll if its files are already confirmed.
 - **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
   reports the time since the writer committed the oldest read commit that is
   waiting to be served. When a commit becomes served, the gauge holds its

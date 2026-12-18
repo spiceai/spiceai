@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -841,6 +843,23 @@ fn without_conjuncts(
     (!remaining.is_empty()).then(|| conjunction(remaining))
 }
 
+/// A complete dataset diagnostic supplied as the source of an object-store
+/// error. The scan can show it directly while the store preserves the error kind.
+#[derive(Debug, Clone)]
+pub struct FileReadDiagnostic(pub Arc<dyn Error + Send + Sync>);
+
+impl Display for FileReadDiagnostic {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.0, f)
+    }
+}
+
+impl Error for FileReadDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// Opens `file`, starting from its cached footer when the file metadata cache
 /// holds a valid one, and caches the footer this open read otherwise.
 #[expect(
@@ -883,10 +902,15 @@ pub(super) async fn open_vortex_file<R: VortexReadAt + Clone>(
         footer_cached = true;
     }
 
-    let vxf = open_opts
-        .open_read(reader)
-        .await
-        .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+    let vxf = open_opts.open_read(reader).await.map_err(|error| {
+        if let Some(object_store::Error::NotFound { source, .. }) =
+            error.source().and_then(|cause| cause.downcast_ref())
+            && let Some(diagnostic) = source.downcast_ref::<FileReadDiagnostic>()
+        {
+            return DataFusionError::External(Box::new(diagnostic.clone()));
+        }
+        exec_datafusion_err!("Failed to open Vortex file {error}")
+    })?;
 
     // Keep the footer this open just read, under the listing's own
     // metadata, so the next open of the same file (another split of

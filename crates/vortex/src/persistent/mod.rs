@@ -42,6 +42,7 @@ pub use format::column_stats;
 pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
+pub use opener::FileReadDiagnostic;
 pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
 pub use segment_cache::{
     cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,

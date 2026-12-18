@@ -1695,8 +1695,38 @@ async fn a_copy_waits_for_the_head_of_a_registered_dataset() {
 #[tokio::test]
 async fn a_copy_reads_relocated_cold_files_and_isolates_external_files() {
     use cayenne::{catalog::ColdTombstoneKeep, metadata::ColdTierFile};
+    use datafusion::datasource::physical_plan::FileScanConfig;
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::physical_plan::ExecutionPlan;
     use futures::TryStreamExt;
     use object_store::ObjectStoreExt;
+
+    fn cold_store_url(plan: &dyn ExecutionPlan) -> Option<ObjectStoreUrl> {
+        if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+            && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+            && config
+                .object_store_url
+                .as_str()
+                .starts_with("cayenne://cold-copy-")
+        {
+            return Some(config.object_store_url.clone());
+        }
+        plan.children()
+            .into_iter()
+            .find_map(|child| cold_store_url(child.as_ref()))
+    }
+
+    async fn planned_cold_store(ctx: &SessionContext) -> ObjectStoreUrl {
+        let plan = ctx
+            .table(TABLE)
+            .await
+            .expect("registered table")
+            .create_physical_plan()
+            .await
+            .expect("plan the cold scan");
+        cold_store_url(plan.as_ref()).expect("plan uses the copy's cold store")
+    }
 
     let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let native = Arc::new(open_copy_test_writer(Arc::clone(&source)).await);
@@ -1803,7 +1833,7 @@ async fn a_copy_reads_relocated_cold_files_and_isolates_external_files() {
             .await
             .expect("deliver object");
     }
-    let requests = Arc::new(FaultStore::new(destination));
+    let requests = Arc::new(FaultStore::new(Arc::clone(&destination)));
     let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
     let copy = Arc::new(
         open_copy(Arc::clone(&store))
@@ -1833,6 +1863,57 @@ async fn a_copy_reads_relocated_cold_files_and_isolates_external_files() {
         "{error}"
     );
     assert_no_mutations(&requests, 0);
+
+    let first_url = planned_cold_store(&replica.ctx).await;
+    let runtime = replica.ctx.runtime_env();
+    drop(
+        replica
+            .ctx
+            .deregister_table(TABLE)
+            .expect("remove provider"),
+    );
+    assert!(Arc::ptr_eq(
+        &runtime
+            .object_store_registry
+            .get_store(first_url.as_ref())
+            .expect("the cold registration outlives the provider"),
+        &store,
+    ));
+
+    let replacement_store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(destination));
+    let reopened = Instance {
+        catalog: Arc::new(
+            open_copy(Arc::clone(&replacement_store))
+                .await
+                .expect("reopen the copy with a new storage client"),
+        ),
+        ctx: replica.ctx,
+    };
+    let path = reopened
+        .catalog
+        .get_table(TABLE)
+        .await
+        .expect("metadata")
+        .path;
+    reopened.register(
+        reopened
+            .builder(&replacement_store, &path)
+            .open(TABLE)
+            .await
+            .expect("reload the table"),
+    );
+    assert_eq!(planned_cold_store(&reopened.ctx).await, first_url);
+    assert!(Arc::ptr_eq(
+        &runtime
+            .object_store_registry
+            .get_store(first_url.as_ref())
+            .expect("the same registration now uses the new storage client"),
+        &replacement_store,
+    ));
+    assert_eq!(
+        copy_test_rows(&reopened).await.expect("read after reload"),
+        [(1, 11), (2, 29)],
+    );
 }
 
 #[tokio::test]
