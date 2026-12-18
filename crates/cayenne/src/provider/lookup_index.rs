@@ -3893,10 +3893,11 @@ impl PersistedRuns {
     ) -> Result<(IndexRun, u64, LookupIndexReservation), PersistedReadError> {
         use futures::TryStreamExt;
 
-        enum RunBody {
+        // `F` is the local store's file handle, inferred from its `GetResultPayload`.
+        enum RunBody<F> {
             Bytes(Vec<u8>),
             Parts(Vec<bytes::Bytes>),
-            File(std::fs::File),
+            File(F),
         }
 
         let store = self.store.as_ref();
