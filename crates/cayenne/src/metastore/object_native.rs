@@ -33,12 +33,12 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+pub use domain::INLINE_TABLE_STATS_MAX_BYTES;
 pub(crate) use registry::under_dataset_data;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
 };
-pub use domain::INLINE_TABLE_STATS_MAX_BYTES;
 pub use unit::WriteUnits;
 
 /// A lookup-index run file to retire once a data file it covers is gone
