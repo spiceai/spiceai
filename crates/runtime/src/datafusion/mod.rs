@@ -1670,6 +1670,7 @@ pub struct DataFusion {
     /// Shared weak self-reference, populated after `Arc::new(DataFusion)`.
     /// Used by the extension planner to pass `Weak<DataFusion>` to physical plans.
     datafusion_ref: iceberg_ddl::SharedDataFusionRef,
+    pub(crate) state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     accelerated_tables: TokioRwLock<HashSet<TableReference>>,
     /// The SQS consumers that reload `refresh_mode: snapshot` datasets when
     /// their snapshot location reports a new snapshot. Shared, so datasets on
@@ -9021,6 +9022,7 @@ mod writer_role_watch_tests {
         let (writes, writes_rx) = watch::channel(true);
         let (reopens, reopens_rx) = watch::channel(0_u64);
         let role = data_accelerator_api::WriterRole {
+            read_replica_of: None,
             writes: writes_rx,
             writer: watch::channel(None).1,
             reopens: reopens_rx,

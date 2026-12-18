@@ -439,6 +439,30 @@ pub async fn build_unmetered_object_store(
     state: &StateLocation,
     feature: StateFeature,
 ) -> Result<LocationStore> {
+    build_unmetered_store(secrets, io_runtime, state, feature, false).await
+}
+
+/// Build the store of an existing copy without provisioning its directory or
+/// exposing unfinished uploads for cleanup. The caller must guard writes.
+///
+/// # Errors
+/// As [`build_unmetered_object_store`].
+pub async fn build_unmetered_replica_store(
+    secrets: Arc<RwLock<Secrets>>,
+    io_runtime: Handle,
+    state: &StateLocation,
+    feature: StateFeature,
+) -> Result<LocationStore> {
+    build_unmetered_store(secrets, io_runtime, state, feature, true).await
+}
+
+async fn build_unmetered_store(
+    secrets: Arc<RwLock<Secrets>>,
+    io_runtime: Handle,
+    state: &StateLocation,
+    feature: StateFeature,
+    replica: bool,
+) -> Result<LocationStore> {
     let usage = feature.usage();
     let state_location = state.location.as_str();
     let params = state.params.as_ref();
@@ -465,12 +489,14 @@ pub async fn build_unmetered_object_store(
                 location: state_location.to_string(),
             })?;
 
-        tokio::fs::create_dir_all(&local_path)
-            .await
-            .context(CreateLocalDirectorySnafu {
-                usage,
-                location: local_path.display().to_string(),
-            })?;
+        if !replica {
+            tokio::fs::create_dir_all(&local_path)
+                .await
+                .context(CreateLocalDirectorySnafu {
+                    usage,
+                    location: local_path.display().to_string(),
+                })?;
+        }
 
         // The Cayenne metastore acknowledges a source once its commit is
         // published, so its puts, and those of the data files the commit names,
@@ -488,7 +514,7 @@ pub async fn build_unmetered_object_store(
             location: local_path.display().to_string(),
             source: Box::new(source),
         })?;
-        let unfinished_uploads = cayenne.then(|| {
+        let unfinished_uploads = (cayenne && !replica).then(|| {
             Arc::new(local.unfinished_uploads()) as Arc<dyn object_store_occ::UnfinishedUploads>
         });
         let store: Arc<dyn ObjectStore> = Arc::new(local);
@@ -563,7 +589,7 @@ pub async fn build_unmetered_object_store(
             bucket: url.host_str().unwrap_or_default().to_string(),
             prefix: base_prefix.clone(),
         });
-        if cayenne {
+        if cayenne && !replica {
             let (store, uploads) =
                 builder
                     .build_with_unfinished_uploads()

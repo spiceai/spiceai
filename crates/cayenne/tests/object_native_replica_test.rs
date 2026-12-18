@@ -1290,3 +1290,398 @@ async fn replica_refuses_a_stored_schema_it_cannot_widen_to() {
         }
     }
 }
+
+const COPY_LOCATION: &str = "s3://copy/state";
+
+async fn open_copy(
+    store: Arc<dyn ObjectStore>,
+) -> Result<ObjectNativeCatalog, cayenne::CatalogError> {
+    use cayenne::metastore::object_native::ReplicatedLocation;
+
+    ObjectNativeCatalog::open_copy_at(
+        store,
+        Path::from(crate::common::LOCATION_CATALOG),
+        ReplicatedLocation {
+            recorded_address: Arc::from("s3://bucket/state"),
+            configured_address: Arc::from(COPY_LOCATION),
+        },
+        NativeCatalogConfig::default(),
+    )
+    .await
+}
+
+async fn open_copy_test_writer(store: Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
+    ObjectNativeCatalog::open_or_create_at(
+        store,
+        Path::from(crate::common::LOCATION_CATALOG),
+        LOCATION,
+    )
+    .await
+    .expect("open the writer's catalog")
+}
+
+fn assert_no_mutations(requests: &FaultStore, from: usize) {
+    let log = requests.log();
+    let mutations: Vec<_> = log[from..]
+        .iter()
+        .filter(|request| {
+            !matches!(
+                request.op,
+                Op::Get | Op::GetConditional | Op::Head | Op::List
+            )
+        })
+        .map(|request| (request.op, &request.path))
+        .collect();
+    assert_eq!(mutations.len(), 0, "mutating requests: {mutations:?}");
+}
+
+fn copy_test_options(catalog: &ObjectNativeCatalog, name: &str) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: name.to_string(),
+        schema: schema(),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path: crate::common::location_data_url(catalog, name),
+        partition_column: None,
+        vortex_config: VortexConfig::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_copy_opens_prepared_state_without_recovering_it() {
+    use cayenne::catalog::CatalogPublication;
+    use object_store_occ::headlog::{HeadLogConfig, Writer, head_generation};
+    use object_store_sim::fault::Fault;
+    use std::time::Duration;
+
+    let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let writer = Arc::new(open_copy_test_writer(Arc::clone(&store)).await);
+    let options = copy_test_options(&writer, TABLE);
+    let writer_instance = Instance {
+        catalog: Arc::clone(&writer) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    let table = Arc::new(
+        writer_instance
+            .builder(&store, &options.base_path)
+            .create(options.clone())
+            .await
+            .expect("create writer table"),
+    );
+    writer_instance
+        .ctx
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register writer table");
+    writer_instance
+        .run("INSERT INTO orders VALUES (2, 29), (1, 11)")
+        .await
+        .expect("commit the input rows");
+    table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("settle the writer's maintenance before simulating its stop");
+    drop(table);
+    let orders = writer.get_table(TABLE).await.expect("orders").table_id;
+    let audit = writer
+        .create_table(copy_test_options(&writer, "audit"))
+        .await
+        .expect("create audit");
+    let logs = [
+        writer.dataset_log(TABLE).expect("orders log"),
+        writer.dataset_log("audit").expect("audit log"),
+    ];
+
+    requests.arm(
+        Op::Create,
+        |path| path.filename() == Some("decision"),
+        Fault::Hold,
+    );
+    let coordinator = tokio::spawn({
+        let writer = Arc::clone(&writer);
+        let orders = orders.clone();
+        async move {
+            let publications =
+                [orders.as_str(), audit.as_str()].map(|table_id| CatalogPublication {
+                    table_id,
+                    snapshot_id: "uncommitted",
+                    snapshot_sequence: 10,
+                    insert_sequence: None,
+                    delete_files: &[],
+                    insert_pk_bytes: &[],
+                    inline_tombstone: None,
+                    pending_durable_flips: &[],
+                    dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+                    files: &[],
+                    full_text_run: None,
+                });
+            writer.commit_publications(&publications).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), requests.wait_held(None))
+        .await
+        .expect("the coordinator prepared both logs before deciding");
+    coordinator.abort();
+    assert!(coordinator.await.is_err_and(|error| error.is_cancelled()));
+    requests.clear_rules();
+    assert!(writer.has_prepared_transaction(&orders).await);
+    drop(writer_instance);
+    drop(writer);
+
+    // The writer can stop after fencing the participants, before recording
+    // the abort. A copy may receive both fenced heads before the decision.
+    for log in logs {
+        let generation = head_generation(store.as_ref(), &log)
+            .await
+            .expect("read generation")
+            .expect("head exists");
+        Writer::take_over(
+            Arc::clone(&store),
+            log,
+            HeadLogConfig::default(),
+            generation + 1,
+        )
+        .await
+        .expect("fence the stopped coordinator");
+    }
+
+    let from = requests.log().len();
+    let opened = open_copy(Arc::clone(&store)).await;
+    assert_no_mutations(&requests, from);
+    let copy = Arc::new(opened.expect("open the prepared state"));
+    copy.init().await.expect("init copy");
+    assert!(copy.has_prepared_transaction(&orders).await);
+    let stored = copy.get_table(TABLE).await.expect("orders on the copy");
+    assert!(stored.path.starts_with(COPY_LOCATION), "{}", stored.path);
+    let instance = Instance {
+        catalog: Arc::clone(&copy) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    instance.register(
+        instance
+            .builder(&store, &stored.path)
+            .create(CreateTableOptions {
+                base_path: stored.path,
+                ..options
+            })
+            .await
+            .expect("open the copy's table"),
+    );
+    let batches = instance
+        .ctx
+        .sql("SELECT id, v FROM orders ORDER BY id")
+        .await
+        .expect("plan committed rows")
+        .collect()
+        .await
+        .expect("read committed rows");
+    let rows: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ints = |column| {
+                batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+            };
+            (0..batch.num_rows()).map(move |row| (ints(0).value(row), ints(1).value(row)))
+        })
+        .collect();
+    assert_eq!(rows, [(1, 11), (2, 29)]);
+    assert_no_mutations(&requests, from);
+
+    let from = requests.log().len();
+    let reopened = open_copy_test_writer(Arc::clone(&store)).await;
+    assert!(!reopened.has_prepared_transaction(&orders).await);
+    assert!(requests.log()[from..].iter().any(|request| {
+        request.op == Op::Create && request.path.filename() == Some("decision")
+    }));
+    assert_eq!(
+        reopened
+            .get_snapshot_sequence(&orders, "uncommitted")
+            .await
+            .expect("read writer state"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_copy_leaves_an_old_unregistered_dataset_folder_alone() {
+    use object_store::ObjectStoreExt;
+    use std::time::Duration;
+
+    let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let old = Path::from("state/cayenne/v1/datasets/unregistered/data/file.vortex");
+    store
+        .put(&old, "unregistered".into())
+        .await
+        .expect("put an old file");
+    requests.advance_clock(Duration::from_hours(2));
+    drop(open_copy_test_writer(Arc::clone(&store)).await);
+    // Put the file back with its original relative age. Registry reclaim runs
+    // synchronously on open, so no wait on the process clock is needed.
+    requests.set_clock_back(Duration::from_hours(2));
+    store
+        .put(&old, "unregistered".into())
+        .await
+        .expect("restore an old file");
+    requests.advance_clock(Duration::from_hours(2));
+
+    let from = requests.log().len();
+    let opened = open_copy(Arc::clone(&store)).await;
+    assert_no_mutations(&requests, from);
+    opened.expect("open copy").init().await.expect("init copy");
+    assert_eq!(store.head(&old).await.expect("old file survives").size, 12);
+    assert_no_mutations(&requests, from);
+
+    let from = requests.log().len();
+    drop(open_copy_test_writer(Arc::clone(&store)).await);
+    assert!(
+        requests.log()[from..]
+            .iter()
+            .any(|request| { request.op == Op::Delete && request.path == old })
+    );
+    assert!(matches!(
+        store.head(&old).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_copy_without_a_registry_head_creates_nothing() {
+    use object_store::ObjectStoreExt;
+
+    let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+    let opened = open_copy(Arc::clone(&store)).await;
+    assert_no_mutations(&requests, 0);
+    let Err(error) = opened else {
+        panic!("a copy with no registry must fail to open")
+    };
+    assert!(
+        matches!(
+            &error,
+            cayenne::CatalogError::CopyCatalogNotArrived { location } if location.as_ref() == COPY_LOCATION
+        ),
+        "{error}"
+    );
+    assert!(matches!(
+        store.head(&head).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+
+    let from = requests.log().len();
+    drop(open_copy_test_writer(Arc::clone(&store)).await);
+    assert!(
+        requests.log()[from..]
+            .iter()
+            .any(|request| { request.op == Op::Create && request.path == head })
+    );
+    store
+        .head(&head)
+        .await
+        .expect("writer creates the registry");
+}
+
+#[tokio::test]
+async fn a_copy_refuses_a_data_file_put_in_dataset_storage() {
+    use cayenne::dataset_storage::DatasetStorage;
+    use object_store::ObjectStoreExt;
+
+    let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let writer = open_copy_test_writer(Arc::clone(&store)).await;
+    let id = writer
+        .create_table(copy_test_options(&writer, TABLE))
+        .await
+        .expect("create orders");
+    let from = requests.log().len();
+    let copy = open_copy(Arc::clone(&store)).await.expect("open copy");
+    let storage_for = |catalog: &ObjectNativeCatalog, path: &str| {
+        DatasetStorage::new(
+            TABLE,
+            path,
+            &id,
+            Arc::clone(&store),
+            catalog.data_write_gate(&id).for_table(),
+        )
+        .expect("dataset storage")
+    };
+    let copy_table = copy.get_table(TABLE).await.expect("copy table");
+    let storage = storage_for(&copy, &copy_table.path);
+    let file = storage.prefix().clone().join("file.vortex");
+    let put = storage.store().put(&file, "copy".into()).await;
+    assert_no_mutations(&requests, from);
+    let error = put.expect_err("the copy must refuse a fresh data file");
+    assert!(
+        matches!(
+            &error,
+            object_store::Error::Generic { source, .. }
+                if source.is::<cayenne::dataset_storage::ReadReplicaWriteError>()
+        ),
+        "{error}"
+    );
+
+    let writer_table = writer.get_table(TABLE).await.expect("writer table");
+    let storage = storage_for(&writer, &writer_table.path);
+    let from = requests.log().len();
+    storage
+        .store()
+        .put(&file, "writer".into())
+        .await
+        .expect("the writer can put");
+    assert!(
+        requests.log()[from..]
+            .iter()
+            .any(|request| { request.op == Op::Put && request.path == file })
+    );
+    assert_eq!(
+        store
+            .get(&file)
+            .await
+            .expect("file")
+            .bytes()
+            .await
+            .expect("bytes"),
+        "writer"
+    );
+}
+
+#[tokio::test]
+async fn a_leased_standby_is_in_the_writers_own_location() {
+    use cayenne::metastore::object_native::LeaseSettings;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open = |identity| {
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&store),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                access: Access::Leased(LeaseSettings {
+                    identity: Some(identity),
+                    process: Some(identity),
+                    ..LeaseSettings::default()
+                }),
+                ..NativeCatalogConfig::default()
+            },
+        )
+    };
+    let writer = open("same-location-writer").await.expect("open writer");
+    writer
+        .create_table(copy_test_options(&writer, TABLE))
+        .await
+        .expect("register the writer's table");
+    let standby = open("same-location-standby").await.expect("open standby");
+    assert!(
+        !*standby
+            .writer_watch(TABLE)
+            .expect("standby follows the writer")
+            .borrow()
+    );
+    assert!(standby.copy_of().is_none());
+    assert!(writer.copy_of().is_none());
+}

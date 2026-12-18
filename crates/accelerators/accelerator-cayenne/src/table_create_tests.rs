@@ -94,8 +94,13 @@ fn dataset_on(
             host.join("data").to_string_lossy().into_owned(),
         ));
     }
+    let check = runtime_state_location::StateLocationCheck::new(
+        &app.runtime.state.as_ref().expect("state location").location,
+    );
+    check.pass(runtime_state_location::StateLocationRole::Writer);
     TestAccelerationSource::new(name)
         .with_app(Arc::new(app))
+        .with_state_location_check(check)
         .with_acceleration(Acceleration {
             enabled: true,
             engine: Engine::Cayenne,
@@ -472,8 +477,13 @@ fn in_location(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerat
         location: "s3://bucket/state/".to_string(),
         params: None,
     });
+    let check = runtime_state_location::StateLocationCheck::new(
+        &app.runtime.state.as_ref().expect("state location").location,
+    );
+    check.pass(runtime_state_location::StateLocationRole::Writer);
     TestAccelerationSource::new(name)
         .with_app(Arc::new(app))
+        .with_state_location_check(check)
         .with_acceleration(Acceleration {
             enabled: true,
             engine: Engine::Cayenne,

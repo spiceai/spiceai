@@ -161,6 +161,7 @@ pub struct ObjectNativeCatalog {
     anchor: Option<Arc<str>>,
     /// The state location the catalog was opened at, as messages name it.
     location: Option<Arc<str>>,
+    copy_of: Option<super::ReplicatedLocation>,
 }
 
 /// One file of a table's committed state, by its table-relative key.
@@ -390,6 +391,7 @@ impl ObjectNativeCatalog {
             None,
             None,
             super::WriteUnits::default(),
+            None,
         )
         .await
     }
@@ -403,6 +405,7 @@ impl ObjectNativeCatalog {
         registry: Domain,
         anchor: Option<Arc<str>>,
         units: Option<Arc<super::unit::Units>>,
+        copy_of: Option<super::ReplicatedLocation>,
     ) -> CatalogResult<Self> {
         let datasets = sibling(&prefix, "datasets");
         let transactions = sibling(&prefix, "transactions");
@@ -492,9 +495,12 @@ impl ObjectNativeCatalog {
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
             anchor,
             location: None,
+            copy_of,
         };
-        catalog.recover().await?;
-        catalog.reclaim().await?;
+        if catalog.copy_of.is_none() {
+            catalog.recover().await?;
+            catalog.reclaim().await?;
+        }
         Ok(catalog)
     }
 
@@ -1272,7 +1278,7 @@ impl ObjectNativeCatalog {
             units.as_ref(),
         )
         .await?;
-        Self::assemble(store, prefix, config, registry, anchor, units).await
+        Self::assemble(store, prefix, config, registry, anchor, units, None).await
     }
     /// [`Self::open_or_create_at`] with explicit head-log tuning.
     /// # Errors
@@ -1320,6 +1326,7 @@ impl ObjectNativeCatalog {
                     anchor,
                     Some(Arc::clone(&configured)),
                     groups,
+                    None,
                 )
                 .await?,
                 "Opened",
@@ -1348,6 +1355,7 @@ impl ObjectNativeCatalog {
                                 anchor,
                                 Some(Arc::clone(&configured)),
                                 groups,
+                                None,
                             )
                             .await?,
                             "Opened",
@@ -1371,6 +1379,53 @@ impl ObjectNativeCatalog {
         }
         Ok(catalog)
     }
+    /// Open an object-native catalog in a replicated copy without taking leases,
+    /// creating missing state, or running recovery or reclamation.
+    ///
+    /// # Errors
+    /// Returns an error when the catalog has not arrived, the store cannot be read,
+    /// or the catalog's history is invalid.
+    pub async fn open_copy_at(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        copy_of: super::ReplicatedLocation,
+        mut config: NativeCatalogConfig,
+    ) -> CatalogResult<Self> {
+        match store.head(&prefix.clone().join("head")).await {
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(CatalogError::CopyCatalogNotArrived {
+                    location: copy_of.configured_address,
+                });
+            }
+            Err(error) => return Err(store_error(error)),
+        }
+        config.access = super::Access::Replica;
+        let location = format!(
+            "{}{STATE_LAYOUT}",
+            copy_of.configured_address.trim_end_matches('/')
+        );
+        let anchor = location_anchor(&location, &prefix);
+        let mut catalog = Self::open_at(
+            store,
+            prefix,
+            config,
+            anchor,
+            None,
+            super::WriteUnits::default(),
+            Some(copy_of),
+        )
+        .await?;
+        catalog.location = Some(Arc::from(location));
+        Ok(catalog)
+    }
+
+    /// The source and destination addresses when this catalog is a read-only copy.
+    #[must_use]
+    pub fn copy_of(&self) -> Option<&super::ReplicatedLocation> {
+        self.copy_of.as_ref()
+    }
+
     async fn open_at(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
@@ -1378,6 +1433,7 @@ impl ObjectNativeCatalog {
         anchor: Option<Arc<str>>,
         shown: Option<Arc<str>>,
         groups: super::WriteUnits,
+        copy_of: Option<super::ReplicatedLocation>,
     ) -> CatalogResult<Self> {
         let units = units_for(&store, &prefix, config, groups, shown.as_ref());
         let registry = Domain::open_with_config(
@@ -1390,7 +1446,7 @@ impl ObjectNativeCatalog {
             units.as_ref(),
         )
         .await?;
-        Self::assemble(store, prefix, config, registry, anchor, units).await
+        Self::assemble(store, prefix, config, registry, anchor, units, copy_of).await
     }
     /// The store the catalog's logs are in.
     #[must_use]
@@ -1678,13 +1734,14 @@ impl ObjectNativeCatalog {
     /// Follow requests to reopen dataset `name` from what committed while this
     /// instance's role is unchanged: the value rises with each request
     /// ([`Self::reopen_table_once_readable`]). `None` when no log holds the
-    /// dataset.
+    /// dataset, except on a copy, which uses a registry watch until the dataset opens.
     #[must_use]
     pub fn reopen_watch(&self, name: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.routes
             .read()
             .datasets
             .get(name)
+            .or_else(|| self.copy_of.as_ref().map(|_| &self.registry))
             .map(|domain| domain.reopens.subscribe())
     }
 
@@ -1728,13 +1785,15 @@ impl ObjectNativeCatalog {
 
     /// Follow whether this instance writes dataset `name`: `true` while it
     /// does, changing when another instance takes it over or this one does.
-    /// `None` when no log holds the dataset.
+    /// `None` when no log holds the dataset, except on a copy, which always
+    /// reports that it cannot write.
     #[must_use]
     pub fn writer_watch(&self, name: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.routes
             .read()
             .datasets
             .get(name)
+            .or_else(|| self.copy_of.as_ref().map(|_| &self.registry))
             .map(|domain| domain.data_writes.watch())
     }
 
@@ -1774,12 +1833,15 @@ impl ObjectNativeCatalog {
     /// `None` for a dataset that is not open, or whose log has no writer
     /// lease; the value is `None` until the lease has been read, while it
     /// names no holder, and once this instance stops writing a dataset whose
-    /// unit it declined.
+    /// unit it declined. A copy keeps a watch without an instance ID.
     #[must_use]
     pub fn writer_identity(
         &self,
         name: &str,
     ) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        if self.copy_of.is_some() {
+            return Some(self.registry.writer.subscribe());
+        }
         self.routes
             .read()
             .datasets

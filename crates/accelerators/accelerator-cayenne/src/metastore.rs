@@ -24,12 +24,15 @@ use super::{
     placed_acceleration_dropped_message, placed_dataset_folder, resolved_refresh_mode,
     spice_data_base_path,
 };
-use cayenne::metastore::object_native::ObjectNativeCatalog;
+use cayenne::metastore::object_native::{
+    Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog, ReplicatedLocation, WriteUnits,
+};
 use data_accelerator_api::{AccelerationSource, DataAccelerator};
 use runtime_acceleration::acceleration::Mode;
 use runtime_acceleration::sidecar::{AcceleratorSidecar, OpenOption};
 use runtime_checkpoint_api::CheckpointError;
 use runtime_checkpoint_sqlite::SqliteSidecar;
+use runtime_state_location::{StateFeature, StateLocationCheck, StateLocationRole};
 use snafu::prelude::*;
 use spicepod::component::runtime::{StateLocation, StateSource};
 use tokio::sync::OnceCell;
@@ -378,8 +381,13 @@ impl CayenneAccelerator {
                     )),
                 }
             );
+            let is_copy = !caches_locally(source)
+                && self
+                    .native_catalog
+                    .get()
+                    .is_some_and(|catalog| catalog.copy_of().is_some());
             ensure!(
-                vnext || recreated,
+                vnext || (recreated && !is_copy),
                 InvalidConfigurationSnafu {
                     detail: Arc::from(format!(
                         "Dataset '{table_name}' is accelerated in the object-native Cayenne metastore, but `runtime.params.{CAYENNE_VNEXT_PARAM}` is not enabled, and an existing acceleration is not moved to the SQLite metastore. Set `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled` to keep serving it, or start it once with `acceleration.mode: file_create` to reload it from its source into the SQLite metastore."
@@ -613,17 +621,20 @@ impl CayenneAccelerator {
                 // by one instance together, so a consumer is never split. The
                 // consumer is named by the resolved slot, so it is decided
                 // before any store is opened.
-                let mut groups = cayenne::metastore::object_native::WriteUnits::default();
-                for dataset in &app.datasets {
-                    if let Some(consumer) =
-                        runtime_acceleration::acceleration::shared_change_consumer(
-                            dataset, &secrets,
-                        )
-                        .await
-                        .boxed()
-                        .context(AccelerationInitializationFailedSnafu)?
-                    {
-                        groups.insert(dataset.name.clone(), consumer);
+                let replica = shared_location_replica(source, &location, instance_local).await?;
+                let mut groups = WriteUnits::default();
+                if replica.is_none() {
+                    for dataset in &app.datasets {
+                        if let Some(consumer) =
+                            runtime_acceleration::acceleration::shared_change_consumer(
+                                dataset, &secrets,
+                            )
+                            .await
+                            .boxed()
+                            .context(AccelerationInitializationFailedSnafu)?
+                        {
+                            groups.insert(dataset.name.clone(), consumer);
+                        }
                     }
                 }
                 // One client for the location.
@@ -632,15 +643,7 @@ impl CayenneAccelerator {
                     prefix,
                     identity,
                     unfinished_uploads,
-                } = runtime_state_location::build_unmetered_object_store(
-                        Arc::clone(&secrets),
-                        tokio::runtime::Handle::current(),
-                        &location,
-                        runtime_state_location::StateFeature::CayenneMetastore,
-                    )
-                    .await
-                    .boxed()
-                    .context(AccelerationInitializationFailedSnafu)?;
+                } = build_native_location_store(secrets, &location, replica.is_some()).await?;
                 let prefix = object_store::path::Path::parse(&prefix)
                     .boxed()
                     .context(AccelerationInitializationFailedSnafu)?;
@@ -661,32 +664,41 @@ impl CayenneAccelerator {
                         ),
                     )
                 };
-                // Instances on one location share its accelerations: a writer
-                // lease on each dataset decides which instance writes it, and
-                // the others serve it as replicas until it lapses. This
-                // instance's own catalog has no other reader or writer.
-                let access = if instance_local {
-                    cayenne::metastore::object_native::Access::Writer
-                } else {
-                    cayenne::metastore::object_native::Access::Leased(
-                        cayenne::metastore::object_native::LeaseSettings::default(),
-                    )
-                };
-                let config = cayenne::metastore::object_native::NativeCatalogConfig {
-                    access,
+                let prefix = prefix.join("v1").join("catalog");
+                let config = NativeCatalogConfig {
+                    access: if instance_local {
+                        Access::Writer
+                    } else {
+                        Access::Leased(LeaseSettings::default())
+                    },
                     checkpoint_page_uploads: checkpoint_page_uploads(&location.location),
-                    ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+                    ..NativeCatalogConfig::default()
                 };
-                let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_units(
-                        log_store,
-                        prefix.join("v1").join("catalog"),
-                        &format!("{}/cayenne/v1", location.location.trim_end_matches('/')),
-                        config,
-                        groups,
+                let (opened, data_store) = if let Some((check, copy_of)) = replica {
+                    let log_store = check.guard(StateFeature::CayenneMetastore, log_store);
+                    let data_store = check.guard(StateFeature::CayenneData, data_store);
+                    (
+                        ObjectNativeCatalog::open_copy_at(log_store, prefix, copy_of, config).await,
+                        data_store,
                     )
-                    .await
-                    .map_err(|error| open_failure(&location.location, instance_local, error))?;
-                let native = native.with_data_store(data_store);
+                } else {
+                    let catalog_location =
+                        format!("{}/cayenne/v1", location.location.trim_end_matches('/'));
+                    (
+                        ObjectNativeCatalog::open_or_create_at_with_units(
+                            log_store,
+                            prefix,
+                            &catalog_location,
+                            config,
+                            groups,
+                        )
+                        .await,
+                        data_store,
+                    )
+                };
+                let native = opened
+                    .map_err(|error| open_failure(&location.location, instance_local, error))?
+                    .with_data_store(data_store);
                 let native = match unfinished_uploads {
                     Some(uploads) => native.with_unfinished_uploads(uploads),
                     None => native,
@@ -713,7 +725,10 @@ impl CayenneAccelerator {
         // state location only then. Caching populations need none: with the flag off
         // they start again on SQLite.
         let marker = native_marker_dir(source);
-        if !instance_local && !path_exists(marker.join("state_location")).await {
+        if !instance_local
+            && catalog.copy_of().is_none()
+            && !path_exists(marker.join("state_location")).await
+        {
             tokio::fs::create_dir_all(&marker)
                 .await
                 .boxed()
@@ -1019,16 +1034,18 @@ impl CayenneAccelerator {
                 return Ok(false);
             }
             let location = object_native_location(source)?;
+            if shared_location_replica(source, &location, caches_locally(source))
+                .await?
+                .is_some()
+            {
+                // A replica's missing registry is a catalog-open failure. It cannot
+                // create a registry or decide that the location contains no tables.
+                return self
+                    .catalog_holds(metadata_dir, Metastore::ObjectNative, source, table_name)
+                    .await;
+            }
             let runtime_state_location::LocationStore { store, prefix, .. } =
-                runtime_state_location::build_unmetered_object_store(
-                    source.secrets(),
-                    tokio::runtime::Handle::current(),
-                    &location,
-                    runtime_state_location::StateFeature::CayenneMetastore,
-                )
-                .await
-                .boxed()
-                .context(AccelerationInitializationFailedSnafu)?;
+                build_native_location_store(source.secrets(), &location, false).await?;
             let head = object_store::path::Path::parse(&prefix)
                 .boxed()
                 .context(AccelerationInitializationFailedSnafu)?
@@ -1050,6 +1067,69 @@ impl CayenneAccelerator {
         self.catalog_holds(metadata_dir, Metastore::ObjectNative, source, table_name)
             .await
     }
+}
+
+/// Wait for the check of an explicitly configured shared location before
+/// opening its store. The default local directory has no state-location check.
+async fn shared_location_replica(
+    source: &dyn AccelerationSource,
+    location: &StateLocation,
+    instance_local: bool,
+) -> Result<Option<(Arc<StateLocationCheck>, ReplicatedLocation)>> {
+    let check = source.state_location_check();
+    if instance_local || (check.is_none() && source.app().runtime.state.is_none()) {
+        return Ok(None);
+    }
+    let check = check
+        .filter(|check| check.location() == location.location)
+        .ok_or_else(|| Error::AccelerationInitializationFailed {
+            source: format!(
+                "The state location '{}' has no matching startup check",
+                location.location
+            )
+            .into(),
+        })?;
+    match check
+        .wait_for_role()
+        .await
+        .map_err(|reason| Error::AccelerationInitializationFailed {
+            source: reason.to_string().into(),
+        })? {
+        StateLocationRole::Writer => Ok(None),
+        StateLocationRole::ReadReplica { recorded_address } => Ok(Some((
+            Arc::clone(check),
+            ReplicatedLocation {
+                recorded_address,
+                configured_address: Arc::from(location.location.as_str()),
+            },
+        ))),
+    }
+}
+
+async fn build_native_location_store(
+    secrets: Arc<tokio::sync::RwLock<runtime_secrets::Secrets>>,
+    location: &StateLocation,
+    replica: bool,
+) -> Result<runtime_state_location::LocationStore> {
+    let runtime = tokio::runtime::Handle::current();
+    let built = if replica {
+        runtime_state_location::build_unmetered_replica_store(
+            secrets,
+            runtime,
+            location,
+            StateFeature::CayenneMetastore,
+        )
+        .await
+    } else {
+        runtime_state_location::build_unmetered_object_store(
+            secrets,
+            runtime,
+            location,
+            StateFeature::CayenneMetastore,
+        )
+        .await
+    };
+    built.boxed().context(AccelerationInitializationFailedSnafu)
 }
 
 /// The folder of `.spice/data` holding this instance's own object-native catalog
@@ -1971,5 +2051,142 @@ mod tests {
             !is_turso_metastore(&short).await,
             "a truncated header is left for SQLite to report"
         );
+    }
+}
+
+#[cfg(test)]
+mod replica_open_tests {
+    use super::*;
+    use cayenne::{
+        MetadataCatalog,
+        metadata::{CreateTableOptions, VortexConfig},
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use object_store::{ObjectStoreExt, path::Path as ObjectPath};
+    use runtime_acceleration::{acceleration::Acceleration, testing::TestAccelerationSource};
+    use runtime_state_location::{StateLocationCheck, StateLocationRole};
+    use std::time::Duration;
+
+    fn source(
+        directory: &Path,
+        metadata_dir: &str,
+        check: &Arc<StateLocationCheck>,
+    ) -> TestAccelerationSource {
+        let mut app = app::AppBuilder::new("test").build();
+        app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+            location: check.location().to_string(),
+            params: None,
+        });
+        TestAccelerationSource::new("orders")
+            .with_app(Arc::new(app))
+            .with_state_location_check(Arc::clone(check))
+            .with_acceleration(Acceleration {
+                enabled: true,
+                mode: Mode::File,
+                params: [(
+                    "cayenne_metadata_dir".to_string(),
+                    directory.join(metadata_dir).to_string_lossy().into_owned(),
+                )]
+                .into_iter()
+                .collect(),
+                ..Acceleration::default()
+            })
+    }
+
+    #[tokio::test]
+    async fn object_native_replica_waits_for_the_check_and_never_writes() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let state = directory.path().join("state");
+        let location = url::Url::from_directory_path(&state).expect("location URL");
+        let check = StateLocationCheck::new(location.as_str());
+        let writer = CayenneAccelerator::new();
+        let writer_source = source(directory.path(), "writer", &check);
+        let opening = writer.get_or_create_catalog("", Metastore::ObjectNative, &writer_source);
+        tokio::pin!(opening);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut opening)
+                .await
+                .is_err(),
+            "a pending check must block the catalog open"
+        );
+        assert!(!state.exists(), "no store was provisioned while pending");
+        check.pass(StateLocationRole::Writer);
+        let opened = tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("writer open completes")
+            .expect("writer catalog");
+        let native = opened.native().expect("object-native writer");
+        assert!(native.copy_of().is_none());
+        let datasets =
+            location_datasets_url(&location, native.datasets_prefix()).expect("datasets URL");
+        let folder = cayenne::metastore::object_native::new_dataset_folder("orders");
+        native
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: format!("{datasets}/{folder}/data"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("register writer's table");
+        let role = writer
+            .writer_role(&writer_source)
+            .await
+            .expect("writer role");
+        assert!(*role.writes.borrow());
+        assert_eq!(role.read_replica_of, None);
+
+        let check = StateLocationCheck::new(location.as_str());
+        let recorded_address: Arc<str> = Arc::from("s3://writer/state");
+        check.pass(StateLocationRole::ReadReplica {
+            recorded_address: Arc::clone(&recorded_address),
+        });
+        let replica = CayenneAccelerator::new();
+        let replica_source = source(directory.path(), "replica", &check);
+        let opened = replica
+            .get_or_create_catalog("", Metastore::ObjectNative, &replica_source)
+            .await
+            .expect("copy opens");
+        let copy = opened.native().expect("object-native copy");
+        let copy_of = copy.copy_of().expect("addresses of the replicated state");
+        assert_eq!(copy_of.configured_address.as_ref(), location.as_str());
+        assert_eq!(copy_of.recorded_address, recorded_address);
+        assert_eq!(
+            copy.get_table("orders")
+                .await
+                .expect("orders on the copy")
+                .table_name,
+            "orders"
+        );
+        let role = replica
+            .writer_role(&replica_source)
+            .await
+            .expect("replica role");
+        assert!(!*role.writes.borrow());
+        assert_eq!(role.read_replica_of, Some(recorded_address));
+
+        let unexpected = state.join("unexpected");
+        let key = ObjectPath::from_absolute_path(&unexpected).expect("object key");
+        for store in [copy.store(), copy.data_store()] {
+            let error = store
+                .put(&key, "unexpected".into())
+                .await
+                .expect_err("guarded store");
+            assert!(
+                matches!(
+                    error,
+                    object_store::Error::Generic {
+                        store: "runtime.state",
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            assert!(!unexpected.exists());
+        }
     }
 }

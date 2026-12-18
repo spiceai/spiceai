@@ -46,6 +46,10 @@ pub enum CatalogError {
         source: object_store::Error,
     },
 
+    /// The copy has received the location's format record but no catalog head.
+    #[snafu(display("The Cayenne catalog has not arrived in the copy at '{location}' yet."))]
+    CopyCatalogNotArrived { location: Arc<str> },
+
     /// Database error
     #[snafu(display("Database error: {message}"))]
     Database {
@@ -492,6 +496,7 @@ pub struct DataWriteGate {
     state: std::sync::Arc<GateState>,
     /// The generation a table's gate was bound at; `None` for the log's own.
     bound: Option<u64>,
+    on_copy: bool,
 }
 
 #[derive(Debug)]
@@ -533,6 +538,7 @@ impl DataWriteGate {
                 names: std::sync::OnceLock::new(),
             }),
             bound: None,
+            on_copy: false,
         }
     }
 
@@ -548,6 +554,15 @@ impl DataWriteGate {
         Self::with(false)
     }
 
+    pub(crate) fn with_copy(mut self, on_copy: bool) -> Self {
+        self.on_copy = on_copy;
+        self
+    }
+
+    pub(crate) fn is_on_copy(&self) -> bool {
+        self.on_copy
+    }
+
     /// This gate for a table opening now: it allows writes only while the
     /// instance stays the writer it is at this generation.
     #[must_use]
@@ -559,6 +574,7 @@ impl DataWriteGate {
                     .generation
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
+            on_copy: self.on_copy,
         }
     }
 

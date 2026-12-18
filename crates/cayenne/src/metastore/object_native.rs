@@ -112,13 +112,21 @@ pub enum Access {
     /// Take each log over, fencing any previous writer.
     #[default]
     Writer,
-    /// Read each log without taking it over: write nothing to the location,
-    /// and follow the commits of the instance that writes it.
+    /// Follow each log's committed state without taking it over.
     Replica,
     /// A writer lease on each log decides: the instance holding it writes, the
     /// others follow as replicas, and one of them takes over once the holder's
     /// lease lapses or it hands the lease back.
     Leased(LeaseSettings),
+}
+
+/// A read-only copy of a different state location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicatedLocation {
+    /// The address recorded by the writer in the source location.
+    pub recorded_address: Arc<str>,
+    /// The configured address of this copy.
+    pub configured_address: Arc<str>,
 }
 
 /// The writer lease of [`Access::Leased`].

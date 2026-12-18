@@ -46,7 +46,7 @@ use runtime_rate_control::{
     AdaptiveRateControlError, DEFAULT_ADAPTIVE_FAILURE_THRESHOLD, JitterConfig,
     LeasedBucketMetrics, RateController, RateControllerMetrics,
 };
-use runtime_state_location::StateFeature;
+use runtime_state_location::{StateFeature, StateLocationCheck, StateLocationRole};
 use tokio::sync::RwLock;
 use url::Url;
 
@@ -1353,7 +1353,7 @@ impl HttpRateControlRegistry {
             .map(|persisted_state| persisted_state.refresh_interval)
     }
 
-    pub fn start_persistence_task(self: &Arc<Self>) {
+    pub fn start_persistence_task(self: &Arc<Self>, check: Option<Arc<StateLocationCheck>>) {
         let Some(persisted_state) = &self.persisted_governor_state else {
             return;
         };
@@ -1371,6 +1371,13 @@ impl HttpRateControlRegistry {
         // when nothing has changed (no OCC write).
         let tick_interval = (refresh_interval / 4).max(std::time::Duration::from_millis(100));
         let persistence_task = tokio::spawn(async move {
+            let cleanup_allowed = match check {
+                Some(check) => matches!(check.wait_for_role().await, Ok(StateLocationRole::Writer)),
+                None => true,
+            };
+            if cleanup_allowed && let Some(registry) = weak_registry.upgrade() {
+                registry.start_cleanup_task();
+            }
             if let Some(registry) = weak_registry.upgrade() {
                 registry.refresh_and_persist_governor_states().await;
             }
@@ -1388,7 +1395,12 @@ impl HttpRateControlRegistry {
             }
         });
         drop(persistence_task);
+    }
 
+    fn start_cleanup_task(self: &Arc<Self>) {
+        let Some(persisted_state) = &self.persisted_governor_state else {
+            return;
+        };
         let store = Arc::clone(&persisted_state.store);
         let prefix = persisted_state.base_prefix.clone();
         let weak_registry = Arc::downgrade(self);

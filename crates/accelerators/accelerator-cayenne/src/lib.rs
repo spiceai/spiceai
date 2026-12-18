@@ -3791,9 +3791,9 @@ impl CayenneAccelerator {
         // metastore (nothing on disk) and no metadata directory. File mode creates
         // the metadata dir and uses the shared on-disk catalog as before.
         let memory_mode = !source.is_file_accelerated();
-        let (catalog, metastore_type) = if memory_mode {
+        let (catalog, metastore_type, is_copy) = if memory_mode {
             self.ensure_supported_metastore(source).await?;
-            (self.get_or_create_memory_catalog().await?, None)
+            (self.get_or_create_memory_catalog().await?, None, false)
         } else {
             // Refuse a Turso metastore before the directory is created, so a dataset
             // that fails here leaves nothing behind.
@@ -3809,21 +3809,26 @@ impl CayenneAccelerator {
                     .context(AccelerationCreationFailedSnafu)?;
             }
             // Get or create the shared catalog (lazy initialization)
-            let catalog = self
+            let opened = self
                 .get_or_create_catalog(&metadata_dir, metastore_type, source)
-                .await?
-                .catalog;
+                .await?;
+            let is_copy = opened
+                .native()
+                .is_some_and(|native| native.copy_of().is_some());
+            let catalog = opened.catalog;
             // A table this metastore does not hold is created empty below; nothing may
             // mark it loaded. A snapshot bootstrap imports the table before this point,
             // so a restored table keeps the state it came with.
-            if matches!(
-                catalog.get_table(table_name).await,
-                Err(cayenne::CatalogError::TableNotFound { .. })
-            ) {
+            if !is_copy
+                && matches!(
+                    catalog.get_table(table_name).await,
+                    Err(cayenne::CatalogError::TableNotFound { .. })
+                )
+            {
                 self.clear_load_state_of_new_table(source, &metadata_dir, metastore_type)
                     .await?;
             }
-            (catalog, Some(metastore_type))
+            (catalog, Some(metastore_type), is_copy)
         };
         // The object-native metastore keeps a partitioned table's partitions in the
         // table itself, each data file tagged with the key of the rows it holds. The
@@ -4224,7 +4229,7 @@ impl CayenneAccelerator {
         // Memory mode never drains to Vortex (no compaction, no mem-tier
         // checkpoint/seal, no cold tier), so skip the background drain tasks
         // entirely; the provider's own guards also no-op them defensively.
-        if !memory_mode {
+        if !memory_mode && !is_copy {
             let spawned =
                 provider.spawn_background_compaction(Arc::clone(&self.compaction_semaphore));
             if spawned {
@@ -4711,6 +4716,9 @@ impl CayenneAccelerator {
             return false;
         };
         let name = source.name().to_string();
+        if catalog.copy_of().is_some() {
+            return true;
+        }
         let (Some(writing), Some(holder)) =
             (catalog.writer_watch(&name), catalog.writer_identity(&name))
         else {
@@ -5222,6 +5230,9 @@ impl DataAccelerator for CayenneAccelerator {
         let catalog = self.native_catalog.get()?;
         let name = source.name().to_string();
         Some(data_accelerator_api::WriterRole {
+            read_replica_of: catalog
+                .copy_of()
+                .map(|copy| Arc::clone(&copy.recorded_address)),
             writes: catalog.writer_watch(&name)?,
             writer: catalog.writer_identity(&name)?,
             reopens: catalog.reopen_watch(&name)?,
@@ -6444,6 +6455,15 @@ impl DataAccelerator for CayenneAccelerator {
         let mut placed_folder = None;
         if source.acceleration().is_some() {
             let catalog = self.catalog_for_source(source).await?;
+            if catalog
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+                .is_some_and(|native| native.copy_of().is_some())
+            {
+                return Err(Box::new(cayenne::CatalogError::InvalidOperationNoSource {
+                    message: format!("Dataset '{table_name}' cannot be dropped on a read replica."),
+                }));
+            }
             // A failed lookup must not fall back to the configured directory: that is
             // where the dataset now puts its data, which may already hold files. Only a
             // table that is not there leaves the configured directory to clear.
@@ -7323,7 +7343,9 @@ impl CayenneAccelerator {
         };
         match catalog.get_table(table_name).await {
             Ok(stored) => {
-                if !cayenne::metastore_layout::is_object_native_data_path(&stored.path) {
+                if !cayenne::metastore_layout::is_object_native_data_path(&stored.path)
+                    || (native.copy_of().is_some() && !native.holds_data_at(&stored.path))
+                {
                     return Err(refusal());
                 }
                 return Ok(Some(ObjectNativeDataPlacement {
@@ -8714,7 +8736,12 @@ mod tests {
             let app = Arc::clone(&app);
             let directory = directory.to_path_buf();
             async move {
-                let source = TestAccelerationSource::new("orders")
+                let check = app.runtime.state.as_ref().map(|state| {
+                    let check = runtime_state_location::StateLocationCheck::new(&state.location);
+                    check.pass(runtime_state_location::StateLocationRole::Writer);
+                    check
+                });
+                let mut source = TestAccelerationSource::new("orders")
                     .with_app(app)
                     .with_acceleration(Acceleration {
                         enabled: true,
@@ -8730,6 +8757,9 @@ mod tests {
                         .collect(),
                         ..Default::default()
                     });
+                if let Some(check) = check {
+                    source = source.with_state_location_check(check);
+                }
                 let registry = AcceleratorEngineRegistry::new();
                 registry
                     .register_accelerator_engine(
@@ -8857,7 +8887,7 @@ mod tests {
             if explicit_path {
                 params.insert("cayenne_file_path".to_string(), "/tmp/data".to_string());
             }
-            let source = TestAccelerationSource::new("orders")
+            let mut source = TestAccelerationSource::new("orders")
                 .with_app(Arc::new(app))
                 .with_acceleration(Acceleration {
                     engine: Engine::Cayenne,
@@ -8866,6 +8896,11 @@ mod tests {
                     params,
                     ..Default::default()
                 });
+            if let Some(location) = location {
+                let check = runtime_state_location::StateLocationCheck::new(location);
+                check.pass(runtime_state_location::StateLocationRole::Writer);
+                source = source.with_state_location_check(check);
+            }
             let placement = CayenneAccelerator::new().location_placement(&source).await;
             if location == Some(local.as_str()) {
                 assert!(

@@ -572,6 +572,8 @@ impl AcceleratorEngineRegistry {
 /// when it must be reopened; see [`DataAccelerator::writer_role`].
 #[derive(Clone, Debug)]
 pub struct WriterRole {
+    /// Where the writer keeps its state when this instance serves a replicated copy.
+    pub read_replica_of: Option<Arc<str>>,
     /// `true` while this instance writes the acceleration.
     pub writes: tokio::sync::watch::Receiver<bool>,
     /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
