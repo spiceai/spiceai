@@ -531,20 +531,25 @@ fn key_merge_files<P>(files: &mut Vec<FileEntry<P>>, tier: Tier, tiers: &Compact
 /// window of at most `max_files` consecutive files, smallest first, whose files
 /// one merge takes ([`small_merge_len`]) number two or more. A window starts
 /// past the smallest file only when the files from it hold no such merge.
+///
+/// A window of five or more Small files always keeps two: the fifth of five
+/// files that each hold more than twice the bytes of the smaller ones would be
+/// past the Small bound. So only a pick of four files or fewer can find no
+/// window, and then its smallest files merge as they are: a tier that
+/// qualifies always merges. `None` when `files` holds fewer than two.
 fn small_merge_window<'a, P>(
     files: &'a mut [FileEntry<P>],
     max_files: usize,
     tiers: &CompactionTiers,
 ) -> Option<&'a [FileEntry<P>]> {
     files.sort_unstable_by_key(|entry| entry.size_bytes);
-    for start in 0..files.len().saturating_sub(1) {
+    let window = (0..files.len().saturating_sub(1)).find_map(|start| {
         let end = start.saturating_add(max_files).min(files.len());
         let len = small_merge_len(&files[start..end], tiers);
-        if len >= 2 {
-            return Some(&files[start..start + len]);
-        }
-    }
-    None
+        (len >= 2).then_some(start..start + len)
+    });
+    let window = window.unwrap_or(0..max_files.min(files.len()));
+    (window.len() >= 2).then(|| &files[window])
 }
 
 /// The files of one key a small-file pass can merge into fewer: in each tier,
