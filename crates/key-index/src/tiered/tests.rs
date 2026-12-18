@@ -221,6 +221,72 @@ fn candidate_counts(index: &TieredIndex, keys: &[i64]) -> Vec<usize> {
         .collect()
 }
 
+/// The loaded runs' keys are hashed during preparation. Adoption only
+/// publishes the runs and their coverage, even when there is no live filter.
+#[test]
+fn followed_adoption_does_not_process_loaded_keys() {
+    let index = TieredIndex::new(encoder());
+    let keys: Vec<i64> = (0..1_000).collect();
+    let runs = vec![run_of("loaded", &keys)];
+    let live = HashSet::from(["loaded"]);
+
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    let prepared = index.prepare_followed(runs, &live);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), keys.len());
+    assert_eq!(index.view().runs(), 0);
+
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    index.reconcile_followed(&live);
+    index.publish_prepared_followed(prepared, &live);
+    assert_eq!(
+        TABLE_FILTER_KEYS_PROCESSED.get(),
+        0,
+        "adoption must not hash loaded keys"
+    );
+    assert_eq!(candidate_counts(&index, &keys), vec![1; keys.len()]);
+}
+
+/// Runtime builds that win publication during the load still own their files,
+/// and a fresh prepared filter must accept their keys as well.
+#[test]
+fn followed_adoption_keeps_concurrent_coverage() {
+    let index = TieredIndex::new(encoder());
+    index.publish_visible(vec![run_of("retired", &[1])], &HashSet::from(["retired"]));
+
+    let live = HashSet::from(["local", "local_only", "loaded", "next"]);
+    let mut builder = RunBuilder::new(encoder());
+    builder.add_batch("local", 0, &column(&[2])).expect("local");
+    builder
+        .add_batch("loaded", 0, &column(&[3]))
+        .expect("loaded");
+    let prepared = index.prepare_followed(vec![builder.finish().expect("run")], &live);
+
+    let mut local = RunBuilder::new(encoder());
+    local.add_batch("local", 0, &column(&[2])).expect("local");
+    local
+        .add_batch("local_only", 0, &column(&[4]))
+        .expect("local only");
+    index.publish_visible(vec![local.finish().expect("run")], &live);
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    index.reconcile_followed(&live);
+    index.publish_prepared_followed(prepared, &live);
+    assert_eq!(candidate_counts(&index, &[1, 2, 3, 4]), [0, 1, 1, 1]);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), 2, "only the local run");
+    assert_eq!(index.view().runs(), 2);
+
+    let next: Vec<i64> = (5..1_005).collect();
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    let prepared = index.prepare_followed(vec![run_of("next", &next)], &live);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), next.len());
+    assert!(index.filter_overfull());
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    index.reconcile_followed(&live);
+    index.publish_prepared_followed(prepared, &live);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), 0);
+    assert_eq!(candidate_counts(&index, &next), vec![1; next.len()]);
+    assert_eq!(candidate_counts(&index, &[1, 2, 3, 4]), [0, 1, 1, 1]);
+}
+
 /// A run whose keys `prefill` put into the filter before its publication is
 /// found key by key once published, and the publication leaves that filter in
 /// place rather than inserting the keys again.
