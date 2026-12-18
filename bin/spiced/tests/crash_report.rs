@@ -32,6 +32,10 @@ use std::time::{Duration, Instant};
 
 const SPICEPOD: &str = "version: v1\nkind: Spicepod\nname: crash-report\n";
 
+/// The lines a crash report starts and ends with, on every platform.
+const START_BANNER: &str = "=== native crash ===";
+const END_BANNER: &str = "=== end native crash ===";
+
 fn unused_local_addr() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
     listener.local_addr().expect("read ephemeral address")
@@ -108,31 +112,44 @@ fn crash_report_names_the_profile_spiced_was_built_with() {
         "send SIGABRT to spiced: {}",
         std::io::Error::last_os_error()
     );
-    let status = wait_or_kill(&mut child, Duration::from_secs(30));
-    assert!(
-        status.is_some(),
-        "spiced did not exit within 30 s of SIGABRT"
-    );
 
-    // The reader thread ends when `spiced` closes stderr on exit.
-    let mut report = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The report is whole once its closing banner is out. What `spiced` does
+    // after reporting a `SIGABRT` sent from outside depends on the platform
+    // (Linux raises it again; macOS's handler returns, and the process runs on),
+    // and is not under test here, so the test stops `spiced` itself.
+    let mut stderr_lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match stderr.recv_timeout(left) {
-            Ok(line) => report.push(line),
-            Err(_) => break,
+        let Ok(line) = stderr.recv_timeout(left) else {
+            break;
+        };
+        let end = line == END_BANNER;
+        stderr_lines.push(line);
+        if end {
+            break;
         }
     }
+    let _ = wait_or_kill(&mut child, Duration::ZERO);
+
+    let report: Vec<&str> = stderr_lines
+        .iter()
+        .map(String::as_str)
+        .skip_while(|line| *line != START_BANNER)
+        .collect();
     assert!(
-        report
-            .iter()
-            .any(|line| line.contains("=== native crash ===")),
-        "no crash report on stderr:\n{}",
+        report.first() == Some(&START_BANNER) && report.last() == Some(&END_BANNER),
+        "no whole crash report on stderr within 30 s of SIGABRT:\n{}",
+        stderr_lines.join("\n")
+    );
+    // Both platforms' reports put the identity line first.
+    let identity = report[1];
+    assert!(
+        identity.starts_with("spiced="),
+        "the crash report does not open with the identity line:\n{}",
         report.join("\n")
     );
-    let profile = report
-        .iter()
-        .flat_map(|line| line.split_whitespace())
+    let profile = identity
+        .split_whitespace()
         .find_map(|field| field.strip_prefix("profile="));
     assert_eq!(
         profile,
