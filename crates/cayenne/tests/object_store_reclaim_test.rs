@@ -210,8 +210,7 @@ fn counter(reader: &telemetry::metrics_reader::MetricsReader, name: &str, op: &s
                     point
                         .attributes()
                         .find(|attribute| attribute.key.as_str() == key)
-                        .map(|attribute| attribute.value.as_str().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
                 };
                 if label("table") == TABLE && label("op") == op {
                     total += point.value();

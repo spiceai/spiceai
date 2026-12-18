@@ -323,13 +323,12 @@ impl UncommittedFiles {
         self.by_snapshot
             .lock()
             .get(snapshot_id)
-            .map(|files| {
+            .map_or_default(|files| {
                 files
                     .iter()
                     .map(|(name, held)| (name.clone(), held.size))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Whether this process is still building `snapshot_id`, or writing files

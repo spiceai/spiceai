@@ -292,9 +292,9 @@ fn partition_key_columns(expression: &str, schema: &Schema) -> Vec<String> {
             // no column is the first part, a schema with a qualifier would bind
             // the last part, and planning fails without one.
             SqlExpr::CompoundIdentifier(parts) => {
-                let first = parts.first().map(columns_named).unwrap_or_default();
+                let first = parts.first().map_or_default(columns_named);
                 if first.is_empty() {
-                    columns.extend(parts.last().map(columns_named).unwrap_or_default());
+                    columns.extend(parts.last().map_or_default(columns_named));
                 } else {
                     columns.extend(first);
                 }

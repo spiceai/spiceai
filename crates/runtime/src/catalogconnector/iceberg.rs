@@ -367,7 +367,7 @@ impl CatalogConnector for IcebergCatalog {
         for (key, value) in &self.params {
             if let Some(prop_vec) = map_param_name_to_iceberg_prop(key.as_str()) {
                 for prop in prop_vec {
-                    props.insert(prop.clone(), value.expose_secret().to_string());
+                    props.insert(prop, value.expose_secret().to_string());
                 }
             }
         }
@@ -582,8 +582,7 @@ fn parse_iceberg_url(url: &str) -> Result<(String, HashMap<String, String>, Iceb
     // Extract path segments
     let segments: Vec<_> = parsed
         .path_segments()
-        .map(|s| s.filter(|seg| !seg.is_empty()).collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|s| s.filter(|seg| !seg.is_empty()).collect::<Vec<_>>());
 
     // Find the "v1" segment
     let v1_idx = segments
@@ -1330,10 +1329,7 @@ fn get_warehouse(url: &Url) -> Option<String> {
         && host_str.starts_with("glue.")
         && host_str.ends_with(".amazonaws.com")
     {
-        let path_segments: Vec<_> = url
-            .path_segments()
-            .map(Iterator::collect)
-            .unwrap_or_default();
+        let path_segments: Vec<_> = url.path_segments().map_or_default(Iterator::collect);
 
         if path_segments.len() >= 4
             && path_segments[0] == "iceberg"

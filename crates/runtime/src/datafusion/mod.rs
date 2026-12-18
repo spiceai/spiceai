@@ -988,8 +988,7 @@ fn acceleration_rebuilt_message(cause: &str) -> String {
     let mut chars = cause.chars();
     let cause: String = chars
         .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default();
+        .map_or_default(|first| first.to_uppercase().chain(chars).collect());
     format!("{cause}, so it is dropped and reloaded from the source.")
 }
 
@@ -7813,40 +7812,32 @@ impl DataFusion {
             .catalog_names()
             .iter()
             .flat_map(|ctlg| {
-                let schemas = self
-                    .ctx
-                    .catalog(ctlg)
-                    .map(|c| c.schema_names())
-                    .unwrap_or_default();
+                let schemas = self.ctx.catalog(ctlg).map_or_default(|c| c.schema_names());
 
-                self.ctx
-                    .catalog(ctlg)
-                    .map(|c| {
-                        schemas
-                            .iter()
-                            .filter(|schema| {
-                                !(ctlg == SPICE_DEFAULT_CATALOG && *schema == SPICE_RUNTIME_SCHEMA
-                                    || *schema == SPICE_METADATA_SCHEMA
-                                    || *schema == SPICE_SCP_SCHEMA
-                                    || *schema == SPICE_EVAL_SCHEMA)
-                            })
-                            .flat_map(|schema| {
-                                c.schema(schema)
-                                    .map(|s| s.table_names())
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .map(|t| {
-                                        TableReference::full(
-                                            Arc::from(ctlg.clone()),
-                                            Arc::from(schema.clone()),
-                                            Arc::from(t.clone()),
-                                        )
-                                    })
-                                    .collect::<Vec<TableReference>>()
-                            })
-                            .collect::<Vec<TableReference>>()
-                    })
-                    .unwrap_or_default()
+                self.ctx.catalog(ctlg).map_or_default(|c| {
+                    schemas
+                        .iter()
+                        .filter(|schema| {
+                            !(ctlg == SPICE_DEFAULT_CATALOG && *schema == SPICE_RUNTIME_SCHEMA
+                                || *schema == SPICE_METADATA_SCHEMA
+                                || *schema == SPICE_SCP_SCHEMA
+                                || *schema == SPICE_EVAL_SCHEMA)
+                        })
+                        .flat_map(|schema| {
+                            c.schema(schema)
+                                .map_or_default(|s| s.table_names())
+                                .iter()
+                                .map(|t| {
+                                    TableReference::full(
+                                        Arc::from(ctlg.clone()),
+                                        Arc::from(schema.clone()),
+                                        Arc::from(t.clone()),
+                                    )
+                                })
+                                .collect::<Vec<TableReference>>()
+                        })
+                        .collect::<Vec<TableReference>>()
+                })
             })
             .collect_vec()
     }
@@ -8804,26 +8795,16 @@ fn append_grouping(
         }
         partition_key
     };
-    let stored: Vec<String> = accelerator
-        .constraints()
-        .map(|constraints| {
-            data_accelerator_api::get_primary_keys_from_constraints(
-                constraints,
-                &accelerator.schema(),
-            )
-        })
-        .unwrap_or_default();
+    let stored: Vec<String> = accelerator.constraints().map_or_default(|constraints| {
+        data_accelerator_api::get_primary_keys_from_constraints(constraints, &accelerator.schema())
+    });
     let requested: Vec<String> = acceleration
         .primary_key
         .as_ref()
-        .map(|primary_key| primary_key.iter().map(str::to_string).collect())
-        .unwrap_or_default();
-    let from_source: Vec<String> = source
-        .constraints()
-        .map(|constraints| {
-            data_accelerator_api::get_primary_keys_from_constraints(constraints, &source.schema())
-        })
-        .unwrap_or_default();
+        .map_or_default(|primary_key| primary_key.iter().map(str::to_string).collect());
+    let from_source: Vec<String> = source.constraints().map_or_default(|constraints| {
+        data_accelerator_api::get_primary_keys_from_constraints(constraints, &source.schema())
+    });
     let key = if !stored.is_empty() {
         stored.clone()
     } else if !requested.is_empty() {

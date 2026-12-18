@@ -9123,8 +9123,7 @@ impl ColdGcMarksRegistry {
                 marks: released
                     .remove(key)
                     .filter(|released| !released.expired(now))
-                    .map(|released| released.marks)
-                    .unwrap_or_default(),
+                    .map_or_default(|released| released.marks),
                 holders: 0,
             });
         held.holders += 1;
@@ -35031,8 +35030,7 @@ impl CayenneTableProvider {
         let (written_statistics, written_partition) = self
             .uncommitted_files
             .written_record(file_name)
-            .map(|record| (record.statistics, record.partition_values))
-            .unwrap_or_default();
+            .map_or_default(|record| (record.statistics, record.partition_values));
         let written_statistics = written_statistics.filter(|_| self.records_file_statistics());
         let statistics =
             written_statistics.or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));

@@ -163,7 +163,7 @@ impl IcebergDataConnector {
         for (key, value) in &self.params {
             if let Some(prop_vec) = map_param_name_to_iceberg_prop(key.as_str()) {
                 for prop in prop_vec {
-                    props.insert(prop.clone(), value.expose_secret().to_string());
+                    props.insert(prop, value.expose_secret().to_string());
                 }
             }
         }

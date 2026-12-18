@@ -572,7 +572,7 @@ impl Domain {
                             },
                         });
                     }
-                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
+                    let message = reading_back.map_or_default(|(_, message, _)| message);
                     return Err(CatalogError::InvalidOperationNoSource { message });
                 }
             }

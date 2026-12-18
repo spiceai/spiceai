@@ -82,7 +82,7 @@ fn registry_entry(folder: &str, definition: Option<&DatasetDefinition>) -> Vec<u
     let entry = RegisteredDataset {
         copies: vec![RegisteredCopy {
             folder: folder.to_string(),
-            definition: definition.map(|d| d.id().to_vec()).unwrap_or_default(),
+            definition: definition.map_or_default(|d| d.id().to_vec()),
         }],
     };
     let mut bytes = vec![COPIES_MARKER];

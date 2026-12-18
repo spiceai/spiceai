@@ -76,7 +76,7 @@ impl DistinctColumnsParams {
         // stilling getting all possible distinct values.
         let tbl_quoted = quote_table_reference(tbl);
         let col = quote_sql_identifier(column);
-        Self::_sample_col(
+        Self::sample_col(
             Arc::clone(&df),
             &format!(
                 "SELECT {col} FROM (
@@ -103,7 +103,7 @@ impl DistinctColumnsParams {
     ) -> Result<ArrayRef, Box<dyn std::error::Error + Send + Sync>> {
         let tbl_quoted = quote_table_reference(tbl);
         let col = quote_sql_identifier(col);
-        Self::_sample_col(
+        Self::sample_col(
             Arc::clone(&df),
             &format!("SELECT {col} FROM {tbl_quoted} LIMIT {n}"),
             max_bytes,
@@ -111,7 +111,7 @@ impl DistinctColumnsParams {
         .await
     }
 
-    async fn _sample_col(
+    async fn sample_col(
         df: Arc<dyn QueryEngine>,
         query: &str,
         max_bytes: usize,

@@ -621,8 +621,7 @@ impl DatasetState {
                         action.name(),
                         self.tables
                             .get(table_id)
-                            .map(TableState::live_keys)
-                            .unwrap_or_default(),
+                            .map_or_default(TableState::live_keys),
                     )
                 });
             }

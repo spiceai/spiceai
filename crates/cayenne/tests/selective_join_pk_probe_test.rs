@@ -448,8 +448,7 @@ async fn mixed_tier_join_keeps_the_inlined_side_in_the_metastore_impl(
         .flat_map(|b| {
             b.column_by_name("n")
                 .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                .map(|a| a.values().to_vec())
-                .unwrap_or_default()
+                .map_or_default(|a| a.values().to_vec())
         })
         .sum();
     assert_eq!(

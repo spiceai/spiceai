@@ -1277,7 +1277,7 @@ mod tests {
                             );
                             // A refused record leaves no usable state: rebuild
                             // it from a checkpoint of the last committed one.
-                            state = last.clone();
+                            state = last;
                         }
                     }
                 }

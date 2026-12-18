@@ -505,9 +505,7 @@ fn disk_cache_decision(
             )
         });
     };
-    let scheme = url::Url::parse(&location)
-        .map(|url| url.scheme().to_string())
-        .unwrap_or_default();
+    let scheme = url::Url::parse(&location).map_or_default(|url| url.scheme().to_string());
     if scheme != "s3" {
         return not_applicable(&|subject, remove| {
             format!(
@@ -570,8 +568,7 @@ fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+        .map_or_default(|first| first.to_uppercase().chain(chars).collect())
 }
 
 /// Creates the configured warm directory and its parents if missing.

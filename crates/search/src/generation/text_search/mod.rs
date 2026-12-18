@@ -365,8 +365,7 @@ impl FullTextSearchFieldIndex {
         let default_field = self
             .index_schema
             .find_field(self.field.as_str())
-            .map(|(f, _)| vec![f])
-            .unwrap_or_default();
+            .map_or_default(|(f, _)| vec![f]);
         QueryParser::new(
             self.index_schema.clone(),
             default_field,
