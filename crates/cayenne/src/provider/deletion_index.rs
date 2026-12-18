@@ -29,11 +29,14 @@ limitations under the License.
 //! first) over one small mutable **active** tier — the in-memory analogue of an
 //! LSM run cascade over a memtable:
 //!
-//! - **runs**: a `Vec<Arc<RunData>>`. Each run is a frozen
-//!   `Arc<std::collections::HashMap>` (`SwissTable`) tagged with its maximum
-//!   delete sequence (`max_delete_seq`) plus its own bloom filter. Frozen — never
-//!   mutated after construction — so publishing a new generation shares the runs
-//!   by `Arc` clone, and probing one run costs 1–2 cache lines.
+//! - **runs**: a `Vec<Arc<RunData>>`. Each run is a frozen ordered hash table
+//!   (`RunMap`: keys in hash order across 128-byte buckets, with sequences
+//!   stored as 32-bit offsets from the run's lowest one when they fit) tagged
+//!   with its maximum delete sequence (`max_delete_seq`) plus its own bloom
+//!   filter. Frozen — never mutated after construction — so publishing a new
+//!   generation shares the runs by `Arc` clone; a probe reads its home bucket
+//!   and the next, both prefetched by a batched probe, and a fold is one
+//!   sequential merge of two runs.
 //! - **active**: a small persistent [`im::HashMap`] holding writes since the last
 //!   freeze. `O(1)` to snapshot per publish (structural sharing).
 //!
@@ -92,6 +95,7 @@ limitations under the License.
 
 use hash_index::{
     PrehashedBuildHasher, SplitBlockBloomFilter, XxHash3BuildHasher, hash_key_128, hash_key_i64,
+    prefetch_read,
 };
 use im::HashMap as PersistentHashMap;
 use std::collections::{HashMap, HashSet};
@@ -302,6 +306,541 @@ const MAX_FROZEN_RUNS: usize = 3;
 /// protected-probe win at steady state.
 const FREEZE_CAP: usize = 262_144;
 
+/// A key a frozen run can hold. `run_hash` is the key's bloom hash, the one
+/// every probe already computes, so a run slot is found without hashing again.
+/// A run is made of `Compact` buckets when its sequences fit 32-bit offsets
+/// from one base, else of `Wide` buckets holding full [`TombstoneEntry`]s.
+pub(crate) trait RunKey: Copy + Eq + Hash + Ord + Default {
+    type Wide: RunBucket<Self>;
+    type Compact: RunBucket<Self>;
+    fn run_hash(&self) -> u64;
+}
+
+/// One 128-byte bucket of an ordered run table: up to `CAPACITY` keys and
+/// their entries in ascending `(mixed hash, key)` order, filled from the front.
+/// `last_hi` is the high half of the last key's mixed hash, so a probe can tell
+/// that every later key sorts after its own without hashing that key. `base`
+/// is the run's lowest sequence; a wide bucket ignores it.
+pub(crate) trait RunBucket<K>: Copy + Default + std::fmt::Debug {
+    const CAPACITY: usize;
+    fn len(&self) -> usize;
+    fn key(&self, slot: usize) -> &K;
+    fn entry(&self, slot: usize, base: i64) -> TombstoneEntry;
+    fn last_hi(&self) -> u32;
+    /// Fill the next slot. The caller checked `len() < CAPACITY`, that `key`
+    /// sorts after every key already here and, for a compact bucket, that the
+    /// entry's sequences fit offsets from `base`.
+    fn push(&mut self, key: K, entry: TombstoneEntry, mixed: u64, base: i64);
+}
+
+/// The offset a compact bucket stores for an absent sequence.
+const OFFSET_ABSENT: u32 = u32::MAX;
+
+#[inline]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the run checked the range")]
+fn encode_offset(seq: i64, base: i64) -> u32 {
+    if seq == SEQUENCE_ABSENT {
+        OFFSET_ABSENT
+    } else {
+        debug_assert!(seq >= base && seq - base < i64::from(OFFSET_ABSENT));
+        seq.wrapping_sub(base) as u32
+    }
+}
+
+#[inline]
+fn decode_offset(offset: u32, base: i64) -> i64 {
+    if offset == OFFSET_ABSENT {
+        SEQUENCE_ABSENT
+    } else {
+        base + i64::from(offset)
+    }
+}
+
+macro_rules! wide_bucket {
+    ($name:ident, $key:ty, $n:expr) => {
+        #[derive(Debug, Clone, Copy)]
+        #[repr(C, align(128))]
+        pub(crate) struct $name {
+            len: u8,
+            last_hi: u32,
+            keys: [$key; $n],
+            entries: [TombstoneEntry; $n],
+        }
+        const _: () = assert!(std::mem::size_of::<$name>() == 128);
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    len: 0,
+                    last_hi: 0,
+                    keys: [<$key>::default(); $n],
+                    entries: [TombstoneEntry::EMPTY; $n],
+                }
+            }
+        }
+        impl RunBucket<$key> for $name {
+            const CAPACITY: usize = $n;
+            #[inline]
+            fn len(&self) -> usize {
+                usize::from(self.len)
+            }
+            #[inline]
+            fn key(&self, slot: usize) -> &$key {
+                &self.keys[slot]
+            }
+            #[inline]
+            fn entry(&self, slot: usize, _base: i64) -> TombstoneEntry {
+                self.entries[slot]
+            }
+            #[inline]
+            fn last_hi(&self) -> u32 {
+                self.last_hi
+            }
+            #[inline]
+            #[expect(clippy::cast_possible_truncation, reason = "keeps the high half")]
+            fn push(&mut self, key: $key, entry: TombstoneEntry, mixed: u64, _base: i64) {
+                let slot = usize::from(self.len);
+                self.keys[slot] = key;
+                self.entries[slot] = entry;
+                self.len += 1;
+                self.last_hi = (mixed >> 32) as u32;
+            }
+        }
+    };
+}
+
+macro_rules! compact_bucket {
+    ($name:ident, $key:ty, $n:expr) => {
+        #[derive(Debug, Clone, Copy)]
+        #[repr(C, align(128))]
+        pub(crate) struct $name {
+            len: u8,
+            last_hi: u32,
+            keys: [$key; $n],
+            /// `[delete, insert]` offsets from the run's base sequence.
+            offsets: [[u32; 2]; $n],
+        }
+        const _: () = assert!(std::mem::size_of::<$name>() == 128);
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    len: 0,
+                    last_hi: 0,
+                    keys: [<$key>::default(); $n],
+                    offsets: [[OFFSET_ABSENT; 2]; $n],
+                }
+            }
+        }
+        impl RunBucket<$key> for $name {
+            const CAPACITY: usize = $n;
+            #[inline]
+            fn len(&self) -> usize {
+                usize::from(self.len)
+            }
+            #[inline]
+            fn key(&self, slot: usize) -> &$key {
+                &self.keys[slot]
+            }
+            #[inline]
+            fn entry(&self, slot: usize, base: i64) -> TombstoneEntry {
+                let [delete, insert] = self.offsets[slot];
+                TombstoneEntry {
+                    delete_seq: decode_offset(delete, base),
+                    insert_seq: decode_offset(insert, base),
+                }
+            }
+            #[inline]
+            fn last_hi(&self) -> u32 {
+                self.last_hi
+            }
+            #[inline]
+            #[expect(clippy::cast_possible_truncation, reason = "keeps the high half")]
+            fn push(&mut self, key: $key, entry: TombstoneEntry, mixed: u64, base: i64) {
+                let slot = usize::from(self.len);
+                self.keys[slot] = key;
+                self.offsets[slot] = [encode_offset(entry.delete_seq, base), encode_offset(entry.insert_seq, base)];
+                self.len += 1;
+                self.last_hi = (mixed >> 32) as u32;
+            }
+        }
+    };
+}
+// 8 (len + last_hi) + 5 x 8 + 5 x 16 = 128 bytes.
+wide_bucket!(I64WideBucket, i64, 5);
+// 16 (len + last_hi, padded to the key's alignment) + 3 x 16 + 3 x 16 = 112, padded to 128.
+wide_bucket!(U128WideBucket, u128, 3);
+// 8 + 7 x 8 + 7 x 8 = 120, padded to 128.
+compact_bucket!(I64CompactBucket, i64, 7);
+// 16 + 4 x 16 + 4 x 8 = 112, padded to 128.
+compact_bucket!(U128CompactBucket, u128, 4);
+
+impl RunKey for i64 {
+    type Wide = I64WideBucket;
+    type Compact = I64CompactBucket;
+    #[inline]
+    fn run_hash(&self) -> u64 {
+        hash_key_i64(*self)
+    }
+}
+
+impl RunKey for u128 {
+    type Wide = U128WideBucket;
+    type Compact = U128CompactBucket;
+    #[inline]
+    fn run_hash(&self) -> u64 {
+        bloom_half(*self)
+    }
+}
+
+/// Home buckets are sized for this fill: higher packs more keys per byte, and
+/// lengthens the walk past full buckets a probe that misses makes.
+const FILL_PERCENT: usize = 85;
+
+#[cfg(test)]
+thread_local! {
+    static RUNS_BUILT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
+/// Runs built on this thread so far: `[compact, wide]`.
+#[cfg(test)]
+fn runs_built() -> [u64; 2] {
+    RUNS_BUILT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn count_run(wide: bool) {
+    RUNS_BUILT.with(|c| {
+        let mut v = c.get();
+        v[usize::from(wide)] += 1;
+        c.set(v);
+    });
+}
+
+/// The hash a run orders its keys by: the `run_hash` times an odd constant, a
+/// bijection whose high bits pick the home bucket.
+#[inline]
+fn mixed_of(hash: u64) -> u64 {
+    hash.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// The home bucket of `mixed` among `homes`: a multiply-shift range reduction,
+/// monotone in `mixed`.
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "the result is below `homes`")]
+fn home_of(mixed: u64, homes: usize) -> usize {
+    ((u128::from(mixed) * homes as u128) >> 64) as usize
+}
+
+/// The lowest and highest sequence (either side) present in a set of entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeqRange {
+    min: i64,
+    max: i64,
+}
+
+impl SeqRange {
+    fn add(range: Option<Self>, entry: &TombstoneEntry) -> Option<Self> {
+        [entry.delete_seq, entry.insert_seq]
+            .into_iter()
+            .filter(|&s| s != SEQUENCE_ABSENT)
+            .fold(range, |r, s| {
+                Some(r.map_or(Self { min: s, max: s }, |r| Self {
+                    min: r.min.min(s),
+                    max: r.max.max(s),
+                }))
+            })
+    }
+
+    fn union(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, r) | (r, None) => r,
+            (Some(a), Some(b)) => Some(Self {
+                min: a.min.min(b.min),
+                max: a.max.max(b.max),
+            }),
+        }
+    }
+
+    /// Whether every sequence in `range` is an offset below [`OFFSET_ABSENT`]
+    /// from its minimum.
+    fn fits_offsets(range: Option<Self>) -> bool {
+        range.is_none_or(|r| i128::from(r.max) - i128::from(r.min) < i128::from(OFFSET_ABSENT))
+    }
+}
+
+/// One ordered hash table (Amble and Knuth) of a run: keys sit in ascending
+/// `(mixed hash, key)` order across 128-byte buckets, each at its home bucket
+/// or the first bucket after it with room. Home buckets are sized for
+/// [`FILL_PERCENT`]; keys that run past the last home bucket go to extra
+/// buckets appended at the end, so nothing wraps.
+///
+/// Because the order is global, a probe stops at the first bucket that has room
+/// or whose last key sorts after the probed one, and a fold is one sequential
+/// merge of two runs with no lookups.
+#[derive(Debug)]
+struct Table<B> {
+    buckets: Box<[B]>,
+    homes: usize,
+    base: i64,
+}
+
+impl<B> Table<B> {
+    /// Home buckets for `capacity` keys at the fill target.
+    fn homes_for<K>(capacity: usize) -> usize
+    where
+        B: RunBucket<K>,
+    {
+        capacity
+            .saturating_mul(100)
+            .div_ceil(FILL_PERCENT)
+            .div_ceil(B::CAPACITY)
+            .max(1)
+    }
+
+    /// Lay out `sorted` (ascending `(mixed, key)`, unique keys), `len` of them.
+    fn build<K: RunKey>(sorted: impl Iterator<Item = (u64, K, TombstoneEntry)>, len: usize, base: i64) -> Self
+    where
+        B: RunBucket<K>,
+    {
+        let homes = Self::homes_for(len);
+        let mut buckets = vec![B::default(); homes];
+        let mut frontier = 0usize;
+        #[cfg(debug_assertions)]
+        let mut last: Option<(u64, K)> = None;
+        for (mixed, key, entry) in sorted {
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(last.is_none_or(|last| last < (mixed, key)), "keys out of order");
+                last = Some((mixed, key));
+            }
+            let mut b = home_of(mixed, homes).max(frontier);
+            if buckets[b].len() == B::CAPACITY {
+                b += 1;
+            }
+            if b == buckets.len() {
+                buckets.push(B::default());
+            }
+            buckets[b].push(key, entry, mixed, base);
+            frontier = b;
+        }
+        Self {
+            buckets: buckets.into_boxed_slice(),
+            homes,
+            base,
+        }
+    }
+
+    #[inline]
+    fn get_hashed<K: RunKey>(&self, key: &K, hash: u64) -> Option<TombstoneEntry>
+    where
+        B: RunBucket<K>,
+    {
+        let mixed = mixed_of(hash);
+        #[expect(clippy::cast_possible_truncation, reason = "keeps the high half")]
+        let hi = (mixed >> 32) as u32;
+        let mut b = home_of(mixed, self.homes);
+        loop {
+            let bucket = &self.buckets[b];
+            for slot in 0..bucket.len() {
+                if bucket.key(slot) == key {
+                    return Some(bucket.entry(slot, self.base));
+                }
+            }
+            // A key sits at its home or after it, before any key that sorts
+            // after it, and moves on only past full buckets.
+            if bucket.len() < B::CAPACITY || bucket.last_hi() > hi {
+                return None;
+            }
+            b += 1;
+            if b == self.buckets.len() {
+                return None;
+            }
+        }
+    }
+
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        let b = home_of(mixed_of(hash), self.homes);
+        prefetch_read(&self.buckets[b]);
+        if b + 1 < self.buckets.len() {
+            prefetch_read(&self.buckets[b + 1]);
+        }
+    }
+
+    fn iter<'a, K: RunKey + 'a>(&'a self) -> impl Iterator<Item = (&'a K, TombstoneEntry)>
+    where
+        B: RunBucket<K>,
+    {
+        let base = self.base;
+        self.buckets
+            .iter()
+            .flat_map(move |bucket| (0..bucket.len()).map(move |slot| (bucket.key(slot), bucket.entry(slot, base))))
+    }
+}
+
+#[derive(Debug)]
+enum Tables<K: RunKey> {
+    Compact(Table<K::Compact>),
+    Wide(Table<K::Wide>),
+}
+
+/// Either of two iterators with one item type.
+enum Either<A, B> {
+    A(A),
+    B(B),
+}
+
+impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Either<A, B> {
+    type Item = T;
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::A(a) => a.next(),
+            Self::B(b) => b.next(),
+        }
+    }
+}
+
+/// A frozen run's entries: an ordered table of compact buckets (32-bit
+/// sequence offsets from the run's lowest sequence) when its sequences span
+/// less than `u32::MAX`, else of wide buckets.
+#[derive(Debug)]
+struct RunMap<K: RunKey> {
+    tables: Tables<K>,
+    range: Option<SeqRange>,
+    len: usize,
+}
+
+impl<K: RunKey> RunMap<K> {
+    fn build(sorted: impl Iterator<Item = (u64, K, TombstoneEntry)>, len: usize, range: Option<SeqRange>) -> Self {
+        let wide = !SeqRange::fits_offsets(range);
+        #[cfg(test)]
+        count_run(wide);
+        let base = range.map_or(0, |r| r.min);
+        let tables = if wide {
+            Tables::Wide(Table::build(sorted, len, base))
+        } else {
+            Tables::Compact(Table::build(sorted, len, base))
+        };
+        Self { tables, range, len }
+    }
+
+    /// A run of `entries` (unique keys), `len` of them: sorts them once.
+    fn from_entries(entries: impl IntoIterator<Item = (K, TombstoneEntry)>, len: usize) -> Self {
+        let mut sorted: Vec<(u64, K, TombstoneEntry)> = Vec::with_capacity(len);
+        let mut range = None;
+        sorted.extend(entries.into_iter().map(|(key, entry)| {
+            range = SeqRange::add(range, &entry);
+            (mixed_of(key.run_hash()), key, entry)
+        }));
+        sorted.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let len = sorted.len();
+        Self::build(sorted.into_iter(), len, range)
+    }
+
+    fn from_map<S: BuildHasher>(map: HashMap<K, TombstoneEntry, S>) -> Self {
+        let len = map.len();
+        Self::from_entries(map, len)
+    }
+
+    /// Entries with their mixed hash, in table (ascending) order.
+    fn sorted_iter(&self) -> impl Iterator<Item = (u64, K, TombstoneEntry)> + '_ {
+        self.iter()
+            .map(|(key, entry)| (mixed_of(key.run_hash()), *key, entry))
+    }
+
+    /// `older` and `newer` folded into one run, each key's entry the per-side
+    /// max of both (as `merged_entry`): one sequential merge of the two. A
+    /// merged entry's sequences come from the inputs, so its range is theirs.
+    fn fold(older: &Self, newer: &Self) -> Self {
+        let mut a = older.sorted_iter().peekable();
+        let mut n = newer.sorted_iter().peekable();
+        let merged = std::iter::from_fn(move || {
+            let order = match (a.peek(), n.peek()) {
+                (None, None) => return None,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(x), Some(y)) => (x.0, x.1).cmp(&(y.0, y.1)),
+            };
+            match order {
+                std::cmp::Ordering::Less => a.next(),
+                std::cmp::Ordering::Greater => n
+                    .next()
+                    .map(|(mixed, key, entry)| (mixed, key, merged_entry(None, entry.delete_seq, entry.insert_seq).entry)),
+                std::cmp::Ordering::Equal => match (a.next(), n.next()) {
+                    (Some((mixed, key, current)), Some((_, _, entry))) => Some((
+                        mixed,
+                        key,
+                        merged_entry(Some(current), entry.delete_seq, entry.insert_seq).entry,
+                    )),
+                    _ => None,
+                },
+            }
+        });
+        // Upper bound: duplicates only shrink it, and the table sizes from it.
+        let bound = older.len.saturating_add(newer.len);
+        let mut built = Self::build(merged, bound, SeqRange::union(older.range, newer.range));
+        built.len = built.count_entries();
+        built
+    }
+
+    fn count_entries(&self) -> usize {
+        match &self.tables {
+            Tables::Compact(t) => t.buckets.iter().map(RunBucket::len).sum(),
+            Tables::Wide(t) => t.buckets.iter().map(RunBucket::len).sum(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<TombstoneEntry> {
+        self.get_hashed(key, key.run_hash())
+    }
+
+    /// [`Self::get`] with the key's `run_hash` already computed.
+    #[inline]
+    fn get_hashed(&self, key: &K, hash: u64) -> Option<TombstoneEntry> {
+        match &self.tables {
+            Tables::Compact(t) => t.get_hashed(key, hash),
+            Tables::Wide(t) => t.get_hashed(key, hash),
+        }
+    }
+
+    /// Start loading the bucket(s) a probe for `hash` reads first.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        match &self.tables {
+            Tables::Compact(t) => t.prefetch(hash),
+            Tables::Wide(t) => t.prefetch(hash),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Bytes of the bucket array.
+    fn heap_bytes(&self) -> usize {
+        match &self.tables {
+            Tables::Compact(t) => std::mem::size_of_val::<[K::Compact]>(&t.buckets),
+            Tables::Wide(t) => std::mem::size_of_val::<[K::Wide]>(&t.buckets),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&K, TombstoneEntry)> {
+        match &self.tables {
+            Tables::Compact(t) => Either::A(t.iter()),
+            Tables::Wide(t) => Either::B(t.iter()),
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = TombstoneEntry> + '_ {
+        self.iter().map(|(_, entry)| entry)
+    }
+}
+
+/// Bloom-passing keys a prefetching batch lookup handles per group: their
+/// bloom blocks, then their run slots, are prefetched before any is read.
+const PREFETCH_GROUP: usize = 32;
+
 /// One frozen run in [`LayeredRuns`]: an immutable entry map plus the per-run
 /// maximum delete sequence. A protected-snapshot probe with cutoff `Some(S)`
 /// skips a run wholesale when `max_delete_seq <= S` — no entry in it can carry a
@@ -312,10 +851,10 @@ const FREEZE_CAP: usize = 262_144;
 #[derive(Debug)]
 struct RunData<K, S>
 where
-    K: Copy + Eq + Hash,
+    K: RunKey,
     S: BuildHasher,
 {
-    map: Arc<HashMap<K, TombstoneEntry, S>>,
+    map: Arc<RunMap<K>>,
     max_delete_seq: i64,
     /// Bloom over this run's deletion keys (insert-only entries excluded, like the
     /// global bloom). A probe skips this run's map GET when the key is absent —
@@ -333,6 +872,9 @@ where
     /// a run whose leaves were all frozen in an older version of the index holds
     /// nothing that version did not (see [`LayeredRuns::with_pruned_prefix`]).
     leaves: Arc<[u64]>,
+    /// The hasher the run's source maps used; the flat table itself hashes
+    /// by [`RunKey::run_hash`].
+    _hasher: std::marker::PhantomData<fn() -> S>,
 }
 
 /// Seq-partitioned deletion-index core: an ordered set of frozen `runs` (oldest
@@ -353,7 +895,7 @@ where
 #[derive(Debug, Clone)]
 struct LayeredRuns<K, S>
 where
-    K: Copy + Eq + Hash,
+    K: RunKey,
     S: BuildHasher + Default + Clone,
 {
     /// Frozen tiers, oldest first. Fused per-side-max at read; shared via `Arc`.
@@ -386,7 +928,7 @@ where
 
 impl<K, S> LayeredRuns<K, S>
 where
-    K: Copy + Eq + Hash + Ord,
+    K: RunKey,
     S: BuildHasher + Default + Clone,
 {
     fn empty() -> Self {
@@ -457,12 +999,13 @@ where
             Vec::new()
         } else {
             vec![Arc::new(RunData {
-                map: Arc::new(map),
+                map: Arc::new(RunMap::from_map(map)),
                 max_delete_seq: run_max_delete_seq,
                 // The base run holds every deletion, so its bloom IS the global one.
                 bloom: Arc::clone(&bloom),
                 has_insert_only_entries,
                 leaves: Arc::new([next_run_leaf()]),
+                _hasher: std::marker::PhantomData,
             })]
         };
         Self {
@@ -488,7 +1031,7 @@ where
         key: &K,
         applicable: impl Fn(&RunData<K, S>) -> bool,
     ) -> Option<TombstoneEntry> {
-        Self::fuse_runs(active.get(key).copied(), runs, key, applicable)
+        Self::fuse_runs(active.get(key).copied(), runs, key, key.run_hash(), applicable)
     }
 
     /// Fuse `key`'s `active` entry, already looked up, with `runs` (filtered by
@@ -498,6 +1041,7 @@ where
         active: Option<TombstoneEntry>,
         runs: &[Arc<RunData<K, S>>],
         key: &K,
+        hash: u64,
         applicable: impl Fn(&RunData<K, S>) -> bool,
     ) -> Option<TombstoneEntry> {
         let mut acc = active;
@@ -505,7 +1049,7 @@ where
             if !applicable(run) {
                 continue;
             }
-            if let Some(e) = run.map.get(key) {
+            if let Some(e) = run.map.get_hashed(key, hash) {
                 acc = Some(merged_entry(acc, e.delete_seq, e.insert_seq).entry);
             }
         }
@@ -535,7 +1079,7 @@ where
             .as_ref()
             .filter(|bloom| bloom.might_contain(hash))
             .and_then(|_| self.active.get(key).copied());
-        Self::fuse_runs(active, &self.runs, key, |run| match min_delete_seq {
+        Self::fuse_runs(active, &self.runs, key, hash, |run| match min_delete_seq {
             // The wrapper already passed the global bloom, so a run whose bloom
             // IS the global one is probed without checking it again; any other
             // run is skipped when its bloom rules the key out and it holds no
@@ -549,6 +1093,84 @@ where
         })
         .as_ref()
         .and_then(Tombstone::from_entry)
+    }
+
+    /// Whether a main-scan (`None`) probe of `key` must read `run`: the same
+    /// gate [`Self::tombstone_of`] applies with `min_delete_seq = None`.
+    #[inline]
+    fn main_scan_reads(&self, run: &RunData<K, S>, hash: u64) -> bool {
+        run.has_insert_only_entries
+            || Arc::ptr_eq(&run.bloom, &self.bloom)
+            || run.bloom.might_contain(hash)
+    }
+
+    /// Main-scan tombstones for `candidates` (positions into `keys`, each with
+    /// its bloom `hash`; all already passed the global bloom), reported through
+    /// `on_hit` in candidate order. Equivalent to calling
+    /// `tombstone_of(key, hash, None)` per candidate. Works through groups of
+    /// [`PREFETCH_GROUP`]: it prefetches every candidate's per-run bloom
+    /// blocks, then the home slot of each run the key may be in, and only then
+    /// probes, so a group's cache misses overlap.
+    fn tombstones_of_main_scan(
+        &self,
+        keys: &[K],
+        candidates: &[(u32, u64)],
+        mut on_hit: impl FnMut(u32, Tombstone),
+    ) {
+        let runs = &self.runs[..];
+        if runs.len() > 64 {
+            for &(i, hash) in candidates {
+                if let Some(t) = self.tombstone_of(&keys[i as usize], hash, None) {
+                    on_hit(i, t);
+                }
+            }
+            return;
+        }
+        let mut read = [0_u64; PREFETCH_GROUP];
+        for group in candidates.chunks(PREFETCH_GROUP) {
+            // 1. Start loading every per-run bloom block the gate will read.
+            for &(_, hash) in group {
+                for run in runs {
+                    if !run.has_insert_only_entries && !Arc::ptr_eq(&run.bloom, &self.bloom) {
+                        run.bloom.prefetch(hash);
+                    }
+                }
+                if let Some(bloom) = &self.active_bloom {
+                    bloom.prefetch(hash);
+                }
+            }
+            // 2. Apply the gate; start loading the home slot of every run read.
+            for (j, &(_, hash)) in group.iter().enumerate() {
+                let mut bits = 0_u64;
+                for (r, run) in runs.iter().enumerate() {
+                    if self.main_scan_reads(run, hash) {
+                        bits |= 1 << r;
+                        run.map.prefetch(hash);
+                    }
+                }
+                read[j] = bits;
+            }
+            // 3. Probe, fusing exactly as `tombstone_of` does.
+            for (j, &(i, hash)) in group.iter().enumerate() {
+                let key = &keys[i as usize];
+                let mut acc = self
+                    .active_bloom
+                    .as_ref()
+                    .filter(|bloom| bloom.might_contain(hash))
+                    .and_then(|_| self.active.get(key).copied());
+                let mut bits = read[j];
+                while bits != 0 {
+                    let r = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let Some(e) = runs[r].map.get_hashed(key, hash) {
+                        acc = Some(merged_entry(acc, e.delete_seq, e.insert_seq).entry);
+                    }
+                }
+                if let Some(t) = acc.as_ref().and_then(Tombstone::from_entry) {
+                    on_hit(i, t);
+                }
+            }
+        }
     }
 
     /// All effective entries, each key once with its fully-fused (all-runs +
@@ -580,7 +1202,7 @@ where
             |entry: &TombstoneEntry| entry.delete_seq != SEQUENCE_ABSENT && entry.delete_seq <= seq;
         self.runs.iter().any(|run| {
             (run.max_delete_seq != SEQUENCE_ABSENT && run.max_delete_seq <= seq)
-                || run.map.values().any(at_or_below)
+                || run.map.values().any(|entry| at_or_below(&entry))
         }) || self.active.iter().any(|(_, entry)| at_or_below(entry))
     }
 
@@ -691,8 +1313,6 @@ where
         // Freeze: active → newest frozen run once it crosses the threshold.
         let total_run_entries: usize = runs.iter().map(|r| r.map.len()).sum();
         if active.len() >= delta_merge_threshold(total_run_entries).min(FREEZE_CAP) {
-            let mut map: HashMap<K, TombstoneEntry, S> =
-                HashMap::with_capacity_and_hasher(active.len(), S::default());
             let mut run_max = SEQUENCE_ABSENT;
             // Size the per-run bloom by the DELETION-key count, not total entries:
             // only deletion keys are inserted below, so sizing by `active.len()`
@@ -711,14 +1331,16 @@ where
                     }
                     run_bloom.insert(bloom_hash_of(key));
                 }
-                map.insert(*key, *entry);
             }
+            let map: RunMap<K> =
+                RunMap::from_entries(active.iter().map(|(key, entry)| (*key, *entry)), active.len());
             runs.push(Arc::new(RunData {
                 map: Arc::new(map),
                 max_delete_seq: run_max,
                 bloom: Arc::new(run_bloom),
                 has_insert_only_entries: active_deletes < active.len(),
                 leaves: Arc::new([next_run_leaf()]),
+                _hasher: std::marker::PhantomData,
             }));
             active = PersistentHashMap::default();
             active_bloom = None;
@@ -742,10 +1364,6 @@ where
             }
             let newer = runs.remove(at + 1);
             let older = runs.remove(at);
-            let mut map: HashMap<K, TombstoneEntry, S> = HashMap::with_capacity_and_hasher(
-                older.map.len().saturating_add(newer.map.len()),
-                S::default(),
-            );
             // Build the merged run's bloom in the same passes that build the map:
             // the merged key carries a delete iff either side did, so inserting
             // each side's delete keys yields the union (no extra pass over the map).
@@ -764,19 +1382,12 @@ where
                     .filter(|(_, e)| e.delete_seq != SEQUENCE_ABSENT)
                     .count();
             let bloom = SplitBlockBloomFilter::new(bloom_capacity_for(merged_deletes.max(1)));
-            for (key, entry) in older.map.iter() {
-                map.insert(*key, *entry);
+            for (key, entry) in older.map.iter().chain(newer.map.iter()) {
                 if entry.delete_seq != SEQUENCE_ABSENT {
                     bloom.insert(bloom_hash_of(key));
                 }
             }
-            for (key, entry) in newer.map.iter() {
-                let m = merged_entry(map.get(key).copied(), entry.delete_seq, entry.insert_seq);
-                map.insert(*key, m.entry);
-                if entry.delete_seq != SEQUENCE_ABSENT {
-                    bloom.insert(bloom_hash_of(key));
-                }
-            }
+            let map = RunMap::fold(&older.map, &newer.map);
             let max_delete_seq = older.max_delete_seq.max(newer.max_delete_seq);
             runs.insert(
                 at,
@@ -789,6 +1400,7 @@ where
                     has_insert_only_entries: older.has_insert_only_entries
                         || newer.has_insert_only_entries,
                     leaves: merged_leaves(&older.leaves, &newer.leaves),
+                    _hasher: std::marker::PhantomData,
                 }),
             );
         }
@@ -808,12 +1420,8 @@ where
         }
     }
 
-    fn approx_bytes(&self, base_entry_bytes: usize, delta_entry_bytes: usize) -> usize {
-        let run_bytes: usize = self
-            .runs
-            .iter()
-            .map(|r| r.map.len().saturating_mul(base_entry_bytes))
-            .sum();
+    fn approx_bytes(&self, delta_entry_bytes: usize) -> usize {
+        let run_bytes: usize = self.runs.iter().map(|r| r.map.heap_bytes()).sum();
         run_bytes.saturating_add(self.active.len().saturating_mul(delta_entry_bytes))
     }
 
@@ -959,10 +1567,11 @@ where
                 has_insert_only_entries: survivors
                     .values()
                     .any(|entry| entry.delete_seq == SEQUENCE_ABSENT),
-                map: Arc::new(survivors),
+                map: Arc::new(RunMap::from_map(survivors)),
                 // Built from entries, not from the runs it replaces: it holds fewer
                 // than they did, so it must not pass for them.
                 leaves: Arc::new([next_run_leaf()]),
+                _hasher: std::marker::PhantomData,
             })]
         };
 
@@ -1080,7 +1689,7 @@ where
         let mut tail_deletes = 0_usize;
         for (key, entry) in &tail {
             let merged = merged_entry(
-                base_map.and_then(|map| map.get(key)).copied(),
+                base_map.and_then(|map| map.get(key)),
                 entry.delete_seq,
                 entry.insert_seq,
             );
@@ -1156,8 +1765,9 @@ where
                 max_delete_seq: tail_max_delete_seq,
                 bloom: Arc::new(run_bloom),
                 has_insert_only_entries: tail_deletes < tail.len(),
-                map: Arc::new(tail),
+                map: Arc::new(RunMap::from_map(tail)),
                 leaves: Arc::new([next_run_leaf()]),
+                _hasher: std::marker::PhantomData,
             }));
         }
         Some(Self {
@@ -1181,7 +1791,7 @@ where
 #[derive(Debug)]
 struct PrunedPrefix<K, S>
 where
-    K: Copy + Eq + Hash,
+    K: RunKey,
     S: BuildHasher + Default + Clone,
 {
     source_leaves: HashSet<u64>,
@@ -1293,17 +1903,15 @@ impl DeletionIndex {
         self.core.delete_count > 0
     }
 
-    /// Approximate resident bytes for memory accounting. Base entries are
-    /// flat-table slots (`i64 -> (i64, i64)` payload plus `SwissTable` load
-    /// factor and control bytes); delta entries carry HAMT node/bitmap/Arc
-    /// overhead. Shared structure retained by older reader-pinned generations
-    /// is intentionally not charged to the latest snapshot again.
+    /// Approximate resident bytes for memory accounting: the frozen runs'
+    /// bucket arrays, plus an estimate for active entries, which carry HAMT
+    /// node/bitmap/Arc overhead. Shared structure retained by older
+    /// reader-pinned generations is intentionally not charged to the latest
+    /// snapshot again.
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        const APPROX_I64_BASE_ENTRY_BYTES: usize = 32;
         const APPROX_I64_DELTA_ENTRY_BYTES: usize = 80;
-        self.core
-            .approx_bytes(APPROX_I64_BASE_ENTRY_BYTES, APPROX_I64_DELTA_ENTRY_BYTES)
+        self.core.approx_bytes(APPROX_I64_DELTA_ENTRY_BYTES)
     }
 
     /// Highest **delete** sequence number in this index, if any.
@@ -1430,22 +2038,31 @@ impl DeletionIndex {
         // runs exactly once per key: pass 2 reuses the hash computed during the
         // sweep rather than recomputing it for every bloom-hit candidate.
         let mut candidates: Vec<(u32, u64)> = Vec::with_capacity(BATCH_SWEEP_CHUNK.min(pks.len()));
+        let mut hashes: Vec<u64> = Vec::with_capacity(BATCH_SWEEP_CHUNK.min(pks.len()));
         for (chunk_index, chunk) in pks.chunks(BATCH_SWEEP_CHUNK).enumerate() {
             let chunk_base = chunk_index * BATCH_SWEEP_CHUNK;
             candidates.clear();
-            // Pass 1: bloom sweep — no tier walk in the loop body.
-            for (i, &pk) in (0_u32..).zip(chunk.iter()) {
-                let hash = hash_key_i64(pk);
-                if self.core.bloom.might_contain(hash) {
-                    candidates.push((i, hash));
+            // Pass 1: bloom sweep — no tier walk in the loop body. Each
+            // group's global-bloom blocks are prefetched before any is read.
+            hashes.clear();
+            hashes.extend(chunk.iter().map(|&pk| hash_key_i64(pk)));
+            for (g, group) in hashes.chunks(PREFETCH_GROUP).enumerate() {
+                for &hash in group {
+                    self.core.bloom.prefetch(hash);
+                }
+                let base = g * PREFETCH_GROUP;
+                for (j, &hash) in group.iter().enumerate() {
+                    if self.core.bloom.might_contain(hash) {
+                        #[expect(clippy::cast_possible_truncation, reason = "a chunk holds BATCH_SWEEP_CHUNK keys")]
+                        candidates.push(((base + j) as u32, hash));
+                    }
                 }
             }
-            // Pass 2: tier walk for the bloom survivors only.
-            for &(i, hash) in &candidates {
-                if let Some(tombstone) = self.core.tombstone_of(&chunk[i as usize], hash, None) {
+            // Pass 2: tier walk for the bloom survivors only, prefetched.
+            self.core
+                .tombstones_of_main_scan(chunk, &candidates, |i, tombstone| {
                     on_hit(chunk_base + i as usize, tombstone);
-                }
-            }
+                });
         }
     }
 
@@ -1732,19 +2349,16 @@ impl KeyDeletionIndex {
         self.core.delete_count > 0
     }
 
-    /// Approximate resident bytes for memory accounting. Base entries are
-    /// flat-table slots (`u128 -> (i64, i64)` payload plus `SwissTable` load
-    /// factor and control bytes); delta entries carry HAMT node/bitmap/Arc
-    /// overhead. Key bytes are not retained (hash-keyed identity), so the
-    /// estimate no longer depends on composite-key width. Shared structure
-    /// retained by older reader-pinned generations is intentionally not
-    /// charged to the latest snapshot again.
+    /// Approximate resident bytes for memory accounting: the frozen runs'
+    /// bucket arrays, plus an estimate for active entries, which carry HAMT
+    /// node/bitmap/Arc overhead. Key bytes are not retained (hash-keyed
+    /// identity), so the estimate doesn't depend on composite-key width.
+    /// Shared structure retained by older reader-pinned generations is
+    /// intentionally not charged to the latest snapshot again.
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        const APPROX_KEY_BASE_ENTRY_BYTES: usize = 40;
         const APPROX_KEY_DELTA_ENTRY_BYTES: usize = 88;
-        self.core
-            .approx_bytes(APPROX_KEY_BASE_ENTRY_BYTES, APPROX_KEY_DELTA_ENTRY_BYTES)
+        self.core.approx_bytes(APPROX_KEY_DELTA_ENTRY_BYTES)
     }
 
     /// Whether the index has no entries at all.
@@ -1869,6 +2483,7 @@ impl KeyDeletionIndex {
         }
         let mut keys = keys.into_iter();
         let mut chunk_base = 0_usize;
+        let mut hashed_candidates: Vec<(u32, u64)> = Vec::new();
         loop {
             hashes.clear();
             hashes.extend(
@@ -1881,23 +2496,33 @@ impl KeyDeletionIndex {
             }
             candidates.clear();
             // Pass 1: bloom sweep over the chunk's hashes — no tier walk in
-            // the loop body.
-            for (i, &key_hash) in (0_u32..).zip(hashes.iter()) {
-                if self.core.bloom.might_contain(bloom_half(key_hash)) {
-                    candidates.push(i);
+            // the loop body. Each group's global-bloom blocks are prefetched
+            // before any is read.
+            for (g, group) in hashes.chunks(PREFETCH_GROUP).enumerate() {
+                for &key_hash in group {
+                    self.core.bloom.prefetch(bloom_half(key_hash));
+                }
+                let base = g * PREFETCH_GROUP;
+                for (j, &key_hash) in group.iter().enumerate() {
+                    if self.core.bloom.might_contain(bloom_half(key_hash)) {
+                        #[expect(clippy::cast_possible_truncation, reason = "a chunk holds BATCH_SWEEP_CHUNK keys")]
+                        candidates.push((base + j) as u32);
+                    }
                 }
             }
             // Pass 2: tier walk for the bloom survivors only (probed by the
-            // retained hash identity; false positives resolve to "absent").
-            for &i in candidates.iter() {
-                if let Some(tombstone) = self.core.tombstone_of(
-                    &hashes[i as usize],
-                    bloom_half(hashes[i as usize]),
-                    None,
-                ) {
+            // retained hash identity; false positives resolve to "absent"),
+            // prefetched.
+            hashed_candidates.clear();
+            hashed_candidates.extend(
+                candidates
+                    .iter()
+                    .map(|&i| (i, bloom_half(hashes[i as usize]))),
+            );
+            self.core
+                .tombstones_of_main_scan(hashes, &hashed_candidates, |i, tombstone| {
                     on_hit(chunk_base + i as usize, tombstone);
-                }
-            }
+                });
             chunk_base += hashes.len();
         }
     }
@@ -2019,6 +2644,61 @@ impl KeyDeletionIndex {
 #[derive(Debug)]
 pub struct PrunedKeyDeletionPrefix {
     core: PrunedPrefix<u128, PrehashedBuildHasher>,
+}
+
+// ---- bench-only accessors (not in the repo): probe/extend by the stored u128
+// key hash, so the bench hashes composite keys once, outside the index, for every
+// candidate alike.
+impl KeyDeletionIndex {
+    pub fn extend_prehashed(&self, additions: impl IntoIterator<Item = (u128, i64)>) -> Self {
+        Self {
+            core: self.core.extend(
+                additions
+                    .into_iter()
+                    .map(|(h, s)| (h, s, SEQUENCE_ABSENT)),
+                |key_hash| bloom_half(*key_hash),
+            ),
+        }
+    }
+    #[inline]
+    pub fn get_prehashed(&self, key_hash: u128) -> Option<Tombstone> {
+        let bloom_hash = bloom_half(key_hash);
+        if !self.core.bloom.might_contain(bloom_hash) {
+            return None;
+        }
+        self.core.tombstone_of(&key_hash, bloom_hash, None)
+    }
+    pub fn deleted_key_range_prehashed(&self) -> Option<(u128, u128)> {
+        self.core.min_deleted_key.zip(self.core.max_deleted_key)
+    }
+    pub fn run_count(&self) -> usize { self.core.runs.len() }
+    /// Bench-only: the prefetching two-pass batch probe over keys already hashed
+    /// (the body of `get_batch_with_scratch` minus the hashing).
+    pub fn get_batch_prehashed(&self, keys: &[u128], mut on_hit: impl FnMut(usize, Tombstone)) {
+        if self.core.delete_count == 0 {
+            return;
+        }
+        let mut candidates: Vec<(u32, u64)> = Vec::with_capacity(BATCH_SWEEP_CHUNK.min(keys.len()));
+        for (ci, chunk) in keys.chunks(BATCH_SWEEP_CHUNK).enumerate() {
+            let base = ci * BATCH_SWEEP_CHUNK;
+            candidates.clear();
+            for (g, group) in chunk.chunks(PREFETCH_GROUP).enumerate() {
+                for &h in group {
+                    self.core.bloom.prefetch(bloom_half(h));
+                }
+                let gb = g * PREFETCH_GROUP;
+                for (j, &h) in group.iter().enumerate() {
+                    if self.core.bloom.might_contain(bloom_half(h)) {
+                        candidates.push(((gb + j) as u32, bloom_half(h)));
+                    }
+                }
+            }
+            self.core.tombstones_of_main_scan(chunk, &candidates, |i, t| on_hit(base + i as usize, t));
+        }
+    }
+}
+impl DeletionIndex {
+    pub fn run_count(&self) -> usize { self.core.runs.len() }
 }
 
 #[cfg(test)]
@@ -2602,8 +3282,287 @@ mod tests {
                         }
                     }
                 }
+
+                // The prefetching batched main-scan probe returns exactly what
+                // the per-key probe does, and agrees with the reference, for
+                // every key that passes the global bloom (as its callers filter).
+                let probes: Vec<i64> = (-2..=key_space + 2).collect();
+                let candidates: Vec<(u32, u64)> = (0_u32..)
+                    .zip(probes.iter())
+                    .map(|(i, &k)| (i, hash_key_i64(k)))
+                    .filter(|&(_, h)| idx.bloom.might_contain(h))
+                    .collect();
+                let mut batched: Vec<Option<Tombstone>> = vec![None; probes.len()];
+                idx.tombstones_of_main_scan(&probes, &candidates, |i, t| {
+                    batched[i as usize] = Some(t);
+                });
+                for (i, &probe) in probes.iter().enumerate() {
+                    assert_eq!(
+                        batched[i],
+                        idx.tombstone_of(&probe, hash_key_i64(probe), None),
+                        "trial {trial} key {probe}: batched vs per-key probe"
+                    );
+                    for apply in [false, true] {
+                        assert_eq!(
+                            oracle_visible(batched[i], apply, None),
+                            oracle_visible(naive_tombstone(naive.get(&probe)), apply, None),
+                            "trial {trial} key {probe} apply {apply}: batched vs reference"
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// Frozen runs against a naive reference when sequences jump past 2^32, so
+    /// some runs fit 32-bit sequence offsets (compact) and the runs spanning a
+    /// jump don't (wide), for both key types. Many keys per run, so probes walk
+    /// past full buckets; folds merge compact with wide runs; prunes rebuild
+    /// survivors. Checks every probe kind and that both layouts were built.
+    fn runs_match_reference_across_offset_layouts<K, S>(
+        seed: u64,
+        key_of: impl Fn(i64) -> K,
+        hash_of: impl Fn(&K) -> u64 + Copy,
+    ) where
+        K: RunKey + std::fmt::Debug,
+        S: BuildHasher + Default + Clone,
+    {
+        let mut s = seed;
+        let mut rng = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let key_space = 3000_i64;
+        let mut idx: LayeredRuns<K, S> = LayeredRuns::empty();
+        let mut naive: std::collections::BTreeMap<i64, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        let mut seq: i64 = 0;
+        let before = runs_built();
+        let mut multi_run_states = 0_usize;
+        for step in 0..300 {
+            if rng() % 20 == 0 {
+                seq += 1 << 33;
+            }
+            match rng() % 10 {
+                0 => {
+                    let cutoff = seq - i64::try_from(rng() % 400).unwrap_or(0);
+                    idx = idx.prune_deletes_at_or_below(cutoff, hash_of);
+                    for (d, i) in naive.values_mut() {
+                        if *d != SEQUENCE_ABSENT && *d <= cutoff {
+                            *d = SEQUENCE_ABSENT;
+                        }
+                        if *i != SEQUENCE_ABSENT && *i <= cutoff {
+                            *i = SEQUENCE_ABSENT;
+                        }
+                    }
+                    naive.retain(|_, (d, i)| *d != SEQUENCE_ABSENT || *i != SEQUENCE_ABSENT);
+                }
+                1..=6 => {
+                    let mut adds = Vec::new();
+                    for _ in 0..(20 + rng() % 120) {
+                        let id = (rng() as i64).rem_euclid(key_space);
+                        seq += 1;
+                        adds.push((key_of(id), seq, SEQUENCE_ABSENT));
+                        naive_merge(&mut naive, id, seq, SEQUENCE_ABSENT);
+                    }
+                    idx = idx.extend(adds.into_iter(), hash_of);
+                }
+                _ => {
+                    // Upsert conflicts, some with an older delete sequence.
+                    let mut adds = Vec::new();
+                    for _ in 0..(10 + rng() % 60) {
+                        let id = (rng() as i64).rem_euclid(key_space);
+                        let d = if seq > 5 && rng() % 4 == 0 {
+                            seq - (rng() as i64).rem_euclid(seq.min(300))
+                        } else {
+                            seq += 1;
+                            seq
+                        };
+                        seq += 1;
+                        adds.push((key_of(id), d, seq));
+                        naive_merge(&mut naive, id, d, seq);
+                    }
+                    idx = idx.extend(adds.into_iter(), hash_of);
+                }
+            }
+            multi_run_states += usize::from(idx.runs.len() >= 2);
+            let ids: Vec<i64> = (-5..key_space + 5).collect();
+            let keys: Vec<K> = ids.iter().map(|&id| key_of(id)).collect();
+            for cutoff in [None, Some(seq / 2), Some(seq - 50)] {
+                for (&id, key) in ids.iter().zip(&keys) {
+                    let want = naive_tombstone(naive.get(&id));
+                    let got = idx.tombstone_of(key, hash_of(key), cutoff);
+                    for apply in [false, true] {
+                        if apply && cutoff.is_some() {
+                            continue;
+                        }
+                        assert_eq!(
+                            oracle_visible(got, apply, cutoff),
+                            oracle_visible(want, apply, cutoff),
+                            "seed {seed:#x} step {step} id {id} cutoff {cutoff:?} apply {apply}"
+                        );
+                    }
+                    if cutoff.is_none() {
+                        assert_eq!(got, want, "seed {seed:#x} step {step} id {id}: tombstone");
+                    }
+                }
+            }
+            let candidates: Vec<(u32, u64)> = (0_u32..)
+                .zip(keys.iter())
+                .map(|(i, k)| (i, hash_of(k)))
+                .filter(|&(_, h)| idx.bloom.might_contain(h))
+                .collect();
+            let mut batched: Vec<Option<Tombstone>> = vec![None; keys.len()];
+            idx.tombstones_of_main_scan(&keys, &candidates, |i, t| batched[i as usize] = Some(t));
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(
+                    batched[i],
+                    naive_tombstone(naive.get(&id)),
+                    "seed {seed:#x} step {step} id {id}: batched probe"
+                );
+            }
+            let listed: std::collections::BTreeMap<(i64, i64), usize> = idx
+                .iter_entries()
+                .map(|(_, e)| (e.delete_seq, e.insert_seq))
+                .fold(std::collections::BTreeMap::new(), |mut m, v| {
+                    *m.entry(v).or_insert(0) += 1;
+                    m
+                });
+            let want_listed = naive.values().fold(std::collections::BTreeMap::new(), |mut m, v| {
+                *m.entry(*v).or_insert(0) += 1;
+                m
+            });
+            assert_eq!(listed, want_listed, "seed {seed:#x} step {step}: iter_entries");
+        }
+        let after = runs_built();
+        let built = [after[0] - before[0], after[1] - before[1]];
+        eprintln!("seed {seed:#x}: runs built [compact, wide] = {built:?}, multi-run states {multi_run_states}");
+        assert!(
+            built[0] >= 10 && built[1] >= 10 && multi_run_states >= 50,
+            "seed {seed:#x}: both run layouts and several runs must be exercised: built {built:?}, multi-run states {multi_run_states}"
+        );
+    }
+
+    #[test]
+    fn i64_runs_match_reference_across_offset_layouts() {
+        for seed in [0x5EED_0001_u64, 0x5EED_0002, 0x5EED_0003] {
+            runs_match_reference_across_offset_layouts::<i64, DeletionIndexHasher>(
+                seed,
+                |id| id,
+                |k| hash_key_i64(*k),
+            );
+        }
+    }
+
+    #[test]
+    fn key16_runs_match_reference_across_offset_layouts() {
+        for seed in [0x5EED_0001_u64, 0x5EED_0002, 0x5EED_0003] {
+            runs_match_reference_across_offset_layouts::<u128, PrehashedBuildHasher>(
+                seed,
+                |id| hash_key_128(&byte_key(id.cast_unsigned())),
+                |k| bloom_half(*k),
+            );
+        }
+    }
+
+    /// The prefetching batched main-scan probe against the per-key probe and a
+    /// naive reference, on indexes with several frozen runs (the test freeze
+    /// threshold is 64 keys), insert-only entries left by prunes, upsert
+    /// conflicts carrying an older delete sequence, and batches spanning several
+    /// prefetch groups.
+    #[test]
+    fn batched_main_scan_probe_matches_per_key_probe_across_frozen_runs() {
+        let mut s: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut rng = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let key_space = 3000_i64;
+        let mut idx: LayeredRuns<i64, DeletionIndexHasher> = LayeredRuns::empty();
+        let mut naive: std::collections::BTreeMap<i64, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        let mut seq: i64 = 0;
+        let (mut multi_run_states, mut insert_only_run_states) = (0_usize, 0_usize);
+        for step in 0..300 {
+            match rng() % 10 {
+                0 => {
+                    let cutoff = i64::try_from(rng() % (u64::try_from(seq).unwrap_or(0) + 1))
+                        .unwrap_or(0);
+                    idx = idx.prune_deletes_at_or_below(cutoff, |pk| hash_key_i64(*pk));
+                    for (d, i) in naive.values_mut() {
+                        if *d != SEQUENCE_ABSENT && *d <= cutoff {
+                            *d = SEQUENCE_ABSENT;
+                        }
+                        if *i != SEQUENCE_ABSENT && *i <= cutoff {
+                            *i = SEQUENCE_ABSENT;
+                        }
+                    }
+                    naive.retain(|_, (d, i)| *d != SEQUENCE_ABSENT || *i != SEQUENCE_ABSENT);
+                }
+                1..=6 => {
+                    let mut adds = Vec::new();
+                    for _ in 0..(20 + rng() % 120) {
+                        let key = (rng() as i64).rem_euclid(key_space);
+                        seq += 1;
+                        adds.push((key, seq, SEQUENCE_ABSENT));
+                        naive_merge(&mut naive, key, seq, SEQUENCE_ABSENT);
+                    }
+                    idx = idx.extend(adds.into_iter(), |pk| hash_key_i64(*pk));
+                }
+                _ => {
+                    let mut adds = Vec::new();
+                    for _ in 0..(10 + rng() % 60) {
+                        let key = (rng() as i64).rem_euclid(key_space);
+                        let d = if seq > 5 && rng() % 4 == 0 {
+                            1 + (rng() as i64).rem_euclid(seq)
+                        } else {
+                            seq += 1;
+                            seq
+                        };
+                        seq += 1;
+                        adds.push((key, d, seq));
+                        naive_merge(&mut naive, key, d, seq);
+                    }
+                    idx = idx.extend(adds.into_iter(), |pk| hash_key_i64(*pk));
+                }
+            }
+            let probes: Vec<i64> = (-5..key_space + 5).collect();
+            let candidates: Vec<(u32, u64)> = (0_u32..)
+                .zip(probes.iter())
+                .map(|(i, &k)| (i, hash_key_i64(k)))
+                .filter(|&(_, h)| idx.bloom.might_contain(h))
+                .collect();
+            let mut batched: Vec<Option<Tombstone>> = vec![None; probes.len()];
+            idx.tombstones_of_main_scan(&probes, &candidates, |i, t| {
+                batched[i as usize] = Some(t);
+            });
+            for (i, &probe) in probes.iter().enumerate() {
+                assert_eq!(
+                    batched[i],
+                    idx.tombstone_of(&probe, hash_key_i64(probe), None),
+                    "step {step} key {probe}: batched vs per-key probe"
+                );
+                for apply in [false, true] {
+                    assert_eq!(
+                        oracle_visible(batched[i], apply, None),
+                        oracle_visible(naive_tombstone(naive.get(&probe)), apply, None),
+                        "step {step} key {probe} apply {apply}: batched vs reference"
+                    );
+                }
+            }
+            if idx.runs.len() >= 2 {
+                multi_run_states += 1;
+            }
+            if idx.runs.iter().any(|run| run.has_insert_only_entries) {
+                insert_only_run_states += 1;
+            }
+        }
+        assert!(multi_run_states > 150, "only {multi_run_states} multi-run states");
+        assert!(insert_only_run_states > 20, "only {insert_only_run_states} states with an insert-only run");
     }
 
     /// A main-scan probe must read a run holding an insert-only entry even when that

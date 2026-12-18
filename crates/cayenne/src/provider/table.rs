@@ -49249,6 +49249,75 @@ impl CayenneTableProvider {
         Ok(Some(epoch))
     }
 
+    /// Start background tombstone maintenance on shard `shard_id` when its tier
+    /// needs it and no maintenance task runs there yet.
+    ///
+    /// An append pushes its segment's off-lock-built key set as one run, so the
+    /// publish lock is held for O(1) tombstone work. This task plans each step
+    /// (fold two runs, or extend the shared Bloom over newer runs) on the rayon
+    /// pool and installs it under the shard's publish lock by comparing `Arc`
+    /// pointers only, so the lock-held part is O(runs), never O(keys)
+    /// ([`crate::provider::mem_tier::MemTier::with_tombstone_maintenance`]). A
+    /// fold whose inputs a checkpoint rebuilt is dropped; runs appended
+    /// meanwhile are kept and stay uncovered by the Bloom until the next step.
+    /// A step changes no key and no sequence, so it needs no scan-input
+    /// notification. The task holds only this shard's lock and awaits nothing
+    /// while holding it, so it cannot deadlock the checkpoint, which takes
+    /// every shard lock in order.
+    fn schedule_mem_tier_tombstone_maintenance(&self, shard_id: usize) {
+        if !self
+            .mem_tier
+            .shard(shard_id)
+            .load()
+            .needs_tombstone_maintenance()
+            || !self.mem_tier.try_start_maintenance(shard_id)
+        {
+            return;
+        }
+        let mem_tier = Arc::clone(&self.mem_tier);
+        let locks = Arc::clone(&self.mem_tier_publish_locks);
+        tokio::spawn(async move {
+            loop {
+                loop {
+                    let tier = mem_tier.shard(shard_id).load_full();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    rayon::spawn(move || {
+                        let _ = tx.send(tier.plan_tombstone_maintenance());
+                    });
+                    let Ok(Some(step)) = rx.await else {
+                        break;
+                    };
+                    let replaced = {
+                        let _publish = locks[shard_id].lock().await;
+                        let cur = mem_tier.shard(shard_id).load_full();
+                        match cur.with_tombstone_maintenance(&step) {
+                            Some(next) => {
+                                mem_tier.shard(shard_id).store(Arc::new(next));
+                                Some(cur)
+                            }
+                            None => None,
+                        }
+                    };
+                    // Free the folded inputs and the replaced tier off the runtime.
+                    rayon::spawn(move || drop((step, replaced)));
+                }
+                // An append that found this task running skipped scheduling; pick
+                // up whatever it left before giving the slot back for good.
+                mem_tier.finish_maintenance(shard_id);
+                // Outside the lock a checkpoint may replace this tier meanwhile,
+                // leaving this load its last owner; free it off the runtime too.
+                let tier = mem_tier.shard(shard_id).load_full();
+                let more = tier.needs_tombstone_maintenance();
+                rayon::spawn(move || drop(tier));
+                if !more || !mem_tier.try_start_maintenance(shard_id) {
+                    break;
+                }
+            }
+            // A table dropped meanwhile leaves this task the tiers' last owner.
+            rayon::spawn(move || drop(mem_tier));
+        });
+    }
+
     /// Build the in-RAM deleted-key SET for a mem-tier append from the upsert's
     /// computed on-conflict deletions — the BATCH-INTRINSIC, sequence-independent
     /// work, run OFF the `mem_tier_publish_lock`. In memory mode the prior copy of
@@ -49264,9 +49333,9 @@ impl CayenneTableProvider {
     /// `delete_sequence` is late-bound under the lock via
     /// [`crate::provider::mem_tier::SegmentTombstones::stamp`] — every key in one
     /// apply shares that one sequence, so only the scalar (not the keys) needs the
-    /// lock. This moves the expensive O(batch) key materialization + HAMT build
-    /// off the lock; the under-lock work is the O(1) stamp plus the aggregate fold
-    /// that must read live tier state anyway.
+    /// lock. This moves the O(batch) key materialization and the key set's
+    /// Bloom and key range off the lock; the under-lock work is the O(1) stamp
+    /// plus pushing the set as a run of the live tier's aggregate.
     fn prepare_segment_tombstones(
         &self,
         deletions: &OnConflictDeletions,
@@ -49563,6 +49632,7 @@ impl CayenneTableProvider {
             // throughput bottleneck (an eager lock-held O(tier) re-filter
             // measured ~72% of `cdc_path_inmemory`).
             self.mem_tier.shard(shard_id).store(Arc::new(next));
+            self.schedule_mem_tier_tombstone_maintenance(shard_id);
             // §5 Phase 6: record this shard's kept keys into the cached sharded
             // existence index for THIS shard, still UNDER `locks[shard_id]`, so the
             // bloom INSERT is atomic with the segment swap above (a later HIT-path
@@ -51188,9 +51258,14 @@ impl CayenneTableProvider {
         prepared: Option<crate::provider::mem_tier::PreparedRetain>,
     ) -> u64 {
         let cur = self.mem_tier.shard(shard_id).load_full();
-        let survivors = cur.retain_after_prepared(flushed_segment_count, prepared);
+        let survivors = cur.retain_after_prepared(flushed_segment_count, prepared.as_ref());
         let released = cur.bytes.saturating_sub(survivors.bytes);
         self.mem_tier.shard(shard_id).store(Arc::new(survivors));
+        // The replaced tier, and the older tier the preparation captured, may
+        // each be the last owner of folded tombstone runs; free them off the
+        // runtime, not here with every publish lock held.
+        rayon::spawn(move || drop((cur, prepared)));
+        self.schedule_mem_tier_tombstone_maintenance(shard_id);
         // A cached `ScanView` holds the pre-clear visible segments only until a fresh
         // capture re-keys past this tier swap (the checkpoint's structural-epoch bump),
         // so the just-flushed prefix's RAM is released once the last scan borrowing the

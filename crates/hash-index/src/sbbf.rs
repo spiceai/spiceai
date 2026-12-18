@@ -192,6 +192,14 @@ impl SplitBlockBloomFilter {
         new
     }
 
+    /// Hints the CPU to start loading the block `hash` maps to, so a later
+    /// [`Self::might_contain`] or [`Self::insert`] for it finds the block in
+    /// cache. See [`crate::prefetch_read`].
+    #[inline]
+    pub fn prefetch(&self, hash: u64) {
+        crate::prefetch_read(&self.blocks[self.block_index(hash)]);
+    }
+
     /// Checks whether a hash might be in the filter.
     ///
     /// Returns `false` if the item is definitely not present; `true` if it

@@ -66,6 +66,31 @@ pub use index::{
 };
 pub use sbbf::SplitBlockBloomFilter;
 
+/// Hints the CPU to start loading the cache line holding `value` into L1.
+///
+/// A batched lookup issues this for every key of a group before reading any
+/// of them, so the group's cache misses overlap instead of running one after
+/// another. It only hints: it never faults, changes no memory, and is a no-op
+/// on targets without a prefetch instruction.
+#[inline(always)]
+pub fn prefetch_read<T>(value: &T) {
+    let pointer: *const T = value;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm` is a hint. It reads nothing architecturally, cannot fault,
+    // and `pointer` comes from a live reference.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) pointer, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a hint that cannot fault; `pointer` comes from
+    // a live reference.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = pointer;
+}
+
 use snafu::prelude::*;
 
 /// Errors that can occur during hash index operations.

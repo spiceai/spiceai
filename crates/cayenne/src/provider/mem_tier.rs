@@ -24,10 +24,10 @@ limitations under the License.
 //! an O(1) `Arc` swap and reads union the tier under the listing fence with
 //! zero copy.
 //!
-//! The tombstone maps are structurally-shared persistent maps ([`im::HashMap`],
-//! HAMT) so an append shares structure with the prior tier instead of deep-copying
-//! the accumulated corpus — the per-append cost is O(incoming · log tier), not
-//! O(tier). Combined with the bounded fence section in `append_to_mem_tier`, the
+//! The tombstone maps are lists of immutable runs shared by `Arc`
+//! ([`TombstoneRuns`]), so an append adds the segment's off-lock-built key set
+//! as a run instead of copying the accumulated corpus, and background
+//! maintenance folds runs off the publish lock. Combined with the bounded fence section in `append_to_mem_tier`, the
 //! whole append is therefore cheap regardless of tier size (the per-append clone
 //! was the dominant write-phase cost before this change).
 //!
@@ -39,6 +39,8 @@ limitations under the License.
 //! advances ONLY after the covering checkpoint's Vortex+metastore writes are
 //! durable.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -47,36 +49,257 @@ use arrow::record_batch::RecordBatch;
 use arrow_schema::Schema;
 use async_trait::async_trait;
 use datafusion_common::Statistics;
-use hash_index::XxHash3BuildHasher;
-use im::HashMap as PersistentHashMap;
+use hash_index::{SplitBlockBloomFilter, XxHash3BuildHasher};
 
-/// One immutable run of a [`TombstoneRuns`]: key -> max delete sequence.
-type TombstoneRun<K> = std::collections::HashMap<K, i64, XxHash3BuildHasher>;
+/// A segment's deleted keys, built off the publish lock.
+type KeySet<K> = HashSet<K, XxHash3BuildHasher>;
+/// A merged run: key -> max delete sequence.
+type KeyMap<K> = HashMap<K, i64, XxHash3BuildHasher>;
 
-/// Runs merged inline on append stay at or below this many keys; larger runs
-/// are left as they are until a checkpoint rebuilds the tier.
-const INLINE_MERGE_MAX_KEYS: usize = 2_000_000;
+/// A run keeps no Bloom below this many keys: probing a small map is as cheap.
+const MIN_RUN_BLOOM_KEYS: usize = 64;
 
-/// A tombstone map held as immutable runs, so a new tier version shares every
-/// run of the previous one by `Arc` and an append never copies shared state.
+/// Background maintenance folds the two smallest adjacent runs while a map
+/// holds more runs than this.
+const MAX_RUNS: usize = 12;
+
+/// Background maintenance folds the newest two runs while the older one is at
+/// most this many times the newer (size-tiered), so the run count stays
+/// logarithmic in the number of keys.
+const SIZE_RATIO: usize = 2;
+
+fn bloom_capacity(keys: usize) -> usize {
+    keys.saturating_mul(2).max(MIN_RUN_BLOOM_KEYS)
+}
+
+fn bloom_hash<Q: Hash + ?Sized>(key: &Q) -> u64 {
+    XxHash3BuildHasher.hash_one(key)
+}
+
+/// Key types a tombstone map can track a closed key range for. Only `Int64Pk`
+/// keys are ordered in a way the scan's disjoint gate uses.
+pub(crate) trait TombstoneKey: Hash + Eq + Clone + Send + Sync + 'static {
+    fn as_i64(&self) -> Option<i64>;
+}
+
+impl TombstoneKey for i64 {
+    fn as_i64(&self) -> Option<i64> {
+        Some(*self)
+    }
+}
+
+impl TombstoneKey for Box<[u8]> {
+    fn as_i64(&self) -> Option<i64> {
+        None
+    }
+}
+
+fn widen(range: Option<(i64, i64)>, other: Option<(i64, i64)>) -> Option<(i64, i64)> {
+    match (range, other) {
+        (Some((lo, hi)), Some((a, b))) => Some((lo.min(a), hi.max(b))),
+        (range, None) => range,
+        (None, other) => other,
+    }
+}
+
+/// One segment's deleted-key set with its Bloom and key range, built off the
+/// publish lock and shared by `Arc` between the segment and every tombstone
+/// map that holds it as a run.
+#[derive(Debug)]
+pub(crate) struct SegmentKeys<K> {
+    keys: KeySet<K>,
+    bloom: Option<SplitBlockBloomFilter>,
+    range: Option<(i64, i64)>,
+}
+
+impl<K: TombstoneKey> SegmentKeys<K> {
+    fn build(keys: impl IntoIterator<Item = K>) -> Self {
+        let mut set = KeySet::with_hasher(XxHash3BuildHasher);
+        set.extend(keys);
+        let keys = set;
+        let bloom = (keys.len() >= MIN_RUN_BLOOM_KEYS).then(|| {
+            let bloom = SplitBlockBloomFilter::new(bloom_capacity(keys.len()));
+            for key in &keys {
+                bloom.insert(bloom_hash(key));
+            }
+            bloom
+        });
+        let range = keys
+            .iter()
+            .filter_map(TombstoneKey::as_i64)
+            .fold(None, |range, k| widen(range, Some((k, k))));
+        Self { keys, bloom, range }
+    }
+}
+
+#[derive(Debug)]
+enum RunEntries<K> {
+    /// A segment's keys, all deleted at one sequence.
+    Uniform {
+        keys: Arc<SegmentKeys<K>>,
+        sequence: i64,
+    },
+    /// Per-key max sequences: a fold of runs, or a map built key by key.
+    PerKey {
+        map: KeyMap<K>,
+        bloom: Option<SplitBlockBloomFilter>,
+    },
+}
+
+/// One immutable run of a [`TombstoneRuns`].
+#[derive(Debug)]
+pub(crate) struct TombstoneRun<K> {
+    entries: RunEntries<K>,
+    /// At or below every sequence in the run.
+    min_sequence: i64,
+    range: Option<(i64, i64)>,
+}
+
+impl<K: TombstoneKey> TombstoneRun<K> {
+    fn len(&self) -> usize {
+        match &self.entries {
+            RunEntries::Uniform { keys, .. } => keys.keys.len(),
+            RunEntries::PerKey { map, .. } => map.len(),
+        }
+    }
+
+    fn get<Q>(&self, key: &Q, hash: u64) -> Option<&i64>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        match &self.entries {
+            RunEntries::Uniform { keys, sequence } => {
+                if keys.bloom.as_ref().is_some_and(|b| !b.might_contain(hash)) {
+                    return None;
+                }
+                keys.keys.contains(key).then_some(sequence)
+            }
+            RunEntries::PerKey { map, bloom } => {
+                if bloom.as_ref().is_some_and(|b| !b.might_contain(hash)) {
+                    return None;
+                }
+                map.get(key)
+            }
+        }
+    }
+
+    fn entries(&self) -> Box<dyn Iterator<Item = (&K, i64)> + '_> {
+        match &self.entries {
+            RunEntries::Uniform { keys, sequence } => {
+                let sequence = *sequence;
+                Box::new(keys.keys.iter().map(move |key| (key, sequence)))
+            }
+            RunEntries::PerKey { map, .. } => {
+                Box::new(map.iter().map(|(key, &sequence)| (key, sequence)))
+            }
+        }
+    }
+
+    fn keys(&self) -> Box<dyn Iterator<Item = &K> + '_> {
+        match &self.entries {
+            RunEntries::Uniform { keys, .. } => Box::new(keys.keys.iter()),
+            RunEntries::PerKey { map, .. } => Box::new(map.keys()),
+        }
+    }
+
+    /// Fold `runs` into one per-key-max run with its own Bloom.
+    fn fold(runs: &[Arc<TombstoneRun<K>>]) -> Self {
+        let total = runs.iter().map(|run| run.len()).sum();
+        let mut map = KeyMap::with_capacity_and_hasher(total, XxHash3BuildHasher);
+        let mut min_sequence = i64::MAX;
+        let mut range = None;
+        for run in runs {
+            min_sequence = min_sequence.min(run.min_sequence);
+            range = widen(range, run.range);
+            for (key, sequence) in run.entries() {
+                let entry = map.entry(key.clone()).or_insert(sequence);
+                if sequence > *entry {
+                    *entry = sequence;
+                }
+            }
+        }
+        let bloom = (map.len() >= MIN_RUN_BLOOM_KEYS).then(|| {
+            let bloom = SplitBlockBloomFilter::new(bloom_capacity(map.len()));
+            for key in map.keys() {
+                bloom.insert(bloom_hash(key));
+            }
+            bloom
+        });
+        Self {
+            entries: RunEntries::PerKey { map, bloom },
+            min_sequence,
+            range,
+        }
+    }
+}
+
+/// A tombstone map held as immutable runs shared by `Arc`, so a new tier
+/// version or scan view shares every run of the previous one and an append
+/// never copies shared state.
 ///
 /// A key's delete sequence is the maximum over every run that holds it, so
-/// lookups do not depend on run order. An append pushes the segment's keys as
-/// a new run and then folds the newest runs together while the older one is at
-/// most twice the newer (size-tiered), keeping the run count logarithmic; the
-/// fold copies only those small runs. Runs are never empty.
+/// lookups do not depend on run order. An append pushes the segment's
+/// off-lock-built key set as a new run: O(1), no keys hashed or copied, no
+/// runs folded. One Bloom covers a prefix of the runs (`bloom_runs`); a lookup
+/// that misses it skips that prefix and probes only the newer runs, each
+/// through its own Bloom. Background maintenance, planned off the publish lock,
+/// folds runs ([`TombstoneRuns::plan_fold`]) and extends the shared Bloom over
+/// newer runs ([`TombstoneRuns::plan_bloom`]); an install under the lock only
+/// compares `Arc` pointers, so it is O(runs) whatever the key count, and it
+/// never loses a run appended or removed meanwhile. The key range and the
+/// sequence floor are kept on every change, so reading them is O(1).
 #[derive(Debug, Clone)]
 pub(crate) struct TombstoneRuns<K> {
     runs: Vec<Arc<TombstoneRun<K>>>,
+    /// Holds the key of every entry of `runs[..bloom_runs]`; `None` exactly
+    /// when `bloom_runs` is 0.
+    bloom: Option<Arc<SplitBlockBloomFilter>>,
+    bloom_runs: usize,
+    /// At or below every sequence in every run.
+    min_sequence: Option<i64>,
+    range: Option<(i64, i64)>,
 }
 
 impl<K> Default for TombstoneRuns<K> {
     fn default() -> Self {
-        Self { runs: Vec::new() }
+        Self {
+            runs: Vec::new(),
+            bloom: None,
+            bloom_runs: 0,
+            min_sequence: None,
+            range: None,
+        }
     }
 }
 
-impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
+/// A fold of two adjacent runs, built off the publish lock by
+/// [`TombstoneRuns::plan_fold`].
+pub(crate) struct PreparedFold<K> {
+    inputs: [Arc<TombstoneRun<K>>; 2],
+    folded: Arc<TombstoneRun<K>>,
+}
+
+/// A shared Bloom over every key of `covered` (the map's runs when it was
+/// planned, in order), built off the publish lock by
+/// [`TombstoneRuns::plan_bloom`].
+pub(crate) struct PreparedBloom<K> {
+    covered: Vec<Arc<TombstoneRun<K>>>,
+    bloom: Arc<SplitBlockBloomFilter>,
+}
+
+/// Newer runs the shared Bloom may leave uncovered before maintenance extends
+/// it; each costs a lookup one more per-run Bloom probe.
+const MAX_UNCOVERED_RUNS: usize = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs [`TombstoneRuns::get`] skipped through the shared Bloom on this
+    /// thread, so tests can assert the skip itself and not only its answers.
+    static SHARED_PREFIX_SKIPPED_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<K: TombstoneKey> TombstoneRuns<K> {
     pub(crate) fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }
@@ -85,11 +308,19 @@ impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&i64>
     where
         K: std::borrow::Borrow<Q>,
-        Q: std::hash::Hash + Eq + ?Sized,
+        Q: Hash + Eq + ?Sized,
     {
+        let hash = bloom_hash(key);
+        let skip = if self.bloom.as_ref().is_some_and(|b| !b.might_contain(hash)) {
+            self.bloom_runs
+        } else {
+            0
+        };
+        #[cfg(test)]
+        SHARED_PREFIX_SKIPPED_RUNS.with(|skipped| skipped.set(skipped.get() + skip));
         let mut best: Option<&i64> = None;
-        for run in &self.runs {
-            if let Some(sequence) = run.get(key)
+        for run in &self.runs[skip..] {
+            if let Some(sequence) = run.get(key, hash)
                 && best.is_none_or(|current| sequence > current)
             {
                 best = Some(sequence);
@@ -102,12 +333,13 @@ impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: std::borrow::Borrow<Q>,
-        Q: std::hash::Hash + Eq + ?Sized,
+        Q: Hash + Eq + ?Sized,
     {
-        self.runs.iter().any(|run| run.contains_key(key))
+        self.get(key).is_some()
     }
 
     /// Every key of every run; a key held by several runs repeats.
+    #[cfg(test)]
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> + '_ {
         self.runs.iter().flat_map(|run| run.keys())
     }
@@ -115,31 +347,31 @@ impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
     /// Every entry of every run; a key held by several runs repeats, each with
     /// its run's sequence. For consumers that fold with a per-key maximum.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&K, i64)> + '_ {
-        self.runs
-            .iter()
-            .flat_map(|run| run.iter().map(|(key, &sequence)| (key, sequence)))
+        self.runs.iter().flat_map(|run| run.entries())
     }
 
-    /// Every entry's sequence, including entries a newer run raised. A minimum
-    /// over these is at or below the minimum over the per-key maxima.
-    pub(crate) fn all_sequences(&self) -> impl Iterator<Item = i64> + '_ {
-        self.runs.iter().flat_map(|run| run.values().copied())
+    /// At or below the smallest per-key delete sequence, or `None` when empty.
+    pub(crate) fn min_sequence(&self) -> Option<i64> {
+        self.min_sequence
+    }
+
+    /// Closed range over every `Int64Pk` key, or `None` when there is none.
+    pub(crate) fn key_range(&self) -> Option<(i64, i64)> {
+        self.range
     }
 
     /// Each key once with its delete sequence. Builds a fused copy when the
     /// map has more than one run.
     pub(crate) fn fused(&self) -> Vec<(&K, i64)> {
         if let [run] = self.runs.as_slice() {
-            return run.iter().map(|(key, &sequence)| (key, sequence)).collect();
+            return run.entries().collect();
         }
-        let mut fused: std::collections::HashMap<&K, i64, XxHash3BuildHasher> =
-            std::collections::HashMap::with_hasher(XxHash3BuildHasher);
-        for run in &self.runs {
-            for (key, &sequence) in run.iter() {
-                let entry = fused.entry(key).or_insert(sequence);
-                if sequence > *entry {
-                    *entry = sequence;
-                }
+        let mut fused: HashMap<&K, i64, XxHash3BuildHasher> =
+            HashMap::with_hasher(XxHash3BuildHasher);
+        for (key, sequence) in self.entries() {
+            let entry = fused.entry(key).or_insert(sequence);
+            if sequence > *entry {
+                *entry = sequence;
             }
         }
         fused.into_iter().collect()
@@ -155,56 +387,183 @@ impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
         }
     }
 
+    fn note_run(&mut self, min_sequence: i64, range: Option<(i64, i64)>) {
+        self.min_sequence = Some(
+            self.min_sequence
+                .map_or(min_sequence, |m| m.min(min_sequence)),
+        );
+        self.range = widen(self.range, range);
+    }
+
+    /// Shrink the shared Bloom's coverage to the first `runs` runs.
+    fn cover_at_most(&mut self, runs: usize) {
+        self.bloom_runs = self.bloom_runs.min(runs);
+        if self.bloom_runs == 0 {
+            self.bloom = None;
+        }
+    }
+
     /// Raise `key` to at least `sequence`. Writes the newest run in place when
-    /// this map owns it alone, as a map being built does; otherwise pushes a
-    /// one-key run through the size-tiered fold, so the run count stays
-    /// logarithmic even when every insert lands on a shared map.
+    /// this map owns it alone and it is a per-key run, as a map being built
+    /// does; otherwise pushes a one-key run.
     pub(crate) fn insert_max(&mut self, key: K, sequence: i64) {
-        if let Some(run) = self.runs.last_mut().and_then(Arc::get_mut) {
-            let entry = run.entry(key).or_insert(sequence);
+        let range = key.as_i64().map(|k| (k, k));
+        self.note_run(sequence, range);
+        let newest = self.runs.len().saturating_sub(1);
+        if let Some(run) = self.runs.last_mut().and_then(Arc::get_mut)
+            && let RunEntries::PerKey { map, bloom } = &mut run.entries
+        {
+            // The run gains a key no Bloom holds yet.
+            *bloom = None;
+            let entry = map.entry(key).or_insert(sequence);
             if sequence > *entry {
                 *entry = sequence;
             }
+            run.min_sequence = run.min_sequence.min(sequence);
+            run.range = widen(run.range, range);
+            self.cover_at_most(newest);
             return;
         }
-        let mut run = TombstoneRun::with_hasher(XxHash3BuildHasher);
-        run.insert(key, sequence);
-        self.push_run(run);
+        let mut map = KeyMap::with_hasher(XxHash3BuildHasher);
+        map.insert(key, sequence);
+        self.runs.push(Arc::new(TombstoneRun {
+            entries: RunEntries::PerKey { map, bloom: None },
+            min_sequence: sequence,
+            range,
+        }));
     }
 
-    fn push_run(&mut self, run: TombstoneRun<K>) {
-        if run.is_empty() {
+    /// Push a segment's key set as one run at `sequence`. O(1): the keys,
+    /// their Bloom and range were built off the publish lock and are shared.
+    fn push_segment(&mut self, keys: &Arc<SegmentKeys<K>>, sequence: i64) {
+        if keys.keys.is_empty() {
             return;
         }
-        let mut newest = run;
-        while let Some(previous) = self.runs.last() {
-            if previous.len() > newest.len().saturating_mul(2)
-                || previous.len().saturating_add(newest.len()) > INLINE_MERGE_MAX_KEYS
-            {
-                break;
-            }
-            let Some(previous) = self.runs.pop() else {
-                break;
-            };
-            newest = Self::merge_runs(previous, newest);
-        }
-        self.runs.push(Arc::new(newest));
+        self.note_run(sequence, keys.range);
+        self.runs.push(Arc::new(TombstoneRun {
+            entries: RunEntries::Uniform {
+                keys: Arc::clone(keys),
+                sequence,
+            },
+            min_sequence: sequence,
+            range: keys.range,
+        }));
     }
 
-    fn merge_runs(previous: Arc<TombstoneRun<K>>, newest: TombstoneRun<K>) -> TombstoneRun<K> {
-        let mut merged = Arc::try_unwrap(previous).unwrap_or_else(|shared| (*shared).clone());
-        merged.reserve(newest.len());
-        for (key, sequence) in newest {
-            let entry = merged.entry(key).or_insert(sequence);
-            if sequence > *entry {
-                *entry = sequence;
-            }
-        }
-        merged
-    }
-
+    /// Append `other`'s runs after this map's, sharing them. This map's
+    /// shared Bloom still covers its own prefix; `other`'s runs are probed
+    /// through their own Blooms.
     fn append_runs(&mut self, other: &Self) {
+        if other.runs.is_empty() {
+            return;
+        }
+        if self.runs.is_empty() {
+            self.bloom.clone_from(&other.bloom);
+            self.bloom_runs = other.bloom_runs;
+        }
         self.runs.extend(other.runs.iter().cloned());
+        if let Some(min_sequence) = other.min_sequence {
+            self.note_run(min_sequence, other.range);
+        }
+    }
+
+    /// The adjacent pair background maintenance should fold next, if any.
+    fn pick_fold(&self) -> Option<usize> {
+        let n = self.runs.len();
+        if n >= 2 && self.runs[n - 2].len() <= self.runs[n - 1].len().saturating_mul(SIZE_RATIO) {
+            return Some(n - 2);
+        }
+        if n > MAX_RUNS {
+            return (0..n - 1).min_by_key(|&i| self.runs[i].len() + self.runs[i + 1].len());
+        }
+        None
+    }
+
+    fn bloom_is_behind(&self) -> bool {
+        self.runs.len() - self.bloom_runs > MAX_UNCOVERED_RUNS
+    }
+
+    pub(crate) fn needs_maintenance(&self) -> bool {
+        self.pick_fold().is_some() || self.bloom_is_behind()
+    }
+
+    /// Fold the pair [`Self::pick_fold`] chooses. Runs off the publish lock.
+    fn plan_fold(&self) -> Option<PreparedFold<K>> {
+        let at = self.pick_fold()?;
+        let inputs = [Arc::clone(&self.runs[at]), Arc::clone(&self.runs[at + 1])];
+        let folded = Arc::new(TombstoneRun::fold(&inputs));
+        Some(PreparedFold { inputs, folded })
+    }
+
+    /// This map with `fold` installed, or `None` when its inputs are no longer
+    /// adjacent runs of this map (a checkpoint rebuilt the runs meanwhile).
+    /// Runs appended after the fold was planned are kept. O(runs).
+    fn with_fold(&self, fold: &PreparedFold<K>) -> Option<Self> {
+        let at = self.runs.windows(2).position(|pair| {
+            Arc::ptr_eq(&pair[0], &fold.inputs[0]) && Arc::ptr_eq(&pair[1], &fold.inputs[1])
+        })?;
+        let mut runs = Vec::with_capacity(self.runs.len() - 1);
+        runs.extend(self.runs[..at].iter().cloned());
+        runs.push(Arc::clone(&fold.folded));
+        runs.extend(self.runs[at + 2..].iter().cloned());
+        let mut next = Self {
+            runs,
+            ..self.clone()
+        };
+        // The folded run sits at `at`. It is covered only when both inputs
+        // were; otherwise coverage ends before it.
+        if self.bloom_runs >= at + 2 {
+            next.bloom_runs = self.bloom_runs - 1;
+        } else {
+            next.cover_at_most(at);
+        }
+        Some(next)
+    }
+
+    /// A shared Bloom over every run. Extends a copy of the current Bloom
+    /// with the uncovered runs while it has room, else builds one at twice
+    /// the key count from every run (doubling keeps rebuilds amortized). Runs
+    /// off the publish lock.
+    fn plan_bloom(&self) -> Option<PreparedBloom<K>> {
+        self.bloom_is_behind().then(|| self.build_bloom_plan())
+    }
+
+    fn build_bloom_plan(&self) -> PreparedBloom<K> {
+        let keys: usize = self.runs.iter().map(|run| run.len()).sum();
+        let (bloom, from) = match &self.bloom {
+            Some(current) if current.capacity() >= keys => ((**current).clone(), self.bloom_runs),
+            _ => (SplitBlockBloomFilter::new(bloom_capacity(keys)), 0),
+        };
+        for run in &self.runs[from..] {
+            for key in run.keys() {
+                bloom.insert(bloom_hash(key));
+            }
+        }
+        PreparedBloom {
+            covered: self.runs.clone(),
+            bloom: Arc::new(bloom),
+        }
+    }
+
+    /// This map with the shared Bloom from `plan`, covering the longest prefix
+    /// of this map's runs that the plan covered in the same order. A run
+    /// appended or folded since the plan stays uncovered until the next plan.
+    /// O(runs); no key is hashed under the publish lock.
+    fn with_bloom(&self, plan: &PreparedBloom<K>) -> Self {
+        let covered = self
+            .runs
+            .iter()
+            .zip(&plan.covered)
+            .take_while(|(live, planned)| Arc::ptr_eq(live, planned))
+            .count();
+        if covered <= self.bloom_runs {
+            return self.clone();
+        }
+        Self {
+            bloom: Some(Arc::clone(&plan.bloom)),
+            bloom_runs: covered,
+            ..self.clone()
+        }
     }
 
     #[cfg(test)]
@@ -217,6 +576,30 @@ impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
         self.runs
             .iter()
             .any(|run| other.runs.iter().any(|theirs| Arc::ptr_eq(run, theirs)))
+    }
+
+    /// Whether every run of `other` is a run of `self` (shared, not copied).
+    #[cfg(test)]
+    pub(crate) fn holds_every_run_of(&self, other: &Self) -> bool {
+        other
+            .runs
+            .iter()
+            .all(|theirs| self.runs.iter().any(|run| Arc::ptr_eq(run, theirs)))
+    }
+
+    /// How many runs the shared Bloom covers.
+    #[cfg(test)]
+    pub(crate) fn bloom_covered_runs(&self) -> usize {
+        self.bloom_runs
+    }
+
+    /// Whether a lookup of `key` skips the covered prefix: the shared Bloom
+    /// rejects it.
+    #[cfg(test)]
+    fn shared_bloom_rejects<Q: Hash + ?Sized>(&self, key: &Q) -> bool {
+        self.bloom
+            .as_ref()
+            .is_some_and(|b| self.bloom_runs > 0 && !b.might_contain(bloom_hash(key)))
     }
 }
 
@@ -244,27 +627,28 @@ pub(crate) struct InMemTombstones {
     pub(crate) row_keys: TombstoneRuns<Box<[u8]>>,
 }
 
+/// One step of background tombstone maintenance, planned off the publish lock
+/// by [`InMemTombstones::plan_maintenance`].
+pub(crate) enum TombstoneMaintenance {
+    Int64Fold(PreparedFold<i64>),
+    RowKeysFold(PreparedFold<Box<[u8]>>),
+    Int64Bloom(PreparedBloom<i64>),
+    RowKeysBloom(PreparedBloom<Box<[u8]>>),
+}
+
 impl InMemTombstones {
     /// Closed `[min,max]` of all deleted `Int64Pk` keys, or `None` when no
     /// `Int64Pk` tombstone is present. A sound superset of the keys the filter
     /// could remove (mirrors `DeletionIndex::deleted_key_range`). The scan-side
     /// disjoint gate calls this on the `InlinedDeletionMaps` view (an alias of
-    /// this type) — one implementation, no parity to track by hand.
+    /// this type) — one implementation, no parity to track by hand. O(1).
     pub(crate) fn int64_deleted_key_range(&self) -> Option<(i64, i64)> {
-        let mut iter = self.int64_pk.keys().copied();
-        let first = iter.next()?;
-        let mut lo = first;
-        let mut hi = first;
-        for k in iter {
-            lo = lo.min(k);
-            hi = hi.max(k);
-        }
-        Some((lo, hi))
+        self.int64_pk.key_range()
     }
 
-    /// The SMALLEST delete sequence among the still-pending (un-checkpointed)
-    /// tombstones in this tier aggregate, across both strategies, or `None` when
-    /// there are none.
+    /// At or below the SMALLEST delete sequence among the still-pending
+    /// (un-checkpointed) tombstones in this tier aggregate, across both
+    /// strategies, or `None` when there are none. O(1).
     ///
     /// This is the floor a protected-snapshot compaction fence MUST stay strictly
     /// below. A later apply's delete can fold into the DURABLE deletion index
@@ -274,14 +658,14 @@ impl InMemTombstones {
     /// into a merged snapshot's files. Fencing at/above such a pending delete tags
     /// the merged snapshot as having applied it, so the scan skips it forever
     /// (`delete_seq <= threshold`) and resurrects the deleted row — a durable
-    /// over-count. Read over every run's entries, so a sequence a newer run raised
-    /// still counts: the result is at or below the smallest per-key maximum,
-    /// which only holds the fence lower.
+    /// over-count. The floor is the minimum over every run's own floor, including
+    /// sequences a newer run raised, so it is at or below the smallest per-key
+    /// maximum, which only holds the fence lower.
     pub(crate) fn min_delete_sequence(&self) -> Option<i64> {
-        self.int64_pk
-            .all_sequences()
-            .chain(self.row_keys.all_sequences())
-            .min()
+        match (self.int64_pk.min_sequence(), self.row_keys.min_sequence()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Merge `other`'s tombstones into `self`, keeping the max delete sequence
@@ -297,25 +681,59 @@ impl InMemTombstones {
     /// Fold one segment's tombstones into `self`, keeping the per-key max delete
     /// sequence. Every key in `seg` was deleted at the SAME `seg.delete_sequence`
     /// (a segment is one CDC apply, which reserved one delete sequence), so the
-    /// segment becomes one run at that sequence.
+    /// segment's off-lock-built key set becomes one run at that sequence, shared
+    /// with the segment rather than copied.
     pub(crate) fn merge_segment(&mut self, seg: &SegmentTombstones) {
-        let seq = seg.delete_sequence;
-        if !seg.int64_pk.is_empty() {
-            let mut run =
-                TombstoneRun::with_capacity_and_hasher(seg.int64_pk.len(), XxHash3BuildHasher);
-            run.extend(seg.int64_pk.keys().map(|&pk| (pk, seq)));
-            self.int64_pk.push_run(run);
-        }
-        if !seg.row_keys.is_empty() {
-            let mut run =
-                TombstoneRun::with_capacity_and_hasher(seg.row_keys.len(), XxHash3BuildHasher);
-            run.extend(seg.row_keys.keys().map(|key| (key.clone(), seq)));
-            self.row_keys.push_run(run);
-        }
+        self.int64_pk
+            .push_segment(&seg.int64_pk, seg.delete_sequence);
+        self.row_keys
+            .push_segment(&seg.row_keys, seg.delete_sequence);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.int64_pk.is_empty() && self.row_keys.is_empty()
+    }
+
+    /// Whether background maintenance has a fold or a Bloom rebuild to do.
+    pub(crate) fn needs_maintenance(&self) -> bool {
+        self.int64_pk.needs_maintenance() || self.row_keys.needs_maintenance()
+    }
+
+    /// Plan one maintenance step. CPU-bound; runs off the publish lock.
+    pub(crate) fn plan_maintenance(&self) -> Option<TombstoneMaintenance> {
+        if let Some(fold) = self.int64_pk.plan_fold() {
+            return Some(TombstoneMaintenance::Int64Fold(fold));
+        }
+        if let Some(fold) = self.row_keys.plan_fold() {
+            return Some(TombstoneMaintenance::RowKeysFold(fold));
+        }
+        if let Some(plan) = self.int64_pk.plan_bloom() {
+            return Some(TombstoneMaintenance::Int64Bloom(plan));
+        }
+        self.row_keys
+            .plan_bloom()
+            .map(TombstoneMaintenance::RowKeysBloom)
+    }
+
+    /// These tombstones with `step` installed, or `None` when the step no
+    /// longer applies to them. Called under the publish lock.
+    fn with_maintenance(&self, step: &TombstoneMaintenance) -> Option<Self> {
+        let mut next = self.clone();
+        match step {
+            TombstoneMaintenance::Int64Fold(fold) => {
+                next.int64_pk = self.int64_pk.with_fold(fold)?;
+            }
+            TombstoneMaintenance::RowKeysFold(fold) => {
+                next.row_keys = self.row_keys.with_fold(fold)?;
+            }
+            TombstoneMaintenance::Int64Bloom(plan) => {
+                next.int64_pk = self.int64_pk.with_bloom(plan);
+            }
+            TombstoneMaintenance::RowKeysBloom(plan) => {
+                next.row_keys = self.row_keys.with_bloom(plan);
+            }
+        }
+        Some(next)
     }
 }
 
@@ -328,24 +746,22 @@ impl InMemTombstones {
 /// below its data sequence so the fresh rows survive their own tombstones), so a
 /// segment's tombstones are a *uniform* `delete_sequence` over a key set — there
 /// is no per-key sequence variation within a segment. Storing the key sets
-/// separately from the scalar is what lets the expensive O(batch) HAMT BUILD of
-/// the key sets run OFF the `mem_tier_publish_lock`
+/// separately from the scalar is what lets the O(batch) BUILD of the key sets,
+/// their Blooms and key ranges run OFF the `mem_tier_publish_lock`
 /// ([`crate::provider::CayenneTableProvider::prepare_segment_tombstones`]), with
 /// only the cheap [`Self::stamp`] of the reserved sequence happening under the
-/// lock. The keys carry `()` values (a set, not a map) so the placeholder/late
-/// sequence can never be misread as a real delete sequence; the authoritative
-/// sequence is always the explicit `delete_sequence` field.
+/// lock. The sets carry no values, so the placeholder sequence can never be
+/// misread as a real delete sequence; the authoritative sequence is always the
+/// explicit `delete_sequence` field.
 ///
-/// The tier-level aggregate stays an [`InMemTombstones`] (a real per-key
-/// max-sequence map, folded via [`InMemTombstones::merge_segment`]), so every
-/// scan-side consumer is byte-for-byte unchanged — only the per-segment delta
-/// representation differs.
+/// The tier aggregate ([`InMemTombstones`]) holds each segment's key set as one
+/// run by `Arc`, so a segment's keys are stored once.
 #[derive(Debug, Clone)]
 pub(crate) struct SegmentTombstones {
     /// `Int64Pk` strategy: the set of deleted PK values (built off-lock).
-    int64_pk: PersistentHashMap<i64, (), XxHash3BuildHasher>,
+    int64_pk: Arc<SegmentKeys<i64>>,
     /// `RowConverterBased` strategy: the set of deleted row-key bytes (off-lock).
-    row_keys: PersistentHashMap<Box<[u8]>, (), XxHash3BuildHasher>,
+    row_keys: Arc<SegmentKeys<Box<[u8]>>>,
     /// The single reserved delete sequence applied to EVERY key above. Set to a
     /// placeholder by the off-lock builder and overwritten by [`Self::stamp`]
     /// under the publish lock once the real sequence is reserved.
@@ -355,8 +771,8 @@ pub(crate) struct SegmentTombstones {
 impl Default for SegmentTombstones {
     fn default() -> Self {
         Self {
-            int64_pk: PersistentHashMap::with_hasher(XxHash3BuildHasher),
-            row_keys: PersistentHashMap::with_hasher(XxHash3BuildHasher),
+            int64_pk: Arc::new(SegmentKeys::build(std::iter::empty())),
+            row_keys: Arc::new(SegmentKeys::build(std::iter::empty())),
             // No keys yet, so the sequence is irrelevant until `stamp`.
             delete_sequence: 0,
         }
@@ -364,32 +780,21 @@ impl Default for SegmentTombstones {
 }
 
 impl SegmentTombstones {
-    /// Build the deleted-key SETS from one apply's `Int64Pk` keys (off-lock). The
-    /// `delete_sequence` stays at the placeholder until [`Self::stamp`]; the set
-    /// values are `()`, so the placeholder is structurally unobservable.
+    /// Build the deleted-key SET from one apply's `Int64Pk` keys (off-lock). The
+    /// `delete_sequence` stays at the placeholder until [`Self::stamp`].
     pub(crate) fn from_int64_keys(keys: impl IntoIterator<Item = i64>) -> Self {
-        let mut int64_pk = PersistentHashMap::with_hasher(XxHash3BuildHasher);
-        for pk in keys {
-            int64_pk.insert(pk, ());
-        }
         Self {
-            int64_pk,
-            row_keys: PersistentHashMap::with_hasher(XxHash3BuildHasher),
-            delete_sequence: 0,
+            int64_pk: Arc::new(SegmentKeys::build(keys)),
+            ..Self::default()
         }
     }
 
-    /// Build the deleted-key SETS from one apply's row keys (off-lock). Takes
+    /// Build the deleted-key SET from one apply's row keys (off-lock). Takes
     /// owned `Box<[u8]>` keys so the byte allocation happens off the publish lock.
     pub(crate) fn from_row_keys(keys: impl IntoIterator<Item = Box<[u8]>>) -> Self {
-        let mut row_keys = PersistentHashMap::with_hasher(XxHash3BuildHasher);
-        for key in keys {
-            row_keys.insert(key, ());
-        }
         Self {
-            int64_pk: PersistentHashMap::with_hasher(XxHash3BuildHasher),
-            row_keys,
-            delete_sequence: 0,
+            row_keys: Arc::new(SegmentKeys::build(keys)),
+            ..Self::default()
         }
     }
 
@@ -404,13 +809,13 @@ impl SegmentTombstones {
     /// A scan-view build hides exactly these keys in the segments it reuses from
     /// its previous build.
     pub(crate) fn int64_keys(&self) -> impl Iterator<Item = i64> + '_ {
-        self.int64_pk.keys().copied()
+        self.int64_pk.keys.iter().copied()
     }
 
     /// The deleted row keys in this segment, in the encoding the visibility
     /// filter compares (empty for the `Int64Pk` strategy).
     pub(crate) fn row_keys(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.row_keys.keys().map(AsRef::as_ref)
+        self.row_keys.keys.iter().map(AsRef::as_ref)
     }
 
     /// The delete sequence stamped on every key of this segment. Meaningful only
@@ -421,12 +826,12 @@ impl SegmentTombstones {
 
     /// Whether this segment carries no `Int64Pk` tombstone keys.
     pub(crate) fn is_int64_empty(&self) -> bool {
-        self.int64_pk.is_empty()
+        self.int64_pk.keys.is_empty()
     }
 
     /// Whether this segment carries no row-key tombstone keys.
     pub(crate) fn is_row_keys_empty(&self) -> bool {
-        self.row_keys.is_empty()
+        self.row_keys.keys.is_empty()
     }
 
     /// Whether `other` is this same set of tombstones: a clone of it, sharing its
@@ -434,8 +839,8 @@ impl SegmentTombstones {
     /// not the same.
     fn is_same(&self, other: &Self) -> bool {
         self.delete_sequence == other.delete_sequence
-            && self.int64_pk.ptr_eq(&other.int64_pk)
-            && self.row_keys.ptr_eq(&other.row_keys)
+            && Arc::ptr_eq(&self.int64_pk, &other.int64_pk)
+            && Arc::ptr_eq(&self.row_keys, &other.row_keys)
     }
 }
 
@@ -458,7 +863,7 @@ pub(crate) struct MemSegment {
     /// reserved `delete_sequence`) rather than a per-key map: a segment is one
     /// CDC apply whose keys all share one delete sequence, and keeping the key
     /// set separate from the scalar lets the key SET be built off the publish
-    /// lock. Cheap to carry: the sets are `im::HashMap` (O(1) structural clone).
+    /// lock. Cheap to carry: the sets are shared by `Arc`.
     pub(crate) tombstones: SegmentTombstones,
     /// This segment's resident byte cost ([`RetainedBytes`]), for budget release
     /// accounting on a partial clear.
@@ -547,10 +952,9 @@ pub(crate) struct MemTier {
     /// the batch data.
     pub(crate) segments: Arc<Vec<MemSegment>>,
     /// In-RAM tombstones accumulated across this tier's segments. Held as
-    /// structurally-shared persistent maps ([`InMemTombstones`] over
-    /// [`im::HashMap`]), so [`MemTier::append_segment`]'s clone of this field is
-    /// an O(1) `Arc` bump of the HAMT root — the accumulated corpus is never
-    /// deep-copied per append (the prior O(tier) write tax).
+    /// runs shared by `Arc` ([`InMemTombstones`] over [`TombstoneRuns`]), so
+    /// [`MemTier::append_segment`]'s clone of this field copies only the run
+    /// list — the accumulated corpus is never deep-copied per append.
     pub(crate) tombstones: InMemTombstones,
     /// Sum of the segments' resident bytes ([`MemSegment::bytes`]) — the cap
     /// dimension checked against the per-table + global byte budget.
@@ -612,9 +1016,46 @@ impl MemTier {
         self.segments.is_empty() && self.tombstones.is_empty()
     }
 
+    /// Whether this tier's tombstones have background maintenance to do.
+    pub(crate) fn needs_tombstone_maintenance(&self) -> bool {
+        self.tombstones.needs_maintenance()
+    }
+
+    /// Plan one step of tombstone maintenance (a run fold or a Bloom rebuild).
+    /// CPU-bound; call it off the publish lock.
+    pub(crate) fn plan_tombstone_maintenance(&self) -> Option<TombstoneMaintenance> {
+        self.tombstones.plan_maintenance()
+    }
+
+    /// This tier with `step` installed, or `None` when the step no longer
+    /// applies (a checkpoint rebuilt the runs meanwhile). Call it under the
+    /// shard's publish lock with the live tier. Maintenance changes how the
+    /// tombstones are stored, never which keys they hide or at which sequence,
+    /// so the epoch and the content `version` stay as they are and caches keyed
+    /// on the version stay valid.
+    pub(crate) fn with_tombstone_maintenance(&self, step: &TombstoneMaintenance) -> Option<Self> {
+        Some(Self {
+            tombstones: self.tombstones.with_maintenance(step)?,
+            ..self.clone()
+        })
+    }
+
+    /// This tier after running maintenance until none is left, as the
+    /// background task does over time.
+    #[cfg(test)]
+    pub(crate) fn maintained(self) -> Self {
+        let mut tier = self;
+        while let Some(step) = tier.plan_tombstone_maintenance() {
+            tier = tier
+                .with_tombstone_maintenance(&step)
+                .expect("a step planned on this tier applies to it");
+        }
+        tier
+    }
+
     /// Produce a new tier with one segment + its tombstones appended, advancing
     /// the epoch. Clones only the outer `Vec<MemSegment>` (Arc-pointer copies) and
-    /// the persistent tombstone maps' HAMT roots (O(1) `Arc` bumps) — never the
+    /// the tombstone maps' run lists (`Arc` bumps) — never the
     /// batch data and never the accumulated tombstone corpus.
     /// `incoming_bytes`/`incoming_rows`/`superseded` are the caller's measured
     /// deltas for this batch. `tombstones` is this apply's [`SegmentTombstones`]
@@ -667,7 +1108,7 @@ impl MemTier {
     ) -> Self {
         let statistics = segment_statistics(batches.as_ref());
 
-        // O(1): clones the persistent maps' HAMT roots (Arc bumps), NOT the
+        // Clones the maps' run lists (Arc bumps), NOT the
         // accumulated corpus. `merge_segment` then applies only the incoming
         // segment's keys (at its single stamped sequence) against the
         // structurally-shared base. Fold BEFORE moving `tombstones` into the
@@ -899,7 +1340,7 @@ impl MemTier {
     pub(crate) fn retain_after_prepared(
         &self,
         flushed_segment_count: usize,
-        prepared: Option<PreparedRetain>,
+        prepared: Option<&PreparedRetain>,
     ) -> Self {
         let Some(prepared) = prepared.filter(|prepared| {
             flushed_segment_count < self.segments.len()
@@ -908,7 +1349,9 @@ impl MemTier {
             return self.retain_after(flushed_segment_count);
         };
         let covered = prepared.base.segments.len();
-        let mut tombstones = prepared.tombstones;
+        // O(runs): the preparation stays with the caller, which frees it (and
+        // the older tier it holds) off the runtime.
+        let mut tombstones = prepared.tombstones.clone();
         for segment in &self.segments[covered..] {
             tombstones.merge_segment(&segment.tombstones);
         }
@@ -1029,7 +1472,7 @@ impl MemTier {
     /// aggregate tombstone map is exactly the delta's — NOT the whole tier's (whose
     /// sealed prefix was already persisted by earlier seals; re-persisting it would
     /// be redundant, though idempotent). `sealed_segments` is 0 (the view is all
-    /// active). Cheap: clones only `Arc`/`im::HashMap` roots, never batch payload.
+    /// active). Cheap: clones only `Arc`s, never batch payload.
     ///
     /// Correctness of applying only the delta's tombstones to the delta's rows: a
     /// tombstone hides only rows at a `data_sequence <= delete_sequence`, and the
@@ -1084,6 +1527,9 @@ pub(crate) struct ShardedMemTier {
     /// One independent `ArcSwap<MemTier>` per shard. `Box<[_]>` (not `Vec`) pins
     /// the fan-out immutable after construction — a live provider never resizes.
     shards: Box<[ArcSwap<MemTier>]>,
+    /// Per shard: whether a background tombstone-maintenance task is running,
+    /// so at most one runs per shard.
+    maintenance_running: Box<[std::sync::atomic::AtomicBool]>,
 }
 
 impl ShardedMemTier {
@@ -1094,7 +1540,30 @@ impl ShardedMemTier {
         let shards: Box<[ArcSwap<MemTier>]> = (0..n.max(1))
             .map(|_| ArcSwap::from_pointee(MemTier::empty()))
             .collect();
-        Self { shards }
+        let maintenance_running = (0..shards.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        Self {
+            shards,
+            maintenance_running,
+        }
+    }
+
+    /// Claim shard `i`'s maintenance slot; `false` when a task already runs.
+    pub(crate) fn try_start_maintenance(&self, i: usize) -> bool {
+        self.maintenance_running[i]
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Release shard `i`'s maintenance slot.
+    pub(crate) fn finish_maintenance(&self, i: usize) {
+        self.maintenance_running[i].store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The number of shards (always `>= 1`).
@@ -1187,7 +1656,7 @@ impl ShardedMemTier {
     /// [`InMemTombstones::merge_from`] only ever sees a single value.
     ///
     /// Hot-path identity preserved: with exactly ONE non-empty shard the result
-    /// is that shard's `tombstones.clone()` (the O(1) HAMT-root clone the
+    /// is that shard's `tombstones.clone()` (the run-list clone the
     /// single-tier `mem_tier_deletion_maps` returned) — at N==1 this is
     /// byte-identical to the pre-shard path with zero extra allocation.
     #[must_use]
@@ -1445,11 +1914,23 @@ mod tests {
             // The prior tier's root is immutable — the append never deep-copied or
             // mutated it (the O(1)-share invariant that avoids the O(N²) blow-up).
             assert!(
-                (i == 0 || tier.tombstones.int64_pk.shares_runs_with(&prior_root))
-                    && tier.tombstones.int64_pk.len() == prior_len,
-                "append {i}: the prior tier still holds its original runs, unchanged"
+                tier.tombstones.int64_pk.len() == prior_len,
+                "append {i}: the prior tier is unchanged"
             );
-            // Size-tiered folding keeps the run count logarithmic in the key count.
+            assert!(
+                next.tombstones.int64_pk.holds_every_run_of(&prior_root),
+                "append {i}: the new tier shares every prior run instead of copying it"
+            );
+            // The append itself folds nothing: it adds exactly one run.
+            assert_eq!(
+                next.tombstones.int64_pk.run_count(),
+                tier.tombstones.int64_pk.run_count() + 1,
+                "append {i}: the append pushed one run and folded none"
+            );
+            // Background maintenance (run to completion here) keeps the run
+            // count logarithmic in the key count without changing any key.
+            let next = next.maintained();
+            assert_eq!(next.tombstones.int64_pk.len(), prior_len + 1);
             let bound = 2 * (i + 1).bit_width() as usize + 2;
             assert!(
                 next.tombstones.int64_pk.run_count() <= bound,
@@ -1798,7 +2279,7 @@ mod tests {
                 extended += 1;
             }
             let expected = live.retain_after(flushed);
-            let got = live.retain_after_prepared(flushed, Some(prepared));
+            let got = live.retain_after_prepared(flushed, Some(&prepared));
             assert_eq!(deleted(&got), deleted(&expected), "seed {seed}");
             assert_eq!(
                 (
@@ -1823,6 +2304,217 @@ mod tests {
         assert!(
             extended >= 100,
             "most histories must fold appended segments onto a prepared survivor fold: {extended}"
+        );
+    }
+
+    /// Each way the shared Bloom's covered prefix changes keeps every answer:
+    /// a full plan, a fold inside the prefix, a fold straddling its end, an
+    /// append past it, and a point insert into a covered run this map owns
+    /// alone (which must drop that run from the prefix, or a key the Bloom
+    /// rejects would be missed).
+    #[test]
+    fn shared_bloom_coverage_transitions_keep_every_answer() {
+        fn segment(keys: std::ops::Range<i64>, sequence: i64) -> SegmentTombstones {
+            let mut segment = SegmentTombstones::from_int64_keys(keys);
+            segment.stamp(sequence);
+            segment
+        }
+        fn check(runs: &TombstoneRuns<i64>, oracle: &std::collections::BTreeMap<i64, i64>) {
+            for pk in -10..6_000 {
+                assert_eq!(
+                    runs.get(&pk).copied(),
+                    oracle.get(&pk).copied(),
+                    "get({pk})"
+                );
+            }
+        }
+        let mut oracle = std::collections::BTreeMap::new();
+        let mut tombstones = InMemTombstones::default();
+        for i in 0..4_i64 {
+            tombstones.merge_segment(&segment(i * 100..i * 100 + 80, 10 + i));
+            for pk in i * 100..i * 100 + 80 {
+                oracle.insert(pk, 10 + i);
+            }
+        }
+        let plan = tombstones.int64_pk.plan_bloom().expect("4 uncovered runs");
+        let mut runs = tombstones.int64_pk.with_bloom(&plan);
+        drop(plan);
+        assert_eq!(runs.bloom_covered_runs(), 4);
+        let rejected = (1_000..2_000)
+            .filter(|pk| runs.shared_bloom_rejects(pk))
+            .count();
+        assert!(
+            rejected > 900,
+            "the shared Bloom rejects absent keys: {rejected}"
+        );
+        check(&runs, &oracle);
+
+        // Equal-sized runs: the newest pair (2, 3) folds, inside the prefix.
+        let fold = runs.plan_fold().expect("size-tiered fold");
+        runs = runs.with_fold(&fold).expect("fold applies");
+        drop(fold);
+        assert_eq!((runs.run_count(), runs.bloom_covered_runs()), (3, 3));
+        check(&runs, &oracle);
+
+        // An appended run stays outside the prefix; folding it with the last
+        // covered run straddles the prefix's end, which must end before it.
+        let mut appended = InMemTombstones {
+            int64_pk: runs,
+            ..InMemTombstones::default()
+        };
+        appended.merge_segment(&segment(250..450, 20));
+        for pk in 250..450 {
+            oracle.insert(pk, 20);
+        }
+        let mut runs = appended.int64_pk;
+        assert_eq!((runs.run_count(), runs.bloom_covered_runs()), (4, 3));
+        check(&runs, &oracle);
+        let fold = runs.plan_fold().expect("size-tiered fold");
+        runs = runs.with_fold(&fold).expect("fold applies");
+        drop(fold);
+        assert_eq!((runs.run_count(), runs.bloom_covered_runs()), (3, 2));
+        check(&runs, &oracle);
+
+        // Cover everything again, then insert a key the shared Bloom rejects
+        // into the newest (folded, per-key) run while this map owns it alone.
+        let plan = runs.build_bloom_plan();
+        runs = runs.with_bloom(&plan);
+        drop(plan);
+        assert_eq!(runs.bloom_covered_runs(), 3);
+        let fresh = (5_000..6_000)
+            .find(|pk| runs.shared_bloom_rejects(pk))
+            .expect("some absent key misses the shared Bloom");
+        runs.insert_max(fresh, 30);
+        oracle.insert(fresh, 30);
+        assert_eq!(
+            (runs.run_count(), runs.bloom_covered_runs()),
+            (3, 2),
+            "the in-place insert went into the newest run and dropped it from the prefix"
+        );
+        check(&runs, &oracle);
+    }
+
+    /// Background maintenance races appends and checkpoint retains: a step is
+    /// planned on one tier version and installed on whatever version is live
+    /// later, as `schedule_mem_tier_tombstone_maintenance` does. Every lookup,
+    /// the key range and the sequence floor must still match the surviving
+    /// segments' own key sets (the oracle reads `SegmentTombstones`, never the
+    /// runs), and the run count must stay bounded once maintenance catches up.
+    #[test]
+    fn maintenance_racing_appends_and_retains_matches_the_surviving_segments() {
+        let (mut installed_folds, mut rejected_folds, mut bloom_skips) = (0, 0, 0);
+        for seed in 0..200_u64 {
+            let mut rng = seed;
+            let mut tier = MemTier::empty();
+            let mut sequence = 0_i64;
+            let mut pending: Option<TombstoneMaintenance> = None;
+            for step in 0..120 {
+                match below(&mut rng, 10) {
+                    0..=4 => {
+                        sequence += 2;
+                        let count = if below(&mut rng, 4) == 0 {
+                            64 + below(&mut rng, 96)
+                        } else {
+                            below(&mut rng, 12)
+                        };
+                        let keys: Vec<i64> = (0..count)
+                            .map(|_| i64::try_from(below(&mut rng, KEY_DOMAIN)).expect("fits"))
+                            .collect();
+                        tier = deleting(&tier, sequence, &keys, sequence, 0);
+                    }
+                    5 => {
+                        let flushed = usize::try_from(below(
+                            &mut rng,
+                            u64::try_from(tier.segments.len()).expect("fits") + 1,
+                        ))
+                        .expect("fits");
+                        tier = tier.retain_after(flushed);
+                    }
+                    6 | 7 => pending = tier.plan_tombstone_maintenance().or(pending),
+                    _ => {
+                        if let Some(step) = pending.take() {
+                            let fold = matches!(step, TombstoneMaintenance::Int64Fold(_));
+                            match tier.with_tombstone_maintenance(&step) {
+                                Some(next) => {
+                                    installed_folds += usize::from(fold);
+                                    tier = next;
+                                }
+                                None => rejected_folds += 1,
+                            }
+                        }
+                    }
+                }
+                let mut oracle = std::collections::BTreeMap::new();
+                for segment in tier.segments.iter() {
+                    let seq = segment.tombstones.delete_sequence();
+                    for pk in segment.tombstones.int64_keys() {
+                        let entry = oracle.entry(pk).or_insert(seq);
+                        *entry = (*entry).max(seq);
+                    }
+                }
+                let runs = &tier.tombstones.int64_pk;
+                for raw in 0..KEY_DOMAIN {
+                    let pk = i64::try_from(raw).expect("fits");
+                    let skipped_before = SHARED_PREFIX_SKIPPED_RUNS.with(std::cell::Cell::get);
+                    assert_eq!(
+                        runs.get(&pk).copied(),
+                        oracle.get(&pk).copied(),
+                        "seed {seed} step {step}: get({pk})"
+                    );
+                    let skipped =
+                        SHARED_PREFIX_SKIPPED_RUNS.with(std::cell::Cell::get) - skipped_before;
+                    // The lookup itself skips exactly the covered prefix when the
+                    // shared Bloom rejects the key, and nothing otherwise.
+                    let rejects = runs.shared_bloom_rejects(&pk);
+                    assert_eq!(
+                        skipped,
+                        if rejects {
+                            runs.bloom_covered_runs()
+                        } else {
+                            0
+                        },
+                        "seed {seed} step {step}: runs get({pk}) skipped"
+                    );
+                    if rejects {
+                        bloom_skips += 1;
+                    }
+                }
+                let range = oracle
+                    .keys()
+                    .next()
+                    .copied()
+                    .zip(oracle.keys().next_back().copied());
+                let got = tier.tombstones.int64_deleted_key_range();
+                assert!(
+                    match (got, range) {
+                        (Some((lo, hi)), Some((a, b))) => lo <= a && hi >= b,
+                        (None, None) => true,
+                        _ => false,
+                    },
+                    "seed {seed} step {step}: range {got:?} must cover {range:?}"
+                );
+                if let Some(smallest) = oracle.values().copied().min() {
+                    let floor = tier.tombstones.min_delete_sequence().expect("floor");
+                    assert!(floor <= smallest, "seed {seed} step {step}: floor {floor}");
+                }
+            }
+            let caught_up = tier.maintained();
+            let keys = caught_up.tombstones.int64_pk.len().max(1);
+            assert!(
+                caught_up.tombstones.int64_pk.run_count() <= 2 * keys.bit_width() as usize + 2,
+                "seed {seed}: {} runs after maintenance",
+                caught_up.tombstones.int64_pk.run_count()
+            );
+        }
+        // Every interleaving the property claims was exercised.
+        assert!(installed_folds > 500, "installed folds: {installed_folds}");
+        assert!(
+            rejected_folds > 20,
+            "stale steps rejected: {rejected_folds}"
+        );
+        assert!(
+            bloom_skips > 10_000,
+            "lookups that skipped a shared Bloom's runs: {bloom_skips}"
         );
     }
 
@@ -1852,7 +2544,7 @@ mod tests {
         };
         let prepared = Arc::clone(&tier).prepare_retain(1);
         assert!(!prepared.extends_to(&changed, 1));
-        let got = changed.retain_after_prepared(1, Some(prepared));
+        let got = changed.retain_after_prepared(1, Some(&prepared));
         assert_eq!(deleted(&got), deleted(&changed.retain_after(1)));
         assert_ne!(
             deleted(&got),
@@ -1864,7 +2556,7 @@ mod tests {
         let prepared = Arc::clone(&tier).prepare_retain(0);
         assert!(!prepared.extends_to(&tier, 1));
         assert_eq!(
-            deleted(&tier.retain_after_prepared(1, Some(prepared))),
+            deleted(&tier.retain_after_prepared(1, Some(&prepared))),
             stale
         );
     }
@@ -2095,15 +2787,20 @@ mod tests {
     }
 
     /// Differential: tombstones built through any mix of segment appends,
-    /// cross-shard unions and point inserts answer every read like a per-key
-    /// maximum fold, and a clone taken before a write keeps answering for the
-    /// state it was taken at (scan views and older tier versions hold clones).
+    /// cross-shard unions, point inserts and background maintenance steps
+    /// answer every read like a per-key maximum fold, and a clone taken before
+    /// a write keeps answering for the state it was taken at (scan views and
+    /// older tier versions hold clones). A maintenance step is planned on one
+    /// state and installed after any number of later writes, as the background
+    /// task's plan races appends and checkpoints.
     #[test]
     fn tombstone_runs_match_a_per_key_max_fold() {
+        let mut installed = 0_usize;
         for seed in 0..48_u64 {
             let mut rng = seed;
             let mut tombstones = InMemTombstones::default();
             let mut oracle = MaxFold::default();
+            let mut pending: Option<TombstoneMaintenance> = None;
             for step in 0..160 {
                 let context = format!("seed {seed} step {step}");
                 let before = tombstones.clone();
@@ -2111,7 +2808,16 @@ mod tests {
                 // Sequences are drawn out of order so a newer write can carry a
                 // lower sequence than an older one: the max must still win.
                 let sequence = i64::try_from(1 + below(&mut rng, 1_000)).expect("fits i64");
-                match below(&mut rng, 4) {
+                match below(&mut rng, 7) {
+                    4 => pending = tombstones.plan_maintenance().or(pending),
+                    5 | 6 => {
+                        if let Some(step) = pending.take()
+                            && let Some(next) = tombstones.with_maintenance(&step)
+                        {
+                            tombstones = next;
+                            installed += 1;
+                        }
+                    }
                     0 | 1 => {
                         let row_key_side = below(&mut rng, 2) == 1;
                         let count = below(&mut rng, 96);
@@ -2167,5 +2873,10 @@ mod tests {
                 );
             }
         }
+        // The maintenance arms ran, so the property covers installed steps.
+        assert!(
+            installed > 100,
+            "only {installed} maintenance steps installed"
+        );
     }
 }
