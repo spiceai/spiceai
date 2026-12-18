@@ -9136,10 +9136,12 @@ const APPEND_ONLY_MERGE_MAX_FILES: usize = 512;
 
 /// The most bytes a file's rows are taken to hold once decoded, per byte of the
 /// file, when [`sort_fits_one_merge`] sizes a sort of a pick from its files'
-/// bytes. A file's encodings (dictionaries, run-ends, FSST, bit-packing) mostly
-/// shrink its rows a few times; a pick whose rows decode to more than this
-/// still sorts, spilling past the pool as any sort does.
-const SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE: u64 = 8;
+/// bytes. A file's encodings (dictionaries, FSST, frame-of-reference and
+/// bit-packing of sorted columns) can shrink its rows many times, so this is
+/// generous. A pick whose rows decode to more still sorts, spilling to the
+/// compaction runtime's disk past its pool, as a sort of an uncut pick
+/// always could.
+const SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE: u64 = 16;
 
 /// Whether sorting a pick of `pick_bytes` of files holds no more memory than one
 /// merge of `runs` sorted runs budgets for its working batches
@@ -9147,7 +9149,9 @@ const SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE: u64 = 8;
 /// ([`SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE`]), twice over, as a sort charges
 /// each batch it buffers at its size and its sorted copy's. Such a pick need not
 /// be cut to one merge: sorting it costs about what merging it would.
-fn sort_fits_one_merge(pick_bytes: u64, runs: usize) -> bool {
+#[doc(hidden)]
+#[must_use]
+pub fn sort_fits_one_merge(pick_bytes: u64, runs: usize) -> bool {
     let merge_bytes = u64::try_from(runs).unwrap_or(u64::MAX).saturating_mul(
         u64::try_from(util::stream_utils::MERGE_RUN_WORKING_BYTES).unwrap_or(u64::MAX),
     );
@@ -30694,6 +30698,16 @@ impl CayenneTableProvider {
                 && columns.as_slice() == self.context.sort_columns())
     }
 
+    /// Whether this table's small-file passes are limited to one merge of
+    /// sorted runs ([`Self::one_merge_runs`]), whatever memory is free: an
+    /// append-only table whose rewrite writes sorted runs of a sorted file
+    /// order.
+    fn passes_stay_within_one_merge(&self) -> bool {
+        self.pk_deletion_strategy.is_position_based()
+            && self.rewrite_writes_sorted_runs(&self.subset_rewrite_order())
+            && self.sorted_file_order(&self.table_schema()).is_some()
+    }
+
     /// How many sorted runs one merge of a small-file pass over this table
     /// takes; `None` when the pass need not stay within one merge.
     ///
@@ -30720,11 +30734,7 @@ impl CayenneTableProvider {
     /// one-file pick is no subset rewrite and would widen the pass to the whole
     /// table just when memory is short.
     fn one_merge_runs(&self) -> Option<usize> {
-        let order = self.subset_rewrite_order();
-        if !self.pk_deletion_strategy.is_position_based()
-            || !self.rewrite_writes_sorted_runs(&order)
-            || self.sorted_file_order(&self.table_schema()).is_none()
-        {
+        if !self.passes_stay_within_one_merge() {
             return None;
         }
         // The pool the rewrite's session runs in
@@ -30813,17 +30823,37 @@ impl CayenneTableProvider {
     /// beyond its picker settings, for its decline key
     /// ([`small_file_decline_key`]): for a table whose passes stay within one
     /// merge ([`Self::one_merge_backlog_set`]), the runs that merge takes up to
-    /// a full pick, which follow the compaction pool's free memory, and the
-    /// files position deletes name (counted from the vectors, as the due check
-    /// has no listing; a vector names one file). Past a full pick of runs the
-    /// selection is that of a table not limited to one merge.
+    /// a full pick when the compaction pool is free, and the files position
+    /// deletes name (counted from the vectors, as the due check has no listing;
+    /// a vector names one file).
+    ///
+    /// From the pool's limit, not its free memory, which other tables' work
+    /// moves from one check to the next: keyed by free memory, a declined table
+    /// would be listed again on nearly every trigger. A decline taken while the
+    /// pool was short therefore holds until the table's files change.
     fn one_merge_decline_term(
         &self,
         cfg: &super::compaction::CompactionPickerConfig,
     ) -> Option<(usize, usize)> {
-        let most_runs = self.one_merge_runs()?.min(cfg.max_files_per_pick);
+        if !self.passes_stay_within_one_merge() {
+            return None;
+        }
+        let runtime_env = super::compaction::compaction_runtime_env()
+            .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+        let runs = match runtime_env.memory_pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+                limit / 2 / util::stream_utils::MERGE_RUN_WORKING_BYTES
+            }
+            datafusion::execution::memory_pool::MemoryLimit::Infinite
+            | datafusion::execution::memory_pool::MemoryLimit::Unknown => usize::MAX,
+        };
         let named = self.pk_deletion_strategy.position_cache().load().len();
-        Some((most_runs, named))
+        Some((
+            super::sorted_runs::MAX_REWRITE_SORTED_RUNS
+                .min(runs)
+                .min(cfg.max_files_per_pick),
+            named,
+        ))
     }
 
     /// The pass's pick, picked again with no more files than one merge takes
@@ -34922,7 +34952,11 @@ impl CayenneTableProvider {
         let listed_decline_key =
             self.committed_compaction_eligible(&snapshot_id, &cfg)
                 .map(|eligible| {
-                    small_file_decline_key(eligible.stamp, &cfg, self.one_merge_decline_term(&cfg))
+                    // This pass selects by its full pick only, never within one merge
+                    // (`one_merge_backlog_set`), so its decline must not stand for the
+                    // small-file pass that would: keyed without the one-merge term, it
+                    // matches only a table not limited to one merge.
+                    small_file_decline_key(eligible.stamp, &cfg, None)
                 });
         // Recorded rather than propagated bare, for the reason
         // `compact_current_snapshot_small_files` documents at the same call: this

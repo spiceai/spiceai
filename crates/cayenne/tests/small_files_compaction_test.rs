@@ -1382,18 +1382,11 @@ async fn sorted_table_with_room_for_runs(
     Ok((table, ctx, table_id))
 }
 
-/// How many bytes a file's rows are taken to hold decoded, per byte of the
-/// file, when a pass sizes a sort of its pick
-/// (`SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE` in `provider/table.rs`).
-const DECODED_BYTES_PER_FILE_BYTE: u64 = 8;
-
 /// Whether a pass sorts a pick of `pick_bytes` of files whole rather than cut
-/// it to one merge of `runs` runs: its rows decoded, twice over, fit what the
-/// merge budgets for its runs (8 MiB a run).
+/// it to one merge of `runs` runs: the production check, so each test's inputs
+/// stay on the side of it the test is about whatever its estimate becomes.
 fn pick_sorts_within_one_merge(pick_bytes: u64, runs: usize) -> bool {
-    let merge_bytes =
-        u64::try_from(runs * util::stream_utils::MERGE_RUN_WORKING_BYTES).expect("fits");
-    pick_bytes * DECODED_BYTES_PER_FILE_BYTE * 2 <= merge_bytes
+    cayenne::provider::sort_fits_one_merge(pick_bytes, runs)
 }
 
 /// The sizes of the files `batches` make, smallest first, written one batch a
