@@ -265,6 +265,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .get_table_statistics(table_id)
             .await
     }
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        self.for_table(table_id).unsketched_files(table_id).await
+    }
     async fn get_snapshot_file_statistics(
         &self,
         table_id: &str,
@@ -740,6 +743,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .get_inlined_data_above_sequence(table_id, after_sequence)
             .await
     }
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        self.for_table(table_id)
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
+            .await
+    }
     async fn clear_inlined_data(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).clear_inlined_data(table_id).await
     }
@@ -826,6 +840,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     fn keeps_retirement_record(&self) -> bool {
         true
+    }
+    fn saves_scan_file_statistics(&self) -> bool {
+        false
     }
     fn committed_files_below(
         &self,
