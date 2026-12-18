@@ -68,10 +68,19 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             delta.to_proto(table_id, snapshot),
         )));
     }
-    actions.push(Action::new(Kind::AddDeleteFiles(p::AddDeleteFiles {
-        table_id: t(),
-        files: s.delete_files.values().cloned().collect(),
-    })));
+    let (inline, in_objects): (Vec<_>, Vec<_>) = s
+        .delete_files
+        .values()
+        .cloned()
+        .partition(|file| file.inline.is_some());
+    actions.push(crate::state::add_delete_files_action(
+        &t(),
+        in_objects,
+        false,
+    ));
+    if !inline.is_empty() {
+        actions.push(crate::state::add_delete_files_action(&t(), inline, true));
+    }
     // After every entry that makes a file live: a retired key is live nowhere.
     if !s.retired.is_empty() {
         actions.push(Action::new(Kind::RetireFiles(p::FileKeys {
@@ -259,6 +268,22 @@ mod tests {
                 id: "dv".into(),
                 path: "delete".into(),
                 seq: 9,
+                ..Default::default()
+            },
+        );
+        // An inline vector: the checkpoint restates it with
+        // `AddInlineDeleteFiles`, which refuses entries in objects.
+        s.delete_files.insert(
+            "dv-inline".into(),
+            p::DvEntry {
+                id: "dv-inline".into(),
+                path: "inline:dv-inline".into(),
+                seq: 9,
+                count: 1,
+                inline: Some(p::InlineDeletes {
+                    encoding: p::InlineDeletesEncoding::SortedKeys as i32,
+                    payload: vec![1, 7],
+                }),
                 ..Default::default()
             },
         );

@@ -19191,6 +19191,7 @@ dependencies = [
  "http-body-util",
  "itertools 0.14.0",
  "jsonschema",
+ "rand 0.10.4",
  "redact",
  "reqwest 0.13.4",
  "rmcp",
