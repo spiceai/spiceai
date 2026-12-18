@@ -3316,6 +3316,7 @@ mod tests {
                     deletion_type: DeletionType::KeyBased,
                     sequence_number: 0,
                     reinsert_sequence: None,
+                    inline: None,
                 })
                 .await
                 .expect("add delete file");

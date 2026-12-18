@@ -3642,6 +3642,7 @@ dependencies = [
  "bytes",
  "cayenne-metastore-actions",
  "cayenne-metastore-model",
+ "cayenne-text-search",
  "chdb-rust",
  "chrono",
  "cpu-budget",
@@ -3763,6 +3764,17 @@ version = "2.5.0-unstable"
 dependencies = [
  "mimalloc",
  "stateright",
+]
+
+[[package]]
+name = "cayenne-text-search"
+version = "2.5.0-unstable"
+dependencies = [
+ "blake3",
+ "object_store 0.13.2",
+ "snafu",
+ "tantivy",
+ "tokio",
 ]
 
 [[package]]
@@ -14658,7 +14670,11 @@ version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
 dependencies = [
+ "futures-core",
+ "futures-sink",
  "js-sys",
+ "pin-project-lite",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -14778,7 +14794,9 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "opentelemetry 0.33.1",
+ "percent-encoding",
  "portable-atomic",
+ "rand 0.9.4",
  "thiserror 2.0.18",
 ]
 
@@ -19173,6 +19191,7 @@ dependencies = [
  "http-body-util",
  "itertools 0.14.0",
  "jsonschema",
+ "rand 0.10.4",
  "redact",
  "reqwest 0.13.4",
  "rmcp",

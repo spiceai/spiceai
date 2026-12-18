@@ -495,8 +495,11 @@ the GC design.
 carry small typed actions. The exception is the inline tier for small writes
 (decision S2): its rows and deletes ride in records, and in the checkpoint,
 until they are written to a file. Large values (schemas, table statistics, the PK index) are
-immutable blobs named by their content; each reference carries the object's
-BLAKE3 digest, which checks its bytes. Per-file statistics are part of each
+immutable blobs under their table's directory, each written once under a name
+unique to its upload; each reference carries the object's key and BLAKE3
+digest, which checks its bytes. A blob is one of the table's files: the record
+that drops its reference retires it, and GC reclaims it like a data file
+(decision G1). Per-file statistics are part of each
 file's entry, not objects of their own. Opening a dataset reads the latest
 checkpoint plus the records after it. A checkpoint lists the state as
 content-defined pages of about 16 KiB and uploads only the pages its floor's

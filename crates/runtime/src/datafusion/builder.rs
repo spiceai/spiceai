@@ -78,6 +78,7 @@ use runtime_datafusion::{
 use runtime_datafusion_index::analyzer::IndexTableScanExtensionPlanner;
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_object_store::registry::SpiceObjectStoreRegistry;
+use runtime_search::text_match::{TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME, TextMatchToIndexScan};
 use spicepod::component::runtime::{
     CteMaterialization, QueryErrorLogging, SpillCompression as SpiceSpillCompression,
 };
@@ -1279,6 +1280,7 @@ fn with_spice_logical_optimizers(
             Arc::new(acceleration_read),
         );
     }
+    insert_text_match_to_index_scan(&mut optimizer_rules);
     if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
         insert_cayenne_join_reorder_rule(&mut optimizer_rules);
     }
@@ -1304,6 +1306,29 @@ fn insert_regexp_match_null_check_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule 
             .unwrap_or(rules.len());
         rules.insert(insert_at, Arc::new(RegexpMatchNullCheckRewrite::new()));
     }
+}
+
+fn insert_text_match_to_index_scan(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
+    if rules
+        .iter()
+        .any(|rule| rule.name() == TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME)
+    {
+        return;
+    }
+    // Immediately before `push_down_filter`: the rule removes `text_match` from a filter and
+    // swaps the table scan for an index-backed one, and `push_down_filter` then pushes the
+    // remaining predicates into that new scan. Installed after the accelerator's rules so none
+    // of them sits between the two.
+    let insert_at = rules
+        .iter()
+        .position(|rule| rule.name() == "push_down_filter")
+        .unwrap_or(rules.len());
+    rules.insert(
+        insert_at,
+        Arc::new(TextMatchToIndexScan::new(
+            crate::search::util::RuntimeTableProviderExplorer,
+        )),
+    );
 }
 
 fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
@@ -4134,6 +4159,41 @@ mod tests {
                 "spice_ddl_rewrite",
             ],
             "Analyzer rule list or ordering has changed"
+        );
+    }
+
+    /// `text_match_to_index_scan` must run before `push_down_filter`, so the predicates it leaves
+    /// in the filter are pushed into the index-backed scan it creates.
+    #[test]
+    fn test_text_match_rule_runs_before_push_down_filter() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let handle = rt.handle().clone();
+
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            handle,
+        )
+        .build();
+
+        let state = df.ctx.state();
+        let rule_names: Vec<&str> = state.optimizers().iter().map(|r| r.name()).collect();
+        let text_match_position = rule_names
+            .iter()
+            .position(|name| {
+                *name == runtime_search::text_match::TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME
+            })
+            .expect("text_match rule should be registered");
+        let push_down_position = rule_names
+            .iter()
+            .position(|name| *name == "push_down_filter")
+            .expect("DataFusion push_down_filter rule should be registered");
+        assert!(
+            text_match_position < push_down_position,
+            "text_match_to_index_scan must run before push_down_filter"
         );
     }
 

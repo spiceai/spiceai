@@ -111,6 +111,7 @@ fn manifest_row(table_id: &str, snapshot_id: &str) -> SnapshotFile {
         digest: None,
         recorded_statistics: None,
         partition_values: None,
+        sketch_pending: false,
     }
 }
 
@@ -1068,6 +1069,7 @@ async fn add_position_deletes(catalog: &Arc<dyn MetadataCatalog>, table_id: &str
                 deletion_type: crate::metadata::DeletionType::PositionBased,
                 sequence_number: 1,
                 reinsert_sequence: None,
+                inline: None,
             })
             .await
             .expect("add the delete file");

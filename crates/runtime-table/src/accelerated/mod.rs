@@ -110,6 +110,35 @@ pub use snapshots::SnapshotCreationConfig;
 /// view's even before its plan is built.
 pub const VIEW_FEDERATED_SOURCE: &str = "view";
 
+/// The kind of component an acceleration serves, which decides where its status is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComponentKind {
+    Dataset,
+    View,
+}
+
+impl ComponentKind {
+    fn of_source(federated_source: &str) -> Self {
+        if federated_source == VIEW_FEDERATED_SOURCE {
+            Self::View
+        } else {
+            Self::Dataset
+        }
+    }
+
+    fn update_status(
+        self,
+        runtime_status: &status::RuntimeStatus,
+        name: &TableReference,
+        component_status: status::ComponentStatus,
+    ) {
+        match self {
+            Self::Dataset => runtime_status.update_dataset(name, component_status),
+            Self::View => runtime_status.update_view(name, component_status),
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(
@@ -380,6 +409,17 @@ impl AcceleratedTableBuilderError {
     }
 }
 
+/// Whether a table's source holds its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SourceRows {
+    /// The source holds the table's rows, so a refresh may replace the table's with them.
+    #[default]
+    Held,
+    /// The source reads no rows: every row arrives by a write (`sink`, `otlp`), so a refresh
+    /// that replaces the table's rows with the source's would delete them all.
+    None,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -413,6 +453,8 @@ pub struct AcceleratedTable {
     disable_federation: bool,
     /// Controls where writes (INSERT INTO) are directed.
     write_mode: WriteMode,
+    /// Whether the source holds the table's rows.
+    source_rows: SourceRows,
     synchronized_with: Option<SynchronizedTable>,
     /// Child accelerators that should receive cached data when this parent stores new cache entries (caching mode only)
     synchronized_children: caching::SynchronizedChildren,
@@ -431,6 +473,9 @@ pub struct AcceleratedTable {
     last_updated_at: Arc<AtomicI64>,
     /// Sender for batched cache writes. Only used in caching refresh mode.
     batch_write_tx: Option<caching::CacheWriteSender>,
+    /// What the connector this table was built from holds, as the runtime describes it
+    /// ([`Builder::source_contract`]).
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     cluster_role: Option<ClusterRole>,
     /// Schema exposed to user-facing query planning when it differs from the
     /// underlying accelerator's storage schema. Currently set only in caching
@@ -615,6 +660,7 @@ async fn wait_for_writer_load(
     refresher: Arc<refresh::Refresher>,
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
+    kind: ComponentKind,
 ) {
     while !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
@@ -630,17 +676,23 @@ async fn wait_for_writer_load(
     // resolved, even when that happens during the catch-up.
     let mut source_pending = refresher.source_pending();
     refresher.prepare_replica_indexes();
+    let mark_ready = || {
+        refresher.set_initial_load_completed(true);
+        kind.update_status(
+            &runtime_status,
+            &dataset_name,
+            status::ComponentStatus::Ready,
+        );
+    };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
-        refresher.set_initial_load_completed(true);
-        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        mark_ready();
         revision
     } else {
         // Nothing outside the acceleration to keep in step yet: Cayenne's own
         // replica view refresh follows the head, at its idle cadence when no
         // query runs. Readiness does not wait on the source.
-        refresher.set_initial_load_completed(true);
-        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        mark_ready();
         // Only indexes layered over a deferred source can attach later; follow
         // them once that source resolves to a real provider.
         if !source_pending || !refresher.resolve_deferred_source().await {
@@ -806,6 +858,7 @@ pub struct Builder {
     append_stream: Option<ChangesStream>,
     disable_federation: bool,
     write_to_accelerator_only: bool,
+    source_rows: SourceRows,
     dual_write: bool,
     write_back: bool,
     /// Connector-owned durable write-back delivery, when the source provides it.
@@ -860,6 +913,7 @@ pub struct Builder {
     node_local: bool,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
@@ -896,6 +950,7 @@ impl Builder {
             synchronize_with: None,
             disable_federation: false,
             write_to_accelerator_only: false,
+            source_rows: SourceRows::default(),
             dual_write: false,
             write_back: false,
             write_back_deliverer: None,
@@ -933,7 +988,17 @@ impl Builder {
             node_local: false,
             append_grouping: None,
             concurrent_direct_writes: false,
+            source_contract: None,
         }
+    }
+
+    /// Records what the connector the table is built from holds, in the runtime's own
+    /// terms, for the runtime to read back from the table ([`AcceleratedTable::source_contract`]).
+    /// It belongs to the table, so it holds whatever state the table's federated source is
+    /// in, including one a schema change left unresolved.
+    pub fn source_contract(&mut self, contract: Arc<dyn std::any::Any + Send + Sync>) -> &mut Self {
+        self.source_contract = Some(contract);
+        self
     }
 
     /// Override the schema reported by the resulting [`AcceleratedTable`] to
@@ -1059,6 +1124,14 @@ impl Builder {
     /// This is used for a source that discards writes (`sink`).
     pub fn write_to_accelerator_only(&mut self) -> &mut Self {
         self.write_to_accelerator_only = true;
+        self
+    }
+
+    /// Marks the source as reading no rows: every row of the table arrives by a write
+    /// (`sink`, `otlp`). An on-demand refresh that would replace the table's rows with
+    /// the source's is then refused ([`AcceleratedTable::validate_refresh_overrides`]).
+    pub fn source_reads_no_rows(&mut self) -> &mut Self {
+        self.source_rows = SourceRows::None;
         self
     }
 
@@ -1590,6 +1663,7 @@ impl Builder {
                 .last_updated_at()
                 .map_or(AtomicI64::new(0), AtomicI64::new),
         );
+        let kind = ComponentKind::of_source(&self.federated_source);
         let mut refresher = refresh::Refresher::new(
             Arc::clone(&self.runtime_status),
             self.dataset_name.clone(),
@@ -1782,6 +1856,7 @@ impl Builder {
                     Arc::clone(&refresher),
                     Arc::clone(&self.runtime_status),
                     self.dataset_name.clone(),
+                    kind,
                 )));
             }
             Some(SharedAcceleration::Writer { initial_load, .. }) => {
@@ -1989,6 +2064,7 @@ impl Builder {
             refresher,
             disable_federation: self.disable_federation,
             write_mode,
+            source_rows: self.source_rows,
             synchronized_with: self.synchronize_with,
             synchronized_children: Arc::new(RwLock::new(Vec::new())),
             cache_children_closed: Arc::new(AtomicBool::new(false)),
@@ -2006,6 +2082,7 @@ impl Builder {
             node_local: self.node_local,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
+            source_contract: self.source_contract,
         };
         if let Some(prepared_child) = prepared_child {
             let rows = prepared_child.publish().map_err(|source| {
@@ -2241,14 +2318,20 @@ impl AcceleratedTable {
     }
 
     /// Checks one-off refresh overrides against this dataset: the mode must be one an
-    /// on-demand refresh can run, and a `refresh_sql` must parse and select the
-    /// dataset's `time_column`, as the spicepod's `refresh_sql` must at startup.
+    /// on-demand refresh can run, and one that keeps the written rows of a table whose
+    /// source reads none, and a `refresh_sql` must parse and select the dataset's
+    /// `time_column`, as the spicepod's `refresh_sql` must at startup.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidRefreshOverrides`] describing the first problem found.
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
         let refresh = self.refresh_params.read().await.clone();
+        if self.source_rows == SourceRows::None {
+            overrides
+                .validate_keeps_written_rows(&self.dataset_name, &refresh)
+                .context(InvalidRefreshOverridesSnafu)?;
+        }
         let has_primary_key = self.accelerator.constraints().is_some_and(|constraints| {
             !get_primary_keys_from_constraints(constraints, &self.accelerator.schema()).is_empty()
         });
@@ -2328,6 +2411,19 @@ impl AcceleratedTable {
     #[must_use]
     pub fn get_federated_table_ref(&self) -> &Arc<FederatedTable> {
         &self.federated
+    }
+
+    /// The name of the dataset this table was built for, as the dataset loaded with it.
+    #[must_use]
+    pub fn dataset_name(&self) -> &TableReference {
+        &self.dataset_name
+    }
+
+    /// What the connector this table was built from holds ([`Builder::source_contract`]), when
+    /// the runtime recorded one of type `T`.
+    #[must_use]
+    pub fn source_contract<T: 'static>(&self) -> Option<&T> {
+        self.source_contract.as_deref()?.downcast_ref()
     }
 
     /// How a scan of this table must be served, given how far the initial

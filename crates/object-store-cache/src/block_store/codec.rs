@@ -37,8 +37,9 @@ limitations under the License.
 //! The metadata lets a rescan (the slab active at a crash has no index)
 //! restore an object's size, e-tag and modification time. Metadata that does not
 //! fit beside the key and mandatory chunk table is left out. The whole-data
-//! CRC lets a rescan verify a complete entry; the chunk table lets a cache
-//! hit read and verify only the chunks that cover its requested range.
+//! CRC lets a rescan verify a complete entry; the chunk table lets a read
+//! served from the entry read and verify only the chunks that cover its
+//! requested range.
 
 use snafu::ensure;
 
