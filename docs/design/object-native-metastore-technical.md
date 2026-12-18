@@ -2338,8 +2338,9 @@ Replicating data, and the state one way, works with a single writer
   keeps at most 256 unserved states and uses the same rule if it drops older
   ones. The oldest unserved commit still sets the lag and warning time until
   the follower serves another commit. After 60 seconds of waiting, the follower
-  checks presence at most once every 10 seconds. It can still serve a complete
-  version on any poll if its files are already confirmed.
+  also searches newest first for a complete version if the next commit still
+  lacks files. It checks presence at most once every 10 seconds and can still
+  serve a complete version on any poll if its files are already confirmed.
 - **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
   reports the time since the writer committed the oldest read commit that is
   waiting to be served. When a commit becomes served, the gauge holds its
@@ -2349,8 +2350,9 @@ Replicating data, and the state one way, works with a single writer
   contribute to the settled delay. A stalled copy with no newer commit read
   leaves the gauge at its last value. If following fails with a newer commit
   pending, lag keeps growing from that commit's time. The follower logs one
-  warning per error streak. It warns when the oldest pending commit has waited 15 minutes
-  for files and can warn again after the served position advances.
+  warning per error streak. It also warns when the oldest pending version has
+  waited 15 minutes for files, using the head's publication time when the
+  commit time is missing. It can warn again after the served position advances.
 - **Retention.** The writer can delete a replaced file after T, and replicated
   deletes can reach a copy that still serves a state using that file. The
   presence check covers newly referenced objects, so an adopted state can

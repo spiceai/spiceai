@@ -2977,13 +2977,13 @@ impl Inner {
         state: &mut DatasetState,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
     ) -> CatalogResult<(Option<u64>, Option<u64>)> {
-        let mut oldest = None;
+        let mut oldest: Option<u64> = None;
         let mut latest = None;
-        for (index, entry) in entries.into_iter().enumerate() {
+        for entry in entries {
             let records = commit_records(entry.record.payload)?;
             latest = commit_time(&records);
-            if index == 0 {
-                oldest = latest;
+            if let Some(time) = latest {
+                oldest = Some(oldest.map_or(time, |prior| prior.min(time)));
             }
             for record in &records {
                 state.apply(record).map_err(invalid)?;
@@ -3208,6 +3208,83 @@ mod tests {
     const KEY: &str = "cdc-checkpoint";
     const REPLICA_VALUE: &[u8] = b"replica-state";
     const LATEST_VALUE: &[u8] = b"log-latest";
+
+    #[tokio::test]
+    async fn followed_batch_lag_uses_the_oldest_recorded_commit_time() {
+        use object_store::ObjectStoreExt;
+        use object_store_occ::headlog::{HeadLog, Outcome, Writer};
+        use prost::Message;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let config = NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        };
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config.log)
+            .await
+            .expect("create the writer's log");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, 1)
+            .await
+            .expect("open the writer's log");
+        let replica = Domain::open_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            config,
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the replica before any records have committed");
+
+        for (served, times, oldest, timed_revision) in [
+            (0, [0, 1_000], Some(1_000), (1, 1_000)),
+            (1, [3_000, 2_000], Some(2_000), (2, 2_000)),
+            (2, [0, 0], None, (2, 2_000)),
+        ] {
+            for committed_unix_ms in times {
+                let commit = writer.state().head.commit + 1;
+                let record = super::Record {
+                    committed_unix_ms,
+                    actions: vec![super::super::position(
+                        KEY,
+                        "",
+                        Some(commit.to_be_bytes().to_vec()),
+                    )],
+                };
+                let attempt = writer
+                    .prepare_group(vec![record.encode_to_vec().into()])
+                    .await
+                    .expect("prepare the record with its supplied time");
+                assert_eq!(
+                    writer.commit(&attempt).await.expect("publish the record"),
+                    Outcome::Accepted { commit }
+                );
+            }
+            let published = store
+                .head(&prefix.clone().join("head"))
+                .await
+                .expect("read the head's publication time");
+            let published_ms =
+                u64::try_from(published.last_modified.timestamp_millis()).expect("positive time");
+            let mut inner = replica.inner.take().await;
+            let followed = inner.follow(served).await.expect("follow both records");
+            assert_eq!(
+                followed,
+                crate::catalog::FollowedCommits {
+                    revision: served + 1,
+                    oldest_unserved_ms: oldest.or(Some(published_ms)),
+                    timed_revision: Some(timed_revision),
+                }
+            );
+            assert_eq!(
+                value(inner.readers_state()),
+                Some(writer.state().head.commit.to_be_bytes().to_vec())
+            );
+        }
+    }
 
     fn leased_config(identity: &'static str) -> NativeCatalogConfig {
         NativeCatalogConfig {
