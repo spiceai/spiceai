@@ -45,7 +45,8 @@ pub mod metrics;
 pub mod scheduler_deprecation;
 
 pub use check::{
-    CheckError, FORMAT_FILE, FORMAT_VERSION, RUNTIME_STATE_DOCS, StateLocationCheck, check_location,
+    CheckError, FORMAT_FILE, FORMAT_VERSION, RUNTIME_STATE_DOCS, StateLocationCheck,
+    StateLocationRole, check_location,
 };
 
 fn s3_parameters() -> Vec<ParameterSpec> {
@@ -385,6 +386,42 @@ impl StoreIdentity {
         }
         hasher.finalize().to_hex().to_string()
     }
+}
+
+/// The address recorded in a state location's format file.
+fn canonical_location(location: &str) -> Result<String> {
+    let usage = StateFeature::StartupCheck.usage();
+    let url = Url::parse(location).context(InvalidStateLocationSnafu { usage, location })?;
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let key = if scheme == "file" {
+        let invalid = || Error::InvalidFileLocation {
+            usage,
+            location: location.to_string(),
+        };
+        let local_path = url.to_file_path().map_err(|()| invalid())?;
+        object_store::path::Path::from_absolute_path(local_path).map_err(|_| invalid())?
+    } else {
+        object_store::path::Path::from_url_path(url.path()).map_err(|source| {
+            Error::ObjectStoreParse {
+                usage,
+                location: location.to_string(),
+                source: source.into(),
+            }
+        })?
+    };
+    let mut address = format!("{scheme}://");
+    if matches!(scheme, "abfs" | "abfss") && !url.username().is_empty() {
+        // The Hadoop-style ABFS URL puts the container name before the host.
+        address.push_str(url.username());
+        address.push('@');
+    }
+    address.push_str(&host);
+    if !key.as_ref().is_empty() {
+        address.push('/');
+        address.push_str(key.as_ref());
+    }
+    Ok(address)
 }
 
 /// [`build_object_store`] without the metrics: the caller meters the store with
@@ -773,6 +810,35 @@ mod tests {
     }
 
     /// A `runtime.state` `file://` location gives each feature its own folder.
+    #[test]
+    fn state_location_address_uses_the_configured_namespace_and_path() {
+        for (configured, expected) in [
+            (
+                "S3://user:password@US-BUCKET:9000/spice%20data/%252F/?region=test#fragment",
+                "s3://us-bucket/spice data/%2F",
+            ),
+            (
+                "gs://GCS-BUCKET/spice%2Fdata/",
+                "gs://gcs-bucket/spice/data",
+            ),
+            ("gcs://GCS-BUCKET/", "gcs://gcs-bucket"),
+            ("abfs://CONTAINER/spice/", "abfs://container/spice"),
+            (
+                "abfss://container@Account.dfs.core.windows.net/spice%20dir/",
+                "abfss://container@account.dfs.core.windows.net/spice dir",
+            ),
+            (
+                "file://localhost/tmp/spice%20data/",
+                "file:///tmp/spice data",
+            ),
+        ] {
+            assert_eq!(
+                canonical_location(configured).expect("canonical address"),
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn runtime_state_file_location_writes_each_feature_to_its_folder() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
