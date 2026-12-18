@@ -638,6 +638,16 @@ async fn execute_merge(
     // would fail, leaving permanently missing rows.
     let matched_keys = validate_no_duplicate_target_keys(&normalized_batches, &target_key_columns)?;
 
+    // For the same reason, a replacement row whose partition key cannot be
+    // computed is refused before any mutation: the insert would refuse it only
+    // after the delete had committed.
+    if let Some(table) = target_provider.downcast_ref::<CayenneTableProvider>() {
+        table
+            .check_partition_key_computes(&normalized_batches)
+            .await
+            .map_err(DataFusionError::from)?;
+    }
+
     let legs = async {
         // Step 3+4: Delete matched rows from the target.
         //
@@ -818,7 +828,7 @@ fn build_delete_filter(
                     .to_string(),
             ));
         }
-        return Ok(col(key_col).in_list(values, false));
+        return Ok(ident(key_col).in_list(values, false));
     }
 
     // Composite keys: build OR-of-ANDs for exact tuple matching.
@@ -846,7 +856,7 @@ fn build_delete_filter(
             // Build AND of all key column equalities for this row.
             let mut row_and: Option<datafusion::prelude::Expr> = None;
             for (key_col, indices) in &col_indices {
-                let eq_expr = col(key_col.as_str()).eq(lit(ScalarValue::try_from_array(
+                let eq_expr = ident(key_col.as_str()).eq(lit(ScalarValue::try_from_array(
                     batch.column(indices[batch_idx]),
                     row_idx,
                 )?));

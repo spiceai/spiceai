@@ -298,6 +298,7 @@ async fn open_cache(dir: &TempDir, budget: u64) -> Arc<NodeCache> {
             budget_bytes: budget,
             volume: Arc::new(RoomyVolume),
             in_container: false,
+            file_bytes: None,
         })
         .await
         {
@@ -399,6 +400,22 @@ impl Node {
     async fn create(&self, table: &str, data_url: &str) -> Arc<CayenneTableProvider> {
         let provider = self
             .builder(data_url)
+            .create(create_options(table, data_url))
+            .await
+            .expect("create the table");
+        self.register(table, provider)
+    }
+
+    /// [`Self::create`] for a table whose deletion vectors are always
+    /// objects, never inline in the record.
+    async fn create_with_deletion_vector_objects(
+        &self,
+        table: &str,
+        data_url: &str,
+    ) -> Arc<CayenneTableProvider> {
+        let provider = self
+            .builder(data_url)
+            .with_inline_deletion_vectors(cayenne::provider::InlineDeletionVectors::Never)
             .create(create_options(table, data_url))
             .await
             .expect("create the table");
@@ -1028,22 +1045,16 @@ async fn install_replaces_a_closed_disk_cache() {
     let second = open_cache(&second_dir, 8 << 20).await;
     assert!(cayenne::disk_cache::install(
         Arc::clone(&first),
-        first_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        first_dir.path().to_path_buf()
     ));
     assert!(!cayenne::disk_cache::install(
         Arc::clone(&second),
-        second_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        second_dir.path().to_path_buf()
     ));
     cayenne::disk_cache::close_process_disk_cache(std::time::Duration::from_secs(5)).await;
     assert!(cayenne::disk_cache::process_disk_cache().is_none());
     assert!(
-        cayenne::disk_cache::install(
-            Arc::clone(&second),
-            second_dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string()
-        ),
+        cayenne::disk_cache::install(Arc::clone(&second), second_dir.path().to_path_buf()),
         "a closed cache is replaced"
     );
     let installed = cayenne::disk_cache::process_disk_cache().expect("installed");
@@ -1067,7 +1078,7 @@ async fn close_with_no_time_left_still_seals_the_cache() {
     cached.get_range(&path, 0..1000).await.expect("read");
     cache.wait_idle().await;
     let idx = |dir: &TempDir| {
-        std::fs::read_dir(dir.path().join("slabs"))
+        std::fs::read_dir(dir.path().join("blocks").join("slabs"))
             .expect("list")
             .filter(|e| {
                 e.as_ref()
@@ -1081,8 +1092,7 @@ async fn close_with_no_time_left_still_seals_the_cache() {
     assert_eq!(idx(&dir), 0, "the slab being written has no index yet");
     assert!(cayenne::disk_cache::install(
         Arc::clone(&cache),
-        dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        dir.path().to_path_buf()
     ));
     cayenne::disk_cache::close_process_disk_cache(std::time::Duration::ZERO).await;
     assert_eq!(idx(&dir), 1, "the close sealed the slab");
@@ -1098,7 +1108,9 @@ async fn deletion_vector_stays_cached_across_rounds() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = Node::open(&objects, Access::Writer, None).await;
     let data_url = writer.data_url("orders");
-    let written = writer.create("orders", &data_url).await;
+    let written = writer
+        .create_with_deletion_vector_objects("orders", &data_url)
+        .await;
     write(&written, rows(1, 100), InsertOp::Append).await;
     let plan = written
         .delete_from(&writer.ctx.state(), vec![col("id").lt(lit(10_i64))])

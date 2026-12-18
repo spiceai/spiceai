@@ -463,6 +463,617 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
     );
 }
 
+/// What a replica opened fresh on `store` reads for `key`: what the log holds.
+async fn committed_value(store: &Arc<dyn ObjectStore>, key: &str) -> Option<Vec<u8>> {
+    ObjectNativeCatalog::open_with_config(
+        Arc::clone(store),
+        Path::from("catalog"),
+        cayenne::metastore::object_native::NativeCatalogConfig {
+            access: cayenne::metastore::object_native::Access::Replica,
+            ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("a replica opens the log")
+    .sidecar_value(key)
+    .await
+    .expect("the replica reads the key")
+}
+
+/// A dataset's change buffered behind its group commit whose outcome stays
+/// unknown is not acknowledged. Once the log learns the commit landed and
+/// accepts changes again, the buffered change must be in the log or gone for
+/// good: the catalog reads what the log holds, and a later commit does not
+/// carry it.
+#[tokio::test]
+async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_recovery() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+    let lease = head_lease_at(&store, log.clone()).await;
+
+    // A group commit: it lends the head writer to its flight, so other
+    // deferred changes keep buffering while it is in flight.
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+    let buffered = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec()))
+                    .await
+                    .expect("the change buffers while the first commit is in flight");
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !buffered.is_finished(),
+        "the second change waits behind the commit in flight: {:?}",
+        buffered.await
+    );
+
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+    let buffered_error = buffered
+        .await
+        .expect("the buffered change's task")
+        .expect_err("the buffered change is not acknowledged");
+    eprintln!("buffered change answered: {buffered_error}");
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    eprintln!(
+        "orders' writer generation before {lease}, after recovery {}",
+        head_lease_at(&store, log.clone()).await
+    );
+
+    let here = catalog
+        .sidecar_value("spice_sys_checkpoint/orders")
+        .await
+        .expect("read the buffered key");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("after recovery: catalog reads {here:?}, the log holds {committed:?}");
+    assert_eq!(
+        here, committed,
+        "after recovery the catalog reads a change the log does not hold"
+    );
+
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"3".to_vec()))
+        .await
+        .expect("a later change commits");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("after the next commit: the log holds {committed:?}");
+    assert_eq!(
+        committed, None,
+        "a change answered as not acknowledged was committed by a later commit"
+    );
+}
+
+/// A write waiting behind a group commit whose outcome stays unknown, which
+/// checks for its change only after the log reopened and committed other
+/// writes, is not acknowledged: its change was dropped by the reopen.
+#[tokio::test]
+async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commits() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+
+    // The waiting write: polled until it buffers its change and waits for
+    // the commit in flight, then left unpolled, as a task the scheduler does
+    // not reach for a while.
+    let mut waiting = Box::pin({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    tokio::select! {
+        early = &mut waiting => panic!("the write waits behind the commit in flight: {early:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+
+    // The commit in flight lands, its response is lost, and the log cannot
+    // read its head: the outcome stays unknown.
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+
+    // The log reopens from what committed, dropping the waiting write's change.
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Other writes commit after the reopen.
+    cayenne::catalog::with_deferred_commits(async {
+        for lsn in 3..40_u32 {
+            catalog
+                .set_sidecar_value(
+                    "spice_sys_applied_lsn/orders",
+                    Some(lsn.to_string().into_bytes()),
+                )
+                .await?;
+        }
+        catalog.commit_pending_for(&orders).await
+    })
+    .await
+    .expect("later writes commit");
+
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
+        .await
+        .expect("the waiting write is answered");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("waiting write answered {answered:?}; the log holds {committed:?}");
+    assert_eq!(
+        committed, None,
+        "the reopen dropped the waiting write's change"
+    );
+    assert!(
+        answered.is_err(),
+        "a write whose change the log does not hold was acknowledged"
+    );
+}
+
+/// A scope that buffered a change behind a group commit whose outcome stays
+/// unknown, and starts its flush only after the log reopened and dropped that
+/// change, is not acknowledged: nothing of the scope is left to wait for, but
+/// its change was never saved.
+#[tokio::test]
+async fn a_scope_that_flushes_only_after_a_reopen_dropped_its_change_is_not_acknowledged() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+
+    // The scope buffers its change, then waits before it flushes.
+    let (buffered_tx, buffered_rx) = tokio::sync::oneshot::channel();
+    let (flush_tx, flush_rx) = tokio::sync::oneshot::channel::<()>();
+    let scope = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec()))
+                    .await?;
+                buffered_tx.send(()).expect("report the change buffered");
+                flush_rx.await.expect("told to flush");
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    buffered_rx.await.expect("the scope buffered its change");
+
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    flush_tx.send(()).expect("let the scope flush");
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(20), scope)
+        .await
+        .expect("the scope's flush is answered")
+        .expect("the scope's task");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("scope answered {answered:?}; the log holds {committed:?}");
+    assert_eq!(committed, None, "the reopen dropped the scope's change");
+    assert!(
+        answered.is_err(),
+        "a scope whose change the log does not hold was acknowledged"
+    );
+}
+
+/// The owner of a same-record scope commits after the scope returns. When a
+/// reopen dropped the scope's change in between, the owner's commit through
+/// the scope's [`cayenne::catalog::AfterCommit`] is not acknowledged.
+#[tokio::test]
+async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_not_acknowledged() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+
+    // The scope buffers its change and returns; its owner commits later.
+    let (written, after_commit) = cayenne::catalog::with_same_record_commits(
+        catalog.set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec())),
+    )
+    .await;
+    written.expect("the change buffers");
+
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        after_commit.commit_pending_for(catalog.as_ref(), &orders),
+    )
+    .await
+    .expect("the owner's commit is answered");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("owner answered {answered:?}; the log holds {committed:?}");
+    assert_eq!(committed, None, "the reopen dropped the scope's change");
+    assert!(
+        answered.is_err(),
+        "an owner whose scope's change the log does not hold was acknowledged"
+    );
+}
+
+/// One group commit of more changes than any fixed number of outcomes kept
+/// is acknowledged: the outcomes its own flush waits on are never dropped.
+#[tokio::test]
+async fn a_group_commit_of_many_changes_is_acknowledged() {
+    use cayenne::MetadataCatalog;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+        .await
+        .expect("create the catalog");
+    let orders = create(&catalog, "orders").await;
+    let changes: u64 = 70_000;
+    cayenne::catalog::with_deferred_commits(async {
+        for n in 1..=changes {
+            catalog
+                .set_sidecar_value(
+                    "spice_sys_checkpoint/orders",
+                    Some(n.to_be_bytes().to_vec()),
+                )
+                .await?;
+        }
+        catalog.commit_pending_for(&orders).await
+    })
+    .await
+    .expect("a large group commit is acknowledged");
+    assert_eq!(
+        committed_value(&store, "spice_sys_checkpoint/orders").await,
+        Some(changes.to_be_bytes().to_vec())
+    );
+}
+
+/// A group commit whose caller stops waiting while the commit uploads its
+/// spilled record. The changes it took are either in the log or gone: the
+/// catalog reads what the log holds, then and after the next commit.
+#[tokio::test]
+async fn a_group_commit_whose_caller_stops_during_its_spill_keeps_reads_on_the_log() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                log: object_store_occ::headlog::HeadLogConfig {
+                    spill_above_bytes: 64,
+                    ..object_store_occ::headlog::HeadLogConfig::default()
+                },
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let prefix = log.to_string();
+    // Hold the spilled record's upload: a create-only write under orders' log
+    // that is not its head.
+    faults.arm(
+        Op::Create,
+        move |path: &Path| path.as_ref().starts_with(&prefix) && !path.as_ref().ends_with("/head"),
+        Fault::Hold,
+    );
+    let value = vec![b'x'; 256];
+    let flush = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        let value = value.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(value))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_held(None))
+        .await
+        .expect("the group commit uploads its spilled record");
+    flush.abort();
+    let aborted = flush.await;
+    assert!(
+        aborted.is_err_and(|error| error.is_cancelled()),
+        "the caller stopped"
+    );
+    faults.clear_rules();
+    faults.deliver(held).await.expect("the held upload lands");
+    faults.respond(held).expect("release the upload's response");
+
+    let here = catalog.sidecar_value("spice_sys_checkpoint/orders").await;
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!(
+        "after the stopped commit: catalog reads {:?}, the log holds {:?}",
+        here.as_ref().map(|v| v.as_ref().map(Vec::len)),
+        committed.as_ref().map(Vec::len)
+    );
+    if let Ok(here) = here {
+        assert_eq!(
+            here, committed,
+            "the catalog reads a change the log does not hold"
+        );
+    }
+    let later = catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"3".to_vec()))
+        .await;
+    let here = catalog.sidecar_value("spice_sys_checkpoint/orders").await;
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!(
+        "after the next commit ({:?}): catalog reads {:?}, the log holds {:?}",
+        later.as_ref().map(|()| "ok"),
+        here.as_ref().map(|v| v.as_ref().map(Vec::len)),
+        committed.as_ref().map(Vec::len)
+    );
+    later.expect("the log accepts changes again");
+    assert_eq!(
+        here.expect("the catalog reads once the log accepts changes again"),
+        committed,
+        "the catalog reads a change the log does not hold"
+    );
+}
+
+async fn head_lease_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
+    let (reader, _) = Reader::open(Arc::clone(store), log)
+        .await
+        .expect("open the head log");
+    reader.state().head.lease
+}
+
 /// Another writer took the log over: the old catalog's commit is fenced, it
 /// refuses further work, and its change is not in the log.
 #[tokio::test]
@@ -1377,6 +1988,97 @@ mod data_path {
             }
             overwrite_with_lost_response(true, inline, true, 100).await;
         }
+    }
+
+    /// A delete that empties one file and keeps five rows of another, so its
+    /// commit takes the first file out and writes a vector for the second,
+    /// whose commit lands, or does not, with its response lost while the head
+    /// cannot be read. The delete is not acknowledged, and the table refuses
+    /// queries until it reloads, then serves what the store holds.
+    async fn file_removing_delete_with_lost_response(landed: bool) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let placed = place_with_config(
+            &store,
+            &shared,
+            "orders",
+            true,
+            None,
+            false,
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                // Each insert stays its own file.
+                compaction_trigger_files: 1_000,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        insert(&placed.ctx, "orders", 1, 10)
+            .await
+            .expect("first file");
+        insert(&placed.ctx, "orders", 11, 20)
+            .await
+            .expect("second file");
+        let before: Vec<(i64, i64)> = (1..=20).map(|id| (id, id * 10)).collect();
+        assert_eq!(rows(&placed.ctx).await, before);
+        let mut reopens = native.reopen_watch("orders").expect("reopen requests");
+        let head = dataset_head(&native, "orders");
+        let cas_head = head.clone();
+        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Hold);
+        let ctx = placed.ctx.clone();
+        let delete = tokio::spawn(async move {
+            ctx.sql("DELETE FROM orders WHERE id <= 15")
+                .await?
+                .collect()
+                .await
+        });
+        let request =
+            tokio::time::timeout(std::time::Duration::from_secs(15), faults.wait_held(None))
+                .await
+                .expect("the delete attempts a head CAS");
+        let get_head = head.clone();
+        faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
+        if landed {
+            faults.deliver(request).await.expect("the delete lands");
+        } else {
+            let retry_head = head.clone();
+            faults.fail_while(Op::Cas, move |path: &Path| path == &retry_head);
+        }
+        faults.drop_response(request).expect("the response is lost");
+        let deleted = tokio::time::timeout(std::time::Duration::from_secs(70), delete)
+            .await
+            .expect("the delete resolves")
+            .expect("the delete task");
+        deleted.expect_err("a delete whose outcome is unknown is not acknowledged");
+        let refused = count(&placed.ctx, "orders")
+            .await
+            .expect_err("a delete whose outcome is unknown refuses queries")
+            .to_string();
+        assert!(
+            refused.contains("writes and queries are refused until the dataset reloads"),
+            "{refused}"
+        );
+        faults.clear_rules();
+        tokio::time::timeout(std::time::Duration::from_secs(30), reopens.changed())
+            .await
+            .expect("the dataset asks to reload once its log serves reads")
+            .expect("the log is open");
+        let placed = place(&store, &shared, "orders", false, Some(placed.data_url)).await;
+        let after: Vec<(i64, i64)> = (16..=20).map(|id| (id, id * 10)).collect();
+        let expected = if landed { after } else { before };
+        assert_eq!(rows(&placed.ctx).await, expected, "landed: {landed}");
+    }
+
+    #[tokio::test]
+    async fn a_file_removing_delete_whose_outcome_is_unknown_refuses_queries_until_reload() {
+        tokio::join!(
+            file_removing_delete_with_lost_response(true),
+            file_removing_delete_with_lost_response(false),
+        );
     }
 
     #[tokio::test]
@@ -3005,10 +3707,21 @@ fn protected_snapshot<'a>(
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
+        full_text_run: None,
     }
 }
 
 use crate::common::one_file;
+
+/// `keys` without the table's blobs (`blobs/<id>`), and how many blobs there
+/// were.
+fn split_blob_keys(
+    keys: std::collections::BTreeSet<String>,
+) -> (std::collections::BTreeSet<String>, usize) {
+    let (blobs, files): (std::collections::BTreeSet<String>, _) =
+        keys.into_iter().partition(|key| key.starts_with("blobs/"));
+    (files, blobs.len())
+}
 
 /// A retirement licenses deleting files only once it is committed. While the
 /// change that takes a protected snapshot's file out of the live set is
@@ -3040,9 +3753,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes live files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes live files, and the table's schema blob"
     );
 
     cayenne::catalog::with_deferred_commits(async {
@@ -3085,9 +3799,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes retired files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes retired files, and the table's schema blob"
     );
 
     // A successor reads the record from storage alone, and fences this catalog.
@@ -3165,21 +3880,35 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let orders = create(&catalog, "orders").await;
     let before = dataset_head_commit(&store, "orders").await;
 
-    let statistics_blob = b"statistics whose upload is held".to_vec();
+    // Column statistics too large to carry in the record (8 KiB at most), so
+    // they upload.
+    let statistics_blob = vec![b's'; 64 * 1024];
     let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
     // Hold both blob uploads, so a commit waiting on either one shows. A rule
-    // holds one request, so each blob gets its own.
-    for blob in [&statistics_blob, &ndv_sketches] {
-        let digest = blake3::hash(blob).to_hex().to_string();
+    // holds one request, so each blob gets its own. Each is created once under
+    // the table's `blobs/`.
+    let table_blobs = format!("/{orders}/blobs/");
+    for _ in 0..2 {
+        let table_blobs = table_blobs.clone();
         faults.arm(
-            Op::Put,
-            move |path| {
-                path.as_ref().contains("/objects/blobs/")
-                    && path.as_ref().ends_with(digest.as_str())
-            },
+            Op::Create,
+            move |path| path.as_ref().contains(&table_blobs),
             Fault::Hold,
         );
     }
+    let blob_keys = |keys: Option<std::collections::BTreeSet<String>>| {
+        keys.expect("settled state")
+            .into_iter()
+            .filter(|key| key.starts_with("blobs/"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let schema_only = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(schema_only.len(), 1, "the table's schema blob");
     let update = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let stats = TableStatistics {
@@ -3188,6 +3917,7 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
             num_rows: 7,
             num_rows_exact: true,
             ndv_sketches: Some(ndv_sketches.clone()),
+            sketched_files: Vec::new(),
         };
         async move { catalog.upsert_table_statistics(&stats).await }
     });
@@ -3215,6 +3945,19 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let mut still_held = faults.held_ids();
     still_held.sort_unstable();
     assert_eq!(still_held, held, "both uploads are still held");
+    // An upload no commit names yet counts as named, so the orphan sweep
+    // never retires it, whatever its age.
+    let while_held = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(
+        (while_held.len(), while_held.is_superset(&schema_only)),
+        (3, true),
+        "the schema blob and both held uploads: {while_held:?}"
+    );
     assert!(
         catalog
             .get_table_statistics(&orders)
@@ -3244,4 +3987,15 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     assert_eq!(stored.ndv_sketches, Some(ndv_sketches));
     assert_eq!(stored.num_rows, 7);
     assert!(stored.num_rows_exact);
+    // Once committed, the uploads are named by the state, not held.
+    assert_eq!(
+        blob_keys(
+            catalog
+                .committed_file_keys(&orders)
+                .await
+                .expect("read committed keys")
+        ),
+        while_held,
+        "the schema, statistics and NDV blobs, live"
+    );
 }

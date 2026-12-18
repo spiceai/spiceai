@@ -42,6 +42,10 @@ For version `vX.Y.Z`:
 
 The open-source release supports only the latest release for security updates (see [`SECURITY.md`](../SECURITY.md)), so open-source security patches are cut only from the latest minor release branch.
 
+## GitHub release publishing setup
+
+Install a GitHub App on `spiceai/spiceai` with repository permissions `Contents: write` and `Workflows: write`. In the `github-publish` environment, set `RELEASE_APP_CLIENT_ID` to the App's client ID and store its private key as the `RELEASE_APP_PRIVATE_KEY` environment secret. After a reviewer approves the `publish` job, it mints a short-lived token for this repository and uses it to publish at the built commit. [GitHub's release API documents the workflow permission requirement.](https://docs.github.com/en/rest/releases/releases#update-a-release)
+
 ## Endgame issue
 
 Create a [Milestone Endgame](https://github.com/spiceai/spiceai/issues/new?assignees=&labels=endgame&projects=&template=end_game.md&title=v0.x.x-alpha+Endgame) issue to track the checklist needed for a specific milestone release.

@@ -30,14 +30,14 @@ use futures::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::testing::{
-    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning, entry_len,
+    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Stream, Tuning, entry_len,
 };
 use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, assert_same, config, data, is_not_found, open_retrying, poll_until,
-    put, reclaim_one, slab_files,
+    FaultStore, MIB, TestStore, assert_same, blocks_dir, config, data, is_not_found, open_retrying,
+    poll_until, put, reclaim_one, slab_dir, slab_files,
 };
 
 const NS: &str = "s3://bucket/";
@@ -141,7 +141,9 @@ async fn failed_eviction_turns_the_namespace_off_and_forwards_the_delete() {
     put(&store, a.as_ref(), &a_bytes).await;
     put(&store, b.as_ref(), &b_bytes).await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
+    let slabs = SlabStore::open(&blocks_dir(tmp.path()), 256 * MIB)
+        .await
+        .expect("slabs");
     let failing = Arc::new(FaultStore::new(slabs));
     let cache = testing::with_block_store(
         config(tmp.path()),
@@ -388,7 +390,7 @@ async fn failed_tombstone_never_brings_evicted_bytes_back_after_restart() {
         read_all(&cached, &a, &old).await;
         cache.wait_idle().await;
         assert_eq!(cache.stats().entries, 2);
-        let del = only_slab(tmp.path()).with_extension("del");
+        let del = only_slab(&blocks_dir(tmp.path())).with_extension("del");
         std::fs::create_dir(&del).expect("block the tombstone file");
         cached.delete(&a).await.expect("delete a");
         assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
@@ -513,7 +515,7 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
     };
     let small = key("t/small.vortex", 4096);
     slabs
-        .put(&small, data(40, 4096), &StoredMeta::NONE)
+        .put(&small, data(40, 4096), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put small");
     let del = tmp.path().join("slabs").join("slab-00000000.del");
@@ -527,7 +529,11 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
         let slabs = Arc::clone(&slabs);
         let big = big.clone();
         let bytes = Bytes::from(vec![7u8; usize::try_from(big_len).expect("len")]);
-        tokio::spawn(async move { slabs.put(&big, bytes, &StoredMeta::NONE).await })
+        tokio::spawn(async move {
+            slabs
+                .put(&big, bytes, &StoredMeta::NONE, Stream::Fill)
+                .await
+        })
     };
     poll_until(
         Duration::from_secs(5),
@@ -565,10 +571,12 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
     );
 }
 
-/// A cache over a slab store in `dir` whose removals fail when `fail_remove`
-/// is set, leaving the entries on disk.
+/// A cache in `dir` over a slab store in its blocks' folder whose removals
+/// fail when `fail_remove` is set, leaving the entries on disk.
 async fn failing_cache(dir: &std::path::Path) -> (Arc<NodeCache>, Arc<FaultStore>, Arc<SlabStore>) {
-    let slabs = SlabStore::open(dir, 256 * MIB).await.expect("slabs");
+    let slabs = SlabStore::open(&blocks_dir(dir), 256 * MIB)
+        .await
+        .expect("slabs");
     let failing = Arc::new(FaultStore::new(Arc::clone(&slabs) as Arc<dyn BlockStore>));
     let cache = testing::with_block_store(
         config(dir),
@@ -632,7 +640,8 @@ async fn failed_slab_eviction_is_not_forgotten_by_a_restart() {
     let (old, new) = (data(10, 2 * MIB), data(11, 2 * MIB));
     put(&store, a.as_ref(), &old).await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let slab_dir = tmp.path().join("slabs");
+    let blocks = blocks_dir(tmp.path());
+    let slabs_dir = slab_dir(&blocks);
     {
         let cache = open(tmp.path()).await;
         let cached = wrap(&cache, &store);
@@ -640,23 +649,23 @@ async fn failed_slab_eviction_is_not_forgotten_by_a_restart() {
         cache.wait_idle().await;
         assert_eq!(cache.stats().entries, 2);
         assert!(
-            std::fs::read_dir(&slab_dir)
+            std::fs::read_dir(&slabs_dir)
                 .expect("slab dir")
                 .flatten()
                 .all(|e| !e.file_name().to_string_lossy().ends_with(".del")),
             "no tombstone file yet, so the append must create one"
         );
         let mode = |m| std::fs::Permissions::from_mode(m);
-        std::fs::set_permissions(&slab_dir, mode(0o500)).expect("read-only slabs");
+        std::fs::set_permissions(&slabs_dir, mode(0o500)).expect("read-only slabs");
         let put = cached.put(&a, PutPayload::from_bytes(new.clone())).await;
-        std::fs::set_permissions(&slab_dir, mode(0o700)).expect("writable slabs");
+        std::fs::set_permissions(&slabs_dir, mode(0o700)).expect("writable slabs");
         put.expect("the overwrite is forwarded although the eviction failed");
         assert_eq!(cache.disabled().len(), 1, "the namespace is off");
         assert!(
-            tmp.path().join("DISCARD").exists(),
+            blocks.join("DISCARD").exists(),
             "the discard marker is written"
         );
-        let slab_files = std::fs::read_dir(&slab_dir)
+        let slab_files = std::fs::read_dir(&slabs_dir)
             .expect("slab dir")
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".dat"))
@@ -674,16 +683,65 @@ async fn failed_slab_eviction_is_not_forgotten_by_a_restart() {
         0,
         "the reopened cache discarded every entry"
     );
-    assert!(
-        !tmp.path().join("DISCARD").exists(),
-        "the marker is cleared"
-    );
+    assert!(!blocks.join("DISCARD").exists(), "the marker is cleared");
     let cached = wrap(&cache, &store);
     let gets = store.gets();
     read_all(&cached, &a, &new).await;
     assert_eq!(store.gets() - gets, 1, "read from the store");
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, 2, "only the new bytes are cached");
+}
+
+/// The discard marker counts only in the blocks' folder: one in the tier's
+/// root belongs to no block and is left as it is, every entry kept; one in
+/// `blocks/` empties the blocks at the next open and is then removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discard_marker_counts_only_in_the_blocks_folder() {
+    let store = Arc::new(TestStore::default());
+    let a = Path::from("t/a.vortex");
+    let bytes = data(12, 2 * MIB);
+    put(&store, a.as_ref(), &bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    {
+        let cache = open(tmp.path()).await;
+        read_all(&wrap(&cache, &store), &a, &bytes).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 2);
+        cache.close().await.expect("close");
+    }
+    let in_root = tmp.path().join("DISCARD");
+    std::fs::write(&in_root, b"in the root").expect("marker in the root");
+    {
+        let cache = open(tmp.path()).await;
+        assert_eq!(cache.stats().entries, 2, "a marker in the root is ignored");
+        let gets = store.gets();
+        read_all(&wrap(&cache, &store), &a, &bytes).await;
+        assert_eq!(store.gets() - gets, 0, "served from the blocks");
+        cache.close().await.expect("close");
+    }
+    assert_eq!(
+        std::fs::read(&in_root).expect("read the root's file"),
+        b"in the root",
+        "the root's file is left as it is"
+    );
+
+    let in_blocks = blocks_dir(tmp.path()).join("DISCARD");
+    std::fs::write(&in_blocks, b"in the blocks").expect("marker in the blocks");
+    let cache = open(tmp.path()).await;
+    assert_eq!(
+        cache.stats().entries,
+        0,
+        "the blocks' marker empties the blocks"
+    );
+    assert!(!in_blocks.exists(), "the marker is removed");
+    assert_eq!(
+        std::fs::read(&in_root).expect("read the root's file"),
+        b"in the root",
+        "the root's file is left as it is"
+    );
+    let gets = store.gets();
+    read_all(&wrap(&cache, &store), &a, &bytes).await;
+    assert_eq!(store.gets() - gets, 1, "read from the store");
 }
 
 /// When neither the eviction nor the record that the cache must be
@@ -706,11 +764,12 @@ async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
     let errors = cache.stats().evict_errors;
     failing.fail_remove.store(true, Ordering::SeqCst);
     // A directory nothing can be created in: the record cannot be written.
+    let blocks = blocks_dir(tmp.path());
     let mode = |m| std::fs::Permissions::from_mode(m);
-    std::fs::set_permissions(tmp.path(), mode(0o500)).expect("read-only");
+    std::fs::set_permissions(&blocks, mode(0o500)).expect("read-only");
     let put = cached.put(&a, PutPayload::from_bytes(new.clone())).await;
-    let marker_written = tmp.path().join("DISCARD").exists();
-    std::fs::set_permissions(tmp.path(), mode(0o700)).expect("writable");
+    let marker_written = blocks.join("DISCARD").exists();
+    std::fs::set_permissions(&blocks, mode(0o700)).expect("writable");
     put.expect("the overwrite reaches the store although its eviction failed");
     assert!(!marker_written, "the discard marker could not be written");
     let in_store = store
@@ -740,8 +799,12 @@ async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
     );
     let last = cache.last_error().expect("an error is recorded");
     assert!(
-        last.contains("discarded when it next opens"),
+        last.contains("the warm tier's blocks must be discarded when it next opens"),
         "the recorded error names the unwritten record: {last}"
+    );
+    assert!(
+        last.contains(&blocks.display().to_string()),
+        "the recorded error names the folder the record goes in: {last}"
     );
     cached
         .delete(&a)

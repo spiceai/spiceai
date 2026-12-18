@@ -26,7 +26,7 @@ use data_components::update::{key_collision_message, null_key_message};
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::execute_stream;
 use datafusion_common::{DataFusionError, Result};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ident, lit};
 use futures::TryStreamExt;
 
 /// Checks the rows an `UPDATE` will write, before it deletes anything: no new key
@@ -62,7 +62,7 @@ impl UpdateKeyCheck {
         // A row whose filter is NULL is not updated, so it keeps its key.
         let untouched = LogicalPlanBuilder::from(scan)
             .filter(filter.unwrap_or_else(|| lit(true)).is_not_true())?
-            .project(primary_key.iter().map(|column| col(column.as_str())))?
+            .project(primary_key.iter().map(|column| ident(column.as_str())))?
             .build()?;
         Ok(Some(Self {
             dataset: dataset.to_string(),

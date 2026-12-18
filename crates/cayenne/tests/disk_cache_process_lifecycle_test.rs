@@ -65,11 +65,7 @@ async fn a_closed_disk_cache_is_not_returned_to_later_catalogs() {
         let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
             .await
             .expect("open cache");
-        assert!(cayenne::disk_cache::install(
-            cache,
-            cache_dir,
-            "s3://bucket/state/".to_string()
-        ));
+        assert!(cayenne::disk_cache::install(cache, cache_dir));
     }));
     let opened = cayenne::disk_cache::process_disk_cache_or_open()
         .await
@@ -97,11 +93,7 @@ async fn a_later_runtime_reopens_the_closed_cache_directory() {
             let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
                 .await
                 .expect("open the cache in the directory");
-            assert!(cayenne::disk_cache::install(
-                cache,
-                cache_dir,
-                "s3://bucket/state/".to_string()
-            ));
+            assert!(cayenne::disk_cache::install(cache, cache_dir));
         })
     };
     assert!(register(dir.path().to_path_buf()));
@@ -142,11 +134,7 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
             let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
                 .await
                 .expect("open cache");
-            assert!(cayenne::disk_cache::install(
-                cache,
-                cache_dir,
-                "s3://bucket/state/".to_string()
-            ));
+            assert!(cayenne::disk_cache::install(cache, cache_dir));
         }
     }));
     let first = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
@@ -203,7 +191,7 @@ async fn close_during_a_stuck_open_returns_within_its_time() {
                 .await
                 .expect("open cache");
             installed.store(
-                cayenne::disk_cache::install(cache, cache_dir, "s3://bucket/state/".to_string()),
+                cayenne::disk_cache::install(cache, cache_dir),
                 Ordering::SeqCst,
             );
         }
@@ -255,8 +243,7 @@ async fn a_refused_cache_is_closed() {
     let first = open(first_dir.path()).await.expect("open the first cache");
     assert!(cayenne::disk_cache::install(
         first,
-        first_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        first_dir.path().to_path_buf()
     ));
 
     let second = open(second_dir.path())
@@ -277,12 +264,15 @@ async fn a_refused_cache_is_closed() {
     second.wait_idle().await;
     assert_eq!(second.stats().entries, 1, "the put was written through");
     drop(store);
-    let idx = second_dir.path().join("slabs").join("slab-00000000.idx");
+    let idx = second_dir
+        .path()
+        .join("blocks")
+        .join("slabs")
+        .join("slab-00000000.idx");
     assert!(!idx.exists(), "the slab being written has no index yet");
     assert!(!cayenne::disk_cache::install(
         second,
-        second_dir.path().to_path_buf(),
-        "s3://bucket/state/".to_string()
+        second_dir.path().to_path_buf()
     ));
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -356,13 +346,16 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
         cache.close().await.expect("close the cache");
     }
     std::fs::write(
-        dir.path().join("slabs").join("slab-00000000.idx"),
+        dir.path()
+            .join("blocks")
+            .join("slabs")
+            .join("slab-00000000.idx"),
         b"not a slab index",
     )
     .expect("corrupt the first file's index");
     // The second file is rescanned at open, and its index cannot be written:
     // a directory is where the index's temporary file goes.
-    let slabs = dir.path().join("slabs");
+    let slabs = dir.path().join("blocks").join("slabs");
     std::fs::remove_file(slabs.join("slab-00000001.idx")).expect("remove the second index");
     std::fs::create_dir(slabs.join("slab-00000001.idx.tmp")).expect("block the index write");
 
@@ -389,24 +382,21 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     // cached from a thread without this subscriber.
     let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
     let installed = tracing::subscriber::with_default(subscriber, || {
-        cayenne::disk_cache::install(
-            cache,
-            dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string(),
-        )
+        cayenne::disk_cache::install(cache, dir.path().to_path_buf())
     });
     assert!(installed, "the cache was installed");
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne disk cache dropped 1 of 2 cache files in '{}' at startup because they failed their checks, so their data will be read from the object store again.",
-        dir.path().display()
+        "WARN cayenne::disk_cache: The Cayenne warm tier dropped 1 of 2 files in '{blocks}' at startup because they failed their checks. Check the disk that holds '{blocks}'. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        blocks = dir.path().join("blocks").display()
     );
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
     let idx = slabs.join("slab-00000001.idx");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne disk cache failed to write the index of 1 cache file in '{dir}' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '{dir}'. Cause: Failed to write cache file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
-        dir = dir.path().display(),
+        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so every start takes longer. Check the disk that holds '{root}'. Cause: Failed to write warm tier file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        dir = dir.path().join("blocks").display(),
+        root = dir.path().display(),
         idx = idx.display(),
     );
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
@@ -464,17 +454,16 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
         .enable_all()
         .build()
         .expect("idle runtime");
-    assert!(idle.block_on(async {
-        cayenne::disk_cache::install(
-            cache,
-            dir.path().to_path_buf(),
-            "s3://bucket/state/".to_string(),
-        )
-    }));
+    assert!(idle.block_on(async { cayenne::disk_cache::install(cache, dir.path().to_path_buf()) }));
     // The close cannot write the index of the file being written: a
     // directory is where the index's temporary file goes.
-    std::fs::create_dir(dir.path().join("slabs").join("slab-00000000.idx.tmp"))
-        .expect("block the index write");
+    std::fs::create_dir(
+        dir.path()
+            .join("blocks")
+            .join("slabs")
+            .join("slab-00000000.idx.tmp"),
+    )
+    .expect("block the index write");
 
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = Capture(Arc::clone(&captured));
@@ -495,11 +484,148 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
     let output =
         String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
     let failed = format!(
-        "WARN cayenne::disk_cache: The Cayenne disk cache at '{}' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: ",
+        "WARN cayenne::disk_cache: The Cayenne warm tier at '{}' did not close cleanly, so the next start takes longer. Cause: ",
         dir.path().display()
     );
     assert_eq!(output.matches(&failed).count(), 1, "{output}");
     assert_eq!(output.matches("WARN").count(), 1, "{output}");
     assert!(cayenne::disk_cache::process_disk_cache().is_none());
     drop(idle);
+}
+
+/// The warm tier's metrics follow the runtime's registration: nothing before
+/// one; holds nothing from the start when the reason was logged at startup or
+/// is an INFO for the first catalog; for an opener, nothing until its open
+/// finishes, then holds nothing if it installed no cache, or the open cache's
+/// statistics; and nothing again after the runtime's shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_tier_metrics_follow_the_registration() {
+    use cayenne::disk_cache::{ProcessDiskCacheMetrics, process_disk_cache_metrics};
+    crate::common::require_process_per_test("it registers the process disk cache");
+    let holds_nothing = || {
+        matches!(
+            process_disk_cache_metrics(),
+            Some(ProcessDiskCacheMetrics::HoldsNothing)
+        )
+    };
+    assert!(process_disk_cache_metrics().is_none());
+
+    assert!(cayenne::disk_cache::register_holds_nothing());
+    assert!(holds_nothing(), "a reason logged at startup");
+    assert!(
+        cayenne::disk_cache::process_disk_cache_or_open()
+            .await
+            .is_none()
+    );
+    assert!(holds_nothing(), "after the first catalog");
+    cayenne::disk_cache::close_process_disk_cache(Duration::ZERO).await;
+    assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
+
+    assert!(cayenne::disk_cache::register_deferred_info(
+        "The Cayenne warm tier holds nothing".to_string()
+    ));
+    assert!(holds_nothing(), "an INFO for the first catalog");
+    assert!(
+        cayenne::disk_cache::process_disk_cache_or_open()
+            .await
+            .is_none()
+    );
+    assert!(holds_nothing(), "after the INFO was logged");
+    cayenne::disk_cache::close_process_disk_cache(Duration::ZERO).await;
+    assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
+
+    // An open that finishes without installing a cache, as one that found
+    // no room or failed: nothing while it runs, then holds nothing.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    assert!(cayenne::disk_cache::register_opener({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move || async move {
+            started.notify_one();
+            release.notified().await;
+        }
+    }));
+    assert!(
+        process_disk_cache_metrics().is_none(),
+        "before the opener runs"
+    );
+    let first_catalog = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
+    started.notified().await;
+    assert!(
+        process_disk_cache_metrics().is_none(),
+        "while the open runs"
+    );
+    release.notify_one();
+    assert!(
+        first_catalog.await.expect("first catalog").is_none(),
+        "the opener installed no cache"
+    );
+    assert!(holds_nothing(), "after an open that installed no cache");
+    cayenne::disk_cache::close_process_disk_cache(Duration::ZERO).await;
+    assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
+
+    let dir = tempfile::TempDir::new().expect("cache dir");
+    let cache_dir = dir.path().to_path_buf();
+    assert!(cayenne::disk_cache::register_opener(move || async move {
+        let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
+            .await
+            .expect("open cache");
+        assert!(cayenne::disk_cache::install(cache, cache_dir));
+    }));
+    assert!(
+        process_disk_cache_metrics().is_none(),
+        "before the opener runs"
+    );
+    cayenne::disk_cache::process_disk_cache_or_open()
+        .await
+        .expect("the opener installs the cache");
+    match process_disk_cache_metrics() {
+        Some(ProcessDiskCacheMetrics::HoldsData(stats)) => {
+            assert_eq!(stats.capacity_bytes, 32 << 20, "{stats:?}");
+        }
+        other => panic!("expected the open cache's statistics, got {other:?}"),
+    }
+    cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
+    assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
+}
+
+/// An open whose task is cancelled before it finishes, as when its runtime
+/// shuts down, still settles the warm tier: its metrics report that it holds
+/// nothing rather than nothing at all, for good.
+#[test]
+fn a_cancelled_open_reports_that_the_warm_tier_holds_nothing() {
+    use cayenne::disk_cache::{ProcessDiskCacheMetrics, process_disk_cache_metrics};
+    crate::common::require_process_per_test("it registers the process disk cache");
+    let started = Arc::new(tokio::sync::Notify::new());
+    assert!(cayenne::disk_cache::register_opener({
+        let started = Arc::clone(&started);
+        move || async move {
+            started.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let first_catalog = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
+        started.notified().await;
+        assert!(
+            process_disk_cache_metrics().is_none(),
+            "while the open runs"
+        );
+        first_catalog.abort();
+    });
+    // Shutting the runtime down cancels the open's task.
+    drop(runtime);
+    assert!(
+        matches!(
+            process_disk_cache_metrics(),
+            Some(ProcessDiskCacheMetrics::HoldsNothing)
+        ),
+        "after the open was cancelled"
+    );
 }

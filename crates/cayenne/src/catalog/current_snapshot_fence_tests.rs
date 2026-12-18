@@ -92,6 +92,7 @@ fn inline_row(table_id: &str) -> InlinedData {
         table_id: table_id.to_string(),
         partition_key: None,
         data_ipc: vec![1, 2, 3],
+        encoding: crate::inline_payload::Encoding::ArrowIpc,
         record_count: 1,
         sequence_number: 0,
         created_at: String::new(),
@@ -110,6 +111,7 @@ fn manifest_row(table_id: &str, snapshot_id: &str) -> SnapshotFile {
         digest: None,
         recorded_statistics: None,
         partition_values: None,
+        sketch_pending: false,
     }
 }
 

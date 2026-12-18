@@ -686,6 +686,19 @@ pub async fn cayenne_refuses_work_until_reload(table_provider: &Arc<dyn TablePro
         .any(|store| store.refuses_work_until_reload())
 }
 
+/// Whether `error` is the refusal of a write by a Cayenne instance
+/// `table_provider` serves from while the renewal of its writer lease is late
+/// ([`AcceleratedStore::refused_until_renewal`]).
+pub async fn cayenne_refused_until_renewal(
+    table_provider: &Arc<dyn TableProvider>,
+    error: &DataFusionError,
+) -> bool {
+    cayenne_instances(table_provider)
+        .await
+        .iter()
+        .any(|store| store.refused_until_renewal(error))
+}
+
 /// Every Cayenne instance `table_provider` serves from: the provider itself,
 /// each partition of a partitioned table, and what a poly or upsert-dedup
 /// wrapper writes to.
@@ -1394,7 +1407,7 @@ mod tests {
         use runtime_component::dataset::acceleration::RefreshMode;
         use runtime_table_partition::expression::PartitionedBy;
         use runtime_table_partition::provider::PartitionTableProvider;
-        use tokio::sync::{Mutex, RwLock, mpsc};
+        use tokio::sync::{RwLock, mpsc};
         use tokio::task::JoinHandle;
         use tokio_stream::wrappers::ReceiverStream;
 
@@ -1549,7 +1562,7 @@ mod tests {
                     None,
                     None,
                     tokio::runtime::Handle::current(),
-                    Arc::new(Mutex::new(())),
+                    Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                 ));
                 match shape {
                     Shape::Partitioned => {

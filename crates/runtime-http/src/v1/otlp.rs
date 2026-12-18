@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP/HTTP routes: `POST /v1/metrics` and `POST /v1/logs`. The receiver they share with the
-//! gRPC services on the Flight port is [`runtime::otlp_receiver`].
+//! OTLP/HTTP routes: `POST /v1/metrics`, `POST /v1/logs` and `POST /v1/traces`. The receiver
+//! they share with the gRPC services on the Flight port is [`runtime::otlp_receiver`].
 
 use std::sync::Arc;
 
@@ -23,8 +23,11 @@ use axum::{Extension, body::Bytes, http::HeaderMap, response::Response};
 
 use runtime::opentelemetry::Service as MetricsIngestService;
 use runtime::opentelemetry_logs::LogsIngestService;
+use runtime::opentelemetry_traces::TracesIngestService;
 use runtime::otlp_receiver::handle;
-pub(crate) use runtime::otlp_receiver::{LOGS_PATH, METRICS_PATH, encode_layer_errors};
+pub(crate) use runtime::otlp_receiver::{
+    LOGS_PATH, METRICS_PATH, TRACES_PATH, encode_layer_errors,
+};
 
 /// Ingest OTLP metrics over HTTP
 ///
@@ -65,7 +68,7 @@ pub(crate) async fn post_metrics(
 ///
 /// OpenTelemetry Protocol (OTLP/HTTP) logs receiver. Accepts protobuf or JSON
 /// `ExportLogsServiceRequest` bodies, optionally gzip-compressed, and stores every log record
-/// in the datasets with `otlp_logs: all`, like the gRPC receiver on the Flight port.
+/// in the `from: otlp:logs` datasets, like the gRPC receiver on the Flight port.
 #[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/v1/logs",
@@ -85,12 +88,48 @@ pub(crate) async fn post_metrics(
         (status = 403, description = "Write access required"),
         (status = 413, description = "Body too large"),
         (status = 415, description = "Unsupported Content-Type or Content-Encoding"),
-        (status = 501, description = "No dataset stores OpenTelemetry logs (`otlp_logs: all`)"),
+        (status = 501, description = "No dataset stores OpenTelemetry logs (`from: otlp:logs`)"),
         (status = 503, description = "Failed to write to a logs dataset; retry the export"),
     )
 ))]
 pub(crate) async fn post_logs(
     Extension(service): Extension<Arc<LogsIngestService>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(service.as_ref(), &headers, body).await
+}
+
+/// Ingest OTLP traces over HTTP
+///
+/// OpenTelemetry Protocol (OTLP/HTTP) traces receiver. Accepts protobuf or JSON
+/// `ExportTraceServiceRequest` bodies, optionally gzip-compressed, and stores every span in the
+/// `from: otlp:traces` datasets, like the gRPC receiver on the Flight port.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post,
+    path = "/v1/traces",
+    operation_id = "post_otlp_traces",
+    tag = "Datasets",
+    request_body(
+        description = "OTLP ExportTraceServiceRequest",
+        content(
+            (Vec<u8> = "application/x-protobuf"),
+            (serde_json::Value = "application/json"),
+        )
+    ),
+    responses(
+        (status = 200, description = "Every span was stored, or the export was a partial success"),
+        (status = 400, description = "Invalid body, or every span was rejected"),
+        (status = 401, description = "Missing or invalid API key"),
+        (status = 403, description = "Write access required"),
+        (status = 413, description = "Body too large"),
+        (status = 415, description = "Unsupported Content-Type or Content-Encoding"),
+        (status = 501, description = "No dataset stores OpenTelemetry traces (`from: otlp:traces`)"),
+        (status = 503, description = "Failed to write to a traces dataset; retry the export"),
+    )
+))]
+pub(crate) async fn post_traces(
+    Extension(service): Extension<Arc<TracesIngestService>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {

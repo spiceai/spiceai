@@ -662,6 +662,9 @@ fn make_mock(
         elapsed_secs: 30.0,
         acked_exports: acked / 1000,
         failed_exports: 0,
+        timed_out_exports: 0,
+        timed_out_rows: 0,
+        connect_failures: 0,
         acked_rows: acked,
         probe_rows: 29,
         raw_bytes: acked * 280,
@@ -676,6 +679,8 @@ fn make_mock(
             p999_ms: None,
             max_ms: export_p99 * 1.45,
         },
+        export_samples: Vec::new(),
+        failed_export_samples: Vec::new(),
     };
     let freshness = FreshnessMetrics {
         probe_latency: LatencySummary {
@@ -783,6 +788,7 @@ fn make_mock(
             services: 64,
             seed: 42,
             partition_by: vec![],
+            grpc_keepalive_secs: None,
             cpu_per_node: Some(total_cores / nodes.max(1)),
             total_cores,
             host_os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),

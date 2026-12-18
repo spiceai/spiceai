@@ -1,0 +1,104 @@
+name: object-native-otlp-single
+duration: 6s
+tags: []
+description: >
+  One instance with no shared state location stores the OTLP/HTTP log
+  exports it takes in a Cayenne file logs dataset. With
+  `runtime.params.cayenne_vnext: enabled` it stages them in batches it
+  commits itself; each export is answered once its batch commits, and the
+  commit forgets the query results cached from the dataset, as a direct
+  write does. Without it (`disabled`, the default) the dataset cannot take
+  staged batches, and each export is written directly. Either way, with
+  results cached for an hour, the same query asked before and after the
+  exports reads exactly the acknowledged records, each once, and so does the
+  instance after a restart. An edit that adds another name for the dataset
+  ahead of it (`spice.public.otel_logs`, which no dataset can take) changes
+  nothing: each later export is stored once, through the stager the dataset
+  already had. Neither does another name for the same table
+  (`public.otel_logs`) whose definition fails to load, ahead of it: each
+  export after it is stored once.
+
+matrix:
+  vnext: [enabled, disabled]
+
+variants:
+  spiced: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-single
+  runtime:
+    params: { cayenne_vnext: '${matrix.vnext}' }
+    caching: { sql_results: { enabled: true, item_ttl: 3600s } }
+  datasets:
+    - &logs
+      from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+steps:
+  - start: {}
+  # The first export loads the dataset; the query after it is cached.
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: first
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['10', '10']] }
+  - background: { id: load, otlp-logs: { exports: 20, records: 10 }, concurrency: 4 }
+  - stop-background: load
+  # The same query, its answer cached before the load: every acknowledged
+  # record, at once.
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['210', '210']] }
+  - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
+    when: { vnext: enabled }
+  - assert-log: { lacks: "Staging OpenTelemetry log exports of dataset 'otel_logs'" }
+    when: { vnext: disabled }
+  - restart: {}
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['210', '210']] }
+    eventually: 60s
+  # Staged after the restart, so the dataset has a stager in this process.
+  - background: { id: after_restart, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: after_restart
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['220', '220']] }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { <<: *logs, name: spice.public.otel_logs }
+          - *logs
+  - assert-log: { contains: "Unexpected 'spice' in 'spice.public.otel_logs'" }
+    eventually: 30s
+  - background: { id: after_alias, otlp-logs: { exports: 5, records: 10 }, concurrency: 5 }
+  - stop-background: after_alias
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['270', '270']] }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *logs
+            name: public.otel_logs
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+          - *logs
+  - assert-status:
+      dataset: public.otel_logs
+      status: Error
+      message-contains: '`acceleration.refresh_mode: full` would replace the stored logs with none'
+    eventually: 30s
+  - background: { id: after_refused, otlp-logs: { exports: 5, records: 10 }, concurrency: 5 }
+  - stop-background: after_refused
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['320', '320']] }
+    eventually: 30s

@@ -25,6 +25,7 @@ use crate::dataupdate::DataUpdateBroadcaster;
 use crate::egress::EgressAccount;
 use crate::opentelemetry::create_metrics_service;
 use crate::opentelemetry_logs::create_logs_service;
+use crate::opentelemetry_traces::create_traces_service;
 use app::{App, spicepod::component::runtime::FlightIpcCompression};
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Schema};
@@ -42,7 +43,7 @@ use arrow_ipc::{CompressionType, writer::IpcWriteOptions};
 use arrow_tools::ipc::{FLIGHT_TARGET_MESSAGE_BYTES, split_batch_for_flight};
 use bytes::Bytes;
 use cache::result::{
-    CacheStatus,
+    CacheOutcome,
     query::{QueryResult, QueryResultSource, SendableCachedRawStream},
 };
 use datafusion::common::ParamValues;
@@ -293,7 +294,7 @@ impl Service {
         sql: &str,
         parameters: Option<ParamValues>,
         read_only_plan: Option<LogicalPlan>,
-    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheStatus), Status> {
+    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheOutcome), Status> {
         let query_builder = if let Some(plan) = read_only_plan {
             QueryBuilder::from_plan(plan, sql, Arc::clone(&datafusion))
         } else {
@@ -352,10 +353,10 @@ impl Service {
         cpu_runtime: Option<Handle>,
         memory_pool: &Arc<dyn MemoryPool>,
         request_context: Arc<RequestContext>,
-    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheStatus) {
+    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheOutcome) {
         // Reuse the same options for all messages.
         let options = ipc_write_options;
-        let cache_status = query_result.cache_status;
+        let cache_outcome = query_result.cache_outcome();
         let (raw_schema, data_stream) = match query_result.into_source() {
             QueryResultSource::CachedRaw { data, schema, .. } => {
                 (schema, FlightBatchStream::Shared(data))
@@ -424,7 +425,7 @@ impl Service {
             }),
         };
 
-        (stream.boxed(), cache_status)
+        (stream.boxed(), cache_outcome)
     }
 
     async fn wrap_response_stream_with_scope<S>(
@@ -1298,11 +1299,14 @@ pub async fn start(
         .layer(BasicAuthLayer::new(session_aware_auth))
         .into_inner();
 
-    // Create the OpenTelemetry MetricsService. Pass a weak runtime handle so ingest can
-    // evolve an accelerated metric table's schema in place when new dimensions arrive.
+    // Create the OpenTelemetry MetricsService, LogsService and TraceService. Pass a weak
+    // runtime handle so ingest finds the datasets that store each signal, and can evolve an
+    // accelerated metric table's schema in place when new dimensions arrive.
     let query_engine: Arc<dyn runtime_query_engine::query_engine::QueryEngine> = rt.datafusion();
     let otel_logs_service =
         create_logs_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
+    let otel_traces_service =
+        create_traces_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
     let otel_service = create_metrics_service(query_engine, Some(Arc::downgrade(&rt)));
 
     // Shared job executor slot (cluster scheduler only). The scheduler fills it after this
@@ -1335,7 +1339,8 @@ pub async fn start(
     let server = server
         .add_service(spice_flight_service)
         .add_service(otel_service)
-        .add_service(otel_logs_service);
+        .add_service(otel_logs_service)
+        .add_service(otel_traces_service);
 
     let serve_result = if let Some(ref tls_config) = tls_config {
         // TLS path: bind a TCP listener ourselves, run tokio-rustls per
@@ -1419,13 +1424,14 @@ pub struct RateLimits {
     /// Whether write rate limiting is enabled. When `false`, the rate limiter
     /// layer is still present but the check function always succeeds.
     flight_write_enabled: AtomicBool,
-    /// Rate limit applied to every request served by the `/metrics` HTTP endpoint
-    /// (both local scrapes and `?scope=cluster` fan-out). It is independent of the
-    /// data-path write limit so that clients can still retrieve observability data
-    /// even when their data requests are rate-limited. Because this throttles all
-    /// `/metrics` callers, lowering it to protect the expensive cluster fan-out
-    /// will also throttle ordinary local Prometheus scrapes.
+    /// Rate limit applied to the `/metrics` HTTP endpoint's scrapes of this
+    /// instance. It is independent of the data-path write limit so that clients
+    /// can still retrieve observability data even when their data requests are
+    /// rate-limited.
     pub metrics_endpoint_limit: Quota,
+    /// Rate limit applied to `/metrics?scope=cluster`, where each request fans
+    /// out to the cluster's nodes.
+    pub cluster_metrics_limit: Quota,
 }
 
 impl RateLimits {
@@ -1470,11 +1476,16 @@ impl Default for RateLimits {
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
             flight_write_enabled: AtomicBool::new(true),
-            // Allow 100 /metrics HTTP requests every 60 seconds by default.
-            // This is a separate limiter from the data-path write limit so that
-            // clients can still retrieve observability data even when data
-            // requests are rate-limited.
+            // Allow 1,200 /metrics HTTP requests every 60 seconds by default, in
+            // bursts of at most 100
             metrics_endpoint_limit: Quota::per_minute(
+                NonZeroU32::new(1_200).unwrap_or_else(|| unreachable!("1,200 is always non-zero")),
+            )
+            .allow_burst(
+                NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
+            ),
+            // Allow 100 /metrics?scope=cluster HTTP requests every 60 seconds by default
+            cluster_metrics_limit: Quota::per_minute(
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
         }
@@ -1488,6 +1499,7 @@ mod tests {
         Array, ArrayRef, DictionaryArray, Int64Array, StringArray, StringViewArray, StructArray,
     };
     use arrow::datatypes::{Field, Fields, Int32Type, SchemaRef};
+    use cache::result::CacheStatus;
     use datafusion::execution::SendableRecordBatchStream;
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use datafusion::physical_plan::RecordBatchStream;
@@ -2408,7 +2420,7 @@ mod tests {
         )
         .expect("record batch");
         let outcome = query::TransactionOutcome {
-            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss)),
+            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss.into())),
             reservation,
         };
 

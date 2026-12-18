@@ -64,6 +64,7 @@ use vortex::session::VortexSession;
 use vortex_datafusion::VortexWriteObserver;
 
 use super::table::LiveSchema;
+use crate::full_text_index::Observed;
 use crate::metadata::RecordedFileStatistics;
 
 /// Files written into snapshot directories and not yet named by a commit, by
@@ -75,6 +76,9 @@ pub(crate) struct UncommittedFiles {
     final_key_writes: Mutex<HashMap<String, FinalKeyWrite>>,
     /// Names of deletion-vector files written and not known to be committed.
     deletion_files: Mutex<HashSet<String>>,
+    /// The open uploads and PUTs of each dataset store this table and the
+    /// tables it replaced write through ([`Self::holds_open_upload`]).
+    open_uploads: Mutex<Vec<std::sync::Weak<crate::dataset_storage::OpenUploads>>>,
 }
 
 /// The snapshots an append writing at its final keys may commit into.
@@ -155,6 +159,7 @@ struct FinalKeyWrite {
 struct HeldFile {
     size: u64,
     record: WrittenFileRecord,
+    full_text: Option<Observed>,
 }
 
 /// What the writer of a data file learned about it while writing it, for the
@@ -167,6 +172,9 @@ pub(crate) struct WrittenFileRecord {
     /// its rows by the table's partition spec; `None` when the file may hold
     /// rows of any key.
     pub(crate) partition_values: Option<Vec<String>>,
+    /// Committed as unsketched: its rows are in no published NDV sketch yet
+    /// ([`crate::provider::delta_encoding::WritePolicy::marks_unsketched`]).
+    pub(crate) sketch_pending: bool,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -240,7 +248,11 @@ impl UncommittedFiles {
     /// written into `snapshot_id`, or into the write at final keys whose key
     /// `snapshot_id` is.
     pub(crate) fn note(&self, snapshot_id: &str, name: &str, size: u64, record: WrittenFileRecord) {
-        let held = HeldFile { size, record };
+        let held = HeldFile {
+            size,
+            record,
+            full_text: None,
+        };
         if let Some(write) = self.final_key_writes.lock().get_mut(snapshot_id) {
             write.files.insert(name.to_string(), held);
             return;
@@ -250,6 +262,38 @@ impl UncommittedFiles {
             .entry(snapshot_id.to_string())
             .or_default()
             .insert(name.to_string(), held);
+    }
+
+    /// Attach the full-text observer's result to this closed data file.
+    pub(crate) fn note_full_text(&self, snapshot: &str, name: &str, full_text: Observed) {
+        if let Some(file) = self
+            .final_key_writes
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|write| write.files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        } else if let Some(file) = self
+            .by_snapshot
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|files| files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        }
+    }
+
+    /// Full-text input for a file this write still holds, including any observer error.
+    pub(crate) fn full_text(&self, snapshot: &str, name: &str) -> Option<Observed> {
+        if let Some(write) = self.final_key_writes.lock().get(snapshot) {
+            return write.files.get(name)?.full_text.clone();
+        }
+        self.by_snapshot
+            .lock()
+            .get(snapshot)?
+            .get(name)?
+            .full_text
+            .clone()
     }
 
     /// What the writer of `name`, a data file still held, learned about it. A
@@ -358,6 +402,13 @@ impl UncommittedFiles {
             })
     }
 
+    /// How many writes that put their files at their final keys have begun
+    /// and not yet ended.
+    #[cfg(test)]
+    pub(crate) fn final_key_writes_open(&self) -> usize {
+        self.final_key_writes.lock().len()
+    }
+
     /// Whether any write that puts its files at their final keys in
     /// `directory`'s directory has begun and not yet ended, pinned or not.
     #[cfg(test)]
@@ -455,6 +506,28 @@ impl UncommittedFiles {
         }
     }
 
+    /// Counts the uploads open in `uploads`, a dataset store's, in
+    /// [`Self::holds_open_upload`] while that store lives.
+    pub(crate) fn add_open_uploads(&self, uploads: &Arc<crate::dataset_storage::OpenUploads>) {
+        let mut open = self.open_uploads.lock();
+        open.retain(|registered| registered.strong_count() > 0);
+        open.push(Arc::downgrade(uploads));
+    }
+
+    /// Whether a write of this process has an upload of `location` open: a
+    /// multipart upload begun and its handle not yet dropped after it completed
+    /// or aborted, or a PUT its caller still awaits. A write
+    /// publishes its uploads only after the sink closes every file, so until
+    /// then an upload is open here and no file record names it. The orphan
+    /// sweep never aborts such an upload, whatever its age.
+    pub(crate) fn holds_open_upload(&self, location: &object_store::path::Path) -> bool {
+        self.open_uploads
+            .lock()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|uploads| uploads.contains(location))
+    }
+
     /// The deletion-vector files still held, by name.
     pub(crate) fn held_deletion_files(&self) -> HashSet<String> {
         self.deletion_files.lock().clone()
@@ -534,6 +607,10 @@ pub(crate) struct UncommittedFilesObserver {
     /// Files of this write recorded without their key; the first logs a
     /// warning, the rest only count toward it.
     pub(crate) unkeyed_files: std::sync::atomic::AtomicUsize,
+    /// The write's statistics, when its files are committed as unsketched:
+    /// each file's key is recorded in them, for the record that publishes
+    /// their NDV sketches to name.
+    pub(crate) sketch: Option<Arc<crate::provider::column_stats::ColumnStatsAccumulator>>,
 }
 
 impl std::fmt::Debug for UncommittedFilesObserver {
@@ -609,6 +686,7 @@ impl UncommittedFilesObserver {
                 &self.schema.schema,
             )?),
             schema,
+            dictionary_columns: Some(crate::json_shred::dictionary_columns(footer)),
         })
     }
 }
@@ -641,12 +719,18 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         size: u64,
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
+        _digest: Option<u128>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {
                 statistics: self.recorded_statistics(file_path, footer),
                 partition_values: self.encode_partition_values(file_path, partition),
+                sketch_pending: self.sketch.is_some(),
             };
+            // A data file's key is its name (`TableState::file_key`).
+            if let Some(sketch) = &self.sketch {
+                sketch.record_sketched_files([name.to_string()]);
+            }
             self.files.note(&self.snapshot_id, name, size, record);
         }
     }

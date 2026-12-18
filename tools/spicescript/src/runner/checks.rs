@@ -340,21 +340,9 @@ pub(super) async fn wait_metric(
 ) -> Result<String> {
     let started = Instant::now();
     let read = |text: &str, name: &str| metric_value(text, name, &w.labels);
-    // The conditions on a rise report it, from the mark or the step's start.
-    let (rise, since) = match &w.condition {
-        MetricCondition::IncreasedBy { since, .. } => (true, since.as_deref()),
-        MetricCondition::IncreasedAtMost { since, .. } => (true, Some(since.as_str())),
-        _ => (false, None),
-    };
+    let (rise, since) = rise_since(&w.condition);
     let baseline = match since {
-        Some(mark) => read(
-            instance
-                .metric_marks
-                .get(mark)
-                .with_context(|| format!("no `mark-metrics: {mark}` before this step"))?,
-            &w.name,
-        )
-        .unwrap_or(0.0),
+        Some(mark) => mark_baseline(&instance.metric_marks, mark, &w.name, &w.labels)?,
         None => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
     };
     let mut round = 0u32;
@@ -391,7 +379,7 @@ pub(super) async fn wait_metric(
             (MetricCondition::BelowMetric(other), Some(v)) => {
                 read(&text, other).is_some_and(|o| v < o)
             }
-            (MetricCondition::Increases, Some(v)) => v > baseline,
+            (MetricCondition::Increases { .. }, Some(v)) => v > baseline,
             (MetricCondition::IncreasedBy { amount, .. }, Some(v)) => {
                 // A counter that overshoots will not come back: fail now.
                 ensure!(
@@ -443,6 +431,32 @@ fn rose_at_most(
     Ok(())
 }
 
+/// Whether `condition` is on a rise, which is then reported, and the mark it
+/// is measured from: `None` for the step's start.
+fn rise_since(condition: &MetricCondition) -> (bool, Option<&str>) {
+    match condition {
+        MetricCondition::Increases { since } | MetricCondition::IncreasedBy { since, .. } => {
+            (true, since.as_deref())
+        }
+        MetricCondition::IncreasedAtMost { since, .. } => (true, Some(since.as_str())),
+        _ => (false, None),
+    }
+}
+
+/// The series' value in the `mark-metrics: mark` scrape, an absent series
+/// counting as 0.
+fn mark_baseline(
+    marks: &BTreeMap<String, String>,
+    mark: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+) -> Result<f64> {
+    let text = marks
+        .get(mark)
+        .with_context(|| format!("no `mark-metrics: {mark}` before this step"))?;
+    Ok(metric_value(text, name, labels).unwrap_or(0.0))
+}
+
 /// A series and its rise since the mark, or since the step started, with an
 /// absent series shown as such and counted as 0.
 fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>) -> String {
@@ -453,6 +467,47 @@ fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>)
         |mark| format!("since `mark-metrics: {mark}`"),
     );
     format!("{name} {now} ({delta:+} {from})")
+}
+
+/// What `assert-status` shows of a dataset's status: its message cut to `shown` characters.
+fn status_seen(status: &str, ready: bool, message: &str, shown: usize) -> String {
+    format!(
+        "status={status} ready={ready} message={}",
+        one_line(message, shown)
+    )
+}
+
+/// The first of `step`'s status, message and readiness checks that a dataset's `status`,
+/// `message` and the runtime's readiness fail, as the step reports it: a first line that shows
+/// the message cut, and when the cut dropped part of it, a line of its own that repeats the
+/// first line with the message whole ([`crate::ledger::UNCUT_FIRST_LINE`]). The cause a dataset
+/// error ends with often lies past the cut; a ledger `pattern` matches it there together with the
+/// check that failed, the status and readiness, while the signature, the first line, stays as
+/// before. `None` when all three pass.
+fn status_failure(step: &StatusStep, status: &str, ready: bool, message: &str) -> Option<String> {
+    let expected = if let Some(want) = step.status.as_ref().filter(|want| *want != status) {
+        format!("status {want}")
+    } else if let Some(want) = step
+        .message_contains
+        .as_ref()
+        .filter(|want| !message.contains(want.as_str()))
+    {
+        format!("a message containing '{want}'")
+    } else {
+        format!("ready={}", step.ready.filter(|want| *want != ready)?)
+    };
+    let first = format!(
+        "expected {expected}, saw {}",
+        status_seen(status, ready, message, 160)
+    );
+    if one_line(message, usize::MAX).chars().count() <= 160 {
+        return Some(first);
+    }
+    Some(format!(
+        "{first}\n{}expected {expected}, saw {}",
+        crate::ledger::UNCUT_FIRST_LINE,
+        status_seen(status, ready, message, usize::MAX)
+    ))
 }
 
 /// Checks a dataset's status until its timing is satisfied; returns what it saw.
@@ -472,22 +527,10 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
                 .unwrap_or("")
                 .to_string();
             let ready = instance.spiced.ready().await;
-            let seen = format!(
-                "status={status} ready={ready} message={}",
-                one_line(&message, 160)
-            );
-            if let Some(want) = &step.status {
-                ensure!(&status == want, "expected status {want}, saw {seen}");
+            if let Some(failure) = status_failure(step, &status, ready, &message) {
+                anyhow::bail!(failure);
             }
-            if let Some(want) = &step.message_contains {
-                ensure!(
-                    message.contains(want.as_str()),
-                    "expected a message containing '{want}', saw {seen}"
-                );
-            }
-            if let Some(want) = step.ready {
-                ensure!(ready == want, "expected ready={want}, saw {seen}");
-            }
+            let seen = status_seen(&status, ready, &message, 160);
             let set = |field: &String| info.get(field).is_some_and(|v| !v.is_null());
             for field in &step.has {
                 ensure!(set(field), "expected `{field}` to be set, saw {info}");
@@ -517,8 +560,123 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{check_log, metric_value, rise_text, rose_at_most};
-    use crate::script::{LineCount, LogStep, Timing};
+    use super::{
+        check_log, mark_baseline, metric_value, rise_since, rise_text, rose_at_most, status_failure,
+    };
+    use crate::script::{Action, LineCount, LogStep, Script, Timing};
+
+    /// The rename known failure's ledger entry, judged against what its script's `assert-status`
+    /// step reports: its cause, with the dataset in error and the runtime not ready, is expected;
+    /// the same cause with another status or readiness, or another cause, is a change. The step
+    /// and the entry are copies of the committed ones
+    /// (`test/spicescript/known-failing/cayenne/object-native-otlp-rename-same-table.yaml` and its
+    /// recordings), which running that script judges against each other.
+    #[test]
+    fn the_rename_known_failure_is_its_cause_while_not_ready() {
+        let mut script = Script::parse(
+            "name: object-native-otlp-rename-same-table\nspicepod: {}\nsteps:\n  - assert-status: { dataset: public.otel_logs, status: Ready }\n",
+        )
+        .expect("the script parses");
+        script.dir = std::path::PathBuf::from("known-failing/cayenne");
+        script.file_stem = script.name.clone();
+        let entry: crate::ledger::Entry = serde_json::from_str(
+            r#"
+            {
+                "run": "object-native-otlp-rename-same-table",
+                "who": "default",
+                "key": "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}",
+                "kind": "error",
+                "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e…",
+                "pattern": "^uncut: expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public\\.otel_logs \\(otlp\\)\\. Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
+                "group": "cayenne"
+            }
+            "#,
+        )
+        .expect("the entry parses");
+        let ledger = crate::ledger::Ledger::of(&script, vec![entry]);
+        let step = &script.steps[0];
+        let Action::AssertStatus(check) = &step.action else {
+            panic!("the step checks a status");
+        };
+        let judge = |status: &str, ready: bool, cause: &str| {
+            let message = format!(
+                "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
+            );
+            let failure = super::super::Failure {
+                run: script.name.clone(),
+                who: "default".into(),
+                step: step.index,
+                key: step.key.clone(),
+                what: "assert-status".into(),
+                query: None,
+                labels: Vec::new(),
+                message: status_failure(check, status, ready, &message)
+                    .expect("the status fails the step"),
+            };
+            let verdict = ledger.judge(&script, &[failure]);
+            (verdict.expected, verdict.changed.len())
+        };
+        let consumed =
+            "Bootstrap generation was consumed or superseded; its status cannot be reused";
+        assert_eq!(judge("Error", false, consumed), (1, 0));
+        assert_eq!(judge("Error", true, consumed), (0, 1), "ready");
+        assert_eq!(judge("Refreshing", false, consumed), (0, 1), "status");
+        assert_eq!(
+            judge(
+                "Error",
+                false,
+                "the location's lease is held by another instance"
+            ),
+            (0, 1),
+            "cause"
+        );
+    }
+
+    /// A status message past the cut is given whole on a line that repeats the first; a short
+    /// one is not repeated, and a step whose checks pass reports no failure.
+    #[test]
+    fn a_status_failure_repeats_its_first_line_uncut_only_when_cut() {
+        let step = |status: Option<&str>, ready: Option<bool>| crate::script::StatusStep {
+            dataset: "d".into(),
+            status: status.map(str::to_string),
+            message_contains: None,
+            ready,
+            has: Vec::new(),
+            lacks: Vec::new(),
+            fields: BTreeMap::new(),
+            timing: Timing::Once,
+        };
+        let long = format!("{} the end", "x".repeat(160));
+        assert_eq!(
+            status_failure(&step(Some("Ready"), None), "Error", false, &long).as_deref(),
+            Some(
+                format!(
+                    "expected status Ready, saw status=Error ready=false message={}…\nuncut: expected status Ready, saw status=Error ready=false message={long}",
+                    "x".repeat(160)
+                )
+                .as_str()
+            )
+        );
+        // A message one character past the cut that ends as a cut one does is still given uncut.
+        let ellipsis = format!("{}…", "x".repeat(160));
+        assert_eq!(
+            status_failure(&step(Some("Ready"), None), "Error", false, &ellipsis).as_deref(),
+            Some(
+                format!(
+                    "expected status Ready, saw status=Error ready=false message={ellipsis}\nuncut: expected status Ready, saw status=Error ready=false message={ellipsis}"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            status_failure(&step(Some("Ready"), Some(true)), "Ready", false, "short").as_deref(),
+            Some("expected ready=true, saw status=Ready ready=false message=short")
+        );
+        assert_eq!(
+            status_failure(&step(Some("Ready"), Some(true)), "Ready", true, &long),
+            None
+        );
+    }
 
     /// A failed log check is still one problem per pattern, so its first line
     /// (a ledger signature) does not change, and it lists the lines each
@@ -640,6 +798,43 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "reads rose by 4 since `mark-metrics: m` (from 10 to 14), more than 3"
+        );
+    }
+
+    #[test]
+    fn increases_since_a_mark_starts_from_the_mark_and_names_it() {
+        use crate::script::MetricCondition;
+        let marks = BTreeMap::from([(
+            "loaded".to_string(),
+            "reads{op=\"get\"} 10\nreads{op=\"put\"} 99\n".to_string(),
+        )]);
+        let get = BTreeMap::from([("op".to_string(), "get".to_string())]);
+        let scan = BTreeMap::from([("op".to_string(), "scan".to_string())]);
+        assert_eq!(
+            mark_baseline(&marks, "loaded", "reads", &get).expect("the mark exists"),
+            10.0
+        );
+        assert_eq!(
+            mark_baseline(&marks, "loaded", "reads", &scan).expect("the mark exists"),
+            0.0,
+            "a series absent at the mark counts as 0"
+        );
+        let err = mark_baseline(&marks, "later", "reads", &get).expect_err("no such mark");
+        assert_eq!(err.to_string(), "no `mark-metrics: later` before this step");
+
+        let since_mark = MetricCondition::Increases {
+            since: Some("loaded".to_string()),
+        };
+        let (rise, since) = rise_since(&since_mark);
+        assert!(rise, "a rise is reported");
+        assert_eq!(
+            rise_text("reads", Some(12.0), 10.0, since),
+            "reads = 12 (+2 since `mark-metrics: loaded`)"
+        );
+        assert_eq!(
+            rise_since(&MetricCondition::Increases { since: None }),
+            (true, None),
+            "without a mark, from the step's start"
         );
     }
 

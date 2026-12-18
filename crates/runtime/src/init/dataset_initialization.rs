@@ -484,10 +484,14 @@ fn report_deferred_failure(
     dataset: &Dataset,
     err: RuntimeError,
 ) -> RuntimeError {
-    runtime.status.update_dataset(
-        &dataset.name,
-        runtime_status::ComponentStatus::error_with_message(err.to_string()),
-    );
+    if is_permanent_load_failure(&err) {
+        runtime.refuse_dataset(dataset, err.to_string());
+    } else {
+        runtime.status.update_dataset(
+            &dataset.name,
+            runtime_status::ComponentStatus::error_with_message(err.to_string()),
+        );
+    }
     runtime_metrics::datasets::LOAD_ERROR.add(1, &[]);
     tracing::error!(
         dataset = %dataset.name,
@@ -1015,6 +1019,7 @@ mod tests {
             _is_engine_table: Arc<
                 dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
             >,
+            _acceleration_read: data_accelerator_api::AccelerationReadLookup,
         ) {
         }
         fn install_physical_rules(
@@ -1035,6 +1040,7 @@ mod tests {
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -1092,9 +1098,6 @@ mod tests {
             self.inner.configure(config);
         }
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
-        fn inline_buffer_defaults(&self) -> (u64, u64) {
-            (0, 0)
-        }
         fn set_compaction_runtime(
             &self,
             _: tokio::runtime::Handle,
@@ -1197,6 +1200,10 @@ mod tests {
             source: &dyn AccelerationSource,
         ) -> Option<data_accelerator_api::WriterRole> {
             self.inner.writer_role(source).await
+        }
+
+        fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool {
+            self.inner.recreate_awaits_writer(source)
         }
 
         async fn shared_location_id(

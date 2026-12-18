@@ -230,6 +230,41 @@ pub struct DeleteFile {
     /// sequence. Legacy rows (pre-feature) and pure deletes leave this `None` and
     /// fall back to the `cayenne_insert_record` table.
     pub reinsert_sequence: Option<i64>,
+    /// The deletes themselves, for a vector the metastore carries in its commit
+    /// record instead of an object at `path`, which is then a name only and is
+    /// never read, written or deleted. Only a table whose data is in the
+    /// object-native location writes one; the `SQLite` metastore refuses it.
+    #[serde(default)]
+    pub inline: Option<InlineDeletes>,
+}
+
+impl DeleteFile {
+    /// Whether the deletes are carried in the metastore rather than an object.
+    #[must_use]
+    pub fn is_inline(&self) -> bool {
+        self.inline.is_some()
+    }
+}
+
+/// The deletes of a deletion vector carried in the metastore commit record
+/// (`cayenne_metastore_actions::proto::InlineDeletes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineDeletes {
+    /// How `payload` is encoded.
+    pub encoding: InlineDeletesEncoding,
+    /// The encoded keys or positions.
+    pub payload: Vec<u8>,
+}
+
+/// How [`InlineDeletes::payload`] is encoded
+/// (`cayenne_metastore_actions::proto::InlineDeletesEncoding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InlineDeletesEncoding {
+    /// Row keys, distinct and ascending, each a varint length then its bytes.
+    SortedKeys,
+    /// File-local row positions, distinct and ascending, each a varint
+    /// difference from the one before.
+    SortedPositions,
 }
 
 /// Metadata about a partition in a table.
@@ -1088,9 +1123,9 @@ pub struct VortexConfig {
     #[serde(default = "default_compaction_trigger_snapshot_age_ms")]
     pub compaction_trigger_snapshot_age_ms: u64,
     /// Maximum number of consecutive compaction passes that a single trigger can
-    /// run. Each pass picks the smallest eligible tier and rewrites a single
-    /// snapshot. Capping this avoids unbounded write amplification when the
-    /// picker would keep finding work after each promotion.
+    /// run. Each pass picks one eligible tier and rewrites a single snapshot.
+    /// Capping this avoids unbounded write amplification when the picker would
+    /// keep finding work after each promotion.
     ///
     /// Defaults to 3.
     #[serde(default = "default_compaction_max_levels")]
@@ -2380,6 +2415,19 @@ pub struct SnapshotFileStatistics {
     pub statistics_blob: Vec<u8>,
 }
 
+/// A top-level column a data file stores as dictionaries in every chunk, and
+/// the most values any one of those dictionaries holds, as its footer lists
+/// them. The count is kept rather than whether it is small
+/// enough for a scan to return the column as a dictionary, so changing that
+/// limit leaves no answer a table holds stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionaryColumn {
+    /// The column's name in the file.
+    pub name: String,
+    /// The most values any one of the column's dictionaries in the file holds.
+    pub max_values: u64,
+}
+
 /// One row of the authoritative per-snapshot data-file manifest
 /// (`cayenne_snapshot_file`). Unlike [`SnapshotFileStatistics`] (a best-effort
 /// pruning cache), the manifest is the COMPLETE file set for a snapshot — every
@@ -2420,6 +2468,10 @@ pub struct SnapshotFile {
     /// when the file's rows were not split by partition, so a scan must treat
     /// it as holding any partition; always `None` in the SQLite metastore.
     pub partition_values: Option<Vec<String>>,
+    /// Its rows are in no published NDV sketch yet: its commit adds it to the
+    /// table's unsketched files. Set only on a file the commit adds; a row
+    /// read back from the metastore never has it.
+    pub sketch_pending: bool,
 }
 
 /// A data file's footer statistics as the writer that wrote it computed them.
@@ -2435,6 +2487,11 @@ pub struct RecordedFileStatistics {
     /// decode by the scan's column types, and a decimal's unscaled bounds would
     /// decode at another scale.
     pub schema: u64,
+    /// The top-level columns the file stores as dictionaries in every chunk,
+    /// read from the footer the writer wrote, so a planner knows them without
+    /// the footer. `None` when the writer did not record them: a planner then
+    /// learns them from the footer once a scan has read it.
+    pub dictionary_columns: Option<Vec<DictionaryColumn>>,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).
@@ -2526,22 +2583,27 @@ pub struct TableStatistics {
     /// joins and group-bys on integer, string, and temporal (date/time/timestamp)
     /// keys. See [`crate::hll`].
     pub ndv_sketches: Option<Vec<u8>>,
+    /// Keys of the data files whose rows `ndv_sketches` holds and no record
+    /// published before: a record that names them takes them out of the
+    /// table's unsketched files. Empty when read back, and in a record that
+    /// republishes the sketches it read.
+    pub sketched_files: Vec<String>,
 }
 
 /// A persisted secondary index run of a table, recorded in the metastore.
 ///
 /// The run's bytes live in the table's object store at
-/// `<table>/_lookup_index/<index_key>/<run_name>`: the metastore records which
-/// runs exist, so opening a table reads the runs it lists rather than listing
-/// the directory, and a file the metastore does not list is an orphan.
+/// `<table>/_lookup_index/<index_key>/<run_name>` for lookup indexes or at
+/// [`crate::full_text_index::object_path`] for full-text indexes. The metastore
+/// is the authority on committed runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexRunRecord {
     /// Table the run indexes (`UUIDv7`).
     pub table_id: String,
-    /// The index key's directory: a digest of the key's columns, their stored
-    /// types and the run format.
+    /// The index key's directory, derived from the indexed columns and the
+    /// index's encoding and analysis configuration.
     pub index_key: String,
-    /// The run's file name, a digest of its content.
+    /// The run's file name, derived from its contents.
     pub run_name: String,
     /// Rows the run indexes.
     pub row_count: u64,
@@ -2563,8 +2625,13 @@ pub struct InlinedData {
     pub table_id: String,
     /// Partition key (for partitioned tables), `None` for non-partitioned
     pub partition_key: Option<String>,
-    /// Arrow IPC serialized `RecordBatch`
+    /// The entry's rows as stored: an Arrow IPC stream in the form
+    /// [`Self::encoding`] names. Read it with
+    /// [`crate::inline_payload::ipc_stream`].
     pub data_ipc: Vec<u8>,
+    /// How `data_ipc` is encoded. The metastore records it with the entry; the
+    /// SQLite metastore holds only [`crate::inline_payload::Encoding::ArrowIpc`].
+    pub encoding: crate::inline_payload::Encoding,
     /// Number of rows in this batch
     pub record_count: i64,
     /// Sequence number when this data was inlined
@@ -2679,6 +2746,8 @@ pub struct InlinedDataStats {
     pub tombstone_entry_count: i64,
     /// Total serialized tombstone-key bytes stored inline.
     pub tombstone_ipc_bytes: i64,
+    /// The lowest sequence of an inline entry; `None` with none.
+    pub min_sequence: Option<i64>,
 }
 
 /// Metastore bytes a `cayenne_inlined_delete` row costs beyond its `delete_ipc`
@@ -2710,14 +2779,15 @@ impl InlinedData {
     pub(crate) fn pending_catalog_insert(
         table_id: String,
         partition_key: Option<String>,
-        data_ipc: Vec<u8>,
+        stored: crate::inline_payload::Stored,
         record_count: i64,
     ) -> Self {
         Self {
             inlined_id: String::new(),
             table_id,
             partition_key,
-            data_ipc,
+            data_ipc: stored.bytes,
+            encoding: stored.encoding,
             record_count,
             sequence_number: 0,
             created_at: String::new(),
