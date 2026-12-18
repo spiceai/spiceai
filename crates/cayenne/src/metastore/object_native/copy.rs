@@ -752,12 +752,6 @@ fn referenced_objects(
                     .iter()
                     .flat_map(|stats| std::iter::once(&stats.blob).chain(stats.ndv.iter())),
             )
-            .chain(
-                table
-                    .file_stats
-                    .values()
-                    .filter_map(|stat| stat.blob.as_ref()),
-            )
             .chain(table.pk_index.iter().map(|(_, blob)| blob))
             .chain(
                 table
@@ -766,7 +760,7 @@ fn referenced_objects(
                     .flat_map(|file| file.stats.iter().chain(file.bloom.iter())),
             );
         for blob in blobs {
-            if let Some(key) = context.blob_path(blob)? {
+            if let Some(key) = context.blob_path(id, table, blob)? {
                 paths.insert(key);
             }
         }

@@ -2574,6 +2574,7 @@ async fn a_cold_copy_selects_the_complete_creation_commit() {
 async fn check_cold_copy_creation_commit() {
     use futures::TryStreamExt;
     use object_store::ObjectStoreExt;
+    use std::collections::HashSet;
 
     let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2597,15 +2598,58 @@ async fn check_cold_copy_creation_commit() {
             .await
             .expect("create writer table"),
     );
-    writer.insert(1, 1).await.expect("write row");
-    let keys = source
-        .list(None)
-        .map_ok(|meta| meta.location)
-        .try_collect::<Vec<_>>()
+    let table = writer
+        .ctx
+        .table_provider(TABLE)
         .await
-        .expect("list source");
+        .expect("writer table");
+    let table = table
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("Cayenne provider");
+    writer.insert(1, 1).await.expect("write row");
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("finish first insert maintenance");
+    let list = || async {
+        source
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<HashSet<_>>()
+            .await
+            .expect("list source")
+    };
+    let initial_keys = list().await;
+    let table_id = writer
+        .catalog
+        .get_table(TABLE)
+        .await
+        .expect("writer table")
+        .table_id;
+    writer
+        .catalog
+        .update_table_schema(&table_id, &schema())
+        .await
+        .expect("commit a new named schema blob");
+    let schema_keys = list().await;
+    let schema_blob_suffix = format!("/data/{table_id}/blobs/");
+    let new_blobs: Vec<_> = schema_keys
+        .difference(&initial_keys)
+        .filter(|key| key.as_ref().contains(&schema_blob_suffix))
+        .collect();
+    assert_eq!(new_blobs.len(), 1, "the schema update writes a table blob");
+    writer
+        .insert(2, 2)
+        .await
+        .expect("write a row after the schema update");
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("finish second insert maintenance");
+
     let mut data = Vec::new();
-    for key in keys {
+    let mut withheld_blob = None;
+    for key in list().await {
         let bytes = source
             .get(&key)
             .await
@@ -2613,7 +2657,9 @@ async fn check_cold_copy_creation_commit() {
             .bytes()
             .await
             .expect("bytes");
-        if key.as_ref().ends_with(".vortex") {
+        if &key == new_blobs[0] {
+            withheld_blob = Some((key, bytes));
+        } else if key.as_ref().ends_with(".vortex") {
             data.push((key, bytes));
         } else {
             target
@@ -2622,7 +2668,7 @@ async fn check_cold_copy_creation_commit() {
                 .expect("replicate metadata");
         }
     }
-    assert_eq!(data.len(), 1);
+    assert_eq!(data.len(), 2);
     // The table's creation commit is complete: an empty table is a valid
     // served position even though the first INSERT has not arrived.
     let copy = Arc::new(
@@ -2641,13 +2687,33 @@ async fn check_cold_copy_creation_commit() {
     let copy = Arc::new(
         open_copy(Arc::clone(&target))
             .await
-            .expect("open complete insert"),
+            .expect("open while the new schema blob is absent"),
     );
     let replica = copy_test_replica(&copy, &target).await;
     assert_eq!(
-        copy_test_rows(&replica).await.expect("insert commit"),
+        copy_test_rows(&replica)
+            .await
+            .expect("last complete insert"),
         [(1, 10)]
     );
+    let (key, bytes) = withheld_blob.expect("withheld the new named schema blob");
+    target
+        .put(&key, bytes.into())
+        .await
+        .expect("replicate the named schema blob");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let rows = copy_test_rows(&replica).await.expect("copy rows");
+            if rows == [(1, 10), (2, 20)] {
+                break;
+            }
+            assert_eq!(rows, [(1, 10)]);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the open replica serves the latest insert after the named blob arrives");
 }
 
 /// A checkpoint written after an append can name data the copy lacks. An

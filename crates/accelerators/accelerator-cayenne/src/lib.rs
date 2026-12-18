@@ -752,7 +752,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_read_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes reads of Cayenne data were served, by tier: hot is every Vortex segment cache hit in the process since it started, in whole segment buffers; warm and cold are the bytes reads of data files asked for from the local disk and from the object store, footers included. Bytes taken from another read's download in flight count as cold.",
+        description: "Cumulative bytes of Cayenne data read, by tier.",
         unit: "By",
         series: &[
             (|r| r.hot_read_bytes, &[HOT]),
@@ -764,7 +764,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_tier_errors",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative errors of a Cayenne tier, by operation: reading byte ranges it holds, filling it, removing from it, or a block it held but did not read from its disk within 1 s (read_timeout). The read goes to the object store and still succeeds; a read_timeout read waited up to 1 s first.",
+        description: "Cumulative errors of a Cayenne tier, by operation.",
         unit: "{error}",
         series: &[
             (|r| r.warm.read_errors, &[WARM, ("operation", "read")]),
@@ -780,7 +780,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_resident_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
-        description: "Bytes on disk a Cayenne tier's files take, the number cayenne_capacity_bytes limits.",
+        description: "Bytes a Cayenne tier uses on disk.",
         unit: "By",
         series: &[(|r| r.warm.used_bytes, &[WARM])],
         published_when_holding_nothing: true,
@@ -788,7 +788,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_capacity_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
-        description: "Bytes a Cayenne tier may hold now: its size, or less while its volume is short of free space; 0 for a tier that holds nothing.",
+        description: "Bytes a Cayenne tier may use now.",
         unit: "By",
         series: &[(|r| r.warm.capacity_bytes, &[WARM])],
         published_when_holding_nothing: true,

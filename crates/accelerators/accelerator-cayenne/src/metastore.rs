@@ -2287,7 +2287,7 @@ mod replica_open_tests {
         let datasets =
             location_datasets_url(&location, writer.datasets_prefix()).expect("datasets URL");
         let folder = cayenne::metastore::object_native::new_dataset_folder("orders");
-        writer
+        let table_id = writer
             .create_table(CreateTableOptions {
                 table_name: "orders".to_string(),
                 schema: Arc::new(Schema::new(vec![Field::new(
@@ -2305,7 +2305,11 @@ mod replica_open_tests {
             .expect("create orders");
         let log = writer.dataset_log("orders").expect("orders log");
         drop(writer);
-        let blobs = log.clone().join("objects").join("blobs");
+        let blobs = log
+            .clone()
+            .join("data")
+            .join(table_id.as_str())
+            .join("blobs");
         let schema_objects = store
             .list(Some(&blobs))
             .try_collect::<Vec<_>>()
