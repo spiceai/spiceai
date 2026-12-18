@@ -714,7 +714,7 @@
           "Datasets"
         ],
         "summary": "Ingest OTLP logs over HTTP",
-        "description": "OpenTelemetry Protocol (OTLP/HTTP) logs receiver. Accepts protobuf or JSON\n`ExportLogsServiceRequest` bodies, optionally gzip-compressed, and stores every log record\nin the datasets with `otlp_logs: all`, like the gRPC receiver on the Flight port.",
+        "description": "OpenTelemetry Protocol (OTLP/HTTP) logs receiver. Accepts protobuf or JSON\n`ExportLogsServiceRequest` bodies, optionally gzip-compressed, and stores every log record\nin the `from: otlp:logs` datasets, like the gRPC receiver on the Flight port.",
         "operationId": "post_otlp_logs",
         "requestBody": {
           "description": "OTLP ExportLogsServiceRequest",
@@ -755,7 +755,7 @@
             "description": "Unsupported Content-Type or Content-Encoding"
           },
           "501": {
-            "description": "No dataset stores OpenTelemetry logs (`otlp_logs: all`)"
+            "description": "No dataset stores OpenTelemetry logs (`from: otlp:logs`)"
           },
           "503": {
             "description": "Failed to write to a logs dataset; retry the export"
@@ -2940,6 +2940,61 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/traces": {
+      "post": {
+        "tags": [
+          "Datasets"
+        ],
+        "summary": "Ingest OTLP traces over HTTP",
+        "description": "OpenTelemetry Protocol (OTLP/HTTP) traces receiver. Accepts protobuf or JSON\n`ExportTraceServiceRequest` bodies, optionally gzip-compressed, and stores every span in the\n`from: otlp:traces` datasets, like the gRPC receiver on the Flight port.",
+        "operationId": "post_otlp_traces",
+        "requestBody": {
+          "description": "OTLP ExportTraceServiceRequest",
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "application/x-protobuf": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Every span was stored, or the export was a partial success"
+          },
+          "400": {
+            "description": "Invalid body, or every span was rejected"
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "Write access required"
+          },
+          "413": {
+            "description": "Body too large"
+          },
+          "415": {
+            "description": "Unsupported Content-Type or Content-Encoding"
+          },
+          "501": {
+            "description": "No dataset stores OpenTelemetry traces (`from: otlp:traces`)"
+          },
+          "503": {
+            "description": "Failed to write to a traces dataset; retry the export"
           }
         }
       }
