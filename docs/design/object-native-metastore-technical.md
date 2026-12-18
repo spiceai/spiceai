@@ -571,10 +571,10 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets. A replica on a replicated copy confirms
-  against the copy's head and queries use its served position. For a copy, S
-  bounds the age of the confirming read from its send time. Lag behind the
-  writer can exceed S ([Future: multi-region](#future-multi-region)).
+  writer never polls its own datasets. On a replicated copy, queries use the
+  version the follower last published, with no head request. Freshness on the
+  copy depends on the follow period. Lag behind the writer can be longer while
+  objects replicate ([Future: multi-region](#future-multi-region)).
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
   confirming read has not returned within G of its send fails rather than answer

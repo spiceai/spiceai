@@ -44,12 +44,12 @@ pub(super) struct CopyDomain {
     pub(super) publication: Arc<RwLock<()>>,
     confirmation: ArcSwap<Reader>,
     lag: parking_lot::Mutex<CopyLag>,
+    warned_on_follow_failure: AtomicBool,
 }
 
 struct CopyLag {
     settled_ms: u64,
     waiting_ms: Option<u64>,
-    failed_at_ms: Option<u64>,
 }
 
 struct Follower {
@@ -66,7 +66,12 @@ struct Follower {
     absent: HashSet<Path>,
     last_presence_check_ms: Option<u64>,
     checked_presence_this_round: bool,
-    presence_listing_pending: bool,
+    presence_listing: PresenceListing,
+}
+
+enum PresenceListing {
+    Idle,
+    Pending,
 }
 
 struct Commit {
@@ -212,7 +217,7 @@ impl CopyDomain {
             (0, DatasetState::default(), empty)
         };
         let oldest_unserved = oldest_waiting(&pending).map(|commit| commit.time);
-        let skipped = trim_pending(&mut pending);
+        let skipped = trim_pending(&mut pending, MAX_PENDING_COMMITS);
         prune_presence(
             &mut present,
             &served_references,
@@ -229,8 +234,8 @@ impl CopyDomain {
                 lag: parking_lot::Mutex::new(CopyLag {
                     settled_ms: 0,
                     waiting_ms: oldest_unserved.map(|time| time.waiting_since_ms),
-                    failed_at_ms: None,
                 }),
+                warned_on_follow_failure: AtomicBool::new(false),
                 follower: Mutex::new(Follower {
                     reader,
                     served: number,
@@ -243,7 +248,7 @@ impl CopyDomain {
                     absent: HashSet::new(),
                     last_presence_check_ms: None,
                     checked_presence_this_round: false,
-                    presence_listing_pending: false,
+                    presence_listing: PresenceListing::Idle,
                 }),
             },
             state,
@@ -288,6 +293,25 @@ impl CopyDomain {
         let mut follower = self.follower.lock().await;
         follower.checked_presence_this_round = false;
         let context = Arc::clone(domain.inner.take().await.readers_state());
+        self.poll_into_pending(&context, &mut follower).await?;
+        self.lag.lock().waiting_ms = waiting_time(&follower);
+        self.refresh_presence_listing(&context, &mut follower, now())
+            .await?;
+        self.serve_complete_commits(domain, &context, &mut follower, &now)
+            .await?;
+        let now = now();
+        if !domain.is_registry() {
+            self.warn_waiting(&context, &mut follower, domain.dataset_name(), now)
+                .await?;
+        }
+        Ok(domain.inner.take().await.followed(served))
+    }
+
+    async fn poll_into_pending(
+        &self,
+        context: &DatasetStateReader,
+        follower: &mut Follower,
+    ) -> CatalogResult<()> {
         let mut reader = follower.reader.clone();
         let floor = reader.state().head.floor;
         let poll = match reader.poll_from(follower.served.max(floor)).await {
@@ -314,22 +338,18 @@ impl CopyDomain {
                         commits.push_back(commit);
                     }
                 }
-                let follower = &mut *follower;
-                let drop_count = follower
-                    .pending
-                    .len()
-                    .saturating_sub(MAX_PENDING_COMMITS - commits.len());
-                follower.pending.drain(..drop_count);
+                let trimmed =
+                    trim_pending(&mut follower.pending, MAX_PENDING_COMMITS - commits.len());
                 follower.pending.append(&mut commits);
                 follower.oldest_unserved = oldest_unserved;
                 follower.reader = reader;
-                if skip > 0 || drop_count > 0 {
+                if skip > 0 || trimmed {
                     follower.resetting = true;
                     prune_presence(
                         &mut follower.present,
                         &follower.served_references,
                         follower.pending.iter(),
-                        &context,
+                        context,
                         &self.location,
                     );
                 }
@@ -350,9 +370,9 @@ impl CopyDomain {
                             let oldest_unserved = follower
                                 .oldest_unserved
                                 .or_else(|| oldest_waiting(&pending).map(|commit| commit.time));
-                            trim_pending(&mut pending);
+                            trim_pending(&mut pending, MAX_PENDING_COMMITS);
                             follower.present.clear();
-                            follower.presence_listing_pending = true;
+                            follower.presence_listing = PresenceListing::Pending;
                             follower.pending = pending;
                             follower.oldest_unserved = oldest_unserved;
                             follower.reader = reader;
@@ -366,28 +386,47 @@ impl CopyDomain {
             Poll::Unchanged | Poll::NotArrived => {}
         }
         self.confirmation.store(Arc::new(follower.reader.clone()));
-        self.lag.lock().waiting_ms = waiting_time(&follower);
-        let check_at = now();
-        if follower.presence_listing_pending && follower.presence_check_due(check_at) {
+        Ok(())
+    }
+
+    async fn refresh_presence_listing(
+        &self,
+        context: &DatasetStateReader,
+        follower: &mut Follower,
+        check_at: u64,
+    ) -> CatalogResult<()> {
+        if matches!(follower.presence_listing, PresenceListing::Pending)
+            && follower.presence_check_due(check_at)
+        {
             follower.begin_presence_check(check_at);
-            let mut present = list_present(&context, &self.location, &follower.pending).await?;
+            let mut present = list_present(context, &self.location, &follower.pending).await?;
             prune_presence(
                 &mut present,
                 &follower.served_references,
                 follower.pending.iter(),
-                &context,
+                context,
                 &self.location,
             );
             follower.present = present;
-            follower.presence_listing_pending = false;
+            follower.presence_listing = PresenceListing::Idle;
         }
-        let allow_empty = || self.ready() || domain.dataset_name().is_empty();
+        Ok(())
+    }
+
+    async fn serve_complete_commits(
+        &self,
+        domain: &Domain,
+        context: &DatasetStateReader,
+        follower: &mut Follower,
+        now: impl Fn() -> u64,
+    ) -> CatalogResult<()> {
+        let allow_empty = || self.ready() || domain.is_registry();
         if follower.resetting
             && let Some(index) = self
-                .find_complete(&context, &mut follower, allow_empty(), now())
+                .find_complete(context, follower, allow_empty(), now())
                 .await?
         {
-            self.publish(domain, &context, &mut follower, index, now())
+            self.publish(domain, context, follower, index, now())
                 .await?;
             follower.resetting = false;
         }
@@ -396,11 +435,11 @@ impl CopyDomain {
                 break;
             };
             let keys = commit
-                .reference_keys(&context, &self.location, &follower.served_references)?
+                .reference_keys(context, &self.location, &follower.served_references)?
                 .clone();
             let check_at = now();
             let index = if follower
-                .check(&context, keys.iter().map(AsRef::as_ref), check_at)
+                .check(context, keys.iter().map(AsRef::as_ref), check_at)
                 .await?
                 == 0
             {
@@ -408,22 +447,17 @@ impl CopyDomain {
             } else if follower.pending.len() > 1
                 && follower.presence_backed_off(check_at)
                 && let Some(index) = self
-                    .find_complete(&context, &mut follower, allow_empty(), check_at)
+                    .find_complete(context, follower, allow_empty(), check_at)
                     .await?
             {
                 index
             } else {
                 break;
             };
-            self.publish(domain, &context, &mut follower, index, now())
+            self.publish(domain, context, follower, index, now())
                 .await?;
         }
-        let now = now();
-        if !domain.dataset_name().is_empty() {
-            self.warn_waiting(&context, &mut follower, domain.dataset_name(), now)
-                .await?;
-        }
-        Ok(domain.inner.take().await.followed(served))
+        Ok(())
     }
 
     async fn find_complete(
@@ -483,16 +517,11 @@ impl CopyDomain {
     async fn follow_in_background(&self, domain: &Domain, now: impl Fn() -> u64) {
         match self.advance(domain, 0, &now).await {
             Ok(_) | Err(CatalogError::CopyDatasetNotArrived { .. }) => {
-                self.lag.lock().failed_at_ms = None;
+                self.warned_on_follow_failure
+                    .store(false, Ordering::Relaxed);
             }
             Err(error) => {
-                let warn = {
-                    let mut lag = self.lag.lock();
-                    let first = lag.failed_at_ms.is_none();
-                    lag.failed_at_ms.get_or_insert_with(now);
-                    first
-                };
-                if warn {
+                if !self.warned_on_follow_failure.swap(true, Ordering::Relaxed) {
                     let message = follow_failure_warning(
                         domain.dataset_name(),
                         &self.location.configured_address,
@@ -584,7 +613,7 @@ impl CopyDomain {
         follower.served_references = referenced;
         follower.oldest_unserved = oldest_waiting(&follower.pending).map(|commit| commit.time);
         follower.warned_while_waiting = false;
-        follower.presence_listing_pending = false;
+        follower.presence_listing = PresenceListing::Idle;
         let mut lag = self.lag.lock();
         if was_ready && let Some(ms) = commit.time.committed_ms {
             lag.settled_ms = now.saturating_sub(ms);
@@ -603,8 +632,8 @@ fn waiting_time(follower: &Follower) -> Option<u64> {
     follower.oldest_unserved.map(|time| time.waiting_since_ms)
 }
 
-fn trim_pending(pending: &mut VecDeque<Commit>) -> bool {
-    let drop_count = pending.len().saturating_sub(MAX_PENDING_COMMITS);
+fn trim_pending(pending: &mut VecDeque<Commit>, limit: usize) -> bool {
+    let drop_count = pending.len().saturating_sub(limit);
     pending.drain(..drop_count);
     pending.shrink_to(MAX_PENDING_COMMITS);
     drop_count > 0
@@ -718,7 +747,7 @@ impl Follower {
 
 impl Domain {
     pub(super) fn start_copy_following(self: &Arc<Self>) {
-        if self.copy.is_none() || self.dataset_name().is_empty() {
+        if self.copy.is_none() || self.is_registry() {
             return;
         }
         let domain = Arc::downgrade(self);
@@ -740,7 +769,7 @@ impl Domain {
         copy: &CopyDomain,
         served: u64,
     ) -> CatalogResult<FollowedCommits> {
-        if self.dataset_name().is_empty() {
+        if self.is_registry() {
             return copy.advance(self, served, clock_ms).await;
         }
         copy.head().confirm_head().await.map_err(read_failure)?;
@@ -1537,7 +1566,8 @@ mod tests {
             }
         }
 
-        REFERENCE_COMPUTATIONS.with_borrow_mut(|counts| *counts = Some(Default::default()));
+        REFERENCE_COMPUTATIONS
+            .with_borrow_mut(|counts| *counts = Some(std::collections::HashMap::new()));
         for round in 0..10 {
             let now = first + 61_000 + round * PRESENCE_RETRY_INTERVAL_MS;
             let started = std::time::Instant::now();

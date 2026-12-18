@@ -45672,14 +45672,16 @@ impl CayenneTableProvider {
         Ok(())
     }
 
-    fn copy_publication(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {
+    async fn read_copy_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
         if !self.table_writes.is_on_copy() {
             return None;
         }
-        self.catalog
+        let publication = self
+            .catalog
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?
-            .copy_publication(&self.table_metadata.table_id)
+            .copy_publication(&self.table_metadata.table_id)?;
+        Some(publication.read_owned().await)
     }
 
     /// Confirm the dataset head and return the catalog revision this table now
@@ -45696,10 +45698,7 @@ impl CayenneTableProvider {
         // keep scan-view captures out while the reload awaits I/O, so a capture
         // never sees catalog state change under it and exhausts its retries.
         let _build_permit = self.scan_view_cache.build_lock.lock().await;
-        let _copy_view = match self.copy_publication() {
-            Some(publication) => Some(publication.read_owned().await),
-            None => None,
-        };
+        let _copy_view = self.read_copy_publication().await;
         self.confirm_head().await?;
         Ok(self.loaded_revision.load(Ordering::Acquire))
     }
@@ -50353,10 +50352,7 @@ impl CayenneTableProvider {
                 }
                 last_idle_confirm = Some(now);
                 let _reload_guard = provider.write_lock.lock().await;
-                let _copy_view = match provider.copy_publication() {
-                    Some(publication) => Some(publication.read_owned().await),
-                    None => None,
-                };
+                let _copy_view = provider.read_copy_publication().await;
                 if let Err(error) = provider.confirm_head().await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
@@ -50373,10 +50369,7 @@ impl CayenneTableProvider {
                 // Match the query/rewrite lock order and keep captures out while
                 // the reload awaits I/O under the structural mutation guard.
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
-                let _copy_view = match provider.copy_publication() {
-                    Some(publication) => Some(publication.read_owned().await),
-                    None => None,
-                };
+                let _copy_view = provider.read_copy_publication().await;
                 provider
                     .confirm_head()
                     .await
@@ -50715,10 +50708,7 @@ impl CayenneTableProvider {
         }
         // Keep the copy's catalog state stable across the reload and the raw
         // scan capture. The follower does its object reads before publication.
-        let mut copy_view = match self.copy_publication() {
-            Some(publication) => Some(publication.read_owned().await),
-            None => None,
-        };
+        let mut copy_view = self.read_copy_publication().await;
         // Stamp the view before confirming the head or adopting the copy's
         // published revision. For a head read, the view holds at least every
         // commit the head named when the read was sent. Take the
