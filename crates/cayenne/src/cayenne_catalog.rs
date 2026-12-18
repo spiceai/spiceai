@@ -4933,6 +4933,12 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        // This metastore does not track them: its records name no files.
+        let _ = table_id;
+        Ok(Vec::new())
+    }
+
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>> {
         let results = self
             .metastore
@@ -4951,6 +4957,7 @@ impl MetadataCatalog for CayenneCatalog {
                         statistics_blob: row.get_blob(1)?,
                         num_rows: row.get_i64(2)?,
                         ndv_sketches: row.get_optional_blob(3)?,
+                        sketched_files: Vec::new(),
                         // Legacy rows (pre-migration backfill DEFAULT 1) read back
                         // as exact — trusted once; the next mem-tier checkpoint
                         // delta taints them if they have since drifted.
@@ -5203,6 +5210,7 @@ impl MetadataCatalog for CayenneCatalog {
                         digest: row.get_optional_string(7)?,
                         recorded_statistics: None,
                         partition_values: None,
+                        sketch_pending: false,
                     })
                 },
             )
@@ -5211,6 +5219,9 @@ impl MetadataCatalog for CayenneCatalog {
 
     fn keeps_retirement_record(&self) -> bool {
         false
+    }
+    fn saves_scan_file_statistics(&self) -> bool {
+        true
     }
     fn committed_files_below(
         &self,
@@ -5302,6 +5313,7 @@ impl MetadataCatalog for CayenneCatalog {
                         digest: row.get_optional_string(7)?,
                         recorded_statistics: None,
                         partition_values: None,
+                        sketch_pending: false,
                     })
                 },
             )
@@ -8588,6 +8600,7 @@ mod tests {
             digest: Some("xxh3-128:01".to_string()),
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -8684,6 +8697,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         catalog
             .set_snapshot_sequence(
@@ -8737,6 +8751,7 @@ mod tests {
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
                 recorded_statistics: None,
                 partition_values: None,
+                sketch_pending: false,
             })
             .collect();
 
@@ -9266,6 +9281,7 @@ mod tests {
                 statistics_blob: vec![1, 2, 3],
                 num_rows: 10,
                 ndv_sketches: None,
+                sketched_files: Vec::new(),
                 num_rows_exact: true,
             })
             .await
@@ -12045,6 +12061,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -12139,6 +12156,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -12352,6 +12370,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -12543,6 +12562,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -12670,6 +12690,7 @@ mod tests {
             digest: None,
             recorded_statistics: None,
             partition_values: None,
+            sketch_pending: false,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -15214,6 +15235,7 @@ mod tests {
                 digest: None,
                 recorded_statistics: None,
                 partition_values: None,
+                sketch_pending: false,
             });
         }
         catalog
@@ -15427,6 +15449,7 @@ mod tests {
                     digest: None,
                     recorded_statistics: None,
                     partition_values: None,
+                    sketch_pending: false,
                 }],
             )
             .await
@@ -15922,6 +15945,7 @@ mod tests {
                     digest: None,
                     recorded_statistics: None,
                     partition_values: None,
+                    sketch_pending: false,
                 }],
             )
             .await

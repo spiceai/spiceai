@@ -265,6 +265,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .get_table_statistics(table_id)
             .await
     }
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        self.for_table(table_id).unsketched_files(table_id).await
+    }
     async fn get_snapshot_file_statistics(
         &self,
         table_id: &str,
@@ -826,6 +829,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     fn keeps_retirement_record(&self) -> bool {
         true
+    }
+    fn saves_scan_file_statistics(&self) -> bool {
+        false
     }
     fn committed_files_below(
         &self,

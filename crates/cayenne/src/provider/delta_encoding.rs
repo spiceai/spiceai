@@ -509,6 +509,13 @@ pub(crate) struct WritePolicy {
     /// them: a delta's sort then reserves room for all of it rather than
     /// spilling past its base reservation. `None` reserves the base.
     pub(crate) sort_input_bytes: Option<u64>,
+    /// The write's files hold rows no published NDV sketch holds, and its
+    /// caller records its statistics: each file is committed as unsketched and
+    /// named in the statistics accumulator, so the record that publishes the
+    /// sketches clears it ([`crate::metadata::TableStatistics::sketched_files`]).
+    /// A rewrite of rows already sketched marks nothing; the metastore marks
+    /// its files when it replaces unsketched ones.
+    pub(crate) marks_unsketched: bool,
 }
 
 /// How a sharded write assigns its input to the shard encoders.
@@ -534,6 +541,7 @@ impl WritePolicy {
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
+        marks_unsketched: true,
     };
 
     /// A load into an empty table, routed in whole batches. It writes the
@@ -544,6 +552,8 @@ impl WritePolicy {
     pub(crate) const BULK_LOAD: Self = Self {
         routing: ShardRouting::WholeBatch,
         observe_full_text: true,
+        // New rows, whose statistics the load records.
+        marks_unsketched: true,
         ..Self::MAINTENANCE
     };
 
@@ -558,6 +568,7 @@ impl WritePolicy {
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
+        marks_unsketched: false,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -571,7 +582,17 @@ impl WritePolicy {
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
+        marks_unsketched: false,
     };
+
+    /// This policy, for a write of new rows: its files are committed as
+    /// unsketched, and named in its statistics.
+    pub(crate) const fn marking_unsketched(self) -> Self {
+        Self {
+            marks_unsketched: true,
+            ..self
+        }
+    }
 
     /// This policy, for a stream already in the table's configured sort order.
     pub(crate) const fn with_sorted_input(self) -> Self {
