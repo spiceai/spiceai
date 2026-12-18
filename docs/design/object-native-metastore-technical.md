@@ -2321,43 +2321,48 @@ Replicating data, and the state one way, works with a single writer
   `cayenne_datalake_location` with a state location.
 - **Read and served positions.** The read position is the newest commit whose
   log records the replica has read. The served position is the state queries
-  use. A background follower advances the served position one commit at a
-  time, checking that each newly referenced object is present in the copy.
-  This includes data files, deletion vectors, index runs, and
-  metadata blobs stored by digest or under the table's directory. Inline
-  payloads arrive with their records.
-  Queries keep using the served state while the next commit waits, even if
-  the follower has read newer commits. On cold open the follower loads the
-  checkpoint and the contiguous records present after it, lists the copy's
-  objects once, and serves the newest read commit whose whole state is present.
-  A later record can retire a checkpoint file that the writer has already
-  deleted. The dataset stays unready until a complete state exists. If the floor
-  moves past the served position, the follower uses the same rule on the new
-  window and serves the old state until it finds a complete one. A follower
-  keeps at most 256 unserved states and uses the same rule if it drops older
-  ones. The oldest unserved commit still sets the lag and warning time until
-  the follower serves another commit. After 60 seconds of waiting, the follower
-  also searches newest first for a complete version if the next commit still
-  lacks files. It checks presence at most once every 10 seconds and can still
-  serve a complete version on any poll if its files are already confirmed.
+  use. On each poll the follower reads up to the newest available commit,
+  stops at a missing log object and retries it, and ignores lower heads.
+  When it has no target, it selects the newest read commit ahead of the served
+  position. Queries keep using the served state while the target waits.
+  The follower checks the target's whole state because it can skip commits.
+  The check includes data files, deletion vectors, index runs, and metadata
+  blobs stored by digest or under the table's directory. Inline payloads
+  arrive with their records. The follower serves the target when its objects
+  are present and selects the newest read commit if one is still ahead.
+  After a target has waited 15 minutes, the follower gives it up if it has
+  read a newer commit and selects the newest read commit.
+  It checks presence at most once every 10 seconds and can serve the target
+  on any poll once its objects are confirmed.
+  On cold open or after the log floor passes the served position, the follower
+  loads the checkpoint and the contiguous records present after it and checks
+  only the newest read commit in that window. A later record can retire a
+  checkpoint file that the writer has already deleted. The newest read
+  commit becomes the target and is served as soon as its whole state is
+  present. Until then the dataset stays unready at cold open, and queries
+  keep the old state after the floor passes the served position.
+  A dataset that commits more often than the copy's delay can trail by up to
+  about twice that delay. A replica that starts while the newest version is
+  still arriving stays unready until it can serve its target, and a complete
+  commit behind an incomplete target waits until that target is served or
+  given up.
 - **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
   reports the time since the writer committed the oldest read commit that is
   waiting to be served. When a commit becomes served, the gauge holds its
-  commit-to-serve delay until it changes again. The gauge starts at zero
-  until it follows a newer commit. For legacy records without a commit time,
-  waiting lag uses the head's publication time. Only recorded commit times
-  contribute to the settled delay. A stalled copy with no newer commit read
-  leaves the gauge at its last value. If following fails with a newer commit
-  pending, lag keeps growing from that commit's time. The follower logs one
-  warning per error streak. It also warns when the oldest pending version has
-  waited 15 minutes for files, using the head's publication time when the
-  commit time is missing. It can warn again after the served position advances.
+  commit-to-serve delay until another version starts waiting. The gauge starts
+  at zero. For legacy records without a commit time, waiting lag uses the head's
+  publication time. Only recorded commit times contribute to the settled delay.
+  A newer head that arrives before its log record counts as a waiting version,
+  so lag grows from its publication time if no newer commit has been read and
+  the same 15-minute warning applies. Lag keeps growing if following fails
+  while a version is waiting. The follower logs one warning per error streak.
+  It also warns when the oldest waiting version has waited 15 minutes and can
+  warn again after the served position advances.
 - **Retention.** The writer can delete a replaced file after T, and replicated
-  deletes can reach a copy that still serves a state using that file. The
-  presence check covers newly referenced objects, so an adopted state can
-  also carry forward a file that a replicated delete has already hidden. A
-  query that finds a missing file fails with the same error as any instance,
-  without returning partial rows.
+  deletes can reach a copy that still serves a state using that file. During
+  ordinary following, an adopted state can carry forward a confirmed file
+  that a replicated delete has already hidden. A query that finds a missing
+  file fails with the same error as any instance, without returning partial rows.
   From query start, protection lasts for the writer's retention minus the
   copy's lag, if positive. A query that pins an old state can outlive its
   files even if the follower catches up within T. An older head version
@@ -2372,11 +2377,11 @@ Replicating data, and the state one way, works with a single writer
 Model: `replicated-copy` checks the background follower, read-only access,
 rows or an error, and catch-up when the final head remains visible or was read.
 The `replicated-copy-retired-tail` run checks the same rule when the checkpoint
-contains a deleted file and a later record leaves a complete state.
-Its controls test the object checks, monotonic serving, missing reads, and
-progress under a newer incomplete commit (model: `replicated-copy-no-frontier`,
-`replicated-copy-adopt-lower`, `replicated-copy-missing-as-empty`,
-`replicated-copy-newest-only`, `replicated-copy-unchecked-checkpoint`).
+contains a deleted file and a later record leaves a complete state. Both runs
+reach a timeout followed by serving the final commit.
+The controls test the object checks, monotonic serving, and missing reads
+(model: `replicated-copy-no-frontier`, `replicated-copy-adopt-lower`,
+`replicated-copy-missing-as-empty`, `replicated-copy-unchecked-checkpoint`).
 The limits on all-object presence at adoption and catch-up after mere delivery
 have counterexamples (model: `replicated-copy-adoption-all-present`,
 `replicated-copy-every-final-head`).

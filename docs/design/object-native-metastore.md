@@ -845,8 +845,8 @@ Replicating data, and the state one way, works with a single writer
   location differs from the address recorded in the format file serves as a
   read replica. Writers, the lease and GC use the source. The replica serves
   the copy as the objects arrive and the source's deletes reclaim it through
-  replication. At cold open or after the log floor passes its served position,
-  the replica selects the newest read commit whose whole state is present.
+  replication. The replica waits for one version at a time: the newest commit
+  it has read, served once its whole state is present.
   A query is protected from source deletion for the writer's retention minus
   the copy's lag, if positive. An older head version shown last can hide
   unread final commits until the writer commits again. See the

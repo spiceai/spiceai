@@ -288,9 +288,8 @@ steps:
       { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-data-first, timeout: 1s }
     except: writer
 
-  # 7. A cold instance sees an incomplete new full refresh. It can serve
-  # exactly the previous version's rows or report that full_rows is not ready.
-  - source-query: { src: &cold_sql "SELECT id, COALESCE(\"Label\", '<null>') AS label FROM full_rows ORDER BY id" }
+  # 7. A cold instance waits for the newest full refresh before serving full_rows.
+  - source-query: { src: "SELECT id, COALESCE(\"Label\", '<null>') AS label FROM full_rows ORDER BY id" }
     expect: { rows: [['1', '<null>'], ['2', 'seed'], ['3', 'metadata first'], ['4', 'data first']] }
     only: writer
   - stop: {}
@@ -312,13 +311,19 @@ steps:
     only: writer
   - start: { ready: false }
     only: replica-a
+  - assert-status:
+      dataset: full_rows
+      status: Initializing
+      message-contains: "Dataset 'full_rows' (cayenne) has not arrived in"
+    eventually: 12s
+    only: replica-a
   - http:
       path: /v1/sql
       headers: { content-type: text/plain }
-      body: *cold_sql
+      body: SELECT id, "Label" FROM full_rows ORDER BY id
     expect:
-      body-matches: >-
-        ^(?:\[\{"id":1,"label":"<null>"\},\{"id":2,"label":"seed"\},\{"id":3,"label":"metadata first"\},\{"id":4,"label":"data first"\}\]|(?i:[^\n]*dataset ['"`]?full_rows['"`]? (?:is not (?:yet )?ready|has not loaded)[^\n]*))$
+      status: 400
+      body-matches: "table '(?:spice\\.public\\.)?full_rows' not found"
       body-lacks: '(?i)missing files?|not found in object store|\.vortex'
     consistently: 6s
     only: replica-a
@@ -328,7 +333,7 @@ steps:
     expect: { status: 200 }
     eventually: 12s
     only: replica-a
-  - query: SELECT id, "Label" FROM full_rows
+  - query: SELECT id, "Label" FROM full_rows ORDER BY id
     expect: &cold_rows { rows: [['1', null], ['2', 'seed'], ['3', 'metadata first'], ['4', 'data first'], ['5', 'cold start']] }
     eventually: 12s
     except: writer

@@ -18,7 +18,7 @@
 //! mentions only once the source no longer has it. Every object has a fresh
 //! name and is never referenced again after its removal.
 //! The replicated-copy mode shares the source and delivery machinery. It
-//! follows the copy's log and serves its ready prefix without a source GET
+//! follows the copy's log and checks one target at a time without a source GET
 //! or a replica collector.
 use stateright::{Model, Property};
 
@@ -34,7 +34,6 @@ const T_O: u8 = 4;
 const HORIZON: u8 = 8;
 const COPY_LAST: u8 = 3;
 const COPY_ALL_VERSIONS: u8 = (1 << (COPY_LAST + 1)) - 1;
-pub(crate) const COPY_PROGRESS: &str = "a complete next commit can advance past an incomplete tip";
 pub(crate) const COPY_ADOPTION: &str = "an adopted state has all newly referenced objects";
 pub(crate) const COPY_COLD: &str = "an open state has all referenced objects";
 pub(crate) const COPY_MONOTONE: &str = "the served position never decreases";
@@ -123,9 +122,10 @@ struct CopyReader {
     deletes: u8,
     read: Option<u8>,
     served: Option<u8>,
+    target: Option<u8>,
     checkpoint_missing: bool,
     frontier_missing: bool,
-    advanced_behind_tip: bool,
+    gave_up_target: bool,
     rejected_lower: bool,
     waiting_head: Option<u8>,
     retried_log: bool,
@@ -162,6 +162,7 @@ pub(crate) enum Action {
     CopyDelete(usize),
     PollCopy,
     AdoptCopy,
+    GiveUpCopyTarget,
     StartCopy,
 }
 /// The replica reader's box: its held and confirmed heads and its query, red
@@ -279,7 +280,7 @@ impl Protocol {
 impl Protocol {
     fn copy_actions(s: &State, a: &mut Vec<Action>) {
         // A bounded stream: checkpoint with A, empty commit, add B, remove A
-        // and checkpoint. Only time since retirement affects this graph.
+        // and checkpoint. The clock models retention. Target expiry is abstract.
         match s.version {
             0 => a.push(Action::Bump),
             1 => a.push(Action::Publish(1)),
@@ -299,7 +300,12 @@ impl Protocol {
             a.push(Action::CopyHead(v));
             a.push(Action::CopyMetadata(v));
         }
-        a.extend([Action::PollCopy, Action::AdoptCopy, Action::StartCopy]);
+        a.extend([
+            Action::PollCopy,
+            Action::AdoptCopy,
+            Action::GiveUpCopyTarget,
+            Action::StartCopy,
+        ]);
     }
 
     fn poll_copy(&self, s: &State, n: &mut State) -> Option<()> {
@@ -312,6 +318,9 @@ impl Protocol {
             n.copy_reader.rejected_lower = true;
             return Some(());
         }
+        if n.copy_reader.target.is_some_and(|target| target < floor) {
+            n.copy_reader.target = None;
+        }
         let first = s
             .copy_reader
             .read
@@ -319,15 +328,37 @@ impl Protocol {
         let missing = (first..=head).find(|&v| s.copy_reader.metadata & bit(usize::from(v)) == 0);
         if let Some(missing) = missing {
             n.copy_reader.waiting_head = Some(head);
-            // An open can use the readable prefix without waiting on the rest of the log.
-            if s.copy_reader.served.is_none_or(|served| served < floor) && missing > first {
+            if missing > first {
                 n.copy_reader.read = Some(missing - 1);
             }
         } else {
             n.copy_reader.retried_log |= s.copy_reader.waiting_head == Some(head);
             n.copy_reader.read = Some(head);
         }
+        if let Some(read) = n.copy_reader.read
+            && read >= floor
+            && Some(read) > s.copy_reader.served
+            && n.copy_reader.target.is_none()
+        {
+            n.copy_reader.target = Some(read);
+        }
         Some(())
+    }
+
+    fn copy_opening(&self, s: &State, candidate: u8) -> bool {
+        s.copy_reader
+            .served
+            .is_none_or(|served| served < self.copy_floor(candidate))
+    }
+
+    fn copy_missing(&self, s: &State, candidate: u8) -> u8 {
+        let missing = s.live[usize::from(candidate)] & !s.replica;
+        if self.copy_opening(s, candidate) {
+            return missing;
+        }
+        // Following may carry forward a confirmed file hidden by a replicated delete.
+        let carried = s.copy_reader.served.map_or(0, |v| s.live[usize::from(v)]);
+        missing & !(carried & s.copy_reader.deletes)
     }
 
     fn adopt_copy(&self, s: &State, n: &mut State) -> Option<()> {
@@ -336,43 +367,45 @@ impl Protocol {
         let lower = self.has("adopt-lower")
             && served.is_some_and(|v| s.replica_head < v)
             && (0..=s.replica_head).all(|v| s.copy_reader.metadata & bit(usize::from(v)) != 0);
-        if served == Some(read) && !lower {
-            return None;
-        }
-        let floor = self.copy_floor(read);
-        let opening = served.is_none_or(|v| v < floor);
         let candidate = if lower {
             s.replica_head
-        } else if opening {
-            if self.has("unchecked-checkpoint") {
-                read
-            } else {
-                (floor..=read)
-                    .rev()
-                    .find(|&v| s.live[usize::from(v)] & !s.replica == 0)?
-            }
-        } else if self.has("newest-only") {
-            read
         } else {
-            served? + 1
+            s.copy_reader.target?
         };
-        let refs = s.live[usize::from(candidate)];
-        let old_refs = served.map_or(0, |v| s.live[usize::from(v)]);
-        let missing = refs & !old_refs & !s.replica != 0;
-        if !opening && missing && !self.has("no-frontier") {
+        let floor = self.copy_floor(candidate);
+        let opening = self.copy_opening(s, candidate);
+        let missing = self.copy_missing(s, candidate) != 0;
+        let skip_check = if opening {
+            self.has("unchecked-checkpoint")
+        } else {
+            self.has("no-frontier")
+        };
+        if missing && !skip_check {
             return None;
         }
-        n.copy_reader.checkpoint_missing |= opening && refs & !s.replica != 0;
+        n.copy_reader.checkpoint_missing |= opening && missing;
         n.copy_reader.frontier_missing |= !opening && missing;
         n.copy_reader.rebased |= opening && served.is_some();
         n.copy_reader.opened_after_retirement |= served.is_none()
             && candidate > floor
             && s.live[usize::from(floor)] & s.copy_reader.deletes != 0;
-        n.copy_reader.advanced_behind_tip |= !opening && self.copy_ready_prefix(s);
-        n.bad_adopt |= refs & !s.replica != 0;
+        n.bad_adopt |= s.live[usize::from(candidate)] & !s.replica != 0;
         n.lower_adopt |= served.is_some_and(|v| candidate < v);
         n.copy_reader.served = Some(candidate);
+        n.copy_reader.target = (read > candidate).then_some(read);
         n.copy_reader.timely_catch_up |= candidate == COPY_LAST && s.now < T;
+        Some(())
+    }
+
+    fn give_up_copy_target(&self, s: &State, n: &mut State) -> Option<()> {
+        let target = s.copy_reader.target?;
+        let read = s.copy_reader.read?;
+        // Abstract expiry: the 15-minute delay is independent of retention ticks.
+        if read <= target || self.copy_missing(s, target) == 0 {
+            return None;
+        }
+        n.copy_reader.target = Some(read);
+        n.copy_reader.gave_up_target = true;
         Some(())
     }
 
@@ -392,9 +425,6 @@ impl Protocol {
             Property::always("the copy reader never writes or deletes", |_, s: &State| {
                 !s.copy_reader.wrote
             }),
-            Property::always(COPY_PROGRESS, |m: &Self, s: &State| {
-                !m.copy_ready_prefix(s) || m.next_state(s, Action::AdoptCopy).is_some()
-            }),
             Property::sometimes(
                 "head arrives before a listed object and read waits",
                 |_, s: &State| s.copy_reader.retried_log,
@@ -403,8 +433,10 @@ impl Protocol {
                 s.copy_reader.rejected_lower
             }),
             Property::sometimes(
-                "served advances while a newer commit is incomplete",
-                |_, s: &State| s.copy_reader.advanced_behind_tip,
+                "the reader gives up a target and serves the last source commit",
+                |_, s: &State| {
+                    s.copy_reader.gave_up_target && s.copy_reader.served == Some(COPY_LAST)
+                },
             ),
             Property::sometimes(
                 "a query returns rows while the copy trails the source",
@@ -466,19 +498,6 @@ impl Protocol {
         } else {
             0
         }
-    }
-
-    fn copy_ready_prefix(&self, s: &State) -> bool {
-        let (Some(served), Some(read)) = (s.copy_reader.served, s.copy_reader.read) else {
-            return false;
-        };
-        if served < self.copy_floor(read) || served + 1 >= read {
-            return false;
-        }
-        let old = s.live[usize::from(served)];
-        let next = s.live[usize::from(served + 1)] & !old;
-        let tip = s.live[usize::from(read)] & !old;
-        next & !s.replica == 0 && tip & !s.replica != 0
     }
 }
 
@@ -631,6 +650,7 @@ impl Model for Protocol {
             }
             Action::PollCopy => self.poll_copy(s, &mut n)?,
             Action::AdoptCopy => self.adopt_copy(s, &mut n)?,
+            Action::GiveUpCopyTarget => self.give_up_copy_target(s, &mut n)?,
             Action::StartCopy => {
                 let served = s.copy_reader.served?;
                 if s.query.is_some() {
@@ -768,7 +788,11 @@ impl Model for Protocol {
         if self.replicated_copy()
             && matches!(
                 a,
-                Action::PollCopy | Action::AdoptCopy | Action::StartCopy | Action::Get(_)
+                Action::PollCopy
+                    | Action::AdoptCopy
+                    | Action::GiveUpCopyTarget
+                    | Action::StartCopy
+                    | Action::Get(_)
             )
         {
             n.copy_reader.wrote |= (n.source, n.replica, n.version, n.replica_head)
@@ -796,7 +820,8 @@ impl Model for Protocol {
             Action::PollCopy => {
                 "the replica reader polls the copy head and listed log objects".into()
             }
-            Action::AdoptCopy => "the replica reader adopts state from the copy log".into(),
+            Action::AdoptCopy => "the replica reader adopts its target from the copy log".into(),
+            Action::GiveUpCopyTarget => "the replica reader gives up its timed-out target".into(),
             Action::StartCopy => "a query pins the served state on the copy".into(),
             Action::Adopt => "the replica reader adopts the replicated head".into(),
             Action::Confirm => {
@@ -823,8 +848,8 @@ impl Model for Protocol {
                     s.now, s.version, s.replica_head
                 ),
                 format!(
-                    "read {:?}, served {:?}",
-                    s.copy_reader.read, s.copy_reader.served
+                    "read {:?}, target {:?}, served {:?}",
+                    s.copy_reader.read, s.copy_reader.target, s.copy_reader.served
                 ),
                 format!(
                     "copy objects {}, log objects {}",
@@ -892,8 +917,8 @@ impl Model for Protocol {
         if self.replicated_copy() {
             let mut reader = reader_box(&last, n);
             reader.1[0] = format!(
-                "read {:?}, served {:?}",
-                last.copy_reader.read, last.copy_reader.served
+                "read {:?}, target {:?}, served {:?}",
+                last.copy_reader.read, last.copy_reader.target, last.copy_reader.served
             );
             boxes.push(reader);
         } else if self.readers() {
@@ -935,9 +960,10 @@ impl Model for Protocol {
                 }
                 Action::Confirm => Event::on(reader, label).to(source).tone(Tone::Staged),
                 Action::Respond => Event::on(source, label).to(reader),
-                Action::PollCopy | Action::AdoptCopy | Action::StartCopy => {
-                    Event::on(reader, label).to(replica).tone(Tone::Actor)
-                }
+                Action::PollCopy
+                | Action::AdoptCopy
+                | Action::GiveUpCopyTarget
+                | Action::StartCopy => Event::on(reader, label).to(replica).tone(Tone::Actor),
                 Action::Start => Event::on(reader, label).tone(Tone::Actor),
                 Action::Get(o) => {
                     let (text, tone) = crate::explorer::fetch_event(

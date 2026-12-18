@@ -4,15 +4,15 @@
 //! Follow a replicated copy without exposing a commit whose objects are still in transit.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use arc_swap::ArcSwap;
-use cayenne_metastore_actions::{DatasetState, Record, state::SharedSet};
+use cayenne_metastore_actions::{DatasetState, Record};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use object_store_occ::headlog::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
@@ -28,8 +28,6 @@ use crate::{
 
 const FOLLOW_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const WAIT_WARNING_MS: u64 = 15 * 60 * 1000;
-/// Maximum number of unserved commit states a follower keeps between polls.
-const MAX_PENDING_COMMITS: usize = 256;
 /// Age of the oldest unserved commit after which presence checks slow down.
 const PRESENCE_BACKOFF_AFTER_MS: u64 = 60_000;
 /// Minimum interval between presence check rounds during a long wait.
@@ -55,38 +53,27 @@ struct CopyLag {
 struct Follower {
     reader: Reader,
     served: u64,
-    served_references: ReferenceKeys,
-    pending: VecDeque<Commit>,
+    tip: Commit,
+    target: Option<Target>,
     oldest_unserved: Option<CommitTime>,
-    // Skipping commits requires checking whole states until
-    // one can be published, starting with the newest available state.
-    resetting: bool,
+    unread_head: Option<CommitTime>,
     present: HashSet<Path>,
     warned_while_waiting: bool,
-    absent: HashSet<Path>,
-    last_presence_check_ms: Option<u64>,
-    checked_presence_this_round: bool,
-    presence_listing: PresenceListing,
 }
 
-enum PresenceListing {
-    Idle,
-    Pending,
-}
-
+#[derive(Clone)]
 struct Commit {
     number: u64,
     time: CommitTime,
     state: DatasetState,
-    references: OnceLock<CommitReferences>,
 }
 
-// Adjacent states share the keys they keep, just as they share the file entries.
-type ReferenceKeys = SharedSet<Arc<Path>>;
-
-enum CommitReferences {
-    Keys(ReferenceKeys),
-    Invalid(Arc<dyn std::error::Error + Send + Sync>),
+struct Target {
+    commit: Commit,
+    keys: HashSet<Path>,
+    chosen_ms: u64,
+    first_after: Option<CommitTime>,
+    last_check_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -105,62 +92,70 @@ impl CommitTime {
 }
 
 impl Commit {
-    fn apply(
-        state: &DatasetState,
-        entry: RecordWithCommit,
-        published_ms: u64,
-    ) -> CatalogResult<Self> {
-        let mut state = state.clone();
+    fn apply(&mut self, entry: RecordWithCommit, published_ms: u64) -> CatalogResult<()> {
         let records = super::domain::commit_records(entry.record.payload)?;
-        let committed_ms = super::domain::commit_time(&records);
         for record in &records {
-            state.apply(record).map_err(invalid)?;
+            self.state.apply(record).map_err(invalid)?;
         }
-        if !state.unknown.is_empty() {
+        if !self.state.unknown.is_empty() {
             return Err(invalid("unconverted actions in native catalog history"));
         }
+        self.number = entry.commit;
+        self.time = CommitTime::new(super::domain::commit_time(&records), published_ms);
+        Ok(())
+    }
+}
+
+impl Target {
+    fn new(
+        commit: &Commit,
+        context: &DatasetStateReader,
+        location: &ReplicatedLocation,
+        now: u64,
+    ) -> CatalogResult<Self> {
         Ok(Self {
-            number: entry.commit,
-            time: CommitTime::new(committed_ms, published_ms),
-            state,
-            references: OnceLock::new(),
+            keys: referenced_objects(context, location, &commit.state)?,
+            commit: commit.clone(),
+            chosen_ms: now,
+            first_after: None,
+            last_check_ms: None,
         })
     }
 
-    fn reference_keys(
-        &self,
+    async fn check(
+        &mut self,
         context: &DatasetStateReader,
-        location: &ReplicatedLocation,
-        previous: &ReferenceKeys,
-    ) -> CatalogResult<&ReferenceKeys> {
-        let cached = self.references.get_or_init(|| {
-            #[cfg(test)]
-            REFERENCE_COMPUTATIONS.with_borrow_mut(|counts| {
-                if let Some(counts) = counts {
-                    *counts.entry(self.number).or_default() += 1;
-                }
-            });
-            match referenced_objects(context, location, &self.state) {
-                Ok(mut keys) => {
-                    let mut shared = previous.clone();
-                    for key in previous {
-                        if !keys.remove(key.as_ref()) {
-                            shared.remove(key);
-                        }
-                    }
-                    shared.extend(keys.into_iter().map(Arc::new));
-                    CommitReferences::Keys(shared)
-                }
-                Err(CatalogError::InvalidOperationCausedBy { source }) => {
-                    CommitReferences::Invalid(source.into())
-                }
-                Err(error) => CommitReferences::Invalid(Arc::new(error)),
-            }
-        });
-        match cached {
-            CommitReferences::Keys(keys) => Ok(keys),
-            CommitReferences::Invalid(source) => Err(invalid(Arc::clone(source))),
+        present: &HashSet<Path>,
+        waiting: CommitTime,
+        now: u64,
+    ) -> CatalogResult<(usize, Vec<Path>)> {
+        let candidates = self.keys.iter().filter(|key| !present.contains(*key));
+        if now.saturating_sub(waiting.waiting_since_ms) >= PRESENCE_BACKOFF_AFTER_MS
+            && self
+                .last_check_ms
+                .is_some_and(|last| now.saturating_sub(last) < PRESENCE_RETRY_INTERVAL_MS)
+        {
+            return Ok((candidates.count(), Vec::new()));
         }
+        let candidates: Vec<_> = candidates.cloned().collect();
+        let count = candidates.len();
+        if count == 0 {
+            return Ok((0, Vec::new()));
+        }
+        self.last_check_ms = Some(now);
+        let arrivals: Vec<_> =
+            futures::stream::iter(candidates.into_iter().map(|key| async move {
+                match context.store.head(&key).await {
+                    Ok(_) => Ok(Some(key)),
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(error) => Err(store_error(error)),
+                }
+            }))
+            .buffer_unordered(DEFAULT_READ_CONCURRENCY)
+            .try_filter_map(|arrival| async { Ok(arrival) })
+            .try_collect()
+            .await?;
+        Ok((count - arrivals.len(), arrivals))
     }
 }
 
@@ -182,38 +177,37 @@ impl CopyDomain {
                 error => read_failure(error),
             })?;
         let replayed = opened.records.len();
-        let history = history(opened, reader.published_ms())?;
+        let (tip, first) = replay(opened, reader.published_ms())?;
         let context = DatasetStateReader::from_state(DatasetState::default(), store, prefix)
             .with_anchor(anchor);
-        let mut present = list_present(&context, &history).await?;
-        let mut pending = history;
-        let empty = ReferenceKeys::new();
-        let adopted = newest_complete(
-            &pending,
-            &context,
-            &location,
-            &empty,
-            &present,
-            dataset.is_empty(),
-        )
-        .await?
-        .and_then(|index| pending.drain(..=index).next_back());
-        let ready = adopted.is_some();
-        let (number, state, served_references) = if let Some(commit) = adopted {
-            let keys = commit.reference_keys(&context, &location, &empty)?.clone();
-            (commit.number, commit.state, keys)
+        let mut present = HashSet::new();
+        let mut target = None;
+        let mut ready = false;
+        if dataset.is_empty() || !tip.state.tables.is_empty() {
+            let now = clock_ms();
+            let mut candidate = Target::new(&tip, &context, &location, now)?;
+            if candidate
+                .keys
+                .iter()
+                .all(|key| key.prefix_matches(&context.prefix))
+            {
+                present = list_present(&context, &candidate.keys).await?;
+            } else {
+                let (_, arrivals) = candidate.check(&context, &present, tip.time, now).await?;
+                present.extend(arrivals);
+            }
+            ready = present.len() == candidate.keys.len();
+            if !ready {
+                target = Some(candidate);
+            }
+        }
+        let oldest_unserved = if ready { None } else { first };
+        let served = if ready { tip.number } else { 0 };
+        let state = if ready {
+            tip.state.clone()
         } else {
-            (0, DatasetState::default(), empty)
+            DatasetState::default()
         };
-        let oldest_unserved = oldest_waiting(&pending).map(|commit| commit.time);
-        let skipped = trim_pending(&mut pending, MAX_PENDING_COMMITS);
-        prune_presence(
-            &mut present,
-            &served_references,
-            pending.iter(),
-            &context,
-            &location,
-        );
         Ok((
             Self {
                 location,
@@ -227,17 +221,13 @@ impl CopyDomain {
                 warned_on_follow_failure: AtomicBool::new(false),
                 follower: Mutex::new(Follower {
                     reader,
-                    served: number,
-                    served_references,
-                    pending,
+                    served,
+                    tip,
+                    target,
                     oldest_unserved,
-                    resetting: !ready || skipped,
+                    unread_head: None,
                     present,
                     warned_while_waiting: false,
-                    absent: HashSet::new(),
-                    last_presence_check_ms: None,
-                    checked_presence_this_round: false,
-                    presence_listing: PresenceListing::Idle,
                 }),
             },
             state,
@@ -276,70 +266,45 @@ impl CopyDomain {
         now: impl Fn() -> u64,
     ) -> CatalogResult<FollowedCommits> {
         let mut follower = self.follower.lock().await;
-        follower.checked_presence_this_round = false;
         let context = Arc::clone(domain.inner.take().await.readers_state());
-        self.poll_into_pending(&context, &mut follower).await?;
-        self.lag.lock().waiting_ms = waiting_time(&follower);
-        self.refresh_presence_listing(&context, &mut follower, now())
+        self.read_tip(&context, &mut follower, &now).await?;
+        self.lag.lock().waiting_ms = follower.waiting().map(|time| time.waiting_since_ms);
+        let missing = self
+            .serve_targets(domain, &context, &mut follower, &now)
             .await?;
-        self.serve_complete_commits(domain, &context, &mut follower, &now)
-            .await?;
-        let now = now();
         if !domain.is_registry() {
-            self.warn_waiting(&context, &mut follower, domain.dataset_name(), now)
-                .await?;
+            self.warn_waiting(&mut follower, domain.dataset_name(), now(), missing);
         }
         Ok(domain.inner.take().await.followed(served))
     }
 
-    async fn poll_into_pending(
+    async fn read_tip(
         &self,
         context: &DatasetStateReader,
         follower: &mut Follower,
+        now: impl Fn() -> u64,
     ) -> CatalogResult<()> {
         let mut reader = follower.reader.clone();
         let floor = reader.state().head.floor;
-        let poll = match reader.poll_from(follower.served.max(floor)).await {
-            Err(object_store_occ::headlog::Error::Storage {
-                source: object_store::Error::NotFound { .. },
-            }) => Poll::NotArrived,
-            result => result.map_err(read_failure)?,
-        };
-        match poll {
-            Poll::Records(entries) => {
-                let mut base = follower
-                    .pending
-                    .back()
-                    .map_or(&context.state, |commit| &commit.state)
-                    .clone();
-                let skip = entries.len().saturating_sub(MAX_PENDING_COMMITS);
-                let mut commits = VecDeque::with_capacity(entries.len() - skip);
-                let mut oldest_unserved = follower.oldest_unserved;
-                for (i, entry) in entries.into_iter().enumerate() {
-                    let commit = Commit::apply(&base, entry, reader.published_ms())?;
-                    base = commit.state.clone();
-                    oldest_unserved.get_or_insert(commit.time);
-                    if i >= skip {
-                        commits.push_back(commit);
+        match reader.poll_from(follower.served.max(floor)).await {
+            Ok(Poll::Records(entries)) => {
+                let mut tip = follower.tip.clone();
+                let mut first = None;
+                for entry in entries {
+                    tip.apply(entry, reader.published_ms())?;
+                    first.get_or_insert(tip.time);
+                }
+                if let Some(time) = first {
+                    follower.oldest_unserved.get_or_insert(time);
+                    if let Some(target) = &mut follower.target {
+                        target.first_after.get_or_insert(time);
                     }
+                    follower.unread_head = None;
                 }
-                let trimmed =
-                    trim_pending(&mut follower.pending, MAX_PENDING_COMMITS - commits.len());
-                follower.pending.append(&mut commits);
-                follower.oldest_unserved = oldest_unserved;
+                follower.tip = tip;
                 follower.reader = reader;
-                if skip > 0 || trimmed {
-                    follower.resetting = true;
-                    prune_presence(
-                        &mut follower.present,
-                        &follower.served_references,
-                        follower.pending.iter(),
-                        context,
-                        &self.location,
-                    );
-                }
             }
-            Poll::Reopen => {
+            Ok(Poll::Reopen) => {
                 match Reader::open_copy(Arc::clone(&context.store), context.prefix.clone()).await {
                     Ok((reader, opened)) => {
                         let old = &follower.reader.state().head;
@@ -351,147 +316,76 @@ impl CopyDomain {
                             && new.commit >= old.commit
                             && new.floor >= old.floor
                         {
-                            let mut pending = history(opened, reader.published_ms())?;
-                            let oldest_unserved = follower
-                                .oldest_unserved
-                                .or_else(|| oldest_waiting(&pending).map(|commit| commit.time));
-                            trim_pending(&mut pending, MAX_PENDING_COMMITS);
+                            let (tip, first) = replay(opened, reader.published_ms())?;
+                            follower.oldest_unserved = follower.oldest_unserved.or(first);
+                            follower.unread_head = None;
+                            follower.tip = tip;
+                            follower.target = None;
                             follower.present.clear();
-                            follower.presence_listing = PresenceListing::Pending;
-                            follower.pending = pending;
-                            follower.oldest_unserved = oldest_unserved;
                             follower.reader = reader;
-                            follower.resetting = true;
                         }
                     }
-                    Err(object_store_occ::headlog::Error::NotArrived { .. }) => {}
+                    Err(
+                        object_store_occ::headlog::Error::NotArrived { .. }
+                        | object_store_occ::headlog::Error::Storage {
+                            source: object_store::Error::NotFound { .. },
+                        },
+                    ) => {
+                        follower.note_unread_head(now());
+                    }
                     Err(error) => return Err(read_failure(error)),
                 }
             }
-            Poll::Unchanged | Poll::NotArrived => {}
+            Ok(Poll::NotArrived)
+            | Err(object_store_occ::headlog::Error::Storage {
+                source: object_store::Error::NotFound { .. },
+            }) => follower.note_unread_head(now()),
+            Ok(Poll::Unchanged) => {}
+            Err(error) => return Err(read_failure(error)),
         }
         self.confirmation.store(Arc::new(follower.reader.clone()));
         Ok(())
     }
 
-    async fn refresh_presence_listing(
-        &self,
-        context: &DatasetStateReader,
-        follower: &mut Follower,
-        check_at: u64,
-    ) -> CatalogResult<()> {
-        if matches!(follower.presence_listing, PresenceListing::Pending)
-            && follower.presence_check_due(check_at)
-        {
-            follower.begin_presence_check(check_at);
-            let mut present = list_present(context, &follower.pending).await?;
-            prune_presence(
-                &mut present,
-                &follower.served_references,
-                follower.pending.iter(),
-                context,
-                &self.location,
-            );
-            follower.present = present;
-            follower.presence_listing = PresenceListing::Idle;
-        }
-        Ok(())
-    }
-
-    async fn serve_complete_commits(
+    /// Serves each target whose objects are all present, and returns how many
+    /// objects the target still waited for lacks.
+    async fn serve_targets(
         &self,
         domain: &Domain,
         context: &DatasetStateReader,
         follower: &mut Follower,
         now: impl Fn() -> u64,
-    ) -> CatalogResult<()> {
-        let allow_empty = || self.ready() || domain.is_registry();
-        if follower.resetting
-            && let Some(index) = self
-                .find_complete(context, follower, allow_empty(), now())
-                .await?
-        {
-            self.publish(domain, context, follower, index, now())
-                .await?;
-            follower.resetting = false;
-        }
-        while !follower.resetting {
-            let Some(commit) = follower.pending.front() else {
-                break;
-            };
-            let keys = commit
-                .reference_keys(context, &self.location, &follower.served_references)?
-                .clone();
+    ) -> CatalogResult<usize> {
+        loop {
             let check_at = now();
-            let index = if follower
-                .check(context, keys.iter().map(AsRef::as_ref), check_at)
-                .await?
-                == 0
-            {
-                0
-            } else if follower.pending.len() > 1
-                && follower.presence_backed_off(check_at)
-                && let Some(index) = self
-                    .find_complete(context, follower, allow_empty(), check_at)
-                    .await?
-            {
-                index
-            } else {
-                break;
-            };
-            self.publish(domain, context, follower, index, now())
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn find_complete(
-        &self,
-        context: &DatasetStateReader,
-        follower: &mut Follower,
-        allow_empty: bool,
-        now: u64,
-    ) -> CatalogResult<Option<usize>> {
-        let mut complete = newest_complete(
-            &follower.pending,
-            context,
-            &self.location,
-            &follower.served_references,
-            &follower.present,
-            allow_empty,
-        )
-        .await?;
-        if complete.is_none() && follower.presence_check_due(now) {
-            let mut keys = HashSet::new();
-            let mut previous: Option<&ReferenceKeys> = None;
-            for commit in &follower.pending {
-                let base = previous.unwrap_or(&follower.served_references);
-                let paths = commit.reference_keys(context, &self.location, base)?;
-                if previous.is_none_or(|keys| !paths.ptr_eq(keys)) {
-                    keys.extend(
-                        paths
-                            .iter()
-                            .filter(|key| !follower.present.contains(key.as_ref()))
-                            .cloned(),
-                    );
-                }
-                previous = Some(paths);
-                tokio::task::yield_now().await;
+            // A dataset's first served version has a table; the registry's may be empty.
+            let newer = follower.tip.number > follower.served
+                && (follower.served > 0
+                    || domain.is_registry()
+                    || !follower.tip.state.tables.is_empty());
+            // The wait exceeds any normal copy delay, so a busy dataset is still served.
+            let give_up = follower.target.as_ref().is_some_and(|target| {
+                follower.tip.number > target.commit.number
+                    && check_at.saturating_sub(target.chosen_ms) >= WAIT_WARNING_MS
+            });
+            if newer && (follower.target.is_none() || give_up) {
+                let target = Target::new(&follower.tip, context, &self.location, check_at)?;
+                follower.present.retain(|key| target.keys.contains(key));
+                follower.target = Some(target);
             }
-            follower
-                .check(context, keys.iter().map(AsRef::as_ref), now)
+            let Some(target) = &mut follower.target else {
+                return Ok(0);
+            };
+            let waiting = follower.oldest_unserved.unwrap_or(target.commit.time);
+            let (missing, arrivals) = target
+                .check(context, &follower.present, waiting, check_at)
                 .await?;
-            complete = newest_complete(
-                &follower.pending,
-                context,
-                &self.location,
-                &follower.served_references,
-                &follower.present,
-                allow_empty,
-            )
-            .await?;
+            follower.present.extend(arrivals);
+            if missing > 0 {
+                return Ok(missing);
+            }
+            self.publish(domain, follower, now()).await;
         }
-        Ok(complete)
     }
 
     async fn follow_in_background(&self, domain: &Domain, now: impl Fn() -> u64) {
@@ -513,75 +407,31 @@ impl CopyDomain {
         }
     }
 
-    async fn warn_waiting(
-        &self,
-        context: &DatasetStateReader,
-        follower: &mut Follower,
-        dataset: &str,
-        now: u64,
-    ) -> CatalogResult<()> {
+    fn warn_waiting(&self, follower: &mut Follower, dataset: &str, now: u64, missing: usize) {
         if !follower.warned_while_waiting
-            && let Some(commit) = oldest_waiting(&follower.pending)
-            && let Some(time) = follower.oldest_unserved
-            && now.saturating_sub(time.waiting_since_ms) >= WAIT_WARNING_MS
-        {
-            let keys = commit
-                .reference_keys(context, &self.location, &follower.served_references)?
-                .clone();
-            let missing = if follower.presence_check_due(now) {
-                follower
-                    .check(context, keys.iter().map(AsRef::as_ref), now)
-                    .await?
-            } else {
-                // Use the last observed misses while the next check is deferred.
-                keys.iter()
-                    .filter(|key| follower.absent.contains(key.as_ref()))
-                    .count()
-            };
-            if let Some(message) = warning_message(
+            && let Some(time) = follower.waiting()
+            && let Some(message) = warning_message(
                 dataset,
                 &self.location.configured_address,
                 time,
                 now,
-                missing,
-            ) {
-                follower.warned_while_waiting = true;
-                tracing::warn!("{message}");
-            }
+                missing.max(usize::from(follower.unread_head.is_some())),
+            )
+        {
+            follower.warned_while_waiting = true;
+            tracing::warn!("{message}");
         }
-        Ok(())
     }
 
-    async fn publish(
-        &self,
-        domain: &Domain,
-        context: &DatasetStateReader,
-        follower: &mut Follower,
-        index: usize,
-        now: u64,
-    ) -> CatalogResult<()> {
-        let commit = follower
-            .pending
-            .get(index)
-            .ok_or_else(|| invalid("copy commit missing"))?;
-        let referenced = commit
-            .reference_keys(context, &self.location, &follower.served_references)?
-            .clone();
-        prune_presence(
-            &mut follower.present,
-            &referenced,
-            follower.pending.iter().skip(index + 1),
-            context,
-            &self.location,
-        );
+    /// Switches queries to the target, whose objects the caller found present.
+    async fn publish(&self, domain: &Domain, follower: &mut Follower, now: u64) {
+        let Some(target) = follower.target.take() else {
+            return;
+        };
+        let committed_ms = target.commit.time.committed_ms;
         let _publish = self.publication.write().await;
         let mut inner = domain.inner.take().await;
-        let commit = follower
-            .pending
-            .drain(..=index)
-            .next_back()
-            .ok_or_else(|| invalid("copy commit missing"))?;
-        inner.adopt_copy(commit.state, commit.time.committed_ms);
+        inner.adopt_copy(target.commit.state, committed_ms);
         drop(inner);
         let was_ready = self.ready.swap(true, Ordering::Release);
         if !was_ready {
@@ -589,34 +439,27 @@ impl CopyDomain {
                 .reopens
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
-        follower.served = commit.number;
-        follower.served_references = referenced;
-        follower.oldest_unserved = oldest_waiting(&follower.pending).map(|commit| commit.time);
+        follower.served = target.commit.number;
+        follower.present = target.keys;
+        follower.oldest_unserved = target.first_after;
         follower.warned_while_waiting = false;
-        follower.presence_listing = PresenceListing::Idle;
         let mut lag = self.lag.lock();
-        if was_ready && let Some(ms) = commit.time.committed_ms {
+        if was_ready && let Some(ms) = committed_ms {
             lag.settled_ms = now.saturating_sub(ms);
         }
-        lag.waiting_ms = waiting_time(follower);
-        Ok(())
+        lag.waiting_ms = follower.waiting().map(|time| time.waiting_since_ms);
     }
 }
 
-fn oldest_waiting(pending: &VecDeque<Commit>) -> Option<&Commit> {
-    // An empty log's synthetic root is not a commit.
-    pending.iter().find(|commit| commit.number != 0)
-}
+impl Follower {
+    fn waiting(&self) -> Option<CommitTime> {
+        self.oldest_unserved.or(self.unread_head)
+    }
 
-fn waiting_time(follower: &Follower) -> Option<u64> {
-    follower.oldest_unserved.map(|time| time.waiting_since_ms)
-}
-
-fn trim_pending(pending: &mut VecDeque<Commit>, limit: usize) -> bool {
-    let drop_count = pending.len().saturating_sub(limit);
-    pending.drain(..drop_count);
-    pending.shrink_to(MAX_PENDING_COMMITS);
-    drop_count > 0
+    fn note_unread_head(&mut self, now: u64) {
+        // The reader leaves its cursor and timestamp at the last readable head.
+        self.unread_head.get_or_insert(CommitTime::new(None, now));
+    }
 }
 
 fn clock_ms() -> u64 {
@@ -651,78 +494,6 @@ fn warning_message(
     Some(format!(
         "Dataset '{dataset}' (cayenne) has waited 15 minutes for {missing} {files} of the version {event} at {timestamp} to arrive in '{location}'. Check bucket replication."
     ))
-}
-
-impl Follower {
-    fn presence_backed_off(&self, now: u64) -> bool {
-        waiting_time(self)
-            .is_some_and(|waiting| now.saturating_sub(waiting) >= PRESENCE_BACKOFF_AFTER_MS)
-    }
-
-    fn presence_check_due(&self, now: u64) -> bool {
-        self.checked_presence_this_round
-            || !self.presence_backed_off(now)
-            || self
-                .last_presence_check_ms
-                .is_none_or(|last| now.saturating_sub(last) >= PRESENCE_RETRY_INTERVAL_MS)
-    }
-
-    fn begin_presence_check(&mut self, now: u64) {
-        if !self.checked_presence_this_round {
-            self.absent.clear();
-            self.checked_presence_this_round = true;
-        }
-        self.last_presence_check_ms = Some(now);
-    }
-
-    async fn check<'a>(
-        &mut self,
-        context: &DatasetStateReader,
-        keys: impl IntoIterator<Item = &'a Path>,
-        now: u64,
-    ) -> CatalogResult<usize> {
-        let keys = keys.into_iter();
-        if !self.presence_check_due(now) {
-            return Ok(keys.filter(|key| !self.present.contains(*key)).count());
-        }
-        let mut missing = 0;
-        let candidates = keys
-            .filter(|key| {
-                if self.checked_presence_this_round && self.absent.contains(*key) {
-                    missing += 1;
-                    false
-                } else {
-                    !self.present.contains(*key)
-                }
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            return Ok(missing);
-        }
-        self.begin_presence_check(now);
-        let mut reads = futures::stream::iter(candidates.into_iter().map(|key| async move {
-            let result = context.store.head(&key).await;
-            (key, result)
-        }))
-        .buffer_unordered(DEFAULT_READ_CONCURRENCY);
-        let mut failure = None;
-        while let Some((key, result)) = reads.next().await {
-            match result {
-                Ok(_) => {
-                    self.present.insert(key);
-                }
-                Err(object_store::Error::NotFound { .. }) => {
-                    self.absent.insert(key);
-                    missing += 1;
-                }
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        failure.map_or(Ok(missing), |error| Err(store_error(error)))
-    }
 }
 
 impl Domain {
@@ -770,75 +541,42 @@ fn pending_open(dataset: &str, location: &ReplicatedLocation) -> CatalogError {
     }
 }
 
-fn history(opened: Opened, published_ms: u64) -> CatalogResult<VecDeque<Commit>> {
-    let mut state = DatasetState::default();
+fn replay(opened: Opened, published_ms: u64) -> CatalogResult<(Commit, Option<CommitTime>)> {
+    let mut tip = Commit {
+        number: opened.floor,
+        time: CommitTime::new(None, published_ms),
+        state: DatasetState::default(),
+    };
     if let Some(root) = opened.checkpoint_root {
-        state
+        tip.state
             .apply(&Record::decode(root).map_err(invalid)?)
             .map_err(invalid)?;
-        if !state.unknown.is_empty() {
+        if !tip.state.unknown.is_empty() {
             return Err(invalid("unconverted actions in native catalog history"));
         }
     }
-    let mut history = VecDeque::with_capacity(opened.records.len() + 1);
-    history.push_back(Commit {
-        number: opened.floor,
-        time: CommitTime::new(None, published_ms),
-        state,
-        references: OnceLock::new(),
-    });
+    let mut first = (tip.number > 0).then_some(tip.time);
     for entry in opened.records {
-        let base = history
-            .back()
-            .ok_or_else(|| invalid("copy checkpoint missing"))?;
-        history.push_back(Commit::apply(&base.state, entry, published_ms)?);
+        tip.apply(entry, published_ms)?;
+        first.get_or_insert(tip.time);
     }
-    Ok(history)
+    Ok((tip, first))
 }
 
 async fn list_present(
     context: &DatasetStateReader,
-    history: &VecDeque<Commit>,
+    keys: &HashSet<Path>,
 ) -> CatalogResult<HashSet<Path>> {
-    if history.iter().all(|commit| commit.state.tables.is_empty()) {
+    if keys.is_empty() {
         return Ok(HashSet::new());
     }
     context
         .store
         .list(Some(&context.prefix))
-        .map_ok(|meta| meta.location)
+        .try_filter_map(|meta| async { Ok(keys.contains(&meta.location).then_some(meta.location)) })
         .try_collect()
         .await
         .map_err(store_error)
-}
-
-async fn newest_complete(
-    history: &VecDeque<Commit>,
-    context: &DatasetStateReader,
-    location: &ReplicatedLocation,
-    base: &ReferenceKeys,
-    present: &HashSet<Path>,
-    allow_empty: bool,
-) -> CatalogResult<Option<usize>> {
-    let mut previous = base;
-    for (index, commit) in history.iter().enumerate().rev() {
-        if allow_empty || !commit.state.tables.is_empty() {
-            let keys = commit.reference_keys(context, location, previous)?;
-            if keys.len() <= present.len() && keys.iter().all(|key| present.contains(key.as_ref()))
-            {
-                return Ok(Some(index));
-            }
-            previous = keys;
-            tokio::task::yield_now().await;
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(test)]
-thread_local! {
-    static REFERENCE_COMPUTATIONS: std::cell::RefCell<Option<std::collections::HashMap<u64, usize>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 fn referenced_objects(
@@ -889,37 +627,6 @@ fn referenced_objects(
     Ok(paths)
 }
 
-fn prune_presence<'a>(
-    present: &mut HashSet<Path>,
-    referenced: &ReferenceKeys,
-    pending: impl Iterator<Item = &'a Commit>,
-    context: &DatasetStateReader,
-    location: &ReplicatedLocation,
-) {
-    let mut unreferenced: Vec<_> = present
-        .iter()
-        .filter(|key| !referenced.contains(*key))
-        .collect();
-    let mut previous = referenced;
-    for commit in pending {
-        if unreferenced.is_empty() {
-            break;
-        }
-        // Invalid pending states cannot keep any keys or block a publication.
-        if let Ok(keys) = commit.reference_keys(context, location, previous) {
-            unreferenced.retain(|key| !keys.contains(*key));
-            previous = keys;
-        }
-    }
-    let unreferenced: Vec<_> = unreferenced.into_iter().cloned().collect();
-    for key in unreferenced {
-        present.remove(&key);
-    }
-    if present.capacity() > present.len().saturating_mul(4) {
-        present.shrink_to_fit();
-    }
-}
-
 fn copy_key(
     context: &DatasetStateReader,
     location: &ReplicatedLocation,
@@ -956,9 +663,12 @@ mod tests {
     const DATA_PATH: &str = "s3://copy/state/datasets/orders/data";
 
     async fn new_log() -> (Arc<dyn ObjectStore>, Path, Writer) {
+        new_log_with_config(HeadLogConfig::default()).await
+    }
+
+    async fn new_log_with_config(config: HeadLogConfig) -> (Arc<dyn ObjectStore>, Path, Writer) {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let prefix = Path::from("state/datasets/orders");
-        let config = HeadLogConfig::default();
         HeadLog::create(Arc::clone(&store), prefix.clone(), config)
             .await
             .expect("create dataset log");
@@ -1132,6 +842,110 @@ mod tests {
         }
     }
 
+    async fn replicate_object(source: &dyn ObjectStore, destination: &dyn ObjectStore, key: &Path) {
+        let bytes = source
+            .get(key)
+            .await
+            .expect("get source object")
+            .bytes()
+            .await
+            .expect("read source object");
+        destination
+            .put(key, bytes.into())
+            .await
+            .expect("replicate object");
+    }
+
+    #[tokio::test]
+    async fn head_before_log_record_grows_lag_and_warns_once() {
+        use futures::TryStreamExt;
+        use tracing::instrument::WithSubscriber;
+
+        let (writer_store, prefix, mut writer) = new_log_with_config(HeadLogConfig {
+            spill_above_bytes: 1,
+            ..HeadLogConfig::default()
+        })
+        .await;
+        let replica_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let head = prefix.clone().join("head");
+        let committed = 1_767_225_600_000;
+        let first_seen = committed + 2_000;
+        commit(&mut writer, committed - 1_000, vec![create_table()]).await;
+        let initial: std::collections::HashSet<_> = writer_store
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .expect("list initial objects");
+        for key in &initial {
+            replicate_object(writer_store.as_ref(), replica_store.as_ref(), key).await;
+        }
+        let domain = open_domain(Arc::clone(&replica_store), prefix.clone()).await;
+        let copy = copy(&domain);
+        assert!(copy.ready());
+        assert_eq!(copy.lag_at(first_seen), Duration::ZERO);
+
+        let file = "late.vortex";
+        commit(&mut writer, committed, vec![add_data_file(file)]).await;
+        let new_records: Vec<_> = writer_store
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location)
+            .try_filter(|key| std::future::ready(!initial.contains(key)))
+            .try_collect()
+            .await
+            .expect("list new log objects");
+        let [record] = new_records.as_slice() else {
+            panic!("expected one spilled record, got {new_records:?}");
+        };
+        assert!(record.prefix_matches(&prefix.join("records")));
+        writer_store
+            .put(&data_file_key(file), "file".into())
+            .await
+            .expect("write file");
+        replicate_object(writer_store.as_ref(), replica_store.as_ref(), &head).await;
+
+        let log = WarningLog::default();
+        async {
+            let due = first_seen + WAIT_WARNING_MS;
+            let mut observed = Vec::new();
+            for now in [first_seen, first_seen + 1_000, due - 1, due, due + 1] {
+                let followed = copy.advance(&domain, 0, || now).await.expect("follow head");
+                assert_eq!(followed.revision, 0);
+                assert!(copy.ready());
+                assert_eq!(served_files(&domain).await, Vec::<String>::new());
+                observed.push((copy.lag_at(now).as_millis(), log.lines().len()));
+            }
+            assert_eq!(
+                observed,
+                [
+                    (0, 0),
+                    (1_000, 0),
+                    (u128::from(WAIT_WARNING_MS - 1), 0),
+                    (u128::from(WAIT_WARNING_MS), 1),
+                    (u128::from(WAIT_WARNING_MS + 1), 1),
+                ]
+            );
+            assert_eq!(
+                log.lines()[0].trim(),
+                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version published at 2026-01-01T00:00:02Z to arrive in 's3://copy/state'. Check bucket replication."
+            );
+
+            replicate_object(writer_store.as_ref(), replica_store.as_ref(), record).await;
+            let followed = copy.advance(&domain, 0, || due + 2).await.expect("read record");
+            assert_eq!(followed.revision, 0);
+            assert_eq!(copy.lag_at(due + 2), Duration::from_millis(due + 2 - committed));
+            replicate_object(writer_store.as_ref(), replica_store.as_ref(), &data_file_key(file)).await;
+            let serve_at = due + 2 + PRESENCE_RETRY_INTERVAL_MS;
+            let followed = copy.advance(&domain, 0, || serve_at).await.expect("serve version");
+            assert_eq!(followed.revision, 1);
+            assert_eq!(copy.lag_at(serve_at + 1), Duration::from_millis(serve_at - committed));
+            assert!(!copy.follower.lock().await.warned_while_waiting);
+            assert_eq!(log.lines().len(), 1);
+        }
+        .with_subscriber(log.subscriber())
+        .await;
+    }
+
     #[tokio::test]
     async fn background_follower_warns_once_per_error_streak() {
         use object_store_sim::{Op, fault::FaultStore};
@@ -1244,26 +1058,26 @@ mod tests {
             assert_eq!(
                 copy.advance(&domain, 0, || retry_at)
                     .await
-                    .expect("serve all ten commits")
+                    .expect("serve the latest commit")
                     .revision,
-                10
+                1
             );
             let next = retry_at + 1;
             commit(&mut writer, next, vec![add_data_file("next.vortex")]).await;
             assert_eq!(
-                copy.advance(&domain, 10, || next + WAIT_WARNING_MS - 1)
+                copy.advance(&domain, 1, || next + WAIT_WARNING_MS - 1)
                     .await
                     .expect("still below threshold")
                     .revision,
-                10
+                1
             );
             assert_eq!(log.lines().len(), 1);
             assert_eq!(
-                copy.advance(&domain, 10, || next + WAIT_WARNING_MS)
+                copy.advance(&domain, 1, || next + WAIT_WARNING_MS)
                     .await
                     .expect("new outage is due")
                     .revision,
-                10
+                1
             );
             let lines = log.lines();
             assert_eq!(lines.len(), 2);
@@ -1286,20 +1100,6 @@ mod tests {
         .await;
     }
 
-    fn replace_data_files(names: &[&str]) -> Vec<Action> {
-        vec![
-            Action::new(Kind::RemoveFiles(proto::RemoveBySnapshot {
-                table_id: TABLE_ID.to_string(),
-                select: proto::Select::Listed as i32,
-                snapshot_ids: vec!["initial".to_string()],
-            })),
-            add_files(
-                "initial",
-                names.iter().map(|name| data_file(name)).collect(),
-            ),
-        ]
-    }
-
     fn add_files(snapshot: &str, files: Vec<proto::FileEntry>) -> Action {
         Action::new(Kind::AddFiles(proto::AddFiles {
             table_id: TABLE_ID.to_string(),
@@ -1316,83 +1116,6 @@ mod tests {
             size: 10,
             ..Default::default()
         }
-    }
-
-    #[tokio::test]
-    async fn a_complete_version_can_supersede_a_missing_file_after_one_minute() {
-        use tracing::instrument::WithSubscriber;
-
-        let (store, prefix, mut writer) = new_log().await;
-        let first = 1_800_000_000_000;
-        for name in ["f1.vortex", "f3.vortex"] {
-            let root = prefix.clone().join("data").join(TABLE_ID);
-            let key = crate::CayenneTableProvider::manifest_file_location(&root, name);
-            store.put(&key, "file".into()).await.expect("deliver file");
-        }
-        commit(
-            &mut writer,
-            first - 1_000,
-            vec![
-                create_table(),
-                add_files("initial", vec![data_file("f1.vortex")]),
-            ],
-        )
-        .await;
-        let domain = open_domain(store, prefix).await;
-        let copy = copy(&domain);
-        assert!(copy.ready());
-        commit(
-            &mut writer,
-            first,
-            vec![add_files("initial", vec![data_file("f2.vortex")])],
-        )
-        .await;
-        commit(
-            &mut writer,
-            first + 1_000,
-            vec![
-                add_files("replacement", vec![data_file("f3.vortex")]),
-                Action::new(Kind::SetCurrentSnapshot(proto::SetCurrentSnapshot {
-                    table_id: TABLE_ID.to_string(),
-                    snapshot_id: "replacement".to_string(),
-                    expected_previous: Some("initial".to_string()),
-                })),
-            ],
-        )
-        .await;
-        let log = WarningLog::default();
-        async {
-            assert_eq!(
-                copy.advance(&domain, 0, || first + 51_000)
-                    .await
-                    .expect("wait for the missing file before one minute")
-                    .revision,
-                0
-            );
-            assert_eq!(copy.lag_at(first + 51_000), Duration::from_secs(51));
-            assert_eq!(copy.follower.lock().await.served, 1);
-
-            assert_eq!(
-                copy.advance(&domain, 0, || first + 61_000)
-                    .await
-                    .expect("serve the complete replacement")
-                    .revision,
-                1
-            );
-            assert_eq!(copy.follower.lock().await.served, 3);
-            let inner = domain.inner.take().await;
-            assert_eq!(
-                inner.readers_state().state.tables[TABLE_ID]
-                    .live_files()
-                    .into_keys()
-                    .collect::<Vec<_>>(),
-                ["f3.vortex"]
-            );
-            assert_eq!(copy.lag_at(first + 61_000), Duration::from_secs(60));
-        }
-        .with_subscriber(log.subscriber())
-        .await;
-        assert_eq!(log.lines(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -1460,139 +1183,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_references_are_computed_once_across_ten_rounds() {
-        use super::{Commit, MAX_PENDING_COMMITS, REFERENCE_COMPUTATIONS};
-
-        const FILES: usize = 10_000;
-        let (store, prefix, mut writer) = new_log().await;
-        let first = 1_800_000_000_000;
-        commit(&mut writer, first - 1_000, vec![create_table()]).await;
-        let domain = open_domain(store, prefix).await;
-        let copy = copy(&domain);
-        let mut state = domain.inner.take().await.readers_state().state.clone();
-        state
-            .apply(&Record {
-                committed_unix_ms: first,
-                actions: vec![add_files(
-                    "initial",
-                    (0..FILES)
-                        .map(|i| data_file(&format!("{i}.vortex")))
-                        .collect(),
-                )],
-            })
-            .expect("apply 10,000 data file references");
-        assert_eq!(state.tables[TABLE_ID].live_files().len(), FILES);
-        {
-            let mut follower = copy.follower.lock().await;
-            let time = CommitTime::new(Some(first), first);
-            follower.oldest_unserved = Some(time);
-            follower.resetting = true;
-            for sequence in 1..=MAX_PENDING_COMMITS {
-                state.tables.get_mut(TABLE_ID).expect("orders table").seq =
-                    i64::try_from(sequence).expect("sequence fits i64");
-                follower.pending.push_back(Commit {
-                    number: u64::try_from(sequence + 1).expect("commit number fits u64"),
-                    time,
-                    state: state.clone(),
-                    references: std::sync::OnceLock::new(),
-                });
-            }
-        }
-
-        REFERENCE_COMPUTATIONS
-            .with_borrow_mut(|counts| *counts = Some(std::collections::HashMap::new()));
-        for round in 0..10 {
-            let now = first + 61_000 + round * PRESENCE_RETRY_INTERVAL_MS;
-            let started = std::time::Instant::now();
-            assert_eq!(
-                copy.advance(&domain, 0, || now)
-                    .await
-                    .expect("check incomplete pending states")
-                    .revision,
-                0
-            );
-            if round == 0 || round == 9 {
-                eprintln!(
-                    "round {} with {MAX_PENDING_COMMITS} pending states of {FILES} files each: {:?}",
-                    round + 1,
-                    started.elapsed()
-                );
-            }
-            REFERENCE_COMPUTATIONS.with_borrow(|counts| {
-                let counts = counts.as_ref().expect("reference counting enabled");
-                assert_eq!(
-                    (
-                        counts.len(),
-                        counts.values().min().copied(),
-                        counts.values().max().copied(),
-                        counts.values().sum::<usize>()
-                    ),
-                    (MAX_PENDING_COMMITS, Some(1), Some(1), MAX_PENDING_COMMITS),
-                    "distinct commits, minimum, maximum and total computations after round {}",
-                    round + 1
-                );
-            });
-        }
-        REFERENCE_COMPUTATIONS.with_borrow_mut(|counts| *counts = None);
-        let follower = copy.follower.lock().await;
-        assert_eq!(follower.served, 1);
-        assert_eq!(follower.pending.len(), MAX_PENDING_COMMITS);
-    }
-
-    #[tokio::test]
-    async fn a_stuck_copy_bounds_pending_commits_and_keeps_the_oldest_wait_time() {
-        let (store, prefix, mut writer) = new_log().await;
-        let first = 1_800_000_000_000;
-        commit(&mut writer, first - 1_000, vec![create_table()]).await;
-        let domain = open_domain(Arc::clone(&store), prefix).await;
-        let copy = copy(&domain);
-        let now = first + 2_000;
-        for i in 0..1_000 {
-            let mut actions = vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
-                table_id: TABLE_ID.to_string(),
-                to: i64::try_from(i + 1).expect("sequence"),
-            }))];
-            if i == 0 {
-                actions.push(add_data_file("missing.vortex"));
-            }
-            commit(&mut writer, first + i, actions).await;
-            if i % 100 == 99 {
-                assert_eq!(
-                    copy.advance(&domain, 0, || now)
-                        .await
-                        .expect("read commits while the first file is missing")
-                        .revision,
-                    0,
-                );
-            }
-        }
-        {
-            let follower = copy.follower.lock().await;
-            assert_eq!(follower.pending.len(), 256);
-            assert_eq!(
-                follower.pending.front().map(|commit| commit.number),
-                Some(746)
-            );
-        }
-        assert_eq!(copy.lag_at(now), Duration::from_secs(2));
-
-        store
-            .put(&data_file_key("missing.vortex"), "file".into())
-            .await
-            .expect("deliver the missing file");
-        let served_at = now + 1_000;
-        assert_eq!(
-            copy.advance(&domain, 0, || served_at)
-                .await
-                .expect("serve the newest complete commit")
-                .revision,
-            1,
-        );
-        assert_eq!(copy.follower.lock().await.served, 1_001);
-        assert_eq!(copy.lag_at(served_at), Duration::from_millis(2_001));
-    }
-
-    #[tokio::test]
     async fn a_long_wait_backs_off_missing_object_checks() {
         use object_store_sim::{Op, fault::FaultStore};
 
@@ -1647,89 +1237,359 @@ mod tests {
             (first_minute, heads() - before - first_minute),
             (1_200, 120)
         );
+    }
 
-        // A newer complete state can supersede the stalled one without a HEAD.
-        for i in 1..256 {
-            commit(
-                &mut writer,
-                first + 119_001,
-                vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
-                    table_id: TABLE_ID.to_string(),
-                    to: i,
-                }))],
-            )
-            .await;
-        }
-        commit(
-            &mut writer,
-            first + 119_002,
-            replace_data_files(&["present.vortex"]),
-        )
-        .await;
-        assert_eq!(
-            copy.advance(&domain, 0, || first + 119_003)
-                .await
-                .expect("publish from confirmed presence during the wait")
-                .revision,
-            1,
-        );
-        assert_eq!(copy.follower.lock().await.served, 258);
-        assert_eq!(heads() - before, 1_320);
+    fn replace_data_files(names: &[&str]) -> Vec<Action> {
+        vec![
+            Action::new(Kind::RemoveFiles(proto::RemoveBySnapshot {
+                table_id: TABLE_ID.to_string(),
+                select: proto::Select::Listed as i32,
+                snapshot_ids: vec!["initial".to_string()],
+            })),
+            add_files(
+                "initial",
+                names.iter().map(|name| data_file(name)).collect(),
+            ),
+        ]
+    }
+
+    async fn served_files(domain: &Domain) -> Vec<String> {
+        let state = domain.read().await.expect("read the served version");
+        let mut files: Vec<_> = state.state.tables[TABLE_ID]
+            .live_files()
+            .into_keys()
+            .map(str::to_string)
+            .collect();
+        files.sort_unstable();
+        files
     }
 
     #[tokio::test]
-    async fn presence_keeps_only_confirmed_keys_used_by_the_served_or_pending_states() {
+    async fn a_busy_writer_cannot_starve_the_copy() {
+        use object_store_sim::{Op, fault::FaultStore};
+
+        const DELAY: u64 = 5;
         let (store, prefix, mut writer) = new_log().await;
-        let now = clock_ms();
-        commit(&mut writer, now, vec![create_table()]).await;
-        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let start = 1_800_000_000_000;
+        commit(&mut writer, start, vec![create_table()]).await;
+        let requests = Arc::new(FaultStore::new(Arc::clone(&store)));
+        let domain = open_domain(Arc::clone(&requests) as Arc<dyn ObjectStore>, prefix).await;
         let copy = copy(&domain);
-        for i in 1..=40 {
-            let name = format!("{i}.vortex");
-            store
-                .put(&data_file_key(&name), "file".into())
-                .await
-                .expect("deliver replacement");
-            commit(&mut writer, now, replace_data_files(&[&name])).await;
-            assert_eq!(
-                copy.advance(&domain, i - 1, || now)
+
+        // Always waiting for the newest head would leave the first version served forever.
+        for round in 1..=30 {
+            let now = start + round * 1_000;
+            commit(
+                &mut writer,
+                now,
+                replace_data_files(&[&format!("{round}.vortex")]),
+            )
+            .await;
+            if round > DELAY {
+                let delivered = format!("{}.vortex", round - DELAY);
+                store
+                    .put(&data_file_key(&delivered), "file".into())
                     .await
-                    .expect("serve replacement")
-                    .revision,
-                i
+                    .expect("replicate the delayed file");
+            }
+            let followed = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect("follow busy writer");
+            let switches = (round - 1) / DELAY;
+            let expected = if switches == 0 {
+                0
+            } else {
+                1 + (switches - 1) * DELAY
+            };
+            let expected_files = if expected == 0 {
+                vec![]
+            } else {
+                vec![format!("{expected}.vortex")]
+            };
+            assert_eq!(followed.revision, switches, "round {round}");
+            assert_eq!(
+                copy.follower.lock().await.served,
+                expected + 1,
+                "round {round}"
+            );
+            assert_eq!(served_files(&domain).await, expected_files, "round {round}");
+            assert_eq!(
+                copy.lag_at(now),
+                Duration::from_secs(round - expected - 1),
+                "lag starts at the first commit after the version served in round {round}"
             );
         }
+        let mutations: Vec<_> = requests
+            .log()
+            .into_iter()
+            .filter(|request| {
+                !matches!(
+                    request.op,
+                    Op::Get | Op::GetConditional | Op::Head | Op::List
+                )
+            })
+            .collect();
+        assert_eq!(mutations.len(), 0, "replica issued mutating requests");
+    }
 
-        let live = data_file_key("live.vortex");
-        store
-            .put(&live, "file".into())
+    #[tokio::test]
+    async fn a_stuck_target_is_replaced_at_fifteen_minutes() {
+        let (store, prefix, mut writer) = new_log().await;
+        let start = 1_800_000_000_000;
+        commit(&mut writer, start - 1_000, vec![create_table()]).await;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+
+        commit(&mut writer, start, replace_data_files(&["missing.vortex"])).await;
+        let chosen = start + 20_000;
+        let followed = copy
+            .advance(&domain, 0, || chosen)
             .await
-            .expect("deliver next live file");
-        commit(&mut writer, now, replace_data_files(&["live.vortex"])).await;
-        let pending = data_file_key("pending.vortex");
+            .expect("choose the incomplete target");
+        assert_eq!(followed.revision, 0);
         store
-            .put(&pending, "file".into())
+            .put(&data_file_key("next.vortex"), "file".into())
             .await
-            .expect("deliver one of two pending files");
+            .expect("deliver replacement file");
+        commit(
+            &mut writer,
+            chosen + 1,
+            replace_data_files(&["next.vortex"]),
+        )
+        .await;
+        let due = chosen + WAIT_WARNING_MS;
+        for now in [chosen + 1, start + WAIT_WARNING_MS, due - 1] {
+            let followed = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect("keep the incomplete target");
+            assert_eq!(followed.revision, 0, "before the target's deadline");
+            assert_eq!(copy.lag_at(now), Duration::from_millis(now - start));
+            assert_eq!(served_files(&domain).await, Vec::<String>::new());
+        }
+
+        let followed = copy
+            .advance(&domain, 0, || due)
+            .await
+            .expect("replace the stuck target");
+        assert_eq!(followed.revision, 1);
+        assert_eq!(copy.follower.lock().await.served, 3);
+        assert_eq!(served_files(&domain).await, ["next.vortex"]);
+        assert_eq!(copy.lag_at(due), Duration::from_millis(WAIT_WARNING_MS - 1));
+    }
+
+    #[tokio::test]
+    async fn a_thousand_unserved_commits_leave_one_target_and_one_tip() {
+        let (store, prefix, mut writer) = new_log().await;
+        let first = 1_800_000_000_000;
+        commit(&mut writer, first - 1_000, vec![create_table()]).await;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+
+        for i in 0..1_000 {
+            let mut actions = vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
+                table_id: TABLE_ID.to_string(),
+                to: i64::try_from(i + 1).expect("sequence fits i64"),
+            }))];
+            if i == 0 {
+                actions.push(add_data_file("missing.vortex"));
+            }
+            commit(&mut writer, first + i, actions).await;
+            if i == 0 || i % 100 == 99 {
+                let followed = copy
+                    .advance(&domain, 0, || first + i)
+                    .await
+                    .expect("read unserved commits");
+                assert_eq!(
+                    followed.revision,
+                    0,
+                    "after reading {} unserved commits",
+                    i + 1
+                );
+            }
+        }
+        {
+            let follower = copy.follower.lock().await;
+            let target = follower.target.as_ref().expect("one incomplete target");
+            assert_eq!(target.commit.number, 2);
+            assert_eq!(target.commit.state.tables[TABLE_ID].seq, 1);
+            assert_eq!(
+                target.first_after.and_then(|time| time.committed_ms),
+                Some(first + 1)
+            );
+            assert_eq!(follower.tip.number, 1_001);
+            assert_eq!(follower.tip.state.tables[TABLE_ID].seq, 1_000);
+        }
+        let served_at = first + 2_000;
+        assert_eq!(copy.lag_at(served_at), Duration::from_secs(2));
+        store
+            .put(&data_file_key("missing.vortex"), "file".into())
+            .await
+            .expect("deliver the file shared by both commits");
+        let publication = copy
+            .advance(&domain, 0, || served_at)
+            .await
+            .expect("publish the target and tip in one round");
+        assert_eq!(publication.revision, 2);
+        let follower = copy.follower.lock().await;
+        assert_eq!(follower.served, 1_001);
+        assert_eq!(
+            follower.target.as_ref().map(|target| target.commit.number),
+            None
+        );
+        assert_eq!(copy.lag_at(served_at), Duration::from_millis(1_001));
+    }
+
+    #[tokio::test]
+    async fn cold_open_waits_for_the_newest_commit_even_with_complete_history() {
+        let (store, prefix, mut writer) = new_log().await;
+        let now = clock_ms();
+        store
+            .put(&data_file_key("old.vortex"), "file".into())
+            .await
+            .expect("deliver the first file");
         commit(
             &mut writer,
             now,
-            replace_data_files(&["pending.vortex", "missing.vortex"]),
+            vec![create_table(), add_data_file("old.vortex")],
         )
         .await;
-        assert_eq!(
-            copy.advance(&domain, 40, || now)
-                .await
-                .expect("serve only complete version")
-                .revision,
-            41
+        let warm = open_domain(Arc::clone(&store), prefix.clone()).await;
+        commit(&mut writer, now + 1, replace_data_files(&["new.vortex"])).await;
+        let cold = open_domain(Arc::clone(&store), prefix).await;
+        let follower = copy(&cold);
+
+        assert!(
+            !follower.ready(),
+            "cold open cannot serve the older complete commit"
         );
-        let follower = copy.follower.lock().await;
-        assert_eq!(follower.pending.len(), 1);
-        assert_eq!(
-            follower.present,
-            std::collections::HashSet::from([live, pending])
+        assert!(matches!(
+            cold.read().await,
+            Err(crate::CatalogError::CopyDatasetNotArrived { dataset, location })
+                if dataset == TABLE_ID && location.as_ref() == "s3://copy/state"
+        ));
+        assert_eq!(served_files(&warm).await, ["old.vortex"]);
+        store
+            .put(&data_file_key("new.vortex"), "file".into())
+            .await
+            .expect("deliver the newest file");
+        let publication = follower
+            .advance(&cold, 0, || now + 2)
+            .await
+            .expect("serve the cold copy");
+        assert_eq!(publication.revision, 1);
+        assert!(follower.ready());
+        assert_eq!(follower.follower.lock().await.served, 2);
+        assert_eq!(served_files(&cold).await, ["new.vortex"]);
+    }
+
+    #[tokio::test]
+    async fn cold_open_checks_references_outside_the_dataset_log_prefix() {
+        let (store, prefix, mut writer) = new_log().await;
+        let now = clock_ms();
+        let mut table = create_table();
+        let Some(Kind::CreateTable(action)) = &mut table.kind else {
+            panic!("expected create-table action");
+        };
+        action.path = "s3://copy/state/other-data".to_string();
+        store
+            .put(
+                &Path::from("state/other-data/orders/external.vortex"),
+                "file".into(),
+            )
+            .await
+            .expect("deliver referenced object outside the log prefix");
+        commit(
+            &mut writer,
+            now,
+            vec![table, add_data_file("external.vortex")],
+        )
+        .await;
+        let domain = open_domain(store, prefix).await;
+        assert!(copy(&domain).ready());
+        assert_eq!(served_files(&domain).await, ["external.vortex"]);
+    }
+
+    #[tokio::test]
+    async fn publication_keeps_only_the_served_versions_objects_in_present() {
+        let (store, prefix, mut writer) = new_log().await;
+        let now = 1_800_000_000_000;
+        let previous = data_file_key("previous.vortex");
+        let current = data_file_key("current.vortex");
+        for key in [&previous, &current] {
+            store.put(key, "file".into()).await.expect("deliver file");
+        }
+        commit(
+            &mut writer,
+            now,
+            vec![create_table(), add_data_file("previous.vortex")],
+        )
+        .await;
+        let domain = open_domain(store, prefix).await;
+        let copy = copy(&domain);
+        assert_eq!(copy.follower.lock().await.present, [previous].into());
+        commit(
+            &mut writer,
+            now + 1,
+            replace_data_files(&["current.vortex"]),
+        )
+        .await;
+        let followed = copy
+            .advance(&domain, 0, || now + 1)
+            .await
+            .expect("publish replacement");
+        assert_eq!(followed.revision, 1);
+        assert_eq!(copy.follower.lock().await.present, [current].into());
+        assert_eq!(served_files(&domain).await, ["current.vortex"]);
+    }
+
+    #[tokio::test]
+    async fn a_presence_failure_on_the_next_target_keeps_the_complete_target_served() {
+        use object_store_sim::{Op, fault::FaultStore};
+
+        let (store, prefix, mut writer) = new_log().await;
+        let now = 1_800_000_000_000;
+        commit(&mut writer, now, vec![create_table()]).await;
+        let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
+        let domain = open_domain(Arc::clone(&faults) as Arc<dyn ObjectStore>, prefix).await;
+        let copy = copy(&domain);
+        commit(&mut writer, now + 1, replace_data_files(&["target.vortex"])).await;
+        let followed = copy
+            .advance(&domain, 0, || now + 1)
+            .await
+            .expect("choose the target");
+        assert_eq!(followed.revision, 0);
+        commit(&mut writer, now + 2, replace_data_files(&["tip.vortex"])).await;
+        let tip = data_file_key("tip.vortex");
+        for key in [data_file_key("target.vortex"), tip.clone()] {
+            store.put(&key, "file".into()).await.expect("deliver file");
+        }
+        faults.fail_while(Op::Head, move |path| path == &tip);
+        let error = copy
+            .advance(&domain, 0, || now + 2)
+            .await
+            .expect_err("the tip check fails");
+        assert!(
+            matches!(
+                &error,
+                crate::CatalogError::ObjectStore {
+                    source: object_store::Error::Generic { store: "FaultStore", source },
+                } if source.to_string() == "get failed before I/O"
+            ),
+            "{error}"
         );
+        assert_eq!(domain.inner.take().await.followed(0).revision, 1);
+        assert_eq!(served_files(&domain).await, ["target.vortex"]);
+        assert_eq!(copy.follower.lock().await.served, 2);
+        faults.clear_rules();
+        let followed = copy
+            .advance(&domain, 0, || now + 3)
+            .await
+            .expect("publish the tip");
+        assert_eq!(followed.revision, 2);
+        assert_eq!(copy.follower.lock().await.served, 3);
+        assert_eq!(served_files(&domain).await, ["tip.vortex"]);
     }
 
     #[test]

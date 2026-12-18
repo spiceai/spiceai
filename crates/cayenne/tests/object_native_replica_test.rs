@@ -1986,10 +1986,13 @@ impl ObjectStore for GateCopyHead {
 /// Uses separate stores to deliver data, WAL and heads in either order.
 #[tokio::test]
 async fn a_copy_serves_complete_commits_as_objects_arrive() {
+    use cayenne_metastore_actions::Record;
     use futures::TryStreamExt;
     use object_store::ObjectStoreExt;
+    use object_store_occ::headlog::{Group, Reader, RecordWithCommit};
+    use prost::Message;
     use std::collections::HashSet;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let writer_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let copy_objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2085,16 +2088,11 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         copy_test_replica(&copy, &copy_store),
         copy_test_replica(&copy, &copy_store)
     );
-    let read_copy_commit = || async {
-        object_store_occ::headlog::Reader::open_copy(Arc::clone(&copy_objects), prefix.clone())
-            .await
-            .expect("read the replicated log")
-            .0
-            .state()
-            .head
-            .commit
-    };
-    let initial_commit = read_copy_commit().await;
+    let (initial_reader, _) = Reader::open_copy(Arc::clone(&copy_objects), prefix.clone())
+        .await
+        .expect("read the writer's initial records at the copy");
+    let initial_commit = initial_reader.state().head.commit;
+    let table_id = copy.get_table(TABLE).await.expect("copy table").table_id;
     assert_eq!(
         copy_test_rows(&first).await.expect("initial copy rows"),
         [(1, 10)]
@@ -2118,6 +2116,8 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         copy_test_rows(&first).await.expect("data before head"),
         [(1, 10)]
     );
+    // Separate the two writer timestamps so waiting and settled lag have distinct origins.
+    tokio::time::sleep(Duration::from_millis(25)).await;
     writer.insert(3, 3).await.expect("third commit");
     // Select the head before listing the immutable objects it may reference.
     let third_head = source_head().await;
@@ -2138,30 +2138,49 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .put(&head, third_head.clone().into())
         .await
         .expect("replicate metadata before the third file");
-    let expect_rows = |wanted: Vec<(i64, i64)>| {
-        let first = &first;
-        let second = &second;
-        async move {
-            tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    let (a, b) = tokio::join!(copy_test_rows(first), copy_test_rows(second));
-                    let a = a.expect("query on first copy table");
-                    let b = b.expect("query on second copy table");
-                    if a == wanted && b == wanted {
-                        return;
-                    }
-                    assert!(
-                        wanted.starts_with(&a) && wanted.starts_with(&b),
-                        "{a:?} {b:?}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+
+    let (tip, opened) = Reader::open_copy(Arc::clone(&copy_objects), prefix)
+        .await
+        .expect("read the writer's replicated log records");
+    let first_unserved = opened
+        .records
+        .iter()
+        .find(|entry| entry.commit == initial_commit + 1)
+        .expect("writer record immediately after the served commit");
+    let latest = opened.records.last().expect("writer's latest record");
+    assert_eq!(latest.commit, tip.state().head.commit);
+    assert!(
+        latest.commit >= initial_commit + 2,
+        "the head includes both inserts"
+    );
+    let commit_ms = |entry: &RecordWithCommit| {
+        Group::decode(entry.record.payload.clone())
+            .expect("decode the writer's group")
+            .payloads
+            .into_iter()
+            .map(|payload| {
+                Record::decode(payload)
+                    .expect("decode writer record")
+                    .committed_unix_ms
             })
-            .await
-            .expect("both replica tables catch up");
-        }
+            .filter(|ms| *ms > 0)
+            .min()
+            .expect("writer commit is timed")
     };
-    expect_rows(vec![(1, 10), (2, 20)]).await;
+    let waiting_commit_ms = commit_ms(first_unserved);
+    let latest_commit_ms = commit_ms(latest);
+    assert!(waiting_commit_ms < latest_commit_ms);
+    let delay_since_commit = |committed_ms| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time since epoch");
+        Duration::from_millis(
+            u64::try_from(now.as_millis())
+                .expect("time fits u64")
+                .saturating_sub(committed_ms),
+        )
+    };
+
     tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
         .await
         .expect("the background follower starts checking the pending file")
@@ -2171,13 +2190,26 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
     let provider = provider
         .downcast_ref::<CayenneTableProvider>()
         .expect("Cayenne provider");
+    assert_eq!(
+        copy.follow_commits(&table_id, 0)
+            .await
+            .expect("served revision while waiting")
+            .revision,
+        0
+    );
+    assert_eq!(
+        copy_test_rows(&second)
+            .await
+            .expect("second reader while waiting"),
+        [(1, 10)]
+    );
     // The only follower is held at the pending file's presence check. Count
     // only requests to this dataset's head while SQL reads the served rows.
     let from = requests.log().len();
     for _ in 0..3 {
         assert_eq!(
             copy_test_rows(&first).await.expect("query on served copy"),
-            [(1, 10), (2, 20)]
+            [(1, 10)]
         );
     }
     let query_gets = requests.log()[from..]
@@ -2190,79 +2222,115 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         let head = head.clone();
         move |path| path == &head
     });
+    let head_failure = copy
+        .follow_commits(&table_id, 0)
+        .await
+        .expect_err("the injected head read fails");
+    assert!(
+        matches!(
+            head_failure,
+            cayenne::CatalogError::LocationUnreachable { ref source, .. }
+                if source.to_string().contains("get failed before I/O")
+        ),
+        "{head_failure:?}"
+    );
     let rows_with_head_failure = copy_test_rows(&first)
         .await
         .map_err(|error| error.to_string());
     requests.clear_rules();
-    assert_eq!(
-        (query_gets, rows_with_head_failure),
-        (0, Ok(vec![(1, 10), (2, 20)]))
-    );
+    assert_eq!((query_gets, rows_with_head_failure), (0, Ok(vec![(1, 10)])));
 
+    let min_wait = delay_since_commit(waiting_commit_ms);
     let waiting = provider.replica_lag().expect("waiting lag");
-    let waiting = tokio::time::timeout(Duration::from_secs(3), async {
+    let max_wait = delay_since_commit(waiting_commit_ms);
+    assert!(
+        (min_wait..=max_wait).contains(&waiting),
+        "waiting lag {waiting:?} outside writer commit age {min_wait:?}..={max_wait:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             assert_eq!(
                 copy_test_rows(&first)
                     .await
                     .expect("query while the presence check is held"),
-                [(1, 10), (2, 20)]
+                [(1, 10)]
             );
             let lag = provider.replica_lag().expect("waiting lag");
             if lag >= waiting + Duration::from_millis(25) {
-                break lag;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("queries return while the presence check is held and lag grows");
-    gate.release.add_permits(1);
-
     copy_objects
         .put(&head, initial_head.into())
         .await
         .expect("older head arrives out of order");
-    assert_eq!(
-        copy_test_rows(&first).await.expect("lower head"),
-        [(1, 10), (2, 20)]
-    );
+    let from = requests.log().len();
+    gate.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            // After the gated check misses, the next round reads the lower head
+            // and checks the same target again.
+            if requests.log()[from..]
+                .iter()
+                .filter(|call| {
+                    call.op == Op::Head && call.path == third_data[0] && call.result.is_err()
+                })
+                .count()
+                >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the follower keeps checking its target after reading the lower head");
+    assert_eq!(copy_test_rows(&first).await.expect("lower head"), [(1, 10)]);
+
+    let minimum_delay = delay_since_commit(latest_commit_ms);
     replicate(third_data[0].clone()).await;
+    let expected_revision = 1;
+    let wanted = [(1, 10), (2, 20), (3, 30)];
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (first_rows, second_rows) =
+                tokio::join!(copy_test_rows(&first), copy_test_rows(&second));
+            let first_rows = first_rows.expect("query on first copy table");
+            let second_rows = second_rows.expect("query on second copy table");
+            if first_rows == wanted && second_rows == wanted {
+                break;
+            }
+            assert!(
+                (first_rows == [(1, 10)] || first_rows == wanted)
+                    && (second_rows == [(1, 10)] || second_rows == wanted),
+                "{first_rows:?} {second_rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both readers serve the retained target when the missing file arrives");
     copy_objects
         .put(&head, third_head.into())
         .await
         .expect("restore the latest head");
-    let expected_revision = read_copy_commit().await - initial_commit;
-    expect_rows(vec![(1, 10), (2, 20), (3, 30)]).await;
-    let table_id = copy.get_table(TABLE).await.expect("copy table").table_id;
-    let mut last_revision = 0;
-    let caught_up = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let status = copy
-                .follow_commits(&table_id, expected_revision)
-                .await
-                .expect("confirm copy head");
-            if status.revision == expected_revision {
-                break;
-            }
-            assert!(status.revision < expected_revision);
-            last_revision = status.revision;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(
-        caught_up.is_ok(),
-        "served revision {last_revision}, expected {expected_revision}; failed presence checks: {:?}",
-        requests
-            .log()
-            .iter()
-            .filter(|request| request.op == Op::Head && request.result.is_err())
-            .map(|request| request.path.as_ref())
-            .collect::<HashSet<_>>(),
+    assert_eq!(
+        copy.follow_commits(&table_id, 0)
+            .await
+            .expect("confirm copy head")
+            .revision,
+        expected_revision
     );
     let settled = provider.replica_lag().expect("served lag");
-    assert!(settled >= waiting, "{settled:?} < {waiting:?}");
+    let maximum_delay = delay_since_commit(latest_commit_ms);
+    assert!(
+        (minimum_delay..=maximum_delay).contains(&settled),
+        "commit-to-serve delay {settled:?} outside {minimum_delay:?}..={maximum_delay:?}"
+    );
     assert_eq!(
         copy_test_rows(&first).await.expect("another query"),
         [(1, 10), (2, 20), (3, 30)]
@@ -2435,11 +2503,11 @@ async fn copy_missing_file_and_recovery<F, Fut>(
 }
 
 #[tokio::test]
-async fn a_cold_copy_selects_the_complete_creation_commit() {
-    Box::pin(check_cold_copy_creation_commit()).await;
+async fn a_cold_copy_waits_for_the_latest_commit() {
+    Box::pin(check_cold_copy_waits_for_the_latest_commit()).await;
 }
 
-async fn check_cold_copy_creation_commit() {
+async fn check_cold_copy_waits_for_the_latest_commit() {
     use futures::TryStreamExt;
     use object_store::ObjectStoreExt;
     use std::collections::HashSet;
@@ -2537,57 +2605,81 @@ async fn check_cold_copy_creation_commit() {
         }
     }
     assert_eq!(data.len(), 2);
-    // The table's creation commit is complete: an empty table is a valid
-    // served position even though the first INSERT has not arrived.
-    let copy = Arc::new(
+    let first = Arc::new(
         open_copy(Arc::clone(&target))
             .await
-            .expect("open complete creation commit"),
+            .expect("open the registry while the newest dataset files are missing"),
     );
-    let replica = copy_test_replica(&copy, &target).await;
-    assert_eq!(copy_test_rows(&replica).await.expect("creation commit"), []);
+    assert_copy_dataset_pending(&first).await;
     for (key, bytes) in data {
         target
             .put(&key, bytes.into())
             .await
             .expect("replicate data");
     }
-    let copy = Arc::new(
+    let second = Arc::new(
         open_copy(Arc::clone(&target))
             .await
-            .expect("open while the new schema blob is absent"),
+            .expect("open the registry while the newest schema blob is missing"),
     );
-    let replica = copy_test_replica(&copy, &target).await;
-    assert_eq!(
-        copy_test_rows(&replica)
-            .await
-            .expect("last complete insert"),
-        [(1, 10)]
-    );
+    assert_copy_dataset_pending(&second).await;
+    assert_copy_dataset_pending(&first).await;
     let (key, bytes) = withheld_blob.expect("withheld the new named schema blob");
     target
         .put(&key, bytes.into())
         .await
         .expect("replicate the named schema blob");
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    for copy in [&first, &second] {
+        wait_for_copy_dataset(copy).await;
+        let replica = copy_test_replica(copy, &target).await;
+        assert_eq!(
+            copy_test_rows(&replica).await.expect("copy rows"),
+            [(1, 10), (2, 20)]
+        );
+    }
+}
+
+async fn assert_copy_dataset_pending(copy: &ObjectNativeCatalog) {
+    let error = copy
+        .get_table(TABLE)
+        .await
+        .expect_err("newest commit is incomplete");
+    assert!(
+        matches!(
+            &error,
+            cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
+                if dataset == TABLE && location.as_ref() == COPY_LOCATION
+        ),
+        "{error:?}"
+    );
+}
+
+async fn wait_for_copy_dataset(copy: &ObjectNativeCatalog) {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let rows = copy_test_rows(&replica).await.expect("copy rows");
-            if rows == [(1, 10), (2, 20)] {
-                break;
+            match copy.get_table(TABLE).await {
+                Ok(_) => break,
+                Err(cayenne::CatalogError::CopyDatasetNotArrived { dataset, location })
+                    if dataset == TABLE && location.as_ref() == COPY_LOCATION =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => {
+                    panic!("unexpected lookup error while waiting for the copy: {error:?}")
+                }
             }
-            assert_eq!(rows, [(1, 10)]);
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the open replica serves the latest insert after the named blob arrives");
+    .expect("dataset becomes ready once the newest commit is complete");
 }
 
-/// A checkpoint written after an append can name data the copy lacks. An
-/// overwrite later in the same history can retire that data entirely.
+/// A checkpoint can reference missing data that a later commit retires.
 #[tokio::test]
-async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
+async fn an_open_copy_keeps_serving_during_an_incomplete_checkpoint_reopen() {
     use bytes::Bytes;
     use cayenne_metastore_actions::{DatasetState, Record, state_as_root};
     use futures::TryStreamExt;
@@ -2679,6 +2771,11 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
             .await
             .expect("initial copy"),
     );
+    let served_snapshot = copy
+        .get_table(TABLE)
+        .await
+        .expect("initial dataset metadata")
+        .current_snapshot_id;
     let replica = copy_test_replica(&copy, &replica_store).await;
     assert_eq!(
         copy_test_rows(&replica).await.expect("initial rows"),
@@ -2773,9 +2870,14 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
     replicate(head.clone()).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            // Two failed checks show that a full follower round finished with the file missing.
             if requests.log()[from..]
                 .iter()
-                .any(|call| call.op == Op::Head && call.path == hidden[0])
+                .filter(|call| {
+                    call.op == Op::Head && call.path == hidden[0] && call.result.is_err()
+                })
+                .count()
+                >= 2
             {
                 break;
             }
@@ -2783,7 +2885,14 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
         }
     })
     .await
-    .expect("the follower checks the new floor's missing file");
+    .expect("the follower sees that the new floor's file is missing");
+    assert_eq!(
+        copy.get_table(TABLE)
+            .await
+            .expect("an open copy stays ready through the floor move")
+            .current_snapshot_id,
+        served_snapshot
+    );
     assert_eq!(
         copy_test_rows(&replica)
             .await
@@ -2793,18 +2902,7 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
     let cold = open_copy(Arc::clone(&replica_store))
         .await
         .expect("registry can open while dataset waits");
-    let error = cold
-        .get_table(TABLE)
-        .await
-        .expect_err("the registered dataset has no complete version");
-    assert!(
-        matches!(
-            &error,
-            cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
-                if dataset == TABLE && location.as_ref() == COPY_LOCATION
-        ),
-        "{error:?}"
-    );
+    assert_copy_dataset_pending(&cold).await;
 
     replicate(hidden[0].clone()).await;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2822,23 +2920,7 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
     .await
     .expect("serve the complete state after the floor move");
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match cold.get_table(TABLE).await {
-                Ok(_) => break,
-                Err(cayenne::CatalogError::CopyDatasetNotArrived { dataset, location })
-                    if dataset == TABLE && location.as_ref() == COPY_LOCATION =>
-                {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => {
-                    panic!("unexpected lookup error while waiting for the copy: {error:?}")
-                }
-            }
-        }
-    })
-    .await
-    .expect("the catalog that opened without a complete dataset becomes ready");
+    wait_for_copy_dataset(&cold).await;
     let initialized_late = copy_test_replica(&Arc::new(cold), &replica_store).await;
     assert_eq!(
         copy_test_rows(&initialized_late)

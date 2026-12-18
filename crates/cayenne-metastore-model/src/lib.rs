@@ -1391,14 +1391,6 @@ pub fn runs() -> Vec<Run> {
             failure: replicas::COPY_ROWS,
         },
         Run {
-            name: "replicated-copy-newest-only",
-            family: "replicas",
-            mode: "replicated-copy-newest-only",
-            bound: 0,
-            seed: None,
-            failure: replicas::COPY_PROGRESS,
-        },
-        Run {
             name: "replicated-copy-unchecked-checkpoint",
             family: "replicas",
             mode: "replicated-copy-unchecked-checkpoint",
