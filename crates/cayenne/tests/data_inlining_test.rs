@@ -1384,7 +1384,7 @@ async fn test_large_inline_entry_is_stored_compressed(
 async fn test_unknown_inline_encoding_is_refused_and_kept(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    const REFUSAL: &str = "A write-buffer entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators";
+    const REFUSAL: &str = "A write-buffer entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` or `otlp` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators";
     const LATER_BYTES: &[u8] = b"rows in an encoding of a later build";
     let later = cayenne::inline_payload::Encoding::Unrecognized(7);
 

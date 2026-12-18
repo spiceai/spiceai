@@ -819,6 +819,11 @@ impl CayenneTableProvider {
         // only chance to establish that order — see `sort_overwrite_input`.
         let (data, target_partitions, write_policy) =
             self.sort_overwrite_input(data, target_partitions)?;
+        // An overwrite's files hold new rows: they are unsketched until the
+        // record of the overwrite's statistics, which sketched them all,
+        // names them, so a stop before that record leaves them for the next
+        // open to sketch.
+        let write_policy = write_policy.marking_unsketched();
 
         let write_policy = super::delta_encoding::WritePolicy {
             observe_full_text: true,
@@ -1299,6 +1304,10 @@ impl CayenneTableProvider {
         // Distinct counts are estimates whichever rows they cover, and the copies
         // the fold dropped share their keys with copies it kept.
         folded.merge_ndv_from(written);
+        // The write's sketches cover every file it wrote, so the record of
+        // these statistics names them all; a file the fold replaced is gone
+        // from the snapshot, and naming it changes nothing.
+        folded.record_sketched_files(written.sketched_files());
         let dropped: u64 = superseded.values().map(|rows| rows.len() as u64).sum();
         let live_rows = u64::try_from(written.row_count())
             .unwrap_or(0)
