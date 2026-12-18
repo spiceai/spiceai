@@ -3565,6 +3565,7 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    initial_catalog_revision: u64,
     /// When the latest head confirmation that found the location unreachable
     /// gave up, and its error; `None` once a later one ends otherwise. A query
     /// that arrived before it gave up fails with it rather than make an
@@ -16719,6 +16720,30 @@ impl CayenneTableProvider {
         let table_writes = catalog
             .data_write_gate(&table_metadata.table_id)
             .for_table();
+        let native = catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>();
+        let initial_catalog_revision = match native {
+            Some(native) if !table_writes.is_on_copy() => {
+                native.dataset_revision(&table_metadata.table_id).await
+            }
+            _ => u64::MAX,
+        };
+        let cold_object_store_config = if table_writes.is_on_copy()
+            && table_metadata.vortex_config.cold_tier_enabled()
+            && let Some(native) = native
+        {
+            // A private store name keeps the cold scan on the copy's data client
+            // even when another table registered the same bucket with different settings.
+            let url = format!("cayenne://cold-copy-{}/", uuid::Uuid::now_v7());
+            let url = url::Url::parse(&url).map_err(|source| Error::UrlParse { url, source })?;
+            Some(crate::metadata::ObjectStoreConfig {
+                url,
+                store: native.data_store(),
+            })
+        } else {
+            cold_object_store_config
+        };
         let (object_store_config, dataset_storage) =
             if crate::is_object_store_path(&table_metadata.path)
                 && (object_store_config.is_some() || !table_metadata.path.starts_with("file://"))
@@ -17179,6 +17204,7 @@ impl CayenneTableProvider {
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
             loaded_revision: Arc::new(AtomicU64::new(u64::MAX)),
+            initial_catalog_revision,
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
@@ -20096,6 +20122,7 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            initial_catalog_revision: self.initial_catalog_revision,
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
@@ -44960,13 +44987,21 @@ impl CayenneTableProvider {
     /// admission: a rewrite takes them in that order too.
     async fn confirm_head(&self) -> Result<()> {
         let loaded = self.loaded_revision.load(Ordering::Acquire);
-        let followed = self.follow_head_within_deadline(loaded).await?;
+        // Opening establishes the first served catalog revision. A first
+        // confirmation may itself discover a later writer commit.
+        let previous = if loaded == u64::MAX {
+            self.initial_catalog_revision
+        } else {
+            loaded
+        };
+        let followed = self.follow_head_within_deadline(previous).await?;
         let revision = followed.revision;
         if loaded != revision {
             // Not served until the reload below completes; a reload that
             // fails leaves it unserved, and the replica's lag grows from the
             // oldest commit it has not served.
-            if let Some(prepared_ms) = followed.oldest_unserved_ms {
+            if previous != revision {
+                let prepared_ms = followed.oldest_unserved_ms.unwrap_or_else(unix_time_ms_now);
                 self.oldest_unserved_commit_ms
                     .fetch_min(prepared_ms.min(u64::MAX - 1), Ordering::AcqRel);
             }
@@ -44980,7 +45015,8 @@ impl CayenneTableProvider {
             self.adopt_committed_schema().await?;
             self.reload_cached_statistics_and_inline_state().await?;
             if let Some((timed_revision, committed_ms)) = followed.timed_revision
-                && (loaded == u64::MAX || timed_revision > loaded)
+                && timed_revision == revision
+                && timed_revision > previous
             {
                 self.settled_replica_lag_ms.store(
                     unix_time_ms_now().saturating_sub(committed_ms),
@@ -57387,7 +57423,7 @@ impl CayenneTableProvider {
             // same derivation DataFusion uses to resolve a file against a store.
             // All cold files share one configured cold location, so the first
             // file's object-store URL identifies the store for the whole branch.
-            let listing_url = ListingTableUrl::parse(&file.file_url)?;
+            let listing_url = self.cold_listing_url(&file.file_url)?;
             if object_store_url.is_none() {
                 object_store_url = Some(listing_url.clone());
             }
@@ -62295,6 +62331,25 @@ impl CayenneTableProvider {
             table: self.clone_for_write(),
             inner: self.taint_row_count_exactness(inner),
         })
+    }
+
+    fn cold_listing_url(&self, file_url: &str) -> DataFusionResult<ListingTableUrl> {
+        let listing = ListingTableUrl::parse(file_url)?;
+        if !self.table_writes.is_on_copy() {
+            return Ok(listing);
+        }
+        let url = self
+            .cold_object_store_config
+            .as_ref()
+            .and_then(|config| {
+                crate::dataset_storage::url_of_object_key(&config.url, listing.prefix())
+            })
+            .ok_or_else(|| {
+                DataFusionError::Internal(
+                    "Missing Cayenne cold store for the replicated copy".to_string(),
+                )
+            })?;
+        ListingTableUrl::parse(url.as_str())
     }
 
     /// Build a `ListingTable` per distinct live cold-file directory of

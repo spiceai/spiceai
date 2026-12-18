@@ -1370,7 +1370,9 @@ fn open_failure(
                 | cayenne::CatalogError::CopyDatasetNotArrived { .. }
         )
     ) {
-        return pending_state(source.to_string());
+        return Error::AccelerationInitializationFailed {
+            source: Box::new(util::retry_strategy::StateRecoveryError::PendingWithCause { source }),
+        };
     }
     let problem = if instance_local {
         None
@@ -2214,10 +2216,114 @@ mod replica_open_tests {
                 .source()
                 .and_then(|cause| cause.downcast_ref::<StateRecoveryError>());
             assert!(
-                matches!(pending, Some(StateRecoveryError::Pending { message: cause }) if cause == &message),
+                matches!(pending, Some(StateRecoveryError::PendingWithCause { source })
+                    if source.is::<CatalogError>() && source.to_string() == message),
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stored_replica_table_distinguishes_missing_copy_state_from_corruption() {
+        use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
+        use futures::TryStreamExt;
+        use object_store::ObjectStore;
+
+        let directory = tempfile::tempdir().expect("test directory");
+        let state = directory.path().join("state");
+        let location = url::Url::from_directory_path(&state).expect("copy URL");
+        let recorded = "s3://writer/state";
+        let prefix = ObjectPath::from_absolute_path(&state).expect("state prefix");
+        tokio::fs::create_dir(&state)
+            .await
+            .expect("create fixture state directory");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store_occ::LocalConditionalPut::new_durable_keyed_by_absolute_path(&state)
+                .expect("open a conditional-write fixture store"),
+        );
+        let format = prefix.clone().join("_spice");
+        store
+            .put(
+                &format.clone().join("format.json"),
+                format!(r#"{{"format-version":1,"location":"{recorded}"}}"#).into(),
+            )
+            .await
+            .expect("deliver the format file");
+        let check = StateLocationCheck::new(location.as_str());
+        check.pass(
+            runtime_state_location::check_location(store.as_ref(), &format, location.as_str())
+                .await
+                .expect("recognize the copy from its format file"),
+        );
+        let replica = CayenneAccelerator::new();
+        let replica_source = source(directory.path(), "replica", &check);
+        assert!(matches!(
+            replica.stored_replica_table(&replica_source, "sink:").await,
+            Ok(StoredReplicaTable::NotArrived)
+        ));
+
+        let catalog_prefix = prefix.join("cayenne").join("v1").join("catalog");
+        let head = catalog_prefix.clone().join("head");
+        store
+            .put(&head, "corrupt head".into())
+            .await
+            .expect("deliver a corrupt head");
+        assert!(matches!(
+            replica.stored_replica_table(&replica_source, "sink:").await,
+            Err(StoredReplicaTableError::Storage { .. })
+        ));
+        store
+            .delete(&head)
+            .await
+            .expect("remove the corrupt test head");
+
+        let writer = ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            catalog_prefix,
+            &format!("{}/cayenne/v1", location.as_str().trim_end_matches('/')),
+        )
+        .await
+        .expect("create complete state for the test");
+        let datasets =
+            location_datasets_url(&location, writer.datasets_prefix()).expect("datasets URL");
+        let folder = cayenne::metastore::object_native::new_dataset_folder("orders");
+        writer
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new(
+                    "OrderId",
+                    DataType::Int64,
+                    false,
+                )])),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: format!("{datasets}/{folder}/data"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create orders");
+        let log = writer.dataset_log("orders").expect("orders log");
+        drop(writer);
+        let blobs = log.clone().join("objects").join("blobs");
+        let schema_objects = store
+            .list(Some(&blobs))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list orders schema objects");
+        assert_eq!(schema_objects.len(), 1, "the table has one schema blob");
+        store
+            .delete(&schema_objects[0].location)
+            .await
+            .expect("hide the schema from the copy");
+        store
+            .head(&log.join("head"))
+            .await
+            .expect("the dataset head arrived");
+        assert!(matches!(
+            replica.stored_replica_table(&replica_source, "sink:").await,
+            Ok(StoredReplicaTable::NotArrived)
+        ));
     }
 
     #[test]

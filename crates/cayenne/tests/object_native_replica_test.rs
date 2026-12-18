@@ -1595,129 +1595,243 @@ async fn a_copy_waits_for_the_head_of_a_registered_dataset() {
     use object_store::ObjectStoreExt;
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let (writer, base_path) = Instance::open(&store, Access::Writer).await;
-    let options = CreateTableOptions {
-        table_name: TABLE.to_string(),
-        schema: Arc::new(Schema::new(vec![
-            Field::new("OrderId", DataType::Int64, false),
-            Field::new("v", DataType::Int64, false),
-        ])),
-        primary_key: Vec::new(),
-        on_conflict: None,
-        base_path,
-        partition_column: None,
-        vortex_config: VortexConfig::default(),
+    let native = Arc::new(open_copy_test_writer(Arc::clone(&store)).await);
+    let writer = Instance {
+        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
     };
-    let table = Arc::new(
+    for (name, values) in [
+        (TABLE, "(2, 29), (1, 11)"),
+        ("customers", "(3, 31), (4, 47)"),
+    ] {
+        let options = copy_test_options(&native, name);
+        let table = Arc::new(
+            writer
+                .builder(&store, &options.base_path)
+                .create(options)
+                .await
+                .expect("create writer table"),
+        );
         writer
-            .builder(&store, &options.base_path)
-            .create(options.clone())
+            .ctx
+            .register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register writer table");
+        writer
+            .run(&format!("INSERT INTO {name} VALUES {values}"))
             .await
-            .expect("create writer table"),
-    );
-    writer
-        .ctx
-        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
-        .expect("register writer table");
-    writer
-        .run("INSERT INTO orders VALUES (2, 29), (1, 11)")
-        .await
-        .expect("commit test rows");
-    table
-        .drain_in_flight_maintenance()
-        .await
-        .expect("settle writer maintenance");
-    let native = writer
-        .catalog
-        .as_any()
-        .downcast_ref::<ObjectNativeCatalog>()
-        .expect("object-native writer");
-    let head = native.dataset_log(TABLE).expect("orders log").join("head");
-    drop(table);
+            .expect("commit test rows");
+        table
+            .drain_in_flight_maintenance()
+            .await
+            .expect("settle writer maintenance");
+    }
+    let head = native
+        .dataset_log("customers")
+        .expect("customers log")
+        .join("head");
     drop(writer);
-
+    drop(native);
     let head_contents = store
         .get(&head)
         .await
         .expect("writer's head")
         .bytes()
         .await
-        .expect("read writer's head");
-    store
-        .delete(&head)
-        .await
-        .expect("hide the dataset head from the copy");
-    let registry_head = Path::from(crate::common::LOCATION_CATALOG).join("head");
-    assert_eq!(
-        store
-            .head(&registry_head)
-            .await
-            .expect("registry is present")
-            .location,
-        registry_head
-    );
+        .expect("read head");
+    store.delete(&head).await.expect("hide one dataset head");
 
     let requests = Arc::new(FaultStore::new(Arc::clone(&store)));
-    let replica_store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
-    let opened = open_copy(Arc::clone(&replica_store)).await;
-    assert_no_mutations(&requests, 0);
-    let Err(error) = opened else {
-        panic!("a registered dataset without its head must keep the copy from opening");
-    };
+    let replica_store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let copy = Arc::new(
+        open_copy(Arc::clone(&replica_store))
+            .await
+            .expect("open copy"),
+    );
+    copy.init().await.expect("initialize the copy");
+    let replica = copy_test_replica(&copy, &replica_store).await;
+    assert_eq!(
+        copy_test_rows(&replica).await.expect("read orders"),
+        [(1, 11), (2, 29)]
+    );
+    let error = copy
+        .get_table("customers")
+        .await
+        .expect_err("customers has not arrived");
     assert!(
         matches!(
             &error,
             cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
-                if dataset == TABLE && location.as_ref() == COPY_LOCATION
+                if dataset == "customers" && location.as_ref() == COPY_LOCATION
         ),
         "{error}"
     );
-
     store
         .put(&head, head_contents.into())
         .await
-        .expect("deliver the dataset head");
-    let copy = open_copy(Arc::clone(&replica_store))
+        .expect("deliver customers head");
+    let stored = copy
+        .get_table("customers")
         .await
-        .expect("open after delivery");
-    copy.init().await.expect("initialize the copy");
-    let stored = copy.get_table(TABLE).await.expect("replicated orders");
-    let instance = Instance {
-        catalog: Arc::new(copy),
+        .expect("discover customers without reopening");
+    // The row reader uses the SQL alias "orders" for the newly discovered table.
+    let customers = Instance {
+        catalog: Arc::clone(&copy) as Arc<dyn MetadataCatalog>,
         ctx: SessionContext::new(),
     };
-    instance.register(
-        instance
+    customers.register(
+        customers
             .builder(&replica_store, &stored.path)
-            .create(CreateTableOptions {
-                base_path: stored.path,
-                ..options
-            })
+            .open("customers")
             .await
-            .expect("open replicated orders"),
+            .expect("open customers"),
     );
-    let batches = instance
-        .ctx
-        .sql("SELECT \"OrderId\", v FROM orders ORDER BY \"OrderId\"")
+    assert_eq!(
+        copy_test_rows(&customers).await.expect("read customers"),
+        [(3, 31), (4, 47)]
+    );
+    assert_no_mutations(&requests, 0);
+}
+
+#[tokio::test]
+async fn a_copy_reads_relocated_cold_files_and_isolates_external_files() {
+    use cayenne::{catalog::ColdTombstoneKeep, metadata::ColdTierFile};
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+
+    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let native = Arc::new(open_copy_test_writer(Arc::clone(&source)).await);
+    let writer = Instance {
+        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    for (name, base) in [
+        (TABLE, "s3://bucket/state/cold"),
+        ("external", "s3://elsewhere/cold"),
+    ] {
+        let mut options = copy_test_options(&native, name);
+        options.vortex_config.cold_tier_location = Some(base.to_string());
+        options.vortex_config.inline_max_rows = 0;
+        options.vortex_config.inline_max_bytes = 0;
+        let table = Arc::new(
+            writer
+                .builder(&source, &options.base_path)
+                .create(options)
+                .await
+                .expect("create cold-tier table"),
+        );
+        writer
+            .ctx
+            .register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register writer table");
+        writer
+            .run(&format!("INSERT OVERWRITE {name} VALUES (1, 11), (2, 29)"))
+            .await
+            .expect("write the test rows");
+        table
+            .drain_in_flight_maintenance()
+            .await
+            .expect("settle writes");
+        let table = native.get_table(name).await.expect("writer table");
+        let log = native.dataset_log(name).expect("writer log");
+        let objects = source
+            .list(Some(&log.join("data")))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list warm data");
+        let files = objects
+            .iter()
+            .filter(|object| object.location.as_ref().ends_with(".vortex"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1, "one Vortex file containing the input rows");
+        let data = source
+            .get(&files[0].location)
+            .await
+            .expect("read warm Vortex")
+            .bytes()
+            .await
+            .expect("load test bytes");
+        let file_url = format!("{base}/{name}/rows.vortex");
+        if name == TABLE {
+            source
+                .put(
+                    &Path::from("state/cold/orders/rows.vortex"),
+                    data.clone().into(),
+                )
+                .await
+                .expect("place cold bytes in the replicated prefix");
+        }
+        native
+            .commit_overwrite_to_cold(
+                &table.table_id,
+                &table.current_snapshot_id,
+                &uuid::Uuid::now_v7().to_string(),
+                &[ColdTierFile {
+                    table_id: table.table_id.clone(),
+                    file_url,
+                    row_count: 2,
+                    file_size_bytes: i64::try_from(data.len()).expect("file size"),
+                    min_sequence: 0,
+                    max_sequence: 1,
+                    statistics_blob: Vec::new(),
+                    pk_bloom: None,
+                }],
+                ColdTombstoneKeep::Nothing,
+                None,
+            )
+            .await
+            .expect("record cold file and retire warm rows");
+    }
+    drop(writer);
+    drop(native);
+
+    let destination: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let objects = source
+        .list(Some(&Path::from("state")))
+        .try_collect::<Vec<_>>()
         .await
-        .expect("plan replicated rows")
-        .collect()
+        .expect("list source state");
+    for object in objects {
+        let bytes = source
+            .get(&object.location)
+            .await
+            .expect("source object")
+            .bytes()
+            .await
+            .expect("source bytes");
+        destination
+            .put(&object.location, bytes.into())
+            .await
+            .expect("deliver object");
+    }
+    let requests = Arc::new(FaultStore::new(destination));
+    let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let copy = Arc::new(
+        open_copy(Arc::clone(&store))
+            .await
+            .expect("open catalog with an external cold file"),
+    );
+    let replica = copy_test_replica(&copy, &store).await;
+    assert_eq!(
+        copy_test_rows(&replica)
+            .await
+            .expect("read only from the copy"),
+        [(1, 11), (2, 29)]
+    );
+    assert!(
+        requests.log().iter().any(|request| {
+            request.op == Op::Get && request.path == Path::from("state/cold/orders/rows.vortex")
+        }),
+        "scan must read the relocated cold file"
+    );
+    let error = copy
+        .get_table("external")
         .await
-        .expect("read replicated rows");
-    let rows: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            let ints = |column| {
-                batch
-                    .column(column)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("Int64")
-            };
-            (0..batch.num_rows()).map(move |row| (ints(0).value(row), ints(1).value(row)))
-        })
-        .collect();
-    assert_eq!(rows, [(1, 11), (2, 29)]);
+        .expect_err("external cold file is unavailable");
+    assert!(
+        matches!(&error, cayenne::CatalogError::CopyFilesOutsideLocation { dataset, location }
+        if dataset == "external" && location.as_ref() == COPY_LOCATION),
+        "{error}"
+    );
     assert_no_mutations(&requests, 0);
 }
 
@@ -2664,8 +2778,17 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
     let cold = open_copy(Arc::clone(&replica_store))
         .await
         .expect("registry can open while dataset waits");
+    let error = cold
+        .get_table(TABLE)
+        .await
+        .expect_err("the registered dataset has no complete version");
     assert!(
-        matches!(cold.get_table(TABLE).await, Err(cayenne::CatalogError::TableNotFound { table_name }) if table_name == TABLE)
+        matches!(
+            &error,
+            cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
+                if dataset == TABLE && location.as_ref() == COPY_LOCATION
+        ),
+        "{error:?}"
     );
 
     replicate(hidden[0].clone()).await;
@@ -2685,11 +2808,18 @@ async fn a_copy_reopens_past_the_floor_only_at_a_complete_version() {
     .expect("serve the complete state after the floor move");
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        while matches!(
-            cold.get_table(TABLE).await,
-            Err(cayenne::CatalogError::TableNotFound { .. })
-        ) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        loop {
+            match cold.get_table(TABLE).await {
+                Ok(_) => break,
+                Err(cayenne::CatalogError::CopyDatasetNotArrived { dataset, location })
+                    if dataset == TABLE && location.as_ref() == COPY_LOCATION =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => {
+                    panic!("unexpected lookup error while waiting for the copy: {error:?}")
+                }
+            }
         }
     })
     .await

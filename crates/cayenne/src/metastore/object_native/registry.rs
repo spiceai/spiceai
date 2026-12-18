@@ -458,31 +458,23 @@ impl ObjectNativeCatalog {
             }))
             .await?;
         }
-        let copy_location = copy_of.as_ref().map(|copy| &copy.configured_address);
         let opened = futures::future::try_join_all(entries.into_iter().map(|(name, folder)| {
             let store = Arc::clone(&store);
             let datasets = datasets.clone();
             let anchor = anchor.clone();
             let units = units.clone();
             let copy_of = copy_of.clone();
+            let is_copy = copy_of.is_some();
             async move {
                 let folder = registered_folder(&name, &folder)?;
                 let prefix = datasets.join(folder.as_str());
                 match store.head(&prefix.clone().join("head")).await {
                     Ok(_) => {}
-                    Err(object_store::Error::NotFound { .. })
-                        if let Some(location) = copy_location =>
-                    {
-                        return Err(CatalogError::CopyDatasetNotArrived {
-                            dataset: name,
-                            location: Arc::clone(location),
-                        });
-                    }
                     // Registered, then the process stopped before its log was created.
                     Err(object_store::Error::NotFound { .. }) => return Ok((name, None)),
                     Err(error) => return Err(store_error(error)),
                 }
-                let domain = open_registered_domain(
+                let domain = match open_registered_domain(
                     store,
                     prefix,
                     config,
@@ -491,7 +483,11 @@ impl ObjectNativeCatalog {
                     units.as_ref(),
                     copy_of,
                 )
-                .await?;
+                .await
+                {
+                    Err(CatalogError::CopyFilesOutsideLocation { .. }) if is_copy => None,
+                    result => result?,
+                };
                 Ok::<_, CatalogError>((
                     name,
                     domain.map(|mut domain| {
@@ -612,7 +608,7 @@ impl ObjectNativeCatalog {
                 self.discover_copy_dataset(dataset).await?;
             } else {
                 self.registry.follow_commits("", 0).await?;
-                self.open_new_dataset_logs().await?;
+                self.open_new_dataset_logs(None).await?;
             }
         }
         Ok(self.for_key(key))
@@ -832,7 +828,7 @@ impl ObjectNativeCatalog {
         }
         // Another instance registered the dataset, or recorded its bookkeeping,
         // while this instance created it.
-        self.open_new_dataset_logs().await?;
+        self.open_new_dataset_logs(None).await?;
         if self.routes.read().by_name.contains_key(&name) {
             return Box::pin(self.create_dataset_retrying(retry, retries)).await;
         }
@@ -1432,8 +1428,8 @@ impl ObjectNativeCatalog {
     /// creating missing state, or running recovery or reclamation.
     ///
     /// # Errors
-    /// Returns an error when the catalog or a registered dataset's log head has
-    /// not arrived, the store cannot be read, or the catalog's history is invalid.
+    /// Returns an error when the catalog's log head has not arrived, the store
+    /// cannot be read, or the catalog's history is invalid.
     pub async fn open_copy_at(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
@@ -1609,23 +1605,11 @@ impl ObjectNativeCatalog {
         name: &str,
         declared: &DatasetDefinition,
     ) -> CatalogResult<crate::metadata::TableMetadata> {
-        if !self.routes.read().by_name.contains_key(name) && self.copy_of.is_some() {
-            self.registry.follow_commits("", 0).await?;
-            self.open_new_dataset_logs().await?;
-            let unrouted = {
-                let routes = self.routes.read();
-                (!routes.by_name.contains_key(name))
-                    .then(|| routes.datasets.get(name).cloned())
-                    .flatten()
-            };
-            if let Some(domain) = unrouted {
-                // The log's head can arrive before the commit that names the table.
-                domain.follow_commits("", 0).await?;
-                let tables = domain.tables().await;
-                self.routes.write().refresh(&domain, tables);
-            }
-        }
-        let reader = self.for_name(name).read_for_initialization().await?;
+        let reader = self
+            .dataset_for_read(name)
+            .await?
+            .read_for_initialization()
+            .await?;
         let table = reader.get_table(name).await?;
         // Use the same state for the definition and schema. A concurrent follow
         // can publish a newer state between two independent catalog reads.
@@ -1663,11 +1647,13 @@ impl ObjectNativeCatalog {
 
     /// Open the logs of datasets the registry names that this catalog has not
     /// opened yet: datasets another instance created since this one opened.
-    async fn open_new_dataset_logs(&self) -> CatalogResult<()> {
+    async fn open_new_dataset_logs(&self, only: Option<&str>) -> CatalogResult<()> {
         let _opening = self.opening_logs.lock().await;
         let mut pending = Vec::new();
         for (name, folder) in self.registry.positions_under(REGISTRY).await {
-            if self.routes.read().datasets.contains_key(&name) {
+            if only.is_some_and(|dataset| dataset != name)
+                || self.routes.read().datasets.contains_key(&name)
+            {
                 continue;
             }
             let folder = registered_folder(&name, &folder)?;
@@ -1713,6 +1699,36 @@ impl ObjectNativeCatalog {
         Ok(())
     }
 
+    pub(super) async fn dataset_for_read(&self, name: &str) -> CatalogResult<Arc<Domain>> {
+        if let Some(copy) = &self.copy_of {
+            self.discover_copy_dataset(name).await?;
+            let opened = {
+                let routes = self.routes.read();
+                routes
+                    .by_name
+                    .get(name)
+                    .or_else(|| routes.datasets.get(name))
+                    .cloned()
+            };
+            if let Some(domain) = opened {
+                return Ok(domain);
+            }
+            if self
+                .registry
+                .positions_under(REGISTRY)
+                .await
+                .iter()
+                .any(|(dataset, _)| dataset == name)
+            {
+                return Err(CatalogError::CopyDatasetNotArrived {
+                    dataset: name.to_string(),
+                    location: Arc::clone(&copy.configured_address),
+                });
+            }
+        }
+        Ok(self.for_name(name))
+    }
+
     pub(super) async fn discover_copy_dataset(&self, name: &str) -> CatalogResult<()> {
         if self.routes.read().by_name.contains_key(name) {
             return Ok(());
@@ -1726,7 +1742,16 @@ impl ObjectNativeCatalog {
             return Ok(());
         }
         self.registry.follow_commits("", 0).await?;
-        self.open_new_dataset_logs().await
+        self.open_new_dataset_logs(Some(name)).await
+    }
+
+    pub(crate) async fn dataset_revision(&self, table_id: &str) -> u64 {
+        self.for_table(table_id)
+            .inner
+            .take()
+            .await
+            .followed(0)
+            .revision
     }
 
     pub(crate) fn copy_lag(&self, table_id: &str) -> Option<std::time::Duration> {
@@ -1784,13 +1809,13 @@ impl ObjectNativeCatalog {
                 // Datasets the previous holder registered before it handed the
                 // registry over are opened, so this instance creates none of
                 // them a second time.
-                return self.open_new_dataset_logs().await;
+                return self.open_new_dataset_logs(None).await;
             }
             if self.copy_of.is_some() {
                 self.discover_copy_dataset(name).await?;
             } else {
                 self.registry.follow_commits("", 0).await?;
-                self.open_new_dataset_logs().await?;
+                self.open_new_dataset_logs(None).await?;
             }
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());

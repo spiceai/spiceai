@@ -2684,6 +2684,7 @@ impl Inner {
                     return Ok(self.followed(served));
                 }
                 // A failed replay publishes none of the batch.
+                let published_ms = reader.published_ms();
                 let mut state = self.reader.state.clone();
                 let (oldest, latest) = match Self::apply_followed(&mut state, entries) {
                     Ok(times) => times,
@@ -2694,7 +2695,7 @@ impl Inner {
                 };
                 Arc::make_mut(&mut self.reader).state = state;
                 self.revision += 1;
-                self.note_followed_revision(oldest, latest);
+                self.note_followed_revision(oldest.or(Some(published_ms)), latest);
                 // A replica's state is what the writer committed.
                 self.committed = None;
             }
@@ -2801,8 +2802,9 @@ impl Inner {
         let replayed = replay_state(opened)?;
         let oldest = replayed
             .since_floor
-            .iter()
-            .find_map(|(_, records)| commit_time(records));
+            .first()
+            .and_then(|(_, records)| commit_time(records))
+            .or(Some(reader.published_ms()));
         let latest = replayed
             .since_floor
             .last()
@@ -2827,10 +2829,12 @@ impl Inner {
     ) -> CatalogResult<(Option<u64>, Option<u64>)> {
         let mut oldest = None;
         let mut latest = None;
-        for entry in entries {
+        for (index, entry) in entries.into_iter().enumerate() {
             let records = commit_records(entry.record.payload)?;
             latest = commit_time(&records);
-            oldest = oldest.or(latest);
+            if index == 0 {
+                oldest = latest;
+            }
             for record in &records {
                 state.apply(record).map_err(invalid)?;
             }

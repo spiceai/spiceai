@@ -63,6 +63,12 @@ pub enum CatalogError {
     ))]
     CopyDatasetNotArrived { dataset: String, location: Arc<str> },
 
+    /// This dataset stores cold files outside the writer's replicated state location.
+    #[snafu(display(
+        "Dataset '{dataset}' (cayenne) is unavailable in '{location}' because its files are stored outside the replicated location. Store its cold-tier files within the writer's replicated state location."
+    ))]
+    CopyFilesOutsideLocation { dataset: String, location: Arc<str> },
+
     /// Database error
     #[snafu(display("Database error: {message}"))]
     Database {

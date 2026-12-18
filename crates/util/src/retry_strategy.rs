@@ -29,6 +29,11 @@ pub enum StateRecoveryError {
         /// Why the read cannot proceed yet.
         message: String,
     },
+    /// The state is pending and its cause carries a typed reason for callers.
+    #[snafu(display("{source}"))]
+    PendingWithCause {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// Backoff strategy method

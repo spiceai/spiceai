@@ -2212,6 +2212,10 @@ Replicating data, and the state one way, works with a single writer
   file with its recorded address before the replica starts. The replica uses only
   the copy and does not connect to the datasets' sources. It creates or
   deletes nothing, takes no lease, and runs no recovery or collector.
+  A dataset whose head has not arrived stays unready while other datasets
+  open. A cold-file URL under the recorded state address resolves under the
+  copy's address. A dataset with cold files outside that location cannot
+  serve a version that depends on those files.
 - **Read and served positions.** The read position is the newest commit whose
   log records the replica has read. The served position is the state queries
   use. A background follower advances the served position one commit at a
@@ -2228,10 +2232,13 @@ Replicating data, and the state one way, works with a single writer
   reports the time since the writer committed the oldest read commit that is
   waiting to be served. When a commit becomes served, the gauge holds its
   commit-to-serve delay until it changes again. The gauge starts at zero
-  until the first new commit is served. A checkpoint loaded at open carries
-  no commit time, and a stalled copy with no newer commit read leaves the
-  gauge at its last value. A copy logs one warning per commit still waiting
-  after 15 minutes.
+  until it follows a newer commit. For legacy records without a commit time,
+  waiting lag uses the head's publication time. Only recorded commit times
+  contribute to the settled delay. A stalled copy with no newer commit read
+  leaves the gauge at its last value. If following fails with a newer commit
+  pending, lag grows from the first failure. The follower logs one warning per
+  error streak. It warns when the oldest pending commit has waited 15 minutes
+  for files and can warn again after the served position advances.
 - **Retention.** The writer can delete a replaced file after T, and replicated
   deletes can reach a copy that still serves a state using that file. The
   presence check covers newly referenced objects, so an adopted state can

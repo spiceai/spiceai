@@ -124,6 +124,28 @@ impl DatasetStateReader {
         self.copy = Some((Arc::from(dataset), location));
     }
 
+    /// Resolve the persisted absolute cold-file URL against the copy's address.
+    pub(crate) fn cold_file_url(&self, url: &str) -> CatalogResult<String> {
+        let Some((dataset, copy)) = &self.copy else {
+            return Ok(url.to_string());
+        };
+        let url = url::Url::parse(url).map_err(invalid)?;
+        let Some(suffix) = url
+            .as_str()
+            .strip_prefix(copy.recorded_address.trim_end_matches('/'))
+            .filter(|suffix| suffix.starts_with('/'))
+        else {
+            return Err(CatalogError::CopyFilesOutsideLocation {
+                dataset: dataset.to_string(),
+                location: Arc::clone(&copy.configured_address),
+            });
+        };
+        Ok(format!(
+            "{}{suffix}",
+            copy.configured_address.trim_end_matches('/')
+        ))
+    }
+
     pub(crate) fn blob_path(&self, reference: &ObjRef) -> CatalogResult<Option<Path>> {
         // Clearing cold statistics records the digest of the empty byte string.
         if reference == &ObjRef::of(&[]) {
@@ -430,7 +452,7 @@ impl DatasetStateReader {
         for f in self.rows(table_id).cold.values() {
             files.push(ColdTierFile {
                 table_id: table_id.to_string(),
-                file_url: f.url.clone(),
+                file_url: self.cold_file_url(&f.url)?,
                 row_count: f.rows,
                 file_size_bytes: f.size,
                 min_sequence: f.min_seq,

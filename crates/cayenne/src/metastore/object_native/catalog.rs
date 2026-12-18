@@ -219,10 +219,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .await
     }
     async fn get_table(&self, table_name: &str) -> CatalogResult<TableMetadata> {
-        if self.copy_of().is_some() {
-            self.discover_copy_dataset(table_name).await?;
-        }
-        self.for_name(table_name).get_table(table_name).await
+        self.dataset_for_read(table_name)
+            .await?
+            .get_table(table_name)
+            .await
     }
     async fn get_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
         self.for_table(table_id).get_sequence_number(table_id).await

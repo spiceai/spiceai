@@ -4106,7 +4106,8 @@ impl CayenneAccelerator {
         }
         // Datalake (cold) tier object store: built from the dedicated
         // `cayenne_datalake_s3_*` params (default `iam_role` auth falls back to environment/SDK credentials).
-        let cold_object_store = if table_options.vortex_config.cold_tier_enabled()
+        let cold_object_store = if !is_copy
+            && table_options.vortex_config.cold_tier_enabled()
             && table_options
                 .vortex_config
                 .cold_tier_location
@@ -4687,11 +4688,8 @@ impl CayenneAccelerator {
                 error.downcast_ref::<cayenne::CatalogError>(),
                 Some(
                     cayenne::CatalogError::CopyCatalogNotArrived { .. }
-                        | cayenne::CatalogError::TableNotFound { .. }
+                        | cayenne::CatalogError::CopyDatasetNotArrived { .. }
                 )
-            ) || matches!(
-                error.downcast_ref::<object_store::Error>(),
-                Some(object_store::Error::NotFound { .. })
             )
         })
     }
@@ -4844,6 +4842,7 @@ impl DataAccelerator for CayenneAccelerator {
                 schema: table.schema,
                 primary_key: table.primary_key,
             }),
+            Err(cayenne::CatalogError::TableNotFound { .. }) => Ok(StoredReplicaTable::NotArrived),
             Err(error) if Self::copy_table_not_arrived(&error) => {
                 Ok(StoredReplicaTable::NotArrived)
             }
