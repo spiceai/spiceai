@@ -69,8 +69,10 @@ steps:
       every: 5s
       for: 60s
       # At most a statistics update a second, each saving at most one NDV
-      # blob, kept for the 20 s retention before the sweep deletes them,
-      # with room for the sweep's cadence.
+      # blob, kept for the 20 s retention before the sweep deletes them: the
+      # count falls as the table grows and its estimates move less. Without
+      # deletion it climbs for the whole window, which the trend check
+      # catches; the bound only catches a runaway.
       max-objects: 80
   - stop-background: { id: writer }
   # Every insert landed once, with its values.
