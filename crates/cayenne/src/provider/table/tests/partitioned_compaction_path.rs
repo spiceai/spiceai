@@ -790,7 +790,20 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
 /// the runs list their files, and a parallel read meets their keys, in
 /// different orders. Returns the table and every id it holds.
 async fn table_of_interleaved_runs(name: &str) -> (Table, Vec<i64>) {
-    let table = keyed_table(name, Layout::Unordered, Rows::PrimaryKey).await;
+    table_of_interleaved_runs_of(name, Layout::Unordered, KEYS).await
+}
+
+/// [`table_of_interleaved_runs`] for a table in `layout`, keyed by `id % keys`.
+async fn table_of_interleaved_runs_of(name: &str, layout: Layout, keys: i64) -> (Table, Vec<i64>) {
+    let table = keyed_table_of(
+        name,
+        layout,
+        Rows::PrimaryKey,
+        DeletionMode::Key,
+        schema(),
+        keys,
+    )
+    .await;
     // A key that finds no open file is written out the next time any row
     // arrives for another key.
     table
@@ -908,6 +921,80 @@ async fn a_bake_across_more_keys_than_open_files_writes_each_key_once() {
         .collect();
     assert_eq!(baked.len(), 1, "the bake wrote one run: {baked:?}");
     assert_one_file_per_key(&table.provider, &baked[0]).await;
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
+    );
+}
+
+/// A pass that rewrites protected runs.
+#[derive(Clone, Copy, Debug)]
+enum ProtectedPass {
+    Merge,
+    Bake,
+}
+
+/// A partitioned table's protected runs get no rewrite but the merge and the
+/// bake, so those must write each key's rows in the table's clustering order,
+/// or a filter on the clustering column decodes every zone of every file it
+/// opens. Run over more keys than the write keeps files open, the pass reads a
+/// group of keys at a time; over one key, it reads every input at once.
+#[rstest::rstest]
+#[case::merge_by_key_group(ProtectedPass::Merge, KEYS)]
+#[case::merge_in_one_read(ProtectedPass::Merge, 1)]
+#[case::bake_by_key_group(ProtectedPass::Bake, KEYS)]
+#[case::bake_in_one_read(ProtectedPass::Bake, 1)]
+#[tokio::test]
+async fn a_clustered_tables_protected_rewrites_write_each_file_in_order(
+    #[case] pass: ProtectedPass,
+    #[case] keys: i64,
+) {
+    let name = format!("clustered_protected_{pass:?}_{keys}").to_lowercase();
+    let (table, expected) = table_of_interleaved_runs_of(&name, Layout::ClusteredByV, keys).await;
+    let before = protected_runs(&table.provider);
+    let committed = match pass {
+        ProtectedPass::Merge => table
+            .provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("the merge runs"),
+        ProtectedPass::Bake => {
+            // Re-encode every file, as a bake of a table in the object-native
+            // location always does.
+            table.provider.test_bake_files.lock().rewrite_all = true;
+            table
+                .provider
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("the bake runs")
+        }
+    };
+    assert!(committed, "premise: the {pass:?} commits");
+    let written: Vec<String> = protected_runs(&table.provider)
+        .into_iter()
+        .filter(|run| !before.contains(run))
+        .collect();
+    assert_eq!(written.len(), 1, "the {pass:?} wrote one run: {written:?}");
+    let files = table
+        .provider
+        .list_snapshot_files_with_sizes(&written[0])
+        .await
+        .expect("list the rewritten run");
+    // Each key's rows reach at least one file; one key's rows of every run
+    // pass the 1 MiB target and roll into several, each its own run of the order.
+    assert!(
+        files.len() >= usize::try_from(keys).expect("key count"),
+        "premise: every key has a file: {files:?}"
+    );
+    for (file, _) in &files {
+        let values = table.values_in_file_order(file).await;
+        assert!(
+            values.is_sorted(),
+            "the {pass:?} wrote {file} in the table's clustering order: {values:?}"
+        );
+    }
+    // Expected rows come from the generated ids, never from the table.
     assert_eq!(
         scan_sorted_ids(&table.provider).await,
         expected,

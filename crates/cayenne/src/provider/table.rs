@@ -39995,9 +39995,13 @@ impl CayenneTableProvider {
             .await?;
         // Read once the stream is drained: what the deletion filters removed.
         let merged_plans = read.plans().to_vec();
+        let order = self.protected_rewrite_order();
         let (stream, range_bounds) = match read {
             // A partitioned write cuts no range bounds for its encoders.
-            RewriteRead::KeyGroups(plans) => (sequential_stream(plans, state.task_ctx()), None),
+            RewriteRead::KeyGroups(plans) => (
+                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?,
+                None,
+            ),
             RewriteRead::Union(plans) => {
                 // Captured before `UnionExec` consumes `plans`: the inputs' own
                 // statistics are a histogram of the key, where the union's merged
@@ -40014,8 +40018,9 @@ impl CayenneTableProvider {
                 // output file and leave a predicate on the key nothing to prune.
                 let range_bounds =
                     self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+                let ordered = self.order_rewrite_plan(merged_plan, &order, &state.task_ctx())?;
                 (
-                    datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?,
+                    datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?,
                     range_bounds,
                 )
             }
@@ -41060,8 +41065,11 @@ impl CayenneTableProvider {
         let bake_plans = read.plans().to_vec();
         let key_groups = matches!(read, RewriteRead::KeyGroups(_));
         let bake_position_deletes = self.holds_position_deletes();
+        let order = self.protected_rewrite_order();
         let stream = match read {
-            RewriteRead::KeyGroups(plans) => sequential_stream(plans, state.task_ctx()),
+            RewriteRead::KeyGroups(plans) => {
+                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?
+            }
             // Every file is kept: the bake writes nothing and links them all.
             RewriteRead::Union(plans) if plans.is_empty() => {
                 datafusion_physical_plan::execute_stream(
@@ -41070,7 +41078,9 @@ impl CayenneTableProvider {
                 )?
             }
             RewriteRead::Union(plans) => {
-                datafusion_physical_plan::execute_stream(union_of(plans)?, state.task_ctx())?
+                let ordered =
+                    self.order_rewrite_plan(union_of(plans)?, &order, &state.task_ctx())?;
+                datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?
             }
         };
         #[cfg(test)]
@@ -56131,6 +56141,45 @@ impl CayenneTableProvider {
             }
         };
         self.apply_partial_deletion_filter(plan, pk_indices, input.threshold, deletion_snapshot)
+    }
+
+    /// The order a protected run's rewrite (the subset merge and the seq-prefix
+    /// bake) writes its rows in: the spicepod's clustering on a partitioned
+    /// table, as the current snapshot's subset rewrite writes in
+    /// ([`Self::subset_rewrite_order`]), and no order otherwise.
+    ///
+    /// A partitioned table that keeps its rows in protected runs gets no other
+    /// rewrite: its writes land there, and these two passes are the only ones
+    /// that re-encode them. Written in arrival order, each key's file would hold
+    /// every clustering value in every zone, so a filter on the clustering
+    /// columns would decode most of each file it opens.
+    ///
+    /// Only the operator's `cayenne_cluster_by` is honoured, as for a
+    /// whole-table replace ([`Self::sort_overwrite_input`]). Each key's rows reach
+    /// one file in the order of the plan [`Self::order_rewrite_plan`] builds;
+    /// the file records no sorted order, so the order never changes a result.
+    fn protected_rewrite_order(&self) -> RewriteOrder {
+        if self.partition_key.is_none() {
+            return RewriteOrder::Unordered;
+        }
+        RewriteOrder::new(self.configured_clustering_indices(), Vec::new())
+    }
+
+    /// The rows of `plans`, one group of partition keys each, read one after
+    /// another (see [`Self::plan_rewrite_read`]), each group in `order`. Each
+    /// group is ordered on its own, so a spilling sort holds at most one
+    /// group's rows.
+    fn ordered_key_groups_stream(
+        &self,
+        plans: Vec<Arc<dyn ExecutionPlan>>,
+        order: &RewriteOrder,
+        task_ctx: &Arc<datafusion_execution::TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let ordered = plans
+            .into_iter()
+            .map(|plan| self.order_rewrite_plan(plan, order, task_ctx))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(sequential_stream(ordered, Arc::clone(task_ctx)))
     }
 
     /// The files a maintenance write under `policy`, sized at `shards`, keeps
