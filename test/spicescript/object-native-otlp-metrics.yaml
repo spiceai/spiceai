@@ -1,0 +1,211 @@
+name: object-native-otlp-metrics
+duration: 90s
+tags: []
+description: >
+  Three instances share one state location in a RustFS bucket, an OTLP
+  metrics store dataset with the `(time_unix_nano, series_hash)` primary key,
+  and an OTLP logs dataset (`runtime.params.cayenne_vnext: enabled`). A
+  writes both. B and C do not write the metrics dataset, and its primary key
+  keeps its rows from being staged, so each sends the rows of a metrics
+  export it takes to A over the cluster channel, and answers the export once
+  A has stored them. Every instance takes metrics and logs exports at once,
+  and each reads exactly the data points and log records acknowledged.
+  A reply that A loses (a test fault) leaves the outcome unknown: B answers
+  the export as retryable, and the exporter's retry stores its points once.
+  `end: kill` kills A (SIGKILL), and `end: stop` stops it (SIGTERM, which
+  hands its datasets over), while B and C take metrics exports: every export
+  they acknowledged is stored, the others are refused as retryable, and once
+  B or C writes the dataset their exports are stored again.
+
+matrix:
+  end: [kill, stop]
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  # The first committed change another instance sends A has its reply
+  # dropped, after the commit.
+  a: { env: { SPICE_TEST_STAGED_BATCH_DROP_REPLIES: '1' } }
+  b: {}
+  c: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-metrics
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:metrics
+      name: otel_metrics
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: (time_unix_nano, series_hash)
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first exports open both datasets, so A writes them.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-metrics: { exports: 1, points: 5 } }
+    only: a
+  - stop-background: first
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - assert-status: { dataset: otel_metrics, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['5']] }
+    eventually: 60s
+    only: [b, c]
+  - assert-status: { dataset: otel_metrics, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: [b, c]
+
+  # A commits B's first export and drops its reply, so B cannot know whether
+  # it was stored: B answers it as retryable. The exporter's retry of the
+  # same points is stored, and the primary key keeps them once.
+  - &retry_export
+    http:
+      method: POST
+      path: /v1/metrics
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"b/retry/1","gauge":{"dataPoints":[{"timeUnixNano":"1765000000000000000","asDouble":0,"attributes":[{"key":"point","value":{"intValue":"0"}}]},{"timeUnixNano":"1765000000000000000","asDouble":1,"attributes":[{"key":"point","value":{"intValue":"1"}}]},{"timeUnixNano":"1765000000000000000","asDouble":2,"attributes":[{"key":"point","value":{"intValue":"2"}}]}]}}]}]}]}'
+    expect: { status: 503, body-contains: retry the export }
+    only: b
+  - <<: *retry_export
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM otel_metrics WHERE metric_name = 'b/retry/1'
+    expect: { rows: [['3']] }
+    eventually: 30s
+    only: b
+
+  # Each instance sends 40 metrics exports of 20 points, 4 at a time, and 20
+  # logs exports of 10 records, all three at once; every export must be
+  # acknowledged.
+  - background: { id: load, otlp-metrics: { exports: 40, points: 20 }, concurrency: 4 }
+  - background: { id: logs, otlp-logs: { exports: 20, records: 10 }, concurrency: 2 }
+  - stop-background: load
+  - stop-background: logs
+  - &metrics_by_load
+    query: >
+      SELECT split_part(metric_name, '/', 1) AS instance, split_part(metric_name, '/', 2) AS load,
+        count(*) AS n, count(DISTINCT metric_name) AS exports
+      FROM otel_metrics WHERE split_part(metric_name, '/', 2) IN ('first', 'retry', 'load')
+      GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '5', '1']
+        - ['a', 'load', '800', '40']
+        - ['b', 'load', '800', '40']
+        - ['b', 'retry', '3', '1']
+        - ['c', 'load', '800', '40']
+    eventually: 30s
+  - &logs_by_load
+    query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '1']
+        - ['a', 'logs', '200', '20']
+        - ['b', 'logs', '200', '20']
+        - ['c', 'logs', '200', '20']
+    eventually: 30s
+
+  # A ends while B and C send metrics exports. An export is answered only
+  # once A has stored its points, so each one acknowledged is stored; any
+  # other is refused as retryable (503).
+  - background: { id: ended, otlp-metrics: { exports: 1000, points: 10 }, concurrency: 2 }
+    only: [b, c]
+  - sleep: 1s
+    only: a
+  - kill-spiced: {}
+    when: { end: kill }
+    only: a
+  - stop: {}
+    when: { end: stop }
+    only: a
+  - stop-background: { id: ended, allow: ['refused: 503 Service Unavailable'] }
+    only: [b, c]
+  - query: >
+      SELECT count(*) = ${captured.ended_acked_points} AND ${captured.ended_acked_points} > 0 AS acknowledged_stored
+      FROM otel_metrics
+      WHERE split_part(metric_name, '/', 1) = '${variant.name}' AND split_part(metric_name, '/', 2) = 'ended'
+        AND CAST(split_part(metric_name, '/', 3) AS BIGINT) IN (${captured.ended_acked_exports})
+    expect: { rows: [['true']] }
+    eventually: 30s
+    only: [b, c]
+
+  # Once B or C writes the dataset, B's and C's exports are stored again.
+  - &after_export
+    http:
+      method: POST
+      path: /v1/metrics
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"${variant.name}/after/1","gauge":{"dataPoints":[{"timeUnixNano":"1765000000000000000","asDouble":0,"attributes":[{"key":"point","value":{"intValue":"0"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+    eventually: 120s
+    only: [b, c]
+  - background: { id: again, otlp-metrics: { exports: 20, points: 10 }, concurrency: 2 }
+    only: [b, c]
+  - stop-background: again
+    only: [b, c]
+
+  # A, started again, and B and C read every acknowledged point once.
+  - start: {}
+    only: a
+  - <<: *metrics_by_load
+  - query: >
+      SELECT split_part(metric_name, '/', 1) AS instance, split_part(metric_name, '/', 2) AS load,
+        count(*) AS n, count(DISTINCT metric_name) AS exports
+      FROM otel_metrics WHERE split_part(metric_name, '/', 2) IN ('after', 'again')
+      GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['b', 'after', '1', '1']
+        - ['b', 'again', '200', '20']
+        - ['c', 'after', '1', '1']
+        - ['c', 'again', '200', '20']
+    eventually: 60s
+  - <<: *logs_by_load

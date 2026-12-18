@@ -21,6 +21,7 @@ use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr::PhysicalExprRef;
+use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::split_conjunction;
@@ -56,8 +57,11 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
 use vortex::file::OpenOptionsSessionExt;
+use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
+use vortex::io::VortexReadAt;
 use vortex::layout::LayoutReader;
+use vortex::layout::layouts::FilterArrayPin;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::mask::Mask;
@@ -68,6 +72,7 @@ use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
 
 use crate::VortexAccessPlan;
+use crate::VortexConjunctEvaluator;
 use crate::VortexRuntimeAccessPlanProvider;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::ProcessedProjection;
@@ -78,8 +83,12 @@ use crate::metrics::PATH_LABEL;
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::can_cache_footer_after_open;
+use crate::persistent::conjunct_evaluator::FileConjunctEvaluator;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
+use crate::persistent::format::file_with_footer_bounds_for_pruning;
 use crate::persistent::key_blocks;
+use crate::persistent::proven_true::FileFacts;
+use crate::persistent::proven_true::ProvenTrue;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
 use crate::persistent::stream::PrunableStream;
@@ -135,6 +144,9 @@ pub(crate) struct VortexOpener {
     /// Column whose equality predicates a whole-file scan answers from the file's
     /// key blocks (see [`key_blocks`]).
     pub key_column: Option<Arc<str>>,
+    /// The filter conjuncts each file's footer statistics prove TRUE for every
+    /// row of the file, which that file's scan leaves out.
+    pub proven_true: ProvenTrue,
 }
 
 /// Most candidate ranges a point read serves; more fall back to a scan.
@@ -183,6 +195,7 @@ impl FileOpener for VortexOpener {
             self.runtime_access_plan_provider.as_ref().map(Arc::clone);
         let runtime_predicate = self.filter.as_ref().map(Arc::clone);
         let key_column = self.key_column.as_ref().map(Arc::clone);
+        let proven_true = self.proven_true.clone();
 
         // Replace column access for partition columns with literals
         let literal_value_cols: std::collections::HashMap<String, ScalarValue> = self
@@ -209,25 +222,30 @@ impl FileOpener for VortexOpener {
                 .transpose()?;
         }
 
+        // Only a scan with a runtime provider can be asked to evaluate a conjunct
+        // over the whole file; building the evaluator reads nothing.
+        let conjunct_evaluator: Option<Arc<dyn VortexConjunctEvaluator>> =
+            runtime_access_plan_provider.as_ref().map(|_| {
+                Arc::new(FileConjunctEvaluator {
+                    session: session.clone(),
+                    reader_factory: Arc::clone(&self.vortex_reader_factory),
+                    file: file.clone(),
+                    metrics_registry: Arc::clone(&metrics_registry),
+                    labels: labels.clone(),
+                    file_metadata_cache: file_metadata_cache.as_ref().map(Arc::clone),
+                    segment_cache: segment_cache.as_ref().map(Arc::clone),
+                    object_store_url: Arc::clone(&object_store_url),
+                    layout_readers: Arc::clone(&layout_reader),
+                    natural_split_ranges: Arc::clone(&natural_split_ranges),
+                    expr_adapter_factory: Arc::clone(&expr_adapter_factory),
+                    unified_file_schema: Arc::clone(&unified_file_schema),
+                    expr_convertor: Arc::clone(&expr_convertor),
+                    literal_value_cols: literal_value_cols.clone(),
+                    concurrency: whole_file_concurrency(&file, scan_concurrency),
+                }) as Arc<dyn VortexConjunctEvaluator>
+            });
+
         Ok(async move {
-            let runtime_access_plan = match runtime_access_plan_provider.as_ref() {
-                Some(provider) => {
-                    provider
-                        .runtime_access_plan_for_file(&file, runtime_predicate.as_ref())
-                        .await
-                }
-                None => None,
-            };
-
-            // A runtime index may prove that this file has no candidate rows. Return
-            // before opening the Vortex footer or constructing its layout reader.
-            if runtime_access_plan
-                .as_deref()
-                .is_some_and(VortexAccessPlan::is_empty)
-            {
-                return Ok(stream::empty().boxed());
-            }
-
             // A key lookup on a file whose key blocks are already cached is decided
             // here, before the file is opened. A file with no block that can hold the
             // key is skipped. Otherwise the file pruner is not built: its statistics
@@ -268,7 +286,7 @@ impl FileOpener for VortexOpener {
                     FilePruner::try_new(
                         Arc::clone(&predicate),
                         &unified_file_schema,
-                        &file,
+                        &file_with_footer_bounds_for_pruning(&file),
                         Count::default(),
                     )
                 });
@@ -281,61 +299,68 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
-            let mut open_opts = session
-                .open_options()
-                .with_file_size(file.object_meta.size)
-                .with_metrics_registry(Arc::clone(&metrics_registry))
-                .with_labels(labels);
+            let runtime_access_plan =
+                match (runtime_access_plan_provider.as_ref(), conjunct_evaluator.as_ref()) {
+                    (Some(provider), Some(evaluator)) => {
+                        provider
+                            .runtime_access_plan_for_file(
+                                &file,
+                                runtime_predicate.as_ref(),
+                                evaluator,
+                            )
+                            .await
+                    }
+                    _ => None,
+                };
 
-            if let Some(segment_cache) = segment_cache.as_ref() {
-                open_opts = open_opts.with_segment_cache(segment_cache.for_path(
-                    Arc::clone(&object_store_url),
-                    file.object_meta.location.clone(),
-                ));
-            }
-
-            let mut footer_cached = false;
-            if let Some(file_metadata_cache) = file_metadata_cache.as_ref()
-                && let Some(entry) = file_metadata_cache.get(file.path())
-                && entry.is_valid_for(&file.object_meta)
-                && let Some(vortex_metadata) = entry
-                    .file_metadata
-                    .as_any()
-                    .downcast_ref::<CachedVortexMetadata>()
+            // A runtime index may prove that this file has no candidate rows. Return
+            // before opening the Vortex footer or constructing its layout reader.
+            // Consulted only once the cheaper checks above kept the file: a
+            // provider may evaluate a conjunct over the whole file to answer.
+            if runtime_access_plan
+                .as_deref()
+                .is_some_and(VortexAccessPlan::is_empty)
             {
-                open_opts = open_opts.with_footer(vortex_metadata.footer().clone());
-                footer_cached = true;
+                return Ok(stream::empty().boxed());
             }
 
-            let vxf = open_opts
-                .open_read(reader)
-                .await
-                .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+            // Conjuncts the runtime plan decides are left out of this file's filter:
+            // every row its selection reads already satisfies them, so their columns
+            // are not read to evaluate them again.
+            let decided = runtime_access_plan
+                .as_deref()
+                .map(VortexAccessPlan::decided_conjuncts)
+                .unwrap_or_default();
+            let dropped_decided_conjuncts = !decided.is_empty()
+                && runtime_predicate
+                    .as_ref()
+                    .is_some_and(|predicate| holds_any_conjunct(predicate, decided));
+            let filter = match runtime_predicate.as_ref() {
+                Some(predicate) if dropped_decided_conjuncts => {
+                    without_conjuncts(predicate, decided)
+                        .map(|remaining| {
+                            if literal_value_cols.is_empty() {
+                                Ok(remaining)
+                            } else {
+                                replace_columns_with_literals(remaining, &literal_value_cols)
+                            }
+                        })
+                        .transpose()?
+                }
+                _ => filter,
+            };
 
-            // Keep the footer this open just read, under the listing's own
-            // metadata, so the next open of the same file (another split of
-            // this scan, or a later query) skips the footer read. A file whose
-            // listing carries the recorded size and epoch mtime (see
-            // `synthetic_object_meta`) is only ever rewritten under a new
-            // path, so the size-and-mtime validity check cannot serve a stale
-            // footer; a listing with real store mtimes invalidates on change.
-            // Vortex puts complete segments covered by the initial read into a
-            // supplied segment cache before returning from `open_read`, so a
-            // cached footer can reuse those bytes. Without a segment cache,
-            // preserve the uncached open when its initial read also supplies
-            // row data that a footer-only cache entry would leave out.
-            if !footer_cached
-                && let Some(file_metadata_cache) = file_metadata_cache.as_ref()
-                && (segment_cache.is_some()
-                    || can_cache_footer_after_open(vxf.footer(), file.object_meta.size))
-            {
-                cache_footer(
-                    file_metadata_cache,
-                    file.object_meta.clone(),
-                    Arc::new(CachedVortexMetadata::new(&vxf)),
-                    "open",
-                );
-            }
+            let vxf = open_vortex_file(
+                &session,
+                reader,
+                &file,
+                &metrics_registry,
+                labels,
+                segment_cache.as_ref(),
+                &object_store_url,
+                file_metadata_cache.as_ref(),
+            )
+            .await?;
 
             // This is the expected arrow types of the actual columns in the file, which might have different types
             // from the unified logical schema or miss
@@ -412,32 +437,8 @@ impl FileOpener for VortexOpener {
             let projector = leftover_projection.make_projector(&stream_schema)?;
 
             // We share our layout readers with others partitions in the scan, so we can only need to read each layout in each file once.
-            let layout_reader = match layout_reader.entry(file.object_meta.location.clone()) {
-                Entry::Occupied(mut occupied_entry) => {
-                    if let Some(reader) = occupied_entry.get().upgrade() {
-                        tracing::trace!("reusing layout reader for {}", occupied_entry.key());
-                        reader
-                    } else {
-                        tracing::trace!("creating layout reader for {}", occupied_entry.key());
-                        let reader = vxf.layout_reader().map_err(|e| {
-                            DataFusionError::Execution(format!(
-                                "Failed to create layout reader: {e}"
-                            ))
-                        })?;
-                        occupied_entry.insert(Arc::downgrade(&reader));
-                        reader
-                    }
-                }
-                Entry::Vacant(vacant_entry) => {
-                    tracing::trace!("creating layout reader for {}", vacant_entry.key());
-                    let reader = vxf.layout_reader().map_err(|e| {
-                        DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
-                    })?;
-                    vacant_entry.insert(Arc::downgrade(&reader));
-
-                    reader
-                }
-            };
+            let layout_reader =
+                shared_layout_reader(&layout_reader, &file.object_meta.location, &vxf)?;
 
             // Resolved before the filter below so that a split whose byte range covers no
             // whole row group still short-circuits to an empty stream, rather than
@@ -522,6 +523,7 @@ impl FileOpener for VortexOpener {
 
                     let PushdownConjuncts {
                         pushed,
+                        pushed_from_dynamic,
                         unpushed,
                         skipped_dynamic,
                     } = match split_vortex_pushdown_conjuncts(
@@ -541,6 +543,25 @@ impl FileOpener for VortexOpener {
                     if !skipped_dynamic.is_empty() {
                         tracing::debug!(filters = ?skipped_dynamic, "Skipping dynamic filter fragments that Vortex can't push down");
                     }
+
+                    // A conjunct the file's own statistics prove TRUE for every row
+                    // removes nothing from this file, so its scan leaves it out and
+                    // reads none of the columns only it references. When every
+                    // conjunct is left out, the file is read unfiltered.
+                    let pushed = match vxf.file_stats() {
+                        Some(stats) => proven_true.retain_unproven(
+                            &file.object_meta.location,
+                            pushed,
+                            &pushed_from_dynamic,
+                            &FileFacts {
+                                schema: &this_file_schema,
+                                stats,
+                                row_count: vxf.row_count(),
+                                session: &session,
+                            },
+                        ),
+                        None => pushed,
+                    };
 
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed) {
                         Ok(predicate) => predicate.map(Ok),
@@ -658,9 +679,10 @@ impl FileOpener for VortexOpener {
                 // it, so the limit counts the rows the scan returns. With a filter, the scan
                 // counts the rows its predicate keeps and stops starting splits once the limit
                 // is met, rather than decoding every split for the file stream to drop. Every
-                // static conjunct is in the predicate (one that is not fails the open above);
-                // a dynamic fragment left out only prunes, so the rows it would drop are rows
-                // the scan may return.
+                // static conjunct is in the predicate (one that is not fails the open above),
+                // except one the file's statistics or the runtime plan prove holds for every
+                // row the scan reads, which drops none of them; a dynamic fragment left out
+                // only prunes, so the rows it would drop are rows the scan may return.
                 if let Some(limit) = limit {
                     scan_builder = scan_builder.with_limit(limit);
                 }
@@ -781,6 +803,150 @@ fn key_equality(predicate: &PhysicalExprRef, column: &str, schema: &Schema) -> O
         })
 }
 
+/// How many natural splits an evaluation over all of `file` runs at once: the
+/// concurrency the scan gives one of its splits, times the number of splits a
+/// byte range of this size divides the file into, so the evaluation runs as wide
+/// as the scan of the whole file would have, and no wider than the scan's cap.
+fn whole_file_concurrency(file: &PartitionedFile, scan_concurrency: Option<usize>) -> usize {
+    let splits = file.range.as_ref().map_or(1, |range| {
+        let len = u64::try_from(range.end.saturating_sub(range.start))
+            .unwrap_or(1)
+            .max(1);
+        usize::try_from(file.object_meta.size.div_ceil(len)).unwrap_or(usize::MAX)
+    });
+    scan_concurrency
+        .unwrap_or(1)
+        .saturating_mul(splits)
+        .clamp(1, cpu_budget::cpu_budget().scan_split_concurrency().max(1))
+}
+
+/// Whether any top-level conjunct of `predicate` is one of `conjuncts`.
+fn holds_any_conjunct(predicate: &PhysicalExprRef, conjuncts: &[PhysicalExprRef]) -> bool {
+    split_conjunction(predicate)
+        .into_iter()
+        .any(|conjunct| conjuncts.iter().any(|other| other == conjunct))
+}
+
+/// `predicate` without the top-level conjuncts in `conjuncts`, or `None` when it
+/// has no other conjunct.
+fn without_conjuncts(
+    predicate: &PhysicalExprRef,
+    conjuncts: &[PhysicalExprRef],
+) -> Option<PhysicalExprRef> {
+    let remaining: Vec<PhysicalExprRef> = split_conjunction(predicate)
+        .into_iter()
+        .filter(|conjunct| !conjuncts.iter().any(|other| other == *conjunct))
+        .map(Arc::clone)
+        .collect();
+    (!remaining.is_empty()).then(|| conjunction(remaining))
+}
+
+/// Opens `file`, starting from its cached footer when the file metadata cache
+/// holds a valid one, and caches the footer this open read otherwise.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one of the scan's shared caches or the file's identity"
+)]
+pub(super) async fn open_vortex_file<R: VortexReadAt + Clone>(
+    session: &VortexSession,
+    reader: R,
+    file: &PartitionedFile,
+    metrics_registry: &Arc<dyn MetricsRegistry>,
+    labels: Vec<Label>,
+    segment_cache: Option<&Arc<SharedSegmentCache>>,
+    object_store_url: &Arc<str>,
+    file_metadata_cache: Option<&Arc<FileMetadataCache>>,
+) -> DFResult<VortexFile> {
+    let mut open_opts = session
+        .open_options()
+        .with_file_size(file.object_meta.size)
+        .with_metrics_registry(Arc::clone(metrics_registry))
+        .with_labels(labels);
+
+    if let Some(segment_cache) = segment_cache {
+        open_opts = open_opts.with_segment_cache(segment_cache.for_path(
+            Arc::clone(object_store_url),
+            file.object_meta.location.clone(),
+        ));
+    }
+
+    let mut footer_cached = false;
+    if let Some(file_metadata_cache) = file_metadata_cache
+        && let Some(entry) = file_metadata_cache.get(file.path())
+        && entry.is_valid_for(&file.object_meta)
+        && let Some(vortex_metadata) = entry
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedVortexMetadata>()
+    {
+        open_opts = open_opts.with_footer(vortex_metadata.footer().clone());
+        footer_cached = true;
+    }
+
+    let vxf = open_opts
+        .open_read(reader)
+        .await
+        .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+
+    // Keep the footer this open just read, under the listing's own
+    // metadata, so the next open of the same file (another split of
+    // this scan, or a later query) skips the footer read. A file whose
+    // listing carries the recorded size and epoch mtime (see
+    // `synthetic_object_meta`) is only ever rewritten under a new
+    // path, so the size-and-mtime validity check cannot serve a stale
+    // footer; a listing with real store mtimes invalidates on change.
+    // Vortex puts complete segments covered by the initial read into a
+    // supplied segment cache before returning from `open_read`, so a
+    // cached footer can reuse those bytes. Without a segment cache,
+    // preserve the uncached open when its initial read also supplies
+    // row data that a footer-only cache entry would leave out.
+    if !footer_cached
+        && let Some(file_metadata_cache) = file_metadata_cache
+        && (segment_cache.is_some()
+            || can_cache_footer_after_open(vxf.footer(), file.object_meta.size))
+    {
+        cache_footer(
+            file_metadata_cache,
+            file.object_meta.clone(),
+            Arc::new(CachedVortexMetadata::new(&vxf)),
+            "open",
+        );
+    }
+    Ok(vxf)
+}
+
+/// The layout reader of `vxf`, shared through `layout_readers` with every other
+/// open of the same file while one is alive.
+pub(super) fn shared_layout_reader(
+    layout_readers: &DashMap<Path, Weak<dyn LayoutReader>>,
+    path: &Path,
+    vxf: &VortexFile,
+) -> DFResult<Arc<dyn LayoutReader>> {
+    match layout_readers.entry(path.clone()) {
+        Entry::Occupied(mut occupied_entry) => {
+            if let Some(reader) = occupied_entry.get().upgrade() {
+                tracing::trace!("reusing layout reader for {}", occupied_entry.key());
+                Ok(reader)
+            } else {
+                tracing::trace!("creating layout reader for {}", occupied_entry.key());
+                let reader = vxf.layout_reader().map_err(|e| {
+                    DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
+                })?;
+                occupied_entry.insert(Arc::downgrade(&reader));
+                Ok(reader)
+            }
+        }
+        Entry::Vacant(vacant_entry) => {
+            tracing::trace!("creating layout reader for {}", vacant_entry.key());
+            let reader = vxf.layout_reader().map_err(|e| {
+                DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
+            })?;
+            vacant_entry.insert(Arc::downgrade(&reader));
+            Ok(reader)
+        }
+    }
+}
+
 /// Reads the rows of `ranges` that satisfy `filter` straight from `reader`, one
 /// range at a time and in row order.
 ///
@@ -842,7 +1008,7 @@ fn is_identity_projection(projection: &Expression, dtype: &DType) -> bool {
 }
 
 /// The conjuncts of a bound filter, in order: the operands of a tree of `AND`s.
-fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
+pub(crate) fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
     let mut conjuncts = Vec::new();
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
@@ -870,10 +1036,13 @@ async fn read_range(
     let rows = usize::try_from(range.end - range.start)
         .map_err(|_| vortex_err!("Vortex point read range exceeds usize"))?;
     // Each evaluation returns its input mask narrowed to the rows that pass.
+    // Hold filter arrays across sequential conjuncts and into projection evaluation
+    // so filtered-and-projected columns are fetched and decoded once per range.
+    let filter_pin = FilterArrayPin::new();
     let mut mask = Mask::new_true(rows);
     for conjunct in conjuncts.iter() {
-        mask = reader
-            .filter_evaluation(&range, conjunct, MaskFuture::ready(mask))?
+        mask = filter_pin
+            .record(reader.filter_evaluation(&range, conjunct, MaskFuture::ready(mask))?)
             .await?;
         if mask.all_false() {
             return Ok(None);
@@ -882,6 +1051,7 @@ async fn read_range(
     let array = reader
         .projection_evaluation(&range, &projection, MaskFuture::ready(mask))?
         .await?;
+    drop(filter_pin);
     let mut ctx = session.create_execution_ctx();
     let arrow_session = ctx.session().clone();
     let arrow = arrow_session
@@ -895,6 +1065,8 @@ async fn read_range(
 
 struct PushdownConjuncts {
     pushed: Vec<PhysicalExprRef>,
+    /// Whether each entry of `pushed` came from a dynamic filter.
+    pushed_from_dynamic: Vec<bool>,
     unpushed: Vec<PhysicalExprRef>,
     skipped_dynamic: Vec<PhysicalExprRef>,
 }
@@ -906,6 +1078,7 @@ fn split_vortex_pushdown_conjuncts(
 ) -> DFResult<PushdownConjuncts> {
     let mut conjuncts = PushdownConjuncts {
         pushed: Vec::new(),
+        pushed_from_dynamic: Vec::new(),
         unpushed: Vec::new(),
         skipped_dynamic: Vec::new(),
     };
@@ -948,6 +1121,9 @@ fn collect_vortex_pushdown_conjunct(
     }
 
     if expr_convertor.can_be_pushed_down(&expr, schema) {
+        conjuncts
+            .pushed_from_dynamic
+            .push(from_dynamic_filter || contains_dynamic_filter(&expr));
         conjuncts.pushed.push(expr);
     } else if from_dynamic_filter || contains_dynamic_filter(&expr) {
         conjuncts.skipped_dynamic.push(expr);
@@ -958,7 +1134,7 @@ fn collect_vortex_pushdown_conjunct(
     Ok(())
 }
 
-fn natural_split_ranges_for_file(
+pub(super) fn natural_split_ranges_for_file(
     natural_split_ranges: &DashMap<Path, Arc<[Range<u64>]>>,
     path: &Path,
     layout_reader: &Arc<dyn LayoutReader>,
@@ -980,7 +1156,7 @@ fn natural_split_ranges_for_file(
 
 /// Whether `expr` holds a dynamic filter (for example a hash-join or `TopK` bound), whose
 /// value can change after planning.
-fn contains_dynamic_filter(expr: &PhysicalExprRef) -> bool {
+pub(super) fn contains_dynamic_filter(expr: &PhysicalExprRef) -> bool {
     DynamicFilterTracking::classify(expr).contains_dynamic_filter()
 }
 
@@ -1277,6 +1453,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
 
@@ -1534,15 +1711,34 @@ mod tests {
         predicate: &datafusion::logical_expr::Expr,
         key_column: Option<&str>,
     ) -> anyhow::Result<Vec<(Option<i64>, String)>> {
+        Ok(
+            read_keyed_counting(object_store, schema, file, predicate, key_column)
+                .await?
+                .0,
+        )
+    }
+
+    /// As [`read_keyed`], also returning how many conjuncts the file's
+    /// statistics proved TRUE for every row, which its scan left out.
+    async fn read_keyed_counting(
+        object_store: &Arc<dyn ObjectStore>,
+        schema: &SchemaRef,
+        file: &PartitionedFile,
+        predicate: &datafusion::logical_expr::Expr,
+        key_column: Option<&str>,
+    ) -> anyhow::Result<(Vec<(Option<i64>, String)>, u64)> {
         use datafusion::arrow::array::Array;
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
+        use vortex::metrics::MetricValue;
 
         let table_schema = TableSchema::from(Arc::clone(schema));
         let filter = logical2physical(predicate, table_schema.table_schema());
         let mut opener = make_opener(Arc::clone(object_store), table_schema, Some(filter));
         opener.projection = ProjectionExprs::from_indices(&[0, 1], schema);
         opener.key_column = key_column.map(Arc::from);
+        let registry = DefaultMetricsRegistry::default();
+        opener.proven_true = ProvenTrue::new(Default::default(), &registry, 0);
         let batches = opener
             .open(file.clone())?
             .await?
@@ -1572,7 +1768,16 @@ mod tests {
             }
         }
         rows.sort();
-        Ok(rows)
+        let proven = registry
+            .snapshot()
+            .iter()
+            .filter(|metric| metric.name() == crate::CONJUNCTS_PROVEN_TRUE_METRIC)
+            .map(|metric| match metric.value() {
+                MetricValue::Counter(counter) => counter.value(),
+                _ => 0,
+            })
+            .sum();
+        Ok((rows, proven))
     }
 
     /// Reads `file` with `predicate`, projecting only `p`, and returns its values.
@@ -1695,6 +1900,84 @@ mod tests {
         assert_eq!(looked_up.len(), 3, "{looked_up:?}");
         assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
 
+        Ok(())
+    }
+
+    /// A conjunct the file's statistics prove TRUE for every row is left out
+    /// beside a key lookup: the point read still runs on what remains, and a
+    /// file read with no filter left keeps the scan. The rows match a scan of
+    /// the same file without the key column, and the counts show the
+    /// conjuncts left out and the path taken.
+    #[tokio::test]
+    async fn key_lookups_with_conjuncts_proven_true() -> anyhow::Result<()> {
+        const BLOCK: i64 = 8_192;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "key_lookups_with_conjuncts_proven_true.vortex";
+        let keys = (0..3 * BLOCK).map(Some).collect();
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+
+        // (predicate, rows, conjuncts left out, point reads, scans)
+        let cases = [
+            // Every `p` is `row-N`, so `p >= 'row-'` holds for every row.
+            (
+                col("a").eq(lit(5_i64)).and(col("p").gt_eq(lit("row-"))),
+                vec![(Some(5), "row-5".to_string())],
+                1,
+                1,
+                0,
+            ),
+            (
+                col("a").gt_eq(lit(0_i64)).and(col("a").eq(lit(BLOCK + 3))),
+                vec![(Some(BLOCK + 3), format!("row-{}", BLOCK + 3))],
+                1,
+                1,
+                0,
+            ),
+            // `p > 'row-1'` fails on `row-0` and `row-1`, so nothing is left out.
+            (
+                col("a").eq(lit(1_i64)).and(col("p").gt(lit("row-1"))),
+                vec![],
+                0,
+                1,
+                0,
+            ),
+        ];
+        for (predicate, expected, proven, point_reads, scans) in cases {
+            let scanned = read_keyed(&object_store, &schema, &file, &predicate, None).await?;
+            take_scans_built();
+            take_point_reads();
+            let (looked_up, left_out) =
+                read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+            assert_eq!(
+                looked_up, scanned,
+                "{predicate}: point read and scan disagree"
+            );
+            assert_eq!(looked_up, expected, "{predicate}");
+            assert_eq!(left_out, proven, "{predicate}: conjuncts left out");
+            assert_eq!(
+                (take_point_reads(), take_scans_built()),
+                (point_reads, scans),
+                "{predicate}: path taken"
+            );
+        }
+
+        // A file holding one key: `a = 7` is proven, nothing is left to filter,
+        // and the file is scanned whole rather than point-read.
+        let path = "key_lookup_proven_for_the_whole_file.vortex";
+        let (schema, size) =
+            write_keyed(Arc::clone(&object_store), path, vec![Some(7); 2 * 8_192]).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+        let predicate = col("a").eq(lit(7_i64));
+        take_scans_built();
+        take_point_reads();
+        let (rows, left_out) =
+            read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+        assert_eq!(rows.len(), 2 * 8_192);
+        assert!(rows.iter().all(|(key, _)| *key == Some(7)), "{rows:?}");
+        assert_eq!(left_out, 1);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
         Ok(())
     }
 
@@ -1875,6 +2158,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let filter = col("a").lt(lit(100_i32));
@@ -1954,6 +2238,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let stream = opener.open(file)?.await?;
@@ -2104,6 +2389,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         // This should succeed and return the correctly projected and cast data
@@ -2164,6 +2450,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
 
@@ -2176,6 +2463,7 @@ mod tests {
             &self,
             _file: &PartitionedFile,
             _predicate: Option<&PhysicalExprRef>,
+            _evaluator: &Arc<dyn VortexConjunctEvaluator>,
         ) -> Option<Arc<VortexAccessPlan>> {
             Some(Arc::new(
                 VortexAccessPlan::default()
@@ -2394,6 +2682,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let file = PartitionedFile::new(file_path.to_string(), data_size);
@@ -2792,7 +3081,9 @@ mod tests {
     }
 
     /// The bytes a key-block point read of `key` asks for, from a file of 16,384 rows with
-    /// a ~3 KB string column written with `strategy`, and the payload it returns.
+    /// a ~600-byte string column written with `strategy`, and the payload it returns.
+    /// That is wide enough for a 512 KiB cap to split an 8,192-row range into several
+    /// blocks, which the caller checks through the bytes each read asks for.
     async fn point_read_bytes(
         strategy: Option<vortex::file::WriteStrategyBuilder>,
         key: i64,
@@ -2805,7 +3096,7 @@ mod tests {
 
             let mut p = format!("{{\"id\":{row},\"items\":[");
             let mut x = u64::try_from(row).expect("row fits in u64") ^ 0x9e37_79b9_7f4a_7c15;
-            while p.len() < 3000 {
+            while p.len() < 600 {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
@@ -3023,13 +3314,338 @@ mod tests {
         // The writer's default strategy with the cap: the session's compressor, restricted to
         // the encodings its editions permit, as the writer builds it.
         let capped = vortex::file::WriteStrategyBuilder::from_session(&SESSION)
-            .with_data_block_max_bytes(Some(4 << 20));
+            .with_data_block_max_bytes(Some(512 << 10));
         let (capped_bytes, _) = point_read_bytes(Some(capped), key).await?;
         eprintln!("point read bytes: uncapped {default_bytes}, capped {capped_bytes}");
         assert!(
             capped_bytes * 4 < default_bytes,
             "a capped point read asked for {capped_bytes} bytes, an uncapped one {default_bytes}"
         );
+        Ok(())
+    }
+
+    /// A runtime provider that decides `conjunct` for every file it is asked
+    /// about: with the evaluator's whole-file answer, or with `fixed` rows.
+    #[derive(Debug)]
+    struct DecidingProvider {
+        conjunct: PhysicalExprRef,
+        fixed: Option<roaring::RoaringTreemap>,
+        decide: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl VortexRuntimeAccessPlanProvider for DecidingProvider {
+        async fn runtime_access_plan_for_file(
+            &self,
+            _file: &PartitionedFile,
+            _predicate: Option<&PhysicalExprRef>,
+            evaluator: &Arc<dyn VortexConjunctEvaluator>,
+        ) -> Option<Arc<VortexAccessPlan>> {
+            let rows = match &self.fixed {
+                Some(rows) => rows.clone(),
+                None => evaluator
+                    .true_positions(&self.conjunct)
+                    .await
+                    .expect("the conjunct evaluates")
+                    .expect("the conjunct has a Vortex form"),
+            };
+            let plan = VortexAccessPlan::default()
+                .with_selection(vortex::scan::selection::Selection::IncludeRoaring(rows));
+            Some(Arc::new(if self.decide {
+                plan.with_decided_conjuncts(vec![Arc::clone(&self.conjunct)])
+            } else {
+                plan
+            }))
+        }
+    }
+
+    /// Column `a` of every row each byte split of `file` returns, split by split.
+    async fn a_per_split(
+        object_store: &Arc<dyn ObjectStore>,
+        table_schema: &TableSchema,
+        byte_splits: &[PartitionedFile],
+        predicate: &PhysicalExprRef,
+        provider: Option<Arc<dyn VortexRuntimeAccessPlanProvider>>,
+    ) -> anyhow::Result<Vec<Vec<i32>>> {
+        let mut opener = make_opener(
+            Arc::clone(object_store),
+            table_schema.clone(),
+            Some(Arc::clone(predicate)),
+        );
+        opener.runtime_access_plan_provider = provider;
+        let mut per_split = Vec::with_capacity(byte_splits.len());
+        for split in byte_splits {
+            let mut values: Vec<i32> = opener
+                .open(split.clone())
+                .expect("opener should open the split")
+                .await
+                .expect("opening should produce a stream")
+                .try_collect::<Vec<_>>()
+                .await?
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            values.sort_unstable();
+            per_split.push(values);
+        }
+        Ok(per_split)
+    }
+
+    fn byte_splits(file_path: &str, data_size: u64, splits: u64) -> Vec<PartitionedFile> {
+        (0..splits)
+            .map(|i| {
+                PartitionedFile::new_with_range(
+                    file_path.to_string(),
+                    data_size,
+                    i64::try_from(data_size * i / splits).expect("split start fits i64"),
+                    i64::try_from(data_size * (i + 1) / splits).expect("split end fits i64"),
+                )
+            })
+            .collect()
+    }
+
+    /// A decided conjunct's whole-file positions count from the file's first row,
+    /// so every byte split reads exactly the rows of its own range that the
+    /// filter would have kept.
+    #[tokio::test]
+    async fn every_byte_split_reads_its_rows_of_a_whole_file_selection() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "decided.vortex";
+        let data_size = write_chunked_ascending(object_store.clone(), file_path, 16, 4_096).await?;
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ])));
+        let splits = byte_splits(file_path, data_size, 4);
+        // Row 7 of every 4,096-row chunk, plus the rows `a >= 60000` keeps.
+        let like = logical2physical(&col("p").like(lit("%-7-%")), table_schema.table_schema());
+        let predicate = logical2physical(
+            &col("p").like(lit("%-7-%")).and(col("a").gt_eq(lit(30_000))),
+            table_schema.table_schema(),
+        );
+
+        let scanned = a_per_split(&object_store, &table_schema, &splits, &predicate, None).await?;
+        let expected: Vec<i32> = (0..16)
+            .map(|chunk| chunk * 4_096 + 7)
+            .filter(|a| *a >= 30_000)
+            .collect();
+        assert_eq!(
+            scanned.concat(),
+            expected,
+            "precondition: the scan's own answer"
+        );
+        assert!(
+            scanned.iter().filter(|rows| !rows.is_empty()).count() > 1,
+            "precondition: the matches span several splits: {scanned:?}"
+        );
+
+        let provider = Arc::new(DecidingProvider {
+            conjunct: Arc::clone(&like),
+            fixed: None,
+            decide: true,
+        });
+        let cached = a_per_split(
+            &object_store,
+            &table_schema,
+            &splits,
+            &predicate,
+            Some(provider),
+        )
+        .await?;
+        assert_eq!(
+            cached, scanned,
+            "each split returns the rows it returned before"
+        );
+        Ok(())
+    }
+
+    /// The scan leaves a decided conjunct out of the file's filter: given rows
+    /// that do not satisfy it, it returns them, which only a scan that never
+    /// evaluated the conjunct can do. Undecided, the same selection is filtered.
+    #[tokio::test]
+    async fn a_decided_conjunct_is_not_evaluated_again() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "dropped.vortex";
+        let data_size = write_chunked_ascending(object_store.clone(), file_path, 4, 4_096).await?;
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ])));
+        let whole = [PartitionedFile::new(file_path.to_string(), data_size)];
+        let like = logical2physical(&col("p").like(lit("%-7-%")), table_schema.table_schema());
+        let predicate = logical2physical(
+            &col("p").like(lit("%-7-%")).and(col("a").lt(lit(10_000))),
+            table_schema.table_schema(),
+        );
+        let rows: roaring::RoaringTreemap = [0_u64, 1, 2, 12_000].into_iter().collect();
+        for (decide, expected) in [(true, vec![0, 1, 2]), (false, vec![])] {
+            let provider = Arc::new(DecidingProvider {
+                conjunct: Arc::clone(&like),
+                fixed: Some(rows.clone()),
+                decide,
+            });
+            let read = a_per_split(
+                &object_store,
+                &table_schema,
+                &whole,
+                &predicate,
+                Some(provider),
+            )
+            .await?;
+            assert_eq!(read.concat(), expected, "decided: {decide}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filtered_projected_scan_and_point_read_access_each_segment_once() -> anyhow::Result<()>
+    {
+        use datafusion::arrow::datatypes::Int64Type;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "filtered_projected_once.vortex";
+        let ids: Vec<i64> = (1..=12_000).collect();
+        let vs: Vec<i64> = (1..=12_000).map(|i| i % 97).collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(datafusion::arrow::array::Int64Array::from(ids)),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vs)),
+            ],
+        )?;
+        let file_schema = batch.schema();
+        let size = write_arrow_to_vortex(Arc::clone(&object_store), path, batch).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+        let table_schema = TableSchema::from(Arc::clone(&file_schema));
+        let file_metadata_cache = datafusion::prelude::SessionContext::new()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+
+        let collect_pairs = |batches: &[RecordBatch]| -> Vec<(i64, i64)> {
+            let mut pairs = Vec::new();
+            for batch in batches {
+                let ids = batch.column(0).as_primitive::<Int64Type>();
+                let vs = batch.column(1).as_primitive::<Int64Type>();
+                for row in 0..batch.num_rows() {
+                    pairs.push((ids.value(row), vs.value(row)));
+                }
+            }
+            pairs.sort_unstable();
+            pairs
+        };
+        let expected_v13: Vec<(i64, i64)> = (1..=12_000_i64)
+            .filter(|i| i % 97 == 13)
+            .map(|i| (i, 13))
+            .collect();
+        assert_eq!(expected_v13.len(), 124);
+
+        let shared_cache = SharedSegmentCache::new(64 << 20, false, "test_filtered_projected");
+
+        // Filtered + projected scans (`WHERE v = 13` and non-mergeable multi-conjunct
+        // `WHERE v = 13 AND v <> 14`, which `find_between` leaves as two conjuncts):
+        // warm the footer and segment caches on the first scan, then verify subsequent scans with
+        // the cached footer access 3 segments (`v` zones, `v` data, `id` data) with 3 hits, not 4+.
+        let run_scan = |filter: PhysicalExprRef| {
+            let object_store = Arc::clone(&object_store);
+            let table_schema = table_schema.clone();
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let shared_cache = Arc::clone(&shared_cache);
+            let file = file.clone();
+            async move {
+                let mut opener = make_opener(object_store, table_schema.clone(), Some(filter));
+                opener.projection =
+                    ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
+                opener.file_metadata_cache = Some(file_metadata_cache);
+                opener.segment_cache = Some(shared_cache);
+
+                let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+                anyhow::Ok(batches)
+            }
+        };
+        let single_scan_filter = logical2physical(&col("v").eq(lit(13_i64)), &file_schema);
+        let multi_scan_filter = logical2physical(
+            &col("v").eq(lit(13_i64)).and(col("v").not_eq(lit(14_i64))),
+            &file_schema,
+        );
+        // Warm footer and segment caches.
+        assert_eq!(
+            collect_pairs(&run_scan(Arc::clone(&single_scan_filter)).await?),
+            expected_v13
+        );
+        for (label, filter) in [
+            ("single-conjunct scan", single_scan_filter),
+            ("multi-conjunct scan", multi_scan_filter),
+        ] {
+            let accesses_before = shared_cache.accesses();
+            let hits_before = shared_cache.hits();
+            let batches = run_scan(filter).await?;
+            assert_eq!(collect_pairs(&batches), expected_v13, "{label}");
+            assert_eq!(
+                shared_cache.accesses() - accesses_before,
+                3,
+                "{label} must access zones, filter column, and output column once each"
+            );
+            assert_eq!(shared_cache.hits() - hits_before, 3, "{label}");
+        }
+
+        // Filtered + projected point reads (`WHERE id = 42` and multi-conjunct
+        // `WHERE id = 42 AND v = 42` with key_column = `id`): warm key blocks, footer, and segment
+        // caches once, then verify each point read accesses `id` and `v` once each (2, not 3+).
+        let point_cache = SharedSegmentCache::new(64 << 20, false, "test_point_read");
+        let run_point_read = |filter: PhysicalExprRef| {
+            let object_store = Arc::clone(&object_store);
+            let table_schema = table_schema.clone();
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let point_cache = Arc::clone(&point_cache);
+            let file = file.clone();
+            async move {
+                take_point_reads();
+                let mut opener = make_opener(object_store, table_schema.clone(), Some(filter));
+                opener.projection =
+                    ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
+                opener.file_metadata_cache = Some(file_metadata_cache);
+                opener.segment_cache = Some(point_cache);
+                opener.key_column = Some(Arc::from("id"));
+                let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+                assert_eq!(take_point_reads(), 1);
+                anyhow::Ok(batches)
+            }
+        };
+        let single_point_filter = logical2physical(&col("id").eq(lit(42_i64)), &file_schema);
+        let multi_point_filter = logical2physical(
+            &col("id").eq(lit(42_i64)).and(col("v").eq(lit(42_i64))),
+            &file_schema,
+        );
+        // First call populates key-block cache and segment cache.
+        assert_eq!(
+            collect_pairs(&run_point_read(Arc::clone(&single_point_filter)).await?),
+            vec![(42, 42)]
+        );
+        for (label, filter) in [
+            ("single-conjunct point read", single_point_filter),
+            ("multi-conjunct point read", multi_point_filter),
+        ] {
+            let accesses_before = point_cache.accesses();
+            let hits_before = point_cache.hits();
+            let batches = run_point_read(filter).await?;
+            assert_eq!(collect_pairs(&batches), vec![(42, 42)], "{label}");
+            assert_eq!(
+                point_cache.accesses() - accesses_before,
+                2,
+                "{label} must access `id` and `v` once each"
+            );
+            assert_eq!(point_cache.hits() - hits_before, 2, "{label}");
+        }
         Ok(())
     }
 }

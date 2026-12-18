@@ -20,8 +20,16 @@ limitations under the License.
 //! The identity is stable across restarts, so it tells instances apart but not
 //! two runs of one instance. [`process_id`] tells runs apart: a feature that
 //! records which process holds shared state pairs the identity with it.
+//!
+//! On Kubernetes a restarted pod keeps its identity but its new process has a
+//! new [`process_id`], so a lease its killed predecessor held is another
+//! process's: it goes unrenewed until it lapses, unless the predecessor
+//! released it on a graceful shutdown. Setting [`SPICE_INSTANCE_ID`] (for
+//! example to the pod name) gives each pod a stable, unique identity, but does
+//! not close that gap.
 
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// The environment variable that sets the instance identity.
 pub const SPICE_INSTANCE_ID: &str = "SPICE_INSTANCE_ID";
@@ -42,6 +50,62 @@ static INSTANCE_ID: LazyLock<String> = LazyLock::new(|| {
 #[must_use]
 pub fn instance_id() -> &'static str {
     &INSTANCE_ID
+}
+
+static ENDPOINT: OnceLock<String> = OnceLock::new();
+
+/// Records where other instances reach this one: its internal cluster
+/// address, as a URL (`https://10.0.0.5:50052`). Set once, at startup, before any shared
+/// state is opened, so every writer lease this instance takes names it;
+/// returns `false` when it was already set.
+pub fn set_instance_endpoint(endpoint: String) -> bool {
+    ENDPOINT.set(endpoint).is_ok()
+}
+
+/// Where other instances reach this one, when it was set
+/// ([`set_instance_endpoint`]).
+#[must_use]
+pub fn instance_endpoint() -> Option<&'static str> {
+    ENDPOINT.get().map(String::as_str)
+}
+
+/// Where each other instance sharing state with this one is reached, by
+/// instance ID, as the writer leases they hold name it.
+static ENDPOINTS: LazyLock<parking_lot::RwLock<HashMap<String, Arc<str>>>> =
+    LazyLock::new(Default::default);
+
+/// Record that instance `id` is reached at `endpoint`, as a lease it holds
+/// names it, replacing what was recorded for it: a restarted instance may be
+/// reached elsewhere.
+pub fn record_instance_endpoint(id: &str, endpoint: &str) {
+    if ENDPOINTS
+        .read()
+        .get(id)
+        .is_some_and(|known| &**known == endpoint)
+    {
+        return;
+    }
+    ENDPOINTS
+        .write()
+        .insert(id.to_string(), Arc::from(endpoint));
+}
+
+/// Forget where instance `id` is reached, as a lease it holds names no
+/// endpoint for it.
+pub fn forget_instance_endpoint(id: &str) {
+    if ENDPOINTS.read().contains_key(id) {
+        ENDPOINTS.write().remove(id);
+    }
+}
+
+/// Where instance `id` is reached: this instance's own endpoint for its own
+/// ID, else the one a lease `id` holds last named.
+#[must_use]
+pub fn endpoint_of(id: &str) -> Option<Arc<str>> {
+    if id == instance_id() {
+        return instance_endpoint().map(Arc::from);
+    }
+    ENDPOINTS.read().get(id).cloned()
 }
 
 static PROCESS_ID: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::now_v7);

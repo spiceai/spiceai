@@ -1,6 +1,6 @@
 # Known failing (#15540).
 name: postgres-cdc-kill-during-compaction
-duration: 540s
+duration: 327s
 description: >
   spiced killed while Cayenne is compacting a CDC-fed table loses and
   duplicates nothing: after a restart the table equals the source, and
@@ -97,6 +97,17 @@ steps:
   - source-exec:
       src: UPDATE orders SET grp = grp + 1 WHERE o_id % 11 = 0
   - start: {}
+  # With object-native data the restarted process has the killed one's
+  # instance ID, so it takes the killed process's writer lease over at once and
+  # writes each dataset rather than serving it as a replica. An instance that
+  # does not write a dataset refuses its refresh, and only a replica reports
+  # `dataset_acceleration_replica_lag_ms`.
+  - refresh: snap_full
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 10s }
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: snap_full }, absent: true, timeout: 10s }
+    except: as-written
   - query: SELECT count(*), count(DISTINCT o_id), sum(v), sum(grp), count(note) FROM orders
     eventually: 120s
   - query: SELECT * FROM orders WHERE o_id % 997 = 0
@@ -168,7 +179,15 @@ steps:
                OR (min(batch) = 2 AND count(*) = 250000 AND min(id) = 100001 AND max(id) = 350000) AS whole_batch
       FROM snap_full
     expect: { rows: [['1', '0', '1', 'true']] }
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: snap_full }, absent: true, timeout: 10s }
+    except: as-written
+  - mark-metrics: before-refresh
+    except: as-written
   - refresh: snap_full
+  - wait-metric: { name: dataset_acceleration_refresh_duration_ms_count, labels: { dataset: snap_full }, increased-by: 1, since: before-refresh, timeout: 60s }
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_refresh_errors, labels: { dataset: snap_full }, increased-at-most: 0, since: before-refresh }
+    except: as-written
   - query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, min(payload) AS payload FROM snap_full GROUP BY batch
     oracle-sql: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, min(payload) AS payload FROM snap GROUP BY batch
   - query: SELECT id, batch, payload FROM snap_full WHERE id % 997 = 0

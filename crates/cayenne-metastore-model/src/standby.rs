@@ -24,10 +24,20 @@
 //! generations instead, as a takeover at the head's next generation whatever
 //! the lease holds, and the head's generation then drifts from the lease's.
 //!
-//! Every instance serves reads: a writer from its local table, which includes
-//! the changes it applied but has not committed, and any other instance from
-//! the committed head. A writer discards that uncommitted buffer the moment it
-//! is demoted, so a former writer serves only committed rows.
+//! Every instance serves reads, and only committed rows: a writer from its
+//! local table up to its last commit, and any other instance from the
+//! committed head. A writer still holds the changes it applied but has not
+//! committed, and discards them the moment it is demoted. The `serves-buffer`
+//! control serves that buffer from the writer's table too, the visibility
+//! #16238 removed; `keeps-buffer` also keeps it after demotion.
+//!
+//! In the `restart` runs an instance that restarts takes over, at once, a live
+//! lease that names its own identity, the first time it sees it, rather than
+//! wait for the lease to lapse (#17298). Each instance has its own identity, so
+//! only a restarted holder does; in the `dup` runs every instance shares one,
+//! as two live processes misconfigured with one instance ID would, so a
+//! restarted instance takes a live holder's lease over too. The
+//! `dup-no-generation` control fences by the lease object only.
 //!
 //! The `partition` modes cut one instance off from the location but not from
 //! the source: it cannot renew or commit, and it keeps the source's single
@@ -81,6 +91,10 @@ enum Status {
     Crashed,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent finite-state facts about one instance"
+)]
 struct Instance {
     status: Status,
     /// Lease epoch this instance believes it holds; 0 means none.
@@ -103,6 +117,9 @@ struct Instance {
     partitioned: bool,
     /// Generation at partition time, only if it held the source consumer.
     partitioned_consumer_generation: Option<usize>,
+    /// Restarted and not yet taken a lease: its first sight of a lease under
+    /// its own identity, in the `restart` runs.
+    restarted: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Lease {
@@ -170,6 +187,10 @@ pub(crate) struct State {
     duplicate_read: bool,
     /// An instance without a writer generation read rows not in the head.
     uncommitted_read: bool,
+    /// A read showed rows beyond the committed head.
+    served_uncommitted: bool,
+    /// A writer served committed rows from its local table.
+    writer_served: bool,
     /// A writer read its own uncommitted change.
     writer_read: bool,
     /// An instance that discarded its buffer at demotion served a read.
@@ -183,6 +204,8 @@ pub(crate) struct State {
     self_fenced: bool,
     /// A new writer committed while the old one was partitioned.
     partition_commit: bool,
+    /// A restarted instance took a live lease under its identity over.
+    restart_takeover: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -226,7 +249,16 @@ impl Protocol {
     /// Lease exclusivity, churn and availability depend on lease timing; the
     /// early-acquisition safety run checks that safety does not.
     fn timed(&self) -> bool {
-        !self.has("early-safety")
+        !self.has("early-safety") && !self.has("dup")
+    }
+    /// Whether instance `i` takes the live lease over at its first sight of
+    /// it after a restart: the lease names `i`'s identity (every instance's,
+    /// in the `dup` runs) and was not handed to another instance.
+    fn restart_takeover(&self, s: &State, i: usize) -> bool {
+        self.has("restart")
+            && s.instances[i].restarted
+            && (s.lease.holder == i || self.has("dup"))
+            && s.lease.handoff.is_none_or(|to| to == i)
     }
     fn ingester(s: &State, i: usize) -> bool {
         let n = &s.instances[i];
@@ -249,16 +281,20 @@ impl Protocol {
             && n.epoch > 0
             && n.left == 0
     }
-    /// What instance `i` serves: a writer its local table (its committed
-    /// rows and its uncommitted buffer); any other instance the committed head,
-    /// plus whatever buffer it kept.
-    fn view(s: &State, i: usize) -> Vec<usize> {
+    /// What instance `i` serves: a writer its local table up to its last
+    /// commit; any other instance the committed head. `serves-buffer` adds a
+    /// writer's uncommitted buffer, and `keeps-buffer` the buffer a demoted
+    /// writer kept.
+    fn view(&self, s: &State, i: usize) -> Vec<usize> {
         let n = &s.instances[i];
+        let demoted = n.generation == 0 || n.base.is_none();
         let mut v = match n.base {
             Some(b) if n.generation != 0 => s.rows.get(..b.pos).unwrap_or(&s.rows).to_vec(),
             _ => s.rows.clone(),
         };
-        v.extend(&n.buffer);
+        if self.has("serves-buffer") || self.has("keeps-buffer") && demoted {
+            v.extend(&n.buffer);
+        }
         v
     }
     /// An action no tick may overtake: a due renewal, an acquisition of an
@@ -318,14 +354,16 @@ impl Protocol {
                 if s.instances[i].status != Status::Running || from_head && n.partitioned {
                     return None;
                 }
-                let v = Self::view(s, i);
+                let v = self.view(s, i);
                 if !Self::ingester(s, i) && Self::ingesting(s) {
                     next.standby_read = true;
                 }
                 next.bad_read |= s.rows != (1..=s.head.pos).collect::<Vec<_>>();
                 next.duplicate_read |= v != (1..=v.len()).collect::<Vec<_>>();
                 next.uncommitted_read |= from_head && v.len() > s.head.pos;
-                next.writer_read |= !from_head && !n.buffer.is_empty();
+                next.served_uncommitted |= v.len() > s.head.pos;
+                next.writer_served |= !from_head && !v.is_empty();
+                next.writer_read |= !from_head && v.len() > s.head.pos;
                 next.demoted_read |= from_head && n.discarded;
                 if from_head {
                     next.unreadable_file |= s.local_files.iter().any(|&(_, o)| o != i);
@@ -382,7 +420,16 @@ impl Model for Protocol {
             generation: 1,
             pos: 0,
         };
-        let mut instances = vec![Instance::default(); self.instances];
+        // In the `dup` runs every other instance starts as a new process of
+        // the holder's identity, whose first sight of the live lease lets it
+        // take the lease over, as a duplicate started beside it does.
+        let mut instances = vec![
+            Instance {
+                restarted: self.has("restart-dup"),
+                ..Instance::default()
+            };
+            self.instances
+        ];
         instances[0] = Instance {
             epoch: 1,
             left: DURATION,
@@ -426,6 +473,8 @@ impl Model for Protocol {
             handed_write: false,
             duplicate_read: false,
             uncommitted_read: false,
+            served_uncommitted: false,
+            writer_served: false,
             writer_read: false,
             demoted_read: false,
             consumer: None,
@@ -433,6 +482,7 @@ impl Model for Protocol {
             partitions: 0,
             self_fenced: false,
             partition_commit: false,
+            restart_takeover: false,
         }]
     }
     fn actions(&self, s: &State, a: &mut Vec<Action>) {
@@ -509,10 +559,14 @@ impl Model for Protocol {
                     || n.partitioned
                     || n.epoch == s.lease.epoch
                     || s.lease.epoch >= EPOCHS
-                    || s.lease.left > 0 && !self.has("early") && !handed
+                    || s.lease.left > 0
+                        && !self.has("early")
+                        && !handed
+                        && !self.restart_takeover(s, i)
                 {
                     return None;
                 }
+                next.restart_takeover |= s.lease.left > 0 && self.restart_takeover(s, i);
                 // A lease handed over, or let go on purpose, is not churn.
                 next.churn |= s.lease.lost == 0 && !handed;
                 next.handed_over |= handed;
@@ -530,6 +584,7 @@ impl Model for Protocol {
                 m.epoch = s.lease.epoch + 1;
                 m.left = DURATION;
                 m.resumed = false;
+                m.restarted = false;
             }
             Action::Renew(i) => {
                 let n = &s.instances[i];
@@ -778,6 +833,7 @@ impl Model for Protocol {
                     return None;
                 }
                 next.instances[i].status = Status::Running;
+                next.instances[i].restarted = true;
             }
             Action::Pause(i) => {
                 // A paused process cannot release the consumer; the partition
@@ -980,12 +1036,12 @@ impl Model for Protocol {
                 Action::Pause(i) => Event::on(i, "PAUSE").tone(Tone::Bad),
                 Action::Resume(i) => Event::on(i, "resume"),
                 Action::Serve(i) if before.instances[i].generation != 0 => {
-                    Event::on(i, format!("serve local rows {:?}", Self::view(&before, i)))
+                    Event::on(i, format!("serve local rows {:?}", self.view(&before, i)))
                         .tone(Tone::Actor)
                 }
                 Action::Serve(i) => Event::on(
                     head,
-                    format!("instance {i} serves {:?}", Self::view(&before, i)),
+                    format!("instance {i} serves {:?}", self.view(&before, i)),
                 )
                 .to(i)
                 .tone(Tone::Actor),
@@ -1110,7 +1166,7 @@ impl Model for Protocol {
                 |_, s: &State| !s.duplicate_read,
             ),
             Property::always(
-                "only a writer reads its uncommitted rows",
+                "an instance reading the head reads no row beyond it",
                 |_, s: &State| !s.uncommitted_read,
             ),
             Property::always(
@@ -1133,14 +1189,27 @@ impl Model for Protocol {
                 "all source changes acknowledged across a takeover",
                 |_, s: &State| s.acknowledged == CHANGES && s.fenced >= 2,
             ),
-            Property::sometimes("writer reads its uncommitted change", |_, s: &State| {
-                s.writer_read
-            }),
             Property::sometimes(
                 "demoted writer discards its buffer and serves committed rows",
                 |_, s: &State| s.demoted_read,
             ),
         ];
+        p.push(Property::always(
+            "every instance reads only committed rows",
+            |_, s: &State| !s.served_uncommitted,
+        ));
+        p.push(Property::sometimes(
+            "writer serves committed rows from its table",
+            |_, s: &State| s.writer_served,
+        ));
+        // The control that serves a writer's buffer must reach the read it
+        // breaks.
+        if self.has("serves-buffer") {
+            p.push(Property::sometimes(
+                "writer reads its uncommitted change",
+                |_, s: &State| s.writer_read,
+            ));
+        }
         if self.has("handoff") {
             p.extend([
                 Property::always(
@@ -1163,6 +1232,12 @@ impl Model for Protocol {
                     },
                 ),
             ]);
+        }
+        if self.has("restart") {
+            p.push(Property::sometimes(
+                "a restarted instance takes its live lease over and commits",
+                |_, s: &State| s.restart_takeover && s.committers.iter().any(|&(g, _)| g >= 2),
+            ));
         }
         if self.has("retake") {
             p.push(Property::sometimes(

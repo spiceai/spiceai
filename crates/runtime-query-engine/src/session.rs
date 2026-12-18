@@ -54,14 +54,6 @@ impl QuerySession {
     pub fn new(ctx: Arc<SessionContext>) -> Self {
         Self { ctx }
     }
-
-    /// Create a new `QuerySession` with a default `SessionContext`.
-    #[must_use]
-    pub fn default_session() -> Self {
-        Self {
-            ctx: Arc::new(util::session_state::session_context()),
-        }
-    }
 }
 
 #[async_trait]
@@ -143,6 +135,12 @@ impl QueryEngine for QuerySession {
             .sql(&request.sql)
             .await
             .map_err(|source| Error::QueryExecution { source })?;
+        let df = match request.parameters {
+            Some(parameters) => df
+                .with_param_values(parameters)
+                .map_err(|source| Error::QueryExecution { source })?,
+            None => df,
+        };
         let df = match request.fetch {
             Some(rows) if crate::query_engine::fetch_applies_to(df.logical_plan()) => df
                 .limit(0, Some(rows))

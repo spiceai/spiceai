@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::{Runtime, dataaccelerator::AccelerationSource};
 
 pub mod builder;
-pub(crate) mod snapshot_source;
+pub mod snapshot_source;
 
 #[cfg(test)]
 mod moved_tests;

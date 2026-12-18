@@ -1,5 +1,5 @@
 name: view-after-widening
-duration: 10s
+duration: 13s
 description: >
   Two instances share one object-native state location and one Postgres
   source under CDC. The source widens a column of a dataset a view selects

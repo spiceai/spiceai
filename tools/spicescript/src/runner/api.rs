@@ -25,7 +25,9 @@ use serde_json::Value;
 
 use crate::script::{HttpStep, Tier, Timing};
 
-use super::{Instance, Sources, max_wait, metric_value, namespace, one_line, settled};
+use super::{
+    Instance, Sources, container_host, max_wait, metric_value, namespace, one_line, settled,
+};
 
 /// Triggers a refresh and waits for it to finish. The endpoint only starts a
 /// refresh, so the outcome is read from the dataset's status: a new
@@ -180,6 +182,10 @@ pub(super) async fn spice_cli(
         .map(|a| instance.sql(a))
         .collect::<Result<Vec<_>>>()?;
     let input = input.map(|i| instance.sql(i)).transpose()?;
+    // `--set`/`--file`/`--stdin` are the command's inputs; compute this before
+    // `input` is moved into the process.
+    let assigned =
+        container_host::assigned_host_list(&args, input.as_deref(), &instance.spiced.dir);
     // Before the first start the directory holds no spicepod yet; a command
     // that edits one needs the instance's to be there.
     let spicepod_path = instance.spiced.dir.join("spicepod.yaml");
@@ -237,7 +243,10 @@ pub(super) async fn spice_cli(
     .with_context(|| format!("`spice {}` did not exit within 120s", args.join(" ")))?;
     written.with_context(|| format!("Failed to write the input of `spice {}`", args.join(" ")))?;
     let out = exited?;
-    adopt_spicepod(instance, tier, &spicepod_path, &before)?;
+    // A command that failed assigned nothing, whatever its flags said; a
+    // change it still made to the file is adopted as usual.
+    let assigned = assigned.if_succeeded(out.status.success());
+    adopt_spicepod(instance, tier, &spicepod_path, &before, assigned)?;
     let output = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -291,27 +300,55 @@ fn adopt_spicepod(
     tier: Tier,
     path: &std::path::Path,
     before: &str,
+    assigned: container_host::Assigned,
 ) -> Result<()> {
     let on_disk = std::fs::read_to_string(path)?;
-    if on_disk == before {
-        return Ok(());
-    }
+    let unchanged = on_disk == before;
     // A cluster's executors were started from the spicepod as it was, in
     // directories of their own: they would get the edit without the files it
     // references (`datasets/<name>/dataset.yaml`) and without the cluster's
     // partitioning of new accelerations.
     ensure!(
-        tier == Tier::Sidecar || instance.executors.is_empty(),
-        "`spice` changed the spicepod of a cluster instance, which its executors cannot \
-         follow; set `defaults.single-node` with the reason so --cluster skips the script"
+        unchanged || tier == Tier::Sidecar || instance.executors.is_empty(),
+        "`spice` changed the spicepod of a cluster instance, which its executors cannot          follow; set `defaults.single-node` with the reason so --cluster skips the script"
     );
     match tier {
         Tier::Upstream => {
-            instance.spicepod = yaml::from_str(&on_disk)
-                .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
-            instance.spicepod_yaml = on_disk;
+            // `spice` rewrote the spicepod `spiced` was served, which may let in
+            // the host-network containers' name; the instance's own does not,
+            // so that a later patch can serve it without that name again. Only
+            // an entry the file really carries is forgotten: a list the script
+            // or the command set itself (`--set`, `--file`, or `--stdin`) stays
+            // as written, and is no longer tracked as injected. An unchanged
+            // file with no assignment is left as it was, including a command
+            // that assigned a list the file already held (such as the entry
+            // `start` injected): the list is the command's now and no longer
+            // the runner's to drop.
+            let Some(adopted) = container_host::adopt_rewrite(
+                instance.served_container_host(),
+                instance.served_entry,
+                &on_disk,
+                before,
+                assigned,
+            )?
+            else {
+                return Ok(());
+            };
+            instance.served_entry = adopted.served_entry;
+            instance.spicepod_yaml = adopted.spicepod_yaml;
+            instance.spicepod = adopted.spicepod;
+            if adopted.forgot && assigned.any() {
+                // The command assigned the other host list, so the file holds
+                // both, which `spiced` refuses: serve it again with the entry
+                // in the list the command left.
+                let served = instance.served_spicepod_yaml()?;
+                instance.spiced.write_spicepod(&served)?;
+            }
         }
         Tier::Sidecar => {
+            if unchanged && !assigned.any() {
+                return Ok(());
+            }
             instance
                 .sidecar
                 .as_mut()
@@ -322,8 +359,25 @@ fn adopt_spicepod(
     Ok(())
 }
 
+/// The response an `http` step with `background` is waiting for.
+pub(super) struct PendingHttp {
+    step: HttpStep,
+    response: tokio::task::JoinHandle<Result<crate::spiced::HttpResponse>>,
+}
+
+impl PendingHttp {
+    /// Stops waiting for the response.
+    pub(super) fn abort(&self) {
+        self.response.abort();
+    }
+}
+
+/// How long a `stop-background` waits for a background request's response.
+const BACKGROUND_HTTP_LIMIT: Duration = Duration::from_secs(600);
+
 /// Sends the step's request, retrying as its timing asks, until the response
-/// carries what the step expects, then keeps the values it captures.
+/// carries what the step expects, then keeps the values it captures. With
+/// `background`, sends it once from a task of its own and returns at once.
 pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Result<String> {
     let started = Instant::now();
     let headers = step
@@ -338,6 +392,50 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
     let path = with_query(&instance.sql(&step.path)?, &query);
+    let json = step
+        .json
+        .iter()
+        .map(|a| a.substituted(&|text: &str| instance.sql(text)))
+        .collect::<Result<Vec<_>>>()?;
+    let body_contains = step
+        .body_contains
+        .as_deref()
+        .map(|text| instance.sql(text))
+        .transpose()?;
+    let expect_headers = step
+        .expect_headers
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), instance.sql(value)?)))
+        .collect::<Result<Vec<_>>>()?;
+    // The step with its assertions' values substituted, as its response and a
+    // background response are checked against it.
+    let step = &HttpStep {
+        expect_headers,
+        body_contains,
+        json,
+        ..step.clone()
+    };
+    if let Some(id) = &step.background {
+        ensure!(
+            !instance.pending_http.contains_key(id) && !instance.background.contains_key(id),
+            "background '{id}' is already running"
+        );
+        let request = instance.spiced.http_request(
+            &step.method,
+            &path,
+            &headers,
+            body.as_deref(),
+            &step.key,
+        )?;
+        instance.pending_http.insert(
+            id.clone(),
+            PendingHttp {
+                step: step.clone(),
+                response: tokio::spawn(request),
+            },
+        );
+        return Ok(format!("sent in the background as '{id}'"));
+    }
     let instance_ref = &*instance;
     let outcome = loop {
         let result = async {
@@ -358,60 +456,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                 };
             }
             let (status, got, text) = response?;
-            let mut problems = Vec::new();
-            if let Some(expected) = step.status
-                && status != expected
-            {
-                problems.push(format!("status {status}, expected {expected}"));
-            }
-            for (name, value) in &step.expect_headers {
-                let seen: Vec<&str> = got
-                    .iter()
-                    .filter(|(k, _)| k == name)
-                    .map(|(_, v)| v.as_str())
-                    .collect();
-                if !seen.iter().any(|v| v.contains(value.as_str())) {
-                    problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
-                }
-            }
-            for name in &step.lacks_headers {
-                if let Some((_, v)) = got.iter().find(|(k, _)| k == name) {
-                    problems.push(format!("header {name} should be absent, got '{v}'"));
-                }
-            }
-            if let Some(needle) = &step.body_contains
-                && !text.contains(needle.as_str())
-            {
-                problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
-            }
-            for pattern in &step.body_matches {
-                if !pattern.is_match(&text) {
-                    problems.push(format!(
-                        "body does not match /{pattern}/: {}",
-                        one_line(&text, 2000)
-                    ));
-                }
-            }
-            for pattern in &step.body_lacks {
-                if let Some(m) = pattern.find(&text) {
-                    problems.push(format!(
-                        "body matches /{pattern}/ at '{}'",
-                        one_line(m.as_str(), 200)
-                    ));
-                }
-            }
-            problems.extend(crate::json_assert::check_all(&step.json, &text));
-            ensure!(problems.is_empty(), "{}", problems.join("; "));
-            let shown: Vec<String> = step
-                .expect_headers
-                .iter()
-                .filter_map(|(name, _)| {
-                    got.iter()
-                        .find(|(k, _)| k == name)
-                        .map(|(k, v)| format!("{k}: {v}"))
-                })
-                .collect();
-            Ok((format!("{status} {}", shown.join(", ")), text))
+            check_http_response(step, status, &got, text)
         }
         .await;
         if let Some(outcome) = settled(step.timing, started, result) {
@@ -422,6 +467,108 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
     let (shown, text) = outcome?;
     capture(instance, &step.capture, &text)?;
     Ok(shown)
+}
+
+/// Waits for the response of the `http` step with `background: <id>`, up to
+/// [`BACKGROUND_HTTP_LIMIT`], and checks it as that step expects. `None` when
+/// no such request is pending.
+pub(super) async fn finish_http_background(
+    instance: &mut Instance,
+    id: &str,
+) -> Option<Result<String>> {
+    let PendingHttp { step, response } = instance.pending_http.remove(id)?;
+    Some(
+        async {
+            let response = tokio::time::timeout(BACKGROUND_HTTP_LIMIT, response)
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "background request '{id}' got no response within {}s",
+                        BACKGROUND_HTTP_LIMIT.as_secs()
+                    )
+                })?
+                .with_context(|| format!("background request '{id}' stopped"))?;
+            let (status, got, text) =
+                response.with_context(|| format!("background request '{id}'"))?;
+            let (shown, _) = check_http_response(&step, status, &got, text)?;
+            Ok(shown)
+        }
+        .await,
+    )
+}
+
+/// Checks a response against what `step` expects; returns what to show of it
+/// and its body.
+fn check_http_response(
+    step: &HttpStep,
+    status: u16,
+    got: &[(String, String)],
+    text: String,
+) -> Result<(String, String)> {
+    let mut problems = Vec::new();
+    if let Some(expected) = step.status
+        && status != expected
+    {
+        problems.push(format!("status {status}, expected {expected}"));
+    }
+    for (name, value) in &step.expect_headers {
+        let seen: Vec<&str> = got
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        if !seen.iter().any(|v| v.contains(value.as_str())) {
+            problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
+        }
+    }
+    for (name, pattern) in &step.headers_match {
+        let seen: Vec<&str> = got
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        if !seen.iter().any(|v| pattern.is_match(v)) {
+            problems.push(format!("header {name}: expected /{pattern}/, got {seen:?}"));
+        }
+    }
+    for name in &step.lacks_headers {
+        if let Some((_, v)) = got.iter().find(|(k, _)| k == name) {
+            problems.push(format!("header {name} should be absent, got '{v}'"));
+        }
+    }
+    if let Some(needle) = &step.body_contains
+        && !text.contains(needle.as_str())
+    {
+        problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
+    }
+    for pattern in &step.body_matches {
+        if !pattern.is_match(&text) {
+            problems.push(format!(
+                "body does not match /{pattern}/: {}",
+                one_line(&text, 2000)
+            ));
+        }
+    }
+    for pattern in &step.body_lacks {
+        if let Some(m) = pattern.find(&text) {
+            problems.push(format!(
+                "body matches /{pattern}/ at '{}'",
+                one_line(m.as_str(), 200)
+            ));
+        }
+    }
+    problems.extend(crate::json_assert::check_all(&step.json, &text));
+    ensure!(problems.is_empty(), "{}", problems.join("; "));
+    let shown: Vec<String> = step
+        .expect_headers
+        .iter()
+        .filter_map(|(name, _)| {
+            got.iter()
+                .find(|(k, _)| k == name)
+                .map(|(k, v)| format!("{k}: {v}"))
+        })
+        .collect();
+    Ok((format!("{status} {}", shown.join(", ")), text))
 }
 
 /// Keeps the values of the JSON body `text` that `pointers` names, as

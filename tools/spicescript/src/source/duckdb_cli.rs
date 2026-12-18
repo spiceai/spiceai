@@ -250,12 +250,49 @@ async fn publish(
         .with_context(|| format!("Failed to put {} in {}", unpacked.display(), dir.display()))
 }
 
-/// `sql` as a COPY to standard output in the convention PostgreSQL's COPY uses
-/// and [`parse`] reads: every value quoted, NULL an unquoted empty field. So
-/// an empty string, a value with a newline and the text `NULL` all survive.
-pub fn copy_to_stdout(sql: &str) -> String {
+/// A query's answer, which `DuckDB` writes to a file of its own: [`Self::copy`]
+/// is the statement that writes it and [`Self::read`] reads it back.
+///
+/// Never `/dev/stdout`: on macOS, `stat` of `/dev/stdout` sometimes fails while
+/// other processes stat theirs, and `DuckDB` then opens it as a new file with
+/// `O_EXCL`, which fails with "File exists".
+pub struct Answer {
+    dir: tempfile::TempDir,
+}
+
+impl Answer {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            dir: tempfile::tempdir().context("Failed to create a directory for a DuckDB answer")?,
+        })
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("answer.csv")
+    }
+
+    /// `sql` as a COPY to this answer's file.
+    pub fn copy(&self, sql: &str) -> String {
+        copy_to(sql, &self.path())
+    }
+
+    /// Reads what [`Self::copy`] wrote.
+    pub async fn read(&self) -> Result<TextResult> {
+        let path = self.path();
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("Failed to read the DuckDB answer {}", path.display()))?;
+        parse(&String::from_utf8_lossy(&bytes))
+    }
+}
+
+/// `sql` as a COPY to `path` in the convention PostgreSQL's COPY uses and
+/// [`parse`] reads: every value quoted, NULL an unquoted empty field. So an
+/// empty string, a value with a newline and the text `NULL` all survive.
+fn copy_to(sql: &str, path: &std::path::Path) -> String {
     let select = sql.trim().trim_end_matches(';').trim_end();
-    format!("COPY ({select}) TO '/dev/stdout' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)")
+    let path = path.display().to_string().replace('\'', "''");
+    format!("COPY ({select}) TO '{path}' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)")
 }
 
 /// Runs `prelude` with its output discarded, then `output` and `sql`, in the
@@ -287,8 +324,8 @@ pub async fn run(binary: &str, prelude: &str, output: &str, sql: &str) -> Result
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Reads an answer printed by [`copy_to_stdout`]: a header, then the rows.
-pub fn parse(text: &str) -> Result<TextResult> {
+/// Reads an answer written by [`copy_to`]: a header, then the rows.
+fn parse(text: &str) -> Result<TextResult> {
     let mut records = super::parse_csv(text)?.into_iter();
     let columns = records
         .next()
@@ -342,11 +379,11 @@ pub async fn generate(
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_to_stdout, parse};
+    use super::{copy_to, parse};
 
     #[test]
     fn copy_output_keeps_empty_strings_newlines_and_the_word_null_apart_from_null() {
-        // DuckDB 1.5.5's CLI output for copy_to_stdout over
+        // DuckDB 1.5.5's output for copy_to over
         // VALUES (1, ''), (2, NULL), (3, 'a\nb'), (4, 'x,y'), (5, 'say "hi"'), (6, 'NULL').
         let answer = parse(
             "\"id\",\"s\"\n\"1\",\"\"\n\"2\",\n\"3\",\"a\nb\"\n\"4\",\"x,y\"\n\"5\",\"say \"\"hi\"\"\"\n\"6\",\"NULL\"\n",
@@ -374,8 +411,8 @@ mod tests {
     #[test]
     fn copies_a_query_whatever_its_trailing_semicolon() {
         assert_eq!(
-            copy_to_stdout("SELECT 1 ;\n"),
-            "COPY (SELECT 1) TO '/dev/stdout' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)"
+            copy_to("SELECT 1 ;\n", std::path::Path::new("/tmp/it's/answer.csv")),
+            "COPY (SELECT 1) TO '/tmp/it''s/answer.csv' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)"
         );
     }
 }

@@ -1,5 +1,5 @@
 name: retention-epoch-formats
-duration: 89s
+duration: 77s
 description: >
   Known failing (#15542). Time retention over an epoch time column (`unix_seconds`,
   `unix_millis`, `unix_nanos`) refuses to create the acceleration:

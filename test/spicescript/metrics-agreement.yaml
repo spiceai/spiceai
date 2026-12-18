@@ -1,5 +1,5 @@
 name: metrics-agreement
-duration: 26s
+duration: 24s
 tags: [long]
 description: >
   What the runtime reports agrees with what ran: after a known workload (7

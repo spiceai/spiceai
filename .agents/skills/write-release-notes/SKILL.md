@@ -22,16 +22,26 @@ To detect update mode and find the relevant commit range:
 
 Update mode is additive, and that includes the opening. You may add a sentence or a highlight for a new change that belongs there. Do not reword, reorder, or remove the author's existing opening sentences and highlights, even when [the ranking](#lead-with-what-matters-to-the-reader) says a new change should now lead. Say so in your report and propose the new opening instead, so the author makes that call. Likewise, a fix to a feature that first ships in this same release is not a bug fix from a reader's point of view: add it to the changelog only, leave the feature's subsection untouched, and mention in your report that the subsection may need a sentence.
 
+A wrong claim is not an editorial decision. When a PR, an advisory, or [a run of the previous release](#check-each-trigger-against-the-previous-release) contradicts an existing sentence, correct that sentence in place, change nothing else in it, and list the correction with its evidence in your report.
+
 ## Find the commit range
 
 Release candidates after rc.1 and patch releases ship from a release branch, `release/X.Y`, by cherry-pick, while trunk keeps moving. A range that ends at trunk or `HEAD` silently pulls in work that is not in the release, and the notes then describe changes users will not get.
 
-- Run `git fetch origin --tags` first.
-- If the new tag exists, use `<prev-tag>..<new-tag>`.
-- Otherwise, if `origin/release/X.Y` exists for the version, use `<prev-tag>..origin/release/X.Y`.
+- Run `git fetch origin --tags` first. A release tag can move on the remote, and then the fetch prints `would clobber existing tag` and keeps your stale copy. So read the previous tag from the remote into its own ref: `git fetch origin refs/tags/<prev-tag>:refs/remotes/origin/tags/<prev-tag>`. Below, `<prev-ref>` is that ref, for `git`, and `<prev-tag>` is the tag name, for `gh`.
+- If the new tag exists, read it from the remote in the same way, and use `<prev-ref>..<new-ref>`.
+- Otherwise, if `origin/release/X.Y` exists for the version, use `<prev-ref>..origin/release/X.Y`.
 - Use `origin/trunk` only for a release cut directly from trunk. Never use `HEAD`: the current checkout can be any branch. If you cannot tell which ref the release is cut from, ask.
 - Cherry-picked commits can lack the PR number or carry a suffix such as `(release/2.4)`. Find the original PR from the subject: `git log origin/trunk --fixed-strings --grep='<subject>' --format='%s'`, or `gh pr list --state merged --search '<subject>'`. One PR can arrive as several commits (the fix plus its test or doc follow-ups); list the PR once.
 - Release-branch housekeeping (version bumps, regenerated schema files) is noise.
+- A fix can be in the notes while its PR is still open. Check the state of every PR that the notes list (`gh pr view <num> --json state`), and name each open one in your report: the notes must not merge before it does.
+- A PR can merge after the previous release's notes were written and before its tag, and then it is in no notes at all. This lists the merges of the previous release that its notes do not link:
+
+  ```bash
+  python3 .agents/skills/write-release-notes/scripts/unlisted_merges.py <ref-before-prev> <prev-ref> docs/release_notes/<prev-version>.md
+  ```
+
+  Most of the list is noise, and a later revert can cancel a merge in it. The user-visible changes that remain shipped in the previous release, so do not add them to this one. Report them as a gap in the previous notes. The GitHub release page can be newer than the file, so also compare the file with `gh release view <prev-tag> --json body -q .body`, and report a claim on which they differ.
 - For the first RC of a minor release, fixes that were cherry-picked into the previous line's patch releases already shipped. Check the previous patch notes before you describe them as new.
 
 ## Shape the notes as an inverted pyramid
@@ -101,12 +111,35 @@ If a fix stopped rows from going missing, its bug-fix entry says that queries re
 
 A sentence that introduces a group of items is a claim about every item in the group. "Each of these changes now stops with an error" is false when one item changes a status code or a query result without an error. Name the exceptions instead.
 
+### Check each trigger against the previous release
+
+A PR states the trigger that its author knew about, and a backport PR often repeats only part of it. Before you publish a trigger, an example query, or a frequency for a correctness or query-error fix, run the previous release and look:
+
+1. Download its binary to a scratch directory (`gh release download <prev-tag> -p 'spiced_<os>_<arch>.tar.gz'`) and run it on spare ports with a small Spicepod.
+2. Run the exact example that the notes print, about 30 times. Add a control that differs only in the trigger, such as the same files without the sort metadata. Work out the expected rows from the data, not from a run.
+3. Remove each condition in turn, such as the filter. If the bug stays, the condition does not belong in the notes.
+
+Then write what you saw. For v2.4.5 this corrected four claims:
+
+- The printed example returned the correct rows in 30 of 30 runs. With `DISTINCT` in one arm it failed in 28 of 30.
+- "Deterministic" was wrong: the same query returned eight different answers.
+- The notes named a Parquet effect as a cause for Spice Cayenne tables. Cayenne data files are Vortex, so that effect cannot occur there. The bug also affected sorted Parquet files, and the notes had left those users out.
+- A draft limited the Parquet bug to queries with a filter. Queries without one failed too.
+
+Count bugs by root cause, not by the setups they appear in. One bug that affects two file formats is one entry that names both. A draft of the v2.4.5 notes listed such a bug twice, and a reviewer had to point it out.
+
+Run a build that contains the fix as well when one exists. Give a frequency with its run count ("wrong rows in 28 of 30 runs"), and call a bug deterministic only if its source says why the timing cannot matter. When you cannot run a claim, keep the PR's own words and list the claim as not reproduced in your report. Stop the runtime and delete the scratch files when you finish.
+
+### State what a fix costs
+
+When a fix makes a query slower, uses more memory, or removes an optimization, say so in the entry, with the number and where it comes from. Look in the "user-facing changes" and benchmark sections of the PR and of its upstream PR. Readers who see the slowdown after the upgrade search the notes for it.
+
 ### Write the opening paragraph
 
 1. **Sentence one: the version, the kind of release, and why it exists.** "For early testing and feedback" says nothing about this release. Say what the release is for: its theme, or the fact that it is a stabilization release that contains only fixes since the previous RC, or the main fix that justifies a patch. A patch release that fixes security advisories or adds security hardening is a "security patch and hardening release". Say so in sentence one, and lead with the security fixes: the advisory count and the classes of issue (SSRF, denial of service, command injection).
 2. **The one to three top-ranked items**, each as the symptom and who it affects. Use the user's words: the error they saw, the failure they hit. Do not use the internal mechanism.
 3. **One sentence that counts and groups the rest**, e.g. "It also fixes N other issues: <symptom in area>, <symptom in area>, and <area>." Name the areas of the correctness fixes here, as bug fixes ([Frame correctness fixes as bug fixes](#frame-correctness-fixes-as-bug-fixes)). Do not explain any of them here. When an item's conditions do not fit in this sentence, mark it as conditional ("in some setups", "in specific configurations") and let its section give the conditions. Never state it as if it applied everywhere.
-4. **Who should upgrade and what to do first.** Name the audience, and say who does not need to act when the PRs establish it. If there are breaking changes, required steps, or a setting that some users should now change, state it here or point to it. When the lead is a security fix, put the upgrade verdict right after it, as Rust 1.52.1 does.
+4. **Who should upgrade and what to do first.** Name the audience, and say who does not need to act when the PRs establish it. Word it as a recommendation, not as a command: "If you run these queries, it is recommended to upgrade." This is the one fixed passive phrase, and the checker accepts it. If there are breaking changes, required steps, or a setting that some users should now change, state it here or point to it. When the lead is a security fix, put the upgrade verdict right after it, as Rust 1.52.1 does.
 
 Keep the opening to about 60–120 words. The details belong in the sections below it, which the opening links to through the highlights. Keeping conditions and provenance makes an opening grow. When it runs long, cut from its bottom, never from a claim's conditions: shorten the grouping part to areas with their "in specific setups" markers, and drop items that the reader will meet in the highlights or in their own section anyway.
 
@@ -199,7 +232,7 @@ STE constrains sentence construction, never technical depth. Keep every setting 
      `- <title> by [@handle](https://github.com/<handle>) in [#<num>](https://github.com/spiceai/spiceai/pull/<num>)`
    - `**Full Changelog**: <https://github.com/spiceai/spiceai/compare/<prev-tag>...<new-tag>>`
 
-7. **Check the opening** with the four questions in [Check the opening before the prose](#check-the-opening-before-the-prose). Rewrite it until every answer is yes.
+7. **Check the opening** with the five questions in [Check the opening before the prose](#check-the-opening-before-the-prose). Rewrite it until every answer is yes.
 
 8. **Check the prose** before you report the file as finished:
 
@@ -239,12 +272,18 @@ Use the thematic order below to group the remaining subsections and to break tie
 ## Dependencies
 
 - **DataFusion.** The `### DataFusion <version>` subsection opens `## What's New`. It lists the query bugs that the upgrade fixes, as bug fixes, and points to any breaking change that the upgrade causes.
-- **Other major upstream upgrades.** An upgrade of ADBC, Arrow, Iceberg, DuckDB, Vortex, Ballista, or a similar library that users build on gets its own `### <Name> <version>` subsection. Summarize the upstream changes between the two versions from the upstream release notes and changelog at the release tags (`gh release view <tag> -R <owner>/<repo>`). Include only what reaches Spice users, and say where each change applies:
+- **Other major upstream projects.** An upgrade of ADBC, Arrow, Iceberg (`iceberg-rust`), DuckDB, Vortex, Ballista, or a similar library that users build on gets its own `### <Name> <version>` subsection. Summarize the upstream changes between the two versions from the upstream release notes and changelog at the release tags (`gh release view <tag> -R <owner>/<repo>`). Include only what reaches Spice users, and say where each change applies:
   - the part that ships in the runtime, such as the ADBC driver manager;
   - the part that users install separately, such as ADBC drivers, which this upgrade does not change.
 
-  When a Spice fork already carried an upstream fix, say that the behavior does not change, and say what the fork still patches. Link the upstream release.
-- **Security advisories.** List each advisory ID (RUSTSEC, GHSA, CVE), linked to its advisory page, grouped by area, with a few words on the class of issue. Order the areas by reach. The count in the opening equals the number of IDs listed. Verify every advisory link.
+  When Spice already had an upstream fix before the upgrade, say that the behavior does not change. Link the upstream release.
+- **Fork changes.** Spice pins forks of DataFusion, Arrow, duckdb-rs, and others. A fork is an internal detail in the authored prose: do not mention a fork, a pin, a revision, or a backport there. The version table may name the fork and its revision, because it records exactly what shipped. The improvements that a moved pin brings in are not internal, and a PR title such as "bump the pin" hides them. Pull each one through as its own ranked change:
+  1. Run `python3 .agents/skills/write-release-notes/scripts/dependency_changes.py <prev-ref> <release-ref>`. It prints each git revision that moved, with the command that lists the commits in between. An open PR that the notes list can move a pin again, so read its diff too. If the status is `diverged`, the new revision lacks some commits of the old one, so also compare the patch lists in `docs/dev/fork_patches.md` at both refs.
+  2. For each commit, read the fork PR, the upstream PR, and the upstream issue. The upstream text usually has the widest trigger, the affected versions, and the cost. The Spice PR usually has only the case that Spice hit.
+  3. Describe the symptom and the trigger in the user's terms. Link the upstream issue (`apache/datafusion#26454`), not the fork PR.
+
+  A major project can have its own subsection when its pin moves with no version change, if the move brings in enough user-visible changes to fill one. Name the subsection after the project (`### DataFusion`, `### Vortex`), and write about the project, not about the fork. One or two fixes go in the section for their area instead, such as `### SQL Query Bug Fixes`. `check_ste.py` reports a fork mention in authored prose, headings, and labels as an error, and it skips tables. Changelog titles stay verbatim.
+- **Security advisories.** List each advisory ID (RUSTSEC, GHSA, CVE), linked to its advisory page, grouped by area, with a few words on the class of issue. Take the class from the description on the advisory page, not from its title or from the PR: one `zip` advisory about names that differ inside the destination directory was first drafted under "writes outside the target directory". Order the areas by reach. The count in the opening equals the number of IDs listed. Verify every advisory link.
 - **The version table.** `### Dependency Updates` is always a table, and it is the last subsection of `## What's New`:
 
   ```markdown
@@ -256,14 +295,13 @@ Use the thematic order below to group the remaining subsections and to break tie
   | `zip` 3                | v3.0.0  | Removed |
   ```
 
-  DataFusion is the first row. Use the product name for a major dependency and the backticked crate name for a crate. Read every version from the previous tag and from the release ref, never from a PR title. A crates.io dependency's version comes from `Cargo.lock`:
+  When DataFusion has a row, it is the first row. A fork whose revision moved with no version change can have a row too, which names the fork and both revisions. Use the product name for a major dependency and the backticked crate name for a crate. Read every version from the previous tag and from the release ref, never from a PR title. A crates.io dependency's version comes from `Cargo.lock`. The script from [Fork changes](#dependencies) lists every crate whose locked versions changed:
 
   ```bash
-  lockver(){ git show "$1":Cargo.lock | awk -v n="$2" '$0=="name = \""n"\""{getline; gsub(/version = |"/,""); print}' | sort -V | tr '\n' ' '; }
-  for c in datafusion adbc_core rmcp; do echo "$c | $(lockver v2.4.2 $c)| $(lockver origin/release/2.4 $c)"; done
+  python3 .agents/skills/write-release-notes/scripts/dependency_changes.py <prev-ref> origin/release/2.4
   ```
 
-  A git dependency, one whose `Cargo.lock` `source` starts with `git+`, can carry a placeholder version there. Vortex's tagged releases publish `0.1.0`, so `Cargo.lock` reads `vortex 0.1.0` for Vortex v0.86.1. For such a dependency, take the release from the comment on its pin in the root `Cargo.toml` at both refs (`# branch: spiceai-55 (vortex 0.86.1)`), and check it against the fork branch or the upstream tag. The lockfile still identifies the pinned revision.
+  A git dependency, which the script marks `(git)`, can carry a placeholder version there. Vortex's tagged releases publish `0.1.0`, so `Cargo.lock` reads `vortex 0.1.0` for Vortex v0.86.1. For such a dependency, take the release from the comment on its pin in the root `Cargo.toml` at both refs (`# branch: spiceai-55 (vortex 0.86.1)`), and check it against the fork branch or the upstream tag.
 
   When a crate has several locked versions, show the one that changed. Write `Removed` only for what the release drops. When other major versions of the crate remain, name the dropped major in the row (`` `zip` 3 ``), so the row does not claim that the whole crate is gone. After the table, one sentence links to the dependency subsections and to the advisory list.
 
@@ -300,4 +338,4 @@ Save the release notes as `docs/release_notes/v<version>.md`. In update mode, ed
 
 A patch release's notes live on `trunk` and on its `release/X.Y` branch. Make the change on `trunk`, then say in the report that `release/X.Y` needs the same commit. On `trunk`, a push dismisses the approvals a PR already has, so settle the editorial changes before you push, and push them together.
 
-Report the commit range you used and why, the ranked list behind the opening, and the checker result with the file. State the error count for the prose you authored (zero, once fixed) and name any warning you chose to keep, with the reason. In update mode, list the pre-existing errors you left in place as a separate count, so a reader does not read your zero as a whole-file zero, and propose a new opening if a new change outranks the current lead. A silent pass tells the reviewer nothing about which judgements you made.
+Report the commit range you used and why, every PR in the notes that is not merged yet, each trigger you reproduced or could not reproduce on the previous release, the ranked list behind the opening, and the checker result with the file. State the error count for the prose you authored (zero, once fixed) and name any warning you chose to keep, with the reason. In update mode, list the pre-existing errors you left in place as a separate count, so a reader does not read your zero as a whole-file zero, and propose a new opening if a new change outranks the current lead. A silent pass tells the reviewer nothing about which judgements you made.

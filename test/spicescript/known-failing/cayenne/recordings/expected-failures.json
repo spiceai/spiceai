@@ -1,19 +1,67 @@
 {
-  "cayenne-file-durability-date-key": [
+  "cdc-qualified-quoted-name-isolation": [
     {
-      "run": "cayenne-file-durability-date-key",
-      "who": "file",
-      "key": "query: SELECT count(*) AS n FROM p",
+      "run": "cdc-qualified-quoted-name-isolation",
+      "who": "default",
+      "key": "query: SELECT id,v FROM \"shop.events\"",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"990\\\"\", actual: \"\\\"1000\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 2 }",
+      "group": "cayenne"
+    }
+  ],
+  "delete-all-without-primary-key": [
+    {
+      "run": "delete-all-without-primary-key",
+      "who": "default",
+      "key": "spice-exec: DELETE FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: External error: Internal error in table 't': Position-based deletion without primary key is not yet supported for delete-all operations",
       "group": "cayenne"
     },
     {
-      "run": "cayenne-file-durability-date-key",
-      "who": "file",
-      "key": "query: SELECT * FROM p",
+      "run": "delete-all-without-primary-key",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM t #2",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 990, actual: 1000 }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"2\\\"\" }",
+      "group": "cayenne"
+    }
+  ],
+  "delete-timestamp-nanosecond-precision": [
+    {
+      "run": "delete-timestamp-nanosecond-precision",
+      "who": "default",
+      "key": "query: SELECT id FROM ts WHERE k = arrow_cast('2026-01-01T00:00:00.000000001','Timestamp(Nanosecond, None)')",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: expected an empty answer, got 1 rows from Spice and 0 expected",
+      "group": "cayenne"
+    },
+    {
+      "run": "delete-timestamp-nanosecond-precision",
+      "who": "default",
+      "key": "query: SELECT id FROM ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "cayenne"
+    }
+  ],
+  "partitioned-in-subquery": [
+    {
+      "run": "partitioned-in-subquery",
+      "who": "default",
+      "key": "query: SELECT id,s FROM t WHERE s IN (SELECT s FROM keys)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression InSubquery(InSubquery { expr: Column(Column { relation: None, name: \"s\" }), subquery: <subquery>, negated: false }): Unsupported Query. Physical plan does",
+      "group": "cayenne"
+    }
+  ],
+  "cayenne-keyless-transaction-restart": [
+    {
+      "run": "cayenne-keyless-transaction-restart",
+      "who": "sqlite",
+      "key": "query: SELECT id, body FROM notes ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
       "group": "cayenne"
     }
   ],
@@ -547,6 +595,26 @@
       "group": "cayenne"
     }
   ],
+  "flightsql-schema-metadata": [
+    {
+      "run": "flightsql-schema-metadata",
+      "who": "default",
+      "key": "query: SELECT id FROM docs ORDER BY id LIMIT 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }], metadata: {\"body_computed_columns\":\"body_embedding\",\"spice.accelerator\":\"cayenne\",\"spice.inferred_primary_key\":\"[\\\"id\\\"",
+      "group": "cayenne",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema \\{ fields: .*\\}, streamed Schema \\{"
+    },
+    {
+      "run": "flightsql-schema-metadata",
+      "who": "default",
+      "key": "query: SELECT id, _score FROM vector_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"_score\", data_type: Float64, nullable: true }], metadata: {} }, streamed Schema { fields: [Field { name: ",
+      "group": "cayenne",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema \\{ fields: .*\\}, streamed Schema \\{"
+    }
+  ],
   "location-special-characters": [
     {
       "run": "location-special-characters",
@@ -941,6 +1009,27 @@
       "may-pass": true
     }
   ],
+  "object-native-otlp-rename-same-table": [
+    {
+      "run": "object-native-otlp-rename-same-table",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e…",
+      "pattern": "^uncut: expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public\\.otel_logs \\(otlp\\)\\. Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
+      "group": "cayenne"
+    }
+  ],
+  "object-native-otlp-staged-file-create": [
+    {
+      "run": "object-native-otlp-staged-file-create",
+      "who": "held",
+      "key": "query: SELECT trace_id, CAST(timestamp AS BIGINT) AS ts FROM spans",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to open Vortex file Object at location state/cayenne/v1/datasets/spans-<id>/data/<id>/<id>_00000.vortex not found: Failed to query dataset 'spans' (",
+      "group": "cayenne"
+    }
+  ],
   "postgres-cdc-kill-during-compaction": [
     {
       "run": "postgres-cdc-kill-during-compaction[run=1]",
@@ -1141,6 +1230,104 @@
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{",
       "group": "cayenne",
       "may-pass": true
+    }
+  ],
+  "view-redefined-file-acceleration": [
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 30 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices #2",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #3",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices #3",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #4",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    }
+  ],
+  "object-native-data-file-damage": [
+    {
+      "run": "object-native-data-file-damage",
+      "who": "local",
+      "key": "query: SELECT * FROM facts #2",
+      "kind": "error",
+      "signature": "the query succeeded, but the script expected an error:",
+      "group": "cayenne"
+    }
+  ],
+  "object-native-cdc-short-outage-stops-changes": [
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"20000\\\"\", actual: \"\\\"19890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"20000\\\\\"\", actual: \"\\\\\"19[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"50000\\\"\", actual: \"\\\"49890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"50000\\\\\"\", actual: \"\\\\\"49[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
+      "group": "cayenne"
     }
   ]
 }

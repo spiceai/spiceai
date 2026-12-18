@@ -47,7 +47,6 @@ byte-unit.workspace = true
 bytes.workspace = true
 ctor.workspace = true
 cache = { path = "../cache" }
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 chrono.workspace = true
 chunking = { path = "../chunking" }
 clap.workspace = true
@@ -125,17 +124,21 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic",
     "logs",
     "metrics",
+    "trace",
 ] }
-# OTLP/HTTP JSON bodies only (`POST /v1/metrics`, `POST /v1/logs`). 0.33.1 fixed JSON decoding
-# that silently dropped fields; decoded requests are re-encoded and read with the 0.32 types above.
+# OTLP/HTTP JSON bodies only (`POST /v1/metrics`, `POST /v1/logs`, `POST /v1/traces`). 0.33.1
+# fixed JSON decoding that silently dropped fields; decoded requests are re-encoded and read with
+# the 0.32 types above.
 opentelemetry-proto-json = { package = "opentelemetry-proto", version = "0.33.1", default-features = false, features = [
     "gen-tonic-messages",
     "logs",
     "metrics",
+    "trace",
     "with-serde",
 ] }
 opentelemetry_sdk.workspace = true
 otel-arrow = { path = "../otel-arrow" }
+otlp-logs-decode = { path = "../otlp-logs-decode" }
 package = { path = "../package" }
 parking_lot.workspace = true
 paste.workspace = true
@@ -217,7 +220,7 @@ tokenizers.workspace = true
 tokio.workspace = true
 tokio-rustls = "0.26.0"
 tokio-stream.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
 tonic-health.workspace = true
 tools = { path = "../tools" }
@@ -248,7 +251,9 @@ vortex-datafusion.workspace = true
 yaml = { path = "../yaml" }
 
 [dev-dependencies]
+cayenne = { path = "../cayenne" }
 anyhow.workspace = true
+object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which
 # needs a source.
 runtime-acceleration = { path = "../runtime-acceleration", features = ["test-support"] }
@@ -284,7 +289,6 @@ connector-adbc = { path = "../data-connectors/connector-adbc" }
 connector-clickhouse = { path = "../data-connectors/connector-clickhouse" }
 connector-cosmosdb = { path = "../data-connectors/connector-cosmosdb" }
 connector-dynamodb = { path = "../data-connectors/connector-dynamodb" }
-connector-databricks = { path = "../data-connectors/connector-databricks" }
 connector-delta-lake = { path = "../data-connectors/connector-delta-lake" }
 connector-dremio = { path = "../data-connectors/connector-dremio" }
 connector-duckdb = { path = "../data-connectors/connector-duckdb" }
@@ -295,7 +299,6 @@ connector-ftp = { path = "../data-connectors/connector-ftp" }
 connector-gcs = { path = "../data-connectors/connector-gcs" }
 connector-git = { path = "../data-connectors/connector-git" }
 connector-github = { path = "../data-connectors/connector-github" }
-connector-glue = { path = "../data-connectors/connector-glue" }
 connector-graphql = { path = "../data-connectors/connector-graphql" }
 connector-imap = { path = "../data-connectors/connector-imap" }
 connector-kafka = { path = "../data-connectors/connector-kafka" }
@@ -312,7 +315,6 @@ connector-sharepoint = { path = "../data-connectors/connector-sharepoint" }
 connector-smb = { path = "../data-connectors/connector-smb" }
 connector-snowflake = { path = "../data-connectors/connector-snowflake" }
 connector-spark = { path = "../data-connectors/connector-spark" }
-connector-spiceai = { path = "../data-connectors/connector-spiceai" }
 criterion = { version = "0.7", features = ["async_tokio", "html_reports"] }
 insta = { workspace = true, features = ["json", "redactions"] }
 jsonpath-rust = "0.7.3"
@@ -326,7 +328,6 @@ repl = { path = "../repl" }
 rstest = "0.26.1"
 scopeguard = "1.2.0"
 serde_json = { workspace = true, features = ["preserve_order"] }
-spice-cloud = { path = "../spice_cloud" }
 spiceai.workspace = true
 tar = "0.4"
 tempfile.workspace = true
@@ -338,6 +339,8 @@ tracing-subscriber.workspace = true
 yaml = { path = "../yaml" }
 
 [features]
+# Test-only helpers that `runtime-http`'s unit tests call. Never enabled by a shipped build.
+test-support = []
 adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "data_components/adbc", "datafusion-table-providers/adbc-federation"]
 aws-secrets-manager = ["dep:aws-sdk-sts", "runtime-secrets/aws-secrets-manager"]
 azure-keyvault = ["runtime-secrets/azure-keyvault"]
@@ -426,7 +429,7 @@ snowflake = [
     "db_connection_pool/snowflake",
     "data_components/snowflake",
 ]
-spark = ["data_components/spark_connect", "connector-databricks/spark"]
+spark = ["data_components/spark_connect"]
 # Registers the Cayenne catalog connector. Intended for benchmarking only;
 # deliberately excluded from the default feature set.
 spicebench = []
@@ -467,11 +470,6 @@ required-features = ["rate-control"]
 
 # Runs in `make nextest`, which must not load `integration` (see `rate_control`).
 [[test]]
-name = "metrics"
-path = "tests/metrics.rs"
-
-# Runs in `make nextest`, which must not load `integration` (see `rate_control`).
-[[test]]
 name = "cayenne_runtime_tuning"
 path = "tests/cayenne_runtime_tuning.rs"
 
@@ -480,12 +478,6 @@ path = "tests/cayenne_runtime_tuning.rs"
 [[test]]
 name = "results_cache_growth"
 path = "tests/results_cache_growth.rs"
-
-# Runs in `make nextest`, which must not load `integration` (see `rate_control`).
-[[test]]
-name = "chat_tool_use"
-path = "tests/chat_tool_use.rs"
-required-features = ["models"]
 
 # Runs as its own step in `integration.yml`, with a retry budget sized to fit it.
 [[test]]
@@ -496,12 +488,3 @@ path = "tests/retention_oom.rs"
 [[test]]
 name = "integration_aws_sdk"
 path = "tests/integration_aws_sdk.rs"
-
-[[test]]
-name = "integration_snapshot_refresh"
-path = "tests/integration_snapshot_refresh.rs"
-
-# Built with the `models` feature set by `integration_models.yml`.
-[[test]]
-name = "integration_models"
-path = "tests/integration_models.rs"

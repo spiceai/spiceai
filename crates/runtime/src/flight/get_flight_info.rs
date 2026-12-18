@@ -14,16 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow_flight::{
-    FlightDescriptor, FlightEndpoint, FlightInfo, Ticket,
-    sql::{Any, Command},
-};
-use prost::Message;
+use arrow_flight::{FlightDescriptor, FlightEndpoint, FlightInfo, Ticket, sql::Command};
 use tonic::{Request, Response, Status};
 
 use crate::{
     datafusion::request_context_extension::get_current_datafusion,
-    flight::{metrics, server_timing, traced_ticket, util::trace_id_app_metadata},
+    flight::{
+        metrics, server_timing, traced_ticket,
+        util::{decode_command, trace_id_app_metadata},
+    },
     task_history::correlation,
 };
 use runtime_request_context::{AsyncMarker, RequestContext};
@@ -68,7 +67,7 @@ fn trace(info: FlightInfo, trace_id: &str) -> FlightInfo {
 }
 
 async fn dispatch(request: Request<FlightDescriptor>) -> Result<Response<FlightInfo>, Status> {
-    let Ok(message) = Any::decode(&*request.get_ref().cmd) else {
+    let Some(message) = decode_command(&request.get_ref().cmd) else {
         server_timing::time_get_flight_info().await;
         return get_flight_info_simple(request).await;
     };

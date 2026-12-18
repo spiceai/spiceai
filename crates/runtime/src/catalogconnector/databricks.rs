@@ -340,7 +340,6 @@ impl CatalogConnector for Databricks {
                 &format!("catalog '{}' (databricks)", catalog.name),
                 endpoint,
                 identity,
-                &runtime.token_provider_registry,
             )
             .await
             .map_err(|source| super::Error::UnableToGetCatalogProvider {
@@ -619,7 +618,6 @@ async fn create_token_provider_for_catalog(
             &format!("catalog '{}' (databricks)", catalog.name),
             endpoint,
             identity,
-            &token_provider_registry,
         )
         .await
         .map_err(|source| super::Error::UnableToGetCatalogProvider {

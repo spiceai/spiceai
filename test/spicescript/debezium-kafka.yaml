@@ -1,5 +1,5 @@
 name: debezium-kafka
-duration: 255s
+duration: 223s
 tags: [long]
 description: >
   Debezium Server reading PostgreSQL publishes its change events to Kafka

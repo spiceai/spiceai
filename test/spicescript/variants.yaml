@@ -75,3 +75,23 @@ object-native-s3-standard:
           s3_key: ${sources.s3-standard-lake.key}
           s3_secret: ${sources.s3-standard-lake.secret}
           allow_http: 'true'
+
+# A scheduler and one executor accelerating every dataset into Cayenne (file
+# mode), read by an application's `spiced` in front of it, whose spicepod
+# reads each of the cluster's datasets by the same name. Scripts using these
+# set `defaults.cluster-partition-by`. Both are `long`: a script's other
+# variants run before every merge, and these after merge on trunk.
+# `cluster-flight`: an ordinary runtime, which federates each query to the
+# cluster as SQL over Flight SQL.
+cluster-flight:
+  cluster: {}
+  datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file } } }
+  sidecar: { role: server }
+  tags: [long]
+# `cluster-sidecar`: a `--role sidecar`, which sends each read of the cluster
+# as a Substrait plan.
+cluster-sidecar:
+  cluster: {}
+  datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file } } }
+  sidecar: { role: sidecar }
+  tags: [long]

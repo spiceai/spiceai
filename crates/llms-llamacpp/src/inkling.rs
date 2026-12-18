@@ -50,7 +50,7 @@ use llama_cpp::{Token, Vocab};
 use mistralrs_core::ToolCallResponse;
 use serde_json::value::RawValue;
 
-use crate::reply::{self, Held, Mark, Text};
+use crate::reply::{self, Block, Held, Mark, Text};
 
 const HEADER: &str = "<|message_model|>";
 const THINKING: &str = "<|content_thinking|>";
@@ -225,6 +225,18 @@ impl Reader {
         self
     }
 
+    /// Changes each text of the reply that [`Reader::after`] read from the prompt, as the client
+    /// gets it.
+    pub(crate) fn with_begun(mut self, change: impl Fn(&mut String)) -> Self {
+        change(&mut self.begun);
+        match &mut self.route {
+            Route::Header(text) | Route::Content { json: Some(text) } => change(text),
+            Route::Call { name, body } => [name, body].into_iter().for_each(change),
+            Route::Between | Route::Reasoning | Route::Content { json: None } => {}
+        }
+        self
+    }
+
     /// Reads `text` as a reply, keeping the text of the reasoning or content body it leaves
     /// open as [`Reader::begun`], and returns where the block it leaves open starts: at the
     /// header, or the content marker that opened it without one.
@@ -373,6 +385,16 @@ impl Reader {
             self.call(&name, &body);
         }
         std::mem::take(&mut self.calls)
+    }
+
+    /// Where in the reply the reader is.
+    pub(crate) fn block(&self) -> Block {
+        match &self.route {
+            Route::Between => Block::Between,
+            Route::Header(_) => Block::Header,
+            Route::Reasoning => Block::Reasoning,
+            Route::Content { .. } | Route::Call { .. } => Block::Body,
+        }
     }
 
     /// Where text read now goes ([`Reader::text`]), without reading it.
@@ -955,6 +977,48 @@ mod tests {
         assert_eq!(
             read_as(reader, "1}}<|end_message|><|content_model_end_sampling|>"),
             answer("", "", &["f({\"a\":1})"])
+        );
+    }
+
+    /// What the prompt holds only for the tokenizer is no part of what the client gets: the
+    /// text and the call the prompt began.
+    #[test]
+    fn what_a_prompt_began_can_be_changed_for_the_client() {
+        let begun = |prompt: &str, held: Held| {
+            let mut reader = Reader::new(TEST_MARKERS, names(&["f"]), held)
+                .after(prompt)
+                .with_begun(|text| *text = text.replace('#', ""));
+            (reader.begin(true), reader.route)
+        };
+        let json = "{\"a\":\"<|end_message|>";
+        assert_eq!(
+            begun(
+                "<|message_model|><|content_text|>{\"a\":\"<|end#_message|>",
+                Held::Reply
+            ),
+            (
+                json.to_string(),
+                Route::Content {
+                    json: Some(json.to_string())
+                }
+            )
+        );
+        assert_eq!(
+            begun(
+                "<|message_model|>#f<|content_invoke_tool_json|>{\"a\":\"<|end#_message|>",
+                Held::Nothing
+            ),
+            (
+                String::new(),
+                Route::Call {
+                    name: "f".to_string(),
+                    body: json.to_string()
+                }
+            )
+        );
+        assert_eq!(
+            begun("<|message_model|>#f", Held::Nothing).1,
+            Route::Header("f".to_string())
         );
     }
 

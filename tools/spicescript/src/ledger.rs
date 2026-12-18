@@ -29,7 +29,7 @@ limitations under the License.
 //! is always a reviewed change to the file.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -41,6 +41,11 @@ use serde::{Deserialize, Serialize};
 use crate::{runner::Failure, script::Script};
 
 pub const FILE: &str = "expected-failures.json";
+
+/// How a failed log check ends the lines it lists when it matched more than
+/// it lists. A `with` entry cannot vouch for lines it never saw, so a failure
+/// that says this is not explained by its cause.
+pub const UNLISTED_LINES: &str = "more matched lines not listed";
 const UNASSIGNED: &str = "unassigned";
 
 /// One expected failure.
@@ -75,6 +80,66 @@ pub struct Entry {
     /// way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_pass: bool,
+    /// A failure that follows from another check's: expected only alongside
+    /// it, and only for what it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
+}
+
+/// Ties an expected failure to another check of the same run and instance,
+/// for a failure the other one causes (a rebuild that also reloads a
+/// dataset). The failure is expected only when the other check failed too in
+/// the same run, `capture` finds at least one value in this failure's
+/// message, and every value it finds is among those `cause-capture` finds in
+/// the other failure's message. Each regex's first group is the value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct With {
+    /// The other check's ledger key.
+    pub key: String,
+    pub capture: String,
+    pub cause_capture: String,
+}
+
+impl With {
+    /// Why `failure` is not explained by the other check's failure among
+    /// `failures`, or `None` when it is.
+    fn unexplained(&self, failure: &Failure, failures: &[Failure]) -> Option<String> {
+        let Some(other) = failures
+            .iter()
+            .find(|f| f.run == failure.run && f.who == failure.who && f.key == self.key)
+        else {
+            return Some(format!(
+                "it is expected only with `{}`, which did not fail",
+                self.key
+            ));
+        };
+        let values = |pattern: &str, message: &str| -> BTreeSet<String> {
+            Regex::new(pattern).map_or_else(
+                |_| BTreeSet::new(),
+                |re| {
+                    re.captures_iter(message)
+                        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                        .collect()
+                },
+            )
+        };
+        if failure.message.contains(UNLISTED_LINES) {
+            return Some("it lists only part of the lines it matched".to_string());
+        }
+        let these = values(&self.capture, &failure.message);
+        if these.is_empty() {
+            return Some(format!("/{}/ found nothing in it", self.capture));
+        }
+        let allowed = values(&self.cause_capture, &other.message);
+        let unexplained: Vec<&String> = these.difference(&allowed).collect();
+        (!unexplained.is_empty()).then(|| {
+            format!(
+                "{unexplained:?} are not among what `{}` names ({allowed:?})",
+                self.key
+            )
+        })
+    }
 }
 
 impl Entry {
@@ -82,17 +147,37 @@ impl Entry {
         (&self.run, &self.who, &self.key, self.query)
     }
 
-    /// Whether a failure's first line, as `normalized` gives it, is this
-    /// entry's. A `pattern` sees the whole line: the part it names can lie
-    /// past the cut a signature makes, as an error in the second of several
-    /// datasets a readiness failure lists does.
-    fn matches(&self, normalized: &str) -> bool {
+    /// Whether a failure is this entry's. A signature is the failure's first
+    /// line, as [`signature`] gives it. A `pattern` sees that line whole,
+    /// normalized the same way, and, for an `assert-status` step's failure,
+    /// the line that repeats it with the status message uncut
+    /// ([`UNCUT_FIRST_LINE`]): the part a pattern names can lie past the
+    /// cut a signature makes, as an error in the second of several datasets a
+    /// readiness failure lists does, or past the cut the step makes on the
+    /// first line, as the cause at the end of a long dataset error does. No
+    /// other line (a row dump, log lines, another step's text) is matched.
+    fn matches(&self, failure: &Failure) -> bool {
         if let Some(pattern) = &self.pattern {
-            return Regex::new(pattern).is_ok_and(|re| re.is_match(normalized));
+            return Regex::new(pattern)
+                .is_ok_and(|re| pattern_lines(failure).any(|line| re.is_match(&normalized(line))));
         }
-        let signature = truncated(normalized);
+        let signature = signature(&failure.message);
         self.signature == signature || self.also.contains(&signature)
     }
+}
+
+/// How an `assert-status` failure starts the line that repeats its first line
+/// with the status message uncut, when the first line cuts it.
+pub const UNCUT_FIRST_LINE: &str = "uncut: ";
+
+/// The lines of a failure a `pattern` sees: its first, and the uncut first
+/// line of an `assert-status` step's failure.
+fn pattern_lines(failure: &Failure) -> impl Iterator<Item = &str> {
+    let status = failure.key.starts_with("assert-status:");
+    let mut lines = failure.message.split('\n');
+    let first = lines.next().unwrap_or_default();
+    std::iter::once(first)
+        .chain(lines.filter(move |line| status && line.starts_with(UNCUT_FIRST_LINE)))
 }
 
 fn failure_id(f: &Failure) -> (&str, &str, &str, Option<u64>) {
@@ -110,6 +195,9 @@ pub struct Verdict {
     pub expected: usize,
     /// Expected failures that failed another way: (now, recorded).
     pub changed: Vec<(Failure, Entry)>,
+    /// Expected failures with the recorded signature that their `with`
+    /// check does not explain: (now, recorded, why).
+    pub unexplained: Vec<(Failure, Entry, String)>,
     pub new: Vec<Failure>,
     /// Entries whose check did not fail.
     pub gone: Vec<Entry>,
@@ -138,6 +226,12 @@ impl Verdict {
                 was.signature,
                 kind(&now.message),
                 signature(&now.message)
+            ));
+        }
+        for (now, was, why) in &self.unexplained {
+            out.push(format!(
+                "{now}\nThis expected failure ({}) is expected only alongside another check, but {why}.",
+                was.group
             ));
         }
         for failure in &self.new {
@@ -189,6 +283,17 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// A ledger that holds `entries` for `script`, as its recordings file would.
+    #[cfg(test)]
+    pub(crate) fn of(script: &Script, entries: Vec<Entry>) -> Self {
+        let mut files = BTreeMap::new();
+        files.insert(
+            script.dir.clone(),
+            BTreeMap::from([(script.file_stem.clone(), entries)]),
+        );
+        Self { files }
+    }
+
     pub fn load(scripts: &[Script]) -> Result<Self> {
         let mut files = BTreeMap::new();
         for script in scripts {
@@ -205,6 +310,18 @@ impl Ledger {
                 }
             };
             for entry in entries.values().flatten() {
+                if let Some(with) = &entry.with {
+                    for pattern in [&with.capture, &with.cause_capture] {
+                        Regex::new(pattern).with_context(|| {
+                            format!(
+                                "Invalid `with` capture for {} {} in {}",
+                                entry.run,
+                                entry.key,
+                                path.display()
+                            )
+                        })?;
+                    }
+                }
                 if let Some(pattern) = &entry.pattern {
                     Regex::new(pattern).with_context(|| {
                         format!(
@@ -237,10 +354,18 @@ impl Ledger {
             match entries.iter().position(|e| e.id() == failure_id(failure)) {
                 Some(i) => {
                     matched[i] = true;
-                    if entries[i].matches(&normalized(&failure.message)) {
-                        verdict.expected += 1;
-                    } else {
+                    if !entries[i].matches(failure) {
                         verdict.changed.push((failure.clone(), entries[i].clone()));
+                    } else if let Some(why) = entries[i]
+                        .with
+                        .as_ref()
+                        .and_then(|with| with.unexplained(failure, failures))
+                    {
+                        verdict
+                            .unexplained
+                            .push((failure.clone(), entries[i].clone(), why));
+                    } else {
+                        verdict.expected += 1;
                     }
                 }
                 None => verdict.new.push(failure.clone()),
@@ -312,7 +437,7 @@ impl Ledger {
                 let (signature, also) = match previous {
                     Some(e) if e.varies => {
                         let mut also = e.also.clone();
-                        if !e.matches(&normalized(&f.message)) {
+                        if !e.matches(f) {
                             also.push(now);
                         }
                         (e.signature.clone(), also)
@@ -333,6 +458,7 @@ impl Ledger {
                     group,
                     labels: f.labels.clone(),
                     may_pass: previous.is_some_and(|e| e.may_pass),
+                    with: previous.and_then(|e| e.with.clone()),
                 }
             })
             .collect();
@@ -429,7 +555,11 @@ fn known_failing_group(dir: &Path) -> Option<String> {
 /// The broad kind of a failure, for reading the ledger.
 pub fn kind(message: &str) -> String {
     let first = message.lines().next().unwrap_or_default();
-    let kind = if first.contains("disagree") {
+    // Before the rest: a rejection's text is the engine's, which may itself
+    // say a schema "differs".
+    let kind = if first.starts_with("Spice rejected") {
+        "error"
+    } else if first.contains("disagree") {
         "disagreement"
     } else if first.contains("differs")
         || first.contains("Mismatch")
@@ -782,16 +912,12 @@ mod tests {
             group: "g".into(),
             labels: Vec::new(),
             may_pass,
+            with: None,
         }
     }
 
     fn ledger(script: &Script, entries: Vec<Entry>) -> Ledger {
-        let mut files = BTreeMap::new();
-        files.insert(
-            script.dir.clone(),
-            BTreeMap::from([(script.file_stem.clone(), entries)]),
-        );
-        Ledger { files }
+        Ledger::of(script, entries)
     }
 
     #[test]
@@ -914,6 +1040,99 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_matches_the_uncut_first_line_after_the_cut() {
+        let script = script_in("t/known-failing/g");
+        let mut bootstrap = entry("a", false);
+        bootstrap.pattern = Some(
+            "^uncut: expected status Ready, saw status=Error ready=false message=.*Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded".into(),
+        );
+        let ledger = ledger(&script, vec![bootstrap]);
+        let status = |ready: bool, cause: &str| {
+            let message = format!(
+                "Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution error: {cause}"
+            );
+            let head = "expected status Ready, saw ";
+            let mut f = failure("a");
+            f.message = format!(
+                "{head}status=Error ready={ready} message={}…\n{UNCUT_FIRST_LINE}{head}status=Error ready={ready} message={message}",
+                message.chars().take(160).collect::<String>()
+            );
+            f
+        };
+        let consumed =
+            "Bootstrap generation was consumed or superseded; its status cannot be reused";
+        let other = status(false, "the location's lease is held by another instance");
+        assert_eq!(
+            signature(&status(false, consumed).message),
+            signature(&other.message),
+            "the test needs causes the first line cannot tell apart"
+        );
+        let verdict = ledger.judge(&script, &[status(false, consumed)]);
+        assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
+        assert_eq!(
+            ledger.judge(&script, &[other]).changed.len(),
+            1,
+            "another cause of the same status is a change"
+        );
+        assert_eq!(
+            ledger
+                .judge(&script, &[status(true, consumed)])
+                .changed
+                .len(),
+            1,
+            "the same cause while the runtime reports ready is a change"
+        );
+    }
+
+    #[test]
+    fn a_pattern_sees_no_later_line_of_a_failure_but_the_uncut_first_line() {
+        let script = script_in("t/known-failing/g");
+        let drained = |key: &str| {
+            let mut e = entry("a", false);
+            e.key = key.into();
+            e.pattern = Some("Bootstrap generation was consumed or superseded".into());
+            ledger(&script, vec![e])
+        };
+        let changed = |key: &str, message: String| {
+            let mut f = failure("a");
+            f.key = key.into();
+            f.message = message;
+            let verdict = drained(key).judge(&script, &[f]);
+            (verdict.expected, verdict.changed.len())
+        };
+        let status_key = failure("a").key;
+        // The cause only in lines a step lists after its failure: a log excerpt.
+        assert_eq!(
+            changed(
+                &status_key,
+                "expected a message containing 'x'\n--- log\nERROR Execution error: Bootstrap generation was consumed or superseded".into()
+            ),
+            (0, 1),
+            "a cause in a later line is not this failure's"
+        );
+        // Nor a line that reads as a status message in another step's failure.
+        assert_eq!(
+            changed(
+                "query: SELECT 1",
+                format!(
+                    "answer differs from the expected one: RowCountMismatch {{ expected: 3, actual: 4 }}\n{UNCUT_FIRST_LINE}Execution error: Bootstrap generation was consumed or superseded"
+                )
+            ),
+            (0, 1),
+            "only an assert-status failure's uncut first line is seen"
+        );
+        assert_eq!(
+            changed(
+                &status_key,
+                format!(
+                    "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset…\n{UNCUT_FIRST_LINE}expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Execution error: Bootstrap generation was consumed or superseded"
+                )
+            ),
+            (1, 0)
+        );
+    }
+
+    #[test]
     fn entries_of_what_a_selection_left_out_are_neither_gone_nor_dropped() {
         let mut script = script_in("x");
         script.left_out.variants.insert("other".into());
@@ -1002,5 +1221,125 @@ mod tests {
             Some("clickhouse".into())
         );
         assert_eq!(known_failing_group(Path::new("test/spicescript")), None);
+    }
+
+    /// A rebuild check and the reload check its rebuild trips, on one instance.
+    fn log_failure(key: &str, message: &str) -> Failure {
+        Failure {
+            key: key.into(),
+            what: "assert-log".into(),
+            message: message.into(),
+            ..failure("c")
+        }
+    }
+
+    #[test]
+    fn a_with_entry_is_expected_only_for_what_its_cause_names() {
+        let script = script_in("t");
+        let rebuild_key = "assert-log: rebuild";
+        let reload_key = "assert-log: reload";
+        let rebuild = |datasets: &[&str]| {
+            let lines: Vec<String> = datasets
+                .iter()
+                .map(|d| {
+                    format!("WARN Dataset '{d}' will have its acceleration rebuilt from the source")
+                })
+                .collect();
+            log_failure(
+                rebuild_key,
+                &format!(
+                    "1 log problem in <path>:\n/rebuilt/ matched:\n  {}",
+                    lines.join("\n  ")
+                ),
+            )
+        };
+        let reload = |datasets: &[&str]| {
+            let lines: Vec<String> = datasets
+                .iter()
+                .map(|d| format!("INFO Loaded 200 rows (3.12 kiB) for dataset {d} in 26ms."))
+                .collect();
+            log_failure(
+                reload_key,
+                &format!(
+                    "1 log problem in <path>:\n/Loaded/ matched {} lines, expected 0\n  {}",
+                    datasets.len(),
+                    lines.join("\n  ")
+                ),
+            )
+        };
+        let mut reload_entry = entry("c", true);
+        reload_entry.key = reload_key.into();
+        reload_entry.signature = signature(&reload(&["s1"]).message);
+        reload_entry.with = Some(With {
+            key: rebuild_key.into(),
+            capture: r"for dataset (\S+) in".into(),
+            cause_capture: r"Dataset '([^']+)' will have its acceleration rebuilt".into(),
+        });
+        let mut rebuild_entry = entry("c", true);
+        rebuild_entry.key = rebuild_key.into();
+        rebuild_entry.signature = signature(&rebuild(&["s1"]).message);
+        let ledger = ledger(&script, vec![rebuild_entry, reload_entry]);
+
+        let both = ledger.judge(
+            &script,
+            &[rebuild(&["orders", "s1", "s2"]), reload(&["s2", "s1"])],
+        );
+        assert_eq!(
+            (both.expected, both.problems()),
+            (2, Vec::<String>::new()),
+            "reloads of rebuilt datasets"
+        );
+
+        let alone = ledger.judge(&script, &[reload(&["s1"])]);
+        assert_eq!(
+            (alone.expected, alone.unexplained.len()),
+            (0, 1),
+            "a reload with no rebuild: {:?}",
+            alone.problems()
+        );
+        assert!(
+            alone.problems()[0].contains("which did not fail"),
+            "{:?}",
+            alone.problems()
+        );
+
+        let other = ledger.judge(&script, &[rebuild(&["s1"]), reload(&["s1", "d4"])]);
+        assert_eq!(
+            (other.expected, other.unexplained.len()),
+            (1, 1),
+            "a reload of a dataset not rebuilt: {:?}",
+            other.problems()
+        );
+        assert!(
+            other.problems()[0].contains(r#"["d4"]"#),
+            "{:?}",
+            other.problems()
+        );
+
+        let mut partial = reload(&["s1"]);
+        partial.message = format!("{}\n  … and 3 {UNLISTED_LINES}", partial.message);
+        let capped = ledger.judge(&script, &[rebuild(&["s1"]), partial]);
+        assert_eq!(
+            (capped.expected, capped.unexplained.len()),
+            (1, 1),
+            "a reload listing only part of its lines: {:?}",
+            capped.problems()
+        );
+    }
+
+    #[test]
+    fn a_rejection_is_an_error_whatever_its_text_says() {
+        assert_eq!(
+            kind(
+                "Spice rejected it: Remote Substrait result schema differs from the planned schema"
+            ),
+            "error"
+        );
+        assert_eq!(
+            kind(
+                "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 5 }"
+            ),
+            "wrong-answer"
+        );
     }
 }

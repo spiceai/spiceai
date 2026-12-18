@@ -122,6 +122,7 @@ async fn plant_full_pre_overwrite_state(
         sequence_number: 7,
         // Position-based file: carries no keys, so no re-insert sequence.
         reinsert_sequence: None,
+        inline: None,
     };
     catalog
         .add_delete_file(delete_file)
@@ -159,6 +160,7 @@ async fn plant_full_pre_overwrite_state(
             table_id: table_id.to_string(),
             partition_key: None,
             data_ipc: ipc,
+            encoding: cayenne::inline_payload::Encoding::ArrowIpc,
             record_count: 3,
             sequence_number: 21,
             created_at: String::new(),
@@ -206,6 +208,7 @@ async fn plant_full_pre_overwrite_state(
             num_rows: 42,
             ndv_sketches: None,
             num_rows_exact: true,
+            sketched_files: Vec::new(),
         })
         .await
         .expect("upsert_table_statistics");
@@ -361,6 +364,7 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
         table_id: table_id.clone(),
         partition_key: None,
         data_ipc: ipc,
+        encoding: cayenne::inline_payload::Encoding::ArrowIpc,
         record_count: 5,
         sequence_number: 99,
         created_at: String::new(),
@@ -795,6 +799,8 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             max_sequence: n,
             digest: Some(format!("xxh3-128:{n:032x}")),
             recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         })
         .collect()
 }
@@ -867,7 +873,14 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
         &["new-a.vortex", "new-b.vortex", "new-c.vortex"],
     );
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], Some(&new_rows), None)
+        .commit_overwrite(
+            &table_id,
+            &new_snapshot,
+            None,
+            &[],
+            Some(new_rows.as_slice().into()),
+            None,
+        )
         .await
         .expect("commit_overwrite with a manifest");
 
@@ -890,7 +903,14 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
     // An empty manifest is recorded too: the new snapshot names no file.
     let empty_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &empty_snapshot, None, &[], Some(&[]), None)
+        .commit_overwrite(
+            &table_id,
+            &empty_snapshot,
+            None,
+            &[],
+            Some([].as_slice().into()),
+            None,
+        )
         .await
         .expect("commit_overwrite with an empty manifest");
     let after = probe_state(&catalog, &table_id, "overwrite_manifest").await;
@@ -924,7 +944,14 @@ async fn commit_overwrite_failing_after_its_manifest_leaves_no_rows() {
     let bad_snapshot = "not-a-uuid";
     let new_rows = manifest_rows(&table_id, bad_snapshot, &["new-a.vortex", "new-b.vortex"]);
     let failed = catalog
-        .commit_overwrite(&table_id, bad_snapshot, None, &[], Some(&new_rows), None)
+        .commit_overwrite(
+            &table_id,
+            bad_snapshot,
+            None,
+            &[],
+            Some(new_rows.as_slice().into()),
+            None,
+        )
         .await;
     let error = failed.expect_err("the flip rejects a snapshot id that is not a UUID");
     assert!(
@@ -955,16 +982,18 @@ fn statistics_of(table_id: &str, num_rows: i64) -> TableStatistics {
         num_rows,
         ndv_sketches: None,
         num_rows_exact: true,
+        sketched_files: Vec::new(),
     }
 }
 
 /// An overwrite of `table_a` given statistics that name `table_b` is rejected
 /// before it changes anything: `table_a` keeps its snapshot and both tables
-/// keep their statistics.
+/// keep their statistics. `is_expected` names the catalog's error variant.
 async fn overwrite_rejects_statistics_of_another_table(
     catalog: &dyn MetadataCatalog,
     (name_a, table_a): (&str, &str),
     table_b: &str,
+    is_expected: fn(&cayenne::catalog::CatalogError) -> bool,
 ) {
     catalog
         .upsert_table_statistics(&statistics_of(table_a, 42))
@@ -991,12 +1020,11 @@ async fn overwrite_rejects_statistics_of_another_table(
             Some(&statistics_of(table_b, 10)),
         )
         .await;
-    assert!(
-        matches!(
-            result,
-            Err(cayenne::catalog::CatalogError::InvalidOperationNoSource { .. })
-        ),
-        "an overwrite of table A with table B's statistics is rejected: {result:?}"
+    let error = result.expect_err("an overwrite of table A with table B's statistics is rejected");
+    assert!(is_expected(&error), "unexpected error variant: {error:?}");
+    assert_eq!(
+        error.to_string(),
+        format!("Invalid operation: Overwrite statistics must belong to table '{table_a}'"),
     );
 
     assert_eq!(
@@ -1031,6 +1059,12 @@ async fn commit_overwrite_rejects_statistics_of_another_table() {
         catalog.as_ref(),
         ("stats_owner_a", &table_a),
         &table_b,
+        |error| {
+            matches!(
+                error,
+                cayenne::catalog::CatalogError::InvalidOperationNoSource { .. }
+            )
+        },
     )
     .await;
 }
@@ -1066,6 +1100,17 @@ async fn object_native_commit_overwrite_rejects_statistics_of_another_table() {
                 .expect("create table"),
         );
     }
-    overwrite_rejects_statistics_of_another_table(&catalog, ("stats_owner_a", &ids[0]), &ids[1])
-        .await;
+    // The object-native catalog keeps the message as the error's source.
+    overwrite_rejects_statistics_of_another_table(
+        &catalog,
+        ("stats_owner_a", &ids[0]),
+        &ids[1],
+        |error| {
+            matches!(
+                error,
+                cayenne::catalog::CatalogError::InvalidOperationCausedBy { .. }
+            )
+        },
+    )
+    .await;
 }

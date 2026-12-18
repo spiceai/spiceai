@@ -25,11 +25,12 @@ use crate::accelerated::timestamp_metrics_utils::with_find_max_timestamp_in_stre
 use crate::federated::FederatedTable;
 use crate::filter_converter::TimestampFilterConvert;
 use crate::filter_converter::create_timestamp_filter_convert;
-use arrow::compute::{SortOptions, filter_record_batch};
+use arrow::compute::filter_record_batch;
 use arrow::{
-    array::{Array, RecordBatch, StructArray, TimestampNanosecondArray, make_comparator},
+    array::{Array, ArrayRef, RecordBatch, TimestampNanosecondArray},
     datatypes::DataType,
     error::ArrowError,
+    row::{RowConverter, Rows, SortField},
 };
 use arrow_schema::{Schema, SchemaRef};
 use arrow_tools::record_batch::{slice_memory_size, try_cast_to};
@@ -96,10 +97,11 @@ use snafu::{OptionExt, ResultExt};
 use spice_table::{LayerWalk, SpiceTable};
 use spicepod::metric::Metrics;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::time::{Duration, UNIX_EPOCH};
-use std::{cmp::Ordering, sync::Arc, time::SystemTime};
+use std::{sync::Arc, time::SystemTime};
 use telemetry::timing::MultiTimeMeasurement;
 use tokio::{
     runtime::Handle,
@@ -119,6 +121,9 @@ mod deletion;
 mod latest_by_time;
 mod published_append;
 mod slow_refresh;
+mod source_schema;
+
+pub use source_schema::SourceSchemaEvolution;
 
 /// The largest UTC offset a time may carry (+14:00), in nanoseconds.
 const MAX_UTC_OFFSET_NANOS: u128 = 14 * 3_600 * 1_000_000_000;
@@ -261,7 +266,7 @@ pub struct RefreshTaskBuilder {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag that `AcceleratedTable::scan` checks to decide whether the
@@ -293,6 +298,9 @@ pub struct RefreshTaskBuilder {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
 }
 
 impl RefreshTaskBuilder {
@@ -304,7 +312,7 @@ impl RefreshTaskBuilder {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -335,7 +343,19 @@ impl RefreshTaskBuilder {
             )),
             append_cursor_store: None,
             data_update_publisher: None,
+            source_schema_evolution: None,
         }
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
+        self
     }
 
     /// Forward each committed append refresh to the dataset's `DoExchange`
@@ -577,6 +597,7 @@ impl RefreshTaskBuilder {
             in_flight_revalidations: self.in_flight_revalidations,
             append_cursor_store: self.append_cursor_store,
             data_update_publisher: self.data_update_publisher,
+            source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
         }
@@ -648,7 +669,7 @@ pub struct RefreshTask {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag set to `true` just before status transitions to `Ready`.
@@ -677,6 +698,9 @@ pub struct RefreshTask {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
@@ -794,7 +818,7 @@ impl RefreshTask {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> RefreshTaskBuilder {
         RefreshTaskBuilder::new(
             runtime_status,
@@ -1033,24 +1057,30 @@ impl RefreshTask {
             }
             // A full refresh of a dataset whose append refresh follows its source's
             // commits reads the source pinned to its current commit and saves it, so the
-            // next append refresh reads only what lands after it.
-            RefreshMode::Full => match self.pin_full_refresh(refresh).await {
-                Ok(pinned) => {
-                    let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
-                    append_cursor_to_save = pinned.map(|read| read.cursor);
-                    match self
-                        .get_full_or_incremental_append_update_from(refresh, None, source)
-                        .await
-                    {
-                        Ok(update) if refresh.versions_by_time.is_some() => {
-                            self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
-                                .await
+            // next append refresh reads only what lands after it. Before reading, a full
+            // refresh takes a source schema change the dataset's `on_schema_change`
+            // evolves, as a restart would.
+            RefreshMode::Full => {
+                self.take_source_schema_change_unless_overridden(refresh)
+                    .await;
+                match self.pin_full_refresh(refresh).await {
+                    Ok(pinned) => {
+                        let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
+                        append_cursor_to_save = pinned.map(|read| read.cursor);
+                        match self
+                            .get_full_or_incremental_append_update_from(refresh, None, source)
+                            .await
+                        {
+                            Ok(update) if refresh.versions_by_time.is_some() => {
+                                self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
+                                    .await
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             RefreshMode::Append => match self.get_incremental_append_update(refresh).await {
                 // The source holds nothing the acceleration lacks, decided from its
                 // metadata alone: no data was scanned.
@@ -1108,7 +1138,7 @@ impl RefreshTask {
                 );
                 with_find_max_timestamp_in_stream(
                     streaming_data_update,
-                    self.federated.schema(),
+                    self.source_schema(),
                     refresh.time_column.clone(),
                     refresh.time_format,
                     source_name,
@@ -1628,7 +1658,7 @@ impl RefreshTask {
         let update_type = Self::update_type_for(refresh.mode);
         let source = match source {
             Some(source) => source,
-            None => self.federated.table_provider().await,
+            None => self.source_provider().await,
         };
         self.get_data_update(filters, &refresh, update_type, source)
             .await
@@ -1653,7 +1683,7 @@ impl RefreshTask {
         // A source that records which rows each commit added has its append refresh
         // follow its commits instead of a time window.
         if let Some(store) = self.commit_cursor_store(refresh) {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             if let Some(source) = incremental_append_source(federated_provider.as_ref()) {
                 if refresh.override_sql_raw.is_none() {
                     return self.incremental_append(refresh, source, store).await;
@@ -1851,7 +1881,7 @@ impl RefreshTask {
         let Some(store) = self.commit_cursor_store(refresh) else {
             return Ok(None);
         };
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let Some(source) = incremental_append_source(federated_provider.as_ref()) else {
             return Ok(None);
         };
@@ -2066,7 +2096,7 @@ impl RefreshTask {
         if stored_from != StoredRowsFrom::None
             && let Some(filter_converter) = self.get_accelerator_filter_converter(refresh)
         {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             let ctx = Self::create_refresh_df_context(
                 federated_provider,
                 &self.dataset_name,
@@ -2782,7 +2812,7 @@ impl RefreshTask {
     }
 
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
-        let schema = self.federated.schema();
+        let schema = self.source_schema();
         self.build_high_water_converter(&schema, refresh)
     }
 
@@ -2823,7 +2853,7 @@ impl RefreshTask {
     /// Either side being day-granular is enough. Widening the dedupe side only ever adds
     /// rows to the comparison set, so it cannot cause duplication; leaving it narrow can.
     fn day_granular_high_water_columns(&self, refresh: &Refresh) -> (bool, bool) {
-        let schemas = [self.federated.schema(), self.accelerator.schema()];
+        let schemas = [self.source_schema(), self.accelerator.schema()];
         let any_day_granular = |column: Option<&str>| {
             let Some(column) = column else { return false };
             schemas.iter().any(|schema| {
@@ -2983,8 +3013,8 @@ impl RefreshTask {
 
         // Computed columns, such as embeddings, are not compared: a model can return
         // different vectors for the same text, so a re-read row would not match its stored copy.
-        let computed_columns = computed_columns(&self.federated.table_provider().await.schema());
-        let existing_records = self
+        let computed_columns = computed_columns(&self.source_provider().await.schema());
+        let mut existing_records = self
             .stored_rows_to_compare(refresh, &filter_converter, stored_from, &computed_columns)
             .await?;
 
@@ -3048,18 +3078,26 @@ impl RefreshTask {
         // and account for it. The normalized batches exist only for comparison: use their
         // de-duplication predicate to filter the original batch, then let the ordinary write
         // path perform its normal source-to-engine cast.
+        //
+        // The index is built with the first incoming batch, so an append that brings no
+        // rows does not encode the stored ones, and a stored column of the wrong type
+        // fails the refresh where the comparison would have. The stored batches are
+        // released once encoded: only the index reads them after that.
+        let mut index: Option<OverlapIndex> = None;
         let filtered_data = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&output_schema), {
             stream! {
                 while let Some(batch) = update.data.next().await {
                     let source_batch = batch?;
                     let normalized_batch = try_cast_to(source_batch.clone(), Arc::clone(&filter_schema))
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let predicates = dedup_predicates(
-                        &normalized_batch,
-                        &existing_records,
-                        &filter_schema,
-                        &mut used,
-                    )
+                    let built = match index.take() {
+                        Some(built) => built,
+                        None => OverlapIndex::try_new(&std::mem::take(&mut existing_records), &filter_schema)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    };
+                    let predicates = index
+                        .insert(built)
+                        .predicates(&normalized_batch, &filter_schema, &mut used)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let batch = filter_record_batch(&source_batch, &predicates.into())
                         .context(super::FailedToFilterUpdatesSnafu)
@@ -3081,7 +3119,7 @@ impl RefreshTask {
         stored_from: StoredRowsFrom,
         skipped: &[String],
     ) -> Result<Vec<RecordBatch>, RetryError<super::Error>> {
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let skipped: Vec<Column> = skipped.iter().map(Column::new_unqualified).collect();
 
         // The high-water filter below must widen in step with the source-side filter in
@@ -3120,10 +3158,9 @@ impl RefreshTask {
         // appends of rows that have NULL in the time_column (a real consistency
         // bug on retry / repeated refresh / source re-emit), we additionally
         // collect *all* rows where the time column IS NULL. These "timeless"
-        // rows are then available to the exact-row StructArray comparator in
-        // filter_records, which treats two nulls in the same position as Equal
-        // (via make_comparator + Ordering::Equal). Exact duplicate NULL-time
-        // rows are now correctly filtered.
+        // rows are then available to the exact-row comparison in `OverlapIndex`,
+        // whose row encoding treats two nulls in the same position as equal.
+        // Exact duplicate NULL-time rows are now correctly filtered.
         //
         // Devil's advocate / remaining edge case (being really sure):
         // This loads the *entire historical set* of NULL-time rows on every
@@ -3186,7 +3223,7 @@ impl RefreshTask {
         &self,
         refresh: &Refresh,
     ) -> super::Result<Option<u128>> {
-        let federated = self.federated.table_provider().await;
+        let federated = self.source_provider().await;
         let ctx = Self::create_refresh_df_context(
             federated,
             &self.dataset_name,
@@ -4077,9 +4114,9 @@ fn include_source_to_table_name(name: &TableReference, source: Option<&str>) -> 
     }
 }
 
-/// `StructArray::from` panics when a column's data type does not match the filter
-/// schema field (e.g. a source type widening between the accelerated rows and the
-/// incoming update); surface it as a proper refresh error instead.
+/// Encoding a column whose data type does not match the filter schema field panics
+/// (e.g. a source type widening between the accelerated rows and the incoming update);
+/// surface it as a proper refresh error instead.
 fn ensure_dedup_column_type(
     name: &str,
     expected: &DataType,
@@ -4121,7 +4158,11 @@ fn filter_records(
     filter_schema: &SchemaRef,
     used: &mut [Vec<bool>],
 ) -> super::Result<RecordBatch> {
-    let predicates = dedup_predicates(update_data, existing_records, filter_schema, used)?;
+    let predicates = OverlapIndex::try_new(existing_records, filter_schema)?.predicates(
+        update_data,
+        filter_schema,
+        used,
+    )?;
 
     filter_record_batch(update_data, &predicates.into()).context(super::FailedToFilterUpdatesSnafu)
 }
@@ -4138,13 +4179,19 @@ fn computed_columns(schema: &Schema) -> Vec<String> {
 }
 
 /// Produces the rows in `update_data` that are absent from `existing_records`, while consuming
-/// each matching existing row at most once across the append overlap stream.
+/// each matching existing row at most once across the append overlap stream, by comparing
+/// every incoming row with every existing row. [`OverlapIndex`] computes the same result;
+/// this is the oracle its differential test compares it with.
+#[cfg(test)]
 fn dedup_predicates(
     update_data: &RecordBatch,
     existing_records: &[RecordBatch],
     filter_schema: &SchemaRef,
     used: &mut [Vec<bool>],
 ) -> super::Result<Vec<bool>> {
+    use arrow::array::{StructArray, make_comparator};
+    use std::cmp::Ordering;
+
     let mut predicates = vec![];
     let mut comparators = vec![];
 
@@ -4186,32 +4233,13 @@ fn dedup_predicates(
             make_comparator(
                 &update_struct_array,
                 &existing_struct_array,
-                SortOptions::default(),
+                arrow::compute::SortOptions::default(),
             )
             .context(super::FailedToFilterUpdatesSnafu)?,
         ));
     }
 
-    // The caller builds `used` from these same batches, so a mismatch is a bug here rather
-    // than bad input - but it must not be a silent one. Too few sets and the `zip` below
-    // would skip existing batches, under-subtracting; a set longer than its batch would
-    // hand the comparator a row index that batch does not have.
-    if used.len() != comparators.len()
-        || comparators
-            .iter()
-            .zip(used.iter())
-            .any(|((rows, _), used_rows)| *rows != used_rows.len())
-    {
-        return Err(ArrowError::ComputeError(format!(
-            "append de-duplication state does not describe the rows being compared: \
-             {} existing batches holding {} rows, against {} sets of {} claim flags",
-            comparators.len(),
-            comparators.iter().map(|(rows, _)| rows).sum::<usize>(),
-            used.len(),
-            used.iter().map(Vec::len).sum::<usize>(),
-        )))
-        .context(super::FailedToFilterUpdatesSnafu);
-    }
+    ensure_claim_flags(comparators.iter().map(|(rows, _)| *rows), used)?;
 
     for i in 0..update_data.num_rows() {
         let mut not_matched = true;
@@ -4232,6 +4260,174 @@ fn dedup_predicates(
     }
 
     Ok(predicates)
+}
+
+/// The columns of `batch` that the de-duplication compares, in `filter_schema` order,
+/// each checked to hold the type the update stream was normalized to.
+fn dedup_columns(batch: &RecordBatch, filter_schema: &SchemaRef) -> super::Result<Vec<ArrayRef>> {
+    filter_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let column_idx = batch
+                .schema()
+                .index_of(field.name())
+                .context(super::FailedToFilterUpdatesSnafu)?;
+            let column = batch.column(column_idx);
+            ensure_dedup_column_type(field.name(), field.data_type(), column.data_type())?;
+            Ok(Arc::clone(column))
+        })
+        .collect()
+}
+
+/// Checks that `used` holds one claim flag per stored row, batch by batch. The caller
+/// builds it from the same batches, so a mismatch is a bug here rather than bad input -
+/// but it must not be a silent one: too few sets would skip stored batches and
+/// under-subtract, and a set longer than its batch would index a row it does not have.
+fn ensure_claim_flags(
+    stored_rows: impl Iterator<Item = usize> + Clone,
+    used: &[Vec<bool>],
+) -> super::Result<()> {
+    if stored_rows.clone().count() == used.len()
+        && stored_rows
+            .clone()
+            .zip(used)
+            .all(|(rows, flags)| rows == flags.len())
+    {
+        return Ok(());
+    }
+    Err(ArrowError::ComputeError(format!(
+        "append de-duplication state does not describe the rows being compared: \
+         {} existing batches holding {} rows, against {} sets of {} claim flags",
+        stored_rows.clone().count(),
+        stored_rows.sum::<usize>(),
+        used.len(),
+        used.iter().map(Vec::len).sum::<usize>(),
+    )))
+    .context(super::FailedToFilterUpdatesSnafu)
+}
+
+/// The stored rows of an append's overlap window, indexed so that an incoming row is
+/// compared only with the stored rows that encode the same, rather than with every one.
+///
+/// Each row is encoded with one [`RowConverter`]: two rows encode to equal bytes exactly
+/// when they are equal as whole rows, with nulls equal to nulls and floats compared by
+/// their total order. The stored rows are grouped by the hash of their encoding, which
+/// turns the subtraction from one comparison per (incoming, stored) pair - it never
+/// finished for a 600k-row load against 600k stored rows (#15329) - into one hash lookup
+/// per incoming row.
+///
+/// The subtraction is a **multiset** (bag) subtraction: each stored row cancels at most
+/// one incoming row, across every batch of the update stream, recorded in the caller's
+/// `used` flags. Within a group the stored rows stay in stored order, and an incoming
+/// row claims the first unclaimed one that encodes equal.
+struct OverlapIndex {
+    converter: RowConverter,
+    hasher: RandomState,
+    /// The encoded rows of each stored batch, in `existing_records` order.
+    rows: Vec<Rows>,
+    /// Every stored row as (batch, row), grouped by encoding hash, in stored order
+    /// within each group.
+    positions: Vec<(usize, usize)>,
+    groups: HashMap<u64, OverlapGroup>,
+}
+
+/// One hash's run of `OverlapIndex::positions`.
+struct OverlapGroup {
+    /// Every position of the group before this one has been claimed, so a run of
+    /// identical rows is not rescanned from the start for each incoming copy.
+    first_unclaimed: usize,
+    end: usize,
+}
+
+impl OverlapIndex {
+    fn try_new(existing_records: &[RecordBatch], filter_schema: &SchemaRef) -> super::Result<Self> {
+        let fields: Vec<SortField> = filter_schema
+            .fields()
+            .iter()
+            .map(|field| SortField::new(field.data_type().clone()))
+            .collect();
+        let converter = RowConverter::new(fields).context(super::FailedToFilterUpdatesSnafu)?;
+        let hasher = RandomState::new();
+        let total_rows = existing_records.iter().map(RecordBatch::num_rows).sum();
+        let mut rows = Vec::with_capacity(existing_records.len());
+        let mut by_hash: Vec<(u64, usize, usize)> = Vec::with_capacity(total_rows);
+        for (batch_idx, existing) in existing_records.iter().enumerate() {
+            let encoded = converter
+                .convert_columns(&dedup_columns(existing, filter_schema)?)
+                .context(super::FailedToFilterUpdatesSnafu)?;
+            by_hash.extend(
+                (0..encoded.num_rows())
+                    .map(|row_idx| (hasher.hash_one(encoded.row(row_idx)), batch_idx, row_idx)),
+            );
+            rows.push(encoded);
+        }
+        // A stable sort, so each group keeps its rows in stored order.
+        by_hash.sort_by_key(|&(hash, _, _)| hash);
+
+        let mut groups: HashMap<u64, OverlapGroup> = HashMap::new();
+        for (idx, &(hash, _, _)) in by_hash.iter().enumerate() {
+            groups
+                .entry(hash)
+                .and_modify(|group| group.end = idx + 1)
+                .or_insert(OverlapGroup {
+                    first_unclaimed: idx,
+                    end: idx + 1,
+                });
+        }
+        let positions = by_hash
+            .into_iter()
+            .map(|(_, batch_idx, row_idx)| (batch_idx, row_idx))
+            .collect();
+        Ok(Self {
+            converter,
+            hasher,
+            rows,
+            positions,
+            groups,
+        })
+    }
+
+    /// The incoming rows of `update_data` to keep: `false` for each one a still-unclaimed
+    /// stored row cancels, which that row's flag in `used` then records as claimed.
+    fn predicates(
+        &mut self,
+        update_data: &RecordBatch,
+        filter_schema: &SchemaRef,
+        used: &mut [Vec<bool>],
+    ) -> super::Result<Vec<bool>> {
+        ensure_claim_flags(self.rows.iter().map(Rows::num_rows), used)?;
+        let incoming = self
+            .converter
+            .convert_columns(&dedup_columns(update_data, filter_schema)?)
+            .context(super::FailedToFilterUpdatesSnafu)?;
+        let mut predicates = Vec::with_capacity(incoming.num_rows());
+        for row in &incoming {
+            let claimed = self
+                .groups
+                .get_mut(&self.hasher.hash_one(row))
+                .and_then(|group| {
+                    while group.first_unclaimed < group.end {
+                        let (batch_idx, row_idx) = self.positions[group.first_unclaimed];
+                        if !used[batch_idx][row_idx] {
+                            break;
+                        }
+                        group.first_unclaimed += 1;
+                    }
+                    self.positions[group.first_unclaimed..group.end]
+                        .iter()
+                        .copied()
+                        .find(|&(batch_idx, row_idx)| {
+                            !used[batch_idx][row_idx] && self.rows[batch_idx].row(row_idx) == row
+                        })
+                });
+            if let Some((batch_idx, row_idx)) = claimed {
+                used[batch_idx][row_idx] = true;
+            }
+            predicates.push(claimed.is_none());
+        }
+        Ok(predicates)
+    }
 }
 
 pub(crate) fn retry_from_df_error(error: DataFusionError) -> RetryError<super::Error> {
@@ -4518,7 +4714,6 @@ mod tests {
     use spice_table::IndexLayer;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::Mutex;
     use util::fibonacci_backoff::FibonacciBackoffBuilder;
     use util::{RetryError, retry};
 
@@ -5195,7 +5390,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5294,7 +5489,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5335,7 +5530,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5694,7 +5889,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5758,7 +5953,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_data_update_publisher(Some(DataUpdatePublisher::new(
             broadcaster.clone(),
@@ -5923,7 +6118,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_data_update_publisher(Some(DataUpdatePublisher::new(
             broadcaster.clone(),
@@ -6025,7 +6220,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         task.run(refresh).await.expect("the refresh runs");
@@ -6661,7 +6856,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6780,7 +6975,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6819,9 +7014,9 @@ mod tests {
             .expect("collecting filtered data should succeed for NULL-time edge case test");
 
         // After the ACID fix (collecting time IS NULL rows into existing_records for the
-        // StructArray comparator): the exact duplicate (ts=NULL, id=99) is now correctly
-        // filtered out because make_comparator returns Equal for two nulls in the time
-        // position + matching id. Only the genuinely new higher-time row remains.
+        // exact-row comparison): the exact duplicate (ts=NULL, id=99) is now correctly
+        // filtered out because the row encoding makes two nulls in the time position
+        // equal and the ids match. Only the genuinely new higher-time row remains.
         // This is the comprehensive regression test for the nullable time_column edge
         // case in append refresh dedup. Devil's advocate: we also need to consider
         // whether large numbers of NULL-time rows could cause memory pressure — in
@@ -6990,7 +7185,7 @@ mod tests {
         );
     }
 
-    /// `make_comparator` reports two NULLs in the same position as equal, so a NULL-bearing
+    /// The row encoding makes two NULLs in the same position equal, so a NULL-bearing
     /// row takes part in the subtraction like any other - cancelled once, not once per copy.
     #[test]
     fn filter_records_subtracts_a_null_bearing_row_once() {
@@ -7031,6 +7226,110 @@ mod tests {
         assert_eq!(split, one_batch, "batching must not change the result");
     }
 
+    /// Differential test for #15329: the indexed subtraction keeps exactly the incoming
+    /// rows the pairwise comparison keeps, and claims exactly the same stored rows, over
+    /// seeded streams that repeat rows and mix nulls, `-0.0` and `0.0`, `NaN`, dictionary
+    /// values whose keys differ from batch to batch, and empty, null and null-holding lists.
+    #[test]
+    fn overlap_index_matches_the_pairwise_comparison() {
+        use arrow::array::{DictionaryArray, ListArray};
+        use arrow::datatypes::Int32Type;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new(
+                "tag",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "items",
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                true,
+            ),
+        ]));
+        let names = [Some("a"), Some("b"), Some(""), None];
+        let scores = [Some(0.0), Some(-0.0), Some(f64::NAN), Some(1.5), None];
+
+        let (mut kept_total, mut cancelled_total) = (0_usize, 0_usize);
+        for seed in 1..=200_u64 {
+            let mut state = seed;
+            let mut next = move |bound: usize| {
+                // xorshift64
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                usize::try_from(state % u64::try_from(bound).expect("bound fits u64"))
+                    .expect("the remainder fits usize")
+            };
+            let batch = |next: &mut dyn FnMut(usize) -> usize| {
+                let rows = next(12);
+                let ids: Vec<Option<i32>> = (0..rows)
+                    .map(|_| match next(4) {
+                        0 => None,
+                        n => Some(i32::try_from(n).expect("small id")),
+                    })
+                    .collect();
+                let row_names: Vec<Option<&str>> =
+                    (0..rows).map(|_| names[next(names.len())]).collect();
+                let row_scores: Vec<Option<f64>> =
+                    (0..rows).map(|_| scores[next(scores.len())]).collect();
+                // Each batch builds its own dictionary, so equal values carry different
+                // keys in different batches.
+                let tags: DictionaryArray<Int32Type> =
+                    (0..rows).map(|_| names[next(names.len())]).collect();
+                let items = ListArray::from_iter_primitive::<Int32Type, _, _>((0..rows).map(
+                    |_| match next(4) {
+                        0 => None,
+                        1 => Some(vec![]),
+                        2 => Some(vec![Some(1), None]),
+                        _ => Some(vec![Some(1)]),
+                    },
+                ));
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(ids)),
+                        Arc::new(StringArray::from(row_names)),
+                        Arc::new(Float64Array::from(row_scores)),
+                        Arc::new(tags),
+                        Arc::new(items),
+                    ],
+                )
+                .expect("batch")
+            };
+            let existing: Vec<RecordBatch> = (0..3).map(|_| batch(&mut next)).collect();
+            let incoming: Vec<RecordBatch> = (0..4).map(|_| batch(&mut next)).collect();
+
+            let fresh = || -> Vec<Vec<bool>> {
+                existing.iter().map(|b| vec![false; b.num_rows()]).collect()
+            };
+            let (mut used_pairwise, mut used_indexed) = (fresh(), fresh());
+            let mut index = OverlapIndex::try_new(&existing, &schema).expect("index builds");
+            for update in &incoming {
+                let pairwise = dedup_predicates(update, &existing, &schema, &mut used_pairwise)
+                    .expect("pairwise");
+                let indexed = index
+                    .predicates(update, &schema, &mut used_indexed)
+                    .expect("indexed");
+                assert_eq!(indexed, pairwise, "kept rows differ for seed {seed}");
+                kept_total += pairwise.iter().filter(|keep| **keep).count();
+                cancelled_total += pairwise.iter().filter(|keep| !**keep).count();
+            }
+            assert_eq!(
+                used_indexed, used_pairwise,
+                "claimed stored rows differ for seed {seed}"
+            );
+        }
+        assert!(
+            kept_total > 0 && cancelled_total > 0,
+            "the streams must both keep and cancel rows to compare anything: \
+             kept {kept_total}, cancelled {cancelled_total}"
+        );
+    }
+
     /// End-to-end regression test for #12499 through the append dedup path: the accelerator
     /// holds one copy of a row inside the overlap window while the source now holds two, so
     /// exactly one copy must be appended.
@@ -7066,7 +7365,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7147,7 +7446,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -7221,7 +7520,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         let refresh = Refresh::new(RefreshMode::Append)
@@ -7303,7 +7602,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7411,7 +7710,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7497,7 +7796,7 @@ mod tests {
             None,
             Arc::new(accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7574,7 +7873,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 

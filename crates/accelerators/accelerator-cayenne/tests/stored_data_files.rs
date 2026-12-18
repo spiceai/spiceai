@@ -296,3 +296,48 @@ async fn a_truncated_data_file_is_not_served() {
         );
     }
 }
+
+/// Regression test: a data file whose bytes changed but whose size did not
+/// (bit rot, a partial overwrite, a bad restore) used to open as healthy and
+/// serve silently wrong aggregates. Its content digest, recorded by default
+/// when the file was written, no longer matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_same_size_damaged_data_file_is_not_served() {
+    for metastore in METASTORES {
+        let dir = tempfile::tempdir().expect("dir");
+        store(dir.path(), metastore).await;
+        let file = data_files(dir.path()).remove(0);
+        let mut bytes = std::fs::read(&file).expect("read a data file");
+        let size = bytes.len();
+        let start = size / 3;
+        for byte in &mut bytes[start..(start + 4096).min(size)] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&file, &bytes).expect("damage it, keeping its size");
+        let name = file
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+
+        let error = table(&session(), dir.path(), RefreshMode::Full, metastore)
+            .await
+            .expect_err("an acceleration with a damaged file must not open as it is");
+        assert!(
+            error.starts_with(
+                "the existing acceleration of dataset 't' does not match its Cayenne metastore ("
+            ) && error.contains(&format!(
+                "do not match the content digest recorded when they were written, so their bytes are damaged: {name}"
+            )),
+            "{metastore:?}: {error}"
+        );
+
+        let error = table(&session(), dir.path(), RefreshMode::Append, metastore)
+            .await
+            .expect_err("an acceleration with a damaged file must not open as it is");
+        assert!(
+            error.contains("Failed to load table 't'"),
+            "{metastore:?}: {error}"
+        );
+    }
+}

@@ -127,6 +127,23 @@ impl From<spicepod_acceleration::RefreshMode> for RefreshMode {
     }
 }
 
+/// The connector of `from: sink`, whose rows arrive by `INSERT INTO`.
+pub const SINK_CONNECTOR: &str = "sink";
+
+/// The connector of `from: otlp:<signal>`, whose rows arrive by OpenTelemetry exports.
+pub const OTLP_CONNECTOR: &str = "otlp";
+
+/// Whether datasets of the connector named `connector` have no source: their rows arrive
+/// only by writes to the acceleration, which therefore holds the whole dataset. Such a
+/// dataset is never refreshed or rebuilt, its writes go to the acceleration alone, and
+/// Cayenne stores it as a stream of appends.
+///
+/// Takes the parsed connector name, as [`unset_refresh_mode_for_connector`] does.
+#[must_use]
+pub fn is_sink_connector(connector: &str) -> bool {
+    connector == SINK_CONNECTOR || connector == OTLP_CONNECTOR
+}
+
 /// The refresh mode a dataset runs with when its `refresh_mode` is left unset, keyed
 /// by CONNECTOR NAME.
 ///
@@ -151,9 +168,9 @@ pub fn unset_refresh_mode_for_connector(connector: &str) -> RefreshMode {
     match connector {
         // Both resolve an unset mode to `changes`.
         "debezium" | "cdc" => RefreshMode::Changes,
-        // Resolves to `disabled`: no refresh runs, but rows arrive by `INSERT INTO`
-        // and accumulate, so files still need consolidating.
-        "sink" => RefreshMode::Disabled,
+        // Resolve to `disabled`: no refresh runs, but rows arrive by `INSERT INTO` or
+        // OpenTelemetry exports and accumulate, so files still need consolidating.
+        connector if is_sink_connector(connector) => RefreshMode::Disabled,
         // `DataConnector::resolve_refresh_mode`'s default is `full`.
         _ => RefreshMode::Full,
     }
@@ -179,8 +196,9 @@ pub fn unset_refresh_mode_for_connector(connector: &str) -> RefreshMode {
 /// instances.
 ///
 /// Only a dataset the object-native Cayenne metastore holds is named: a
-/// `cayenne` acceleration in a file mode without `partition_by`. A dataset
-/// accelerated elsewhere never opens in that metastore, so a write unit
+/// `cayenne` acceleration in a file mode, with or without `partition_by`
+/// (a partitioned one is one table there, each file tagged with its key). A
+/// dataset accelerated elsewhere never opens in that metastore, so a write unit
 /// waiting for it would never open its writes.
 ///
 /// # Errors
@@ -201,7 +219,6 @@ pub async fn shared_change_consumer(
                 Ok(Engine::Cayenne)
             )
             && !matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
-            && acceleration.partition_by.is_empty()
     });
     if !in_object_native_metastore
         || dataset.from.split_once(':').map(|(connector, _)| connector) != Some("postgres")
@@ -225,7 +242,15 @@ pub async fn shared_change_consumer(
         .get(REPLICATION_SLOT_PARAM)
         .map(|slot| slot.expose_secret().trim().to_string())
         .unwrap_or_default();
-    Ok((!slot.is_empty()).then(|| format!("postgres slot {slot}")))
+    Ok((!slot.is_empty()).then(|| slot_change_consumer(&slot)))
+}
+
+/// The change source consumer that reads `PostgreSQL` replication slot `slot`:
+/// what [`shared_change_consumer`] names a dataset's by, and what a catalog
+/// names its tables' by, so every dataset on one slot shares one consumer.
+#[must_use]
+pub fn slot_change_consumer(slot: &str) -> String {
+    format!("postgres slot {slot}")
 }
 
 /// The PostgreSQL connector parameter that names a shareable replication slot.
@@ -1152,15 +1177,6 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             }
         })?;
 
-        if matches!(
-            acceleration.snapshots_reset_expiry_on_load,
-            spicepod_acceleration::SnapshotsResetExpiryOnLoad::Enabled
-        ) {
-            tracing::warn!(
-                "Resetting expiry on load is not supported by the `{engine}` acceleration engine. Ignoring snapshots_reset_expiry_on_load."
-            );
-        }
-
         let disable_federation = parse_is_query_federation_disabled(&mut params)?;
 
         let caching_ttl = parse_caching_ttl(&mut params)?;
@@ -1231,8 +1247,8 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             snapshot_behavior: SnapshotBehavior::disabled(),
             snapshots_trigger: acceleration.snapshots_trigger,
             snapshots_trigger_threshold: acceleration.snapshots_trigger_threshold,
-            snapshots_compaction: acceleration.snapshots_compaction,
-            snapshots_creation_policy: acceleration.snapshots_creation_policy,
+            snapshots_compaction: acceleration.snapshots_compaction.unwrap_or_default(),
+            snapshots_creation_policy: acceleration.snapshots_creation_policy.unwrap_or_default(),
             settings_rebuild: SettingsRebuild::default(),
         })
     }
@@ -1580,9 +1596,11 @@ mod tests {
                 serde_json::json!({ "enabled": false, "engine": "cayenne", "mode": "file" }),
                 false,
             ),
+            // A partitioned dataset is one table in the object-native metastore,
+            // its files tagged with their keys, so it shares the slot too.
             (
                 serde_json::json!({ "enabled": true, "engine": "cayenne", "mode": "file", "partition_by": ["bucket(4, id)"] }),
-                false,
+                true,
             ),
         ];
         let secrets = slot_secrets();
@@ -1700,8 +1718,20 @@ mod tests {
             unset_refresh_mode_for_connector("sink"),
             RefreshMode::Disabled
         );
+        assert_eq!(
+            unset_refresh_mode_for_connector("otlp"),
+            RefreshMode::Disabled
+        );
         // Every other connector keeps the trait default.
-        for connector in ["postgres", "s3", "spice.ai", "mysql", ""] {
+        for connector in [
+            "postgres",
+            "s3",
+            "spice.ai",
+            "mysql",
+            "",
+            "otlp_logs",
+            "sinks",
+        ] {
             assert_eq!(
                 unset_refresh_mode_for_connector(connector),
                 RefreshMode::Full,

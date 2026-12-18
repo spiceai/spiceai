@@ -42,6 +42,7 @@ use runtime_search::full_text_udtf::TextSearchTableFunc;
 use runtime_search::rerank::{RERANK_UDTF_NAME, RerankModelStores, RerankTableFunc};
 use runtime_search::rrf;
 use runtime_search::rrf::RRF_UDF_NAME;
+use runtime_search::text_match::TextMatchUdf;
 use runtime_search::udtf::{TEXT_SEARCH_UDTF_NAME, VECTOR_SEARCH_UDTF_NAME};
 use runtime_secrets::{ExposeSecret, get_params_with_secrets};
 #[cfg(not(feature = "models"))]
@@ -80,6 +81,9 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
             crate::search::util::RuntimeTableProviderExplorer,
         )),
     );
+    // `text_match(column, 'query')` — a marker the `text_match_to_index_scan` optimizer rule
+    // replaces with a scan of the column's full-text index.
+    ctx.register_udf(ScalarUDF::from(TextMatchUdf::new()));
 
     // `executor_table('endpoint','table')` — fetch a peer executor's partition
     // of a table over Flight SQL (the distributed broadcast-join primitive).
@@ -224,8 +228,11 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
     }
 
     let enabled_functions = resolve_function_params(runtime.secrets(), &enabled_functions).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&enabled_functions).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &enabled_functions,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
@@ -245,7 +252,7 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
                 }
                 ctx.register_udf(udf.as_ref().clone());
                 registered_function_names.push(decl.name.clone());
-                if function_executes_code(&decl) {
+                if decl.executes_code() {
                     add_code_executing_function(&decl.name);
                 }
                 upsert_user_function_info(info_from_decl(&decl));
@@ -267,7 +274,7 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
                 }
                 ctx.register_udtf(&decl.name, udtf);
                 registered_function_names.push(decl.name.clone());
-                if function_executes_code(&decl) {
+                if decl.executes_code() {
                     add_code_executing_function(&decl.name);
                 }
                 upsert_user_function_info(info_from_decl(&decl));
@@ -367,24 +374,12 @@ pub fn registered_table_udf_name(ctx: &SessionContext, name: &str) -> Option<Str
         .cloned()
 }
 
-/// The `from` scheme of a function declaration, lowercased: `sql`, `http`, `wasm`, ...
-fn function_scheme(decl: &Function) -> String {
-    decl.from
-        .split_once(':')
-        .map_or(decl.from.as_str(), |(scheme, _)| scheme)
-        .to_ascii_lowercase()
-}
-
-fn function_executes_code(decl: &Function) -> bool {
-    matches!(function_scheme(decl).as_str(), "http" | "https")
-}
-
 /// Whether a sidecar refuses this declaration. HTTP and WebAssembly functions
 /// run code or make requests from inside the sidecar, which guards its
 /// application's access to the cluster. SQL functions are queries over the
 /// sidecar's own catalog and are kept.
 fn sidecar_refuses_function(decl: &Function) -> bool {
-    matches!(function_scheme(decl).as_str(), "http" | "https" | "wasm")
+    matches!(decl.scheme().as_str(), "http" | "https" | "wasm")
 }
 
 /// The error logged for each function a sidecar refuses to register.
@@ -447,9 +442,10 @@ async fn resolve_function_params(
     resolved
 }
 
-pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static str {
+#[must_use]
+pub fn effective_user_function_volatility(decl: &Function) -> &'static str {
     match decl.volatility {
-        Volatility::Immutable if function_executes_code(decl) => "stable",
+        Volatility::Immutable if decl.executes_code() => "stable",
         Volatility::Immutable => "immutable",
         Volatility::Stable => "stable",
         Volatility::Volatile => "volatile",
@@ -464,11 +460,12 @@ pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static st
 /// readers is wider than the operator who wrote the Spicepod: a read-only API key, a
 /// log pipeline, a model provider. So the URL is reported the way `/v1/datasets`
 /// reports a dataset's `from`, through
-/// [`redact_source_credentials`](crate::http::v1::redact_source_credentials): the
+/// [`redact_source_credentials`](redact::redact_source_credentials): the
 /// userinfo removed and secret query values replaced, everything else as written. The
 /// request still goes to the URL as written.
-pub(crate) fn user_function_display_from(decl: &Function) -> String {
-    crate::http::v1::redact_source_credentials(&decl.from)
+#[must_use]
+pub fn user_function_display_from(decl: &Function) -> String {
+    redact::redact_source_credentials(&decl.from)
 }
 
 fn info_from_decl(decl: &Function) -> UserFunctionInfo {
@@ -588,8 +585,11 @@ async fn apply_function_diff_inner(
     let functions_to_register = refuse_sidecar_code_functions(runtime, functions_to_register);
     let functions_to_register =
         resolve_function_params(runtime.secrets(), &functions_to_register).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&functions_to_register).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &functions_to_register,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
@@ -610,7 +610,7 @@ async fn apply_function_diff_inner(
                 }
                 ctx.register_udf(udf.as_ref().clone());
                 registered_function_names.push(next.name.clone());
-                if function_executes_code(&next) {
+                if next.executes_code() {
                     add_code_executing_function(&next.name);
                 }
                 upsert_user_function_info(info_from_decl(&next));
@@ -629,7 +629,7 @@ async fn apply_function_diff_inner(
                 }
                 ctx.register_udtf(&next.name, udtf);
                 registered_function_names.push(next.name.clone());
-                if function_executes_code(&next) {
+                if next.executes_code() {
                     add_code_executing_function(&next.name);
                 }
                 upsert_user_function_info(info_from_decl(&next));
@@ -772,6 +772,7 @@ mod deny_list_registration_tests {
         json_tree::JSON_TREE_UDTF_NAME,
     };
     use runtime_search::rerank::RERANK_UDTF_NAME;
+    use runtime_search::text_match::TEXT_MATCH_UDF_NAME;
     // `EMBED_UDF_NAME` / `AI_UDF_NAME` resolve from the parent module, which
     // defines or imports them depending on the `models` feature.
     #[cfg(feature = "models")]
@@ -807,6 +808,7 @@ mod deny_list_registration_tests {
             FLATTEN_JSON_UDTF_NAME,
             JSON_TREE_UDTF_NAME,
             RERANK_UDTF_NAME,
+            TEXT_MATCH_UDF_NAME,
             runtime_decide::AI_IF_NAME,
             runtime_decide::AI_PROBABILITY_NAME,
             runtime_decide::AI_CLASSIFY_NAME,

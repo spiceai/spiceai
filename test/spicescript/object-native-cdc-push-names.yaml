@@ -1,0 +1,153 @@
+name: object-native-cdc-push-names
+duration: 47s
+description: >
+  Two instances share their accelerations through one state location on
+  RustFS (`runtime.params.cayenne_vnext`), and each writes some of the `cdc`
+  datasets. A push-CDC request (`POST /v1/datasets/{name}/cdc`) is accepted by
+  the writer under the name that resolves to a `cdc` dataset as SQL resolves
+  it, and the other instance refuses the same request with `409 Conflict`,
+  naming the writer: for a quoted mixed-case name (`'"Mixed"'`, pushed to as
+  `%22Mixed%22`), for a qualified name (`shop.events`) while a dataset of
+  another kind is named `events`, and for a source spelled `cdc/…`. A push to
+  `events` names that other dataset, so both instances refuse it and it never
+  reaches `shop.events`.
+
+sources:
+  lake: { kind: rustfs }
+  local: { kind: files }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-cdc-push-names
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: cdc:Mixed
+      name: '"Mixed"'
+      columns:
+        - { name: id, type: bigint }
+        - { name: v, type: text }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: cdc:events
+      name: shop.events
+      columns:
+        - { name: id, type: bigint }
+        - { name: v, type: text }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: cdc/slashed
+      name: slashed
+      columns:
+        - { name: id, type: bigint }
+        - { name: v, type: text }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    # Not a `cdc` dataset: a push to its name must not reach `shop.events`.
+    - from: 'file://${sources.local.path}/events.csv'
+      name: events
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  - source-exec:
+      local: |
+        events.csv: |
+          id,v
+          1,one
+  - start: {}
+    only: a
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /*/writer, equals: '${instances.a.id}', count: 3 }
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  # Three write units. B joins and asks A for its share, one unit, by the name
+  # that sorts first: `"Mixed"`. A keeps `shop.events` and `slashed`. Every
+  # later step relies on this layout (datasets list in Spicepod order).
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: '', length: 4 }
+        - { pointer: /0/name, equals: '"Mixed"' }
+        - { pointer: /0/writer, equals: '${instances.b.id}' }
+        - { pointer: /1/name, equals: shop.events }
+        - { pointer: /1/writer, equals: '${instances.a.id}' }
+        - { pointer: /2/name, equals: slashed }
+        - { pointer: /2/writer, equals: '${instances.a.id}' }
+        - { pointer: /3/name, equals: events }
+    eventually: 90s
+
+  # The quoted mixed-case name.
+  - http:
+      path: /v1/datasets/%22Mixed%22/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: &one '[{"before":null,"after":{"id":1,"v":"one"},"op":"c","ts_ms":1,"source":{}}]'
+    expect:
+      status: 409
+      body-contains: "Failed to write dataset 'Mixed' (cayenne): instance '${instances.b.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.b.id}'"
+    only: a
+  - http: { path: /v1/datasets/%22Mixed%22/cdc, method: POST, headers: { content-type: application/json }, body: *one }
+    expect: { status: 200 }
+    only: b
+
+  # The qualified name, while a dataset of another kind is named `events`.
+  - http:
+      path: /v1/datasets/shop.events/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: &two '[{"before":null,"after":{"id":2,"v":"two"},"op":"c","ts_ms":1,"source":{}}]'
+    expect:
+      status: 409
+      body-contains: "Failed to write dataset 'shop.events' (cayenne): instance '${instances.a.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.a.id}'"
+    only: b
+  - http: { path: /v1/datasets/shop.events/cdc, method: POST, headers: { content-type: application/json }, body: *two }
+    expect: { status: 200 }
+    only: a
+  # The table name alone names the other dataset, which takes no push.
+  - http: { path: /v1/datasets/events/cdc, method: POST, headers: { content-type: application/json }, body: '[{"before":null,"after":{"id":9,"v":"nine"},"op":"c","ts_ms":1,"source":{}}]' }
+    expect: { status: 404 }
+
+  # A source spelled `cdc/…`.
+  - http:
+      path: /v1/datasets/slashed/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: &three '[{"before":null,"after":{"id":3,"v":"three"},"op":"c","ts_ms":1,"source":{}}]'
+    expect:
+      status: 409
+      body-contains: "Failed to write dataset 'slashed' (cayenne): instance '${instances.a.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.a.id}'"
+    only: b
+  - http: { path: /v1/datasets/slashed/cdc, method: POST, headers: { content-type: application/json }, body: *three }
+    expect: { status: 200 }
+    only: a
+
+  # Each push the writer accepted reached its dataset, on both instances.
+  - query: SELECT id, v FROM "Mixed"
+    expect: { rows: [['1', one]] }
+    eventually: 30s
+  - query: SELECT id, v FROM shop.events
+    expect: { rows: [['2', two]] }
+    eventually: 30s
+  - query: SELECT id, v FROM slashed
+    expect: { rows: [['3', three]] }
+    eventually: 30s

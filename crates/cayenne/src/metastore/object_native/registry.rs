@@ -16,7 +16,9 @@ limitations under the License.
 
 //! The dataset registry and catalog routing.
 
-use super::{Domain, NativeCatalogConfig, OpenSummary, ValueChange, invalid, position, subject};
+use super::{
+    Domain, NativeCatalogConfig, OpenSummary, ValueChange, invalid, position, store_error, subject,
+};
 use crate::{
     catalog::{CatalogError, CatalogResult, MetadataCatalog},
     dataset_storage::{object_key_of_url, url_of_object_key},
@@ -39,6 +41,10 @@ pub(super) const REGISTRY: &str = "cayenne:datasets";
 
 /// The object in a dropped dataset's folder whose time is when it was dropped.
 pub(super) const DROPPED: &str = "dropped";
+
+/// The folder under the state location that holds the Cayenne catalog, which
+/// the location a catalog is opened at ends with.
+const STATE_LAYOUT: &str = "/cayenne/v1";
 
 /// The registry's bookkeeping key holding [`ObjectNativeCatalog::location_id`].
 const LOCATION_ID_KEY: &str = "spice_sys_location_id";
@@ -119,6 +125,11 @@ pub struct ObjectNativeCatalog {
     /// The location's store as the data files of datasets in the location use
     /// it: the same bucket, its requests measured apart from the logs'.
     data_store: Option<Arc<dyn ObjectStore>>,
+    /// The node disk cache `data_store` reads through, if any.
+    disk_cache: Option<crate::disk_cache::DiskCacheBinding>,
+    /// The location's multipart uploads begun and never completed or aborted,
+    /// when its store can list them.
+    unfinished_uploads: Option<Arc<dyn object_store_occ::UnfinishedUploads>>,
     pub(super) config: NativeCatalogConfig,
     /// The name registry's log, at the catalog's prefix. It also holds tables
     /// created before datasets had logs of their own, and positions whose key
@@ -136,6 +147,9 @@ pub struct ObjectNativeCatalog {
     /// Serializes creating and dropping datasets, and deleting a dropped
     /// dataset's folder.
     pub(super) ddl: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes opening the logs of datasets other instances created, so two
+    /// readers that find the same dataset unopened open its log once.
+    opening_logs: tokio::sync::Mutex<()>,
     /// Folders of datasets dropped in this process whose deletion is pending.
     pub(super) dropping: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// Restore-point and export holds on each table's deletions, by table id.
@@ -147,6 +161,31 @@ pub struct ObjectNativeCatalog {
     anchor: Option<Arc<str>>,
     /// The state location the catalog was opened at, as messages name it.
     location: Option<Arc<str>>,
+}
+
+/// One file of a table's committed state, by its table-relative key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedFile {
+    /// The file's table-relative key.
+    pub key: String,
+    /// The file's size in bytes, as its commit recorded it.
+    pub size: u64,
+    /// The newest sequence the file holds.
+    pub seq: i64,
+}
+
+/// The files of a table's committed state ([`ObjectNativeCatalog::cacheable_files`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheableFiles {
+    /// The data files of the snapshots a scan reads.
+    pub data: Vec<CommittedFile>,
+    /// Every deletion vector.
+    pub deletions: Vec<CommittedFile>,
+    /// The keys of data files recorded for a snapshot no scan reads yet, such
+    /// as a compaction's output before the table switches to it.
+    pub unpublished: Vec<String>,
+    /// The keys of files that left the live set and are not deleted yet.
+    pub retired: Vec<String>,
 }
 
 /// Which log holds each table.
@@ -187,12 +226,15 @@ fn sibling(prefix: &Path, name: &str) -> Path {
 }
 
 /// The write units of a catalog at `prefix` opened with `config`: `None`
-/// unless a writer lease decides which instance writes each log.
+/// unless a writer lease decides which instance writes each log. `shown` is
+/// the configured state location the duplicate-identity error names; without
+/// one (a catalog opened by object path alone) it names `prefix`.
 fn units_for(
     store: &Arc<dyn ObjectStore>,
     prefix: &Path,
     config: NativeCatalogConfig,
     groups: super::WriteUnits,
+    shown: Option<&Arc<str>>,
 ) -> Option<Arc<super::unit::Units>> {
     match config.access {
         super::Access::Leased(settings) => Some(super::unit::Units::new(
@@ -200,6 +242,7 @@ fn units_for(
             sibling(prefix, "leases"),
             settings,
             groups,
+            shown.map_or_else(|| Arc::from(prefix.as_ref()), Arc::clone),
         )),
         super::Access::Writer | super::Access::Replica => None,
     }
@@ -278,7 +321,15 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
-        Self::create_at(store, prefix, config, None, super::WriteUnits::default()).await
+        Self::create_at(
+            store,
+            prefix,
+            config,
+            None,
+            None,
+            super::WriteUnits::default(),
+        )
+        .await
     }
 
     /// Open the catalog kept in a local directory, creating it on first use. The
@@ -332,7 +383,15 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
-        Self::open_at(store, prefix, config, None, super::WriteUnits::default()).await
+        Self::open_at(
+            store,
+            prefix,
+            config,
+            None,
+            None,
+            super::WriteUnits::default(),
+        )
+        .await
     }
 
     /// Open the log of every dataset the registry names, route each table to its
@@ -352,6 +411,21 @@ impl ObjectNativeCatalog {
         let mut routes = Routes::default();
         routes.refresh(&registry, registry.tables().await);
         let entries = registry.positions_under(REGISTRY).await;
+        // Group every persisted log with the consumer it recorded before any
+        // opens: a unit opens writes only once every dataset it expects is
+        // written, so it must expect them all from the first.
+        if let Some(units) = &units {
+            futures::future::try_join_all(entries.iter().map(|(name, folder)| {
+                let datasets = datasets.clone();
+                async move {
+                    let folder = registered_folder(name, folder)?;
+                    units
+                        .adopt_recorded_consumer(name, &datasets.join(folder.as_str()))
+                        .await
+                }
+            }))
+            .await?;
+        }
         let opened = futures::future::try_join_all(entries.into_iter().map(|(name, folder)| {
             let store = Arc::clone(&store);
             let datasets = datasets.clone();
@@ -364,7 +438,7 @@ impl ObjectNativeCatalog {
                     Ok(_) => {}
                     // Registered, then the process stopped before its log was created.
                     Err(object_store::Error::NotFound { .. }) => return Ok((name, None)),
-                    Err(error) => return Err(invalid(error)),
+                    Err(error) => return Err(store_error(error)),
                 }
                 let mut domain = Domain::open_with_config(
                     store,
@@ -402,6 +476,8 @@ impl ObjectNativeCatalog {
         let catalog = Self {
             store,
             data_store: None,
+            disk_cache: None,
+            unfinished_uploads: None,
             config,
             registry,
             prefix,
@@ -411,6 +487,7 @@ impl ObjectNativeCatalog {
             location_id: std::sync::OnceLock::new(),
             units,
             ddl: Arc::new(tokio::sync::Mutex::new(())),
+            opening_logs: tokio::sync::Mutex::new(()),
             dropping: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
             anchor,
@@ -445,6 +522,28 @@ impl ObjectNativeCatalog {
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
     }
 
+    /// Whether the log of the dataset that holds `table_id` is reading its
+    /// state back, so that a read or commit for the table would wait for that
+    /// first. Sends nothing to the store and waits for nothing.
+    #[must_use]
+    pub(crate) fn reads_state_back(&self, table_id: &str) -> bool {
+        self.for_table(table_id).inner.reads_state_back()
+    }
+
+    /// The blob keys of `table_id` (`blobs/<id>`) a write of this process
+    /// holds: each uploaded without the log's state, held from before its PUT
+    /// until the commit that names it. Sends nothing to the store and waits
+    /// for nothing.
+    #[must_use]
+    pub(crate) fn held_blob_keys(&self, table_id: &str) -> HashSet<String> {
+        self.for_table(table_id)
+            .inner
+            .held_blobs
+            .held(table_id)
+            .into_iter()
+            .collect()
+    }
+
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {
         self.routes
             .read()
@@ -470,6 +569,22 @@ impl ObjectNativeCatalog {
         )
     }
 
+    /// [`Self::for_key`] for a read: when the key names a dataset whose log this
+    /// instance has not opened, and another instance writes the registry, follow the
+    /// registry and open the logs of the datasets it gained first. That instance may
+    /// have created the dataset since this one opened, and its log, not the
+    /// registry's, holds the dataset's values.
+    async fn for_key_followed(&self, key: &str) -> CatalogResult<Arc<Domain>> {
+        if let Some((_, dataset)) = key.split_once('/')
+            && !self.routes.read().by_name.contains_key(dataset)
+            && !self.registry.data_writes.allows()
+        {
+            self.registry.follow_commits("", 0).await?;
+            self.open_new_dataset_logs().await?;
+        }
+        Ok(self.for_key(key))
+    }
+
     /// The registry and every dataset's log.
     pub(super) fn domains(&self) -> Vec<Arc<Domain>> {
         let routes = self.routes.read();
@@ -490,11 +605,35 @@ impl ObjectNativeCatalog {
             .collect()
     }
 
+    /// Before dataset `name`'s table opens, wait for the unit this process
+    /// writes it under to open its writes (see [`super::unit::UnitLease::settle`]).
+    /// Called without the DDL lock, which the members it waits for are created
+    /// under.
+    pub(super) async fn settle_writer(&self, name: &str) {
+        let domain = self.routes.read().datasets.get(name).cloned();
+        if let Some(domain) = domain
+            && let Some(unit) = &domain.unit
+        {
+            unit.settle(&domain).await;
+        }
+    }
+
     /// A new dataset gets a log of its own; a partition's child table goes on its
     /// parent's log, so a drop takes both in one record.
     pub(super) async fn create_dataset(
         &self,
         options: CreateTableOptions,
+    ) -> CatalogResult<String> {
+        self.create_dataset_retrying(options, CREATE_RETRIES).await
+    }
+
+    /// [`Self::create_dataset`], which starts again, at most `retries` more
+    /// times, when the registry moved to another instance while it created the
+    /// dataset: it then waits for the dataset, or for the registry, again.
+    async fn create_dataset_retrying(
+        &self,
+        options: CreateTableOptions,
+        retries: u8,
     ) -> CatalogResult<String> {
         let name = options.table_name.clone();
         // Another instance writes the registry: it creates the dataset when it
@@ -519,6 +658,7 @@ impl ObjectNativeCatalog {
                 .datasets
                 .get(&name)
                 .is_some_and(|own| Arc::ptr_eq(own, &domain));
+            let mut options = options;
             if own {
                 self.serve_only_its_definition(
                     &name,
@@ -526,6 +666,9 @@ impl ObjectNativeCatalog {
                     options.vortex_config.definition.as_deref(),
                 )
                 .await?;
+                options.base_path = self
+                    .adopt_stored_folder(&name, &domain, options.base_path)
+                    .await?;
             }
             let id = domain.create_table(options).await?;
             let tables = domain.tables().await;
@@ -554,55 +697,165 @@ impl ObjectNativeCatalog {
         let definition = options.vortex_config.definition.clone();
         // While another dataset on its consumer is refused its copy here, the
         // new log is created under its own lease, then followed as a replica.
-        let alone = domain.write_alone().await?;
-        let created = async {
-            let id = domain.create_table(options).await?;
-            // The dataset's bookkeeping kept while it had no log moves to its log,
-            // which commits before the registry names it: a crash between leaves a
-            // log nothing names and the values where they were.
-            let moved = self.registry.positions_of(&name).await;
-            // The copy records the definition it is built from in the same commit.
-            domain
-                .commit_actions(
-                    moved
-                        .iter()
-                        .map(|((source, partition), value)| {
-                            position(source, partition, Some(value.clone()))
-                        })
-                        .chain(definition.as_deref().map(|definition| {
-                            position(
-                                DEFINITION_KEY,
-                                "",
-                                Some(definition.record().encode_to_vec()),
-                            )
-                        }))
-                        .collect(),
-                )
-                .await?;
-            domain.commit_pending().await?;
-            Ok::<_, CatalogError>((id, moved))
-        }
-        .await;
+        // A failure from here on leaves the new log unnamed, and forgets it.
+        // A create that finds the dataset registered meanwhile opens that copy.
+        let retry = options.clone();
+        let (alone, created) = match domain.write_alone().await {
+            Err(error) => (false, Err(error)),
+            Ok(alone) => (
+                alone,
+                async {
+                    let id = domain.create_table(options).await?;
+                    // The dataset's bookkeeping kept while it had no log moves
+                    // to its log, which commits before the registry names it: a
+                    // crash between leaves a log nothing names and the values
+                    // where they were.
+                    let moved = self.registry.positions_of(&name).await;
+                    // The copy records the definition it is built from in the
+                    // same commit.
+                    domain
+                        .commit_actions(
+                            moved
+                                .iter()
+                                .map(|((source, partition), value)| {
+                                    position(source, partition, Some(value.clone()))
+                                })
+                                .chain(definition.as_deref().map(|definition| {
+                                    position(
+                                        DEFINITION_KEY,
+                                        "",
+                                        Some(definition.record().encode_to_vec()),
+                                    )
+                                }))
+                                .collect(),
+                        )
+                        .await?;
+                    domain.commit_pending().await?;
+                    Ok::<_, CatalogError>((id, moved))
+                }
+                .await,
+            ),
+        };
         if alone {
             domain.end_alone().await;
         }
-        let (id, moved) = created?;
-        let mut register = vec![position(
-            REGISTRY,
-            &name,
-            Some(registry_entry(&folder, definition.as_deref())),
-        )];
-        register.extend(
-            moved
-                .iter()
-                .map(|((source, partition), _)| position(source, partition, None)),
-        );
-        self.registry.commit_actions(register).await?;
-        let tables = domain.tables().await;
-        let mut routes = self.routes.write();
-        routes.refresh(&domain, tables);
-        routes.datasets.insert(name, domain);
-        Ok(id)
+        let registration = async {
+            let (id, moved) = created?;
+            let mut register = vec![position(
+                REGISTRY,
+                &name,
+                Some(registry_entry(&folder, definition.as_deref())),
+            )];
+            register.extend(
+                moved
+                    .iter()
+                    .map(|((source, partition), _)| position(source, partition, None)),
+            );
+            // Registered only while no instance has registered the dataset and
+            // its bookkeeping is what moved: the registry may have changed
+            // writer since this create looked it up, and back again.
+            let registered = self
+                .registry
+                .register_if_unregistered(
+                    &(REGISTRY.to_string(), name.clone()),
+                    &name,
+                    &moved,
+                    register,
+                )
+                .await?;
+            Ok::<_, CatalogError>(registered.then_some(id))
+        }
+        .await;
+        let failure = match registration {
+            Ok(Some(id)) => {
+                let tables = domain.tables().await;
+                let mut routes = self.routes.write();
+                routes.refresh(&domain, tables);
+                routes.datasets.insert(name, domain);
+                return Ok(id);
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        // The log just created stays unnamed: its unit stops counting it and
+        // hands its lease back, so the folder ages and a later open reclaims it.
+        if let Some(unit) = &domain.unit {
+            unit.forget_member(&domain, &self.datasets.clone().join(folder.as_str()))
+                .await;
+        }
+        drop(domain);
+        if let Some(error) = failure {
+            // The registry moved to another instance during the create, so the
+            // registration was fenced: wait for the dataset, or the registry,
+            // again.
+            // The log just created keeps its folder, so the create starts again
+            // in a new one.
+            if retries > 0 && !self.registry.data_writes.allows() {
+                let mut retry = retry;
+                retry.base_path = self.in_new_folder(&name, retry.base_path);
+                return Box::pin(self.create_dataset_retrying(retry, retries - 1)).await;
+            }
+            return Err(error);
+        }
+        // Another instance registered the dataset, or recorded its bookkeeping,
+        // while this instance created it.
+        self.open_new_dataset_logs().await?;
+        if self.routes.read().by_name.contains_key(&name) {
+            return Box::pin(self.create_dataset_retrying(retry, retries)).await;
+        }
+        let registered_elsewhere = self
+            .registry
+            .positions_under(REGISTRY)
+            .await
+            .iter()
+            .any(|(registered, _)| *registered == name);
+        Err(invalid(if registered_elsewhere {
+            registered_log_unreadable_message(&name, &self.location())
+        } else {
+            bookkeeping_changed_message(&name, &self.location())
+        }))
+    }
+
+    /// The table path dataset `name` opens at, for a create that asked for
+    /// `base_path`. A caller that found the dataset unregistered minted a folder of
+    /// its own for it ([`new_dataset_folder`]). When another instance registered the
+    /// dataset between that lookup and this create, the minted folder is a proposal
+    /// that lost: the folder is not part of the dataset's definition, so the dataset
+    /// opens in the folder its log is in, as a lookup after the other create would
+    /// have found. That is the stored table's path, or, when its table is gone (a
+    /// drop between the two), the same data path in the log's folder, so the files
+    /// and the log still share one folder. Any other path is returned as given, so
+    /// a data location the Spicepod moved is still compared as a setting.
+    async fn adopt_stored_folder(
+        &self,
+        name: &str,
+        domain: &Domain,
+        base_path: String,
+    ) -> CatalogResult<String> {
+        let Some(minted) = self.folder_named_by(name, &base_path) else {
+            return Ok(base_path);
+        };
+        if minted == domain.folder || domain.folder.is_empty() || !self.holds_data_at(&base_path) {
+            return Ok(base_path);
+        }
+        match domain.get_table(name).await {
+            Ok(stored) if self.folder_named_by(name, &stored.path).is_some() => Ok(stored.path),
+            Ok(_) => Ok(base_path),
+            Err(CatalogError::TableNotFound { .. }) => {
+                // Built from the key, as the minted path was recognized, so any
+                // spelling of the location reads the log folder's data path.
+                let key = self
+                    .datasets
+                    .clone()
+                    .join(domain.folder.as_str())
+                    .join("data");
+                Ok(url::Url::parse(&base_path)
+                    .ok()
+                    .and_then(|url| url_of_object_key(&url, &key))
+                    .map_or(base_path, |url| url.to_string()))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Serve the copy of `name` in `domain` only when it was built from `requested`.
@@ -774,7 +1027,7 @@ impl ObjectNativeCatalog {
     /// # Errors
     /// Returns an error when the catalog must be reopened.
     pub async fn sidecar_value(&self, key: &str) -> CatalogResult<Option<Vec<u8>>> {
-        self.for_key(key).sidecar_value(key).await
+        self.for_key_followed(key).await?.sidecar_value(key).await
     }
 
     /// The bookkeeping value under `key`, recording `make()` first when there
@@ -796,7 +1049,22 @@ impl ObjectNativeCatalog {
     /// # Errors
     /// Returns an error when the catalog must be reopened.
     pub async fn sidecar_counters(&self, key: &str) -> CatalogResult<Vec<(String, i64)>> {
-        self.for_key(key).sidecar_counters(key).await
+        self.for_key_followed(key)
+            .await?
+            .sidecar_counters(key)
+            .await
+    }
+
+    /// The counter `name` kept under `key` by [`Self::advance_sidecar_counters`],
+    /// read by its name alone, whatever else `key` keeps; `None` when none was
+    /// kept, or for the empty name.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        self.for_key_followed(key)
+            .await?
+            .sidecar_counter(key, name)
+            .await
     }
 
     /// Move each named counter under `key` up to its given value, keeping the
@@ -812,6 +1080,80 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         self.for_key(key)
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
+            .await
+    }
+
+    /// Remove the counters `names` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], in one commit (or in the enclosing
+    /// deferred record); a name with no counter is skipped.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn clear_sidecar_counters(&self, key: &str, names: &[String]) -> CatalogResult<()> {
+        self.for_key(key).clear_sidecar_counters(key, names).await
+    }
+
+    /// Record `files`, all of one table and none of them named by it yet, in
+    /// their snapshots' manifests and advance the counters under `key` as
+    /// [`Self::advance_sidecar_counters`] does, in one commit: neither commits
+    /// without the other. `key` must name the files' dataset
+    /// (`<store>/<dataset>`), so both are in its log.
+    ///
+    /// Returns the path of a file the table already names, in any snapshot's
+    /// manifest or retired, when there is one; nothing commits then.
+    /// # Errors
+    /// Returns an error when the files are of several tables or of none, `key`
+    /// names another dataset, a counter name is empty, or the commit is not
+    /// accepted.
+    pub async fn add_new_snapshot_files_and_advance_counters(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        key: &str,
+        counters: &[(String, i64)],
+    ) -> CatalogResult<Option<String>> {
+        self.add_new_snapshot_files_and_advance_counters_under(files, None, &[(key, counters)])
+            .await
+    }
+
+    /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
+    /// under several keys, `(key, counters)`, each of which must name the
+    /// files' dataset: the files, every counter, and the full-text run over
+    /// the files (when given) commit together, or none.
+    /// # Errors
+    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
+    pub async fn add_new_snapshot_files_and_advance_counters_under(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        groups: &[(&str, &[(String, i64)])],
+    ) -> CatalogResult<Option<String>> {
+        let Some(first) = files.first() else {
+            return Err(invalid(format!(
+                "the counters under '{}' must commit with a table's files, and none were given",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        };
+        if files.iter().any(|file| file.table_id != first.table_id) {
+            return Err(invalid(format!(
+                "the counters under '{}' commit with the files of one table, and these are of several",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        }
+        let domain = self.for_table(&first.table_id);
+        for (key, _) in groups {
+            if !Arc::ptr_eq(&domain, &self.for_key(key)) {
+                return Err(invalid(format!(
+                    "the counters under '{key}' are not kept in the log of table '{}', so they cannot commit with its files",
+                    first.table_id
+                )));
+            }
+        }
+        domain
+            .add_new_snapshot_files_and_advance_counters(
+                &first.table_id,
+                files,
+                full_text_run,
+                groups,
+            )
             .await
     }
 
@@ -866,6 +1208,45 @@ impl TableDeletionHolds {
     }
 }
 
+/// How many times a create starts again after the registry moved to another
+/// instance while it created the dataset.
+const CREATE_RETRIES: u8 = 2;
+
+/// Where the state location and its settings are documented.
+const STATE_LOCATION_DOCS: &str =
+    "https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+
+/// Why dataset `name` could not load: another instance registered it in the
+/// state location at `location` while this instance created it, and its log
+/// could not be read yet.
+fn registered_log_unreadable_message(name: &str, location: &str) -> String {
+    format!(
+        "Dataset '{name}' (cayenne) was created by another Spice instance in the state location '{location}' while this instance created it, and its copy could not be read yet, so this instance does not serve the dataset yet. Retry loading the dataset. See: {STATE_LOCATION_DOCS}"
+    )
+}
+
+/// Why dataset `name` could not load: its bookkeeping in the state location at
+/// `location` changed while this instance created it.
+fn bookkeeping_changed_message(name: &str, location: &str) -> String {
+    format!(
+        "Dataset '{name}' (cayenne) changed in the state location '{location}' while this instance created it, so this instance did not register its copy. Retry loading the dataset. See: {STATE_LOCATION_DOCS}"
+    )
+}
+
+/// Why dataset `name` could not load: it is not registered in the state
+/// location at `location`, and `holder`, the instance that writes the
+/// location's registry when the lease names one, neither registered it nor
+/// handed the registry to this instance.
+fn unregistered_dataset_message(name: &str, holder: Option<&str>, location: &str) -> String {
+    let holder = holder.map_or_else(
+        || "another Spice instance".to_string(),
+        |holder| format!("instance '{holder}'"),
+    );
+    format!(
+        "Dataset '{name}' (cayenne) is not in the state location '{location}' yet, and {holder} writes the location's dataset registry and did not hand it to this instance, so this instance cannot create the dataset. Check that {holder} is running and can reach the state location, then retry loading the dataset. See: {STATE_LOCATION_DOCS}"
+    )
+}
+
 /// The URL of the folder holding the registry at `prefix` and `datasets/`, when
 /// `location` is that folder's URL (`s3://bucket/state/cayenne/v1` for the
 /// registry `state/cayenne/v1/catalog`).
@@ -899,9 +1280,10 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
+        shown: Option<Arc<str>>,
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
-        let units = units_for(&store, &prefix, config, groups);
+        let units = units_for(&store, &prefix, config, groups, shown.as_ref());
         let registry = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -944,18 +1326,61 @@ impl ObjectNativeCatalog {
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
         let anchor = location_anchor(location, &prefix);
+        // The configured `runtime.state.location`, which is what the duplicate-identity
+        // error names: `location` is that URL plus the catalog's own `/cayenne/v1`, and
+        // the anchor is `None` for a `file://` location and an object key otherwise.
+        let location = location.trim_end_matches('/');
+        let configured: Arc<str> =
+            Arc::from(location.strip_suffix(STATE_LAYOUT).unwrap_or(location));
+        let shown: Arc<str> = Arc::from(location);
         let (mut catalog, verb) = match store.head(&prefix.clone().join("head")).await {
             Ok(_) => (
-                Self::open_at(store, prefix, config, anchor, groups).await?,
+                Self::open_at(
+                    store,
+                    prefix,
+                    config,
+                    anchor,
+                    Some(Arc::clone(&configured)),
+                    groups,
+                )
+                .await?,
                 "Opened",
             ),
-            Err(object_store::Error::NotFound { .. }) => (
-                Self::create_at(store, prefix, config, anchor, groups).await?,
-                "Created",
-            ),
-            Err(error) => return Err(invalid(error)),
+            Err(object_store::Error::NotFound { .. }) => {
+                match Self::create_at(
+                    Arc::clone(&store),
+                    prefix.clone(),
+                    config,
+                    anchor.clone(),
+                    Some(Arc::clone(&configured)),
+                    groups.clone(),
+                )
+                .await
+                {
+                    Ok(created) => (created, "Created"),
+                    // Another instance created the metastore since the head
+                    // was read (or this create landed with its answer lost):
+                    // open the one that exists.
+                    Err(error) => match store.head(&prefix.clone().join("head")).await {
+                        Ok(_) => (
+                            Self::open_at(
+                                store,
+                                prefix,
+                                config,
+                                anchor,
+                                Some(Arc::clone(&configured)),
+                                groups,
+                            )
+                            .await?,
+                            "Opened",
+                        ),
+                        Err(_) => return Err(error),
+                    },
+                }
+            }
+            Err(error) => return Err(store_error(error)),
         };
-        catalog.location = Some(Arc::from(location.trim_end_matches('/')));
+        catalog.location = Some(shown);
         let (datasets, tables, replayed) = catalog.summary();
         let OpenSummary { lease, .. } = catalog.registry.opened;
         tracing::info!(
@@ -973,9 +1398,10 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
+        shown: Option<Arc<str>>,
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
-        let units = units_for(&store, &prefix, config, groups);
+        let units = units_for(&store, &prefix, config, groups, shown.as_ref());
         let registry = Domain::open_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -1007,9 +1433,81 @@ impl ObjectNativeCatalog {
     pub fn data_store(&self) -> Arc<dyn ObjectStore> {
         Arc::clone(self.data_store.as_ref().unwrap_or(&self.store))
     }
+    /// Datasets in the location read their data files through `cache`, which
+    /// holds them under `namespace`: [`Self::data_store`] becomes the store set
+    /// so far (by [`Self::with_data_store`]) wrapped by the cache, and the cache
+    /// holds only the committed data files and deletion vectors under
+    /// [`Self::datasets_prefix`].
+    #[must_use]
+    pub fn with_disk_cache(
+        mut self,
+        cache: Arc<object_store_cache::NodeCache>,
+        namespace: &str,
+    ) -> Self {
+        let binding =
+            crate::disk_cache::DiskCacheBinding::new(cache, namespace, self.datasets.clone());
+        self.data_store = Some(binding.wrap(self.data_store()));
+        self.disk_cache = Some(binding);
+        self
+    }
+    /// The orphan sweep of each dataset in the location aborts, through
+    /// `uploads`, the multipart uploads a write that stopped mid-upload left
+    /// under its data path. `uploads` lists the same keys as [`Self::store`].
+    #[must_use]
+    pub fn with_unfinished_uploads(
+        mut self,
+        uploads: Arc<dyn object_store_occ::UnfinishedUploads>,
+    ) -> Self {
+        self.unfinished_uploads = Some(uploads);
+        self
+    }
+    /// The location's unfinished uploads ([`Self::with_unfinished_uploads`]):
+    /// `None` for a store that cannot list them, such as an in-memory one,
+    /// whose uploads end with the process.
+    #[must_use]
+    pub fn unfinished_uploads(&self) -> Option<&Arc<dyn object_store_occ::UnfinishedUploads>> {
+        self.unfinished_uploads.as_ref()
+    }
+    /// The node disk cache [`Self::data_store`] reads through, if any.
+    #[must_use]
+    pub fn disk_cache(&self) -> Option<&crate::disk_cache::DiskCacheBinding> {
+        self.disk_cache.as_ref()
+    }
+    /// The files of `table_id`'s committed state: the data files and deletion
+    /// vectors a scan reads, with their sizes, and the retired ones not yet
+    /// deleted. `None` while a change to the table is applied but not
+    /// committed, its last commit's outcome is unknown, or a transaction
+    /// reserves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn cacheable_files(&self, table_id: &str) -> CatalogResult<Option<CacheableFiles>> {
+        self.for_table(table_id).cacheable_files(table_id).await
+    }
+    /// The keys of `table_id`'s retired files that are not deleted yet, on the
+    /// writer or a replica, for releasing what the caches hold of them; never
+    /// a license to delete one. `None` when [`Self::cacheable_files`] is, or
+    /// when the dataset's log is no longer at `revision`, the revision the
+    /// caller's table has loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_files_to_release(
+        &self,
+        table_id: &str,
+        revision: u64,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        self.for_table(table_id)
+            .retired_files_to_release(table_id, revision)
+            .await
+    }
     /// Open the logs of datasets the registry names that this catalog has not
     /// opened yet: datasets another instance created since this one opened.
     async fn open_new_dataset_logs(&self) -> CatalogResult<()> {
+        let _opening = self.opening_logs.lock().await;
+        let mut pending = Vec::new();
         for (name, folder) in self.registry.positions_under(REGISTRY).await {
             if self.routes.read().datasets.contains_key(&name) {
                 continue;
@@ -1020,8 +1518,18 @@ impl ObjectNativeCatalog {
                 Ok(_) => {}
                 // Registered, and its log not created yet.
                 Err(object_store::Error::NotFound { .. }) => continue,
-                Err(error) => return Err(invalid(error)),
+                Err(error) => return Err(store_error(error)),
             }
+            pending.push((name, folder, prefix));
+        }
+        // As in `assemble`: every new log joins the group it recorded before
+        // any opens, so a group's unit expects all of them from the first.
+        if let Some(units) = &self.units {
+            for (name, _, prefix) in &pending {
+                units.adopt_recorded_consumer(name, prefix).await?;
+            }
+        }
+        for (name, folder, prefix) in pending {
             let mut domain = Domain::open_with_config(
                 Arc::clone(&self.store),
                 prefix,
@@ -1043,11 +1551,21 @@ impl ObjectNativeCatalog {
         Ok(())
     }
 
-    /// Wait until the instance that writes the registry has registered dataset
-    /// `name`, following the registry and opening the logs of the datasets it
-    /// gains; or until this instance writes the registry itself, which then
-    /// creates the dataset. Two instances started together on an empty location
-    /// both load the dataset, and only the one writing the registry creates it.
+    /// Wait until dataset `name` is registered, following the registry and
+    /// opening the logs of the datasets it gains, or until this instance writes
+    /// the registry itself, which then creates the dataset.
+    ///
+    /// Instances started together with one Spicepod all load the dataset, and
+    /// the one writing the registry creates it, so this instance waits while
+    /// the registry still gains datasets, and a renewal period after its last
+    /// one, for up to four lease durations. When the registry stays the same
+    /// that long, or keeps changing longer, the instance writing it may not
+    /// load the dataset at all, as an instance still running the
+    /// previous Spicepod in a rolling update that adds the dataset does not:
+    /// this instance then asks for the registry's lease, which its holder hands
+    /// over at its next renewal, and creates the dataset itself. A create the
+    /// handoff interrupts on the holder is fenced, and starts again
+    /// ([`Self::create_dataset_retrying`]).
     async fn wait_for_registration(&self, name: &str) -> CatalogResult<()> {
         let lease = match self.config.access {
             super::Access::Leased(settings) => settings.duration,
@@ -1055,20 +1573,58 @@ impl ObjectNativeCatalog {
                 super::LeaseSettings::default().duration
             }
         };
-        let deadline = tokio::time::Instant::now() + lease * 4;
+        let unit = self.registry.unit.clone();
+        let started = tokio::time::Instant::now();
+        // The registry's progress defers the request only this long, about
+        // as long as instances started together take to load a Spicepod: a
+        // writer that keeps registering other datasets, but never this one, is
+        // asked all the same.
+        let patience = started + lease * 4;
+        let mut deadline = patience;
+        let mut next_request = started + lease / 3;
+        let mut registered = self.registry.positions_under(REGISTRY).await.len();
+        // Withdraws the last request when the wait ends, however it ends.
+        let mut requested = unit
+            .as_ref()
+            .map(|unit| super::unit::HandoffRequested::new(Arc::clone(unit)));
         loop {
             if self.registry.data_writes.allows() {
-                return Ok(());
+                // Datasets the previous holder registered before it handed the
+                // registry over are opened, so this instance creates none of
+                // them a second time.
+                return self.open_new_dataset_logs().await;
             }
             self.registry.follow_commits("", 0).await?;
             self.open_new_dataset_logs().await?;
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(invalid(format!(
-                    "Dataset '{name}' (cayenne) is not in the shared state location yet, and another Spice instance writes the location, so this instance waits for that instance to create it rather than create a second copy. Load the dataset on the instance that writes the location, or retry once it has."
+            let now = tokio::time::Instant::now();
+            // The registry gained datasets: its writer is loading them, and
+            // may reach this one.
+            let now_registered = self.registry.positions_under(REGISTRY).await.len();
+            if now_registered != registered {
+                registered = now_registered;
+                if now < patience {
+                    next_request = (now + lease / 3).min(patience);
+                    deadline = deadline.max(now + lease * 4);
+                }
+            }
+            if now >= deadline {
+                let holder = unit.as_ref().and_then(|unit| unit.holder_elsewhere());
+                return Err(invalid(unregistered_dataset_message(
+                    name,
+                    holder.as_deref(),
+                    &self.location(),
                 )));
+            }
+            if now >= next_request
+                && let Some(requested) = &mut requested
+            {
+                // Bounded, so a stalled write does not hold the wait past its
+                // deadline; a request cut short is withdrawn all the same.
+                let _ = tokio::time::timeout(lease / 6, requested.request()).await;
+                next_request = now + lease;
             }
             tokio::time::sleep((lease / 6).max(std::time::Duration::from_millis(50))).await;
         }
@@ -1109,6 +1665,89 @@ impl ObjectNativeCatalog {
         Ok(self.location_id.get_or_init(|| id).clone())
     }
 
+    /// Whether dataset `name` is reading its state back after a commit whose
+    /// outcome is unknown, or after another instance fenced it: its reads wait
+    /// until it finishes, and its changes are refused. `false` when no log
+    /// holds the dataset.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_reading_back(&self, name: &str) -> bool {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .is_some_and(|domain| domain.inner.reading_back.lock().is_some())
+    }
+
+    /// Table membership for accelerator initialization, which retries pending
+    /// recovery itself. Other datasets' logs do not participate in this lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog read error, including pending recovery when the table's
+    /// committed state cannot yet be read.
+    #[doc(hidden)]
+    pub async fn contains_table_for_initialization(&self, name: &str) -> CatalogResult<bool> {
+        Ok(self
+            .for_name(name)
+            .read_for_initialization()
+            .await?
+            .list_table_names()
+            .iter()
+            .any(|table| table == name))
+    }
+
+    /// Follow requests to reopen dataset `name` from what committed while this
+    /// instance's role is unchanged: the value rises with each request
+    /// ([`Self::reopen_table_once_readable`]). `None` when no log holds the
+    /// dataset.
+    #[must_use]
+    pub fn reopen_watch(&self, name: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .map(|domain| domain.reopens.subscribe())
+    }
+
+    /// Ask for the dataset that holds table `table_id` to be reopened from what
+    /// committed ([`Self::reopen_watch`]), once its log serves reads again: a
+    /// table whose write could not learn whether it committed may hold in
+    /// memory a view its state does not have, and reopening it replaces that
+    /// view with one built from the state. Waits for the log to read its state
+    /// back first, so the reopened table sees the outcome.
+    ///
+    /// Every change of the table that is buffered or in flight settles first,
+    /// committed or failed: a write cancelled while its commit was in flight
+    /// leaves that commit running, and it can still land. A table reopened
+    /// before it lands would not hold its rows, and a source replaying the
+    /// rows it never acknowledged would then store them twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read's error while the log still cannot serve reads, and
+    /// asks for nothing.
+    pub async fn reopen_table_once_readable(
+        &self,
+        table_id: &str,
+    ) -> crate::catalog::CatalogResult<()> {
+        let domain = self.for_table(table_id);
+        // Its outcome does not matter here: a change that failed will never
+        // commit, and a log stopped by an unknown outcome is read back below.
+        if let Err(error) = domain.group_flush(Some(table_id)).await {
+            tracing::debug!(
+                table_id,
+                %error,
+                "a table's pending changes settled without committing before it was reopened"
+            );
+        }
+        domain.read().await?;
+        domain
+            .reopens
+            .send_modify(|requests| *requests = requests.wrapping_add(1));
+        Ok(())
+    }
+
     /// Follow whether this instance writes dataset `name`: `true` while it
     /// does, changing when another instance takes it over or this one does.
     /// `None` when no log holds the dataset.
@@ -1128,6 +1767,27 @@ impl ObjectNativeCatalog {
     pub async fn release_writer_leases(&self) {
         if let Some(units) = &self.units {
             units.release_all().await;
+        }
+    }
+
+    /// The datasets reading from the change source consumer `consumer` are
+    /// exactly `datasets`, so one writer lease holds them all, and none is
+    /// written until all are. A catalog declares the tables it finds, on every
+    /// discovery, before it opens any new one. A no-op where no lease is held:
+    /// this instance then writes every dataset.
+    pub fn declare_consumer(&self, consumer: &str, datasets: &[String]) {
+        if let Some(units) = &self.units {
+            units.set_consumer_members(consumer, datasets);
+        }
+    }
+
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// it, or stopped retrying its load. The datasets that share its change
+    /// source consumer stop waiting for it and are written without it. A no-op
+    /// where no lease is held.
+    pub fn refuse_dataset(&self, dataset: &str) {
+        if let Some(units) = &self.units {
+            units.refuse(dataset);
         }
     }
 
@@ -1153,6 +1813,24 @@ impl ObjectNativeCatalog {
     pub fn datasets_prefix(&self) -> &Path {
         &self.datasets
     }
+    /// `base_path` with the folder it names for dataset `name`
+    /// ([`Self::folder_named_by`]) replaced by a new one, or `base_path` as given
+    /// when it names none.
+    fn in_new_folder(&self, name: &str, base_path: String) -> String {
+        if self.folder_named_by(name, &base_path).is_none() {
+            return base_path;
+        }
+        let key = self
+            .datasets
+            .clone()
+            .join(new_dataset_folder(name).as_str())
+            .join("data");
+        url::Url::parse(&base_path)
+            .ok()
+            .and_then(|url| url_of_object_key(&url, &key))
+            .map_or(base_path, |url| url.to_string())
+    }
+
     /// The folder `base_path` names for a new dataset `name`, when it is a data path
     /// `…/<datasets>/<folder>/data` in this catalog's location whose folder is one
     /// [`new_dataset_folder`] makes for `name`.
@@ -1237,9 +1915,81 @@ impl ObjectNativeCatalog {
         {
             return false;
         }
-        // `<folder>/data[/…]` under the datasets prefix.
-        key.prefix_match(&self.datasets).is_some_and(|mut rest| {
-            rest.next().is_some() && rest.next().is_some_and(|part| part.as_ref() == "data")
-        })
+        under_dataset_data(&self.datasets, &key).is_some()
+    }
+}
+
+/// The part of `key` under a dataset folder's data path,
+/// `<datasets>/<folder>/data`, without the separating `/`: empty for the data
+/// path itself, `None` when `key` is not under one.
+pub(crate) fn under_dataset_data<'a>(datasets: &Path, key: &'a Path) -> Option<&'a str> {
+    let (_folder, rest) = crate::object_relative(datasets, key)?.split_once('/')?;
+    match rest.strip_prefix("data")? {
+        "" => Some(""),
+        under => under.strip_prefix('/'),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Access, LeaseSettings, NativeCatalogConfig, WriteUnits};
+    use object_store::{ObjectStore, memory::InMemory, path::Path};
+    use std::sync::Arc;
+
+    /// The errors a dataset that cannot be registered fails with name the
+    /// instance that holds the registry, or what changed, and the fix.
+    #[test]
+    fn the_registration_errors_name_the_cause_and_the_fix() {
+        let docs = "See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+        assert_eq!(
+            super::unregistered_dataset_message("t2", Some("spice-0"), "s3://bucket/state"),
+            format!(
+                "Dataset 't2' (cayenne) is not in the state location 's3://bucket/state' yet, and instance 'spice-0' writes the location's dataset registry and did not hand it to this instance, so this instance cannot create the dataset. Check that instance 'spice-0' is running and can reach the state location, then retry loading the dataset. {docs}"
+            )
+        );
+        assert_eq!(
+            super::unregistered_dataset_message("t2", None, "s3://bucket/state"),
+            format!(
+                "Dataset 't2' (cayenne) is not in the state location 's3://bucket/state' yet, and another Spice instance writes the location's dataset registry and did not hand it to this instance, so this instance cannot create the dataset. Check that another Spice instance is running and can reach the state location, then retry loading the dataset. {docs}"
+            )
+        );
+        assert_eq!(
+            super::registered_log_unreadable_message("t2", "s3://bucket/state"),
+            format!(
+                "Dataset 't2' (cayenne) was created by another Spice instance in the state location 's3://bucket/state' while this instance created it, and its copy could not be read yet, so this instance does not serve the dataset yet. Retry loading the dataset. {docs}"
+            )
+        );
+        assert_eq!(
+            super::bookkeeping_changed_message("t2", "s3://bucket/state"),
+            format!(
+                "Dataset 't2' (cayenne) changed in the state location 's3://bucket/state' while this instance created it, so this instance did not register its copy. Retry loading the dataset. {docs}"
+            )
+        );
+    }
+
+    /// A `file://` state location has no anchor, so the duplicate-identity
+    /// error must name the configured location rather than the object key of
+    /// the registry.
+    #[test]
+    fn the_duplicate_identity_error_names_the_configured_file_location() {
+        let location = "file:///var/lib/spice/state/cayenne/v1";
+        let prefix = Path::from("var/lib/spice/state/cayenne/v1/catalog");
+        assert_eq!(super::location_anchor(location, &prefix), None);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = NativeCatalogConfig {
+            access: Access::Leased(LeaseSettings {
+                duration: std::time::Duration::from_secs(60),
+                identity: Some("w"),
+                process: Some("p"),
+            }),
+            ..NativeCatalogConfig::default()
+        };
+        let shown: Arc<str> = Arc::from("file:///var/lib/spice/state");
+        let units = super::units_for(&store, &prefix, config, WriteUnits::default(), Some(&shown))
+            .expect("a leased catalog has write units");
+        assert_eq!(units.location(), "file:///var/lib/spice/state");
+        let unnamed = super::units_for(&store, &prefix, config, WriteUnits::default(), None)
+            .expect("a leased catalog has write units");
+        assert_eq!(unnamed.location(), prefix.as_ref());
     }
 }

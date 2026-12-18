@@ -3316,6 +3316,7 @@ mod tests {
                     deletion_type: DeletionType::KeyBased,
                     sequence_number: 0,
                     reinsert_sequence: None,
+                    inline: None,
                 })
                 .await
                 .expect("add delete file");
@@ -3508,6 +3509,9 @@ mod tests {
             async fn set_schema(&self, _: &arrow_schema::SchemaRef) -> Result<()> {
                 Ok(())
             }
+            async fn record_schema(&self, _: &arrow_schema::SchemaRef) -> Result<()> {
+                Ok(())
+            }
             async fn delete(&self) -> Result<()> {
                 Ok(())
             }
@@ -3542,7 +3546,7 @@ mod tests {
             &checkpointer,
             None,
             &schema(),
-            &Arc::new(tokio::sync::Mutex::new(())),
+            &Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             &TableReference::bare("trips"),
             &Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ForceCreate(false),

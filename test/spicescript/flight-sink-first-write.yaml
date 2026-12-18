@@ -1,5 +1,5 @@
 name: flight-sink-first-write
-duration: 10s
+duration: 1s
 description: >
   A Flight DoPut can be the first write to a `sink` dataset that takes writes
   (`access: read_write`, Cayenne in file mode). A sink has no schema until its

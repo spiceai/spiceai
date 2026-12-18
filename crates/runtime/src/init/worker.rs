@@ -23,7 +23,7 @@ use telemetry::timing::TimeMeasurement;
 
 impl Runtime {
     #[cfg(feature = "models")]
-    pub(crate) async fn load_workers(self: Arc<Self>) {
+    pub async fn load_workers(self: Arc<Self>) {
         if let Some(app) = self.read_app().await {
             for worker in &app.workers {
                 let runtime = Arc::clone(&self);

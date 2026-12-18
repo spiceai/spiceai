@@ -24,6 +24,7 @@ use super::{
     },
     replay_state,
     slot::HeldReservation,
+    store_error,
 };
 use crate::catalog::CatalogResult;
 use cayenne_metastore_actions::proto;
@@ -75,9 +76,9 @@ async fn read_record(
     name: &str,
 ) -> CatalogResult<Option<bytes::Bytes>> {
     match store.get(&transactions.clone().join(txn).join(name)).await {
-        Ok(object) => Ok(Some(object.bytes().await.map_err(invalid)?)),
+        Ok(object) => Ok(Some(object.bytes().await.map_err(store_error)?)),
         Err(object_store::Error::NotFound { .. }) => Ok(None),
-        Err(error) => Err(invalid(error)),
+        Err(error) => Err(store_error(error)),
     }
 }
 
@@ -162,7 +163,7 @@ async fn intent_exists(
     {
         Ok(_) => Ok(true),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
-        Err(error) => Err(invalid(error)),
+        Err(error) => Err(store_error(error)),
     }
 }
 
@@ -369,7 +370,7 @@ async fn participant_state(
     match store.head(&log.clone().join("head")).await {
         Ok(_) => {}
         Err(object_store::Error::NotFound { .. }) => return Ok((u64::MAX, false)),
-        Err(error) => return Err(invalid(error)),
+        Err(error) => return Err(store_error(error)),
     }
     let (reader, opened) = object_store_occ::headlog::Reader::open(Arc::clone(store), log)
         .await
@@ -746,18 +747,28 @@ async fn delete_dropped_folder(
         .iter()
         .map(|meta| (meta.location.clone(), meta.size))
         .collect();
+    // The data store is no dataset's own, so its deletes count for every
+    // dataset (a staged commit then reads its files' sizes again).
+    let removal = crate::dataset_storage::note_unscoped_removal();
     let data_deleted = crate::dataset_storage::delete_in_batches(
         data_store,
         data_objects.into_iter().map(|meta| meta.location).collect(),
     )
     .await;
+    drop(removal);
     let log_deleted = crate::dataset_storage::delete_in_batches(
         store,
         log_objects.into_iter().map(|meta| meta.location).collect(),
     )
     .await;
-    for outcome in [&data_deleted, &log_deleted] {
-        if let Some(error) = &outcome.first_error {
+    let files = u64::try_from(data_deleted.deleted.len()).unwrap_or(u64::MAX);
+    let bytes = data_deleted
+        .deleted
+        .iter()
+        .map(|path| sizes.get(path).copied().unwrap_or(0))
+        .sum();
+    for outcome in [data_deleted, log_deleted] {
+        if let Some(error) = outcome.first_error {
             return Err(invalid(error));
         }
         if outcome.failed > 0 {
@@ -767,12 +778,6 @@ async fn delete_dropped_folder(
             )));
         }
     }
-    let files = u64::try_from(data_deleted.deleted.len()).unwrap_or(u64::MAX);
-    let bytes = data_deleted
-        .deleted
-        .iter()
-        .map(|path| sizes.get(path).copied().unwrap_or(0))
-        .sum();
     match store.delete(&marker).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok((files, bytes)),
         Err(error) => Err(invalid(error)),
@@ -927,6 +932,31 @@ impl ObjectNativeCatalog {
         self.for_table(table_id)
             .retire_orphans(table_id, keys)
             .await
+    }
+    /// Whether the stored head of `table_id`'s log is still at the generation
+    /// this process writes it at, so no other instance's takeover has
+    /// published; `None` when this process does not write the log. One read
+    /// of the head: a takeover can publish just after it, so this is no fence,
+    /// only a check that spares a stale instance acting on what another now
+    /// writes.
+    /// # Errors
+    /// Returns an error when the head cannot be read.
+    pub async fn head_at_own_generation(&self, table_id: &str) -> CatalogResult<Option<bool>> {
+        let domain = self.for_table(table_id);
+        let Some(generation) = domain.own_generation().await else {
+            return Ok(None);
+        };
+        let prefix = self.log_of(&domain.folder);
+        let stored = object_store_occ::headlog::head_generation(self.store.as_ref(), &prefix)
+            .await
+            .map_err(invalid)?;
+        Ok(Some(stored == Some(generation)))
+    }
+    /// The lease generation this process writes the log that holds
+    /// `table_id` at, while it writes it and the log accepts changes; `None`
+    /// otherwise. A takeover, by this process or another, moves it.
+    pub async fn writer_generation_of(&self, table_id: &str) -> Option<u64> {
+        self.for_table(table_id).writer_generation().await
     }
     /// The time the store stamped on the head of the log that holds `table_id`
     /// when it was last written: the store's clock as of the table's latest

@@ -51,7 +51,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -68,11 +68,11 @@ use crate::dataset_checkpoint::DatasetCheckpointerFactory;
 
 mod behavior;
 pub mod directory_archive;
+pub mod disabled;
 pub mod engine;
 pub mod metrics;
 pub mod notifications;
 mod retention;
-pub mod section_deprecation;
 mod writer_lease;
 pub use crate::layout::AccelerationLayout;
 pub use behavior::{SNAPSHOTS_ENTERPRISE_ONLY_MESSAGE, SnapshotBehavior, snapshots_enabled};
@@ -1039,7 +1039,7 @@ pub struct ForceCreate(pub bool);
 /// What a snapshot holds until the acceleration is copied or archived: the
 /// accelerator write lock, and optionally an engine guard such as a Cayenne pin.
 pub struct SnapshotLockGuard {
-    _write: OwnedMutexGuard<()>,
+    _write: Box<dyn Send>,
     _engine: Option<Box<dyn Send>>,
 }
 
@@ -1054,10 +1054,19 @@ impl SnapshotLockGuard {
     }
 }
 
-impl From<OwnedMutexGuard<()>> for SnapshotLockGuard {
-    fn from(write: OwnedMutexGuard<()>) -> Self {
+impl From<OwnedRwLockWriteGuard<()>> for SnapshotLockGuard {
+    fn from(write: OwnedRwLockWriteGuard<()>) -> Self {
         Self {
-            _write: write,
+            _write: Box::new(write),
+            _engine: None,
+        }
+    }
+}
+
+impl From<tokio::sync::OwnedMutexGuard<()>> for SnapshotLockGuard {
+    fn from(write: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            _write: Box::new(write),
             _engine: None,
         }
     }
@@ -4569,6 +4578,9 @@ mod tests {
         }
 
         async fn set_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
             Ok(())
         }
 
@@ -9906,6 +9918,9 @@ mod tests {
         /// rewrite to record here and `checkpointed` stays the sink for what
         /// `checkpoint` was handed.
         async fn set_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
             Ok(())
         }
 

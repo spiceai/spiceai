@@ -40,6 +40,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self
     }
 
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
+    }
+
     async fn commit_pending(&self) -> CatalogResult<()> {
         self.on_every_log(|domain| async move { domain.commit_pending().await })
             .await
@@ -112,12 +116,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
-        let _ddl = self.ddl.lock().await;
-        if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
-            // A create that names a folder whose deletion is pending keeps it.
-            self.dropping.lock().remove(&folder);
-        }
-        self.create_dataset(options).await
+        let name = options.table_name.clone();
+        let id = {
+            let _ddl = self.ddl.lock().await;
+            if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
+                // A create that names a folder whose deletion is pending keeps it.
+                self.dropping.lock().remove(&folder);
+            }
+            self.create_dataset(options).await?
+        };
+        self.settle_writer(&name).await;
+        Ok(id)
     }
 
     async fn drop_table(&self, table_name: &str) -> CatalogResult<bool> {
@@ -171,6 +180,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).commit_pending_for(table_id).await
+    }
+
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A dataset's changes apply to its in-process state before they are
+        // written, and every table opened on this catalog reads that state, so
+        // a change whose caller went away is already in what a read returns.
+        Ok(())
     }
 
     fn commits_source_positions(&self) -> bool {
@@ -248,6 +264,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self.for_table(table_id)
             .get_table_statistics(table_id)
             .await
+    }
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        self.for_table(table_id).unsketched_files(table_id).await
     }
     async fn get_snapshot_file_statistics(
         &self,
@@ -347,9 +366,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id)
+            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
             .await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
@@ -374,6 +394,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_delete_files_with_inlined_rewrite(
@@ -382,6 +403,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 updated_data,
                 deleted_inlined_ids,
                 replaced_delete_file_ids,
+                removed_files,
             )
             .await
     }
@@ -499,6 +521,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction_fenced(
@@ -507,6 +530,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 new_snapshot_id,
                 cutoff,
                 protected_snapshot_ids_to_clear,
+                read_files,
             )
             .await
     }
@@ -534,7 +558,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
@@ -543,7 +567,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 new_snapshot_id,
                 inlined,
                 delete_files,
-                files,
+                manifest,
                 table_statistics,
             )
             .await
@@ -628,9 +652,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_snapshot_files(table_id, snapshot_id, file_names)
             .await
     }
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         self.for_name(table_name)
-            .verify_existing_stored_data_files(table_name)
+            .verify_existing_stored_data_files(table_name, verify_digests)
             .await
     }
     async fn clear_snapshot_files(&self, table_id: &str) -> CatalogResult<()> {
@@ -641,12 +669,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
+        read: Option<crate::catalog::DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite_to_cold(table_id, new_snapshot_id, cold_files, keep)
+            .commit_overwrite_to_cold(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                cold_files,
+                keep,
+                read,
+            )
             .await
     }
     async fn swap_cold_tier_files(
@@ -704,6 +741,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
     ) -> CatalogResult<Vec<InlinedData>> {
         self.for_table(table_id)
             .get_inlined_data_above_sequence(table_id, after_sequence)
+            .await
+    }
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        self.for_table(table_id)
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
             .await
     }
     async fn clear_inlined_data(&self, table_id: &str) -> CatalogResult<()> {
@@ -772,6 +820,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
         self.for_table(table_id)
             .commit_inlined_mutation(
@@ -780,6 +829,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 deleted_inlined_ids,
                 data,
                 assigned_sequence,
+                delete_files,
             )
             .await
     }
@@ -790,6 +840,18 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     fn keeps_retirement_record(&self) -> bool {
         true
+    }
+    fn saves_scan_file_statistics(&self) -> bool {
+        false
+    }
+    fn committed_files_below(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        self.for_table(table_id)
+            .committed_files_below(table_id, snapshot_id, size)
     }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         self.for_table(table_id).retired_files(table_id).await
@@ -803,6 +865,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool> {
         self.for_table(table_id)
             .forget_retired_files(table_id, keys)
+            .await
+    }
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        self.for_table(table_id).replaced_snapshots(table_id).await
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .forget_replaced_snapshots(table_id, snapshots)
             .await
     }
     async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {
@@ -820,5 +897,39 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 .await?;
         }
         Ok(())
+    }
+    async fn append_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+        requires_current: bool,
+    ) -> CatalogResult<()> {
+        self.for_table(&run.table_id)
+            .append_with_full_text_run(snapshot_id, files, run, requires_current)
+            .await
+    }
+
+    async fn publish_protected_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        self.for_table(&run.table_id)
+            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+            .await
+    }
+
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .upsert_current_snapshot_files(table_id, snapshot_id, files)
+            .await
     }
 }

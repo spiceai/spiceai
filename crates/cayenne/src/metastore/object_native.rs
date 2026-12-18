@@ -27,12 +27,17 @@ use std::sync::Arc;
 mod catalog;
 mod domain;
 mod domain_catalog;
+mod group_commit;
 mod publish;
 mod registry;
 mod slot;
 mod transactions;
 mod unit;
-pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
+pub(crate) use registry::under_dataset_data;
+pub use registry::{
+    CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
+    new_dataset_folder,
+};
 pub use unit::WriteUnits;
 
 /// A lookup-index run file to retire once a data file it covers is gone
@@ -70,6 +75,11 @@ struct Domain {
     /// holder, and once this instance stops writing a log whose unit it
     /// declined. Only reported for a log with a lease.
     writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+    /// Rises each time a table of this log asks to be reopened from what
+    /// committed with its writer unchanged, after a write whose outcome it
+    /// could not learn left its in-memory view possibly different from its
+    /// state ([`ObjectNativeCatalog::reopen_watch`]).
+    reopens: tokio::sync::watch::Sender<u64>,
     /// Set while this instance's Spicepod defines the dataset differently from
     /// its copy: the instance then writes no member of the log's unit, so it
     /// never becomes the writer of a copy it does not serve.
@@ -89,6 +99,10 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// It writes the log, and its head writer is lent to the commit in flight
+    /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
+    /// needs the writer runs until the commit returns it.
+    Lent,
 }
 
 /// How a catalog opens its logs. Internal; which instance writes a dataset is
@@ -115,15 +129,70 @@ pub struct LeaseSettings {
     /// The instance identity the lease names; `None` for this process's
     /// [`util::instance_id::instance_id`]. Tests give each instance its own.
     pub identity: Option<&'static str>,
+    /// The process the lease names; `None` for this process's
+    /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
+    /// of one identity give each its own, unique in the test binary: whether a
+    /// process has seen a lease before is recorded per process name for the
+    /// whole binary.
+    pub process: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
     fn default() -> Self {
         Self {
-            duration: std::time::Duration::from_secs(30),
+            duration: writer_lease_duration(),
             identity: None,
+            process: None,
         }
     }
+}
+
+/// How long a writer lease lasts without renewal, unless an end-to-end test
+/// shortens it.
+pub const WRITER_LEASE_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Replaces [`WRITER_LEASE_DURATION`], in seconds, for end-to-end tests that
+/// wait for writing to move between instances; it only shortens the lease.
+/// Every timing of the lease derives from it: renewal, the writer's gate, the
+/// lapse, balancing and the wait for another instance's registration. Not a
+/// setting: the lease is fixed.
+const TEST_WRITER_LEASE_ENV: &str = "SPICE_TEST_CAYENNE_WRITER_LEASE_SECS";
+
+/// The writer lease duration: [`WRITER_LEASE_DURATION`], unless an end-to-end
+/// test shortens it. Every instance on one location should use the same value:
+/// another instance judges the lease lapsed after the duration its holder
+/// wrote into it, so a mismatch changes only how soon writing moves.
+#[must_use]
+pub fn writer_lease_duration() -> std::time::Duration {
+    static DURATION: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+        std::env::var(TEST_WRITER_LEASE_ENV)
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .filter(|secs| *secs > 0 && *secs < WRITER_LEASE_DURATION.as_secs())
+            .map_or(WRITER_LEASE_DURATION, std::time::Duration::from_secs)
+    });
+    *DURATION
+}
+
+/// A commit whose outcome is unknown: the prepared attempt, whose bytes and
+/// condition a resend repeats exactly, and the record it carries, applied to
+/// the state already.
+struct UnresolvedAttempt {
+    attempt: object_store_occ::headlog::PreparedAttempt,
+    record: Record,
+}
+
+/// The deferred scopes whose buffered changes a commit that has not landed
+/// carried, and the error that commit's caller got. If the log goes on without
+/// the commit (it reopens or reloads from what committed), those changes are
+/// dropped, and each scope learns it ([`crate::catalog::ScopeChanges`]).
+struct Unconfirmed {
+    scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
+    message: String,
+    /// The commit's prepared attempt, whose outcome the history the log reads
+    /// back tells without sending it again; `None` before it is prepared and
+    /// once it is known not to have landed.
+    attempt: Option<object_store_occ::headlog::PreparedAttempt>,
 }
 
 struct Inner {
@@ -154,6 +223,13 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// The commit whose outcome left the log [`Stop::Unresolved`], when its
+    /// prepared attempt is known: recovery resolves it from the head, which
+    /// takes one read once the store answers, before reopening the log.
+    unresolved_attempt: Option<UnresolvedAttempt>,
+    /// The scopes a commit that has not landed carried changes for, from the
+    /// moment it is sent until it lands or the log goes on without it.
+    unconfirmed: Option<Unconfirmed>,
     /// How the log is taken over again after a commit whose outcome is unknown.
     retake: Retake,
     /// The dataset this log holds, for what it reports; empty for the registry.
@@ -166,12 +242,32 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// Encodes each checkpoint's pages from the pages of the last one, so only
+    /// the content that changed is encoded and uploaded again; reset whenever
+    /// an upload fails or the floor state is replaced.
+    page_encoder: Arc<parking_lot::Mutex<cayenne_metastore_actions::PageEncoder>>,
+    /// The checkpoint uploading beside the commits, and its commit. Its floor
+    /// is recorded at the first commit after the upload finishes. A commit
+    /// waits for the upload only once the head lists as many batches above its
+    /// floor as `upload_backlog_bound` allows, which may be right after staging.
+    checkpoint_upload: Option<(
+        u64,
+        tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
+    )>,
     /// Changes accepted and visible on this node but not yet committed, one
     /// buffer per set of tables they touch, oldest first. A buffer commits as one
     /// record at an acknowledgement point for one of its tables, or with the
     /// next change to one of them made outside a deferred scope; another table's
     /// commit never publishes it.
     pending: Vec<Pending>,
+    /// The changes the commit in flight carries, while the head writer is lent to it.
+    in_flight: Option<group_commit::InFlight>,
+    /// The committed state, while [`Self::reader`] holds changes that have not
+    /// committed yet; `None` when it holds none. Reads that readers share are
+    /// served from it, so no reader sees a change before its commit.
+    committed: Option<Arc<DatasetStateReader>>,
+    /// Whether each buffered change committed, for the writes waiting on it.
+    outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
     /// Deletes the log's objects below its floor, off the commit path: at
@@ -187,7 +283,49 @@ struct Pending {
     /// Table ids, and `""` for changes no table owns.
     tables: std::collections::BTreeSet<String>,
     actions: Vec<Action>,
+    /// The [`group_commit::BufferOutcomes`] ids of the changes merged into it.
+    ids: Vec<u64>,
+    /// The deferred scopes that buffered these changes, each once.
+    scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
 }
+
+impl Pending {
+    /// Add `scope`, unless the buffer already holds changes of it.
+    fn add_scope(&mut self, scope: Arc<crate::catalog::ScopeChanges>) {
+        if !self.scopes.iter().any(|held| Arc::ptr_eq(held, &scope)) {
+            self.scopes.push(scope);
+        }
+    }
+}
+
+/// Sealed batches a catalog lets the head list before it checkpoints.
+///
+/// A checkpoint uploads every page of the state that changed since the last
+/// one, and a table's write buffer is part of that state: its entries hold the
+/// rows of the appends not yet moved to data files, and a flush replaces them
+/// all every few dozen commits. A checkpoint after each batch therefore writes
+/// most buffered rows a second time, megabytes every 64 commits, beside the
+/// commits that wait on the same store. Eight batches is one such upload per
+/// 512 commits at the batch record limit. A log that opens replays the batches
+/// above its floor: eight in the steady state, up to the 32 a commit lets an
+/// upload fall behind, and every record of a short run that sealed fewer.
+///
+/// A catalog whose head can list fewer than twice this many batches
+/// checkpoints at half of what it can list instead, so its batch index never
+/// fills first.
+pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
+
+/// How many of a checkpoint's pages upload at once to a local directory.
+///
+/// A local store makes each page durable with a flush of the device, which the
+/// device takes one at a time. Many at once only form a queue, and the next
+/// commit's own flushes wait behind all of it; two keep the upload moving
+/// while a commit waits behind at most those two. An object store takes pages
+/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
+/// on one local disk; a directory on a network file system gets the same two,
+/// which its upload outlasts well within the batches a commit lets it fall
+/// behind.
+pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
 
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +335,12 @@ pub struct NativeCatalogConfig {
     /// Whether this catalog writes its logs or follows another instance's.
     pub access: Access,
     /// Sealed batches listed in the head before the catalog checkpoints at the
-    /// newest one.
+    /// newest one; at most half of what the head can list
+    /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
+    /// How many of a checkpoint's pages upload at once
+    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
+    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -226,6 +368,9 @@ pub struct NativeCatalogConfig {
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
     pub retry_delay: std::time::Duration,
+    /// How long a read of a log that is reading its state back waits for it
+    /// before it fails as the stopped log does ([`READ_BACK_WAIT`]).
+    pub read_back_wait: std::time::Duration,
     /// Commit each change to a dataset's log as its own record when it is
     /// staged, even inside a deferred scope, instead of at the scope's
     /// acknowledgement point. Then every staging call is one record, so a test
@@ -239,8 +384,8 @@ impl Default for NativeCatalogConfig {
         Self {
             log: HeadLogConfig::default(),
             access: Access::Writer,
-            // Small for the prototype, so short CDC runs checkpoint.
-            checkpoint_after_batches: 1,
+            checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
+            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
@@ -248,6 +393,7 @@ impl Default for NativeCatalogConfig {
             transaction_deadline: std::time::Duration::from_secs(60),
             publish_attempts: 8,
             retry_delay: std::time::Duration::from_millis(100),
+            read_back_wait: READ_BACK_WAIT,
             commit_each_change: false,
         }
     }
@@ -273,22 +419,31 @@ fn position(source: &str, partition: &str, value: Option<Vec<u8>>) -> Action {
 /// the oldest one remembered.
 const FOLLOWED_REVISIONS_KEPT: usize = 256;
 
-fn invalid(error: impl std::fmt::Display) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
-        message: error.to_string(),
+/// A failed request to the store holding the metastore, kept as the error's source
+/// so a caller can tell an unreachable store from an invalid metastore.
+fn store_error(source: object_store::Error) -> CatalogError {
+    CatalogError::ObjectStore { source }
+}
+/// An invalid operation caused by `error`, kept as the error's source.
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
+    CatalogError::InvalidOperationCausedBy {
+        source: error.into(),
     }
 }
 /// A failed read of a log: [`CatalogError::LocationUnreachable`] when the
 /// store did not answer (a transport failure or a server error, after the
 /// store's own retries), any other error when its answer cannot be used.
 fn read_failure(error: object_store_occ::headlog::Error) -> CatalogError {
-    match &error {
+    match error {
         object_store_occ::headlog::Error::Storage {
-            source: object_store::Error::Generic { .. } | object_store::Error::JoinError { .. },
+            source:
+                source @ (object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }),
         } => CatalogError::LocationUnreachable {
-            message: error.to_string(),
+            // The text `headlog::Error::Storage` displays.
+            message: format!("Head log storage error: {source}"),
+            source,
         },
-        _ => invalid(error),
+        error => invalid(error),
     }
 }
 fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
@@ -296,6 +451,12 @@ fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
         .map_err(|_| invalid(format!("{name} is not a valid UUID: {value}")))?;
     Ok(())
 }
+
+/// How long a caller that needs what committed waits for a dataset to read its
+/// state back after a commit whose outcome is unknown: a read, or a write
+/// learning whether its own commit landed. The background read-back retries
+/// until it succeeds; a caller that waits longer gets the stopped log's error.
+pub(crate) const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// How a writer takes its log over again after a commit whose outcome is
 /// unknown.
@@ -379,6 +540,15 @@ pub(crate) fn fenced_message(dataset: &str) -> String {
 pub(crate) fn not_writer_message(dataset: &str) -> String {
     format!(
         "{} accepts no change from this table: either another Spice instance writes the dataset, or this instance took it over after the table opened and reloads it before writing. Retry the change.",
+        subject(dataset)
+    )
+}
+
+/// The refusal of a write while the renewal of this instance's writer lease
+/// has not landed before the lease could lapse.
+pub(crate) fn late_renewal_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change for now: the renewal of this instance's writer lease is late (the state location answered slowly or not at all), so this instance stops writing until the renewal lands. Retry the change.",
         subject(dataset)
     )
 }

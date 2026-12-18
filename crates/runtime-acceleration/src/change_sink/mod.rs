@@ -157,7 +157,6 @@ use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
 use datafusion::execution::context::SessionContext;
 use futures::future::BoxFuture;
-use tokio::sync::Mutex;
 
 pub use batch::{
     CdcRows, ChangeBatch, ChangeWrite, Rows, RowsWrite, ScopeKind, ScopedInput, ScopedRows,
@@ -243,6 +242,13 @@ pub struct ChangeCapabilities {
     pub deferred_deletes: bool,
     /// When the backend can apply a widening schema change.
     pub schema_evolution: SchemaEvolutionSupport,
+    /// The backend commits each write on its own, one at a time, and a write
+    /// it publishes is visible only once committed. While the previous write
+    /// publishes, the owner then coalesces the inputs that arrive into the next
+    /// burst, past its coalescing limits' age, instead of applying them at once
+    /// to wait for a commit of their own. True for the native Cayenne backend
+    /// on a table in `runtime.state.location`.
+    pub coalesces_while_publishing: bool,
 }
 
 /// Storage completion for a successful operation. Deferred fences are local to
@@ -340,7 +346,7 @@ pub struct ChangeSinkContext {
     pub table: Arc<dyn TableProvider>,
     /// Serializes sink writes with other writers of the same accelerated
     /// table. The runtime passes the table's shared write mutex.
-    pub write_lock: Arc<Mutex<()>>,
+    pub write_lock: Arc<crate::write_lock::AcceleratorWriteLock>,
 }
 
 impl ChangeSinkContext {
@@ -349,7 +355,7 @@ impl ChangeSinkContext {
         Self {
             dataset_name,
             table,
-            write_lock: Arc::new(Mutex::new(())),
+            write_lock: Arc::new(crate::write_lock::AcceleratorWriteLock::new()),
         }
     }
 }

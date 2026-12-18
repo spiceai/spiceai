@@ -602,3 +602,246 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
         ROWS
     );
 }
+
+/// An UPDATE holds its table's `write_lock` while it rereads the rows it
+/// changes. On a table that serves another instance's commits, that read
+/// confirms the head, which takes the same lock: it refuses the write instead
+/// of waiting for the lock its own statement holds, with the refusal of a
+/// write already running. A read under another table's lock still confirms
+/// the head and answers.
+#[tokio::test]
+async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
+    let (_writer, replica, table) = writer_and_replica().await;
+
+    let own = Arc::new(table.write_lock_arc().lock_owned().await);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::provider::write_lock_held::scope(own, plan_and_run(&replica)),
+    )
+    .await
+    .expect("the read returns rather than wait for the lock its task holds")
+    .expect_err("the read under the table's own write lock is refused");
+    let expected = runtime_status::write_stopped_off_writer_message(TABLE, None);
+    assert!(
+        refused.to_string().contains(&expected),
+        "expected '{expected}', got: {refused}"
+    );
+
+    let other = Arc::new(Arc::new(tokio::sync::Mutex::new(())).lock_owned().await);
+    let rows = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::provider::write_lock_held::scope(other, plan_and_run(&replica)),
+    )
+    .await
+    .expect("the read under another lock answers")
+    .expect("the read under another lock succeeds");
+    assert_eq!(rows, ROWS);
+}
+
+/// A writer whose gate lapses serves from the head and reuses views within
+/// its lag, but never one captured before its own acknowledged commit: the
+/// commit changed what a scan reads, whatever the view's age.
+#[tokio::test]
+async fn a_writer_whose_gate_lapses_never_serves_a_view_from_before_its_own_commit() {
+    let (_bucket, _data_url, writer, table) = writer().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    assert_eq!(
+        plan_and_run(&writer)
+            .await
+            .expect("the writer reads its rows"),
+        ROWS
+    );
+    writer
+        .sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the writer's delete")
+        .collect()
+        .await
+        .expect("the writer's delete");
+
+    table.table_writes.hold_until_boot_ns(0);
+    assert!(
+        table.serves_from_writer(),
+        "precondition: with its gate lapsed, the table serves from the head"
+    );
+    assert_eq!(
+        plan_and_run(&writer)
+            .await
+            .expect("the lapsed writer reads"),
+        ROWS / 2,
+        "the lapsed writer served a view from before its own acknowledged delete"
+    );
+}
+
+/// A read under the table's own `write_lock` is refused even when a view
+/// within the lag could serve it: the statement holding the lock writes on
+/// what it reads, and a view up to the lag old could lose an update.
+#[tokio::test]
+async fn a_replica_read_under_its_own_write_lock_refuses_a_view_within_the_lag() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("the replica's first query"),
+        ROWS
+    );
+
+    let own = Arc::new(table.write_lock_arc().lock_owned().await);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::provider::write_lock_held::scope(own, plan_and_run(&replica)),
+    )
+    .await
+    .expect("the read returns rather than wait for the lock its task holds")
+    .expect_err("the read under the table's own write lock is refused");
+    let expected = runtime_status::write_stopped_off_writer_message(TABLE, None);
+    assert!(
+        refused.to_string().contains(&expected),
+        "expected '{expected}', got: {refused}"
+    );
+}
+
+/// A scan on a session marked `CurrentScanView` (the runtime marks a write
+/// statement's) confirms the head even when the replica holds a view within
+/// its lag, so a write reads every commit acknowledged before it started;
+/// a query on an unmarked session still serves the view.
+#[tokio::test]
+async fn a_write_statements_read_of_a_replica_confirms_the_head_within_the_lag() {
+    let (writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    let write_statement = SessionContext::new_with_config(
+        util::session_state::session_config()
+            .with_extension(Arc::new(util::session_state::CurrentScanView)),
+    );
+    write_statement
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replica's table on the write statement's session");
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("the replica's first query"),
+        ROWS
+    );
+    writer
+        .sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the writer's delete")
+        .collect()
+        .await
+        .expect("the writer's delete");
+
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query within the lag"),
+        ROWS,
+        "precondition: within its lag a query serves the view from before the delete"
+    );
+    assert_eq!(
+        plan_and_run(&write_statement)
+            .await
+            .expect("the write statement's read"),
+        ROWS / 2,
+        "a write statement's read served a view from before an acknowledged delete"
+    );
+}
+
+/// The replica's view build publishes its view for other queries whether or
+/// not the query that started it is still there. A query that reuses that view
+/// within the lag reads it: the head was confirmed before the build, so its
+/// files are kept for the retention from then.
+#[test]
+fn a_view_whose_first_query_went_away_still_serves_the_next() {
+    // One blocking thread, so occupying it holds the view build back.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a runtime with one blocking thread")
+        .block_on(async {
+            let (_writer, replica, table) = writer_and_replica().await;
+            table.set_replica_view_lag(Duration::from_hours(1));
+            // Views build in the background, as on a served table.
+            table
+                .weak_self
+                .set(Arc::downgrade(&table))
+                .expect("the table has no self-reference yet");
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            *table.test_post_scan_input_validation_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    task::spawn_blocking(move || held.recv());
+                })
+            }));
+            let mut first = Box::pin(plan_scan(&replica));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while table.scan_view_cache.in_flight.lock().is_empty() {
+                    assert!(
+                        futures::poll!(first.as_mut()).is_pending(),
+                        "precondition: the first query waits for its view"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the first query starts a view build");
+            drop(first);
+            assert!(
+                table.scan_view_cache.latest_complete.load().is_none(),
+                "precondition: the first query went away before its view was built"
+            );
+            release.send(()).expect("release the view build");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while table.scan_view_cache.latest_complete.load().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the build publishes its view without the first query");
+            assert_ne!(
+                cached_view(&table).raw.scan_guard.current_at_boot_ns(),
+                0,
+                "the view was published without when its files were known current"
+            );
+            let rows = tokio::time::timeout(Duration::from_secs(30), plan_and_run(&replica))
+                .await
+                .expect("the second query finishes")
+                .expect("a query of the published view");
+            assert_eq!(rows, ROWS);
+        });
+}
+
+/// A view captured without a head read, as one under way when the table lost
+/// its write lease is, proves nothing about its files. A replica's query
+/// confirms the head rather than reuse it, whatever its age, and answers.
+#[tokio::test]
+async fn a_replica_query_never_reuses_a_view_captured_without_a_head_read() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    table
+        .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
+        .await
+        .expect("capture a view without a head read");
+    assert_eq!(
+        cached_view(&table).raw.scan_guard.current_at_boot_ns(),
+        0,
+        "precondition: the cached view was never known current"
+    );
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query after an unconfirmed capture"),
+        ROWS
+    );
+}
+
+/// Plan the replica's scan of every row and run it.
+async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usize> {
+    let plan = replica
+        .sql(&format!("SELECT id, v FROM {TABLE}"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    run(replica, &plan).await
+}

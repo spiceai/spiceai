@@ -17,7 +17,7 @@ limitations under the License.
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow::array::{ArrayRef, RecordBatch, UInt64Array, new_null_array};
 use arrow::compute::take;
 use arrow::datatypes::{FieldRef, Schema};
 use arrow::error::ArrowError;
@@ -280,7 +280,7 @@ fn project_primary_key(batch: &RecordBatch, pk: &[String]) -> Result<RecordBatch
 }
 
 /// The rows of `batch` at `rows`, in order, as a new `RecordBatch`.
-fn take_rows(batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch, ArrowError> {
+pub(crate) fn take_rows(batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch, ArrowError> {
     let indices = rows
         .iter()
         .map(|&r| {
@@ -303,7 +303,7 @@ fn take_rows(batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch, ArrowEr
 /// gets its augmented values, and every other row keeps its original data with
 /// null for any column the indexes derived. The output aligns 1:1 with the
 /// original `op` / `primary_keys` columns that `replace_change_batch_data` reuses.
-fn scatter_upserts(
+pub(crate) fn scatter_upserts(
     original: &RecordBatch,
     augmented: &[RecordBatch],
     upsert_rows: &[usize],
@@ -331,25 +331,34 @@ fn scatter_upserts(
     // Inverse map: for each original row, `Some(i)` if it is the i-th upsert row,
     // else null. `take` then places the augmented value at the upsert rows and
     // null everywhere else.
-    let mut inverse: Vec<Option<u64>> = vec![None; original.num_rows()];
-    for (i, &row) in upsert_rows.iter().enumerate() {
-        let i = u64::try_from(i)
-            .map_err(|e| ArrowError::CastError(format!("upsert index {i}: {e}")))?;
-        inverse[row] = Some(i);
-    }
-    let scatter_index = UInt64Array::from(inverse);
-
+    let scatter_index = if upsert_rows.is_empty() || upsert_rows.len() == original.num_rows() {
+        None
+    } else {
+        let mut inverse: Vec<Option<u64>> = vec![None; original.num_rows()];
+        for (i, &row) in upsert_rows.iter().enumerate() {
+            let i = u64::try_from(i)
+                .map_err(|e| ArrowError::CastError(format!("upsert index {i}: {e}")))?;
+            inverse[row] = Some(i);
+        }
+        Some(UInt64Array::from(inverse))
+    };
     let mut fields: Vec<FieldRef> = Vec::with_capacity(augmented.num_columns());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(augmented.num_columns());
     for (idx, field) in augmented.schema().fields().iter().enumerate() {
-        if let Some(original_column) = original.column_by_name(field.name()) {
+        if let Ok(original_idx) = original.schema_ref().index_of(field.name()) {
             // An original column: forward its full-length version untouched.
-            fields.push(Arc::clone(field));
-            columns.push(Arc::clone(original_column));
+            fields.push(Arc::clone(&original.schema_ref().fields()[original_idx]));
+            columns.push(Arc::clone(original.column(original_idx)));
         } else {
             // A derived column: scatter the augmented values to their upsert rows,
             // null for every non-upsert row, so the field must read as nullable.
-            columns.push(take(augmented.column(idx), &scatter_index, None)?);
+            columns.push(if let Some(indices) = &scatter_index {
+                take(augmented.column(idx), indices, None)?
+            } else if upsert_rows.is_empty() {
+                new_null_array(field.data_type(), original.num_rows())
+            } else {
+                Arc::clone(augmented.column(idx))
+            });
             fields.push(Arc::new(field.as_ref().clone().with_nullable(true)));
         }
     }

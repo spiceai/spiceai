@@ -1,5 +1,5 @@
 name: object-native-schema-changes
-duration: 151s
+duration: 152s
 description: >
   Three instances share one object-native state location and one Postgres
   source under CDC. a and c run a Spicepod whose `on_schema_change` evolves
@@ -8,8 +8,10 @@ description: >
   column and widens another, and every instance serves the new schema without
   a restart, b included. The writer is then killed just after it applies a
   schema change, and the instance that takes over, and the one that follows
-  it, serve the new column too. Every answer is checked against the source by
-  column name, on a local state location and in an object store.
+  it, serve the new column too. Queries running on every instance across the
+  changes never fail and never see a row twice. Every answer is checked
+  against the source by column name, on a local state location and in an
+  object store.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -90,6 +92,21 @@ steps:
     eventually: 60s
     only: [b, c]
 
+  # Queries keep running on every instance across the schema changes below:
+  # each answer, before or after a change, holds each of the 200 original rows,
+  # which no step deletes, and every row once, with no error. The range is
+  # written with `>=` and `<=`: the same query with `BETWEEN` fails on the
+  # writer while the schema changes (#17494,
+  # `known-failing/schema-evolution/object-native-in-flight-between.yaml`).
+  # Once #17494 is fixed, write the range with `BETWEEN` here and delete that
+  # script, which this one makes redundant.
+  - background:
+      id: in-flight
+      query: SELECT count(DISTINCT id) FILTER (WHERE id >= 1 AND id <= 200) = 200 AS all_rows, count(*) = count(DISTINCT id) AS unique_ids FROM t
+      expect: { all_rows: 'true', unique_ids: 'true' }
+      every: 100ms
+    only: [a, b, c]
+
   # The source adds a column. a's policy evolves the copy, and the replicas
   # serve the new column without a restart: b too, whose own Spicepod would
   # not have evolved it.
@@ -124,6 +141,8 @@ steps:
     eventually: 30s
     only: [a, b, c]
     when: { policy: sync_all_columns }
+  - stop-background: { id: in-flight }
+    only: [a, b, c]
 
   # The writer is killed just after it applies a schema change. The instance
   # that takes over writes on from the committed copy, and every survivor

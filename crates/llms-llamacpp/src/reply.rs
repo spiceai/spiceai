@@ -24,6 +24,7 @@ use mistralrs_core::{
     CalledFunction, ToolCallResponse, ToolCallType, reasoning_parsers::harmony::is_harmony_template,
 };
 
+use crate::prompt::Prompt;
 use crate::{harmony, inkling};
 
 /// What a grammar holds a reply to, as llama.cpp's server holds it: the whole reply, or none
@@ -44,6 +45,19 @@ pub(crate) enum Text {
     Content,
     /// Read into a header, or a call's arguments, or dropped: nothing to send.
     Held,
+}
+
+/// Where in a reply its reader is, which tells which of the reply's tokens are reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Block {
+    /// Between blocks, where text is content (Inkling).
+    Between,
+    /// A header, which names the block that follows it.
+    Header,
+    /// A reasoning block's body.
+    Reasoning,
+    /// The body of any other block: content, a call, or a dropped message.
+    Body,
 }
 
 /// What a marker does to the reply.
@@ -105,21 +119,22 @@ impl Format {
         tools: Vec<String>,
         held: Held,
         parallel: bool,
-        prompt: &str,
+        prompt: &Prompt,
         conversation: Option<&str>,
     ) -> Reply {
+        let text = prompt.markup();
+        let unbroken = |part: &mut String| *part = prompt.unbroken(part);
         match self {
             Self::Harmony(markers) => Reply::Harmony(
-                harmony::Reader::new(markers, tools, held).after(harmony::reply_text(
-                    &markers,
-                    prompt,
-                    conversation,
-                )),
+                harmony::Reader::new(markers, tools, held)
+                    .after(harmony::reply_text(&markers, text, conversation))
+                    .with_begun(unbroken),
             ),
             Self::Inkling(markers) => Reply::Inkling(
                 inkling::Reader::new(markers, tools, held)
                     .parallel_calls(parallel)
-                    .after(inkling::reply_text(&markers, prompt, conversation)),
+                    .after(inkling::reply_text(&markers, text, conversation))
+                    .with_begun(unbroken),
             ),
         }
     }
@@ -133,8 +148,9 @@ pub(crate) enum Reply {
 }
 
 impl Reply {
-    /// The reply's text the prompt wrote, which the grammar is to be advanced over before the
-    /// reply goes on from where the prompt left it; empty when there is none to advance over.
+    /// The part of [`Prompt::markup`] that the prompt wrote of the reply, which the grammar is to
+    /// be advanced over before the reply goes on from where the prompt left it; empty when there
+    /// is none to advance over.
     pub(crate) fn pending(&self) -> &str {
         match self {
             Self::Harmony(reader) => reader.pending(),
@@ -193,6 +209,14 @@ impl Reply {
         match self {
             Self::Harmony(reader) => reader.in_header(),
             Self::Inkling(reader) => reader.in_header(),
+        }
+    }
+
+    /// Where in the reply the reader is.
+    pub(crate) fn block(&self) -> Block {
+        match self {
+            Self::Harmony(reader) => reader.block(),
+            Self::Inkling(reader) => reader.block(),
         }
     }
 

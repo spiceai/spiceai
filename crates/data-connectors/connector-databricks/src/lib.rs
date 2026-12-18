@@ -439,13 +439,8 @@ impl Databricks {
                             .await?
                     }
                     AuthCredentials::WorkloadIdentity(identity) => {
-                        Self::get_workload_identity_token_provider(
-                            component,
-                            endpoint,
-                            identity,
-                            &token_provider_registry,
-                        )
-                        .await?
+                        Self::get_workload_identity_token_provider(component, endpoint, identity)
+                            .await?
                     }
                 };
 
@@ -557,13 +552,7 @@ impl Databricks {
                 Self::get_u2m_token_provider(endpoint, client_id, &token_provider_registry).await?
             }
             AuthCredentials::WorkloadIdentity(identity) => {
-                Self::get_workload_identity_token_provider(
-                    component,
-                    endpoint,
-                    identity,
-                    &token_provider_registry,
-                )
-                .await?
+                Self::get_workload_identity_token_provider(component, endpoint, identity).await?
             }
         })
     }
@@ -653,13 +642,9 @@ impl Databricks {
             }
 
             AuthCredentials::WorkloadIdentity(identity) => {
-                let token_provider = Self::get_workload_identity_token_provider(
-                    component,
-                    endpoint,
-                    identity,
-                    &token_provider_registry,
-                )
-                .await?;
+                let token_provider =
+                    Self::get_workload_identity_token_provider(component, endpoint, identity)
+                        .await?;
 
                 Arc::new(
                     DatabricksSparkConnect::from_token_provider_with_rate_controller(
@@ -751,13 +736,9 @@ impl Databricks {
         component: &str,
         endpoint: &str,
         identity: WorkloadIdentity<'_>,
-        token_provider_registry: &Arc<TokenProviderRegistry>,
     ) -> Result<Arc<dyn TokenProvider>> {
         runtime::token_providers::databricks::get_workload_identity_token_provider(
-            component,
-            endpoint,
-            identity,
-            token_provider_registry,
+            component, endpoint, identity,
         )
         .await
         .map_err(|error| match error {
@@ -1094,7 +1075,7 @@ impl DataConnectorFactory for DatabricksFactory {
                 match databricks_result {
                     Ok(databricks) => {
                         if let Some(reservation) = rate_control_reservation {
-                            reservation.commit().await;
+                            reservation.commit().await?;
                         }
                         Ok(Arc::new(databricks) as Arc<dyn DataConnector>)
                     }
