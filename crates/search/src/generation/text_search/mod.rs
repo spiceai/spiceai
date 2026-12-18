@@ -196,6 +196,23 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
+    /// Whether building an index failed for the dataset's configuration alone: its key, which
+    /// no retry or change on disk can make valid until the spicepod changes. A failure of the
+    /// index's storage, or of an index on disk that disagrees with the spicepod, is not: it
+    /// clears once the directory can be opened, or is deleted or repointed.
+    #[must_use]
+    pub fn is_configuration_error(&self) -> bool {
+        matches!(
+            self,
+            Error::NoPrimaryKey
+                | Error::PrimaryKeyInvalidType { .. }
+                | Error::PrimaryKeyInvalidName { .. }
+                | Error::PrimaryKeyNotFound { .. }
+                | Error::FailedToRetrievePrimaryKey { .. }
+                | Error::DeleteKeyMissing { .. }
+        )
+    }
+
     /// Whether the operator caused the failure and can fix it from their own configuration.
     ///
     /// The persisted-index mismatches qualify: the index on disk and the spicepod disagree,

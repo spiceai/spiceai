@@ -128,6 +128,8 @@ pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
 pub mod opentelemetry_store;
+pub mod opentelemetry_traces;
+pub mod otlp_datasets;
 mod otlp_staging;
 // Moved to `runtime-otel-push`; re-exported so `runtime::otel_push_exporter` still resolves.
 pub use runtime_otel_push as otel_push_exporter;

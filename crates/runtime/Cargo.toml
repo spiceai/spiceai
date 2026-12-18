@@ -118,13 +118,16 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic",
     "logs",
     "metrics",
+    "trace",
 ] }
-# OTLP/HTTP JSON bodies only (`POST /v1/metrics`, `POST /v1/logs`). 0.33.1 fixed JSON decoding
-# that silently dropped fields; decoded requests are re-encoded and read with the 0.32 types above.
+# OTLP/HTTP JSON bodies only (`POST /v1/metrics`, `POST /v1/logs`, `POST /v1/traces`). 0.33.1
+# fixed JSON decoding that silently dropped fields; decoded requests are re-encoded and read with
+# the 0.32 types above.
 opentelemetry-proto-json = { package = "opentelemetry-proto", version = "0.33.1", default-features = false, features = [
     "gen-tonic-messages",
     "logs",
     "metrics",
+    "trace",
     "with-serde",
 ] }
 opentelemetry_sdk.workspace = true

@@ -1256,13 +1256,19 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
     })
 }
 
-/// Whether any dataset in `app` ingests OpenTelemetry logs (`otlp_logs: all`).
+/// Whether any dataset in `app` ingests OpenTelemetry logs or traces (`from: otlp:logs` or
+/// `from: otlp:traces`): many small concurrent appends, whose writes must keep running
+/// promptly while analytical queries take the CPU they leave.
 #[must_use]
-pub fn ingests_otlp_logs(app: Option<&Arc<app::App>>) -> bool {
+pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
+    use crate::otlp_datasets::{OtlpSignal, dataset_signal};
     app.is_some_and(|app| {
-        app.datasets
-            .iter()
-            .any(crate::opentelemetry_logs::is_logs_dataset)
+        app.datasets.iter().any(|dataset| {
+            matches!(
+                dataset_signal(dataset),
+                Some(OtlpSignal::Logs | OtlpSignal::Traces)
+            )
+        })
     })
 }
 
@@ -2490,34 +2496,39 @@ mod test {
     }
 
     #[test]
-    fn ingests_otlp_logs_detects_logs_datasets() {
+    fn ingests_otlp_records_detects_logs_and_traces_datasets() {
         use spicepod::param::Params;
 
-        assert!(!ingests_otlp_logs(None));
-        assert!(!ingests_otlp_logs(Some(&cayenne_test_app(vec![], vec![]))));
-
-        let plain = cayenne_test_dataset_from(
-            "sink:otel_logs",
-            "otel_logs",
-            cayenne_test_accel("cayenne", true),
-        );
-        assert!(!ingests_otlp_logs(Some(&cayenne_test_app(
-            vec![plain],
+        assert!(!ingests_otlp_records(None));
+        assert!(!ingests_otlp_records(Some(&cayenne_test_app(
+            vec![],
             vec![]
         ))));
 
-        let mut logs_ds = cayenne_test_dataset_from(
-            "sink:otel_logs",
-            "otel_logs",
-            cayenne_test_accel("cayenne", true),
-        );
-        logs_ds.params = Some(Params::from_string_map(std::collections::HashMap::from([
+        let dataset = |from: &str| {
+            cayenne_test_dataset_from(from, "otel", cayenne_test_accel("cayenne", true))
+        };
+        for from in ["sink:otel_logs", "otlp:metrics", "otlp:spans"] {
+            assert!(
+                !ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
+                "{from}"
+            );
+        }
+        // The retired param fails the dataset's load, so the dataset ingests nothing.
+        let mut retired = dataset("sink:otel_logs");
+        retired.params = Some(Params::from_string_map(std::collections::HashMap::from([
             ("otlp_logs".to_string(), "all".to_string()),
         ])));
-        assert!(ingests_otlp_logs(Some(&cayenne_test_app(
-            vec![logs_ds],
+        assert!(!ingests_otlp_records(Some(&cayenne_test_app(
+            vec![retired],
             vec![]
         ))));
+        for from in ["otlp:logs", "otlp:traces"] {
+            assert!(
+                ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
+                "{from}"
+            );
+        }
     }
 
     /// One accelerated dataset for [`cayenne_budget_app`], as
