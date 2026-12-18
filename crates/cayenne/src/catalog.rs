@@ -2240,6 +2240,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// Clear table-level aggregate statistics for a table.
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()>;
 
+    /// The table's data files whose rows are in no published NDV sketch,
+    /// which a writer opening the table sketches again (see
+    /// [`TableStatistics::sketched_files`]). Empty for a metastore that does
+    /// not track them.
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
+
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(
         &self,
@@ -2348,6 +2354,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// Whether this catalog keeps the durable retirement record that
     /// [`Self::retired_files`] reads.
     fn keeps_retirement_record(&self) -> bool;
+
+    /// Whether [`Self::upsert_snapshot_file_statistics`] saves the statistics
+    /// a scan read from a data file's footer. A catalog that records a file's
+    /// statistics only in the commit that adds it does not, and a scan does
+    /// not offer them.
+    fn saves_scan_file_statistics(&self) -> bool;
 
     /// How many committed files of snapshot `snapshot_id` of `table_id` are below
     /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's
