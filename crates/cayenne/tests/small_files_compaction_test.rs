@@ -1319,16 +1319,16 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
-/// An append-only table sorted on `id` whose memory pool gives one merge room
-/// for `runs` sorted runs (half the pool over 8 MiB a run), and whose first
-/// small-file pass is due at `trigger_files` files. The pool holds 1 MiB more,
+/// An append-only table sorted on `id`, with `vortex_config`, whose memory pool
+/// gives one merge room for `runs` sorted runs (half the pool over 8 MiB a
+/// run). The pool holds 1 MiB more,
 /// so the few bytes other consumers keep reserved (a delete's state) leave a
 /// merge its `runs` instead of one fewer.
 async fn sorted_table_with_room_for_runs(
     fixture: &common::TestFixture,
     name: &str,
     runs: usize,
-    trigger_files: usize,
+    vortex_config: VortexConfig,
 ) -> Result<(Arc<CayenneTableProvider>, SessionContext, String), Box<dyn std::error::Error>> {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -1341,10 +1341,7 @@ async fn sorted_table_with_room_for_runs(
         on_conflict: None,
         base_path: fixture.data_store.base_path(name),
         partition_column: None,
-        vortex_config: VortexConfig {
-            compaction_trigger_files: trigger_files,
-            ..aggressive_sorted_compaction_config()
-        },
+        vortex_config,
     };
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(
@@ -1387,8 +1384,16 @@ async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
     const WRITES: usize = 8;
     let name = "sorted_pass_within_one_merge";
     let schema = pk_schema();
-    let (table, ctx, _table_id) =
-        sorted_table_with_room_for_runs(&fixture, name, RUNS_ONE_MERGE_TAKES, WRITES).await?;
+    let (table, ctx, _table_id) = sorted_table_with_room_for_runs(
+        &fixture,
+        name,
+        RUNS_ONE_MERGE_TAKES,
+        VortexConfig {
+            compaction_trigger_files: WRITES,
+            ..aggressive_sorted_compaction_config()
+        },
+    )
+    .await?;
 
     let batch_rows: i64 = 1500;
     let writes = i64::try_from(WRITES).expect("fits");
@@ -1447,8 +1452,16 @@ async fn sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_
     const WRITES: usize = 8;
     let name = "sorted_pass_deleted_files_fill_merge";
     let schema = pk_schema();
-    let (table, ctx, table_id) =
-        sorted_table_with_room_for_runs(&fixture, name, RUNS_ONE_MERGE_TAKES, WRITES).await?;
+    let (table, ctx, table_id) = sorted_table_with_room_for_runs(
+        &fixture,
+        name,
+        RUNS_ONE_MERGE_TAKES,
+        VortexConfig {
+            compaction_trigger_files: WRITES,
+            ..aggressive_sorted_compaction_config()
+        },
+    )
+    .await?;
 
     let batch_rows: i64 = 1500;
     let writes = i64::try_from(WRITES).expect("fits");
@@ -1525,6 +1538,162 @@ async fn sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_
         "the files hold every kept id exactly once"
     );
     assert_eq!(count_rows(&ctx, name).await, batch_rows * writes - named);
+    Ok(())
+}
+
+/// The ids of write `write` of `rows.len()` interleaved writes: row `r` holds
+/// `r * rows.len() + write`, so every file overlaps the others.
+fn interleaved_write_ids(rows: &[i64], write: usize) -> Vec<i64> {
+    let writes = i64::try_from(rows.len()).expect("fits");
+    let offset = i64::try_from(write).expect("fits");
+    (0..rows[write]).map(|row| row * writes + offset).collect()
+}
+
+/// Three interleaved writes of `rows` rows into a sorted append-only table at a
+/// 2 MiB target, whose pool gives one merge room for 2 runs and whose pass is
+/// due at 3 files, a pick taking at most 3. Returns the sizes of the files the
+/// same writes make in a table whose pass is never due (smallest first), and
+/// the ids of each file of the table once its pass ran, fewest first.
+///
+/// At a 2 MiB target, files from 32 KiB to 512 KiB are small and not tiny, and
+/// a small file joins a merge only when it holds at most twice the bytes of
+/// the smaller files merged with it (unless the merge leaves the tier).
+async fn pass_over_three_sorted_small_files(
+    fixture: &common::TestFixture,
+    name: &str,
+    rows: [i64; 3],
+) -> Result<(Vec<u64>, Vec<Vec<i64>>), Box<dyn std::error::Error>> {
+    let schema = pk_schema();
+    let config = |trigger_files: usize| VortexConfig {
+        target_vortex_file_size_mb: 2,
+        compaction_trigger_files: trigger_files,
+        compaction_max_files_per_pick: rows.len(),
+        ..aggressive_sorted_compaction_config()
+    };
+
+    let (probe, _probe_ctx, _probe_id) =
+        sorted_table_with_room_for_runs(fixture, &format!("{name}_probe"), 2, config(1000)).await?;
+    for write in 0..rows.len() {
+        let ids = interleaved_write_ids(&rows, write);
+        common::insert_batch(&probe, make_batch_from_ids(&schema, ids)).await?;
+    }
+    let mut sizes: Vec<u64> = probe
+        .list_snapshot_files_with_sizes(&probe.current_snapshot_id())
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(".vortex"))
+        .map(|(_, size)| size)
+        .collect();
+    sizes.sort_unstable();
+    eprintln!("{name}: probe file sizes {sizes:?}");
+
+    let (table, ctx, _table_id) =
+        sorted_table_with_room_for_runs(fixture, name, 2, config(rows.len())).await?;
+    for write in 0..rows.len() {
+        let ids = interleaved_write_ids(&rows, write);
+        common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
+    }
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, fixture, name, rows.len()).await?
+    else {
+        panic!("{name}: the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+    let mut file_ids = current_snapshot_file_ids(fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "{name}: file {index} is not in `id` order");
+    }
+    file_ids.sort_by_key(Vec::len);
+    let total: i64 = rows.iter().sum();
+    assert_eq!(count_rows(&ctx, name).await, total);
+    let mut all: Vec<i64> = file_ids.iter().flatten().copied().collect();
+    all.sort_unstable();
+    let mut expected: Vec<i64> = (0..rows.len())
+        .flat_map(|write| interleaved_write_ids(&rows, write))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        all, expected,
+        "{name}: the files hold every id exactly once"
+    );
+    Ok((sizes, file_ids))
+}
+
+/// The ids of `writes` of [`interleaved_write_ids`], in `id` order.
+fn merged_ids(rows: &[i64], writes: &[usize]) -> Vec<i64> {
+    let mut ids: Vec<i64> = writes
+        .iter()
+        .flat_map(|write| interleaved_write_ids(rows, *write))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+test_on_data_store!(sorted_small_file_pass_picks_within_one_merge_by_the_size_rule);
+/// A pass whose pick takes more files than one merge does picks again within
+/// that limit, so the picker's size rule holds for the files it merges,
+/// rather than keeping the first files of its pick.
+///
+/// Writes of 1,100, 3,300 and 5,500 rows: all three obey the rule (5,500 rows
+/// are at most twice 4,400), as do the larger two (5,500 at most twice 3,300),
+/// but not the smaller two (3,300 more than twice 1,100). One merge takes 2,
+/// so the pass merges the larger two and leaves the smallest file as it was.
+async fn sorted_small_file_pass_picks_within_one_merge_by_the_size_rule(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const TINY_MAX: u64 = 32 * 1024;
+    const SMALL_MAX: u64 = 512 * 1024;
+    let rows = [1_100, 3_300, 5_500];
+    let (sizes, file_ids) =
+        pass_over_three_sorted_small_files(&fixture, "sorted_pass_repick", rows).await?;
+    let [a, b, c] = sizes[..] else {
+        panic!("one file a write: {sizes:?}");
+    };
+    assert!(
+        a >= TINY_MAX && b > 2 * a && c <= 2 * b && b + c < SMALL_MAX,
+        "the larger pair must obey the size rule and the smaller pair break it: {sizes:?}"
+    );
+    assert_eq!(
+        file_ids,
+        vec![merged_ids(&rows, &[0]), merged_ids(&rows, &[1, 2])],
+        "the pass merged the two larger files and left the smallest"
+    );
+    Ok(())
+}
+
+test_on_data_store!(sorted_small_file_pass_trims_when_no_pick_within_one_merge_qualifies);
+/// When no pick within one merge qualifies, the pass keeps the first files of
+/// its pick that one merge takes, rather than sorting the whole pick, which a
+/// pool short of the memory for more runs may not hold.
+///
+/// Writes of 1,100, 3,300 and 7,500 rows: all three obey the size rule (7,500
+/// rows are at most twice 4,400), but no two do (3,300 are more than twice
+/// 1,100, and 7,500 more than twice 3,300). One merge takes 2, so the pass
+/// merges the two smallest files and leaves the largest.
+async fn sorted_small_file_pass_trims_when_no_pick_within_one_merge_qualifies(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const TINY_MAX: u64 = 32 * 1024;
+    const SMALL_MAX: u64 = 512 * 1024;
+    let rows = [1_100, 3_300, 7_500];
+    let (sizes, file_ids) =
+        pass_over_three_sorted_small_files(&fixture, "sorted_pass_trim", rows).await?;
+    let [a, b, c] = sizes[..] else {
+        panic!("one file a write: {sizes:?}");
+    };
+    assert!(
+        a >= TINY_MAX && b > 2 * a && c > 2 * b && c <= 2 * (a + b) && b + c < SMALL_MAX,
+        "every pair must break the size rule and all three keep it: {sizes:?}"
+    );
+    assert_eq!(
+        file_ids,
+        vec![merged_ids(&rows, &[0, 1]), merged_ids(&rows, &[2])],
+        "the pass merged the two smallest files and left the largest"
+    );
     Ok(())
 }
 

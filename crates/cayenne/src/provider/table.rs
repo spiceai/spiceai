@@ -29715,6 +29715,22 @@ impl CayenneTableProvider {
             return Ok(false);
         };
 
+        // Recorded as the first selection's failure is.
+        let candidate = match self
+            .repick_within_one_merge(&snapshot_id, &files, &cfg, candidate)
+            .await
+        {
+            Ok(candidate) => candidate,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+
         self.log_snapshot_maintenance_trigger(SnapshotMaintenanceTrigger::SmallFileCount {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
@@ -30095,7 +30111,7 @@ impl CayenneTableProvider {
             super::compaction::MergeBudget {
                 bytes: append_only_merge_bytes(&cfg.tiers),
                 file_below_bytes: cfg.tiers.tiny_max_bytes(),
-                files: APPEND_ONLY_MERGE_MAX_FILES,
+                files: APPEND_ONLY_MERGE_MAX_FILES.min(cfg.max_merge_files),
             },
         )
     }
@@ -30244,8 +30260,8 @@ impl CayenneTableProvider {
                 && columns.as_slice() == self.context.sort_columns())
     }
 
-    /// Trim a pass's pick so a table written in sorted runs compacts it with
-    /// one merge.
+    /// How many sorted runs one merge of a small-file pass over this table
+    /// takes; `None` when the pass need not stay within one merge.
     ///
     /// The rewrite merges the picked files as sorted runs only up to
     /// [`super::sorted_runs::MAX_REWRITE_SORTED_RUNS`] runs, and only as many
@@ -30253,16 +30269,96 @@ impl CayenneTableProvider {
     /// ([`util::stream_utils::max_merge_runs`]). Past either, the pass scans
     /// the pick unordered and sorts every row, which costs far more memory and
     /// CPU and fails where the pool cannot hold the sort. A staged batch is a
-    /// run of its own, so a busy table picks hundreds. Each picked file is at
-    /// most one run, so keeping the first files up to that limit keeps the
-    /// pass a merge; the files left over are picked by a later pass, which
-    /// then merges the runs this pass wrote.
+    /// run of its own, so a busy table holds hundreds of small files. Each
+    /// picked file is at most one run, so a pass of no more files than that
+    /// stays a merge, unless the pool's free memory shrinks before the rewrite
+    /// plans its scan (other tables' work shares the pool; the rewrite checks
+    /// again and sorts if it must). The files a pass leaves are picked by a
+    /// later pass, which then merges the runs this pass wrote.
     ///
-    /// Only an append-only table is trimmed: it keeps the credits of the files
+    /// Only an append-only table is limited: it keeps the credits of the files
     /// a pass leaves, so the next pass is due without a new write, where a
-    /// keyed table's pass resets them. A limit under two runs leaves the pick
-    /// alone, since a one-file pick is no subset rewrite and would widen the
-    /// pass to the whole table just when memory is short.
+    /// keyed table's pass resets them. A limit under two runs is none, since a
+    /// one-file pick is no subset rewrite and would widen the pass to the whole
+    /// table just when memory is short.
+    fn one_merge_runs(&self) -> Option<usize> {
+        let order = self.subset_rewrite_order();
+        if !self.pk_deletion_strategy.is_position_based()
+            || !self.rewrite_writes_sorted_runs(&order)
+            || self.sorted_file_order(&self.table_schema()).is_none()
+        {
+            return None;
+        }
+        let ctx = self.create_compaction_session_context();
+        let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
+            util::stream_utils::max_merge_runs(ctx.runtime_env().memory_pool.as_ref()),
+        );
+        (most_runs >= 2).then_some(most_runs)
+    }
+
+    /// The pass's pick, picked again with no more files than one merge takes
+    /// ([`Self::one_merge_runs`]) when it and the files position deletes name
+    /// (which [`Self::with_position_deleted_files`] adds to it) would take
+    /// more. The picker then applies its size rules to the files it takes,
+    /// where [`Self::pick_within_one_merge`] cuts a pick without them.
+    ///
+    /// The pick within the limit is kept only when it merges the same tier:
+    /// a narrower Small-tier window that no longer qualifies must not hand the
+    /// pass to the Mid tier, which an uncapped pass would leave for later. The
+    /// pick is left as it was when no such pick qualifies, or when the named
+    /// files leave room for fewer than two others; the trim then keeps the
+    /// pass within one merge.
+    async fn repick_within_one_merge<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+        candidate: CompactionCandidate<&'a str>,
+    ) -> Result<CompactionCandidate<&'a str>> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return Ok(candidate);
+        };
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        let named_files = files
+            .iter()
+            .filter(|(path, _)| named.contains(file_name_of(path)))
+            .count();
+        if candidate.paths.len().saturating_add(named_files) <= most_runs {
+            return Ok(candidate);
+        }
+        let Some(max_merge_files) = most_runs
+            .checked_sub(named_files)
+            .filter(|files| *files >= 2)
+        else {
+            return Ok(candidate);
+        };
+        let capped = super::compaction::CompactionPickerConfig {
+            max_merge_files,
+            ..cfg.clone()
+        };
+        Ok(
+            match self
+                .small_file_merge_set(snapshot_id, files, &capped)
+                .await?
+            {
+                Some((_, repicked)) if repicked.tier == candidate.tier => repicked,
+                _ => candidate,
+            },
+        )
+    }
+
+    /// Trim a pass's pick so a table written in sorted runs compacts it with
+    /// one merge ([`Self::one_merge_runs`]): the files left over are picked by
+    /// a later pass. [`Self::repick_within_one_merge`] has picked within that
+    /// limit already where it could, so this cuts a pick only when no pick
+    /// within it qualifies; the cut can then break the picker's size rules,
+    /// which cost write amplification, where sorting the whole pick could cost
+    /// more memory than the pool holds.
     ///
     /// Runs after [`Self::with_position_deleted_files`]: every file a position
     /// deletion vector names stays, since the pass must retire every vector,
@@ -30273,18 +30369,10 @@ impl CayenneTableProvider {
         mut candidate: CompactionCandidate<&'a str>,
         files: &[(String, u64)],
     ) -> CompactionCandidate<&'a str> {
-        let order = self.subset_rewrite_order();
-        if !self.pk_deletion_strategy.is_position_based()
-            || !self.rewrite_writes_sorted_runs(&order)
-            || self.sorted_file_order(&self.table_schema()).is_none()
-        {
+        let Some(most_runs) = self.one_merge_runs() else {
             return candidate;
-        }
-        let ctx = self.create_compaction_session_context();
-        let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
-            util::stream_utils::max_merge_runs(ctx.runtime_env().memory_pool.as_ref()),
-        );
-        if most_runs < 2 || candidate.paths.len() <= most_runs {
+        };
+        if candidate.paths.len() <= most_runs {
             return candidate;
         }
         let positions = self.pk_deletion_strategy.position_cache().load();
