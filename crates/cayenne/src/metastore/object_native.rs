@@ -566,18 +566,18 @@ pub(crate) fn handed_over_message(dataset: &str, holder: Option<&str>) -> String
 }
 
 /// Logged once when a graceful shutdown hands back what this instance wrote.
-pub(crate) fn shutdown_release_message(datasets: usize) -> String {
+pub(crate) fn shutdown_release_message(datasets: &[String]) -> String {
     format!(
         "Released writing of {} for shutdown, so another instance sharing the state location can take over.",
-        datasets_noun(datasets)
+        describe_datasets(datasets)
     )
 }
 
 /// Logged when a graceful shutdown could not hand back a writer lease.
-pub(crate) fn shutdown_release_failed_message(datasets: usize, cause: &str) -> String {
+pub(crate) fn shutdown_release_failed_message(datasets: &[String], cause: &str) -> String {
     format!(
         "Failed to hand back writing of {} for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: {cause}",
-        datasets_noun(datasets)
+        describe_datasets(datasets)
     )
 }
 
@@ -589,9 +589,15 @@ pub(crate) fn shutting_down_message(dataset: &str) -> String {
     )
 }
 
-fn datasets_noun(datasets: usize) -> String {
-    let noun = if datasets == 1 { "dataset" } else { "datasets" };
-    format!("{datasets} Cayenne {noun}")
+fn describe_datasets(datasets: &[String]) -> String {
+    let count = datasets.len();
+    let noun = if count == 1 { "dataset" } else { "datasets" };
+    let names = datasets
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{count} Cayenne {noun} ({names})")
 }
 
 /// *Took over writing* (#16245).
@@ -712,17 +718,18 @@ mod commit_outcome_message_tests {
             handed_over_message("orders", Some("pod-b")),
             "Dataset 'orders' (cayenne) is now written by instance 'pod-b'. This instance keeps serving queries, and takes over again if that instance stops."
         );
+        let datasets = ["orders".to_owned(), "customers".to_owned()];
         assert_eq!(
-            super::shutdown_release_message(1),
-            "Released writing of 1 Cayenne dataset for shutdown, so another instance sharing the state location can take over."
+            super::shutdown_release_message(&datasets[..1]),
+            "Released writing of 1 Cayenne dataset ('orders') for shutdown, so another instance sharing the state location can take over."
         );
         assert_eq!(
-            super::shutdown_release_message(2),
-            "Released writing of 2 Cayenne datasets for shutdown, so another instance sharing the state location can take over."
+            super::shutdown_release_message(&datasets),
+            "Released writing of 2 Cayenne datasets ('orders', 'customers') for shutdown, so another instance sharing the state location can take over."
         );
         assert_eq!(
-            super::shutdown_release_failed_message(2, "timed out"),
-            "Failed to hand back writing of 2 Cayenne datasets for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: timed out"
+            super::shutdown_release_failed_message(&datasets, "timed out"),
+            "Failed to hand back writing of 2 Cayenne datasets ('orders', 'customers') for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: timed out"
         );
         assert_eq!(
             super::shutting_down_message("orders"),

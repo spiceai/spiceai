@@ -59,7 +59,8 @@ use super::{
 };
 use crate::catalog::{CatalogError, CatalogResult};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, UpdateVersion, path::Path};
-use object_store_occ::lease::{Acquired, Holder, Lease, Role};
+use object_store_occ::ConditionalWriteError;
+use object_store_occ::lease::{Acquired, Holder, Lease, LeaseError, Role};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -508,13 +509,15 @@ impl Units {
     pub(super) async fn release_all(&self) {
         self.closing.store(true, Ordering::Release);
         let units = self.live_units();
-        let released: usize =
+        let mut released: Vec<_> =
             futures::future::join_all(units.iter().map(|unit| unit.hand_over(Handoff::Shutdown)))
                 .await
                 .into_iter()
-                .sum();
-        if released > 0 {
-            tracing::info!("{}", shutdown_release_message(released));
+                .flatten()
+                .collect();
+        if !released.is_empty() {
+            released.sort_unstable();
+            tracing::info!("{}", shutdown_release_message(&released));
         }
         futures::future::join_all(units.iter().map(|unit| unit.withdraw_own_requests())).await;
         let requested = self.requested.lock().take();
@@ -1815,9 +1818,9 @@ impl UnitLease {
 
     /// Stop every member's data writes, commit what each accepted, follow the
     /// committed state as a replica, and release the lease to the recipient
-    /// or to whichever instance renews first. Returns the number of datasets
+    /// or to whichever instance renews first. Returns the names of the datasets
     /// whose writing was released.
-    pub(super) async fn hand_over(&self, handoff: Handoff<'_>) -> usize {
+    pub(super) async fn hand_over(&self, handoff: Handoff<'_>) -> Vec<String> {
         let mut held = self.held.lock().await;
         self.hand_over_held(&mut held, handoff).await
     }
@@ -1976,16 +1979,16 @@ impl UnitLease {
     }
 
     /// [`Self::hand_over`], with the lease state already locked.
-    async fn hand_over_held(&self, held: &mut Held, handoff: Handoff<'_>) -> usize {
+    async fn hand_over_held(&self, held: &mut Held, handoff: Handoff<'_>) -> Vec<String> {
         if held.generation == 0 {
-            return 0;
+            return Vec::new();
         }
         let to = handoff.recipient();
         self.close_writes();
-        let mut datasets = 0;
+        let mut datasets = Vec::new();
         for member in self.members() {
             if member.hand_over(handoff).await && !member.dataset_name().is_empty() {
-                datasets += 1;
+                datasets.push(member.dataset_name().to_owned());
             }
         }
         held.generation = 0;
@@ -2003,10 +2006,17 @@ impl UnitLease {
                 released
             }
             Err(error) => {
-                if matches!(handoff, Handoff::Shutdown) && datasets > 0 {
+                // A conflict means the lease changed, so waiting for this lease to expire is unnecessary.
+                if matches!(handoff, Handoff::Shutdown)
+                    && !datasets.is_empty()
+                    && !matches!(
+                        error,
+                        LeaseError::Generation(ConditionalWriteError::Conflict { .. })
+                    )
+                {
                     tracing::warn!(
                         "{}",
-                        shutdown_release_failed_message(datasets, &error.to_string())
+                        shutdown_release_failed_message(&datasets, &error.to_string())
                     );
                 } else {
                     tracing::debug!("Failed to hand back writer lease {}: {error}", self.path);
@@ -2019,7 +2029,7 @@ impl UnitLease {
         {
             tracing::debug!("Failed to remove handoff request {}: {error}", self.request);
         }
-        if released { datasets } else { 0 }
+        if released { datasets } else { Vec::new() }
     }
 }
 

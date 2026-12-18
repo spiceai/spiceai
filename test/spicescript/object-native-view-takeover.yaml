@@ -229,5 +229,5 @@ steps:
   - assert-log:
       lacks: "is now written by another instance"
       count:
-        'Released writing of [1-3] Cayenne datasets? for shutdown, so another instance sharing the state location can take over\.$': 1
+        'Released writing of [1-3] Cayenne datasets? \(.+\) for shutdown, so another instance sharing the state location can take over\.$': 1
     only: c
