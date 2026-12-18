@@ -33,7 +33,7 @@ kind: Spicepod
 name: pods_watcher_integration
 
 datasets:
-  - from: s3://spiceai-demo-datasets/taxi_trips/2024/
+  - from: s3://spice-datasets-gjezag77s0hu/taxi_trips/
     name: taxi_trips_1
     params:
       file_format: parquet
@@ -44,12 +44,12 @@ kind: Spicepod
 name: pods_watcher_integration
 
 datasets:
-  - from: s3://spiceai-demo-datasets/taxi_trips/2024/
+  - from: s3://spice-datasets-gjezag77s0hu/taxi_trips/
     name: taxi_trips_1
     params:
       file_format: parquet
 
-  - from: s3://spiceai-demo-datasets/taxi_trips/2024/
+  - from: s3://spice-datasets-gjezag77s0hu/taxi_trips/
     name: taxi_trips_2
     params:
       file_format: parquet
