@@ -1508,8 +1508,8 @@ async fn a_copy_opens_prepared_state_without_recovering_it() {
     assert_no_mutations(&requests, from);
     let copy = Arc::new(opened.expect("open the prepared state"));
     copy.init().await.expect("init copy");
-    assert!(copy.has_prepared_transaction(&orders).await);
     let stored = copy.get_table(TABLE).await.expect("orders on the copy");
+    assert!(copy.has_prepared_transaction(&orders).await);
     assert!(stored.path.starts_with(COPY_LOCATION), "{}", stored.path);
     let instance = Instance {
         catalog: Arc::clone(&copy) as Arc<dyn MetadataCatalog>,
@@ -1646,6 +1646,108 @@ async fn a_copy_without_a_registry_head_creates_nothing() {
         .head(&head)
         .await
         .expect("writer creates the registry");
+}
+
+async fn copy_with_orders_and_customers() -> (Arc<dyn ObjectStore>, Path) {
+    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let native = Arc::new(open_copy_test_writer(Arc::clone(&source)).await);
+    let writer = Instance {
+        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    write_copy_test_rows(&native, &writer, &source, 1, 2).await;
+    native
+        .create_table(copy_test_options(&native, "customers"))
+        .await
+        .expect("create customers");
+    let customers = native.dataset_log("customers").expect("customers log");
+    mirror_copy_test_objects(&source, &target).await;
+    (target, customers)
+}
+
+#[tokio::test]
+async fn a_copy_sends_no_requests_for_an_unopened_dataset() {
+    let (target, customers) = copy_with_orders_and_customers().await;
+    let requests = Arc::new(FaultStore::new(target));
+    let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let copy = Arc::new(open_copy(Arc::clone(&store)).await.expect("open copy"));
+    copy.init().await.expect("initialize the copy catalog");
+    let before_first_lookup = requests.log().len();
+    let replica = copy_test_replica(&copy, &store).await;
+    assert_eq!(
+        copy_test_rows(&replica).await.expect("query orders"),
+        [(1, 10), (2, 20)]
+    );
+
+    let listed = copy.list_table_names().await.expect("list served tables");
+    let log = requests.log();
+    let orders = copy.dataset_log(TABLE).expect("opened orders log");
+    assert!(
+        log.iter()
+            .any(|request| request.path.prefix_matches(&orders)),
+        "the request log contains reads of orders"
+    );
+    let unexpected: Vec<_> = log
+        .iter()
+        .filter(|request| request.path.prefix_matches(&customers))
+        .map(|request| (request.op, &request.path))
+        .collect();
+    assert_eq!(unexpected, [], "requests for unopened customers");
+    let eager: Vec<_> = log[..before_first_lookup]
+        .iter()
+        .filter(|request| request.path.prefix_matches(&orders))
+        .map(|request| (request.op, &request.path))
+        .collect();
+    assert_eq!(eager, [], "requests for orders before its first lookup");
+    assert_eq!(listed, [TABLE]);
+    assert_eq!(copy.dataset_log("customers"), None);
+    assert_no_mutations(&requests, 0);
+}
+
+#[tokio::test]
+async fn a_copy_serves_a_dataset_beside_a_corrupt_dataset_log() {
+    use object_store::ObjectStoreExt;
+
+    let (store, customers) = copy_with_orders_and_customers().await;
+    store
+        .put(
+            &customers.join("head"),
+            bytes::Bytes::from_static(&[0xff]).into(),
+        )
+        .await
+        .expect("replicate a corrupt customers head");
+
+    let copy = Arc::new(
+        open_copy(Arc::clone(&store))
+            .await
+            .expect("open copy with a corrupt dataset log"),
+    );
+    let drop_error = copy
+        .drop_table("customers")
+        .await
+        .expect_err("a copy refuses to drop a registered dataset");
+    assert!(
+        matches!(&drop_error, cayenne::CatalogError::InvalidOperationNoSource { message }
+            if message.contains("Dataset 'customers'") && message.contains("accepts no change")),
+        "{drop_error}"
+    );
+    let error = copy
+        .get_table("customers")
+        .await
+        .expect_err("opening customers reports the corruption");
+    assert!(
+        matches!(&error, cayenne::CatalogError::InvalidOperationCausedBy { source }
+            if matches!(source.downcast_ref::<object_store_occ::headlog::Error>(),
+                Some(object_store_occ::headlog::Error::Decode { .. }))),
+        "{error}"
+    );
+
+    let replica = copy_test_replica(&copy, &store).await;
+    assert_eq!(
+        copy_test_rows(&replica).await.expect("query orders"),
+        [(1, 10), (2, 20)]
+    );
 }
 
 #[tokio::test]
@@ -2092,7 +2194,6 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .await
         .expect("read the writer's initial records at the copy");
     let initial_commit = initial_reader.state().head.commit;
-    let table_id = copy.get_table(TABLE).await.expect("copy table").table_id;
     assert_eq!(
         copy_test_rows(&first).await.expect("initial copy rows"),
         [(1, 10)]
@@ -2191,13 +2292,6 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .downcast_ref::<CayenneTableProvider>()
         .expect("Cayenne provider");
     assert_eq!(
-        copy.follow_commits(&table_id, 0)
-            .await
-            .expect("served revision while waiting")
-            .revision,
-        0
-    );
-    assert_eq!(
         copy_test_rows(&second)
             .await
             .expect("second reader while waiting"),
@@ -2212,32 +2306,20 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
             [(1, 10)]
         );
     }
+    requests.fail_while(Op::GetConditional, {
+        let head = head.clone();
+        move |path| path == &head
+    });
+    let rows_with_head_failure = copy_test_rows(&first)
+        .await
+        .map_err(|error| error.to_string());
+    requests.clear_rules();
     let query_gets = requests.log()[from..]
         .iter()
         .filter(|request| {
             matches!(request.op, Op::Get | Op::GetConditional) && request.path == head
         })
         .count();
-    requests.fail_while(Op::GetConditional, {
-        let head = head.clone();
-        move |path| path == &head
-    });
-    let head_failure = copy
-        .follow_commits(&table_id, 0)
-        .await
-        .expect_err("the injected head read fails");
-    assert!(
-        matches!(
-            head_failure,
-            cayenne::CatalogError::LocationUnreachable { ref source, .. }
-                if source.to_string().contains("get failed before I/O")
-        ),
-        "{head_failure:?}"
-    );
-    let rows_with_head_failure = copy_test_rows(&first)
-        .await
-        .map_err(|error| error.to_string());
-    requests.clear_rules();
     assert_eq!((query_gets, rows_with_head_failure), (0, Ok(vec![(1, 10)])));
 
     let min_wait = delay_since_commit(waiting_commit_ms);
@@ -2293,7 +2375,6 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
 
     let minimum_delay = delay_since_commit(latest_commit_ms);
     replicate(third_data[0].clone()).await;
-    let expected_revision = 1;
     let wanted = [(1, 10), (2, 20), (3, 30)];
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -2318,13 +2399,6 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .put(&head, third_head.into())
         .await
         .expect("restore the latest head");
-    assert_eq!(
-        copy.follow_commits(&table_id, 0)
-            .await
-            .expect("confirm copy head")
-            .revision,
-        expected_revision
-    );
     let settled = provider.replica_lag().expect("served lag");
     let maximum_delay = delay_since_commit(latest_commit_ms);
     assert!(
@@ -2675,6 +2749,141 @@ async fn wait_for_copy_dataset(copy: &ObjectNativeCatalog) {
     })
     .await
     .expect("dataset becomes ready once the newest commit is complete");
+}
+
+#[tokio::test]
+async fn a_dataset_recreated_on_the_writer_is_served_by_a_copy_opened_afterwards() {
+    Box::pin(check_recreated_dataset_on_copy()).await;
+}
+
+async fn check_recreated_dataset_on_copy() {
+    use std::time::Duration;
+
+    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let native = Arc::new(open_copy_test_writer(Arc::clone(&source)).await);
+    let writer = Instance {
+        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    let old_rows = [(1, 10), (2, 20)];
+
+    write_copy_test_rows(&native, &writer, &source, 1, 2).await;
+    mirror_copy_test_objects(&source, &target).await;
+    let copy = Arc::new(open_copy(Arc::clone(&target)).await.expect("open copy"));
+    let replica = copy_test_replica(&copy, &target).await;
+    assert_eq!(
+        copy_test_rows(&replica).await.expect("original rows"),
+        old_rows
+    );
+
+    writer
+        .ctx
+        .deregister_table(TABLE)
+        .expect("unregister writer provider");
+    assert!(
+        native
+            .drop_table(TABLE)
+            .await
+            .expect("drop original dataset")
+    );
+    write_copy_test_rows(&native, &writer, &source, 3, 4).await;
+    mirror_copy_test_objects(&source, &target).await;
+
+    let fresh = Arc::new(
+        open_copy(Arc::clone(&target))
+            .await
+            .expect("open fresh copy"),
+    );
+    let fresh_replica = copy_test_replica(&fresh, &target).await;
+    assert_eq!(
+        copy_test_rows(&fresh_replica)
+            .await
+            .expect("recreated rows"),
+        [(3, 30), (4, 40)]
+    );
+
+    let error = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match copy_test_rows(&replica).await {
+                Ok(rows) => assert_eq!(rows, old_rows),
+                Err(error) => break error,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the copy opened before recreation stops serving the dropped dataset");
+    assert!(
+        error.to_string().contains("Table not found: orders"),
+        "{error}"
+    );
+}
+
+async fn write_copy_test_rows(
+    native: &ObjectNativeCatalog,
+    writer: &Instance,
+    source: &Arc<dyn ObjectStore>,
+    first: i64,
+    last: i64,
+) {
+    let mut options = copy_test_options(native, TABLE);
+    options.vortex_config.inline_max_rows = 0;
+    options.vortex_config.inline_max_bytes = 0;
+    let table = writer
+        .builder(source, &options.base_path)
+        .create(options)
+        .await
+        .expect("create writer table");
+    writer.register(table);
+    writer.insert(first, last).await.expect("write rows");
+    let table = writer
+        .ctx
+        .table_provider(TABLE)
+        .await
+        .expect("writer table");
+    table
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("Cayenne provider")
+        .flush_pending_maintenance()
+        .await
+        .expect("finish insert maintenance");
+}
+
+async fn mirror_copy_test_objects(source: &Arc<dyn ObjectStore>, target: &Arc<dyn ObjectStore>) {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    use std::collections::HashSet;
+
+    let source_keys: HashSet<_> = source
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .expect("list writer objects");
+    for object in target
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list copy objects")
+    {
+        if !source_keys.contains(&object.location) {
+            target
+                .delete(&object.location)
+                .await
+                .expect("mirror deleted object");
+        }
+    }
+    for key in source_keys {
+        let bytes = source
+            .get(&key)
+            .await
+            .expect("writer object")
+            .bytes()
+            .await
+            .expect("writer bytes");
+        target.put(&key, bytes.into()).await.expect("mirror object");
+    }
 }
 
 /// A checkpoint can reference missing data that a later commit retires.

@@ -442,7 +442,11 @@ impl ObjectNativeCatalog {
         registry.join_unit().await;
         let mut routes = Routes::default();
         routes.refresh(&registry, registry.tables().await);
-        let entries = registry.positions_under(REGISTRY).await;
+        let entries = if copy_of.is_some() {
+            Vec::new()
+        } else {
+            registry.positions_under(REGISTRY).await
+        };
         // Group every persisted log with the consumer it recorded before any
         // opens: a unit opens writes only once every dataset it expects is
         // written, so it must expect them all from the first.
@@ -463,7 +467,6 @@ impl ObjectNativeCatalog {
             let datasets = datasets.clone();
             let anchor = anchor.clone();
             let units = units.clone();
-            let copy_of = copy_of.clone();
             async move {
                 let folder = registered_folder(&name, &folder)?;
                 let prefix = datasets.join(folder.as_str());
@@ -480,7 +483,7 @@ impl ObjectNativeCatalog {
                     anchor,
                     &name,
                     units.as_ref(),
-                    copy_of,
+                    None,
                 )
                 .await?;
                 Ok::<_, CatalogError>((
@@ -502,7 +505,6 @@ impl ObjectNativeCatalog {
             let domain = Arc::new(domain);
             domain.join_unit().await;
             routes.refresh(&domain, domain.tables().await);
-            domain.start_copy_following();
             routes.datasets.insert(name, domain);
         }
         if let Some(units) = &units {
@@ -553,8 +555,8 @@ impl ObjectNativeCatalog {
         (routes.datasets.len(), routes.by_table.len(), replayed)
     }
 
-    /// The prefix of the log that holds `dataset`, for tools and tests that read
-    /// a dataset's log directly.
+    /// The prefix of the open log that holds `dataset`, for tools and tests
+    /// that read a dataset's log directly.
     #[must_use]
     pub fn dataset_log(&self, dataset: &str) -> Option<Path> {
         self.routes
@@ -622,11 +624,10 @@ impl ObjectNativeCatalog {
             && !self.registry.data_writes.allows()
         {
             if self.copy_of.is_some() {
-                self.discover_copy_dataset(dataset).await?;
-            } else {
-                self.registry.follow_commits("", 0).await?;
-                self.open_new_dataset_logs(None).await?;
+                return self.dataset_for_read(dataset).await;
             }
+            self.registry.follow_commits("", 0).await?;
+            self.open_new_dataset_logs(None).await?;
         }
         Ok(self.for_key(key))
     }
@@ -1004,6 +1005,11 @@ impl ObjectNativeCatalog {
             )
         };
         let Some(domain) = domain else {
+            if self.copy_of.is_some() && self.dataset_registration(name).await.is_some() {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: super::replica_change_message(name),
+                });
+            }
             return self.registry.drop_table(name).await;
         };
         domain.reclaim_declined_lease().await;
@@ -1662,15 +1668,34 @@ impl ObjectNativeCatalog {
         Ok(table)
     }
 
-    /// Open the logs of datasets the registry names that this catalog has not
-    /// opened yet: datasets another instance created since this one opened.
+    async fn dataset_registration(&self, name: &str) -> Option<Vec<u8>> {
+        self.registry
+            .inner
+            .take()
+            .await
+            .reader
+            .state
+            .positions
+            .get(&(REGISTRY.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    /// Open registered logs this catalog has yet to open. A copy opens only
+    /// the dataset whose lookup prompted discovery.
     async fn open_new_dataset_logs(&self, only: Option<&str>) -> CatalogResult<()> {
         let _opening = self.opening_logs.lock().await;
+        let entries = match only {
+            Some(name) => self
+                .dataset_registration(name)
+                .await
+                .map(|folder| (name.to_string(), folder))
+                .into_iter()
+                .collect(),
+            None => self.registry.positions_under(REGISTRY).await,
+        };
         let mut pending = Vec::new();
-        for (name, folder) in self.registry.positions_under(REGISTRY).await {
-            if only.is_some_and(|dataset| dataset != name)
-                || self.routes.read().datasets.contains_key(&name)
-            {
+        for (name, folder) in entries {
+            if self.routes.read().datasets.contains_key(&name) {
                 continue;
             }
             let folder = registered_folder(&name, &folder)?;
@@ -1730,13 +1755,7 @@ impl ObjectNativeCatalog {
             if let Some(domain) = opened {
                 return Ok(domain);
             }
-            if self
-                .registry
-                .positions_under(REGISTRY)
-                .await
-                .iter()
-                .any(|(dataset, _)| dataset == name)
-            {
+            if self.dataset_registration(name).await.is_some() {
                 return Err(CatalogError::CopyDatasetNotArrived {
                     dataset: name.to_string(),
                     location: Arc::clone(&copy.configured_address),
@@ -1786,14 +1805,13 @@ impl ObjectNativeCatalog {
     }
 
     pub(crate) fn copy_lag(&self, table_id: &str) -> Option<std::time::Duration> {
-        self.for_table(table_id)
-            .copy
-            .as_ref()
-            .map(|copy| copy.lag())
+        let domain = self.routes.read().by_table.get(table_id).cloned()?;
+        domain.copy.as_ref().map(|copy| copy.lag())
     }
 
     pub(crate) fn copy_publication(&self, table_id: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
-        self.for_table(table_id)
+        let domain = self.routes.read().by_table.get(table_id).cloned()?;
+        domain
             .copy
             .as_ref()
             .map(|copy| Arc::clone(&copy.publication))

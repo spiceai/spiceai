@@ -101,6 +101,8 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// The copy follower owns the reader and publishes its completed versions.
+    Copy,
     /// It writes the log, and its head writer is lent to the commit in flight
     /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
     /// needs the writer runs until the commit returns it.

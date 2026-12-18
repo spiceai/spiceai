@@ -571,10 +571,10 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets. On a replicated copy, queries use the
-  version the follower last published, with no head request. Freshness on the
-  copy depends on the follow period. Lag behind the writer can be longer while
-  objects replicate ([Future: multi-region](#future-multi-region)).
+  writer never polls its own datasets. On a replicated copy, only the
+  follower reads the dataset head. Queries use the version it last published.
+  Freshness on the copy depends on the follow period. Lag behind the writer
+  can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
   confirming read has not returned within G of its send fails rather than answer
@@ -2316,9 +2316,10 @@ Replicating data, and the state one way, works with a single writer
   file with its recorded address before the replica starts. The replica uses only
   the copy and does not connect to the datasets' sources. It creates or
   deletes nothing, takes no lease, and runs no recovery or collector.
-  A dataset whose head has not arrived stays unready while other datasets
-  open. A copy holds no cold-tier files because the writer refuses
-  `cayenne_datalake_location` with a state location.
+  A replica opens a dataset's log on its first lookup. A dataset whose head
+  has not arrived stays unready while other datasets open. A copy holds no
+  cold-tier files because the writer refuses `cayenne_datalake_location` with
+  a state location.
 - **Read and served positions.** The read position is the newest commit whose
   log records the replica has read. The served position is the state queries
   use. On each poll the follower reads up to the newest available commit,

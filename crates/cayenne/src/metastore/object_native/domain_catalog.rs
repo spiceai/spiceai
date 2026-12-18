@@ -128,8 +128,12 @@ impl MetadataCatalog for Domain {
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
-        if let Some(copy) = &self.copy {
-            return self.follow_copy(copy, served_revision).await;
+        if let Some(copy) = &self.copy
+            && self.is_registry()
+        {
+            return copy
+                .advance(self, served_revision, super::copy::clock_ms)
+                .await;
         }
         self.inner.take().await.follow(served_revision).await
     }

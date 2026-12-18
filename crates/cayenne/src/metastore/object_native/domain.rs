@@ -732,7 +732,7 @@ impl Domain {
         location: super::ReplicatedLocation,
     ) -> CatalogResult<Self> {
         config.access = Access::Replica;
-        let (copy, state, replayed) = super::copy::CopyDomain::open(
+        let (copy, state, opened) = super::copy::CopyDomain::open(
             Arc::clone(&store),
             prefix.clone(),
             anchor.clone(),
@@ -740,8 +740,7 @@ impl Domain {
             location,
         )
         .await?;
-        let reader = copy.head();
-        let (inner, mut opened) = Inner::assemble(
+        let (inner, _) = Inner::assemble(
             store,
             prefix,
             config,
@@ -749,8 +748,8 @@ impl Domain {
             anchor,
             Arc::from(dataset),
             (
-                Head::Replica(Box::new((*reader).clone())),
-                reader.state().head.lease,
+                Head::Copy,
+                opened.lease,
                 Replayed {
                     state,
                     floor_state: DatasetState::default(),
@@ -758,7 +757,6 @@ impl Domain {
                 },
             ),
         );
-        opened.replayed = replayed;
         Ok(Self::from_opened(
             inner,
             opened,
@@ -2744,7 +2742,7 @@ impl Inner {
         };
         let stop = match head {
             Head::Writer(_) | Head::Lent => None,
-            Head::Replica(_) => Some(Stop::Replica),
+            Head::Replica(_) | Head::Copy => Some(Stop::Replica),
         };
         (
             Self {
@@ -2796,7 +2794,7 @@ impl Inner {
     pub(super) fn writer(&self) -> CatalogResult<&Writer> {
         match &self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::Copy => Err(replica_error(&self.dataset)),
             Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
@@ -2804,7 +2802,7 @@ impl Inner {
     pub(super) fn writer_mut(&mut self) -> CatalogResult<&mut Writer> {
         match &mut self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::Copy => Err(replica_error(&self.dataset)),
             Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
@@ -2823,6 +2821,7 @@ impl Inner {
             return self.confirm_writer_current(served).await;
         }
         let Head::Replica(reader) = &mut self.head else {
+            // Only the copy's follower reads its head.
             return Ok(self.followed(served));
         };
         let poll = if self.reread {

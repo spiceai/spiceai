@@ -239,16 +239,10 @@ impl TableState {
     /// ([`Self::blob_keys`]).
     #[must_use]
     pub fn live_keys(&self) -> BTreeSet<String> {
-        let live = self.live_snapshots();
-        self.files
-            .keys()
-            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
-            .map(|(_, path)| Self::file_key(path))
+        self.live_data_keys()
+            .map(Self::file_key)
             .chain(
-                self.delete_files
-                    .values()
-                    // An inline vector has no object to read or retire.
-                    .filter(|dv| dv.inline.is_none())
+                self.object_delete_files()
                     .map(|dv| self.delete_file_key(dv)),
             )
             .chain(self.blob_keys().map(str::to_string))
@@ -262,14 +256,7 @@ impl TableState {
     /// that drops a reference
     /// retires its key, as it retires a data file it takes out of the live set.
     pub fn blob_keys(&self) -> impl Iterator<Item = &str> {
-        self.schema
-            .iter()
-            .chain(
-                self.stats
-                    .iter()
-                    .flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)),
-            )
-            .chain(self.pk_index.iter().map(|(_, index)| index))
+        self.table_blobs()
             .chain(
                 self.cold
                     .values()
@@ -278,16 +265,43 @@ impl TableState {
             .filter_map(ObjRef::key)
     }
 
+    /// The schema, table statistics, NDV sketches and PK index, including
+    /// references carried inline or stored by digest.
+    pub fn table_blobs(&self) -> impl Iterator<Item = &ObjRef> {
+        self.schema
+            .iter()
+            .chain(
+                self.stats
+                    .iter()
+                    .flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)),
+            )
+            .chain(self.pk_index.iter().map(|(_, index)| index))
+    }
+
+    /// Deletion vectors with an object to read or retire.
+    pub fn object_delete_files(&self) -> impl Iterator<Item = &DvEntry> {
+        self.delete_files.values().filter(|dv| dv.inline.is_none())
+    }
+
+    /// The paths of the data files of the live snapshots.
+    pub fn live_data_keys(&self) -> impl Iterator<Item = &str> {
+        self.live_file_entries().map(|((_, path), _)| path.as_ref())
+    }
+
     /// The live data files by path, with the snapshot that holds each. This is
     /// the design's live-file collection.
     #[must_use]
     pub fn live_files(&self) -> BTreeMap<&str, (&str, &FileEntry)> {
+        self.live_file_entries()
+            .map(|((snapshot, path), entry)| (path.as_ref(), (snapshot.as_ref(), &**entry)))
+            .collect()
+    }
+
+    fn live_file_entries(&self) -> impl Iterator<Item = (&FileKey, &Arc<FileEntry>)> {
         let live = self.live_snapshots();
         self.files
             .iter()
-            .filter(|((snapshot, _), _)| live.contains(snapshot.as_ref()))
-            .map(|((snapshot, path), entry)| (path.as_ref(), (snapshot.as_ref(), &**entry)))
-            .collect()
+            .filter(move |((snapshot, _), _)| live.contains(snapshot.as_ref()))
     }
 }
 

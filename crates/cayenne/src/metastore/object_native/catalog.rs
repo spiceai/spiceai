@@ -106,6 +106,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
+        // On a copy, the open logs list the tables this instance can serve.
         let mut names: Vec<String> = self
             .on_every_log(|domain| async move { domain.list_table_names().await })
             .await?
@@ -165,7 +166,8 @@ impl MetadataCatalog for ObjectNativeCatalog {
         dataset_name: &str,
         data_dir_anchor: &std::path::Path,
     ) -> CatalogResult<crate::metastore::snapshot::DatasetMetastoreSlice> {
-        self.for_name(dataset_name)
+        self.dataset_for_read(dataset_name)
+            .await?
             .export_dataset_slice(dataset_name, data_dir_anchor)
             .await
     }
@@ -662,7 +664,8 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_name: &str,
         verify_digests: bool,
     ) -> CatalogResult<()> {
-        self.for_name(table_name)
+        self.dataset_for_read(table_name)
+            .await?
             .verify_existing_stored_data_files(table_name, verify_digests)
             .await
     }

@@ -11,7 +11,6 @@ use std::{
     },
 };
 
-use arc_swap::ArcSwap;
 use cayenne_metastore_actions::{DatasetState, Record};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
@@ -19,7 +18,7 @@ use object_store_occ::headlog::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, 
 use prost::Message;
 use tokio::sync::{Mutex, RwLock};
 
-use super::{Domain, ReplicatedLocation, invalid, read_failure, store_error};
+use super::{Domain, OpenSummary, ReplicatedLocation, invalid, read_failure, store_error};
 use crate::{
     catalog::{CatalogError, CatalogResult, FollowedCommits},
     dataset_storage::object_key_of_url,
@@ -40,7 +39,6 @@ pub(super) struct CopyDomain {
     // Serializes publication with a provider's reload and scan capture.
     // The follower takes this only after all presence checks have returned.
     pub(super) publication: Arc<RwLock<()>>,
-    confirmation: ArcSwap<Reader>,
     lag: parking_lot::Mutex<CopyLag>,
     warned_on_follow_failure: AtomicBool,
 }
@@ -163,7 +161,7 @@ impl CopyDomain {
         anchor: Option<Arc<str>>,
         dataset: &str,
         location: ReplicatedLocation,
-    ) -> CatalogResult<(Self, DatasetState, usize)> {
+    ) -> CatalogResult<(Self, DatasetState, OpenSummary)> {
         let (reader, opened) = Reader::open_copy(Arc::clone(&store), prefix.clone())
             .await
             .map_err(|error| match error {
@@ -173,7 +171,10 @@ impl CopyDomain {
                 } => pending_open(dataset, &location),
                 error => read_failure(error),
             })?;
-        let replayed = opened.records.len();
+        let summary = OpenSummary {
+            replayed: opened.records.len(),
+            lease: reader.state().head.lease,
+        };
         let (tip, _) = replay(opened, reader.published_ms(), 0)?;
         let context = DatasetStateReader::from_state(DatasetState::default(), store, prefix)
             .with_anchor(anchor);
@@ -210,7 +211,6 @@ impl CopyDomain {
                 location,
                 ready: AtomicBool::new(ready),
                 publication: Arc::new(RwLock::new(())),
-                confirmation: ArcSwap::from_pointee(reader.clone()),
                 lag: parking_lot::Mutex::new(CopyLag {
                     settled_ms: 0,
                     waiting_ms: oldest_unserved.map(|time| time.waiting_since_ms),
@@ -228,7 +228,7 @@ impl CopyDomain {
                 }),
             },
             state,
-            replayed,
+            summary,
         ))
     }
 
@@ -238,10 +238,6 @@ impl CopyDomain {
 
     pub(super) fn not_ready(&self, dataset: &str) -> CatalogError {
         pending_open(dataset, &self.location)
-    }
-
-    pub(super) fn head(&self) -> Arc<Reader> {
-        self.confirmation.load_full()
     }
 
     pub(super) fn lag(&self) -> std::time::Duration {
@@ -264,7 +260,7 @@ impl CopyDomain {
     ) -> CatalogResult<FollowedCommits> {
         let mut follower = self.follower.lock().await;
         let context = Arc::clone(domain.inner.take().await.readers_state());
-        self.read_tip(&context, &mut follower, &now).await?;
+        Self::read_tip(&context, &mut follower, &now).await?;
         self.lag.lock().waiting_ms = follower.waiting().map(|time| time.waiting_since_ms);
         let missing = self
             .serve_targets(domain, &context, &mut follower, &now)
@@ -276,7 +272,6 @@ impl CopyDomain {
     }
 
     async fn read_tip(
-        &self,
         context: &DatasetStateReader,
         follower: &mut Follower,
         now: impl Fn() -> u64,
@@ -346,7 +341,6 @@ impl CopyDomain {
             }) => {}
             Err(error) => return Err(read_failure(error)),
         }
-        self.confirmation.store(Arc::new(follower.reader.clone()));
         Ok(())
     }
 
@@ -461,7 +455,7 @@ impl Follower {
     }
 }
 
-fn clock_ms() -> u64 {
+pub(super) fn clock_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
 }
 
@@ -512,18 +506,6 @@ impl Domain {
                 }
             }
         });
-    }
-
-    pub(super) async fn follow_copy(
-        &self,
-        copy: &CopyDomain,
-        served: u64,
-    ) -> CatalogResult<FollowedCommits> {
-        if self.is_registry() {
-            return copy.advance(self, served, clock_ms).await;
-        }
-        copy.head().confirm_head().await.map_err(read_failure)?;
-        Ok(self.inner.take().await.followed(served))
     }
 }
 
@@ -595,11 +577,10 @@ fn referenced_objects(
         let root = data.join(id.as_str());
         paths.extend(
             table
-                .live_files()
-                .keys()
+                .live_data_keys()
                 .map(|key| crate::CayenneTableProvider::manifest_file_location(&root, key)),
         );
-        for dv in table.delete_files.values().filter(|dv| dv.inline.is_none()) {
+        for dv in table.object_delete_files() {
             paths.insert(copy_key(context, location, &dv.path, dv.relative)?);
         }
         for (key, name) in table.index_runs.keys() {
@@ -613,17 +594,7 @@ fn referenced_objects(
             };
             paths.insert(path);
         }
-        let blobs = table
-            .schema
-            .iter()
-            .chain(
-                table
-                    .stats
-                    .iter()
-                    .flat_map(|stats| std::iter::once(&stats.blob).chain(stats.ndv.iter())),
-            )
-            .chain(table.pk_index.iter().map(|(_, blob)| blob));
-        for blob in blobs {
+        for blob in table.table_blobs() {
             if let Some(key) = context.blob_path(id, table, blob)? {
                 paths.insert(key);
             }
@@ -727,6 +698,97 @@ mod tests {
 
     fn copy(domain: &Domain) -> &CopyDomain {
         domain.copy.as_deref().expect("copy follower")
+    }
+
+    #[tokio::test]
+    async fn referenced_objects_are_exactly_the_objects_in_the_commit() {
+        use super::{DatasetState, DatasetStateReader, Reader, referenced_objects, replay};
+        use proto::{
+            AddDeleteFiles, DvEntry, IndexRun, InlinedData, ObjRef, SetPkIndex, SetSchema,
+        };
+
+        let (store, prefix, mut writer) = new_log().await;
+        let pk_index = b"primary key index";
+        commit(
+            &mut writer,
+            1,
+            vec![
+                create_table(),
+                add_files("initial", vec![data_file("part/data.vortex")]),
+                Action::new(Kind::AddDeleteFiles(AddDeleteFiles {
+                    table_id: TABLE_ID.into(),
+                    files: vec![
+                        DvEntry {
+                            id: "object-delete".into(),
+                            path: format!("{DATA_PATH}/initial/deletions/vector.arrow"),
+                            ..Default::default()
+                        },
+                        DvEntry {
+                            id: "relative-delete".into(),
+                            path: "deletions/cross-snapshot.arrow".into(),
+                            relative: true,
+                            ..Default::default()
+                        },
+                    ],
+                })),
+                Action::new(Kind::AddIndexRun(IndexRun {
+                    table_id: TABLE_ID.into(),
+                    index_key: "OrderId".into(),
+                    run_name: "run-1".into(),
+                    ..Default::default()
+                })),
+                Action::new(Kind::AddIndexRun(IndexRun {
+                    table_id: TABLE_ID.into(),
+                    index_key: "fts-v1-1".into(),
+                    run_name: "run-2".into(),
+                    ..Default::default()
+                })),
+                Action::new(Kind::SetPkIndex(SetPkIndex {
+                    table_id: TABLE_ID.into(),
+                    snapshot_id: "initial".into(),
+                    index: Some(ObjRef::of(pk_index)),
+                })),
+                Action::new(Kind::SetSchema(SetSchema {
+                    table_id: TABLE_ID.into(),
+                    schema: Some(ObjRef::named(b"schema", "blobs/schema.arrow".into())),
+                })),
+                Action::new(Kind::AddInlinedData(InlinedData {
+                    table_id: TABLE_ID.into(),
+                    id: "inline-row".into(),
+                    payload: vec![1, 2, 3],
+                    count: 1,
+                    ..Default::default()
+                })),
+            ],
+        )
+        .await;
+        let (reader, opened) = Reader::open_copy(Arc::clone(&store), prefix.clone())
+            .await
+            .expect("read the committed actions");
+        let (commit, _) = replay(opened, reader.published_ms(), 0).expect("replay the record");
+        let context = DatasetStateReader::from_state(DatasetState::default(), store, prefix)
+            .with_anchor(Some(Arc::from("s3://copy/state")));
+        let location = ReplicatedLocation {
+            recorded_address: Arc::from("s3://writer/state"),
+            configured_address: Arc::from("s3://copy/state"),
+        };
+        let digest = blake3::hash(pk_index).to_hex();
+        let expected = [
+            "state/datasets/orders/data/orders/part/data.vortex",
+            "state/datasets/orders/data/initial/deletions/vector.arrow",
+            "state/deletions/cross-snapshot.arrow",
+            "state/datasets/orders/data/orders/_lookup_index/OrderId/run-1",
+            "state/datasets/orders/data/orders/_fts_index/fts-v1-1/run-2",
+            "state/datasets/orders/data/orders/blobs/schema.arrow",
+            &format!("state/datasets/orders/objects/blobs/{digest}"),
+        ]
+        .into_iter()
+        .map(Path::from)
+        .collect();
+        assert_eq!(
+            referenced_objects(&context, &location, &commit.state).expect("referenced objects"),
+            expected
+        );
     }
 
     #[tokio::test]
@@ -1261,7 +1323,7 @@ mod tests {
                 .revision,
             0
         );
-        assert_eq!(copy.head().state().head.floor, floor);
+        assert_eq!(copy.follower.lock().await.reader.state().head.floor, floor);
         store
             .put(&data_file_key("withheld.vortex"), "file".into())
             .await
@@ -1278,14 +1340,15 @@ mod tests {
             served_files(&domain).await,
             ["known.vortex", "withheld.vortex"]
         );
-        assert_eq!(
-            copy.follower
-                .lock()
-                .await
-                .oldest_unserved
-                .map(|time| (time.committed_ms, time.waiting_since_ms)),
-            Some((None, copy.head().published_ms()))
-        );
+        {
+            let follower = copy.follower.lock().await;
+            assert_eq!(
+                follower
+                    .oldest_unserved
+                    .map(|time| (time.committed_ms, time.waiting_since_ms)),
+                Some((None, follower.reader.published_ms()))
+            );
+        }
         assert_eq!(
             requests.log()[before..]
                 .iter()
@@ -1385,7 +1448,7 @@ mod tests {
                 .revision,
             1
         );
-        assert_eq!(copy.head().state().head.floor, 3);
+        assert_eq!(copy.follower.lock().await.reader.state().head.floor, 3);
         assert_eq!(copy.follower.lock().await.served, 4);
         assert_eq!(served_files(&domain).await, ["target.vortex"]);
         assert_eq!(

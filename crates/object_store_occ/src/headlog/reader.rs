@@ -240,15 +240,6 @@ impl Reader {
         Ok(Poll::Records(records))
     }
 
-    /// Confirm access to this log with one conditional head read. Record
-    /// replay is left to the follower.
-    ///
-    /// # Errors
-    /// Returns an error on storage failures, invalid heads or a changed incarnation.
-    pub async fn confirm_head(&self) -> Result<()> {
-        self.read_changed_head().await.map(|_| ())
-    }
-
     async fn read_changed_head(&self) -> Result<Option<(HeadState, u64)>> {
         let options = GetOptions {
             if_none_match: self.state.version.e_tag.clone(),
