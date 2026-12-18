@@ -26,7 +26,7 @@ limitations under the License.
 //! floating point, and a field whose zero differs from "absent" is `optional`.
 
 /// A reference to an immutable object: its BLAKE3 digest, its length, and its
-/// key under its table's directory.
+/// key under its table's directory, or the object's bytes themselves.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Message)]
 pub struct ObjRef {
     #[prost(bytes = "vec", tag = "1")]
@@ -41,6 +41,13 @@ pub struct ObjRef {
     /// empty object [`Self::of`] `&[]` stands for.
     #[prost(string, tag = "3")]
     pub name: String,
+    /// The object's bytes, carried in the record instead of stored as an
+    /// object: a small blob that a table replaces with nearly every record
+    /// (its column statistics), which as an object would leave one upload
+    /// per record for the retirement sweep. Such a reference has no key, so
+    /// no record retires it.
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pub inline: Option<Vec<u8>>,
 }
 
 impl ObjRef {
@@ -51,6 +58,16 @@ impl ObjRef {
             digest: blake3::hash(bytes).as_bytes().to_vec(),
             len: bytes.len() as u64,
             name: String::new(),
+            inline: None,
+        }
+    }
+
+    /// The reference that carries `bytes` itself.
+    #[must_use]
+    pub fn carrying(bytes: &[u8]) -> Self {
+        Self {
+            inline: Some(bytes.to_vec()),
+            ..Self::of(bytes)
         }
     }
 

@@ -882,7 +882,7 @@ async fn an_unfinished_blob_upload_is_aborted_and_the_named_blobs_are_kept() {
     let named = blobs().await;
     assert!(
         !named.is_empty(),
-        "{}: the write stores its statistics in blobs",
+        "{}: the write stores its schema and NDV sketches in blobs",
         rig.label
     );
 

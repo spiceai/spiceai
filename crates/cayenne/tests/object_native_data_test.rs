@@ -5734,6 +5734,84 @@ async fn statistics_update_during_an_empty_overwrite_commit_keeps_no_count_acros
     statistics_after_overwrite_race_then_restart(false, 0).await;
 }
 
+/// A table's column statistics (bounds and null counts), which change with
+/// nearly every write, ride in its statistics record instead of as an object
+/// each (#16906): writes that widen a bound but move no distinct-value
+/// estimate past its publish threshold store no blob, yet the record states
+/// every write's statistics, and a reopen reads them back.
+#[tokio::test]
+async fn column_statistics_ride_in_the_statistics_record() {
+    let (setup, catalog, table, ctx) = create("inline_stats").await;
+    let table_id = table.metadata().table_id.clone();
+    let blobs = format!("{}/{table_id}/blobs/", setup.data_prefix);
+    let schema = schema();
+    // `(rows, exact, max id, max v)` of the table's statistics record.
+    let recorded = async |catalog: &Arc<dyn MetadataCatalog>| {
+        let stats = catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read statistics")
+            .expect("the table has a statistics record");
+        let columns = cayenne::stats::file_statistics_to_df(
+            &cayenne::stats::deserialize_file_statistics(&stats.statistics_blob, &schema)
+                .expect("the column statistics read"),
+            &schema,
+            stats.num_rows,
+        )
+        .column_statistics;
+        (
+            stats.num_rows,
+            stats.num_rows_exact,
+            columns[0].max_value.get_value().cloned(),
+            columns[1].max_value.get_value().cloned(),
+        )
+    };
+    run(
+        &ctx,
+        "INSERT INTO inline_stats SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+
+    // Each write widens `v`'s maximum, changing the column statistics, and
+    // adds one distinct `v` (1%), below the 10% that publishes new sketches.
+    let before = setup.faults.log().len();
+    for k in 1..=5 {
+        run(
+            &ctx,
+            &format!("INSERT INTO inline_stats VALUES (1, {})", 1_000 + k),
+        )
+        .await;
+        table.flush_pending_maintenance().await.expect("flush");
+    }
+    let blob_puts: Vec<String> = setup.faults.log()[before..]
+        .iter()
+        .filter(|request| request.op == Op::Create && request.path.as_ref().starts_with(&blobs))
+        .map(|request| request.path.to_string())
+        .collect();
+    assert_eq!(blob_puts, Vec::<String>::new(), "the writes store no blob");
+    let expected = (
+        105,
+        true,
+        Some(datafusion::scalar::ScalarValue::Int64(Some(100))),
+        Some(datafusion::scalar::ScalarValue::Int64(Some(1_005))),
+    );
+    assert_eq!(
+        recorded(&catalog).await,
+        expected,
+        "the record states every write's statistics"
+    );
+
+    // The writes' files are unsketched (their sketches were carried), so the
+    // reopen stops trusting the count as exact; the statistics stay.
+    let (reopened, _table, _ctx) = reopen_in(&setup.store, &setup.data_url, "inline_stats").await;
+    assert_eq!(
+        recorded(&reopened).await,
+        (105, false, expected.2, expected.3),
+        "a reopen reads the statistics back from the record"
+    );
+}
+
 /// An overwrite records its statistics in its own commit: the refresh makes
 /// one log head commit, and stores the statistics blobs before it.
 #[tokio::test]

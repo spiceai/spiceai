@@ -821,7 +821,8 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **Write-back markers:** keys written but not yet delivered to the source.
   `MarkDirty` is in **the same record** as the write it tracks; `ClearDelivered`
   removes a marker only if no newer one exists for that key ("latest wins").
-- **Table statistics:** blob references to the statistics and NDV sketches, the
+- **Table statistics:** the column statistics (carried in the record up to
+  16 KiB, else a blob reference), a blob reference to the NDV sketches, the
   row count and an exact flag (`SetTableStats`, `ClearTableStats`). See
   [Statistics](#statistics).
 - **Unsketched files:** the keys of the data files whose rows are in no
@@ -1400,7 +1401,11 @@ hint (`statistics_to_inexact`).
   read from its footer, and nothing is written back.
 - **Per table:** the aggregated min and max, the live row count with an exact
   flag, and NDV sketches (HyperLogLog) that the writer builds from the rows it
-  writes, stored as blobs (`SetTableStats`). They describe the latest state
+  writes (`SetTableStats`). The NDV sketches (4 KiB per sketched column) are
+  a blob. The min and max and the null counts change with nearly every
+  record, so the record carries them itself (`ObjRef.inline`) up to 16 KiB
+  (`INLINE_TABLE_STATS_MAX_BYTES`), and a record that replaces them leaves no
+  object; a table too wide for that stores them as a blob. They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
   A schema change that invalidates them clears them in the same record.
 - **Publishing NDV sketches.** A record republishes the published sketches
@@ -1524,8 +1529,9 @@ list:
 
 Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)).
 
-**Blobs retire as data files do.** A table's blobs (its schema, statistics, NDV
-sketches, PK index, and each cold file's statistics and bloom filter) are
+**Blobs retire as data files do.** A table's blobs (its schema, statistics
+too large to carry in the record, NDV sketches, PK index, and each cold
+file's statistics and bloom filter) are
 objects under its directory, `blobs/<uuidv7>`, each written once under a name
 unique to the upload, and the state's reference to each carries that key. The
 table's live keys (`TableState::live_keys`) include every blob key the state
@@ -1534,8 +1540,9 @@ references, so the record that replaces or drops a reference (`SetSchema`,
 `AddColdFiles`, `ClearColdFiles`, `ClearColdStats`) retires the key in that
 record (a record that changes no data file's liveness compares only the
 table's blob keys, so a statistics record costs nothing per file), and the retirement sweep deletes it once T has passed, as it does a
-data file (decision G1): never by a listing of what is live. A record that
-names the same bytes again (statistics republishing unchanged NDV sketches)
+data file (decision G1): never by a listing of what is live. A reference
+that carries its bytes has no key, so no record retires it and no object
+is left behind. A record that names the same bytes again (statistics republishing unchanged NDV sketches)
 reuses the stored reference instead of uploading, and keeps it live. A reuse
 decided before the writer takes the log's state is decided again on that
 state, since a commit in between may have retired the blob; naming a retired

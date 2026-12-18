@@ -1,13 +1,15 @@
 name: object-native-blob-retention
 duration: 88s
 description: >
-  An object-native Cayenne table's metastore blobs (its schema, statistics,
-  NDV sketches and PK index) stay bounded under a steady stream of writes.
-  Each write's statistics are saved as a new blob a little after it commits,
-  and the record that replaces them retires the blob it drops, as it retires a
-  data file it takes out of the live set; the retirement sweep deletes it once
-  the data-file retention has passed. Without that, the state location gains a
-  blob per statistics update for as long as the table is written. The blobs
+  An object-native Cayenne table's metastore blobs (its schema, NDV sketches
+  and PK index) stay bounded under a steady stream of writes. The column
+  statistics ride in the statistics record itself; a write whose rows move a
+  distinct-value estimate saves new NDV sketches as a blob a little after it
+  commits, and the record that replaces them retires the blob it drops, as it
+  retires a data file it takes out of the live set; the retirement sweep
+  deletes it once the data-file retention has passed. Without that, the state
+  location gains a blob per statistics update for as long as the table is
+  written. The blobs
   the state still references survive: the table answers the same rows, with
   its schema, after a restart that reads them back.
 
@@ -50,8 +52,9 @@ steps:
       dataset: events
       columns: [{ id: Int64 }, { name: Utf8 }, { score: Int64 }]
       rows: [[0, zero, 0]]
-  # A steady writer: each insert changes the row count, so each statistics
-  # update saves a new statistics blob and replaces the last one.
+  # A steady writer of new ids: the table is small, so its distinct counts
+  # keep moving past the 10% that saves new NDV sketches and replaces the
+  # last ones.
   - background:
       id: writer
       query: INSERT INTO events VALUES (${round} + 1, 'row ${round}', ${round} % 97)
@@ -65,10 +68,9 @@ steps:
       contains: /blobs/
       every: 5s
       for: 60s
-      # At most a statistics update a second, each saving a statistics blob
-      # and at most one NDV blob, kept for the 20 s retention before the sweep
-      # deletes them: about 40, with room for the sweep's cadence. Without
-      # retirement the count passes 100 before the first sample.
+      # At most a statistics update a second, each saving at most one NDV
+      # blob, kept for the 20 s retention before the sweep deletes them,
+      # with room for the sweep's cadence.
       max-objects: 80
   - stop-background: { id: writer }
   # Every insert landed once, with its values.

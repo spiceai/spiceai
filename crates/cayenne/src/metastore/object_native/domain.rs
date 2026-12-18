@@ -1143,9 +1143,13 @@ impl Inner {
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = self
-            .stats_blob(&stats.table_id, &stats.statistics_blob)
-            .await?;
+        let blob = match inline_table_stats(&stats.statistics_blob) {
+            Some(inline) => inline,
+            None => {
+                self.stats_blob(&stats.table_id, &stats.statistics_blob)
+                    .await?
+            }
+        };
         let ndv = match &stats.ndv_sketches {
             Some(bytes) => Some(self.stats_blob(&stats.table_id, bytes).await?),
             None => None,
@@ -2574,6 +2578,20 @@ impl Drop for BlobHold {
             }
         }
     }
+}
+
+/// The largest column statistics a statistics record carries itself
+/// ([`ObjRef::carrying`]). A table's column statistics change with nearly every
+/// record, so stored as an object they would leave one object per record
+/// until the retirement sweep deletes it; carried in the record, the record
+/// that replaces them leaves nothing. Their size grows with the table's
+/// columns; a table wider than this stores them as an object.
+pub(super) const INLINE_TABLE_STATS_MAX_BYTES: usize = 16 * 1024;
+
+/// The reference a statistics record carries column statistics `bytes` in,
+/// when they are small enough ([`INLINE_TABLE_STATS_MAX_BYTES`]).
+pub(super) fn inline_table_stats(bytes: &[u8]) -> Option<ObjRef> {
+    (bytes.len() <= INLINE_TABLE_STATS_MAX_BYTES).then(|| ObjRef::carrying(bytes))
 }
 
 /// The action that sets `stats`, whose blobs are stored as `blob` and `ndv`.

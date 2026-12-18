@@ -366,4 +366,47 @@ mod tests {
             assert_eq!(pages, state_as_root_pages(&whole, target), "deterministic");
         }
     }
+
+    /// Column statistics carried in the record survive a checkpoint, whole
+    /// or paged, with their bytes, and name no blob a record could retire.
+    #[test]
+    fn inline_column_statistics_survive_a_checkpoint() {
+        let s = TableState {
+            name: "table".into(),
+            current_snapshot_id: "live".into(),
+            stats: Some(TableStats {
+                blob: ObjRef::carrying(b"column statistics"),
+                num_rows: 4,
+                ndv: Some(ObjRef::named(b"sketches", "blobs/sketches".into())),
+                exact: true,
+            }),
+            ..TableState::default()
+        };
+        assert_eq!(
+            s.blob_keys().collect::<Vec<_>>(),
+            ["blobs/sketches"],
+            "only the sketches are an object"
+        );
+        let bytes = prost::Message::encode_to_vec(&state_as_record(&s, "id"));
+        let record = <Record as prost::Message>::decode(bytes.as_slice()).expect("decodes");
+        let mut rebuilt = DatasetState::default();
+        rebuilt.apply(&record).expect("checkpoint applies");
+        assert_eq!(rebuilt.tables["id"], s);
+        assert_eq!(
+            rebuilt.tables["id"]
+                .stats
+                .as_ref()
+                .and_then(|stats| stats.blob.inline.as_deref()),
+            Some(b"column statistics".as_slice())
+        );
+
+        let mut whole = DatasetState::default();
+        whole.tables.insert("id".into(), s.clone());
+        let pages = state_as_root_pages(&whole, 1);
+        let record =
+            <Record as prost::Message>::decode(pages.concat().as_slice()).expect("decodes");
+        let mut rebuilt = DatasetState::default();
+        rebuilt.apply(&record).expect("paged checkpoint applies");
+        assert_eq!(rebuilt.tables["id"], s, "paged");
+    }
 }

@@ -143,10 +143,18 @@ impl DatasetStateReader {
         )
     }
 
-    /// The bytes of table `table_id`'s blob `reference`: under the table's
-    /// directory when the reference is named, by its digest under the log's
-    /// `objects/blobs/` otherwise.
+    /// The bytes of table `table_id`'s blob `reference`: the ones it carries,
+    /// under the table's directory when the reference is named, by its digest
+    /// under the log's `objects/blobs/` otherwise.
     async fn blob(&self, table_id: &str, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
+        if let Some(bytes) = &reference.inline {
+            if !reference.holds(bytes) {
+                return Err(invalid(format!(
+                    "metastore blob carried in the record of table {table_id} failed integrity validation"
+                )));
+            }
+            return Ok(bytes.clone());
+        }
         // Clearing cold statistics records the digest of the empty byte string.
         if reference.key().is_none() && reference.holds(&[]) {
             return Ok(Vec::new());

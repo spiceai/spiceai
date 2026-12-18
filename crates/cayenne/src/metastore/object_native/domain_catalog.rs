@@ -19,7 +19,7 @@ limitations under the License.
 use super::{
     super::actions,
     Domain,
-    domain::{BlobHold, Blobs, table_stats_action},
+    domain::{BlobHold, Blobs, inline_table_stats, table_stats_action},
     invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
     validate_uuid,
@@ -1883,8 +1883,10 @@ impl Domain {
 
     /// `stats`, with the blobs the table's stored statistics do not already
     /// hold (NDV sketches a record republishes unchanged) uploaded before the
-    /// log's state is taken. Each upload is held from the orphan sweep until
-    /// the result drops, after the commit that names it.
+    /// log's state is taken. Column statistics small enough to carry in the
+    /// record ([`inline_table_stats`]) upload nothing. Each upload is held from
+    /// the orphan sweep until the result drops, after the commit that names
+    /// it.
     async fn store_table_stats_blobs<'a>(
         &self,
         stats: &'a TableStatistics,
@@ -1904,7 +1906,13 @@ impl Domain {
                 .await?;
             Ok((Some(reference), hold))
         };
-        let ((blob, blob_hold), ndv) = futures::try_join!(stage(&stats.statistics_blob), async {
+        let column_stats = async {
+            match inline_table_stats(&stats.statistics_blob) {
+                Some(inline) => Ok((Some(inline), None)),
+                None => stage(&stats.statistics_blob).await,
+            }
+        };
+        let ((blob, blob_hold), ndv) = futures::try_join!(column_stats, async {
             match &stats.ndv_sketches {
                 Some(bytes) => stage(bytes).await.map(Some),
                 None => Ok(None),
@@ -1925,7 +1933,8 @@ impl Domain {
 
 /// Table statistics with their blobs uploaded before the log's state was
 /// taken ([`Domain::store_table_stats_blobs`]): a reference for each blob it
-/// uploaded, none for one the stored statistics held then.
+/// uploaded or the record carries, none for one the stored statistics held
+/// then.
 struct StagedStats<'a> {
     stats: &'a TableStatistics,
     blob: Option<ObjRef>,
