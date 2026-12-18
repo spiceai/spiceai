@@ -676,18 +676,13 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
             Err(error) => Err(error.to_string()),
         });
     }
-    // Each table's metastore blobs (its schema, at least) are in its own
-    // directory's `blobs/`, beside its deletion vectors.
-    let blobs = || "blobs".to_string();
+    let deletions = vec!["deletions".to_string()];
     assert_eq!(
         (compacted, deletion_vectors > 0, folders, after),
         (
             true,
             true,
-            vec![
-                ("events", vec![blobs()]),
-                ("orders", vec![blobs(), "deletions".to_string()])
-            ],
+            vec![("events", Vec::new()), ("orders", deletions)],
             vec![Ok(events_rows), Ok(orders_rows)],
         ),
         "compacted, a deletion vector written, each table directory's folders, rows after the reopen"

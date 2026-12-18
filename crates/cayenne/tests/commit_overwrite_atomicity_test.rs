@@ -208,7 +208,6 @@ async fn plant_full_pre_overwrite_state(
             num_rows: 42,
             ndv_sketches: None,
             num_rows_exact: true,
-            sketched_files: Vec::new(),
         })
         .await
         .expect("upsert_table_statistics");
@@ -800,7 +799,6 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             digest: Some(format!("xxh3-128:{n:032x}")),
             recorded_statistics: None,
             partition_values: None,
-            sketch_pending: false,
         })
         .collect()
 }
@@ -982,7 +980,6 @@ fn statistics_of(table_id: &str, num_rows: i64) -> TableStatistics {
         num_rows,
         ndv_sketches: None,
         num_rows_exact: true,
-        sketched_files: Vec::new(),
     }
 }
 

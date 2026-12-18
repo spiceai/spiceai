@@ -111,7 +111,6 @@ fn manifest_row(table_id: &str, snapshot_id: &str) -> SnapshotFile {
         digest: None,
         recorded_statistics: None,
         partition_values: None,
-        sketch_pending: false,
     }
 }
 

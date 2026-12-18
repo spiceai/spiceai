@@ -144,7 +144,7 @@ impl CayenneTableProvider {
         resolution: &ResolveAfterWrite,
         staging_snapshot_id: &str,
         target_partitions: usize,
-    ) -> Result<(u64, Arc<ColumnStatsAccumulator>)> {
+    ) -> Result<u64> {
         let write = WriteShape {
             target_size_bytes: self.target_file_size_bytes(),
             target_partitions,
@@ -173,15 +173,12 @@ impl CayenneTableProvider {
             .superseded(self, staging_snapshot_id, rows)
             .await?;
         if superseded.is_empty() {
-            return Ok((rows, stats));
+            return Ok(rows);
         }
         let dropped: u64 = superseded.values().map(|rows| rows.len() as u64).sum();
-        // The fold's statistics name the files it wrote in place of the ones
-        // it replaced, as well as the ones it kept.
-        let folded = self
-            .fold_superseded_copies(staging_snapshot_id, &superseded, write, &file_stats, &stats)
+        self.fold_superseded_copies(staging_snapshot_id, &superseded, write, &file_stats, &stats)
             .await?;
-        Ok((rows.saturating_sub(dropped), folded))
+        Ok(rows.saturating_sub(dropped))
     }
 
     pub(super) async fn stage_resolved_append(

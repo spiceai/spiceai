@@ -70,11 +70,8 @@ fn table_options(base_path: String) -> CreateTableOptions {
 
 /// The table's state before the seal or checkpoint: one inline row, one
 /// published inline tombstone, one durable vector, and a stale staged snapshot
-/// with one file and, where the metastore saves them apart from the file
-/// (`file_statistics`), its per-file statistics. The object-native metastore
-/// records a file's statistics only in the commit that adds the file, and
-/// refuses them from a scan.
-async fn plant(catalog: &dyn MetadataCatalog, table_id: &str, file_statistics: bool) {
+/// with one file and its per-file statistics.
+async fn plant(catalog: &dyn MetadataCatalog, table_id: &str) {
     catalog
         .add_inlined_data(inline(table_id))
         .await
@@ -99,7 +96,7 @@ async fn plant(catalog: &dyn MetadataCatalog, table_id: &str, file_statistics: b
         .upsert_snapshot_files(&[manifest_row(table_id, STALE_SNAPSHOT, STALE_FILE)])
         .await
         .expect("plant the stale snapshot's file");
-    let planted = catalog
+    catalog
         .upsert_snapshot_file_statistics(&SnapshotFileStatistics {
             table_id: table_id.to_string(),
             snapshot_id: STALE_SNAPSHOT.to_string(),
@@ -108,18 +105,8 @@ async fn plant(catalog: &dyn MetadataCatalog, table_id: &str, file_statistics: b
             num_rows: 1,
             statistics_blob: vec![4, 5, 6],
         })
-        .await;
-    if file_statistics {
-        planted.expect("plant stale file statistics");
-    } else {
-        let refused = planted.expect_err("a scan's file statistics are refused");
-        assert!(
-            refused
-                .to_string()
-                .contains("are recorded with the file in the commit that adds it"),
-            "unexpected error: {refused}"
-        );
-    }
+        .await
+        .expect("plant stale file statistics");
 }
 
 /// The statistics a data-bearing checkpoint records.
@@ -130,7 +117,6 @@ fn table_statistics(table_id: &str) -> TableStatistics {
         num_rows: 5,
         ndv_sketches: None,
         num_rows_exact: false,
-        sketched_files: Vec::new(),
     }
 }
 
@@ -148,7 +134,7 @@ async fn setup() -> (CayenneCatalog, TempDir, String) {
         ))
         .await
         .expect("table");
-    plant(&catalog, &table_id, true).await;
+    plant(&catalog, &table_id).await;
     (catalog, tmp, table_id)
 }
 
@@ -271,7 +257,7 @@ async fn state(catalog: &dyn MetadataCatalog, table_id: &str) -> String {
 }
 
 /// The planted state is intact and nothing of the seal or checkpoint is there.
-async fn assert_untouched(catalog: &dyn MetadataCatalog, table_id: &str, file_statistics: bool) {
+async fn assert_untouched(catalog: &dyn MetadataCatalog, table_id: &str) {
     let rows = catalog.get_inlined_data(table_id).await.expect("inline");
     assert_eq!(
         rows.iter()
@@ -315,14 +301,14 @@ async fn assert_untouched(catalog: &dyn MetadataCatalog, table_id: &str, file_st
     );
     assert_eq!(
         extras(catalog, table_id).await,
-        (vec![], None, file_statistics),
-        "no insert records or statistics, and any stale file statistics remain"
+        (vec![], None, true),
+        "no insert records or statistics, and the stale file statistics remain"
     );
 }
 
 /// All of the seal: the shadow row at the seal sequence beside the planted row,
 /// both vectors, and the planted inline tombstone kept.
-async fn assert_sealed(catalog: &dyn MetadataCatalog, table_id: &str, file_statistics: bool) {
+async fn assert_sealed(catalog: &dyn MetadataCatalog, table_id: &str) {
     let rows = catalog.get_inlined_data(table_id).await.expect("inline");
     assert_eq!(rows.len(), 2);
     let shadow = rows
@@ -348,10 +334,7 @@ async fn assert_sealed(catalog: &dyn MetadataCatalog, table_id: &str, file_stati
             .len(),
         0
     );
-    assert_eq!(
-        extras(catalog, table_id).await,
-        (vec![], None, file_statistics)
-    );
+    assert_eq!(extras(catalog, table_id).await, (vec![], None, true));
 }
 
 /// All of the checkpoint: its vectors, the inline corpus and its tombstones
@@ -419,7 +402,7 @@ async fn mem_tier_seal_atomicity() {
         .commit_mem_tier_durable(seal(&table_id))
         .await
         .expect("seal");
-    assert_sealed(&catalog, &table_id, true).await;
+    assert_sealed(&catalog, &table_id).await;
 }
 
 async fn assert_vectors(catalog: &dyn MetadataCatalog, table_id: &str, reinsert: bool) {
@@ -522,7 +505,7 @@ impl Native {
             )))
             .await
             .expect("table");
-        plant(&catalog, &table_id, false).await;
+        plant(&catalog, &table_id).await;
         let head = dataset_log_at(Arc::clone(&storage), &Path::from(PREFIX), TABLE)
             .await
             .expect("read the registry")
@@ -580,7 +563,7 @@ async fn native_atomicity(
     failure: HeadFailure,
 ) -> (ObjectNativeCatalog, String) {
     let native = Native::setup().await;
-    assert_untouched(&native.catalog, &native.table_id, false).await;
+    assert_untouched(&native.catalog, &native.table_id).await;
     let reads = [Op::Get, Op::GetConditional, Op::Head];
     match failure {
         HeadFailure::Refused => native.fail_head(&[Op::Cas]),
@@ -614,15 +597,15 @@ async fn native_atomicity(
 #[tokio::test(start_paused = true)]
 async fn object_native_mem_tier_seal_atomicity() {
     let (catalog, table_id) = native_atomicity(seal, HeadFailure::Refused).await;
-    assert_untouched(&catalog, &table_id, false).await;
+    assert_untouched(&catalog, &table_id).await;
     catalog
         .commit_mem_tier_durable(seal(&table_id))
         .await
         .expect("seal");
-    assert_sealed(&catalog, &table_id, false).await;
+    assert_sealed(&catalog, &table_id).await;
 
     let (catalog, table_id) = native_atomicity(seal, HeadFailure::Unknown).await;
-    assert_sealed(&catalog, &table_id, false).await;
+    assert_sealed(&catalog, &table_id).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -640,7 +623,7 @@ async fn object_native_checkpoint_atomicity(data_bearing: bool) {
     let commit = |table_id: &str| checkpoint(table_id, data_bearing, &snapshot_id);
 
     let (catalog, table_id) = native_atomicity(commit, HeadFailure::Refused).await;
-    assert_untouched(&catalog, &table_id, false).await;
+    assert_untouched(&catalog, &table_id).await;
     catalog
         .commit_mem_tier_durable(commit(&table_id))
         .await
@@ -664,7 +647,6 @@ fn manifest_row(table_id: &str, snapshot_id: &str, file: &str) -> cayenne::metad
         digest: None,
         recorded_statistics: None,
         partition_values: None,
-        sketch_pending: false,
     }
 }
 

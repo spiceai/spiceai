@@ -1375,12 +1375,8 @@ async fn retired_file_is_deleted_at_its_retention() {
         .expect("retired files")
         .expect("settled");
     assert!(
-        retired
-            .iter()
-            .filter(|key| key.ends_with(".vortex"))
-            .count()
-            >= 2,
-        "the compaction retired its input data files: {retired:?}"
+        retired.len() >= 2,
+        "the compaction retired its inputs: {retired:?}"
     );
     let inputs: Vec<String> = retired.iter().map(|key| format!("{dir}/{key}")).collect();
     // The instance stops before the restart, so no sweep of its own runs.
@@ -1454,10 +1450,10 @@ async fn retired_file_is_deleted_at_its_retention() {
         .filter(|key| !retired.contains(key) && *key != orphan_key)
         .collect();
     assert!(
-        later.iter().filter(|key| key.ends_with(".vortex")).count() >= 2,
-        "the second compaction retired its input data files: {later:?}"
+        later.len() >= 2,
+        "the second compaction retired its inputs: {later:?}"
     );
-    let stored = rig.data_files(&dir, |_| true).await;
+    let stored = rig.data_files(&dir, |key| key.ends_with(".vortex")).await;
     assert!(
         inputs.iter().all(|key| stored.contains(key)),
         "the first inputs are kept inside their retention: {inputs:?} in {stored:?}"
@@ -1467,8 +1463,8 @@ async fn retired_file_is_deleted_at_its_retention() {
     // retirement record: well before the orphan's retention, which the
     // follow-up sweep was first scheduled for.
     let deadline = opened + reclaim_after + reclaim_after / 4;
-    let recorded = loop {
-        let stored = rig.data_files(&dir, |_| true).await;
+    let (stored, recorded) = loop {
+        let stored = rig.data_files(&dir, |key| key.ends_with(".vortex")).await;
         let recorded = reopened
             .native
             .retired_files(&table_id)
@@ -1479,7 +1475,7 @@ async fn retired_file_is_deleted_at_its_retention() {
             .as_ref()
             .is_some_and(|keys| retired.iter().all(|key| !keys.contains(key)));
         if deleted && forgotten {
-            break recorded;
+            break (stored, recorded);
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -1494,17 +1490,10 @@ async fn retired_file_is_deleted_at_its_retention() {
     };
     let mut kept = later;
     kept.insert(orphan_key);
-    // The retired keys include the table's statistics blobs the compactions'
-    // records replaced, which are kept as data files are: list every object.
-    let stored_objects = rig.data_files(&dir, |_| true).await;
-    assert!(
-        inputs.iter().all(|key| !stored_objects.contains(key)),
-        "the first inputs stay deleted"
-    );
     assert_eq!(
         (
             kept.iter()
-                .all(|key| stored_objects.contains(&format!("{dir}/{key}"))),
+                .all(|key| stored.contains(&format!("{dir}/{key}"))),
             recorded.map(|keys| keys.into_iter().collect::<BTreeSet<String>>()),
             reopened.count().await.expect("count")
         ),

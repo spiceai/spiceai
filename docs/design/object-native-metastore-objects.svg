@@ -89,12 +89,12 @@
 <text x="492" y="745.5" class="field">incarnation, commit</text>
 <rect x="900" y="150" width="360" height="147" rx="8" fill="#eef6ff" stroke="#54aeff" stroke-width="1.5"/>
 <text x="912" y="172" class="title">Blob</text>
-<text x="1248" y="172" class="kind" text-anchor="end">immutable · retired like a file</text>
-<text x="912" y="192" class="path">data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;</text>
+<text x="1248" y="172" class="kind" text-anchor="end">immutable · named by content</text>
+<text x="912" y="192" class="path">objects/blobs/&lt;blake3&gt;</text>
 <line x1="900" y1="218" x2="1260" y2="218" stroke="#54aeff" stroke-width="1"/>
 <text x="912" y="240.5" class="field">a schema, table statistics,</text>
 <text x="912" y="261.5" class="field">NDV sketches or a PK index,</text>
-<text x="912" y="282.5" class="field">checked by the hash of its bytes</text>
+<text x="912" y="282.5" class="field">named by the hash of its bytes</text>
 <rect x="1370" y="300" width="360" height="162" rx="8" fill="#e9f7ec" stroke="#4ac26b" stroke-width="1.5"/>
 <text x="1382" y="322" class="title">Data file</text>
 <text x="1718" y="322" class="kind" text-anchor="end">immutable · data, not metastore</text>

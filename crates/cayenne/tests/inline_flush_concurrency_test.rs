@@ -822,8 +822,7 @@ async fn recorded_statistics(
     let sketches = record
         .ndv_sketches
         .as_deref()
-        .map(cayenne::hll::NdvSketches::deserialize)
-        .transpose()?;
+        .and_then(cayenne::hll::NdvSketches::deserialize);
     let columns =
         cayenne::stats::file_statistics_to_df(&columns, &schema, record.num_rows).column_statistics;
     let id_bound = |bound: &datafusion::common::stats::Precision<

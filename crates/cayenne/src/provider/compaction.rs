@@ -982,14 +982,6 @@ pub(crate) trait CompactionRunner: Send + Sync {
     /// implement it.
     async fn sample_footprint_metrics(&self) {}
 
-    /// Called once per background wake, after
-    /// [`Self::sample_footprint_metrics`], so a table's statistics converge
-    /// without a write or a reopen: the table publishes the distinct-value
-    /// sketches it has carried past their age, and sketches the data files
-    /// still recorded as in no published sketch. Default no-op so scheduler
-    /// stubs need not implement it; a runner that wraps a table forwards it.
-    async fn backfill_statistics(&self) {}
-
     /// The (possibly dynamically-tuned) background interval to use for the NEXT
     /// wake. `None` keeps the spawn-time interval. Lets the auto-tuner widen or
     /// tighten the compaction cadence at runtime. Default `None`.
@@ -1117,7 +1109,6 @@ impl BackgroundCompactor {
                 // just-applied cadence change takes effect on the next sleep.
                 runner.on_background_tick();
                 runner.sample_footprint_metrics().await;
-                runner.backfill_statistics().await;
                 if let Some(next) = runner.background_interval_hint() {
                     current = next;
                 }

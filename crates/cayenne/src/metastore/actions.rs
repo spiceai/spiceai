@@ -17,11 +17,12 @@ limitations under the License.
 //! Builds storage-independent catalog actions from Cayenne metadata types.
 
 use cayenne_metastore_actions::proto::{
-    self, Action, ColdEntry, DvEntry, FileEntry, Select, TableRef, action::Kind,
+    self, Action, ColdEntry, DvEntry, FileEntry, FileStat, Select, TableRef, action::Kind,
 };
 
 use crate::metadata::{
     ColdTierFile, DeleteFile, InlineDeletes, InlineDeletesEncoding, InlinedData, SnapshotFile,
+    SnapshotFileStatistics,
 };
 
 pub(crate) fn table(table_id: &str) -> TableRef {
@@ -72,7 +73,6 @@ pub(crate) fn add_files(
                     .map(|values| proto::PartitionValues {
                         values: values.clone(),
                     }),
-                sketch_pending: f.sketch_pending,
             })
             .collect(),
         upsert,
@@ -106,6 +106,30 @@ pub(crate) fn forget_snapshots(table_id: &str, snapshot_ids: &[String]) -> Actio
         table_id: table_id.to_string(),
         select: Select::Listed as i32,
         snapshot_ids: snapshot_ids.to_vec(),
+    }))
+}
+
+pub(crate) fn remove_file_stats(table_id: &str, select: Select, snapshot_ids: &[String]) -> Action {
+    Action::new(Kind::RemoveFileStats(proto::RemoveBySnapshot {
+        table_id: table_id.to_string(),
+        select: select as i32,
+        snapshot_ids: snapshot_ids.to_vec(),
+    }))
+}
+
+pub(crate) fn set_file_stats(
+    blob: impl Fn(&[u8]) -> proto::ObjRef,
+    stats: &SnapshotFileStatistics,
+) -> Action {
+    Action::new(Kind::SetFileStats(proto::SetFileStats {
+        table_id: stats.table_id.clone(),
+        stat: Some(FileStat {
+            snapshot_id: stats.snapshot_id.clone(),
+            path: stats.file_path.clone(),
+            size: stats.file_size_bytes,
+            rows: stats.num_rows,
+            blob: Some(blob(&stats.statistics_blob)),
+        }),
     }))
 }
 
@@ -233,26 +257,23 @@ pub(crate) fn clear_table_stats(table_id: &str) -> Action {
     Action::new(Kind::ClearTableStats(table(table_id)))
 }
 
-/// The action that adds `files`, whose statistics and bloom filters are stored
-/// as `blobs`, one pair per file in order.
 pub(crate) fn add_cold(
+    blob: impl Fn(&[u8]) -> proto::ObjRef,
     table_id: &str,
     files: &[ColdTierFile],
-    blobs: Vec<(proto::ObjRef, Option<proto::ObjRef>)>,
 ) -> Action {
     Action::new(Kind::AddColdFiles(proto::AddColdFiles {
         table_id: table_id.to_string(),
         files: files
             .iter()
-            .zip(blobs)
-            .map(|(f, (stats, bloom))| ColdEntry {
+            .map(|f| ColdEntry {
                 url: f.file_url.clone(),
                 rows: f.row_count,
                 size: f.file_size_bytes,
                 min_seq: f.min_sequence,
                 max_seq: f.max_sequence,
-                stats: Some(stats),
-                bloom,
+                stats: Some(blob(&f.statistics_blob)),
+                bloom: f.pk_bloom.as_deref().map(&blob),
             })
             .collect(),
     }))
@@ -344,6 +365,7 @@ fn overwrite_clear_with(
         remove_inlined(table_id, Select::All, &[]),
         remove_inlined_deletes(table_id, Select::All, &[]),
         clear_table_stats(table_id),
+        remove_file_stats(table_id, Select::All, &[]),
         Action::new(Kind::ClearPkIndex(table(table_id))),
         Action::new(Kind::ClearColdFiles(table(table_id))),
         set_current(table_id, new_snapshot_id, None),
