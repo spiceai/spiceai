@@ -835,14 +835,19 @@ the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
 ## Multi-region
 
-Not in any scope above. Replicating data, and the state one way, works with a
-single writer (decision G1). These rules keep the rest possible:
+Replicating data, and the state one way, works with a single writer
+(decision G1).
 
-- **Write in one region, read in others.** Regional read-only replicas are a
-  separate Enhancement. Writers, the lease and GC use the source. Regional
-  readers wait for replication by default: a reader adopts a head only once
-  every object it newly references is in its replica, so no query reads across
-  regions.
+- **Write in one region, read in others.** An instance whose configured state
+  location differs from the address recorded in the format file serves as a
+  read replica. Writers, the lease and GC use the source. The replica serves
+  the copy as the objects arrive and the source's deletes reclaim it through
+  replication. At cold open or after the log floor passes its served position,
+  the replica selects the newest read commit whose whole state is present.
+  A query is protected from source deletion for the writer's retention minus
+  the copy's lag, if positive. An older head version shown last can hide
+  unread final commits until the writer commits again. See the
+  [technical design](object-native-metastore-technical.md#future-multi-region).
 - **Writers in several regions** over disjoint keys use one bucket; overlapping
   keys need key ownership; no commit is atomic across regions.
 

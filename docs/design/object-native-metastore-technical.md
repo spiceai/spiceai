@@ -570,7 +570,10 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets.
+  writer never polls its own datasets. A replica on a replicated copy confirms
+  against the copy's head and queries use its served position. For a copy, S
+  bounds the age of the confirming read from its send time. Lag behind the
+  writer can exceed S ([Future: multi-region](#future-multi-region)).
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
   confirming read has not returned within G of its send fails rather than answer
@@ -588,13 +591,20 @@ same way; see
 - **Cold open: two dependent steps,** whatever the tail length: GET the head;
   then, in parallel with bounded concurrency, the checkpoint the floor names and
   the batches above it (Diagram 3). Then apply the window. The checkpoint
-  cadence keeps the batch count small.
+  cadence keeps the batch count small. On a replicated copy, the dataset
+  remains unready until cold open finds a read commit whose whole state is
+  present. It serves the newest such commit.
 - **The state lives in memory.** Queries never fetch from the metastore's
   storage; they read data files.
 - **A referenced object that is missing is an error, never an empty result**
   (I4). A listed batch missing above the floor is an error, never an empty
   range. A cold open that finds a listed object gone while the floor has moved
   starts over from the newer head; it returns that head's state, never a mix.
+  A replica on a replicated copy treats a missing listed batch, spilled
+  record or checkpoint page as pending replication. It retries at the gap,
+  leaving the read position at the last commit it has read. It ignores a
+  head with a lower commit or floor in the same
+  incarnation, and handles incarnation changes as in the shared location.
 - **A data file the committed state names and the store cannot serve fails the
   query** with a typed error: `DataFileError::Missing` for a data file or
   deletion vector that is not in the store, `DataFileError::Unreadable` for one
@@ -606,7 +616,8 @@ same way; see
   folder. Spice does not reload on its own: a reload re-reads the whole source
   and replaces the copy, which the user decides. The scenario
   `object-native-data.yaml` truncates a data file, then deletes it, and checks
-  the error each time.
+  the error each time. On a replicated copy, a missing file error identifies
+  the copy and writer addresses and directs the user to check replication.
 - **Readers consult only the head and what it lists,** so a late write elsewhere,
   such as a stale batch create, cannot change what they read.
 - **A record whose guards fail on apply** is a corruption error that refuses the
@@ -1818,7 +1829,8 @@ Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-g
   bucket, so a merge drops acknowledged commits, a replica's head may name
   objects that never arrived, and a lease cannot fence across buckets.
 - **On a versioned bucket, GC deletes without a version id,** so the delete
-  marker replicates and removes the replica's copy. That leaves noncurrent
+  marker removes the replica's copy when it replicates. A copy that serves
+  read replicas requires delete-marker replication. That leaves noncurrent
   versions and delete markers in the bucket; removing them is not built, and
   how is an [open decision](#open-decisions).
 
@@ -2186,32 +2198,67 @@ Model: `seq-order*`, `seq-order-no-shift`, `seq-order-non-uniform`, `read-rule2-
 
 ## Future: multi-region
 
-Not planned. Regional read-only replicas are a separate Enhancement,
-and these rules change code when it is built. Replicating data, and the state one
-way, is already supported
+Replicating data, and the state one way, works with a single writer
 ([Versioned buckets and replication](#versioned-buckets-and-replication)).
 
 - **Regional readers of replicated data** confirm the source head and read files
   from the nearest replica. Retention is unchanged. A file missing from both is
   an error.
-- **Regional readers of one-way replicated state** expose a **readable
-  frontier**, adopting a head only once its newly referenced objects are present,
-  and never a lower commit number than they hold; they read the highest head
-  version that has arrived, because replication can deliver head versions out of
-  order. The replica cannot show its lag, so a reader confirms its head with a
-  conditional GET on the source head, timed from the request; only a confirmed
-  head serves queries, and every object a confirmed head references is present.
-  Lag does not shorten a query's protection (T − S from its start); it delays
-  confirmation. A missing object is an error.
-- **Reclaiming the replica:** one replica instance, under a lease, deletes a copy
-  T after the replicated records show it removed, or once the source returns 404
-  for it (names are never reused, so a 404 is permanent). An unreferenced copy
-  is never deleted by the replica's age alone: on an idle head the writer may
-  still commit that upload. No delete-marker replication or lifecycle rule is
-  needed (model: `replicas`, `replicas-readers` and their controls).
+- **Regional readers of one-way replicated state.** The writer records the
+  state location's address in `_spice/format.json`. At startup, an instance
+  whose configured address differs from the recorded one opens the location
+  as a read replica. A location without a recorded address opens normally,
+  and the writer fills in the address. Replication must deliver the format
+  file with its recorded address before the replica starts. The replica uses only
+  the copy and does not connect to the datasets' sources. It creates or
+  deletes nothing, takes no lease, and runs no recovery or collector.
+- **Read and served positions.** The read position is the newest commit whose
+  log records the replica has read. The served position is the state queries
+  use. A background follower advances the served position one commit at a
+  time, checking that each newly referenced object is present in the copy.
+  Queries keep using the served state while the next commit waits, even if
+  the follower has read newer commits. On cold open the follower loads the
+  checkpoint and the contiguous records present after it, lists the copy's
+  objects once, and serves the newest read commit whose whole state is present.
+  A later record can retire a checkpoint file that the writer has already
+  deleted. The dataset stays unready until a complete state exists. If the floor
+  moves past the served position, the follower uses the same rule on the new
+  window and serves the old state until it finds a complete one.
+- **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
+  reports the time since the writer committed the oldest read commit that is
+  waiting to be served. When a commit becomes served, the gauge holds its
+  commit-to-serve delay until it changes again. The gauge starts at zero
+  until the first new commit is served. A checkpoint loaded at open carries
+  no commit time, and a stalled copy with no newer commit read leaves the
+  gauge at its last value. A copy logs one warning per commit still waiting
+  after 15 minutes.
+- **Retention.** The writer can delete a replaced file after T, and replicated
+  deletes can reach a copy that still serves a state using that file. The
+  presence check covers newly referenced objects, so an adopted state can
+  also carry forward a file that a replicated delete has already hidden. A
+  query that finds a missing file fails without returning partial rows.
+  From query start, protection lasts for the writer's retention minus the
+  copy's lag, if positive. A query that pins an old state can outlive its
+  files even if the follower catches up within T. An older head version
+  shown last can hide unread final commits until the writer commits again.
+- **Reclaiming the replica.** The source collector deletes from the source.
+  Delete-marker replication removes the corresponding object from the copy,
+  without a replica collector or a source check by the reader.
 - **Writers in several regions** over disjoint keys use one bucket and pay
   cross-region latency; overlapping keys need key ownership; one atomic commit
   across regions is out of scope.
+
+Model: `replicated-copy` checks the background follower, read-only access,
+rows or an error, and catch-up when the final head remains visible or was read.
+The `replicated-copy-retired-tail` run checks the same rule when the checkpoint
+contains a deleted file and a later record leaves a complete state.
+Its controls test the object checks, monotonic serving, missing reads, and
+progress under a newer incomplete commit (model: `replicated-copy-no-frontier`,
+`replicated-copy-adopt-lower`, `replicated-copy-missing-as-empty`,
+`replicated-copy-newest-only`, `replicated-copy-unchecked-checkpoint`).
+The limits on all-object presence at adoption and catch-up after mere delivery
+have counterexamples (model: `replicated-copy-adoption-all-present`,
+`replicated-copy-every-final-head`).
 
 ## Open decisions
 
@@ -2233,8 +2280,7 @@ The direction document links here; this is the one list.
 | Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
-| Multi-region: how an instance is declared a regional reader (for example `runtime.state.replica_of`); readers wait for replication by default, and reading from the source is out of scope | The regional read-only replicas Enhancement |
-| Multi-region: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
+| Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
 | Storage tiers (decision D4): when data moves between tiers, the sweep of files outside the location, whether footprint digests count as data for residency, and the surface | A design for storage tiers, with its protocol model |
 | Model coverage gaps | The model README's Limits |
 
