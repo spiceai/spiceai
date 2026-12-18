@@ -25688,14 +25688,17 @@ impl CayenneTableProvider {
         flushed_pks: &[i64],
     ) -> BTreeMap<i64, Vec<i64>> {
         let mut by_delete_seq: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-        for &pk in flushed_pks {
-            if let Some(t) = snapshot.tombstones.get(pk)
-                && t.insert_sequence
-                    .is_none_or(|insert| insert < t.delete_sequence)
+        // `get_batch` reports exactly the keys `get` finds, in order.
+        snapshot.tombstones.get_batch(flushed_pks, |i, t| {
+            if t.insert_sequence
+                .is_none_or(|insert| insert < t.delete_sequence)
             {
-                by_delete_seq.entry(t.delete_sequence).or_default().push(pk);
+                by_delete_seq
+                    .entry(t.delete_sequence)
+                    .or_default()
+                    .push(flushed_pks[i]);
             }
-        }
+        });
         by_delete_seq
     }
 

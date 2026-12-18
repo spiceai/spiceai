@@ -507,7 +507,7 @@ thread_local! {
 
 /// Runs built on this thread so far: `[compact, wide]`.
 #[cfg(test)]
-fn runs_built() -> [u64; 2] {
+pub(crate) fn runs_built() -> [u64; 2] {
     RUNS_BUILT.with(std::cell::Cell::get)
 }
 
@@ -1246,7 +1246,7 @@ where
         // then fuse key by key. One key at a time, each run probe waits on its
         // own cache miss; a scan merging the in-memory tombstones into the file
         // index pays that per key and per run.
-        let mut additions = additions;
+        let mut additions = additions.fuse();
         let mut chunk: Vec<(K, i64, i64, u64, u64)> = Vec::with_capacity(EXTEND_PREFETCH_CHUNK);
         loop {
             chunk.clear();
@@ -3350,7 +3350,11 @@ mod tests {
         let mut sorted: Vec<(u64, K, TombstoneEntry)> = Vec::new();
         let entry_of = |i: u64| TombstoneEntry {
             delete_seq: 1_000 + i64::try_from(i).expect("small"),
-            insert_seq: if i.is_multiple_of(3) { 2_000 } else { SEQUENCE_ABSENT },
+            insert_seq: if i.is_multiple_of(3) {
+                2_000
+            } else {
+                SEQUENCE_ABSENT
+            },
         };
         // 60 keys with one high half; low halves spaced so absent ones fit between.
         for i in 0..60_u64 {
@@ -4747,6 +4751,30 @@ mod tests {
                 "max-sequence update lost for pk={pk}"
             );
         }
+    }
+
+    /// Yields `(1, 10)`, then `None`, then `(2, 20)`: a valid iterator that is
+    /// not fused. Iteration ends at the first `None`.
+    struct ResumesAfterNone(u8);
+
+    impl Iterator for ResumesAfterNone {
+        type Item = (i64, i64);
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0 += 1;
+            match self.0 {
+                1 => Some((1, 10)),
+                3 => Some((2, 20)),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn extend_stops_at_the_first_none() {
+        let next = DeletionIndex::empty().extend_max_deletes(ResumesAfterNone(0));
+        assert_eq!(next.len(), 1);
+        assert_eq!(delete_seq_of(&next, 1), Some(10));
+        assert_eq!(delete_seq_of(&next, 2), None);
     }
 
     #[test]

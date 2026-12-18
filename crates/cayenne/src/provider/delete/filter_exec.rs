@@ -199,6 +199,42 @@ pub(crate) fn is_pk_visible_i64(
     }
 }
 
+/// Calls `on_hidden(i)`, in ascending `i`, for every `pks[i]` that
+/// [`is_pk_visible_i64`] reports hidden.
+///
+/// A main-scan probe (`min_delete_seq_to_apply == None`) goes through
+/// [`DeletionIndex::get_batch`], which reports exactly the keys
+/// `get_with_min_seq(pk, None)` finds but prefetches each key's bloom block and
+/// run slots before reading any. A protected-snapshot probe skips the runs that
+/// can't carry a delete newer than its cutoff, which the batch probe doesn't, so
+/// it stays per row.
+pub(crate) fn for_each_hidden_i64(
+    pks: &[i64],
+    tombstones: &DeletionIndex,
+    insert_record_handling: InsertRecordHandling,
+    min_delete_seq_to_apply: Option<i64>,
+    mut on_hidden: impl FnMut(usize),
+) {
+    if min_delete_seq_to_apply.is_none() {
+        tombstones.get_batch(pks, |i, tombstone| {
+            if !tombstone_visible(tombstone, insert_record_handling, None) {
+                on_hidden(i);
+            }
+        });
+    } else {
+        for (i, &pk) in pks.iter().enumerate() {
+            if !is_pk_visible_i64(
+                pk,
+                tombstones,
+                insert_record_handling,
+                min_delete_seq_to_apply,
+            ) {
+                on_hidden(i);
+            }
+        }
+    }
+}
+
 /// Check if a row with the given byte key is visible (not deleted, or re-inserted after deletion).
 ///
 /// `min_delete_seq_to_apply` is the protected-snapshot cutoff. See
@@ -1188,7 +1224,7 @@ impl futures::Stream for Int64PkDeletionFilterStream {
                                 ))
                             })?;
 
-                    // Build keep mask: bloom-prefiltered probe per row + visibility check.
+                    // Build keep mask: probe every row (see `for_each_hidden_i64`) + visibility check.
                     // Iterate over `pk_array.values()` (a contiguous &[i64] slice) so the
                     // hot loop stays branchless on column access. The mask uses a packed
                     // bitmap (`BooleanBufferBuilder`, 1 bit per row) instead of a
@@ -1222,17 +1258,19 @@ impl futures::Stream for Int64PkDeletionFilterStream {
                     }
 
                     let mut keep_mask = BooleanBufferBuilder::new(batch_size);
-                    let mut keep_count: usize = 0;
-                    for &pk_value in pk_slice {
-                        let visible = is_pk_visible_i64(
-                            pk_value,
-                            &self.tombstones,
-                            self.insert_record_handling,
-                            self.min_delete_seq_to_apply,
-                        );
-                        keep_mask.append(visible);
-                        keep_count += usize::from(visible);
-                    }
+                    keep_mask.append_n(batch_size, true);
+                    let mut hidden: usize = 0;
+                    for_each_hidden_i64(
+                        pk_slice,
+                        &self.tombstones,
+                        self.insert_record_handling,
+                        self.min_delete_seq_to_apply,
+                        |i| {
+                            keep_mask.set_bit(i, false);
+                            hidden += 1;
+                        },
+                    );
+                    let keep_count = batch_size - hidden;
 
                     tracing::debug!(
                         "Int64PkDeletionFilterStream: keeping {} of {} rows",
@@ -2070,6 +2108,88 @@ mod tests {
             "dropping the stream releases the charge"
         );
         Ok(())
+    }
+
+    /// The batched hidden-row probe the i64 scan filter and the exclusion
+    /// filter use agrees with the per-row `is_pk_visible_i64` over random
+    /// histories that freeze and fold runs: deletes, upsert conflicts with
+    /// inserts before and after their delete, both insert-record modes, and
+    /// protected-snapshot cutoffs below, inside and above the history.
+    #[test]
+    fn batched_hidden_rows_match_per_row_visibility() {
+        fn next(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let runs_before = crate::provider::deletion_index::runs_built();
+        let (mut hidden_total, mut reinserted_visible) = (0_usize, 0_usize);
+        for seed in 0..12_u64 {
+            let mut state = seed;
+            let mut index = DeletionIndex::empty();
+            let mut seq = 1_i64;
+            for _ in 0..40 {
+                let count = 20 + (next(&mut state) % 60) as usize;
+                let keys: Vec<i64> = (0..count)
+                    .map(|_| (next(&mut state) % 400) as i64)
+                    .collect();
+                let pure: Vec<(i64, i64)> = keys
+                    .iter()
+                    .filter(|_| next(&mut state).is_multiple_of(2))
+                    .map(|&pk| (pk, seq))
+                    .collect();
+                let conflicts: Vec<(i64, i64, i64)> = keys
+                    .iter()
+                    .map(|&pk| {
+                        let insert = if next(&mut state).is_multiple_of(3) {
+                            seq - 1
+                        } else {
+                            seq + 1
+                        };
+                        (pk, seq, insert)
+                    })
+                    .collect();
+                index = index.extend_max(pure, conflicts);
+                seq += 3;
+            }
+            let pks: Vec<i64> = (-5..405).collect();
+            for handling in [InsertRecordHandling::Apply, InsertRecordHandling::Ignore] {
+                for min in [None, Some(0), Some(seq / 3), Some(seq / 2), Some(seq + 10)] {
+                    let expected: Vec<usize> = pks
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &pk)| !is_pk_visible_i64(pk, &index, handling, min))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let mut batched = Vec::new();
+                    for_each_hidden_i64(&pks, &index, handling, min, |i| batched.push(i));
+                    assert_eq!(
+                        batched, expected,
+                        "seed={seed} handling={handling:?} min={min:?}"
+                    );
+                    if min.is_none() {
+                        hidden_total += batched.len();
+                        if handling == InsertRecordHandling::Apply {
+                            reinserted_visible +=
+                                pks.iter().filter(|&&pk| index.get(pk).is_some()).count()
+                                    - batched.len();
+                        }
+                    }
+                }
+            }
+        }
+        let runs_after = crate::provider::deletion_index::runs_built();
+        assert!(
+            runs_after[0] + runs_after[1] - runs_before[0] - runs_before[1] >= 20,
+            "histories must freeze runs: {runs_before:?} -> {runs_after:?}"
+        );
+        assert!(hidden_total > 1_000, "hidden rows: {hidden_total}");
+        assert!(
+            reinserted_visible > 1_000,
+            "re-inserted visible rows: {reinserted_visible}"
+        );
     }
 
     /// Regression for the iter-13 `apply_partial_deletion_filter` fix:

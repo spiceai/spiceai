@@ -34,7 +34,7 @@ use datafusion_datasource::PartitionedFile;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, ident, lit};
 
-use super::delete::{InsertRecordHandling, is_pk_visible_i64};
+use super::delete::{InsertRecordHandling, for_each_hidden_i64};
 use super::deletion_index::DeletionIndex;
 use datafusion_physical_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
@@ -128,6 +128,9 @@ fn i64_bound(precision: &datafusion_common::stats::Precision<ScalarValue>) -> Op
     }
 }
 
+/// Keys [`tombstone_exclusion_filter`] probes per batch.
+const EXCLUSION_PROBE_CHUNK: usize = 8192;
+
 /// Build `pk NOT IN (hidden keys)` for sparse Int64 tombstone sets so Vortex and
 /// listing-time pruning can skip rows/files before the deletion filter exec runs.
 /// Returns `None` when the set is empty, too large, or not single-column Int64.
@@ -148,25 +151,35 @@ pub(crate) fn tombstone_exclusion_filter(
         return None;
     }
 
+    // Probe in chunks so each chunk takes the batched probe path.
+    let mut keys = tombstones
+        .iter_entries()
+        .filter(|(_, entry)| {
+            !deleted_after.is_some_and(|after| {
+                entry
+                    .delete_sequence()
+                    .is_none_or(|delete_sequence| delete_sequence <= after)
+            })
+        })
+        .map(|(pk, _)| pk)
+        .fuse();
+    let mut chunk: Vec<i64> = Vec::with_capacity(EXCLUSION_PROBE_CHUNK);
     let mut hidden_keys = Vec::new();
-    for (pk, entry) in tombstones.iter_entries() {
-        if deleted_after.is_some_and(|after| {
-            entry
-                .delete_sequence()
-                .is_none_or(|delete_sequence| delete_sequence <= after)
-        }) {
-            continue;
+    loop {
+        chunk.clear();
+        chunk.extend(keys.by_ref().take(EXCLUSION_PROBE_CHUNK));
+        if chunk.is_empty() {
+            break;
         }
-        if !is_pk_visible_i64(
-            pk,
+        for_each_hidden_i64(
+            &chunk,
             tombstones,
             insert_record_handling,
             min_delete_seq_to_apply,
-        ) {
-            hidden_keys.push(pk);
-            if hidden_keys.len() > max_keys {
-                return None;
-            }
+            |i| hidden_keys.push(chunk[i]),
+        );
+        if hidden_keys.len() > max_keys {
+            return None;
         }
     }
 
