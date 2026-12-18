@@ -1493,6 +1493,22 @@ pub fn runs() -> Vec<Run> {
             failure: "I9 coverage equals serial oracle",
         },
         Run {
+            name: "delete-coverage-inline",
+            family: "state-rules",
+            mode: "coverage-design-inline",
+            bound: 4,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "delete-coverage-inline-no-inline-floor",
+            family: "state-rules",
+            mode: "coverage-design-inline-no-inline-floor",
+            bound: 4,
+            seed: None,
+            failure: "I9 coverage equals serial oracle",
+        },
+        Run {
             name: "pk-index-checkpoint",
             family: "state-rules",
             mode: "index-design",
@@ -3634,6 +3650,22 @@ fn additional_runs() -> Vec<Run> {
         (
             "data-files-retire-prepared-orphan-ignores-reservation",
             "data-files-intent-retire-prepared-orphan-ignores-reservation",
+            2,
+            "committed files exist",
+        ),
+        // A carried file chosen before the commit is prepared, from an older
+        // head, as Cayenne stages the blobs of table statistics before it
+        // takes the log's state: the choice is checked against the head the
+        // commit is sent on. The control carries it unchecked.
+        (
+            "data-files-retire-lean-staged-carry",
+            "data-files-intent-retire-lean-staged-carry",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-lean-staged-carry-unchecked",
+            "data-files-intent-retire-lean-staged-carry-carry-unchecked",
             2,
             "committed files exist",
         ),

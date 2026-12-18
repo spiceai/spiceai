@@ -23,7 +23,7 @@ use tracing_futures::Instrument;
 use runtime_query_engine::allowlist::ResolvedTableAwareAllowlist;
 
 use crate::builtin::list_datasets::get_dataset_elements;
-use crate::utils::parameters;
+use crate::utils::{closed_parameters, reject_unknown_arguments};
 use app::App;
 use cache::TabledCacheProvider;
 use cache::result::search::CachedSearchResult;
@@ -58,7 +58,7 @@ impl<E: TableProviderExplorer + Clone> SearchTool<E> {
         Self {
             name: name.unwrap_or("search").to_string(),
             description: description
-                .unwrap_or("Run a hybrid (vector + keyword) similarity search over datasets configured with embeddings. Use this for natural-language or semantic lookups (e.g. 'find documents about X') instead of exact SQL filtering. Provide `text` for the query; optionally restrict with `datasets` (only datasets whose `can_search_documents=true` in `list_datasets` are valid), `where_cond` (a SQL predicate without the `WHERE` keyword), `additional_columns`, and `limit`. Returns matched rows grouped per dataset with similarity scores.")
+                .unwrap_or("Run a hybrid (vector + keyword) similarity search over datasets configured with embeddings. Use this for natural-language or semantic lookups (e.g. 'find documents about X') instead of exact SQL filtering. Provide `text` for the query; optionally restrict with `datasets` (only datasets whose `can_search_documents=true` in `list_datasets` are valid), `where` (a SQL predicate without the `WHERE` keyword, e.g. `author = 'ann'`), `additional_columns`, and `limit`. Returns matched rows grouped per dataset with similarity scores.")
                 .to_string(),
             df,
             app,
@@ -85,7 +85,7 @@ impl<E: TableProviderExplorer + Clone + 'static> SpiceModelTool for SearchTool<E
     }
 
     fn parameters(&self) -> Option<Value> {
-        parameters::<SearchRequestBaseJson>()
+        closed_parameters::<SearchRequestBaseJson>()
     }
 
     /// Searches datasets the caller can query.
@@ -97,6 +97,7 @@ impl<E: TableProviderExplorer + Clone + 'static> SpiceModelTool for SearchTool<E
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "tool_use::search", tool = self.name().to_string(), input = arg);
 
         let tool_use_result = async {
+            reject_unknown_arguments(&self.name, self.parameters().as_ref(), arg, &["where_cond"])?;
             let req: SearchRequestBaseJson = serde_json::from_str(arg)?;
             tracing::trace!("search tool use function call request: {req:?}");
 

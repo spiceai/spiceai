@@ -745,11 +745,28 @@ impl DeletionSink for InlineAwareDeletionSink {
             }
         };
 
-        let (inline_rewrite, inlined_deleted) = self
-            .table
-            .prepare_inlined_rows_matching_filters(&self.filters)
-            .await?;
         let mut prepared_file_delete = file_sink.prepare_delete().await?;
+        // A delete whose key vectors name every key its filter names hides the
+        // inline rows of those keys through the vectors, so it leaves the inline
+        // entries as they are instead of rewriting each one that holds a deleted
+        // row: the rewrite copies those entries whole into the commit record. The
+        // publish below takes the rows out of the cached inline view
+        // (`hide_inline_rows_of_key_delete`). Its count is not exact, which only
+        // a filter that was not a key list needs. Kept for an `on_conflict: do
+        // nothing` table, whose key set must stay exact (a stale key would drop a
+        // later insert of it), and which a rewrite's row count clears.
+        let key_vectors_hide_inline_rows = !position_based
+            && self.table.upsert_bloom_eligible()
+            && prepared_file_delete
+                .as_ref()
+                .is_some_and(|prepared| prepared.inline_removal().is_some());
+        let (inline_rewrite, inlined_deleted) = if key_vectors_hide_inline_rows {
+            (InlinedDataRewrite::default(), 0)
+        } else {
+            self.table
+                .prepare_inlined_rows_matching_filters(&self.filters)
+                .await?
+        };
         let file_deleted = prepared_file_delete
             .as_ref()
             .map_or(0, super::delete::PreparedDeletionPublish::deleted_count);
@@ -875,7 +892,11 @@ impl DeletionSink for InlineAwareDeletionSink {
                 file_sink.remove_replaced_deletion_vector_files(replaced_vectors);
             } else {
                 if let Some(prepared) = prepared_file_delete {
+                    let inline_removal = prepared.inline_removal();
                     prepared.publish()?;
+                    if let Some(removal) = inline_removal {
+                        self.table.hide_inline_rows_of_key_delete(removal);
+                    }
                 }
                 self.table
                     .release_replaced_inlined_entries(&awaiting_publish);
@@ -902,7 +923,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
         );
 
-        if deleted > 0 {
+        // Rows the key vectors hid from the inline tier are deleted rows the
+        // count does not include.
+        if deleted > 0 || key_vectors_hide_inline_rows {
             // Keyset clear-on-delete avoidance (cycle-4 incremental lever) — see
             // the detailed rationale on `PkKeysetInvalidatingDeletionSink::delete_from`.
             // This is a FILTER-based DELETE, so the deleted PK set is not in hand
