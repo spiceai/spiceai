@@ -843,17 +843,38 @@ async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() 
 }
 
 /// The commit of a transaction across datasets is recorded, and the record
-/// that applies it on one of them cannot be uploaded. That change is known not
-/// to have committed, but the dataset must not go on without it: its part of
-/// the transaction would stay unapplied, with its table reserved, until a
-/// restart. Its log reads its state back instead, which applies the recorded
-/// commit.
+/// that applies it on one of them cannot be uploaded before the head that
+/// names it. That change is known not to have committed, but the dataset must
+/// not go on without it: its part of the transaction would stay unapplied,
+/// with its table reserved, until a restart. Its log reads its state back
+/// instead, which applies the recorded commit.
 #[tokio::test]
 async fn a_recorded_commit_whose_record_cannot_be_uploaded_is_still_applied() {
+    // The upload and both of its retries are refused.
+    recorded_commit_is_applied_while_records_cannot_be_uploaded(0, 3).await;
+}
+
+/// The same with the payload of the record that applies the commit held by
+/// the head that commits it: the object beside that head cannot be written,
+/// and the recorded commit applies to both datasets all the same.
+#[tokio::test]
+async fn a_recorded_commit_whose_payload_object_cannot_be_written_is_still_applied() {
+    recorded_commit_is_applied_while_records_cannot_be_uploaded(
+        object_store_occ::headlog::HeadLogConfig::default().newest_payload_max_bytes,
+        1,
+    )
+    .await;
+}
+
+async fn recorded_commit_is_applied_while_records_cannot_be_uploaded(
+    newest_payload_max_bytes: usize,
+    refusals: usize,
+) {
     let (faults, _store, catalog, orders, audit) = setup_with(NativeCatalogConfig {
-        // Every record is an object of its own.
+        // Every record's payload is an object of its own.
         log: object_store_occ::headlog::HeadLogConfig {
             spill_above_bytes: 32,
+            newest_payload_max_bytes,
             ..object_store_occ::headlog::HeadLogConfig::default()
         },
         publish_attempts: 2,
@@ -893,8 +914,8 @@ async fn a_recorded_commit_whose_record_cannot_be_uploaded_is_still_applied() {
         .expect("the transaction answers")
         .expect("the transaction's task");
     assert!(
-        refused(&faults) >= 3,
-        "premise: the upload and both of its retries were refused: {}",
+        refused(&faults) >= refusals,
+        "premise: at least {refusals} uploads of a record of orders were refused: {}",
         refused(&faults)
     );
     faults.clear_rules();

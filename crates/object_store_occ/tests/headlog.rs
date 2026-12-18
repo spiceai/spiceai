@@ -2843,8 +2843,8 @@ async fn headlog_head_payload_that_does_not_match_its_record_is_refused() {
 
 /// The record that fills a batch holds its payload in the head: the batch is
 /// copied with the record's reference while the payload's object is still
-/// unwritten, no head lists the batch until that object exists, and a reader
-/// gets every payload before and after.
+/// unwritten, a head that would list the batch is not written while that
+/// object cannot be, and a reader gets every payload before and after.
 #[tokio::test]
 async fn headlog_batch_of_a_record_whose_payload_the_head_holds() {
     for backend in backends() {
@@ -2881,14 +2881,104 @@ async fn headlog_batch_of_a_record_whose_payload_the_head_holds() {
         assert_eq!(writer.state().head.batches, Vec::<u64>::new());
         assert_eq!(opened_payloads(&backend).await, payloads);
 
-        gated.deliver(held).await.expect("the object lands");
-        gated.respond(held).expect("answer its write");
+        // The next head would list the batch and drop the payload: neither
+        // the write beside the head nor the next commit's can write the
+        // object, so that head is not written.
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Fail,
+        );
+        gated
+            .drop_response(held)
+            .expect("the write beside the head fails");
+        let error = writer
+            .prepare(Bytes::from_static(b"five"))
+            .await
+            .expect_err("no head lists a batch while its record's payload has no object");
+        assert!(
+            matches!(error, object_store_occ::headlog::Error::Storage { .. }),
+            "{error}"
+        );
+        let (stored, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open");
+        let stored = &stored.state().head;
+        assert_eq!(
+            (
+                stored.commit,
+                stored.batches.clone(),
+                stored.newest_payload.clone()
+            ),
+            (4, vec![], Some(large.clone())),
+            "the stored head still holds the payload and lists no batch"
+        );
+        assert_eq!(object_bytes(&backend, &object).await, None);
+        assert_eq!(opened_payloads(&backend).await, payloads);
+
         payloads.push(Bytes::from_static(b"five"));
         append(&mut writer, Bytes::from_static(b"five")).await;
         assert_eq!(writer.state().head.batches, vec![4]);
         assert_eq!(writer.state().head.newest_payload, None);
         assert_eq!(object_bytes(&backend, &object).await, Some(large));
         assert_eq!(opened_payloads(&backend).await, payloads);
+    }
+}
+
+/// A writer dropped while the object of its head's payload is being written
+/// stops that write, so nothing of it outlives the writer. The next writer
+/// writes the object from the head's copy, and the stopped write, if the store
+/// still applies it, finds the object there.
+#[tokio::test]
+async fn headlog_dropped_writer_stops_the_write_of_its_payload_object() {
+    for backend in backends() {
+        let (gated, mut writer) = newest_payload_log(&backend).await;
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Hold,
+        );
+        let large = Bytes::from(vec![6_u8; 3000]);
+        let receipt = append(&mut writer, large.clone()).await;
+        let held = gated.wait_held(None).await;
+        let object = spilled_object(&backend, 1, &receipt);
+        assert!(
+            Arc::strong_count(&gated) > 1,
+            "premise: the writer and its write hold the store"
+        );
+
+        drop(writer);
+        let started = std::time::Instant::now();
+        while Arc::strong_count(&gated) > 1 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the write of a dropped writer still holds the store: {} handles",
+                Arc::strong_count(&gated)
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(object_bytes(&backend, &object).await, None);
+
+        let next = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        )
+        .await
+        .expect("the next writer");
+        assert_eq!(next.state().head.newest_payload, None);
+        assert_eq!(object_bytes(&backend, &object).await, Some(large.clone()));
+        // A store may still apply the request of a stopped write. It carries
+        // the same bytes: a store answers that the object exists, or accepts
+        // the identical create, and the object is unchanged either way.
+        let late = gated.deliver(held).await;
+        assert!(
+            matches!(late, Ok(_) | Err(object_store::Error::AlreadyExists { .. })),
+            "a stopped write the store applies late finds the object: {late:?}"
+        );
+        assert_eq!(object_bytes(&backend, &object).await, Some(large.clone()));
+        assert_eq!(opened_payloads(&backend).await, vec![large]);
     }
 }
 

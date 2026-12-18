@@ -191,6 +191,15 @@ struct PayloadWrite {
     write: tokio::task::JoinHandle<Result<()>>,
 }
 
+/// Dropping the handle stops a write nothing will wait for: that of an attempt
+/// no head committed, or of a writer that is gone, whose successor writes the
+/// object from the head's copy.
+impl Drop for PayloadWrite {
+    fn drop(&mut self) {
+        self.write.abort();
+    }
+}
+
 /// The attempt-evidence horizon a writer starts with. It must outlast every
 /// writer's resolution window; any value is safe, since evidence past it
 /// resolves as `Unresolved`.
@@ -719,7 +728,7 @@ impl Writer {
         if head.newest_payload.is_none() {
             return Ok(());
         }
-        if let Some(started) = started
+        if let Some(mut started) = started
             && started.commit == head.commit
             && head
                 .window
@@ -727,7 +736,7 @@ impl Writer {
                 .map(|newest| decode_record(&newest.encoded))
                 .transpose()?
                 .is_some_and(|newest| newest.attempt_id == started.attempt_id)
-            && matches!(started.write.await, Ok(Ok(())))
+            && matches!((&mut started.write).await, Ok(Ok(())))
         {
             return Ok(());
         }

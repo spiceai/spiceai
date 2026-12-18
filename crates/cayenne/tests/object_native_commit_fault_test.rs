@@ -992,7 +992,7 @@ async fn a_commit_made_at_once_whose_caller_stops_during_its_spill_keeps_reads_o
 }
 
 async fn caller_stops_during_the_spill(grouped: bool) {
-    let log = Spilling::new().await;
+    let log = Spilling::object_first().await;
     log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
     let value = vec![b'x'; 1024];
     let write = tokio::spawn(log.set(CHECKPOINT, &value, grouped));
@@ -1044,8 +1044,8 @@ async fn caller_stops_during_the_spill(grouped: bool) {
     assert_eq!(committed, grouped.then_some(value));
 }
 
-/// A catalog with a dataset `orders`, whose log puts a record of more than 256
-/// bytes in an object of its own before the head names it.
+/// A catalog with a dataset `orders`, whose log puts the payload of a record of
+/// more than 256 bytes in an object of its own.
 struct Spilling {
     faults: Arc<FaultStore>,
     /// The store under the faults, which another instance reaches directly.
@@ -1059,7 +1059,22 @@ const CHECKPOINT: &str = "spice_sys_checkpoint/orders";
 const APPLIED: &str = "spice_sys_applied_lsn/orders";
 
 impl Spilling {
+    /// The log as a dataset has it: the head that commits a record holds the
+    /// record's payload, and the payload's object is written beside that head.
     async fn new() -> Self {
+        Self::with_newest_payload_bound(
+            object_store_occ::headlog::HeadLogConfig::default().newest_payload_max_bytes,
+        )
+        .await
+    }
+
+    /// A log that writes a payload's object before the head that names it, as
+    /// every log does for a payload above the bound of what a head holds.
+    async fn object_first() -> Self {
+        Self::with_newest_payload_bound(0).await
+    }
+
+    async fn with_newest_payload_bound(newest_payload_max_bytes: usize) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
         let catalog = Arc::new(
@@ -1069,6 +1084,7 @@ impl Spilling {
                 cayenne::metastore::object_native::NativeCatalogConfig {
                     log: object_store_occ::headlog::HeadLogConfig {
                         spill_above_bytes: 256,
+                        newest_payload_max_bytes,
                         ..object_store_occ::headlog::HeadLogConfig::default()
                     },
                     publish_attempts: 2,
@@ -1094,6 +1110,63 @@ impl Spilling {
     fn is_record(&self) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
         let records = format!("{}/records/", self.log);
         move |path: &Path| path.as_ref().starts_with(&records)
+    }
+
+    /// The payload objects of orders' log in the store, in name order.
+    async fn record_objects(&self) -> Vec<Path> {
+        use futures::TryStreamExt;
+        let mut objects: Vec<Path> = self
+            .store
+            .list(Some(&self.log.clone().join("records")))
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .expect("list the payload objects");
+        objects.sort();
+        objects
+    }
+
+    /// The bytes of `object` in the store.
+    async fn object(&self, object: &Path) -> Vec<u8> {
+        use object_store::ObjectStoreExt;
+        self.store
+            .get(object)
+            .await
+            .expect("the payload's object")
+            .bytes()
+            .await
+            .expect("its bytes")
+            .to_vec()
+    }
+
+    /// Wait until orders' log has `count` payload objects in the store.
+    async fn wait_record_objects(&self, count: usize) {
+        let started = std::time::Instant::now();
+        loop {
+            let objects = self.record_objects().await;
+            if objects.len() >= count {
+                return;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the store holds {} payload objects, not {count}: {objects:?}",
+                objects.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Wait until the faults have refused `count` records of orders' log.
+    async fn wait_refused_records(&self, count: usize) {
+        let started = std::time::Instant::now();
+        while self.refused_records() < count {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the faults refused {} records, not {count}",
+                self.refused_records()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 
     /// The records of orders' log the faults refused.
@@ -1155,7 +1228,7 @@ impl Spilling {
 #[tokio::test]
 async fn a_change_whose_record_upload_fails_is_uploaded_again_and_commits_once() {
     for grouped in [true, false] {
-        let log = Spilling::new().await;
+        let log = Spilling::object_first().await;
         let before = log.head().await;
         for _ in 0..2 {
             log.faults.arm(Op::Create, log.is_record(), Fault::Fail);
@@ -1191,7 +1264,7 @@ async fn a_change_whose_record_upload_fails_is_uploaded_again_and_commits_once()
 #[tokio::test]
 async fn a_change_whose_record_never_uploads_is_not_saved_and_the_log_goes_on() {
     for grouped in [true, false] {
-        let log = Spilling::new().await;
+        let log = Spilling::object_first().await;
         log.set(CHECKPOINT, b"1", grouped)
             .await
             .expect("the first change commits");
@@ -1252,7 +1325,7 @@ async fn a_change_whose_record_never_uploads_is_not_saved_and_the_log_goes_on() 
 #[tokio::test]
 async fn changes_buffer_while_a_group_commit_uploads_its_record() {
     use cayenne::MetadataCatalog;
-    let log = Spilling::new().await;
+    let log = Spilling::object_first().await;
     let before = log.head().await.commit;
     log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
     let value = vec![b'x'; 1024];
@@ -1310,7 +1383,7 @@ async fn changes_buffer_while_a_group_commit_uploads_its_record() {
 #[tokio::test]
 async fn a_change_buffered_behind_a_record_that_never_uploads_is_not_committed_later() {
     use cayenne::MetadataCatalog;
-    let log = Spilling::new().await;
+    let log = Spilling::object_first().await;
     log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
     let first = tokio::spawn(log.set(CHECKPOINT, &[b'x'; 1024], true));
     let held = log.faults.wait_held(None).await;
@@ -1365,7 +1438,7 @@ async fn a_change_buffered_behind_a_record_that_never_uploads_is_not_committed_l
 /// what the new writer committed.
 #[tokio::test]
 async fn a_writer_replaced_while_its_record_upload_fails_stops_and_follows() {
-    let log = Spilling::new().await;
+    let log = Spilling::object_first().await;
     log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
     let write = tokio::spawn(log.set(CHECKPOINT, &[b'x'; 1024], true));
     let held = log.faults.wait_held(None).await;
@@ -1396,6 +1469,325 @@ async fn a_writer_replaced_while_its_record_upload_fails_stops_and_follows() {
         "it serves what the new writer committed"
     );
     assert_eq!(log.read(CHECKPOINT).await, None);
+}
+
+/// The object of a record's payload cannot be written beside the head that
+/// commits the record. That head holds the payload, so the change is saved and
+/// every instance reads it; the next change writes the object before its own
+/// head, which holds the payload no longer.
+#[tokio::test]
+async fn a_change_whose_payload_object_fails_beside_its_head_is_saved_and_written_by_the_next_change()
+ {
+    for grouped in [true, false] {
+        let log = Spilling::new().await;
+        log.set(APPLIED, b"1", grouped)
+            .await
+            .expect("the first change commits");
+        let before = log.head().await;
+        assert_eq!(
+            before.newest_payload, None,
+            "premise: the head holds no payload before the change"
+        );
+        let objects_before = log.record_objects().await;
+        log.faults.arm(Op::Create, log.is_record(), Fault::Fail);
+
+        let value = vec![b'x'; 1024];
+        log.set(CHECKPOINT, &value, grouped)
+            .await
+            .expect("the head holds the payload, so the change is saved");
+        log.wait_refused_records(1).await;
+        let saved = log.head().await;
+        assert_eq!(
+            (saved.commit, saved.lease),
+            (before.commit + 1, before.lease),
+            "grouped {grouped}: one commit, by the same writer"
+        );
+        let held = saved
+            .newest_payload
+            .clone()
+            .expect("the head that commits the record holds its payload");
+        assert_eq!(
+            log.record_objects().await,
+            objects_before,
+            "grouped {grouped}: premise: the payload's object was not written"
+        );
+        assert_eq!(log.read(CHECKPOINT).await.as_ref(), Some(&value));
+        assert_eq!(
+            committed_value(&log.store, CHECKPOINT).await.as_ref(),
+            Some(&value),
+            "grouped {grouped}: another instance reads the payload from the head"
+        );
+
+        log.set(APPLIED, b"2", grouped)
+            .await
+            .expect("the next change commits");
+        assert_eq!(
+            log.refused_records(),
+            1,
+            "grouped {grouped}: no other write of the object was refused"
+        );
+        let after = log.head().await;
+        assert_eq!(
+            (after.commit, after.lease),
+            (before.commit + 2, before.lease),
+            "grouped {grouped}: the next change is one more commit"
+        );
+        assert_eq!(
+            after.newest_payload, None,
+            "grouped {grouped}: the next head holds the payload no longer"
+        );
+        let written: Vec<Path> = log
+            .record_objects()
+            .await
+            .into_iter()
+            .filter(|object| !objects_before.contains(object))
+            .collect();
+        assert_eq!(written.len(), 1, "grouped {grouped}: {written:?}");
+        let object = log.object(&written[0]).await;
+        assert_eq!(
+            object,
+            held.to_vec(),
+            "grouped {grouped}: the object holds what the head held"
+        );
+        for (key, value) in [(CHECKPOINT, value), (APPLIED, b"2".to_vec())] {
+            assert_eq!(log.read(key).await.as_ref(), Some(&value));
+            assert_eq!(
+                committed_value(&log.store, key).await,
+                Some(value),
+                "grouped {grouped}: the log holds {key}"
+            );
+        }
+    }
+}
+
+/// While the object of a saved change's payload cannot be written, that change
+/// stays saved and read, and a later change is refused and known not to be
+/// saved: its head would drop the payload with no object to read it from. Once
+/// the object can be written, the log accepts changes again.
+#[tokio::test]
+async fn a_later_change_is_not_saved_until_the_payload_object_before_it_is_written() {
+    for grouped in [true, false] {
+        let log = Spilling::new().await;
+        log.set(APPLIED, b"1", grouped)
+            .await
+            .expect("the first change commits");
+        let before = log.head().await;
+        log.faults.fail_while(Op::Create, log.is_record());
+
+        let value = vec![b'x'; 1024];
+        log.set(CHECKPOINT, &value, grouped)
+            .await
+            .expect("the head holds the payload, so the change is saved");
+        let failed = log
+            .set(APPLIED, b"2", grouped)
+            .await
+            .expect_err("the payload's object cannot be written")
+            .to_string();
+        assert!(
+            failed.contains("Dataset 'orders' (cayenne) did not save this change")
+                && !failed.contains("unknown"),
+            "grouped {grouped}: {failed}"
+        );
+        assert_eq!(
+            log.refused_records(),
+            4,
+            "grouped {grouped}: one write beside the head, then one and two retries before the next"
+        );
+        let held = log.head().await;
+        assert_eq!(
+            (held.commit, held.lease),
+            (before.commit + 1, before.lease),
+            "grouped {grouped}: the refused change wrote no head"
+        );
+        assert_eq!(log.read(CHECKPOINT).await.as_ref(), Some(&value));
+        assert_eq!(log.read(APPLIED).await, Some(b"1".to_vec()));
+        assert_eq!(
+            committed_value(&log.store, CHECKPOINT).await.as_ref(),
+            Some(&value),
+            "grouped {grouped}: the saved change is still read from the head"
+        );
+
+        log.faults.clear_rules();
+        log.set(APPLIED, b"3", grouped)
+            .await
+            .expect("a later change commits once the object can be written");
+        let after = log.head().await;
+        assert_eq!(
+            (after.commit, after.lease),
+            (before.commit + 2, before.lease),
+            "grouped {grouped}: one more commit, by the same writer"
+        );
+        for (key, value) in [(CHECKPOINT, value), (APPLIED, b"3".to_vec())] {
+            assert_eq!(log.read(key).await.as_ref(), Some(&value));
+            assert_eq!(
+                committed_value(&log.store, key).await,
+                Some(value),
+                "grouped {grouped}: the log holds {key}"
+            );
+        }
+    }
+}
+
+/// Another instance takes the log over while the write of the newest payload's
+/// object is still in flight. It writes the object from the head's copy before
+/// its own head and reads the change; the write of the instance it replaced
+/// then finds the object there, and that instance saves nothing more.
+#[tokio::test]
+async fn an_instance_that_takes_over_writes_the_payload_object_the_head_still_holds() {
+    let log = Spilling::new().await;
+    log.set(APPLIED, b"1", true)
+        .await
+        .expect("the first change commits");
+    let objects_before = log.record_objects().await;
+    log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
+
+    let value = vec![b'x'; 1024];
+    log.set(CHECKPOINT, &value, true)
+        .await
+        .expect("the change is saved while the write of its object is in flight");
+    let in_flight = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        log.faults.wait_held(None),
+    )
+    .await
+    .expect("the object is written beside the head");
+    let saved = log.head().await;
+    let held = saved
+        .newest_payload
+        .clone()
+        .expect("the head that commits the record holds its payload");
+    assert_eq!(
+        log.record_objects().await,
+        objects_before,
+        "premise: the payload's object is not in the store yet"
+    );
+
+    let successor = ObjectNativeCatalog::open(Arc::clone(&log.store), Path::from("catalog"))
+        .await
+        .expect("another instance takes the log over");
+    successor
+        .set_sidecar_value(APPLIED, Some(b"successor".to_vec()))
+        .await
+        .expect("the new writer commits");
+    let taken = log.head().await;
+    assert!(
+        taken.lease > saved.lease && taken.commit == saved.commit + 1,
+        "the new writer took the log over and committed: {taken:?}"
+    );
+    assert_eq!(taken.newest_payload, None);
+    let written: Vec<Path> = log
+        .record_objects()
+        .await
+        .into_iter()
+        .filter(|object| !objects_before.contains(object))
+        .collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    let object = log.object(&written[0]).await;
+    assert_eq!(
+        object,
+        held.to_vec(),
+        "the new writer wrote what the head held"
+    );
+    assert_eq!(
+        successor
+            .sidecar_value(CHECKPOINT)
+            .await
+            .expect("the new writer reads"),
+        Some(value.clone())
+    );
+
+    assert!(
+        matches!(
+            log.faults.deliver(in_flight).await,
+            Err(object_store::Error::AlreadyExists { .. })
+        ),
+        "the replaced writer's write finds the object already there"
+    );
+    log.faults
+        .answer(in_flight)
+        .expect("release the write's answer");
+    let replaced = log
+        .set(APPLIED, b"stale", true)
+        .await
+        .expect_err("the replaced writer saves nothing more")
+        .to_string();
+    assert!(
+        replaced.contains("Dataset 'orders' (cayenne) is now written by another instance"),
+        "{replaced}"
+    );
+    assert_eq!(
+        log.record_objects().await.len(),
+        objects_before.len() + 1,
+        "the payload has one object"
+    );
+    assert_eq!(
+        committed_value(&log.store, CHECKPOINT).await,
+        Some(value),
+        "the log holds the change"
+    );
+    assert_eq!(
+        committed_value(&log.store, APPLIED).await,
+        Some(b"successor".to_vec())
+    );
+}
+
+/// One writer committing records whose payloads are objects: each object is
+/// created once, by the write beside its head and with no later commit to ask
+/// for it, and the writer neither creates it again nor reads it back before
+/// the next head.
+#[tokio::test]
+async fn a_writer_creates_each_payload_object_once_and_does_not_read_it_back() {
+    const CHANGES: u8 = 5;
+    for grouped in [true, false] {
+        let log = Spilling::new().await;
+        log.set(APPLIED, b"0", grouped)
+            .await
+            .expect("the first change commits");
+        let before = log.head().await.commit;
+        let from = log.faults.log().len();
+        let objects_before = log.record_objects().await.len();
+        for change in 0..CHANGES {
+            log.set(CHECKPOINT, &[change; 1024], grouped)
+                .await
+                .expect("a change with a payload object commits");
+            // Written beside the head: no later commit has asked for it.
+            log.wait_record_objects(objects_before + usize::from(change) + 1)
+                .await;
+        }
+        log.set(APPLIED, b"1", grouped)
+            .await
+            .expect("the last payload's object is written before the next head");
+
+        let is_record = log.is_record();
+        let requests: Vec<_> = log
+            .faults
+            .log()
+            .into_iter()
+            .skip(from)
+            .filter(|applied| is_record(&applied.path))
+            .collect();
+        let created: Vec<String> = requests
+            .iter()
+            .filter(|applied| applied.op == Op::Create && applied.result.is_ok())
+            .filter_map(|applied| {
+                let (commit, _) = applied.path.filename()?.split_once('-')?;
+                Some(commit.to_string())
+            })
+            .collect();
+        let expected: Vec<String> = (1..=u64::from(CHANGES))
+            .map(|change| format!("{:020}", before + change))
+            .collect();
+        assert_eq!(
+            created, expected,
+            "grouped {grouped}: one object for each commit, in order"
+        );
+        assert_eq!(
+            requests.len(),
+            created.len(),
+            "grouped {grouped}: the writer sent nothing else for a payload object: {requests:?}"
+        );
+        assert_eq!(log.head().await.commit, before + u64::from(CHANGES) + 1);
+    }
 }
 
 async fn head_lease_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {

@@ -7969,6 +7969,9 @@ impl StalledStore {
             NativeCatalogConfig {
                 log: object_store_occ::headlog::HeadLogConfig {
                     spill_above_bytes: 256,
+                    // The object is written before the head that names it,
+                    // so a test that holds the upload holds the commit.
+                    newest_payload_max_bytes: 0,
                     ..object_store_occ::headlog::HeadLogConfig::default()
                 },
                 publish_attempts: 2,
