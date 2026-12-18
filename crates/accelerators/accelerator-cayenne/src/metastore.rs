@@ -2073,6 +2073,9 @@ mod replica_open_tests {
         check: &Arc<StateLocationCheck>,
     ) -> TestAccelerationSource {
         let mut app = app::AppBuilder::new("test").build();
+        app.runtime
+            .params
+            .insert("cayenne_vnext".to_string(), "enabled".into());
         app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
             location: check.location().to_string(),
             params: None,
@@ -2124,8 +2127,12 @@ mod replica_open_tests {
         native
             .create_table(CreateTableOptions {
                 table_name: "orders".to_string(),
-                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-                primary_key: Vec::new(),
+                schema: Arc::new(Schema::new(vec![Field::new(
+                    "OrderId",
+                    DataType::Int64,
+                    false,
+                )])),
+                primary_key: vec!["OrderId".to_string()],
                 on_conflict: None,
                 base_path: format!("{datasets}/{folder}/data"),
                 partition_column: None,
@@ -2162,6 +2169,21 @@ mod replica_open_tests {
                 .table_name,
             "orders"
         );
+        let data_accelerator_api::StoredReplicaTable::Present {
+            schema,
+            primary_key,
+        } = replica
+            .stored_replica_table(&replica_source, "sink:")
+            .await
+            .expect("read stored schema and primary key")
+        else {
+            panic!("orders is present in the copy");
+        };
+        assert_eq!(
+            schema.as_ref(),
+            &Schema::new(vec![Field::new("OrderId", DataType::Int64, false)])
+        );
+        assert_eq!(primary_key, ["OrderId"]);
         let role = replica
             .writer_role(&replica_source)
             .await

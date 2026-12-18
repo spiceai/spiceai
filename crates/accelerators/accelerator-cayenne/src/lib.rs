@@ -3922,7 +3922,7 @@ impl CayenneAccelerator {
 
         // A copy in the state location records the definition it was built from,
         // and opens only for the same one (see `cayenne::DatasetDefinition`).
-        if !memory_mode && Self::vnext_enabled(source)? {
+        if !memory_mode && !is_copy && Self::vnext_enabled(source)? {
             vortex_config.definition =
                 Self::dataset_definition(source, &primary_keys, on_conflict.as_ref())
                     .await?
@@ -4023,9 +4023,10 @@ impl CayenneAccelerator {
         // that requires the source connector to advertise a safe delivery
         // primitive, so marking can never be switched on for a dataset the gate
         // would have rejected.
-        let durable_write_back = source
-            .acceleration()
-            .is_some_and(Acceleration::resolves_to_durable_write_back);
+        let durable_write_back = !is_copy
+            && source
+                .acceleration()
+                .is_some_and(Acceleration::resolves_to_durable_write_back);
 
         let freshness_goal_secs = tuner_freshness_goal_secs(&table_options.vortex_config);
         let scan_view_reuse = scan_view_reuse_for(source, freshness_goal_secs);
@@ -4046,9 +4047,11 @@ impl CayenneAccelerator {
         // The dataset's writer moves a large write buffer into data files before
         // it serves. A `refresh_mode: snapshot` dataset serves state restored
         // from another writer, whose next restore brings the same rows back.
-        if !source.acceleration().is_some_and(|acceleration| {
-            resolved_refresh_mode(source, acceleration) == RefreshMode::Snapshot
-        }) {
+        if !is_copy
+            && !source.acceleration().is_some_and(|acceleration| {
+                resolved_refresh_mode(source, acceleration) == RefreshMode::Snapshot
+            })
+        {
             builder = builder.with_inline_backlog_drain();
         }
         if let Some(retention_builder) = time_retention_filter_builder {
@@ -4255,7 +4258,11 @@ impl CayenneAccelerator {
                 );
             }
         }
-        Ok(CreatedCayenneTable { provider, layout })
+        Ok(CreatedCayenneTable {
+            provider,
+            layout,
+            is_copy,
+        })
     }
 }
 
@@ -4667,6 +4674,28 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
 );
 
 impl CayenneAccelerator {
+    // Whether this dataset can share a catalog. Metastore selection decides
+    // whether a file acceleration actually uses that catalog or stays local.
+    fn can_share_catalog(source: &dyn AccelerationSource) -> bool {
+        source.is_file_accelerated() && !metastore::caches_locally(source)
+    }
+
+    /// Missing metadata on a copy can arrive with a later replication pass.
+    fn copy_table_not_arrived(error: &(dyn std::error::Error + 'static)) -> bool {
+        std::iter::successors(Some(error), |error| error.source()).any(|error| {
+            matches!(
+                error.downcast_ref::<cayenne::CatalogError>(),
+                Some(
+                    cayenne::CatalogError::CopyCatalogNotArrived { .. }
+                        | cayenne::CatalogError::TableNotFound { .. }
+                )
+            ) || matches!(
+                error.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::NotFound { .. })
+            )
+        })
+    }
+
     /// The object-native catalog `source`'s acceleration is shared through,
     /// opened if it is not yet: `None` when this instance alone writes the
     /// acceleration (not a file mode, a caching population, or another
@@ -4681,7 +4710,7 @@ impl CayenneAccelerator {
         // Only a file-mode acceleration placed in the object-native metastore is
         // shared through the state location. A caching population is this
         // instance's own.
-        if !source.is_file_accelerated() || metastore::caches_locally(source) {
+        if !Self::can_share_catalog(source) {
             return Ok(None);
         }
         let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
@@ -4730,6 +4759,100 @@ impl CayenneAccelerator {
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    async fn stored_replica_table(
+        &self,
+        source: &dyn AccelerationSource,
+        declared_from: &str,
+    ) -> Result<
+        data_accelerator_api::StoredReplicaTable,
+        data_accelerator_api::StoredReplicaTableError,
+    > {
+        use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
+
+        // Waiting here keeps a copied dataset off the writer load path even
+        // when its state-location check has not finished yet.
+        if !Self::can_share_catalog(source)
+            || self.cluster_role.is_some()
+            || !matches!(Self::vnext_enabled(source), Ok(true))
+        {
+            return Ok(StoredReplicaTable::NotReplicated);
+        }
+        let Some(check) = source.state_location_check() else {
+            return Ok(StoredReplicaTable::NotReplicated);
+        };
+        let recorded_address = match check.wait_for_role().await {
+            Ok(runtime_state_location::StateLocationRole::Writer) => {
+                return Ok(StoredReplicaTable::NotReplicated);
+            }
+            Ok(runtime_state_location::StateLocationRole::ReadReplica { recorded_address }) => {
+                recorded_address
+            }
+            Err(reason) => {
+                return Err(StoredReplicaTableError::Storage {
+                    source: reason.to_string().into(),
+                });
+            }
+        };
+
+        let catalog = match self.shared_native_catalog(source).await {
+            Ok(Some(catalog))
+                if catalog.copy_of().is_some_and(|copy| {
+                    copy.recorded_address == recorded_address
+                        && copy.configured_address.as_ref() == check.location()
+                }) =>
+            {
+                catalog
+            }
+            Ok(Some(_)) => {
+                return Err(StoredReplicaTableError::Storage {
+                    source: "The open Cayenne catalog does not match the replicated state location"
+                        .into(),
+                });
+            }
+            Ok(None) => return Ok(StoredReplicaTable::NotReplicated),
+            Err(error) if Self::copy_table_not_arrived(error.as_ref()) => {
+                return Ok(StoredReplicaTable::NotArrived);
+            }
+            Err(error) => return Err(StoredReplicaTableError::Storage { source: error }),
+        };
+
+        let partition_by = source
+            .acceleration()
+            .into_iter()
+            .flat_map(|acceleration| {
+                acceleration
+                    .partition_by
+                    .iter()
+                    .map(|partition| format!("{}\u{0}{}", partition.name, partition.expression))
+            })
+            .collect::<Vec<_>>();
+        let mut definition = cayenne::DatasetDefinition::new(&source.app().name)
+            .with_setting("from", declared_from)
+            .with_list_setting("partition_by", &partition_by);
+        if let Some(key) = source
+            .acceleration()
+            .and_then(|settings| settings.primary_key.as_ref())
+        {
+            let columns = key.iter().map(ToString::to_string).collect::<Vec<_>>();
+            definition = definition.with_list_setting("primary_key", &columns);
+        }
+        match catalog
+            .stored_replica_table(&source.name().to_string(), &definition)
+            .await
+        {
+            Ok(table) => Ok(StoredReplicaTable::Present {
+                schema: table.schema,
+                primary_key: table.primary_key,
+            }),
+            Err(error) if Self::copy_table_not_arrived(&error) => {
+                Ok(StoredReplicaTable::NotArrived)
+            }
+            Err(error) => Err(StoredReplicaTableError::Storage {
+                source: Box::new(error),
+            }),
+        }
+    }
+
     fn supports_scan_replanning(&self, provider: &dyn datafusion::catalog::TableProvider) -> bool {
         provider
             .downcast_ref::<cayenne::CayenneTableProvider>()
@@ -5985,6 +6108,7 @@ impl DataAccelerator for CayenneAccelerator {
         let CreatedCayenneTable {
             provider: cayenne_table,
             layout,
+            is_copy,
         } = self
             .create_cayenne_table_provider(
                 &table_name,
@@ -6013,7 +6137,9 @@ impl DataAccelerator for CayenneAccelerator {
         // served, so no lookup reads them in full. A no-op when the persisted
         // runs loaded and cover every file, which is the normal case: it lists
         // the files and starts no build.
-        cayenne_table.catch_up_lookup_index().await;
+        if !is_copy {
+            cayenne_table.catch_up_lookup_index().await;
+        }
 
         // The primary key the stored table has. It is the requested one unless the table
         // kept its settings through a change it cannot adopt in place, or holds them until
@@ -6884,6 +7010,7 @@ fn partition_layout(
 struct CreatedCayenneTable {
     provider: Arc<cayenne::CayenneTableProvider>,
     layout: PartitionLayout,
+    is_copy: bool,
 }
 
 /// The partition key of a dataset whose table tags its files with it: each parsed

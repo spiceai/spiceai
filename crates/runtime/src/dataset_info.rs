@@ -81,7 +81,12 @@ pub fn dataset_infos(
             });
             let error_message = status
                 .as_ref()
-                .and_then(|s| s.error_message().map(redact_message_credentials));
+                .and_then(|s| s.error_message().map(redact_message_credentials))
+                .or_else(|| {
+                    include_status
+                        .then(|| df.runtime_status().dataset_waiting_for_copy(&d.name))
+                        .flatten()
+                });
             let (last_refresh, next_refresh) = if include_status {
                 dataset_freshness(df, d, &datasets_by_name)
             } else {
@@ -118,6 +123,9 @@ fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
     ds.acceleration.as_ref().filter(|a| a.enabled)?;
     match df.runtime_status().dataset_writer(&ds.name) {
         runtime_status::WriterKnown::Shared(writer) => writer,
+        runtime_status::WriterKnown::ReadReplica(recorded_address) => Some(
+            runtime_status::read_replica_status_message(&recorded_address),
+        ),
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }

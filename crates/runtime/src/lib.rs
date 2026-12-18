@@ -526,6 +526,15 @@ pub enum Error {
         reason: String,
     },
 
+    #[snafu(display("{}", status::dataset_waiting_for_copy_message(&dataset.to_string())))]
+    ReplicaTableNotArrived { dataset: TableReference },
+
+    #[snafu(display("Failed to load dataset '{dataset}' (cayenne): {source}"))]
+    StoredReplicaTable {
+        dataset: TableReference,
+        source: data_accelerator_api::StoredReplicaTableError,
+    },
+
     #[snafu(display(
         "Failed to load catalog '{catalog}': {source}. It is retried automatically; if it persists, report this bug: https://github.com/spiceai/spiceai/issues"
     ))]

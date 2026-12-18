@@ -568,6 +568,30 @@ impl AcceleratorEngineRegistry {
     }
 }
 
+/// Availability of a dataset's stored schema and key on a replicated state location.
+#[derive(Debug)]
+pub enum StoredReplicaTable {
+    /// The dataset's acceleration is not on a replicated copy.
+    NotReplicated,
+    /// The catalog or table has not arrived at the copy.
+    NotArrived,
+    /// The copy records the table's Arrow schema and primary key column names.
+    Present {
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+    },
+}
+
+#[derive(Debug, Snafu)]
+pub enum StoredReplicaTableError {
+    #[snafu(display("This accelerator does not support reading a replicated table definition"))]
+    Unsupported,
+    #[snafu(display("Failed to read the replicated table definition: {source}"))]
+    Storage {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
 /// Which instance writes an acceleration shared with other instances, and
 /// when it must be reopened; see [`DataAccelerator::writer_role`].
 #[derive(Clone, Debug)]
@@ -616,6 +640,15 @@ pub struct EngineConfig<'a> {
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Read the schema and primary key recorded with a dataset on a copy, without
+    /// consulting the source or attempting to create the table. `declared_from`
+    /// is the literal `from` in the Spicepod.
+    async fn stored_replica_table(
+        &self,
+        source: &dyn AccelerationSource,
+        declared_from: &str,
+    ) -> Result<StoredReplicaTable, StoredReplicaTableError>;
+
     /// Whether this exact provider is native storage whose read-only physical
     /// scan preparation can be repeated before execution. The caller must also
     /// establish that the whole plan consists of one such scan and pure operations.

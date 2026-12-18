@@ -149,6 +149,8 @@ pub enum WriterKnown {
     /// The acceleration is shared through a location; the writer's instance
     /// ID when it is known.
     Shared(Option<String>),
+    /// This instance serves the copy of an acceleration at this address.
+    ReadReplica(Arc<str>),
     /// This instance alone writes the dataset.
     NotShared,
     /// The dataset's acceleration is not built yet, so whether it is shared,
@@ -164,6 +166,34 @@ fn table_of_entry(key: &str, state: &ComponentState) -> TableReference {
         .table
         .clone()
         .unwrap_or_else(|| TableReference::parse_str_normalized(key, true))
+}
+
+/// The role shown for a dataset whose acceleration is served from a copy.
+#[must_use]
+pub fn read_replica_status_message(recorded_address: &str) -> String {
+    format!("This instance is a read replica of '{recorded_address}'.")
+}
+
+/// Why a dataset on a replicated location remains initializing.
+#[must_use]
+pub fn dataset_waiting_for_copy_message(dataset: &str) -> String {
+    format!("Dataset '{dataset}' (cayenne) has not arrived in the copy yet.")
+}
+
+/// Refusal of a refresh sent to a dataset served from a copy.
+#[must_use]
+pub fn read_replica_refresh_message(dataset: &str, recorded_address: &str) -> String {
+    format!(
+        "Failed to refresh dataset '{dataset}' (cayenne): this instance is a read replica of '{recorded_address}' and does not refresh datasets. Refresh it on the deployment that writes that location."
+    )
+}
+
+/// Refusal of a write sent to a dataset served from a copy.
+#[must_use]
+pub fn read_replica_write_message(dataset: &str, recorded_address: &str) -> String {
+    format!(
+        "Failed to write to dataset '{dataset}' (cayenne): this instance is a read replica of '{recorded_address}' and does not write to datasets. Write to it on the deployment that writes that location."
+    )
 }
 
 /// The refusal of a write (a SQL write or a push-CDC request) sent to an
@@ -225,6 +255,10 @@ pub fn write_stopped_unconfirmed_writer_message(dataset: &str) -> String {
 #[derive(Clone, Debug)]
 enum WriterEntry {
     Shared(DatasetWriter),
+    ReadReplica {
+        recorded_address: Arc<str>,
+        waiting: bool,
+    },
     NotShared,
 }
 
@@ -446,6 +480,66 @@ impl RuntimeStatus {
             .insert(dataset.clone(), WriterEntry::Shared(writer));
     }
 
+    /// Record that the dataset is served from a replicated copy.
+    pub fn set_dataset_read_replica(
+        &self,
+        dataset: &TableReference,
+        recorded_address: Arc<str>,
+        waiting: bool,
+    ) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                dataset.clone(),
+                WriterEntry::ReadReplica {
+                    recorded_address,
+                    waiting,
+                },
+            );
+    }
+
+    /// The loading reason for a dataset waiting for its table to arrive.
+    #[must_use]
+    pub fn dataset_waiting_for_copy(&self, dataset: &TableReference) -> Option<String> {
+        matches!(
+            self.dataset_writers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(dataset),
+            Some(WriterEntry::ReadReplica { waiting: true, .. })
+        )
+        .then(|| dataset_waiting_for_copy_message(&dataset.to_string()))
+    }
+
+    /// The recorded writer address for a dataset on a replicated copy.
+    #[must_use]
+    pub fn dataset_read_replica(&self, dataset: &TableReference) -> Option<Arc<str>> {
+        let writers = self
+            .dataset_writers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = writers.get(dataset).or_else(|| {
+            let schema = dataset.schema().unwrap_or("public");
+            if dataset.catalog().is_some_and(|catalog| catalog != "spice") {
+                return None;
+            }
+            writers
+                .get(&TableReference::partial(schema, dataset.table()))
+                .or_else(|| {
+                    (schema == "public")
+                        .then(|| writers.get(&TableReference::bare(dataset.table())))
+                        .flatten()
+                })
+        });
+        match entry {
+            Some(WriterEntry::ReadReplica {
+                recorded_address, ..
+            }) => Some(Arc::clone(recorded_address)),
+            _ => None,
+        }
+    }
+
     /// Note that `dataset`'s acceleration is not shared with other instances,
     /// so this instance alone writes it.
     pub fn set_dataset_not_shared(&self, dataset: &TableReference) {
@@ -472,6 +566,9 @@ impl RuntimeStatus {
                 WriterKnown::Shared(writer.borrow().as_deref().map(str::to_string))
             }
             Some(WriterEntry::NotShared) => WriterKnown::NotShared,
+            Some(WriterEntry::ReadReplica {
+                recorded_address, ..
+            }) => WriterKnown::ReadReplica(Arc::clone(recorded_address)),
             None => WriterKnown::Unknown,
         }
     }
@@ -824,9 +921,19 @@ impl RuntimeStatus {
             }
             // OnRegistration readiness: treat Error/Disabled/Initializing as ready-enough.
             // Only components in ShuttingDown state block overall readiness.
-            RuntimeReadyState::OnRegistration => statuses
-                .values()
-                .all(|state| !matches!(state.status, ComponentStatus::ShuttingDown)),
+            RuntimeReadyState::OnRegistration => {
+                let writers = self
+                    .dataset_writers
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                statuses.values().all(|state| match &state.status {
+                    ComponentStatus::ShuttingDown => false,
+                    ComponentStatus::Initializing => !state.table.as_ref().is_some_and(|table| {
+                        matches!(writers.get(table), Some(WriterEntry::ReadReplica { .. }))
+                    }),
+                    _ => true,
+                })
+            }
         }
     }
 
@@ -1280,6 +1387,31 @@ mod tests {
                 "view {name}"
             );
         }
+    }
+
+    #[test]
+    fn read_replica_status_names_the_original_location() {
+        assert_eq!(
+            read_replica_status_message("s3://us-bucket/spice"),
+            "This instance is a read replica of 's3://us-bucket/spice'."
+        );
+        assert_eq!(
+            dataset_waiting_for_copy_message("orders"),
+            "Dataset 'orders' (cayenne) has not arrived in the copy yet."
+        );
+    }
+
+    #[test]
+    fn read_replica_refusals_name_the_dataset_and_writer_location() {
+        let original = "s3://us-bucket/spice";
+        assert_eq!(
+            read_replica_refresh_message("orders", original),
+            "Failed to refresh dataset 'orders' (cayenne): this instance is a read replica of 's3://us-bucket/spice' and does not refresh datasets. Refresh it on the deployment that writes that location."
+        );
+        assert_eq!(
+            read_replica_write_message("orders", original),
+            "Failed to write to dataset 'orders' (cayenne): this instance is a read replica of 's3://us-bucket/spice' and does not write to datasets. Write to it on the deployment that writes that location."
+        );
     }
 
     #[test]

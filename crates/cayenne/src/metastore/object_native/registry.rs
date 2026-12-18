@@ -1537,6 +1537,69 @@ impl ObjectNativeCatalog {
             .retired_files_to_release(table_id, revision)
             .await
     }
+
+    /// Read a table definition, following registrations that arrived after open.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog error if the registry or table cannot be read.
+    pub async fn stored_replica_table(
+        &self,
+        name: &str,
+        declared: &DatasetDefinition,
+    ) -> CatalogResult<crate::metadata::TableMetadata> {
+        if !self.routes.read().by_name.contains_key(name) && self.copy_of.is_some() {
+            self.registry.follow_commits("", 0).await?;
+            self.open_new_dataset_logs().await?;
+            let unrouted = {
+                let routes = self.routes.read();
+                (!routes.by_name.contains_key(name))
+                    .then(|| routes.datasets.get(name).cloned())
+                    .flatten()
+            };
+            if let Some(domain) = unrouted {
+                // The log's head can arrive before the commit that names the table.
+                domain.follow_commits("", 0).await?;
+                let tables = domain.tables().await;
+                self.routes.write().refresh(&domain, tables);
+            }
+        }
+        let reader = self.for_name(name).read_for_initialization().await?;
+        let table = reader.get_table(name).await?;
+        // Use the same state for the definition and schema. A concurrent follow
+        // can publish a newer state between two independent catalog reads.
+        if let Some(bytes) = reader
+            .state
+            .positions
+            .get(&(DEFINITION_KEY.to_string(), String::new()))
+        {
+            let stored = DefinitionRecord::decode_stored(bytes).map_err(|reason| {
+                invalid(format!("{} cannot be opened: {reason}", subject(name)))
+            })?;
+            let changes = declared
+                .record()
+                .settings
+                .into_iter()
+                .filter_map(|expected| {
+                    stored
+                        .settings
+                        .iter()
+                        .find(|setting| setting.name == expected.name)
+                        .filter(|stored| stored.digest != expected.digest)
+                        .map(|_| format!("`{}` changed", expected.name))
+                })
+                .collect::<Vec<_>>();
+            if !changes.is_empty() {
+                return Err(CatalogError::DefinitionChanged {
+                    table_name: name.to_string(),
+                    location: self.location(),
+                    changes: changes.join(", "),
+                });
+            }
+        }
+        Ok(table)
+    }
+
     /// Open the logs of datasets the registry names that this catalog has not
     /// opened yet: datasets another instance created since this one opened.
     async fn open_new_dataset_logs(&self) -> CatalogResult<()> {

@@ -63,6 +63,7 @@ use util::warn_once;
 /// explicitly rather than silently returning zero rows.
 struct UnavailableTableProvider {
     schema: SchemaRef,
+    constraints: Option<Constraints>,
     /// The error every scan returns.
     message: String,
 }
@@ -71,6 +72,7 @@ impl UnavailableTableProvider {
     fn new(schema: SchemaRef, dataset_name: &str) -> Self {
         Self {
             schema,
+            constraints: None,
             message: format!(
                 "Data source unavailable for '{dataset_name}': the connection to the federated source could not be established. The runtime may be shutting down or the source is unreachable."
             ),
@@ -84,6 +86,7 @@ impl UnavailableTableProvider {
         let cause = cause.trim_end_matches('.');
         Self {
             schema,
+            constraints: None,
             message: format!(
                 "Dataset {dataset_name} has no matching rows in its acceleration, and the `on_zero_results: use_source` fallback could not query the source: {cause}. Queries the existing acceleration can answer are still served from it; retry this query once the source is reachable."
             ),
@@ -105,6 +108,10 @@ impl TableProvider for UnavailableTableProvider {
 
     fn table_type(&self) -> datafusion::datasource::TableType {
         datafusion::datasource::TableType::Base
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.constraints.as_ref()
     }
 
     async fn scan(
@@ -229,6 +236,23 @@ impl DeferredTableProvider {
 }
 
 impl FederatedTable {
+    /// Schema and constraints for a replicated acceleration, with no source provider.
+    #[must_use]
+    pub fn read_replica(
+        schema: SchemaRef,
+        constraints: Constraints,
+        dataset_name: &str,
+        recorded_address: &str,
+    ) -> Self {
+        Self::Immediate(Arc::new(UnavailableTableProvider {
+            schema,
+            constraints: Some(constraints),
+            message: format!(
+                "Failed to read the source for dataset '{dataset_name}' (cayenne): this instance is a read replica of '{recorded_address}' and does not read the source."
+            ),
+        }))
+    }
+
     /// Creates a federated table without checking if the schema matches the existing acceleration checkpoint.
     pub fn new_unchecked(table_provider: Arc<dyn TableProvider>) -> Self {
         Self::Immediate(table_provider)

@@ -155,6 +155,8 @@ async fn staging_store(
     df: &DataFusion,
     dataset: &str,
 ) -> std::result::Result<Arc<dyn AcceleratedStore>, StoreLookup> {
+    df.refuse_read_replica_write(&TableReference::parse_str(dataset))
+        .map_err(|error| StoreLookup::Unsupported(error.to_string()))?;
     let provider = df
         .get_accelerated_table_provider(dataset)
         .await
@@ -433,7 +435,7 @@ fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
-        runtime_status::WriterKnown::Unknown => None,
+        runtime_status::WriterKnown::ReadReplica(_) | runtime_status::WriterKnown::Unknown => None,
     }
 }
 
@@ -455,6 +457,8 @@ fn find_publisher(df: &DataFusion, dataset: &str) -> Result<Destination> {
         dataset: dataset.to_string(),
         cause,
     };
+    df.refuse_read_replica_write(&TableReference::parse_str(dataset))
+        .map_err(|error| not_sent(error.to_string()))?;
     let Some(id) = known_writer(df, dataset) else {
         return Err(not_sent("no instance is known to write it yet".to_string()));
     };
