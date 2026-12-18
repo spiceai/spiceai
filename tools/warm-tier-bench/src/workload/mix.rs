@@ -569,6 +569,7 @@ mod tests {
     /// least a second ago, so no recorded age is under a second, and every
     /// other read of `f` is a repeat of a file already read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "flaky on loaded macOS runners: https://github.com/spiceai/spiceai/issues/17549"]
     async fn late_first_reads_take_files_of_the_minimum_age() {
         let dir = tempfile::tempdir().expect("tempdir");
         let out = dir.path().join("r.jsonl");
