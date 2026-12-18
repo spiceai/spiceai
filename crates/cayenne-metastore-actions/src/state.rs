@@ -54,8 +54,8 @@ use snafu::{Snafu, ensure};
 
 use crate::data_files::DataFiles;
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, FileStat, ObjRef, PartitionField, Record, Select,
-    action::Kind,
+    Action, ColdEntry, DvEntry, FileEntry, FileStat, InlineDeletes, InlineDeletesEncoding, ObjRef,
+    PartitionField, Record, Select, action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
@@ -236,6 +236,8 @@ impl TableState {
             .chain(
                 self.delete_files
                     .values()
+                    // An inline vector has no object to read or retire.
+                    .filter(|dv| dv.inline.is_none())
                     .map(|dv| self.delete_file_key(dv)),
             )
             .collect()
@@ -287,6 +289,31 @@ impl Prepared {
             guard: format!("prepared actions decode: {error}"),
         })
     }
+}
+
+/// Whether this build can read an inline deletion vector's deletes: its
+/// encoding is one it knows. The payload itself is checked when it is read.
+fn known_inline_deletes(deletes: &InlineDeletes) -> bool {
+    matches!(
+        InlineDeletesEncoding::try_from(deletes.encoding),
+        Ok(InlineDeletesEncoding::SortedKeys | InlineDeletesEncoding::SortedPositions)
+    )
+}
+
+/// The action that adds `files` to `table_id`: `AddInlineDeleteFiles` for
+/// vectors carried inline, `AddDeleteFiles` for vectors in objects. The files
+/// must all be of one form.
+#[must_use]
+pub fn add_delete_files_action(table_id: &str, files: Vec<DvEntry>, inline: bool) -> Action {
+    let added = crate::proto::AddDeleteFiles {
+        table_id: table_id.to_string(),
+        files,
+    };
+    Action::new(if inline {
+        Kind::AddInlineDeleteFiles(added)
+    } else {
+        Kind::AddDeleteFiles(added)
+    })
 }
 
 fn select(value: i32) -> Select {
@@ -1040,9 +1067,31 @@ impl DatasetState {
                     .groups
                     .retain(|snapshot, _| !selects(kind, &a.snapshot_ids, snapshot));
             }
-            Kind::AddDeleteFiles(a) => {
+            Kind::AddDeleteFiles(a) | Kind::AddInlineDeleteFiles(a) => {
+                let inline = matches!(kind, Kind::AddInlineDeleteFiles(_));
                 let table = self.table(name, &a.table_id)?;
                 for file in &a.files {
+                    // Each action adds one form only, so a build that does not
+                    // know inline vectors refuses every record that has one.
+                    ensure!(
+                        match &file.inline {
+                            None => !inline,
+                            Some(deletes) => inline && known_inline_deletes(deletes),
+                        },
+                        GuardSnafu {
+                            action: name,
+                            table_id: a.table_id.clone(),
+                            guard: format!(
+                                "deletion vector {} is {} in {name}",
+                                file.path,
+                                if inline {
+                                    "inline, with a known encoding,"
+                                } else {
+                                    "an object"
+                                }
+                            ),
+                        }
+                    );
                     // Unique by path: an identical re-add is a no-op that keeps
                     // the first id; a different one is refused.
                     if let Some(existing) =
@@ -1075,7 +1124,7 @@ impl DatasetState {
                     );
                     let key = table.delete_file_key(file);
                     ensure!(
-                        !table.retired.contains(&key),
+                        file.inline.is_some() || !table.retired.contains(&key),
                         GuardSnafu {
                             action: name,
                             table_id: a.table_id.clone(),
@@ -2073,6 +2122,109 @@ mod tests {
         assert_eq!(state.tables["t"].retired, settled.tables["t"].retired);
         assert_eq!(state.tables["t"].current_snapshot_id, "s2");
         assert!(state.tables["t"].groups.is_empty());
+    }
+
+    fn add_inline_dv(table_id: &str, id: &str, encoding: i32) -> Action {
+        add_delete_files_action(
+            table_id,
+            vec![DvEntry {
+                id: id.into(),
+                path: format!("inline:{id}"),
+                seq: 1,
+                count: 1,
+                inline: Some(InlineDeletes {
+                    encoding,
+                    payload: vec![1, 7],
+                }),
+                ..DvEntry::default()
+            }],
+            true,
+        )
+    }
+
+    /// An inline deletion vector has no object: it is never a live key, so
+    /// removing it retires nothing, and each form is added by its own action,
+    /// so a build that knows only `AddDeleteFiles` refuses a record with an
+    /// inline vector instead of reading it as an object it cannot find.
+    #[test]
+    fn an_inline_deletion_vector_is_added_by_its_own_action_and_never_retired() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state.apply(&one(files("t", "s", &["a"]))).expect("append");
+        let sorted_keys = InlineDeletesEncoding::SortedKeys as i32;
+        state
+            .apply(&one(add_inline_dv("t", "i1", sorted_keys)))
+            .expect("add inline dv");
+        assert!(state.tables["t"].delete_files.contains_key("i1"));
+        assert_eq!(
+            state.tables["t"]
+                .live_keys()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+
+        // The forms do not mix: an inline entry in `AddDeleteFiles`, an object
+        // in `AddInlineDeleteFiles`, and an encoding this build does not know
+        // are all refused.
+        let mut as_object = add_inline_dv("t", "i2", sorted_keys);
+        if let Some(Kind::AddInlineDeleteFiles(a)) = as_object.kind.take() {
+            as_object.kind = Some(Kind::AddDeleteFiles(a));
+        }
+        let refused = state.apply(&one(as_object));
+        assert!(
+            refused_as(
+                &refused,
+                "deletion vector inline:i2 is an object in AddDeleteFiles"
+            ),
+            "{refused:?}"
+        );
+        let mut object_as_inline = add_dv("t", "d1", "s");
+        if let Some(Kind::AddDeleteFiles(a)) = object_as_inline.kind.take() {
+            object_as_inline.kind = Some(Kind::AddInlineDeleteFiles(a));
+        }
+        let refused = state.apply(&one(object_as_inline));
+        assert!(
+            refused_as(
+                &refused,
+                "deletion vector data/s/deletions/d1.arrow is inline, with a known encoding, in AddInlineDeleteFiles"
+            ),
+            "{refused:?}"
+        );
+        for unknown in [InlineDeletesEncoding::Unspecified as i32, 99] {
+            let refused = state.apply(&one(add_inline_dv("t", "i3", unknown)));
+            assert!(
+                refused_as(
+                    &refused,
+                    "deletion vector inline:i3 is inline, with a known encoding, in AddInlineDeleteFiles"
+                ),
+                "encoding {unknown}: {refused:?}"
+            );
+        }
+        assert_eq!(state.tables["t"].delete_files.len(), 1);
+
+        // Removal by id and by sequence cutoff takes inline vectors like any
+        // other, and retires nothing.
+        state
+            .apply(&one(remove_dvs("t", &["i1"])))
+            .expect("drop inline dv");
+        assert!(state.tables["t"].delete_files.is_empty());
+        assert_eq!(retired(&state, "t"), [] as [&str; 0]);
+        state
+            .apply(&one(add_inline_dv("t", "i4", sorted_keys)))
+            .expect("add inline dv");
+        state
+            .apply(&one(Action::new(Kind::RemoveDeleteFiles(
+                crate::proto::RemoveDeleteFiles {
+                    table_id: "t".into(),
+                    select: crate::proto::Select::All as i32,
+                    ids: Vec::new(),
+                    seq_le: Some(1),
+                },
+            ))))
+            .expect("cutoff clear");
+        assert!(state.tables["t"].delete_files.is_empty());
+        assert_eq!(retired(&state, "t"), [] as [&str; 0]);
     }
 
     /// `ForgetRetired` removes exactly its keys from the retired set, with the

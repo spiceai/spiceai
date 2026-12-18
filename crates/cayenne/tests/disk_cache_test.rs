@@ -406,6 +406,22 @@ impl Node {
         self.register(table, provider)
     }
 
+    /// [`Self::create`] for a table whose deletion vectors are always
+    /// objects, never inline in the record.
+    async fn create_with_deletion_vector_objects(
+        &self,
+        table: &str,
+        data_url: &str,
+    ) -> Arc<CayenneTableProvider> {
+        let provider = self
+            .builder(data_url)
+            .with_inline_deletion_vectors(cayenne::provider::InlineDeletionVectors::Never)
+            .create(create_options(table, data_url))
+            .await
+            .expect("create the table");
+        self.register(table, provider)
+    }
+
     /// Creates `table` partitioned by [`slot_key`].
     async fn create_keyed(&self, table: &str, data_url: &str) -> Arc<CayenneTableProvider> {
         let provider = self
@@ -1099,7 +1115,9 @@ async fn deletion_vector_stays_cached_across_rounds() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = Node::open(&objects, Access::Writer, None).await;
     let data_url = writer.data_url("orders");
-    let written = writer.create("orders", &data_url).await;
+    let written = writer
+        .create_with_deletion_vector_objects("orders", &data_url)
+        .await;
     write(&written, rows(1, 100), InsertOp::Append).await;
     let plan = written
         .delete_from(&writer.ctx.state(), vec![col("id").lt(lit(10_i64))])

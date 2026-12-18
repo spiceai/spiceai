@@ -21,7 +21,8 @@ use cayenne_metastore_actions::proto::{
 };
 
 use crate::metadata::{
-    ColdTierFile, DeleteFile, InlinedData, SnapshotFile, SnapshotFileStatistics,
+    ColdTierFile, DeleteFile, InlineDeletes, InlineDeletesEncoding, InlinedData, SnapshotFile,
+    SnapshotFileStatistics,
 };
 
 pub(crate) fn table(table_id: &str) -> TableRef {
@@ -165,14 +166,58 @@ pub(crate) fn dv(file: &DeleteFile) -> DvEntry {
         source: file.source_data_file_path.clone(),
         seq: file.sequence_number,
         reinsert: file.reinsert_sequence,
+        inline: file.inline.as_ref().map(inline_deletes),
     }
 }
 
-pub(crate) fn add_delete_files(table_id: &str, files: &[DeleteFile]) -> Action {
-    Action::new(Kind::AddDeleteFiles(proto::AddDeleteFiles {
-        table_id: table_id.to_string(),
-        files: files.iter().map(dv).collect(),
-    }))
+pub(crate) fn inline_deletes(deletes: &InlineDeletes) -> proto::InlineDeletes {
+    proto::InlineDeletes {
+        encoding: match deletes.encoding {
+            InlineDeletesEncoding::SortedKeys => proto::InlineDeletesEncoding::SortedKeys,
+            InlineDeletesEncoding::SortedPositions => proto::InlineDeletesEncoding::SortedPositions,
+        } as i32,
+        payload: deletes.payload.clone(),
+    }
+}
+
+/// The deletes of a recorded inline vector, or `None` for an encoding this
+/// build does not know (applying the record refuses one).
+pub(crate) fn inline_deletes_from(deletes: &proto::InlineDeletes) -> Option<InlineDeletes> {
+    let encoding = match proto::InlineDeletesEncoding::try_from(deletes.encoding).ok()? {
+        proto::InlineDeletesEncoding::SortedKeys => InlineDeletesEncoding::SortedKeys,
+        proto::InlineDeletesEncoding::SortedPositions => InlineDeletesEncoding::SortedPositions,
+        proto::InlineDeletesEncoding::Unspecified => return None,
+    };
+    Some(InlineDeletes {
+        encoding,
+        payload: deletes.payload.clone(),
+    })
+}
+
+/// The actions that add `files`: those in objects with `AddDeleteFiles`, and
+/// those carried inline with `AddInlineDeleteFiles`, which a build that does
+/// not know inline vectors refuses.
+pub(crate) fn add_delete_files(table_id: &str, files: &[DeleteFile]) -> Vec<Action> {
+    let (inline, in_objects): (Vec<&DeleteFile>, Vec<&DeleteFile>) =
+        files.iter().partition(|file| file.is_inline());
+    let mut actions = Vec::with_capacity(2);
+    // An empty list yields one empty `AddDeleteFiles`, the action every
+    // caller's record expects whether or not it carries a file.
+    if !in_objects.is_empty() || inline.is_empty() {
+        actions.push(cayenne_metastore_actions::state::add_delete_files_action(
+            table_id,
+            in_objects.into_iter().map(dv).collect(),
+            false,
+        ));
+    }
+    if !inline.is_empty() {
+        actions.push(cayenne_metastore_actions::state::add_delete_files_action(
+            table_id,
+            inline.into_iter().map(dv).collect(),
+            true,
+        ));
+    }
+    actions
 }
 
 pub(crate) fn remove_delete_files(
