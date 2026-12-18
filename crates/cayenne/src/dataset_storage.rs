@@ -125,16 +125,6 @@ pub fn missing_file_message(
     )
 }
 
-fn missing_copy_file_message(
-    dataset: &str,
-    location: &crate::metastore::object_native::ReplicatedLocation,
-) -> String {
-    format!(
-        "Failed to query dataset '{dataset}' (cayenne): the copy in '{}' is missing files that '{}' has already replaced, so the query fails rather than return partial results. Check replication for the bucket; queries resume when the copy catches up.",
-        location.configured_address, location.recorded_address,
-    )
-}
-
 /// The message for a file `dataset`'s committed state names that exists but cannot
 /// be read, for `cause`.
 #[must_use]
@@ -167,13 +157,6 @@ pub enum DataFileError {
         /// The dataset's data path.
         location: String,
     },
-    /// A file referenced by the served state is missing from a replicated copy.
-    MissingOnCopy {
-        /// The dataset queried.
-        dataset: String,
-        /// The source and destination addresses.
-        location: Arc<crate::metastore::object_native::ReplicatedLocation>,
-    },
     /// The object is in the store but cannot be read as committed.
     Unreadable {
         /// The dataset whose committed state names the file.
@@ -198,9 +181,6 @@ impl Display for DataFileError {
                 object,
                 location,
             } => f.write_str(&missing_file_message(dataset, *kind, object, location)),
-            Self::MissingOnCopy { dataset, location } => {
-                f.write_str(&missing_copy_file_message(dataset, location))
-            }
             Self::Unreadable {
                 dataset,
                 kind,
@@ -306,7 +286,6 @@ pub struct DatasetStorage {
     data_root: String,
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`).
     recorded_authority: String,
-    copy_of: Option<Arc<crate::metastore::object_native::ReplicatedLocation>>,
     /// The dataset's name and its data path as recorded, for the errors that name
     /// a file it cannot read.
     dataset: Arc<str>,
@@ -371,7 +350,6 @@ impl DatasetStorage {
         let table_path: Arc<str> = Arc::from(table_path.trim_end_matches('/'));
         let open_uploads = Arc::new(OpenUploads::default());
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
-        let copy_of = writes.copy_of().cloned();
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
             prefix: prefix.clone(),
@@ -385,7 +363,6 @@ impl DatasetStorage {
         Ok(Self {
             removals,
             store: scoped,
-            copy_of,
             in_location,
             prefix,
             local_root,
@@ -450,12 +427,6 @@ impl DatasetStorage {
     /// missing from the store.
     #[must_use]
     pub fn missing(&self, kind: DataFileKind, location: &Path) -> DataFileError {
-        if let Some(copy) = &self.copy_of {
-            return DataFileError::MissingOnCopy {
-                dataset: self.dataset.to_string(),
-                location: Arc::clone(copy),
-            };
-        }
         DataFileError::Missing {
             dataset: self.dataset.to_string(),
             kind,
@@ -1103,19 +1074,6 @@ impl DatasetScopedStore {
         needed_until: Option<u64>,
         error: ObjectStoreError,
     ) -> ObjectStoreError {
-        if let ObjectStoreError::NotFound { ref path, .. } = error
-            && let Some(copy) = self.writes.copy_of()
-        {
-            return ObjectStoreError::NotFound {
-                path: path.clone(),
-                source: Box::new(vortex_datafusion::FileReadDiagnostic(Arc::new(
-                    DataFileError::MissingOnCopy {
-                        dataset: self.dataset.to_string(),
-                        location: Arc::clone(copy),
-                    },
-                ))),
-            };
-        }
         let Some(kind) = DataFileKind::of(location.as_ref()) else {
             return error;
         };
@@ -1550,8 +1508,11 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::read_replica(true)]
     #[tokio::test]
-    async fn a_vortex_scan_reports_the_copy_missing_file_message() {
+    async fn a_vortex_scan_reports_the_missing_file_message(#[case] read_replica: bool) {
         use datafusion::datasource::listing::PartitionedFile;
         use datafusion::datasource::physical_plan::FileScanConfigBuilder;
         use datafusion::datasource::source::DataSourceExec;
@@ -1560,19 +1521,24 @@ mod tests {
         use datafusion_datasource::file_groups::FileGroup;
         use vortex::VortexSessionDefault;
 
-        let storage = DatasetStorage::new(
-            "append_rows",
-            "s3://shared/copy",
-            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
-            Arc::new(InMemory::new()),
+        let writes = if read_replica {
             crate::catalog::DataWriteGate::closed().with_copy(Some(
                 &crate::metastore::object_native::ReplicatedLocation {
                     configured_address: Arc::from("s3://shared/copy"),
                     recorded_address: Arc::from("s3://shared/writer"),
                 },
-            )),
+            ))
+        } else {
+            crate::catalog::DataWriteGate::open()
+        };
+        let storage = DatasetStorage::new(
+            "append_rows",
+            "s3://shared/copy",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::new(InMemory::new()),
+            writes,
         )
-        .expect("copy storage");
+        .expect("dataset storage");
         let ctx = datafusion::prelude::SessionContext::new();
         ctx.runtime_env()
             .register_object_store(storage.url(), Arc::clone(storage.store()));
@@ -1596,12 +1562,9 @@ mod tests {
             .await
             .expect_err("the file named by the scan is missing");
 
-        let text = error.strip_backtrace();
         assert_eq!(
-            text.strip_prefix("Execution error: ")
-                .or_else(|| text.strip_prefix("External error: "))
-                .unwrap_or(&text),
-            "Failed to query dataset 'append_rows' (cayenne): the copy in 's3://shared/copy' is missing files that 's3://shared/writer' has already replaced, so the query fails rather than return partial results. Check replication for the bucket; queries resume when the copy catches up.",
+            error.strip_backtrace(),
+            "Execution error: Failed to open Vortex file Object at location copy/t/s/missing.vortex not found: Failed to query dataset 'append_rows' (cayenne): data file 't/s/missing.vortex' is missing from 's3://shared/copy', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         );
     }
 

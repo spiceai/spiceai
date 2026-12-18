@@ -617,8 +617,8 @@ same way; see
   folder. Spice does not reload on its own: a reload re-reads the whole source
   and replaces the copy, which the user decides. The scenario
   `object-native-data.yaml` truncates a data file, then deletes it, and checks
-  the error each time. On a replicated copy, a missing file error identifies
-  the copy and writer addresses and directs the user to check replication.
+  the error each time. A replicated copy reports missing files with the same
+  error as any instance.
 - **Readers consult only the head and what it lists,** so a late write elsewhere,
   such as a stale batch create, cannot change what they read.
 - **A record whose guards fail on apply** is a corruption error that refuses the
@@ -2317,14 +2317,13 @@ Replicating data, and the state one way, works with a single writer
   the copy and does not connect to the datasets' sources. It creates or
   deletes nothing, takes no lease, and runs no recovery or collector.
   A dataset whose head has not arrived stays unready while other datasets
-  open. A cold-file URL under the recorded state address resolves under the
-  copy's address. A dataset with cold files outside that location cannot
-  serve a version that depends on those files.
+  open. A copy holds no cold-tier files because the writer refuses
+  `cayenne_datalake_location` with a state location.
 - **Read and served positions.** The read position is the newest commit whose
   log records the replica has read. The served position is the state queries
   use. A background follower advances the served position one commit at a
   time, checking that each newly referenced object is present in the copy.
-  This includes data files, deletion vectors, index runs, cold files, and
+  This includes data files, deletion vectors, index runs, and
   metadata blobs stored by digest or under the table's directory. Inline
   payloads arrive with their records.
   Queries keep using the served state while the next commit waits, even if
@@ -2357,7 +2356,8 @@ Replicating data, and the state one way, works with a single writer
   deletes can reach a copy that still serves a state using that file. The
   presence check covers newly referenced objects, so an adopted state can
   also carry forward a file that a replicated delete has already hidden. A
-  query that finds a missing file fails without returning partial rows.
+  query that finds a missing file fails with the same error as any instance,
+  without returning partial rows.
   From query start, protection lasts for the writer's retention minus the
   copy's lag, if positive. A query that pins an old state can outlive its
   files even if the follower catches up within T. An older head version

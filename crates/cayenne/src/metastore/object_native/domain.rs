@@ -741,7 +741,7 @@ impl Domain {
         )
         .await?;
         let reader = copy.head();
-        let (mut inner, mut opened) = Inner::assemble(
+        let (inner, mut opened) = Inner::assemble(
             store,
             prefix,
             config,
@@ -759,7 +759,6 @@ impl Domain {
             ),
         );
         opened.replayed = replayed;
-        Arc::make_mut(&mut inner.reader).set_copy(dataset, Arc::new(copy.location().clone()));
         Ok(Self::from_opened(
             inner,
             opened,

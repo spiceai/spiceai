@@ -4116,8 +4116,7 @@ impl CayenneAccelerator {
         }
         // Datalake (cold) tier object store: built from the dedicated
         // `cayenne_datalake_s3_*` params (default `iam_role` auth falls back to environment/SDK credentials).
-        let cold_object_store = if !is_copy
-            && table_options.vortex_config.cold_tier_enabled()
+        let cold_object_store = if table_options.vortex_config.cold_tier_enabled()
             && table_options
                 .vortex_config
                 .cold_tier_location

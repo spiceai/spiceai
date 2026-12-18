@@ -16951,27 +16951,6 @@ impl CayenneTableProvider {
             }
             _ => u64::MAX,
         };
-        let cold_object_store_config = if let Some(copy) = table_writes.copy_of()
-            && table_metadata.vortex_config.cold_tier_enabled()
-            && let Some(native) = native
-        {
-            // Scope the registration to this dataset on this copy so a reload
-            // can replace its client and scans use the copy's storage settings.
-            let identity = format!(
-                "{}/{}",
-                copy.configured_address.trim_end_matches('/'),
-                table_metadata.table_id
-            );
-            let store_id = blake3::hash(identity.as_bytes()).to_hex();
-            let url = format!("cayenne://cold-copy-{store_id}/");
-            let url = url::Url::parse(&url).map_err(|source| Error::UrlParse { url, source })?;
-            Some(crate::metadata::ObjectStoreConfig {
-                url,
-                store: native.data_store(),
-            })
-        } else {
-            cold_object_store_config
-        };
         let (object_store_config, dataset_storage) =
             if crate::is_object_store_path(&table_metadata.path)
                 && (object_store_config.is_some() || !table_metadata.path.starts_with("file://"))
@@ -58670,7 +58649,7 @@ impl CayenneTableProvider {
             // same derivation DataFusion uses to resolve a file against a store.
             // All cold files share one configured cold location, so the first
             // file's object-store URL identifies the store for the whole branch.
-            let listing_url = self.cold_listing_url(&file.file_url)?;
+            let listing_url = ListingTableUrl::parse(&file.file_url)?;
             if object_store_url.is_none() {
                 object_store_url = Some(listing_url.clone());
             }
@@ -63580,25 +63559,6 @@ impl CayenneTableProvider {
             table: self.clone_for_write(),
             inner: self.taint_row_count_exactness(inner),
         })
-    }
-
-    fn cold_listing_url(&self, file_url: &str) -> DataFusionResult<ListingTableUrl> {
-        let listing = ListingTableUrl::parse(file_url)?;
-        if !self.table_writes.is_on_copy() {
-            return Ok(listing);
-        }
-        let url = self
-            .cold_object_store_config
-            .as_ref()
-            .and_then(|config| {
-                crate::dataset_storage::url_of_object_key(&config.url, listing.prefix())
-            })
-            .ok_or_else(|| {
-                DataFusionError::Internal(
-                    "Missing Cayenne cold store for the replicated copy".to_string(),
-                )
-            })?;
-        ListingTableUrl::parse(url.as_str())
     }
 
     /// Build a `ListingTable` per distinct live cold-file directory of

@@ -1751,230 +1751,6 @@ async fn a_copy_waits_for_the_head_of_a_registered_dataset() {
 }
 
 #[tokio::test]
-async fn a_copy_reads_relocated_cold_files_and_isolates_external_files() {
-    use cayenne::{catalog::ColdTombstoneKeep, metadata::ColdTierFile};
-    use datafusion::datasource::physical_plan::FileScanConfig;
-    use datafusion::datasource::source::DataSourceExec;
-    use datafusion::execution::object_store::ObjectStoreUrl;
-    use datafusion::physical_plan::ExecutionPlan;
-    use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
-
-    fn cold_store_url(plan: &dyn ExecutionPlan) -> Option<ObjectStoreUrl> {
-        if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
-            && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
-            && config
-                .object_store_url
-                .as_str()
-                .starts_with("cayenne://cold-copy-")
-        {
-            return Some(config.object_store_url.clone());
-        }
-        plan.children()
-            .into_iter()
-            .find_map(|child| cold_store_url(child.as_ref()))
-    }
-
-    async fn planned_cold_store(ctx: &SessionContext) -> ObjectStoreUrl {
-        let plan = ctx
-            .table(TABLE)
-            .await
-            .expect("registered table")
-            .create_physical_plan()
-            .await
-            .expect("plan the cold scan");
-        cold_store_url(plan.as_ref()).expect("plan uses the copy's cold store")
-    }
-
-    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let native = Arc::new(open_copy_test_writer(Arc::clone(&source)).await);
-    let writer = Instance {
-        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
-        ctx: SessionContext::new(),
-    };
-    for (name, base) in [
-        (TABLE, "s3://bucket/state/cold"),
-        ("external", "s3://elsewhere/cold"),
-    ] {
-        let mut options = copy_test_options(&native, name);
-        options.vortex_config.cold_tier_location = Some(base.to_string());
-        options.vortex_config.inline_max_rows = 0;
-        options.vortex_config.inline_max_bytes = 0;
-        let table = Arc::new(
-            writer
-                .builder(&source, &options.base_path)
-                .create(options)
-                .await
-                .expect("create cold-tier table"),
-        );
-        writer
-            .ctx
-            .register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
-            .expect("register writer table");
-        writer
-            .run(&format!("INSERT OVERWRITE {name} VALUES (1, 11), (2, 29)"))
-            .await
-            .expect("write the test rows");
-        table
-            .drain_in_flight_maintenance()
-            .await
-            .expect("settle writes");
-        let table = native.get_table(name).await.expect("writer table");
-        let log = native.dataset_log(name).expect("writer log");
-        let objects = source
-            .list(Some(&log.join("data")))
-            .try_collect::<Vec<_>>()
-            .await
-            .expect("list warm data");
-        let files = objects
-            .iter()
-            .filter(|object| object.location.as_ref().ends_with(".vortex"))
-            .collect::<Vec<_>>();
-        assert_eq!(files.len(), 1, "one Vortex file containing the input rows");
-        let data = source
-            .get(&files[0].location)
-            .await
-            .expect("read warm Vortex")
-            .bytes()
-            .await
-            .expect("load test bytes");
-        let file_url = format!("{base}/{name}/rows.vortex");
-        if name == TABLE {
-            source
-                .put(
-                    &Path::from("state/cold/orders/rows.vortex"),
-                    data.clone().into(),
-                )
-                .await
-                .expect("place cold bytes in the replicated prefix");
-        }
-        native
-            .commit_overwrite_to_cold(
-                &table.table_id,
-                &table.current_snapshot_id,
-                &uuid::Uuid::now_v7().to_string(),
-                &[ColdTierFile {
-                    table_id: table.table_id.clone(),
-                    file_url,
-                    row_count: 2,
-                    file_size_bytes: i64::try_from(data.len()).expect("file size"),
-                    min_sequence: 0,
-                    max_sequence: 1,
-                    statistics_blob: Vec::new(),
-                    pk_bloom: None,
-                }],
-                ColdTombstoneKeep::Nothing,
-                None,
-            )
-            .await
-            .expect("record cold file and retire warm rows");
-    }
-    drop(writer);
-    drop(native);
-
-    let destination: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let objects = source
-        .list(Some(&Path::from("state")))
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("list source state");
-    for object in objects {
-        let bytes = source
-            .get(&object.location)
-            .await
-            .expect("source object")
-            .bytes()
-            .await
-            .expect("source bytes");
-        destination
-            .put(&object.location, bytes.into())
-            .await
-            .expect("deliver object");
-    }
-    let requests = Arc::new(FaultStore::new(Arc::clone(&destination)));
-    let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
-    let copy = Arc::new(
-        open_copy(Arc::clone(&store))
-            .await
-            .expect("open catalog with an external cold file"),
-    );
-    let replica = copy_test_replica(&copy, &store).await;
-    assert_eq!(
-        copy_test_rows(&replica)
-            .await
-            .expect("read only from the copy"),
-        [(1, 11), (2, 29)]
-    );
-    assert!(
-        requests.log().iter().any(|request| {
-            request.op == Op::Get && request.path == Path::from("state/cold/orders/rows.vortex")
-        }),
-        "scan must read the relocated cold file"
-    );
-    let error = copy
-        .get_table("external")
-        .await
-        .expect_err("external cold file is unavailable");
-    assert!(
-        matches!(&error, cayenne::CatalogError::CopyFilesOutsideLocation { dataset, location }
-        if dataset == "external" && location.as_ref() == COPY_LOCATION),
-        "{error}"
-    );
-    assert_no_mutations(&requests, 0);
-
-    let first_url = planned_cold_store(&replica.ctx).await;
-    let runtime = replica.ctx.runtime_env();
-    drop(
-        replica
-            .ctx
-            .deregister_table(TABLE)
-            .expect("remove provider"),
-    );
-    assert!(Arc::ptr_eq(
-        &runtime
-            .object_store_registry
-            .get_store(first_url.as_ref())
-            .expect("the cold registration outlives the provider"),
-        &store,
-    ));
-
-    let replacement_store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(destination));
-    let reopened = Instance {
-        catalog: Arc::new(
-            open_copy(Arc::clone(&replacement_store))
-                .await
-                .expect("reopen the copy with a new storage client"),
-        ),
-        ctx: replica.ctx,
-    };
-    let path = reopened
-        .catalog
-        .get_table(TABLE)
-        .await
-        .expect("metadata")
-        .path;
-    reopened.register(
-        reopened
-            .builder(&replacement_store, &path)
-            .open(TABLE)
-            .await
-            .expect("reload the table"),
-    );
-    assert_eq!(planned_cold_store(&reopened.ctx).await, first_url);
-    assert!(Arc::ptr_eq(
-        &runtime
-            .object_store_registry
-            .get_store(first_url.as_ref())
-            .expect("the same registration now uses the new storage client"),
-        &replacement_store,
-    ));
-    assert_eq!(
-        copy_test_rows(&reopened).await.expect("read after reload"),
-        [(1, 11), (2, 29)],
-    );
-}
-
-#[tokio::test]
 async fn a_copy_refuses_a_data_file_put_in_dataset_storage() {
     use cayenne::dataset_storage::DatasetStorage;
     use object_store::ObjectStoreExt;
@@ -2622,11 +2398,17 @@ async fn copy_missing_file_and_recovery<F, Fut>(
         .delete(&replacement[0])
         .await
         .expect("replicate a delete");
-    let expected = "Failed to query dataset 'orders' (cayenne): the copy in 's3://copy/state' is missing files that 's3://bucket/state' has already replaced, so the query fails rather than return partial results. Check replication for the bucket; queries resume when the copy catches up.";
+    let key = replacement[0].as_ref();
+    let (directory, object) = key
+        .split_once("/data/")
+        .expect("the deleted file is in the dataset's data directory");
+    let expected = format!(
+        "Execution error: Failed to open Vortex file Object at location {key} not found: Failed to query dataset 'orders' (cayenne): data file '{object}' is missing from 's3://copy/{directory}/data', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    );
     let error = copy_test_rows(replica)
         .await
         .expect_err("missing served data fails the query");
-    assert!(error.to_string().ends_with(expected), "{error}");
+    assert_eq!(error.strip_backtrace(), expected);
 
     let delivered = keys(destination.as_ref()).await;
     for key in keys(source.as_ref()).await.difference(&delivered) {
@@ -2643,7 +2425,7 @@ async fn copy_missing_file_and_recovery<F, Fut>(
                     assert_eq!(rows, [(5, 50)]);
                     return;
                 }
-                Err(error) => assert!(error.to_string().ends_with(expected), "{error}"),
+                Err(error) => assert_eq!(error.strip_backtrace(), expected),
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

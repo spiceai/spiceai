@@ -42,7 +42,6 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct DatasetStateReader {
     pub(crate) state: DatasetState,
     empty: TableState,
-    copy: Option<(Arc<str>, Arc<super::object_native::ReplicatedLocation>)>,
     pub(crate) store: Arc<dyn ObjectStore>,
     pub(crate) prefix: Path,
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
@@ -108,7 +107,6 @@ impl DatasetStateReader {
         Self {
             state,
             empty: TableState::default(),
-            copy: None,
             store,
             prefix,
             anchor: None,
@@ -132,36 +130,6 @@ impl DatasetStateReader {
 
     fn rows(&self, id: &str) -> &TableState {
         self.state.tables.get(id).unwrap_or(&self.empty)
-    }
-
-    pub(crate) fn set_copy(
-        &mut self,
-        dataset: &str,
-        location: Arc<super::object_native::ReplicatedLocation>,
-    ) {
-        self.copy = Some((Arc::from(dataset), location));
-    }
-
-    /// Resolve the persisted absolute cold-file URL against the copy's address.
-    pub(crate) fn cold_file_url(&self, url: &str) -> CatalogResult<String> {
-        let Some((dataset, copy)) = &self.copy else {
-            return Ok(url.to_string());
-        };
-        let url = url::Url::parse(url).map_err(invalid)?;
-        let Some(suffix) = url
-            .as_str()
-            .strip_prefix(copy.recorded_address.trim_end_matches('/'))
-            .filter(|suffix| suffix.starts_with('/'))
-        else {
-            return Err(CatalogError::CopyFilesOutsideLocation {
-                dataset: dataset.to_string(),
-                location: Arc::clone(&copy.configured_address),
-            });
-        };
-        Ok(format!(
-            "{}{suffix}",
-            copy.configured_address.trim_end_matches('/')
-        ))
     }
 
     /// The key of table `table_id`'s directory in the store ([`table_dir`]).
@@ -227,28 +195,16 @@ impl DatasetStateReader {
             .store
             .get(&path)
             .await
-            .map_err(|error| self.blob_read_failure(error))?
+            .map_err(invalid)?
             .bytes()
             .await
-            .map_err(|error| self.blob_read_failure(error))?;
+            .map_err(invalid)?;
         if !reference.holds(&bytes) {
             return Err(invalid(format!(
                 "metastore blob {path} failed integrity validation"
             )));
         }
         Ok(bytes.to_vec())
-    }
-
-    fn blob_read_failure(&self, error: object_store::Error) -> CatalogError {
-        if matches!(error, object_store::Error::NotFound { .. })
-            && let Some((dataset, location)) = &self.copy
-        {
-            return invalid(crate::dataset_storage::DataFileError::MissingOnCopy {
-                dataset: dataset.to_string(),
-                location: Arc::clone(location),
-            });
-        }
-        invalid(error)
     }
 }
 
@@ -511,7 +467,7 @@ impl DatasetStateReader {
         for f in self.rows(table_id).cold.values() {
             files.push(ColdTierFile {
                 table_id: table_id.to_string(),
-                file_url: self.cold_file_url(&f.url)?,
+                file_url: f.url.clone(),
                 row_count: f.rows,
                 file_size_bytes: f.size,
                 min_sequence: f.min_seq,

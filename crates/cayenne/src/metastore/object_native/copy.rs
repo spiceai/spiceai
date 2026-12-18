@@ -86,7 +86,6 @@ type ReferenceKeys = SharedSet<Arc<Path>>;
 
 enum CommitReferences {
     Keys(ReferenceKeys),
-    OutsideLocation { dataset: String, location: Arc<str> },
     Invalid(Arc<dyn std::error::Error + Send + Sync>),
 }
 
@@ -152,9 +151,6 @@ impl Commit {
                     shared.extend(keys.into_iter().map(Arc::new));
                     CommitReferences::Keys(shared)
                 }
-                Err(CatalogError::CopyFilesOutsideLocation { dataset, location }) => {
-                    CommitReferences::OutsideLocation { dataset, location }
-                }
                 Err(CatalogError::InvalidOperationCausedBy { source }) => {
                     CommitReferences::Invalid(source.into())
                 }
@@ -163,12 +159,6 @@ impl Commit {
         });
         match cached {
             CommitReferences::Keys(keys) => Ok(keys),
-            CommitReferences::OutsideLocation { dataset, location } => {
-                Err(CatalogError::CopyFilesOutsideLocation {
-                    dataset: dataset.clone(),
-                    location: Arc::clone(location),
-                })
-            }
             CommitReferences::Invalid(source) => Err(invalid(Arc::clone(source))),
         }
     }
@@ -193,10 +183,9 @@ impl CopyDomain {
             })?;
         let replayed = opened.records.len();
         let history = history(opened, reader.published_ms())?;
-        let mut context = DatasetStateReader::from_state(DatasetState::default(), store, prefix)
+        let context = DatasetStateReader::from_state(DatasetState::default(), store, prefix)
             .with_anchor(anchor);
-        context.set_copy(dataset, Arc::new(location.clone()));
-        let mut present = list_present(&context, &location, &history).await?;
+        let mut present = list_present(&context, &history).await?;
         let mut pending = history;
         let empty = ReferenceKeys::new();
         let adopted = newest_complete(
@@ -254,10 +243,6 @@ impl CopyDomain {
             state,
             replayed,
         ))
-    }
-
-    pub(super) fn location(&self) -> &ReplicatedLocation {
-        &self.location
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -399,7 +384,7 @@ impl CopyDomain {
             && follower.presence_check_due(check_at)
         {
             follower.begin_presence_check(check_at);
-            let mut present = list_present(context, &self.location, &follower.pending).await?;
+            let mut present = list_present(context, &follower.pending).await?;
             prune_presence(
                 &mut present,
                 &follower.served_references,
@@ -481,21 +466,16 @@ impl CopyDomain {
             let mut previous: Option<&ReferenceKeys> = None;
             for commit in &follower.pending {
                 let base = previous.unwrap_or(&follower.served_references);
-                match commit.reference_keys(context, &self.location, base) {
-                    Ok(paths) => {
-                        if previous.is_none_or(|keys| !paths.ptr_eq(keys)) {
-                            keys.extend(
-                                paths
-                                    .iter()
-                                    .filter(|key| !follower.present.contains(key.as_ref()))
-                                    .cloned(),
-                            );
-                        }
-                        previous = Some(paths);
-                    }
-                    Err(CatalogError::CopyFilesOutsideLocation { .. }) => {}
-                    Err(error) => return Err(error),
+                let paths = commit.reference_keys(context, &self.location, base)?;
+                if previous.is_none_or(|keys| !paths.ptr_eq(keys)) {
+                    keys.extend(
+                        paths
+                            .iter()
+                            .filter(|key| !follower.present.contains(key.as_ref()))
+                            .cloned(),
+                    );
                 }
+                previous = Some(paths);
                 tokio::task::yield_now().await;
             }
             follower
@@ -818,49 +798,16 @@ fn history(opened: Opened, published_ms: u64) -> CatalogResult<VecDeque<Commit>>
 
 async fn list_present(
     context: &DatasetStateReader,
-    location: &ReplicatedLocation,
     history: &VecDeque<Commit>,
 ) -> CatalogResult<HashSet<Path>> {
-    // The dataset's ordinary objects share its log prefix. A referenced cold
-    // file can live in another prefix in the same replicated location.
-    let mut prefixes = HashSet::new();
-    if history.iter().any(|commit| !commit.state.tables.is_empty()) {
-        prefixes.insert(context.prefix.clone());
+    if history.iter().all(|commit| commit.state.tables.is_empty()) {
+        return Ok(HashSet::new());
     }
-    for commit in history {
-        for table in commit.state.tables.values() {
-            for file in table.cold.values() {
-                let url = match context.cold_file_url(&file.url) {
-                    Err(CatalogError::CopyFilesOutsideLocation { .. })
-                        if Some(commit.number) != history.back().map(|newest| newest.number) =>
-                    {
-                        continue;
-                    }
-                    result => result?,
-                };
-                let key = copy_key(context, location, &url, false)?;
-                if !key.prefix_matches(&context.prefix) {
-                    let mut parts = key.parts().collect::<Vec<_>>();
-                    parts.pop();
-                    prefixes.insert(Path::from_iter(parts));
-                }
-            }
-        }
-    }
-    futures::stream::iter(prefixes)
-        .map(|prefix| async move {
-            context
-                .store
-                .list(Some(&prefix))
-                .map_ok(|meta| meta.location)
-                .try_collect::<Vec<_>>()
-                .await
-        })
-        .buffer_unordered(DEFAULT_READ_CONCURRENCY)
-        .try_fold(HashSet::new(), |mut present, paths| async move {
-            present.extend(paths);
-            Ok(present)
-        })
+    context
+        .store
+        .list(Some(&context.prefix))
+        .map_ok(|meta| meta.location)
+        .try_collect()
         .await
         .map_err(store_error)
 }
@@ -876,18 +823,12 @@ async fn newest_complete(
     let mut previous = base;
     for (index, commit) in history.iter().enumerate().rev() {
         if allow_empty || !commit.state.tables.is_empty() {
-            match commit.reference_keys(context, location, previous) {
-                Ok(keys) => {
-                    if keys.len() <= present.len()
-                        && keys.iter().all(|key| present.contains(key.as_ref()))
-                    {
-                        return Ok(Some(index));
-                    }
-                    previous = keys;
-                }
-                Err(CatalogError::CopyFilesOutsideLocation { .. }) => {}
-                Err(error) => return Err(error),
+            let keys = commit.reference_keys(context, location, previous)?;
+            if keys.len() <= present.len() && keys.iter().all(|key| present.contains(key.as_ref()))
+            {
+                return Ok(Some(index));
             }
+            previous = keys;
             tokio::task::yield_now().await;
         }
     }
@@ -929,10 +870,6 @@ fn referenced_objects(
             };
             paths.insert(path);
         }
-        for file in table.cold.values() {
-            let url = context.cold_file_url(&file.url)?;
-            paths.insert(copy_key(context, location, &url, false)?);
-        }
         let blobs = table
             .schema
             .iter()
@@ -942,13 +879,7 @@ fn referenced_objects(
                     .iter()
                     .flat_map(|stats| std::iter::once(&stats.blob).chain(stats.ndv.iter())),
             )
-            .chain(table.pk_index.iter().map(|(_, blob)| blob))
-            .chain(
-                table
-                    .cold
-                    .values()
-                    .flat_map(|file| file.stats.iter().chain(file.bloom.iter())),
-            );
+            .chain(table.pk_index.iter().map(|(_, blob)| blob));
         for blob in blobs {
             if let Some(key) = context.blob_path(id, table, blob)? {
                 paths.insert(key);
@@ -1118,14 +1049,14 @@ mod tests {
         assert_eq!(copy.lag_at(now + 10_000), Duration::from_secs(2));
     }
 
-    fn cold_file(name: &str) -> Action {
-        Action::new(Kind::AddColdFiles(proto::AddColdFiles {
-            table_id: TABLE_ID.to_string(),
-            files: vec![proto::ColdEntry {
-                url: format!("s3://writer/state/cold/{name}"),
-                ..Default::default()
-            }],
-        }))
+    fn add_data_file(name: &str) -> Action {
+        add_files("initial", vec![data_file(name)])
+    }
+
+    fn data_file_key(name: &str) -> Path {
+        Path::from("state/datasets/orders/data")
+            .join(TABLE_ID)
+            .join(name)
     }
 
     #[tokio::test]
@@ -1134,7 +1065,7 @@ mod tests {
         commit(&mut writer, clock_ms(), vec![create_table()]).await;
         let domain = open_domain(Arc::clone(&store), prefix.clone()).await;
         let copy = copy(&domain);
-        commit(&mut writer, 0, vec![cold_file("legacy.vortex")]).await;
+        commit(&mut writer, 0, vec![add_data_file("legacy.vortex")]).await;
         let head = store
             .head(&prefix.join("head"))
             .await
@@ -1153,7 +1084,7 @@ mod tests {
         assert_eq!(copy.lag_at(first + 1_000), Duration::from_secs(2));
 
         store
-            .put(&Path::from("state/cold/legacy.vortex"), "file".into())
+            .put(&data_file_key("legacy.vortex"), "file".into())
             .await
             .expect("deliver file");
         assert_eq!(
@@ -1219,8 +1150,8 @@ mod tests {
 
             for (i, first_failure, expected_lag_ms) in [(1, now + 100, 145), (2, now + 1_000, 1_045)] {
                 let file = format!("{i}.vortex");
-                let key = Path::from(format!("state/cold/{file}"));
-                commit(&mut writer, now - 20, vec![cold_file(&file)]).await;
+                let key = data_file_key(&file);
+                commit(&mut writer, now - 20, vec![add_data_file(&file)]).await;
                 let failed_key = key.clone();
                 faults.fail_while(Op::Head, move |path| path == &failed_key);
                 copy.follow_in_background(&domain, || first_failure).await;
@@ -1263,18 +1194,14 @@ mod tests {
         async {
             for i in 0..10 {
                 let to = i64::try_from(i + 1).expect("sequence");
-                commit(
-                    &mut writer,
-                    first + i,
-                    vec![
-                        cold_file("missing.vortex"),
-                        Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
-                            table_id: TABLE_ID.to_string(),
-                            to,
-                        })),
-                    ],
-                )
-                .await;
+                let mut actions = vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
+                    table_id: TABLE_ID.to_string(),
+                    to,
+                }))];
+                if i == 0 {
+                    actions.insert(0, add_data_file("missing.vortex"));
+                }
+                commit(&mut writer, first + i, actions).await;
             }
             let past_due = first + WAIT_WARNING_MS + 10;
             assert_eq!(
@@ -1310,7 +1237,7 @@ mod tests {
             );
 
             store
-                .put(&Path::from("state/cold/missing.vortex"), "file".into())
+                .put(&data_file_key("missing.vortex"), "file".into())
                 .await
                 .expect("deliver the shared file");
             let retry_at = past_due + PRESENCE_RETRY_INTERVAL_MS;
@@ -1322,7 +1249,7 @@ mod tests {
                 10
             );
             let next = retry_at + 1;
-            commit(&mut writer, next, vec![cold_file("next.vortex")]).await;
+            commit(&mut writer, next, vec![add_data_file("next.vortex")]).await;
             assert_eq!(
                 copy.advance(&domain, 10, || next + WAIT_WARNING_MS - 1)
                     .await
@@ -1359,12 +1286,18 @@ mod tests {
         .await;
     }
 
-    fn replace_cold_files(names: &[&str]) -> Vec<Action> {
-        std::iter::once(Action::new(Kind::ClearColdFiles(proto::TableRef {
-            table_id: TABLE_ID.to_string(),
-        })))
-        .chain(names.iter().map(|name| cold_file(name)))
-        .collect()
+    fn replace_data_files(names: &[&str]) -> Vec<Action> {
+        vec![
+            Action::new(Kind::RemoveFiles(proto::RemoveBySnapshot {
+                table_id: TABLE_ID.to_string(),
+                select: proto::Select::Listed as i32,
+                snapshot_ids: vec!["initial".to_string()],
+            })),
+            add_files(
+                "initial",
+                names.iter().map(|name| data_file(name)).collect(),
+            ),
+        ]
     }
 
     fn add_files(snapshot: &str, files: Vec<proto::FileEntry>) -> Action {
@@ -1620,7 +1553,7 @@ mod tests {
                 to: i64::try_from(i + 1).expect("sequence"),
             }))];
             if i == 0 {
-                actions.push(cold_file("missing.vortex"));
+                actions.push(add_data_file("missing.vortex"));
             }
             commit(&mut writer, first + i, actions).await;
             if i % 100 == 99 {
@@ -1644,7 +1577,7 @@ mod tests {
         assert_eq!(copy.lag_at(now), Duration::from_secs(2));
 
         store
-            .put(&Path::from("state/cold/missing.vortex"), "file".into())
+            .put(&data_file_key("missing.vortex"), "file".into())
             .await
             .expect("deliver the missing file");
         let served_at = now + 1_000;
@@ -1665,15 +1598,15 @@ mod tests {
 
         let (store, prefix, mut writer) = new_log().await;
         let first = 1_800_000_000_000;
-        let cold = Path::from("state/cold");
+        let data = Path::from("state/datasets/orders/data").join(TABLE_ID);
         store
-            .put(&cold.clone().join("present.vortex"), "file".into())
+            .put(&data_file_key("present.vortex"), "file".into())
             .await
             .expect("deliver one file before opening the copy");
         commit(
             &mut writer,
             first - 1_000,
-            vec![create_table(), cold_file("present.vortex")],
+            vec![create_table(), add_data_file("present.vortex")],
         )
         .await;
         let requests = Arc::new(FaultStore::new(store));
@@ -1683,7 +1616,7 @@ mod tests {
             &mut writer,
             first,
             (0..20)
-                .map(|i| cold_file(&format!("missing-{i}.vortex")))
+                .map(|i| add_data_file(&format!("missing-{i}.vortex")))
                 .collect(),
         )
         .await;
@@ -1692,7 +1625,7 @@ mod tests {
             requests
                 .log()
                 .iter()
-                .filter(|request| request.op == Op::Head && request.path.prefix_matches(&cold))
+                .filter(|request| request.op == Op::Head && request.path.prefix_matches(&data))
                 .count()
         };
         let before = heads();
@@ -1730,7 +1663,7 @@ mod tests {
         commit(
             &mut writer,
             first + 119_002,
-            replace_cold_files(&["present.vortex"]),
+            replace_data_files(&["present.vortex"]),
         )
         .await;
         assert_eq!(
@@ -1754,10 +1687,10 @@ mod tests {
         for i in 1..=40 {
             let name = format!("{i}.vortex");
             store
-                .put(&Path::from(format!("state/cold/{name}")), "file".into())
+                .put(&data_file_key(&name), "file".into())
                 .await
                 .expect("deliver replacement");
-            commit(&mut writer, now, replace_cold_files(&[&name])).await;
+            commit(&mut writer, now, replace_data_files(&[&name])).await;
             assert_eq!(
                 copy.advance(&domain, i - 1, || now)
                     .await
@@ -1767,13 +1700,13 @@ mod tests {
             );
         }
 
-        let live = Path::from("state/cold/live.vortex");
+        let live = data_file_key("live.vortex");
         store
             .put(&live, "file".into())
             .await
             .expect("deliver next live file");
-        commit(&mut writer, now, replace_cold_files(&["live.vortex"])).await;
-        let pending = Path::from("state/cold/pending.vortex");
+        commit(&mut writer, now, replace_data_files(&["live.vortex"])).await;
+        let pending = data_file_key("pending.vortex");
         store
             .put(&pending, "file".into())
             .await
@@ -1781,7 +1714,7 @@ mod tests {
         commit(
             &mut writer,
             now,
-            replace_cold_files(&["pending.vortex", "missing.vortex"]),
+            replace_data_files(&["pending.vortex", "missing.vortex"]),
         )
         .await;
         assert_eq!(

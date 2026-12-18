@@ -63,12 +63,6 @@ pub enum CatalogError {
     ))]
     CopyDatasetNotArrived { dataset: String, location: Arc<str> },
 
-    /// This dataset stores cold files outside the writer's replicated state location.
-    #[snafu(display(
-        "Dataset '{dataset}' (cayenne) is unavailable in '{location}' because its files are stored outside the replicated location. Store its cold-tier files within the writer's replicated state location."
-    ))]
-    CopyFilesOutsideLocation { dataset: String, location: Arc<str> },
-
     /// Database error
     #[snafu(display("Database error: {message}"))]
     Database {
@@ -583,12 +577,6 @@ impl DataWriteGate {
 
     pub(crate) fn is_on_copy(&self) -> bool {
         self.copy_of.is_some()
-    }
-
-    pub(crate) fn copy_of(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::metastore::object_native::ReplicatedLocation>> {
-        self.copy_of.as_ref()
     }
 
     /// This gate for a table opening now: it allows writes only while the

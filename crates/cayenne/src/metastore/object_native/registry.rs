@@ -464,7 +464,6 @@ impl ObjectNativeCatalog {
             let anchor = anchor.clone();
             let units = units.clone();
             let copy_of = copy_of.clone();
-            let is_copy = copy_of.is_some();
             async move {
                 let folder = registered_folder(&name, &folder)?;
                 let prefix = datasets.join(folder.as_str());
@@ -474,7 +473,7 @@ impl ObjectNativeCatalog {
                     Err(object_store::Error::NotFound { .. }) => return Ok((name, None)),
                     Err(error) => return Err(store_error(error)),
                 }
-                let domain = match open_registered_domain(
+                let domain = open_registered_domain(
                     store,
                     prefix,
                     config,
@@ -483,11 +482,7 @@ impl ObjectNativeCatalog {
                     units.as_ref(),
                     copy_of,
                 )
-                .await
-                {
-                    Err(CatalogError::CopyFilesOutsideLocation { .. }) if is_copy => None,
-                    result => result?,
-                };
+                .await?;
                 Ok::<_, CatalogError>((
                     name,
                     domain.map(|mut domain| {
