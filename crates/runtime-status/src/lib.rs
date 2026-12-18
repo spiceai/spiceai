@@ -168,12 +168,6 @@ fn table_of_entry(key: &str, state: &ComponentState) -> TableReference {
         .unwrap_or_else(|| TableReference::parse_str_normalized(key, true))
 }
 
-/// The role shown for a dataset whose acceleration is served from a copy.
-#[must_use]
-pub fn read_replica_status_message(recorded_address: &str) -> String {
-    format!("This instance is a read replica of '{recorded_address}'.")
-}
-
 /// Why a dataset on a replicated location remains initializing.
 #[must_use]
 pub fn dataset_waiting_for_copy_message(dataset: &str, location: &str) -> String {
@@ -1395,11 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn read_replica_status_names_the_original_location() {
-        assert_eq!(
-            read_replica_status_message("s3://us-bucket/spice"),
-            "This instance is a read replica of 's3://us-bucket/spice'."
-        );
+    fn waiting_for_copy_message_names_the_dataset_and_location() {
         assert_eq!(
             dataset_waiting_for_copy_message("orders", "s3://eu-bucket/spice"),
             "Dataset 'orders' (cayenne) has not arrived in 's3://eu-bucket/spice' yet. Check that replication into this location is running; the instance retries."

@@ -337,6 +337,10 @@ steps:
     expect: &cold_rows { rows: [['1', null], ['2', 'seed'], ['3', 'metadata first'], ['4', 'data first'], ['5', 'cold start']] }
     eventually: 12s
     except: writer
+  # A replica names no writer: the field holds an instance ID, and no
+  # instance in the copy writes the dataset.
+  - assert-status: { dataset: full_rows, lacks: [writer] }
+    except: writer
   - start-source: src
     only: writer
   - source-query: { src: 'SELECT id, "Label" FROM full_rows ORDER BY id' }

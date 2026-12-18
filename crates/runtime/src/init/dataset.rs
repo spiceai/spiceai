@@ -6081,10 +6081,7 @@ mod tests {
             .iter()
             .find(|info| info.name == "orders_full")
             .expect("orders listed in status");
-        assert_eq!(
-            orders.writer.as_deref(),
-            Some("This instance is a read replica of 's3://us-bucket/spice'.")
-        );
+        assert_eq!(orders.writer, None);
         tokio::time::timeout(Duration::from_secs(10), loading)
             .await
             .expect("late arrival finishes load")

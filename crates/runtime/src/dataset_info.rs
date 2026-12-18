@@ -119,17 +119,15 @@ pub fn dataset_infos(
 /// this instance for one it alone writes. `None` for a dataset that is not
 /// accelerated, whose acceleration is not built yet (so whether it is shared
 /// is not known), or whose shared writer is not known yet.
+/// `None` on a read replica.
 fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
     ds.acceleration.as_ref().filter(|a| a.enabled)?;
     match df.runtime_status().dataset_writer(&ds.name) {
         runtime_status::WriterKnown::Shared(writer) => writer,
-        runtime_status::WriterKnown::ReadReplica(recorded_address) => Some(
-            runtime_status::read_replica_status_message(&recorded_address),
-        ),
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
-        runtime_status::WriterKnown::Unknown => None,
+        runtime_status::WriterKnown::ReadReplica(_) | runtime_status::WriterKnown::Unknown => None,
     }
 }
 

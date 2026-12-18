@@ -78,7 +78,7 @@ pub struct DatasetInfo {
     /// instances on one state location this is the one instance writing the
     /// dataset; otherwise it is this instance. Only included when
     /// `status=true`, for an accelerated dataset whose writer is known.
-    /// On a replicated copy, this reports the instance's role and the original state location.
+    /// Omitted on a read replica.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub writer: Option<String>,
 
