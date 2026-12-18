@@ -81,6 +81,14 @@ steps:
   - explain: SELECT id FROM test_table WHERE id > 1
     contains: [VirtualExecutionPlan]
     omits: [FilterExec]
+  # A subquery computes a volatile output once per row, so both reads of `r`
+  # agree. SQLite merges the subquery and draws again for each read.
+  - query: SELECT r - r AS d FROM (SELECT id, random() AS r FROM test_table ORDER BY id LIMIT 3)
+    expect: { rows: [['0'], ['0'], ['0']] }
+  - query: SELECT r - r AS d FROM (SELECT id, random() AS r FROM test_table LIMIT 3)
+    expect: { rows: [['0'], ['0'], ['0']] }
+  - query: SELECT r - r AS d FROM (SELECT id, random() AS r FROM test_table) LIMIT 3
+    expect: { rows: [['0'], ['0'], ['0']] }
   # Arrow type names from the ADBC SQLite driver's value-based inference;
   # empty columns fall back to Int64. These pin the wire schema separately
   # from the CLI oracle, whose text is typed using Spice's result schema.

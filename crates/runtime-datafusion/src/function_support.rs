@@ -305,6 +305,71 @@ pub fn expression_support_for_engine(engine: &str) -> Option<ExpressionSupport> 
     }
 }
 
+/// ADBC drivers whose engine computes a volatile output of a derived table once per
+/// row, each with the name of its library without the `lib` prefix and the extension.
+///
+/// An engine belongs here only with evidence from a run. `PostgreSQL` 13 to 18 and
+/// `DuckDB` 2.0 show one value of `random()` per row, whether the query around the
+/// derived table limits, sorts, filters or nests it. `MySQL` and `SQLite` show two.
+/// No run has shown it for another ADBC driver, so none is listed.
+const ADBC_DRIVERS_COMPUTING_VOLATILE_OUTPUTS_ONCE: &[(&str, &str)] = &[
+    ("duckdb", "duckdb"),
+    ("postgresql", "adbc_driver_postgresql"),
+];
+
+/// `support` for an ADBC driver, with volatile calls such as `random()` and `uuid()`
+/// kept in Spice unless the engine is known to compute them once per row.
+///
+/// An engine that merges a derived table into the query that reads it draws the call
+/// once per reference, so one row shows two values of one call. The generic dialect an
+/// ADBC driver gets does not say which engines do, and `driver` is a label that need not
+/// name the engine when `driver_path` selects the library. So the pushdown is kept only
+/// for [`ADBC_DRIVERS_COMPUTING_VOLATILE_OUTPUTS_ONCE`], and with a `driver_path` only
+/// when its file is that driver's library. Everything else, also a driver manifest, reads
+/// the rows and computes the call in Spice.
+#[must_use]
+pub fn and_adbc_volatile_call_gate(
+    support: FunctionSupport,
+    driver: &str,
+    driver_path: Option<&str>,
+) -> FunctionSupport {
+    let computes_once =
+        ADBC_DRIVERS_COMPUTING_VOLATILE_OUTPUTS_ONCE
+            .iter()
+            .any(|(name, library)| {
+                driver == *name && driver_path.is_none_or(|path| is_library_file(path, library))
+            });
+    if computes_once {
+        support
+    } else {
+        keep_volatile_calls_local(support)
+    }
+}
+
+/// `support` that also keeps volatile calls such as `random()` and `uuid()` in Spice.
+///
+/// For a source whose SQL is written in the generic dialect while its engine is not
+/// known: the engine may merge a derived table into the query that reads it and draw
+/// the call once per reference. The query is not refused. Spice reads the rows and
+/// computes the call, so each row has one value.
+#[must_use]
+pub fn keep_volatile_calls_local(support: FunctionSupport) -> FunctionSupport {
+    runtime_udfs_api::and_expression_support(
+        support,
+        Arc::new(|expr: &Expr, _: Option<&DFSchema>| !expr.is_volatile_node()),
+    )
+}
+
+/// Whether `path` is a shared library file named `library`, as the platforms spell it:
+/// `liblibrary.so`, `liblibrary.dylib` or `library.dll`.
+fn is_library_file(path: &str, library: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    file.split_once('.').is_some_and(|(stem, extension)| {
+        stem.strip_prefix("lib").unwrap_or(stem) == library
+            && matches!(extension, "so" | "dylib" | "dll")
+    })
+}
+
 /// `DataFusion` built-ins `SQLite` must not be handed.
 ///
 /// `SQLite` has no unparser-dialect seam (`SqliteTable` hardcodes

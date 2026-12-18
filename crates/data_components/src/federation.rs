@@ -1583,29 +1583,35 @@ mod tests {
                 .build()
                 .expect("build"),
             ),
+            (
+                // One `SELECT` cannot state this: its `ORDER BY` would decide which
+                // rows the `LIMIT` keeps.
+                "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // The projection's `a.id` names a relation inside the derived table,
+                // so it binds only once it is requalified onto that table's alias.
+                "id AS k over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .project(vec![col("a.id").alias("k")])
+                    .expect("projection")
+                    .build()
+                    .expect("build"),
+            ),
         ];
         let tables = [("a", a), ("b", &["x", "y"][..])];
         for (shape, plan) in &shapes {
             assert_unparsed_sql_returns_the_plans_rows(shape, plan, &tables).await;
         }
-
-        // A sort over a limit runs after it, which one `SELECT` cannot state: its
-        // `ORDER BY` would decide which rows the `LIMIT` keeps. The limited rows are
-        // read from a named derived table instead, and the outer `ORDER BY` goes on
-        // the enclosing query (spiceai/datafusion#269).
-        let sort_over_limit = sorted()
-            .limit(0, Some(3))
-            .expect("limit")
-            .sort(vec![col("a.id").sort(false, false)])
-            .expect("outer sort")
-            .build()
-            .expect("build");
-        assert_unparsed_sql_returns_the_plans_rows(
-            "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
-            &sort_over_limit,
-            &tables,
-        )
-        .await;
     }
 
     /// Regression test for #17399: a join input that projects a filtered scan
@@ -2513,8 +2519,10 @@ mod tests {
     /// hoisted to the statement's own ORDER BY, so no derived table is built —
     /// `a_computed_sort_key_keeps_order_by_at_the_top_level` is the guard on that.
     /// Bounding it is what forces the scope, which is why the sorted arm carries a
-    /// limit. Each arm is a distinct class the walk handles, so a pin that keeps one
-    /// arm and drops another fails here rather than in a federated query.
+    /// limit. A bounded input is read through a named derived table in every dialect
+    /// (spiceai/datafusion#269), so those arms carry its alias. Each arm is a distinct
+    /// class the walk handles, so a pin that keeps one arm and drops another fails
+    /// here rather than in a federated query.
     fn derived_scope_shapes(
         inner: &Expr,
         output_name: &str,
@@ -2546,7 +2554,7 @@ mod tests {
             (
                 "limited",
                 read_out(projected().limit(0, Some(5)).expect("limit")),
-                None,
+                Some("derived_limit"),
             ),
             (
                 // The inner ORDER BY sorts by the output, so this arm fails unless the
@@ -2560,7 +2568,7 @@ mod tests {
                         .limit(0, Some(3))
                         .expect("limit"),
                 ),
-                None,
+                Some("derived_limit"),
             ),
             (
                 "distinct",
@@ -2646,6 +2654,22 @@ mod tests {
             panic!("expected a FROM clause after the SELECT list: {sql}");
         };
         &sql[start..]
+    }
+
+    /// The alias attached to the derived table the statement selects from, without
+    /// its quotes, or `None` where the dialect leaves the derived table unnamed.
+    ///
+    /// Read from after the parenthesis that closes the derived table, so it is the
+    /// name the engine gives that table and not a name the table gives a column.
+    fn derived_table_alias(sql: &str) -> Option<&str> {
+        let open = first_offset_of(sql, "FROM (SELECT ") + "FROM (".len();
+        let close = (open..sql.len())
+            .find(|at| sql.as_bytes()[*at] == b')' && paren_depth_at(sql, at + 1) == 0)
+            .unwrap_or_else(|| panic!("expected the derived table to close in: {sql}"));
+        sql[close + 1..]
+            .starts_with(" AS ")
+            .then(|| alias_introduced_at(sql, close + 1))
+            .flatten()
     }
 
     /// The column half of a reference the enclosing scope qualifies by `relation`.
@@ -2737,23 +2761,29 @@ mod tests {
                          this guard is not looking at the shape it is for: {sql}"
                     );
 
-                    // The invariant: the derived table has to expose the name the
-                    // enclosing scope uses. `AS <column>` cannot be satisfied by the
-                    // derived table's own alias — that names the relation, not a column,
-                    // and it is a different identifier (`derived_projection`, `x`).
-                    let column = column_of(reference, relation);
-                    let binding = format!("AS {column}");
-                    let Some(binding_at) = sql.find(&binding) else {
-                        panic!(
-                            "{arm}: the derived table does not name its output {column}, which is \
-                             the identifier the enclosing scope references, so the remote engine \
-                             cannot bind the statement: {sql}"
+                    // The invariant has two halves. The qualifier has to be the alias
+                    // the derived table was given, because the relations inside its
+                    // parentheses are out of scope here.
+                    if let Some(relation) = relation {
+                        assert_eq!(
+                            derived_table_alias(&sql),
+                            Some(relation),
+                            "{arm}: the enclosing scope qualifies its reference by `{relation}`, \
+                             which is not the derived table's alias, so the remote engine cannot \
+                             bind the statement: {sql}"
                         );
-                    };
+                    }
+
+                    // And the derived table's own `SELECT` list, one parenthesis deep,
+                    // has to give a column the name the enclosing scope uses. A scope
+                    // nested deeper may bind the same name without exposing it here.
+                    let column = column_of(reference, relation);
                     assert!(
-                        binding_at > derived_at && paren_depth_at(&sql, binding_at) >= 1,
-                        "{arm}: {column} is named outside the derived table, so it still does not \
-                         name one of the derived table's columns: {sql}"
+                        sql.match_indices(&format!(" AS {column}"))
+                            .any(|(at, _)| { at > derived_at && paren_depth_at(&sql, at) == 1 }),
+                        "{arm}: the derived table does not expose {column}, which is the \
+                         identifier the enclosing scope references, so the remote engine cannot \
+                         bind the statement: {sql}"
                     );
                 }
             }
@@ -2799,6 +2829,78 @@ mod tests {
                      did and the query answers with rows the SELECT list never saw: {sql}"
                 );
             }
+        }
+    }
+
+    /// An engine that flattens a derived table draws a volatile output again for each
+    /// reference to it. `MySQL` keeps the table whole while a row limit is inside the
+    /// parentheses, and `SQLite` only when the enclosing query has one too. With the
+    /// limit on the enclosing query alone, rows came back whose two references to one
+    /// `uuid()` differed.
+    ///
+    /// So the bounds have to be in both places. Statements of this form were run on
+    /// `MySQL` 8.4 and `SQLite` 3.54 over 1,000 rows: both references agreed on every
+    /// row, and the rows were the first by `a`. A key computed from the volatile output
+    /// draws it once more wherever it is written, so that plan is refused.
+    #[test]
+    fn a_limited_volatile_output_is_not_read_outside_its_limit() {
+        let volatile =
+            Expr::ScalarFunction(ScalarFunction::new_udf(volatile_udf("random"), vec![]));
+        let limited_over = |key: Expr| {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![col("t.a"), volatile.clone().alias("r")])
+                .expect("inner projection")
+                .sort(vec![key.sort(true, true)])
+                .expect("sort")
+                .limit(0, Some(3))
+                .expect("limit")
+                .project(vec![col("r").alias("s"), col("r").alias("u")])
+                .expect("outer projection")
+                .build()
+                .expect("build")
+        };
+        let by_column = limited_over(col("t.a"));
+        let by_computed_volatile = limited_over(col("r") + lit(1));
+
+        let flattening: Vec<_> = federation_dialects()
+            .into_iter()
+            .filter(|(_, dialect)| !dialect.derived_table_evaluates_volatile_outputs_once())
+            .collect();
+        let statements: Vec<_> = flattening
+            .iter()
+            .map(|(name, dialect)| (*name, unparse_with(name, dialect.as_ref(), &by_column)))
+            .collect();
+        assert_eq!(
+            statements,
+            [
+                (
+                    "mysql",
+                    "SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM \
+                     (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 3) \
+                     AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 3"
+                        .to_string()
+                ),
+                (
+                    "sqlite",
+                    "SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM \
+                     (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC NULLS FIRST LIMIT 3) \
+                     AS `derived_limit` ORDER BY `derived_limit`.`a` ASC NULLS FIRST LIMIT 3"
+                        .to_string()
+                ),
+            ],
+        );
+
+        for (dialect_name, dialect) in &flattening {
+            let error = Unparser::new(dialect.as_ref())
+                .plan_to_sql(&by_computed_volatile)
+                .expect_err("a key computed from a volatile output draws it again");
+            assert!(
+                error
+                    .to_string()
+                    .contains("a sort key reading a projection output that cannot be repeated"),
+                "{dialect_name}: refused for another reason: {error}"
+            );
         }
     }
 

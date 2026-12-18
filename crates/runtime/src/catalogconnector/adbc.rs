@@ -50,7 +50,8 @@ use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
 use futures::stream::{self, StreamExt};
 use runtime_datafusion::dialect::new_duckdb_dialect;
 use runtime_datafusion::function_support::{
-    deny_spice_functions_for_duckdb_table_providers, expression_support_for_engine,
+    and_adbc_volatile_call_gate, deny_spice_functions_for_duckdb_table_providers,
+    expression_support_for_engine,
 };
 use runtime_udfs_api::deny_spice_functions_for_table_providers;
 use snafu::prelude::*;
@@ -212,8 +213,12 @@ impl CatalogConnector for AdbcCatalog {
             .redact_secrets(&self.params.parameters)
         })?;
 
-        let table_factory =
-            build_table_factory(Arc::clone(&pool), federation_enabled, &driver_name);
+        let table_factory = build_table_factory(
+            Arc::clone(&pool),
+            federation_enabled,
+            &driver_name,
+            self.params.parameters.get("driver_path").expose().ok(),
+        );
 
         let provider = Arc::new(AdbcCatalogProvider::new(
             pool,
@@ -269,6 +274,7 @@ pub fn build_table_factory<D>(
     pool: Arc<ADBCPool<D>>,
     federation_enabled: bool,
     driver_name: &str,
+    driver_path: Option<&str>,
 ) -> AdbcTableFactory<D>
 where
     D: adbc_core::Database + Send + 'static,
@@ -290,7 +296,11 @@ where
     };
     AdbcTableFactory::new(pool)
         .with_federation_enabled(federation_enabled)
-        .with_function_support(function_support)
+        .with_function_support(and_adbc_volatile_call_gate(
+            function_support,
+            driver_name,
+            driver_path,
+        ))
 }
 
 /// Returns the dialect used for tables discovered through an ADBC catalog.

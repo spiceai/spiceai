@@ -40,7 +40,9 @@ use datafusion::sql::unparser::dialect::{
 };
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use runtime_component::dataset::DatasetSpec;
-use runtime_datafusion::function_support::expression_support_for_engine;
+use runtime_datafusion::function_support::{
+    expression_support_for_engine, keep_volatile_calls_local,
+};
 use runtime_parameters::{ParameterSpec, Parameters};
 use runtime_udfs_api::deny_spice_specific_functions;
 use snafu::prelude::*;
@@ -157,6 +159,19 @@ impl ODBCProfile {
             ODBCProfile::Sqlite => Some("sqlite"),
             ODBCProfile::Athena => Some("athena"),
             ODBCProfile::Databricks | ODBCProfile::Unknown => None,
+        }
+    }
+
+    /// The federation function-support policy for the profile: the one for its
+    /// engine, and for a driver no profile recognizes also volatile calls kept
+    /// in Spice. That driver gets the generic dialect while its engine is not
+    /// known, and an engine such as `MySQL` merges a derived table and draws
+    /// `uuid()` once per reference, so one row would show two values.
+    fn function_support(&self) -> FunctionSupport {
+        let support = function_support_for_engine(self.engine());
+        match self {
+            ODBCProfile::Unknown => keep_volatile_calls_local(support),
+            _ => support,
         }
     }
 
@@ -370,14 +385,14 @@ impl DataConnectorFactory for ODBCFactory {
             }
 
             let sql_check;
-            let (dialect, engine): (
+            let (dialect, function_support): (
                 Result<Option<Arc<dyn Dialect + Send + Sync>>>,
-                Option<String>,
+                FunctionSupport,
             ) = if let Some(sql_dialect) = params.parameters.get("sql_dialect").expose().ok() {
-                let engine = sql_dialect.to_string();
+                let function_support = function_support_for_engine(Some(sql_dialect));
                 sql_check = ODBCProfile::from(sql_dialect).sql_check();
                 let sql_dialect = SQLDialectParam::new(sql_dialect);
-                (sql_dialect.try_into(), Some(engine))
+                (sql_dialect.try_into(), function_support)
             } else {
                 let driver = params
                     .parameters
@@ -392,9 +407,9 @@ impl DataConnectorFactory for ODBCFactory {
                     .context(NoDriverSpecifiedSnafu)?;
 
                 let profile = ODBCProfile::from(driver);
-                let engine = profile.engine().map(str::to_string);
+                let function_support = profile.function_support();
                 sql_check = profile.sql_check();
-                (Ok(profile.into()), engine)
+                (Ok(profile.into()), function_support)
             };
             let dialect = dialect?;
 
@@ -404,8 +419,8 @@ impl DataConnectorFactory for ODBCFactory {
                     .with_sql_check(sql_check),
             );
 
-            let odbc_factory = ODBCTableFactory::new(pool, dialect)
-                .with_function_support(function_support_for_engine(engine.as_deref()));
+            let odbc_factory =
+                ODBCTableFactory::new(pool, dialect).with_function_support(function_support);
 
             Ok(Arc::new(ODBC { odbc_factory }) as Arc<dyn DataConnector>)
         })
@@ -526,6 +541,52 @@ mod test {
         assert_eq!(actual, r#"CAST("a" AS VARCHAR)"#);
 
         Ok(())
+    }
+
+    /// A driver no profile recognizes gets the generic dialect while its engine
+    /// is not known, so a volatile call stays in Spice: `MySQL` behind such a
+    /// driver showed two values of one `uuid()` in a row. A recognized profile
+    /// keeps the pushdown, and so does everything else on the unknown one.
+    #[test]
+    fn a_volatile_call_stays_local_on_an_unrecognized_odbc_driver() {
+        use datafusion::logical_expr::LogicalPlanBuilder;
+        use datafusion::prelude::{lit, random, uuid};
+        use datafusion_table_providers::util::supported_functions::contains_unsupported_functions;
+
+        let stays_local = |profile: &ODBCProfile, expr: datafusion::prelude::Expr| {
+            let plan = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]])
+                .expect("values")
+                .project(vec![expr])
+                .expect("project")
+                .build()
+                .expect("build plan");
+            contains_unsupported_functions(&plan, &profile.function_support())
+                .expect("the support check must not error")
+        };
+        let unknown = ODBCProfile::from("driver={warehouse}");
+        assert_eq!(unknown, ODBCProfile::Unknown);
+        for call in [random(), uuid(), random().lt(lit(0.1_f64))] {
+            assert!(
+                stays_local(&unknown, call.clone()),
+                "{call} must stay local on a driver no profile recognizes"
+            );
+            for profile in [
+                ODBCProfile::MySql,
+                ODBCProfile::PostgreSql,
+                ODBCProfile::Sqlite,
+                ODBCProfile::Databricks,
+                ODBCProfile::Athena,
+            ] {
+                assert!(
+                    !stays_local(&profile, call.clone()),
+                    "{call} keeps its pushdown on the {profile:?} profile"
+                );
+            }
+        }
+        assert!(
+            !stays_local(&unknown, lit(1_i64) + lit(2_i64)),
+            "an expression that can be repeated keeps its pushdown"
+        );
     }
 
     /// Regression test for #14482 on the ODBC route: the MySQL, PostgreSQL and
