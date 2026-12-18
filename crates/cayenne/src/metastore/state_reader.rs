@@ -376,7 +376,7 @@ impl DatasetStateReader {
             sketched_files: Vec::new(),
         }))
     }
-
+    /// The table's data files whose rows are in no published NDV sketch.
     /// The live data files whose rows are in no published NDV sketch. A file
     /// of a snapshot not yet live (a compaction's output before its commit)
     /// is left out: its rows are another live file's.

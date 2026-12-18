@@ -1147,7 +1147,7 @@ async fn the_background_pass_leaves_files_no_record_it_wrote_counts() {
         .flush_pending_maintenance()
         .await
         .expect("persist the second write's statistics");
-    provider.drop_carried_statistics();
+    provider.drop_carried_ndv();
     let unsketched = catalog
         .unsketched_files(&table_id)
         .await

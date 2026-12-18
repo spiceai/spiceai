@@ -1985,51 +1985,6 @@ struct CachedTableStatistics {
     /// [`CayenneTableProvider::prepare_table_stats_locked`] until the record is
     /// committed ([`CayenneTableProvider::store_cached_table_statistics`]).
     prepared_ndv: Option<PreparedNdv>,
-    /// The column statistics (bounds and null counts) of every write since the
-    /// published ones, merged with them: what the next record publishes once
-    /// they have moved far enough ([`STATISTICS_PUBLISH_CHANGE_PERCENT`]) or
-    /// waited long enough ([`STATISTICS_PUBLISH_MAX_AGE`]). `None` when the
-    /// published ones are current. Kept and dropped as `carried_ndv` is.
-    carried_stats: Option<CarriedStats>,
-    /// What the record being prepared does with the column statistics, kept
-    /// as `prepared_ndv` is.
-    prepared_stats: Option<PreparedStats>,
-}
-
-/// How far, in percent of the published value, the row count or a column's
-/// null count moves before a record publishes the merged column statistics
-/// instead of the published ones.
-const STATISTICS_PUBLISH_CHANGE_PERCENT: u64 = 10;
-
-/// How long merged column statistics wait unpublished at most, from the first
-/// write they carry: a record prepared this much later publishes them, and so
-/// does the writer's background wake.
-const STATISTICS_PUBLISH_MAX_AGE: Duration = Duration::from_mins(10);
-
-/// Column statistics merged since a record published `base`, not yet
-/// published.
-#[derive(Debug, Clone, PartialEq)]
-struct CarriedStats {
-    /// The published statistics bytes these extend. A record that holds other
-    /// bytes has replaced them, so these no longer describe it.
-    base: Vec<u8>,
-    /// `base` merged with every write's statistics since.
-    merged: Vec<u8>,
-    /// The row count the record that published `base` stated.
-    base_rows: i64,
-    /// When the first of those writes was carried.
-    since: std::time::Instant,
-}
-
-/// The column statistics a prepared record publishes, and the merged ones it
-/// leaves unpublished.
-#[derive(Debug, Clone)]
-struct PreparedStats {
-    /// The record's `statistics_blob`: the published bytes again when nothing
-    /// moved far enough, else the merged bytes.
-    record: Vec<u8>,
-    /// The merged bytes when the record keeps the published ones.
-    carried: Option<CarriedStats>,
 }
 
 /// The NDV sketches a prepared statistics record publishes, and the merged
@@ -9727,24 +9682,16 @@ impl CayenneTableProvider {
                 // may number its columns otherwise: publish from `raw` again.
                 stats_cache.carried_ndv = None;
                 stats_cache.prepared_ndv = None;
-                stats_cache.prepared_stats = None;
                 if drop_table_stats {
-                    stats_cache.carried_stats = None;
                     stats_cache.raw = None;
                     stats_cache.optimizer = None;
                     stats_cache.optimizer_inexact = None;
                     stats_cache.count_exact = false;
                 } else {
-                    // The carried column statistics are re-derived as `raw`
-                    // is, and extend it still.
-                    let df_stats = stats_cache.raw.as_ref().and_then(|raw| {
-                        let blob = stats_cache
-                            .carried_stats
-                            .as_ref()
-                            .filter(|carried| carried.base == raw.statistics_blob)
-                            .map_or(raw.statistics_blob.as_slice(), |c| c.merged.as_slice());
-                        Self::table_statistics_to_df_with(&plan.evolved_schema, raw, blob)
-                    });
+                    let df_stats = stats_cache
+                        .raw
+                        .as_ref()
+                        .and_then(|raw| Self::table_statistics_to_df(&plan.evolved_schema, raw));
                     stats_cache.optimizer_inexact = df_stats
                         .as_ref()
                         .map(|s| Self::statistics_to_inexact(s.clone()));
@@ -10938,7 +10885,7 @@ impl CayenneTableProvider {
                 self.post_write_maintenance
                     .start_statistics_epoch_after_overwrite();
                 self.clear_cached_table_statistics_unlocked();
-                self.drop_carried_statistics();
+                self.drop_carried_ndv();
             }
             self.publish_overwrite_snapshot_fenced(
                 new_snapshot_id,
@@ -17245,8 +17192,6 @@ impl CayenneTableProvider {
                 count_exact: table_statistics_count_exact,
                 carried_ndv: None,
                 prepared_ndv: None,
-                carried_stats: None,
-                prepared_stats: None,
             })),
             table_statistics_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
             opened_at: chrono::Utc::now(),
@@ -20607,18 +20552,7 @@ impl CayenneTableProvider {
         schema: &arrow_schema::Schema,
         stats: &TableStatistics,
     ) -> Option<Statistics> {
-        Self::table_statistics_to_df_with(schema, stats, &stats.statistics_blob)
-    }
-
-    /// [`Self::table_statistics_to_df`] with the column statistics of
-    /// `statistics_blob` instead of the record's own: the ones carried since
-    /// the record's ([`CarriedStats`]).
-    fn table_statistics_to_df_with(
-        schema: &arrow_schema::Schema,
-        stats: &TableStatistics,
-        statistics_blob: &[u8],
-    ) -> Option<Statistics> {
-        let file_stats = crate::stats::deserialize_file_statistics(statistics_blob, schema)
+        let file_stats = crate::stats::deserialize_file_statistics(&stats.statistics_blob, schema)
             .map_err(|e| {
                 tracing::warn!("Failed to deserialize serialized table statistics: {e}");
                 e
@@ -20855,15 +20789,13 @@ impl CayenneTableProvider {
         }))
     }
 
-    /// Drop the NDV sketches and column statistics carried since the last
-    /// publish, for a change that replaces the rows they describe: the
-    /// published ones it leaves can still match the bytes they extend.
-    fn drop_carried_statistics(&self) {
+    /// Drop the NDV sketches carried since the last publish, for a change
+    /// that replaces the rows they describe: the published sketches it leaves
+    /// can still match the bytes they extend.
+    fn drop_carried_ndv(&self) {
         let mut cache = self.table_statistics.write();
         cache.carried_ndv = None;
         cache.prepared_ndv = None;
-        cache.carried_stats = None;
-        cache.prepared_stats = None;
     }
 
     /// Clear the cached statistics record and the views derived from it. The
@@ -45498,8 +45430,6 @@ impl CayenneTableProvider {
             // never saw replaced.
             cache.carried_ndv = None;
             cache.prepared_ndv = None;
-            cache.carried_stats = None;
-            cache.prepared_stats = None;
             // A count this instance distrusts (`row_count_taint_pending`)
             // stays distrusted while the record still claims it exact: the
             // claim is the one distrusted. A record no longer exact is the
@@ -46220,36 +46150,16 @@ impl CayenneTableProvider {
                 }
             }
         };
-        // The bounds carried since the published ones, when the record still
-        // holds those, take the flushed rows' instead of the record's own.
-        let carried = self
-            .table_statistics
-            .read()
-            .carried_stats
-            .clone()
-            .filter(|carried| carried.base == existing.statistics_blob);
-        let base = carried
-            .as_ref()
-            .map_or(existing.statistics_blob.as_slice(), |c| c.merged.as_slice());
-        let widened = flushed
-            .widened_bounds_blob(base)
-            .unwrap_or_else(|| base.to_vec());
-        let bounds_unchanged = widened == base;
-        let (ndv_sketches, sketched_files) =
-            self.with_flushed_ndv(flushed, existing.ndv_sketches.clone());
+        let (statistics_blob, ndv_sketches, sketched_files) = self.with_flushed_statistics(
+            flushed,
+            existing.statistics_blob.clone(),
+            existing.ndv_sketches.clone(),
+        );
         // A flush whose rows the record already holds still names its files.
-        if bounds_unchanged && ndv_sketches == existing.ndv_sketches && sketched_files.is_empty() {
-            return false;
-        }
-        let statistics_blob =
-            self.settle_stats_blob(Some(&existing), carried, widened, existing.num_rows, false);
         if statistics_blob == existing.statistics_blob
             && ndv_sketches == existing.ndv_sketches
             && sketched_files.is_empty()
         {
-            // Only the carried bounds widened: nothing to write, and this
-            // instance's estimates take them from the carried statistics.
-            self.carry_prepared_stats();
             return false;
         }
         let record = TableStatistics {
@@ -46270,24 +46180,30 @@ impl CayenneTableProvider {
                 %error,
                 "Failed to record the statistics of rows moved into a data file; the table's distinct-value estimates do not include them"
             );
-            self.table_statistics.write().prepared_stats = None;
             return false;
         }
         self.table_stats_recorded(record);
         true
     }
 
-    /// `ndv_sketches` with the distinct-value sketches of the rows inline
-    /// flushes wrote merged in, with the keys of the files they wrote, which
-    /// the record names as sketched. Sketches that cannot be read stay as they
-    /// are, and no file is named: replacing them with the flushed rows' alone
-    /// would understate the table's distinct counts, and the files stay
-    /// unsketched until a later open sketches them.
-    fn with_flushed_ndv(
+    /// `statistics_blob` and `ndv_sketches` with what inline flushes add for
+    /// the rows they wrote: each column's bounds widened to the rows
+    /// ([`ColumnStatsAccumulator::widened_bounds_blob`]; a blob that cannot be
+    /// widened stays as it is), and the rows' distinct-value sketches merged
+    /// in, with the keys of the files they wrote, which the record names as
+    /// sketched. Sketches that cannot be read stay as they are, and no file is
+    /// named: replacing them with the flushed rows' alone would understate the
+    /// table's distinct counts, and the files stay unsketched until a later
+    /// open sketches them.
+    fn with_flushed_statistics(
         &self,
         flushed: &ColumnStatsAccumulator,
+        statistics_blob: Vec<u8>,
         ndv_sketches: Option<Vec<u8>>,
-    ) -> (Option<Vec<u8>>, Vec<String>) {
+    ) -> (Vec<u8>, Option<Vec<u8>>, Vec<String>) {
+        let statistics_blob = flushed
+            .widened_bounds_blob(&statistics_blob)
+            .unwrap_or(statistics_blob);
         let mut sketches = flushed.to_ndv_sketches();
         if let Some(recorded) = ndv_sketches.as_deref()
             && let Err(error) = sketches.merge_serialized(recorded)
@@ -46297,9 +46213,10 @@ impl CayenneTableProvider {
                 %error,
                 "Could not read the recorded distinct-value sketches; the rows an inline flush wrote are not added to them"
             );
-            return (ndv_sketches, Vec::new());
+            return (statistics_blob, ndv_sketches, Vec::new());
         }
         (
+            statistics_blob,
             sketches.serialize().or(ndv_sketches),
             flushed.sketched_files(),
         )
@@ -46330,7 +46247,7 @@ impl CayenneTableProvider {
             || accumulator.row_count(),
             |rows| i64::try_from(rows).unwrap_or(i64::MAX),
         );
-        self.prepare_table_stats_locked(accumulator, RowCountUpdate::Set(new_rows), true, None)
+        self.prepare_table_stats_locked(accumulator, RowCountUpdate::Set(new_rows), true)
             .await
     }
 
@@ -46345,7 +46262,7 @@ impl CayenneTableProvider {
         self.post_write_maintenance
             .start_statistics_epoch_after_overwrite();
         self.clear_cached_table_statistics_unlocked();
-        self.drop_carried_statistics();
+        self.drop_carried_ndv();
     }
 
     /// Serve the statistics record an overwrite committed with its flip, once
@@ -46642,7 +46559,6 @@ impl CayenneTableProvider {
             self.table_metadata.table_name
         );
         self.arm_row_count_taint_retry();
-        self.table_statistics.write().prepared_stats = None;
         false
     }
 
@@ -46738,9 +46654,6 @@ impl CayenneTableProvider {
 
         // The durable bit now matches what is served, so nothing is owed.
         self.row_count_taint_pending.store(false, Ordering::Release);
-        // The record keeps the column statistics as they were: no prepared
-        // record's carry applies to it.
-        self.table_statistics.write().prepared_stats = None;
         // `num_rows` feeds the derived `Statistics`, so both cached views are
         // rebuilt rather than only flipping `count_exact`.
         self.store_cached_table_statistics(stats);
@@ -46843,32 +46756,7 @@ impl CayenneTableProvider {
     /// views, the exactness bit `cached_table_statistics_for_optimizer` gates on,
     /// and the raw blob the next persist reads instead of the catalog.
     fn store_cached_table_statistics(&self, stats: TableStatistics) {
-        // The column statistics this record left carried, if it is the record
-        // prepared last. Any other record keeps the carried ones only if it
-        // still holds the column statistics they extend.
-        let carried_stats = {
-            let mut cache = self.table_statistics.write();
-            match cache
-                .prepared_stats
-                .take()
-                .filter(|prepared| prepared.record == stats.statistics_blob)
-            {
-                Some(prepared) => prepared.carried,
-                None => cache
-                    .carried_stats
-                    .take()
-                    .filter(|carried| carried.base == stats.statistics_blob),
-            }
-        };
-        // This instance's estimates take the carried column statistics: they
-        // hold every write the published ones hold, and the writes since.
-        let df_stats = Self::table_statistics_to_df_with(
-            &self.table_schema(),
-            &stats,
-            carried_stats
-                .as_ref()
-                .map_or(stats.statistics_blob.as_slice(), |c| c.merged.as_slice()),
-        );
+        let df_stats = Self::table_statistics_to_df(&self.table_schema(), &stats);
         let df_stats_inexact = df_stats
             .as_ref()
             .map(|s| Self::statistics_to_inexact(s.clone()));
@@ -46876,7 +46764,6 @@ impl CayenneTableProvider {
         cache.optimizer = df_stats;
         cache.optimizer_inexact = df_stats_inexact;
         cache.count_exact = stats.num_rows_exact;
-        cache.carried_stats = carried_stats;
         // The sketches this record left unpublished, if it is the record
         // prepared last. Any other record keeps the carried ones only if it
         // still holds the sketches they extend.
@@ -46892,29 +46779,6 @@ impl CayenneTableProvider {
                 .filter(|carried| stats.ndv_sketches.as_deref() == Some(carried.base.as_slice())),
         };
         cache.raw = Some(stats);
-    }
-
-    /// Carry the column statistics prepared last without a record: the record
-    /// would hold what the published one holds. Serves them to this instance's
-    /// estimates when the cached record is the one they extend.
-    fn carry_prepared_stats(&self) {
-        let schema = self.table_schema();
-        let mut cache = self.table_statistics.write();
-        let Some(carried) = cache.prepared_stats.take().and_then(|p| p.carried) else {
-            return;
-        };
-        if let Some(raw) = cache
-            .raw
-            .as_ref()
-            .filter(|raw| raw.statistics_blob == carried.base)
-        {
-            let df_stats = Self::table_statistics_to_df_with(&schema, raw, &carried.merged);
-            cache.optimizer_inexact = df_stats
-                .as_ref()
-                .map(|s| Self::statistics_to_inexact(s.clone()));
-            cache.optimizer = df_stats;
-        }
-        cache.carried_stats = Some(carried);
     }
 
     /// Persist merged/replaced stats.
@@ -46947,9 +46811,8 @@ impl CayenneTableProvider {
     }
 
     /// [`Self::persist_table_stats_locked`], with what inline flushes add for
-    /// the rows they wrote (`flushed`) in the same record: their bounds
-    /// ([`Self::prepare_table_stats_locked`]) and distinct-value sketches
-    /// ([`Self::with_flushed_ndv`]).
+    /// the rows they wrote (`flushed`) in the same record; see
+    /// [`Self::with_flushed_statistics`].
     async fn persist_table_stats_locked_with_flushed(
         &self,
         accumulator: &ColumnStatsAccumulator,
@@ -46957,19 +46820,22 @@ impl CayenneTableProvider {
         replace_aggregate: bool,
         flushed: Option<&ColumnStatsAccumulator>,
     ) -> bool {
-        // Flushed rows of another schema's columns add nothing: the record
-        // prepared is at the live schema.
-        let flushed = flushed.filter(|flushed| flushed.schema() == accumulator.schema());
         let Some(mut stats) = self
-            .prepare_table_stats_locked(accumulator, num_rows_update, replace_aggregate, flushed)
+            .prepare_table_stats_locked(accumulator, num_rows_update, replace_aggregate)
             .await
         else {
             return false;
         };
-        if let Some(flushed) = flushed {
+        // Flushed rows of another schema's columns add nothing: the record
+        // just prepared is at the live schema.
+        if let Some(flushed) = flushed.filter(|flushed| flushed.schema() == accumulator.schema()) {
             let flushed_files;
-            (stats.ndv_sketches, flushed_files) =
-                self.with_flushed_ndv(flushed, stats.ndv_sketches.take());
+            (stats.statistics_blob, stats.ndv_sketches, flushed_files) = self
+                .with_flushed_statistics(
+                    flushed,
+                    std::mem::take(&mut stats.statistics_blob),
+                    stats.ndv_sketches.take(),
+                );
             stats.sketched_files.extend(flushed_files);
         }
         #[cfg(test)]
@@ -46997,17 +46863,11 @@ impl CayenneTableProvider {
     /// [`Self::abandon_table_stats_update`]) or the accumulator has no rows. Hold
     /// `table_statistics_persistence_lock` until the record is committed and
     /// [`Self::table_stats_recorded`] has run, or until the commit fails.
-    ///
-    /// `flushed` widens the record's bounds to rows inline flushes wrote with
-    /// this write ([`ColumnStatsAccumulator::widened_bounds_blob`]) before the
-    /// record decides which column statistics it publishes
-    /// ([`Self::prepare_stats_blob`]).
     async fn prepare_table_stats_locked(
         &self,
         accumulator: &ColumnStatsAccumulator,
         num_rows_update: RowCountUpdate,
         replace_aggregate: bool,
-        flushed: Option<&ColumnStatsAccumulator>,
     ) -> Option<TableStatistics> {
         let abandon = |reason: &str| {
             self.abandon_table_stats_update(reason);
@@ -47035,11 +46895,10 @@ impl CayenneTableProvider {
         // The sketches merged since the published ones apply to whichever
         // record still holds those ([`Self::prepare_ndv`]); an aggregate this
         // replaces takes none.
-        let (carried_ndv, carried_stats) = if replace_aggregate {
-            (None, None)
+        let carried_ndv = if replace_aggregate {
+            None
         } else {
-            let cache = self.table_statistics.read();
-            (cache.carried_ndv.clone(), cache.carried_stats.clone())
+            self.table_statistics.read().carried_ndv.clone()
         };
         let existing_stats = if replace_aggregate {
             None
@@ -47075,42 +46934,24 @@ impl CayenneTableProvider {
         // and undoes the demotion the failed taint was supposed to make.
         let prev_num_rows_exact = existing_stats.as_ref().is_none_or(|e| e.num_rows_exact)
             && !self.row_count_taint_pending.load(Ordering::Acquire);
-        // The column statistics this write merges onto: the ones carried since
-        // the published ones, when the record still holds those, else the
-        // record's own.
-        let carried_stats = carried_stats.filter(|carried| {
-            existing_stats
-                .as_ref()
-                .is_some_and(|existing| existing.statistics_blob == carried.base)
-        });
-        let merge_base = carried_stats.as_ref().map_or_else(
-            || existing_stats.as_ref().map(|e| e.statistics_blob.as_slice()),
-            |carried| Some(carried.merged.as_slice()),
-        );
-        let mut must_publish = replace_aggregate;
-        let statistics_blob = match merge_base {
+        let statistics_blob = match &existing_stats {
             // Rows the record already counts: adding their column counts
             // again would count their nulls twice.
-            Some(base) if matches!(num_rows_update, RowCountUpdate::AlreadyCounted) => accumulator
-                .widened_bounds_blob(base)
-                .unwrap_or_else(|| base.to_vec()),
-            Some(base) => accumulator
-                .merged_file_statistics_blob(base)
+            Some(existing) if matches!(num_rows_update, RowCountUpdate::AlreadyCounted) => {
+                accumulator
+                    .widened_bounds_blob(&existing.statistics_blob)
+                    .unwrap_or_else(|| existing.statistics_blob.clone())
+            }
+            Some(existing) => accumulator
+                .merged_file_statistics_blob(&existing.statistics_blob)
                 .unwrap_or_else(|| {
                     tracing::warn!(
                         "Failed to merge table stats for {}; replacing with current write",
                         self.table_metadata.table_name
                     );
-                    must_publish = true;
                     new_blob.clone()
                 }),
             None => new_blob,
-        };
-        let statistics_blob = match flushed {
-            Some(flushed) => flushed
-                .widened_bounds_blob(&statistics_blob)
-                .unwrap_or(statistics_blob),
-            None => statistics_blob,
         };
         let published_ndv = existing_stats
             .as_ref()
@@ -47144,13 +46985,6 @@ impl CayenneTableProvider {
         let (num_rows, num_rows_exact) =
             Self::apply_row_count_update(num_rows_update, prev_num_rows, prev_num_rows_exact);
 
-        let statistics_blob = self.settle_stats_blob(
-            existing_stats.as_ref(),
-            carried_stats,
-            statistics_blob,
-            num_rows,
-            must_publish,
-        );
         Some(TableStatistics {
             table_id: self.table_metadata.table_id.clone(),
             statistics_blob,
@@ -47159,157 +46993,6 @@ impl CayenneTableProvider {
             num_rows_exact,
             sketched_files,
         })
-    }
-
-    /// The column statistics a record publishes, given the merged ones
-    /// (`merged`, describing `num_rows` rows) and the record they extend
-    /// (`published`, whose blob `carried` extends when present), with what it
-    /// leaves carried kept for [`Self::store_cached_table_statistics`]. See
-    /// [`Self::prepare_stats_blob`].
-    fn settle_stats_blob(
-        &self,
-        published: Option<&TableStatistics>,
-        carried: Option<CarriedStats>,
-        merged: Vec<u8>,
-        num_rows: i64,
-        must_publish: bool,
-    ) -> Vec<u8> {
-        let prepared = Self::prepare_stats_blob(
-            &self.table_schema(),
-            published.map(|p| (p.statistics_blob.as_slice(), p.num_rows)),
-            carried,
-            merged,
-            num_rows,
-            self.data_in_object_native_location() && !must_publish,
-            std::time::Instant::now(),
-        );
-        let record = prepared.record.clone();
-        self.table_statistics.write().prepared_stats = Some(prepared);
-        record
-    }
-
-    /// The column statistics (bounds and null counts) a statistics record
-    /// publishes, given the merged ones (`merged`, describing `num_rows` rows),
-    /// the published ones with the row count the record that published them
-    /// stated (`published`), and those carried since (`carried`, which must
-    /// extend `published`).
-    ///
-    /// A record republishes the published bytes, which costs no upload, until
-    /// the merged ones have moved far enough from them
-    /// ([`Self::stats_blob_moved`]) or the oldest carried write is
-    /// [`STATISTICS_PUBLISH_MAX_AGE`] old as of `now`; the merged ones are
-    /// carried in memory meanwhile, and serve this instance's estimates. So a
-    /// steady write stream, whose every record states its row count, uploads
-    /// new column statistics only as they change, not with every record.
-    ///
-    /// Unlike sketches, null counts are sums: a carried write merged again
-    /// would count its nulls twice. Carried statistics are only ever merged
-    /// onto, and published or dropped; never merged into the published ones.
-    ///
-    /// The bounds and null counts are estimates: scans downgrade them to
-    /// inexact, and folds that answer from statistics read the files'.
-    /// A stop that never publishes the carried ones loses them for good;
-    /// later records' bounds and null counts then miss those writes until a
-    /// rewrite replaces the aggregate. Where carrying is not allowed
-    /// (`may_carry` false: outside an object-native location, where a record
-    /// uploads no blob, or a record that replaces the aggregate), every record
-    /// publishes the merged ones.
-    fn prepare_stats_blob(
-        schema: &arrow_schema::Schema,
-        published: Option<(&[u8], i64)>,
-        carried: Option<CarriedStats>,
-        merged: Vec<u8>,
-        num_rows: i64,
-        may_carry: bool,
-        now: std::time::Instant,
-    ) -> PreparedStats {
-        let publish = |merged: Vec<u8>| PreparedStats {
-            record: merged,
-            carried: None,
-        };
-        let Some((published, published_rows)) = published else {
-            return publish(merged);
-        };
-        if merged == published {
-            return publish(merged);
-        }
-        let carried = carried.filter(|carried| carried.base == published);
-        let (since, base_rows) = carried
-            .as_ref()
-            .map_or((now, published_rows), |c| (c.since, c.base_rows));
-        let aged = now.saturating_duration_since(since) >= STATISTICS_PUBLISH_MAX_AGE;
-        if !may_carry
-            || aged
-            || Self::stats_blob_moved(schema, published, base_rows, &merged, num_rows)
-        {
-            return publish(merged);
-        }
-        PreparedStats {
-            record: published.to_vec(),
-            carried: Some(CarriedStats {
-                base: published.to_vec(),
-                merged,
-                base_rows,
-                since,
-            }),
-        }
-    }
-
-    /// Whether `merged` column statistics, describing `num_rows` rows, have
-    /// moved far enough from the `published` ones, published with `base_rows`
-    /// rows, to publish them: the row count, or a column's null count, moved
-    /// by [`STATISTICS_PUBLISH_CHANGE_PERCENT`] of its published value or more
-    /// (any change from zero), or a column gained a bound or a null count the
-    /// published ones lack. Either blob unreadable counts as moved.
-    fn stats_blob_moved(
-        schema: &arrow_schema::Schema,
-        published: &[u8],
-        base_rows: i64,
-        merged: &[u8],
-        num_rows: i64,
-    ) -> bool {
-        let moved = |from: u64, to: u64| {
-            let (from, to) = (u128::from(from), u128::from(to));
-            from.abs_diff(to) * 100
-                >= (from * u128::from(STATISTICS_PUBLISH_CHANGE_PERCENT)).max(1)
-        };
-        if moved(base_rows.max(0).unsigned_abs(), num_rows.max(0).unsigned_abs()) {
-            return true;
-        }
-        let decode = |blob: &[u8]| {
-            crate::stats::deserialize_file_statistics(blob, schema)
-                .ok()
-                .map(|file_stats| crate::stats::file_statistics_to_df(&file_stats, schema, 0))
-        };
-        let (Some(published), Some(merged)) = (decode(published), decode(merged)) else {
-            return true;
-        };
-        if published.column_statistics.len() != merged.column_statistics.len() {
-            return true;
-        }
-        published
-            .column_statistics
-            .iter()
-            .zip(&merged.column_statistics)
-            .any(|(published, merged)| {
-                let gained = |p: &datafusion_common::stats::Precision<ScalarValue>,
-                              m: &datafusion_common::stats::Precision<ScalarValue>| {
-                    p.get_value().is_none() && m.get_value().is_some()
-                };
-                gained(&published.min_value, &merged.min_value)
-                    || gained(&published.max_value, &merged.max_value)
-                    || match (
-                        published.null_count.get_value(),
-                        merged.null_count.get_value(),
-                    ) {
-                        (Some(&p), Some(&m)) => moved(
-                            u64::try_from(p).unwrap_or(u64::MAX),
-                            u64::try_from(m).unwrap_or(u64::MAX),
-                        ),
-                        (None, Some(_)) => true,
-                        _ => false,
-                    }
-            })
     }
 
     /// The NDV sketches a statistics record carries, given this write's
@@ -47394,9 +47077,9 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Publish the NDV sketches and column statistics this table carries, with
-    /// the rest of the statistics record as it stands, so a restart does not
-    /// lose them. Does nothing when none are carried, or while the record's count is known to
+    /// Publish the NDV sketches this table carries, with the rest of the
+    /// statistics record as it stands, so a restart does not lose them. Does
+    /// nothing when none are carried, or while the record's count is known to
     /// over-claim exactness (its retry writes the record, and the next write's
     /// record takes the sketches). Best-effort: the sketches stay carried if
     /// the record cannot be written.
@@ -47425,14 +47108,14 @@ impl CayenneTableProvider {
         {
             return;
         }
-        let aged = {
-            let cache = self.table_statistics.read();
-            cache.carried_ndv.as_ref().is_some_and(|carried| {
+        let aged = self
+            .table_statistics
+            .read()
+            .carried_ndv
+            .as_ref()
+            .is_some_and(|carried| {
                 now.saturating_duration_since(carried.since) >= crate::hll::NDV_PUBLISH_MAX_AGE
-            }) || cache.carried_stats.as_ref().is_some_and(|carried| {
-                now.saturating_duration_since(carried.since) >= STATISTICS_PUBLISH_MAX_AGE
-            })
-        };
+            });
         if aged {
             self.publish_carried_ndv_unless_busy().await;
         }
@@ -47485,13 +47168,9 @@ impl CayenneTableProvider {
 
     /// [`Self::publish_carried_ndv`], under `table_statistics_persistence_lock`.
     async fn publish_carried_ndv_locked(&self) {
-        let (carried, carried_stats) = {
-            let cache = self.table_statistics.read();
-            (cache.carried_ndv.clone(), cache.carried_stats.clone())
-        };
-        if carried.is_none() && carried_stats.is_none() {
+        let Some(carried) = self.table_statistics.read().carried_ndv.clone() else {
             return;
-        }
+        };
         if self.row_count_taint_pending.load(Ordering::Acquire) {
             return;
         }
@@ -47507,27 +47186,13 @@ impl CayenneTableProvider {
                 }
             }
         };
-        let Some(mut stats) = record else {
+        let Some(mut stats) =
+            record.filter(|stats| stats.ndv_sketches.as_deref() == Some(carried.base.as_slice()))
+        else {
             return;
         };
-        let carried = carried
-            .filter(|carried| stats.ndv_sketches.as_deref() == Some(carried.base.as_slice()));
-        let carried_stats = carried_stats.filter(|carried| carried.base == stats.statistics_blob);
-        if carried.is_none() && carried_stats.is_none() {
-            return;
-        }
-        if let Some(carried) = carried {
-            stats.ndv_sketches = carried.sketches.serialize();
-            stats.sketched_files = carried.files;
-        } else {
-            stats.sketched_files = Vec::new();
-        }
-        if let Some(carried_stats) = carried_stats {
-            stats.statistics_blob = carried_stats.merged;
-        }
-        // The record publishes what is carried: no prepared record's carry
-        // applies to it.
-        self.table_statistics.write().prepared_stats = None;
+        stats.ndv_sketches = carried.sketches.serialize();
+        stats.sketched_files = carried.files;
         if let Err(e) = self.catalog.upsert_table_statistics(&stats).await {
             tracing::debug!(
                 "Could not publish the NDV sketches carried for {}: {e}",
@@ -52965,7 +52630,6 @@ impl CayenneTableProvider {
                     &stats,
                     self.checkpoint_row_count_update(flushed_mem_rows, owed_supersedes.taken),
                     false,
-                    None,
                 )
                 .await;
             #[cfg(test)]
@@ -53039,10 +52703,8 @@ impl CayenneTableProvider {
                 }
                 Err(error) => {
                     // Nothing was recorded, or the table reloads: the
-                    // supersedes stay owed to the next checkpoint's count,
-                    // and the rows' column statistics to its record.
+                    // supersedes stay owed to the next checkpoint's count.
                     drop(owed_supersedes);
-                    self.table_statistics.write().prepared_stats = None;
                     // A commit to a catalog outside the object-native location
                     // fails whole. One in it landed exactly when the snapshot's
                     // manifest names its files; a checkpoint that wrote none
@@ -112398,7 +112060,6 @@ mod tests {
     mod partitioned_compaction_trigger;
     mod partitioned_encode_budget;
     mod repeated_keys;
-    mod stats_publish;
     mod replica_read_deadline;
     mod retired_segment_release;
     mod scan_deletes_across_compaction;
