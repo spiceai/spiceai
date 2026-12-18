@@ -269,6 +269,28 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     format!("nts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
                     format!("nts > TIMESTAMP '{naive_bound}'"),
                 ),
+                // A bound with an offset, which `PostgreSQL` drops when the text is cast to a
+                // `timestamp`. Beside a zone-less column, `DataFusion` reads the bound as its
+                // time in UTC.
+                (
+                    "ev_fed",
+                    format!("ts < TIMESTAMPTZ '{naive_bound}+09:00'"),
+                    format!("ts < TIMESTAMPTZ '{naive_bound}+09:00'"),
+                ),
+                (
+                    "ev_fed",
+                    format!("nts < TIMESTAMPTZ '{naive_bound}+09:00'"),
+                    format!("nts < TIMESTAMPTZ '{naive_bound}+09:00' AT TIME ZONE 'UTC'"),
+                ),
+                (
+                    "ev_fed",
+                    format!(
+                        "ts BETWEEN '{naive_day}+09:00' AND TIMESTAMPTZ '{naive_bound}-05:00'"
+                    ),
+                    format!(
+                        "ts BETWEEN TIMESTAMPTZ '{naive_day}+09:00' AND TIMESTAMPTZ '{naive_bound}-05:00'"
+                    ),
+                ),
                 // A bound that names its zone instead of an offset.
                 (
                     "ev_fed",
