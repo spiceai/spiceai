@@ -159,7 +159,18 @@ verifyFetch() {
         if [ -n "${GITHUB_TOKEN:-}" ]; then
             auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
         fi
-        curl --fail -sSL --retry 3 --retry-delay 1 "${auth[@]}" "$url" -o "$out"
+        local status
+        status=$(curl --fail -sSL --retry 3 --retry-delay 1 "${auth[@]}" -w '%{http_code}' "$url" -o "$out") || return
+        # Some curl releases, such as 8.14.1, exit 0 after a failure that --retry does not
+        # retry, such as a 404 or a refused connection, so the status of the last response
+        # decides: 000 when there was none.
+        case "$status" in
+            *2[0-9][0-9]) ;;
+            *)
+                rm -f "$out"
+                return 22
+                ;;
+        esac
     else
         if [ -n "${GITHUB_TOKEN:-}" ]; then
             auth=(--header="Authorization: Bearer $GITHUB_TOKEN")
