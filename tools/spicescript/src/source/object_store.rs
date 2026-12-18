@@ -275,7 +275,7 @@ impl ObjectStore {
         Ok(serde_json::from_str::<Option<Vec<String>>>(&out)?.unwrap_or_default())
     }
 
-    /// Relative keys and their ETags. JSON preserves whitespace in keys, and
+    /// Relative keys and their `ETag`s. JSON preserves whitespace in keys, and
     /// the AWS CLI combines all pages of the listing.
     async fn objects(&self, bucket: &str, prefix: &str) -> Result<BTreeMap<String, String>> {
         #[derive(serde::Deserialize)]
@@ -478,7 +478,7 @@ impl ObjectStore {
 /// - `copy <from-prefix> <to-prefix>` copies every object under one prefix to
 ///   the same relative key under the other;
 /// - `replicate <from-prefix> <to-prefix> [exclude=<substring>]…` mirrors
-///   keys and ETags between two prefixes in the shared bucket;
+///   keys and `ETag`s between two prefixes in the shared bucket;
 /// - `delete-prefix <prefix>` deletes every object under a prefix.
 #[derive(Debug, PartialEq, Eq)]
 enum ObjectCommand {
@@ -1398,8 +1398,10 @@ mod object_command_tests {
                 exclusions: vec!["/data/".into(), "/log/".into()],
             }
         );
-        assert!(ObjectCommand::parse("replicate writer writer/nested").is_err());
-        assert!(ObjectCommand::parse("replicate writer copy exclude=").is_err());
+        ObjectCommand::parse("replicate writer writer/nested")
+            .expect_err("a destination inside the source is refused");
+        ObjectCommand::parse("replicate writer copy exclude=")
+            .expect_err("an empty exclusion is refused");
         let error = ObjectCommand::parse("SELECT 1").expect_err("not a command");
         assert!(error.to_string().contains("not `SELECT 1`"), "{error}");
     }
