@@ -115,6 +115,16 @@ steps:
     sent:
       - { place: [federated], evaluation: federated, fragment: '', sent: true }
       - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+  # The server never sees the zone's name, so its own rules for the zone cannot
+  # decide the days above.
+  - explain: >-
+      SELECT CAST(date_trunc('day', ts AT TIME ZONE 'America/Vancouver') AS DATE) AS d, count(*) AS n
+      FROM ev
+      WHERE ts >= TIMESTAMPTZ '2026-11-30 00:00:00+00:00' AND ts < TIMESTAMPTZ '2026-12-02 00:00:00+00:00'
+      GROUP BY 1
+    contains: ['timezone(make_interval(', 'width_bucket(']
+    omits: ['America/Vancouver']
+    only: federated
 
   # A bound with an offset names an instant, whatever zone the session is in.
   - query: >-
@@ -130,10 +140,23 @@ steps:
       - { place: [federated], evaluation: federated, fragment: '', sent: true }
       - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
 
+  # DataFusion types TIMESTAMPTZ '...' as a time without a zone, so AT TIME ZONE
+  # reads it as a local time of that zone: 2026-11-01 00:00 in Seoul, which is
+  # 2026-10-31 15:00 UTC. Below it are the 4 rows of 1883, the row of 1969, the
+  # 72 of March and 15 of October 31. PostgreSQL reads the statement another way
+  # (2026-11-01 09:00 in the zone of its session), so the rows are given here.
+  - query: >-
+      SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM ev
+      WHERE ts < TIMESTAMPTZ '2026-11-01T00:00:00Z' AT TIME ZONE 'Asia/Seoul'
+    expect:
+      rows:
+        - ["92", "1", "92"]
+
   # The rollup is in the SQL the source runs: the offsets go as an interval
-  # looked up by the instant.
+  # looked up by the instant, and the zone's name stays out of it.
   - explain: >-
       SELECT CAST(date_trunc('day', ts AT TIME ZONE 'America/New_York') AS DATE) AS d, count(*) AS n
       FROM ev GROUP BY 1
     contains: ['timezone(make_interval(', 'width_bucket(']
+    omits: ['America/New_York']
     only: federated
