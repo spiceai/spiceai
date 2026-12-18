@@ -53,7 +53,7 @@ limitations under the License.
 //!   same way before anything else stops, so another instance takes over
 //!   without waiting for the leases to lapse.
 
-use super::{Domain, LeaseSettings, invalid, subject};
+use super::{Domain, LeaseSettings, invalid, shutdown_release_message, subject};
 use crate::catalog::{CatalogError, CatalogResult};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, UpdateVersion, path::Path};
 use object_store_occ::lease::{Acquired, Holder, Lease, Role};
@@ -62,6 +62,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub(super) enum Handoff<'a> {
+    Transfer(Option<&'a str>),
+    Shutdown,
+}
+
+impl<'a> Handoff<'a> {
+    pub(super) fn recipient(self) -> Option<&'a str> {
+        match self {
+            Self::Transfer(to) => to,
+            Self::Shutdown => None,
+        }
+    }
+}
 
 /// Which datasets share a change source's consumer, so one writer holds them
 /// together: each dataset name, to its consumer's identity. Derived from the
@@ -490,7 +505,14 @@ impl Units {
     pub(super) async fn release_all(&self) {
         self.closing.store(true, Ordering::Release);
         let units = self.live_units();
-        futures::future::join_all(units.iter().map(|unit| unit.hand_over(None))).await;
+        let released: usize =
+            futures::future::join_all(units.iter().map(|unit| unit.hand_over(Handoff::Shutdown)))
+                .await
+                .into_iter()
+                .sum();
+        if released > 0 {
+            tracing::info!("{}", shutdown_release_message(released));
+        }
         futures::future::join_all(units.iter().map(|unit| unit.withdraw_own_requests())).await;
         let requested = self.requested.lock().take();
         if let Some(request) = requested
@@ -1193,7 +1215,7 @@ impl UnitLease {
         if !self.declined() {
             return;
         }
-        domain.hand_over(None).await;
+        domain.hand_over(Handoff::Transfer(None)).await;
         self.release_member_lease(prefix.as_ref()).await;
     }
 
@@ -1211,7 +1233,8 @@ impl UnitLease {
             self.member_leases.lock().remove(&key);
         } else {
             // A dataset's own unit has no other member.
-            self.hand_over_held(&mut held, None).await;
+            self.hand_over_held(&mut held, Handoff::Transfer(None))
+                .await;
         }
         self.members.lock().retain(|member| {
             member
@@ -1784,15 +1807,16 @@ impl UnitLease {
         if requester == self.identity() || holder != self.identity() {
             return;
         }
-        self.hand_over(Some(&requester)).await;
+        self.hand_over(Handoff::Transfer(Some(&requester))).await;
     }
 
     /// Stop every member's data writes, commit what each accepted, follow the
-    /// committed state as a replica, and release the lease: to `to`, which
-    /// takes it over at once, or to whichever instance renews first.
-    pub(super) async fn hand_over(&self, to: Option<&str>) {
+    /// committed state as a replica, and release the lease to the recipient
+    /// or to whichever instance renews first. Returns the number of datasets
+    /// whose writing was released.
+    pub(super) async fn hand_over(&self, handoff: Handoff<'_>) -> usize {
         let mut held = self.held.lock().await;
-        self.hand_over_held(&mut held, to).await;
+        self.hand_over_held(&mut held, handoff).await
     }
 
     /// The instance that holds the lease as last read, unless that is this one.
@@ -1941,42 +1965,51 @@ impl UnitLease {
     /// this process writes, whatever generation the lease state is at: a
     /// renewal that wrote members' own leases may have lost the unit lease.
     async fn decline_held(&self, held: &mut Held) {
-        self.hand_over_held(held, None).await;
+        self.hand_over_held(held, Handoff::Transfer(None)).await;
         for member in self.members() {
-            member.hand_over(None).await;
+            member.hand_over(Handoff::Transfer(None)).await;
         }
         self.release_member_leases(None).await;
     }
 
     /// [`Self::hand_over`], with the lease state already locked.
-    async fn hand_over_held(&self, held: &mut Held, to: Option<&str>) {
+    async fn hand_over_held(&self, held: &mut Held, handoff: Handoff<'_>) -> usize {
         if held.generation == 0 {
-            return;
+            return 0;
         }
+        let to = handoff.recipient();
         self.close_writes();
+        let mut datasets = 0;
         for member in self.members() {
-            member.hand_over(to).await;
+            if member.hand_over(handoff).await && !member.dataset_name().is_empty() {
+                datasets += 1;
+            }
         }
         held.generation = 0;
         held.valid_until_boot_ns = None;
         *self.deadline.lock() = None;
         *self.last_handoff.lock() = Some(Instant::now());
         self.release_member_leases(to).await;
-        match self
+        let released = match self
             .lease
             .release_to(self.store.as_ref(), &self.path, to)
             .await
         {
-            Ok(_) => *self.holder.lock() = to.map(str::to_string),
+            Ok(released) => {
+                *self.holder.lock() = to.map(str::to_string);
+                released
+            }
             Err(error) => {
                 tracing::debug!("Failed to hand back writer lease {}: {error}", self.path);
+                false
             }
-        }
+        };
         if to.is_some()
             && let Err(error) = self.store.delete(&self.request).await
         {
             tracing::debug!("Failed to remove handoff request {}: {error}", self.request);
         }
+        if released { datasets } else { 0 }
     }
 }
 
@@ -2095,7 +2128,7 @@ mod tests {
 
     mod instances {
         use super::super::super::{Access, Domain, LeaseSettings, NativeCatalogConfig, WriteUnits};
-        use super::super::{HandoffRequest, Units, request_path};
+        use super::super::{Handoff, HandoffRequest, Units, request_path};
         use super::{Captured, capture_logs};
         use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
         use std::sync::Arc;
@@ -3084,13 +3117,13 @@ mod tests {
                 .unit
                 .as_ref()
                 .expect("a leased log has a unit")
-                .hand_over(None)
+                .hand_over(Handoff::Transfer(None))
                 .await;
             holder
                 .unit
                 .as_ref()
                 .expect("a leased log has a unit")
-                .hand_over(None)
+                .hand_over(Handoff::Transfer(None))
                 .await;
             keep(&standby).await;
             assert_eq!(

@@ -565,6 +565,13 @@ pub(crate) fn handed_over_message(dataset: &str, holder: Option<&str>) -> String
     )
 }
 
+pub(crate) fn shutdown_release_message(datasets: usize) -> String {
+    let resource = if datasets == 1 { "dataset" } else { "datasets" };
+    format!(
+        "Released writing of {datasets} Cayenne {resource} for shutdown. Another instance sharing the state location can take over at its next lease renewal."
+    )
+}
+
 /// *Took over writing* (#16245).
 pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     format!(
@@ -682,6 +689,14 @@ mod commit_outcome_message_tests {
         assert_eq!(
             handed_over_message("orders", Some("pod-b")),
             "Dataset 'orders' (cayenne) is now written by instance 'pod-b'. This instance keeps serving queries, and takes over again if that instance stops."
+        );
+        assert_eq!(
+            super::shutdown_release_message(1),
+            "Released writing of 1 Cayenne dataset for shutdown. Another instance sharing the state location can take over at its next lease renewal."
+        );
+        assert_eq!(
+            super::shutdown_release_message(2),
+            "Released writing of 2 Cayenne datasets for shutdown. Another instance sharing the state location can take over at its next lease renewal."
         );
         assert_eq!(
             took_over_message("orders", "s3://bucket/state"),
