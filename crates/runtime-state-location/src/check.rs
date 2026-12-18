@@ -51,6 +51,8 @@ pub const FORMAT_VERSION: u32 = 1;
 /// [`FORMAT_VERSION`].
 pub const FORMAT_FILE: &str = "format.json";
 
+const MAX_FORMAT_WRITE_ATTEMPTS: usize = 3;
+
 pub const RUNTIME_STATE_DOCS: &str =
     "https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
 
@@ -110,6 +112,12 @@ pub enum CheckError {
         source: serde_json::Error,
     },
 
+    #[snafu(display("{source}. See: {RUNTIME_STATE_DOCS}"))]
+    InvalidLocation {
+        #[snafu(source(from(crate::Error, Box::new)))]
+        source: Box<crate::Error>,
+    },
+
     /// The check could not finish, for example because the store refused a
     /// request or could not be reached. Running it again can pass.
     #[snafu(display("{cause}"))]
@@ -145,21 +153,29 @@ pub async fn check_location(
     prefix: &Path,
     location: &str,
 ) -> Result<StateLocationRole, CheckError> {
-    let address =
-        canonical_location(location).map_err(|err| CheckError::unfinished(err.to_string()))?;
+    let address = canonical_location(location).context(InvalidLocationSnafu)?;
     let format_path = prefix.clone().join(FORMAT_FILE);
     let mut probed = false;
-    loop {
+    for _ in 0..MAX_FORMAT_WRITE_ATTEMPTS {
         let existing = if let Some((bytes, version)) = read_format_file(store, &format_path).await?
         {
             let record = decode_format(&bytes, &format_path, location)?;
             validate_version(record.format_version, location)?;
-            if let Some(recorded) = &record.location
-                && *recorded != address
-            {
-                return Ok(StateLocationRole::ReadReplica {
-                    recorded_address: recorded.as_str().into(),
-                });
+            if let Some(recorded) = &record.location {
+                if !canonical_location(recorded).is_ok_and(|canonical| canonical == *recorded) {
+                    return Err(CheckError::InvalidFormatFile {
+                        location: location.to_string(),
+                        path: format_path,
+                        source: serde::de::Error::custom(
+                            "expected 'location' to be a canonical state location address",
+                        ),
+                    });
+                }
+                if *recorded != address {
+                    return Ok(StateLocationRole::ReadReplica {
+                        recorded_address: recorded.as_str().into(),
+                    });
+                }
             }
             Some((record, bytes, version))
         } else {
@@ -218,6 +234,9 @@ pub async fn check_location(
             }
         }
     }
+    Err(CheckError::unfinished(format!(
+        "could not write '{format_path}': the conditional write kept conflicting"
+    )))
 }
 
 async fn check_conditional_writes(
@@ -640,6 +659,7 @@ mod tests {
         format_modes: parking_lot::Mutex<Vec<PutMode>>,
         format_write_barrier: Option<tokio::sync::Barrier>,
         replace_before_format_write: Option<&'static str>,
+        conflict_on_format_update: bool,
     }
 
     impl Display for TestStore {
@@ -690,6 +710,13 @@ mod tests {
                     modes.push(opts.mode.clone());
                     modes.len()
                 };
+                if self.conflict_on_format_update && matches!(opts.mode, PutMode::Update(_)) {
+                    tokio::task::yield_now().await;
+                    return Err(ObjectStoreError::Precondition {
+                        path: location.to_string(),
+                        source: "injected update conflict".into(),
+                    });
+                }
                 if attempt == 1
                     && let Some(body) = self.replace_before_format_write
                 {
@@ -843,6 +870,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persistent_format_update_conflicts_return_a_retryable_error() {
+        let store = TestStore {
+            conflict_on_format_update: true,
+            ..TestStore::default()
+        };
+        let body = r#"{"format-version":1}"#;
+        put_format(&store.inner, body).await;
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            check_location(&store, &prefix(), LOCATION),
+        )
+        .await
+        .expect("check must return after bounded format write conflicts")
+        .expect_err("persistent conflicts must fail this check attempt");
+
+        assert!(err.is_retryable());
+        assert_eq!(
+            err.to_string(),
+            "could not write 'spice/_spice/format.json': the conditional write kept conflicting"
+        );
+        assert_eq!(store.format_modes.lock().len(), 3);
+        assert_eq!(format_bytes(&store.inner).await, body);
+    }
+
+    #[tokio::test]
     async fn format_update_conflict_rereads_and_preserves_the_winners_content() {
         let store = TestStore {
             replace_before_format_write: Some(r#"{"format-version":1,"extra":"concurrent write"}"#),
@@ -948,6 +1001,44 @@ mod tests {
         assert!(err.to_string().contains("Access Denied"), "{err}");
     }
 
+    #[tokio::test]
+    async fn configured_aliases_match_recorded_canonical_addresses() {
+        for (body, configured) in [
+            (
+                r#"{"format-version":1,"location":"gs://bucket/spice"}"#,
+                "gcs://bucket/spice/",
+            ),
+            (
+                r#"{"format-version":1,"location":"abfs://container@account.dfs.core.windows.net/spice"}"#,
+                "abfss://container@account.dfs.core.windows.net/spice/",
+            ),
+        ] {
+            let store = TestStore::default();
+            put_format(&store.inner, body).await;
+
+            assert_eq!(
+                check_location(&store, &prefix(), configured)
+                    .await
+                    .expect("the alias names the recorded location"),
+                StateLocationRole::Writer,
+                "{configured}"
+            );
+            assert_eq!(format_bytes(&store.inner).await, body);
+            assert!(store.format_modes.lock().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_configured_address_is_a_permanent_error() {
+        let store = TestStore::default();
+        let err = check_location(&store, &prefix(), "not a URL")
+            .await
+            .expect_err("the configured location has no address");
+        assert!(matches!(err, CheckError::InvalidLocation { .. }), "{err}");
+        assert!(!err.is_retryable(), "{err}");
+        assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn older_releases_read_a_format_record_with_an_address() {
         #[derive(Deserialize)]
@@ -991,6 +1082,27 @@ mod tests {
             assert!(matches!(err, CheckError::InvalidFormatFile { .. }));
             assert!(!err.is_retryable());
             assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_noncanonical_recorded_address_without_writing() {
+        for body in [
+            r#"{"format-version":1,"location":"s3://original/spi\nce"}"#,
+            r#"{"format-version":1,"location":"s3://ORIGINAL/spice"}"#,
+            r#"{"format-version":1,"location":"not a URL"}"#,
+        ] {
+            let store = TestStore::default();
+            put_format(&store.inner, body).await;
+
+            let err = check_location(&store, &prefix(), LOCATION)
+                .await
+                .expect_err("a noncanonical recorded address is invalid");
+            assert!(matches!(err, CheckError::InvalidFormatFile { .. }), "{err}");
+            assert!(!err.is_retryable());
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+            assert_eq!(format_bytes(&store.inner).await, body);
         }
     }
 
