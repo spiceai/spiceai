@@ -444,6 +444,25 @@ pub enum ColdTombstoneKeep<'a> {
     },
 }
 
+/// The data files a delete takes out of a snapshot whole, because it deletes
+/// every row they hold. Each path is a row of the snapshot's manifest, as
+/// [`MetadataCatalog::get_snapshot_files`] returns it.
+#[derive(Debug, Clone, Default)]
+pub struct RemovedDataFiles {
+    /// The snapshot the files leave, which must still be the table's current one.
+    pub snapshot_id: String,
+    /// The manifest paths of the files.
+    pub paths: Vec<String>,
+}
+
+impl RemovedDataFiles {
+    /// Whether no file is removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 /// Snapshot sequence metadata to commit atomically with a related catalog mutation.
 #[derive(Debug, Clone)]
 pub struct SnapshotSequenceCommit {
@@ -795,6 +814,8 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
+    /// Full-text run for the Vortex files written by this checkpoint.
+    pub full_text_run: Option<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
     /// land, when it names files in that snapshot's manifest: the commit fails
     /// with [`CatalogError::SnapshotReplaced`], changing nothing, once another
@@ -861,6 +882,8 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
+    /// Full-text run covering the newly published data files.
+    pub full_text_run: Option<&'a IndexRunRecord>,
 }
 
 /// Fails with [`CatalogError::SnapshotFilesChanged`] when `manifest`, the
@@ -1542,6 +1565,24 @@ pub struct FollowedCommits {
     pub oldest_unserved_ms: Option<u64>,
 }
 
+/// Files and full-text run for a replacement snapshot.
+#[derive(Clone, Copy)]
+pub struct OverwriteManifest<'a> {
+    /// Physical files in the new snapshot.
+    pub files: &'a [SnapshotFile],
+    /// The uploaded full-text run, when the table indexes text.
+    pub full_text_run: Option<&'a IndexRunRecord>,
+}
+
+impl<'a> From<&'a [SnapshotFile]> for OverwriteManifest<'a> {
+    fn from(files: &'a [SnapshotFile]) -> Self {
+        Self {
+            files,
+            full_text_run: None,
+        }
+    }
+}
+
 /// Trait for metadata catalog operations.
 ///
 /// This trait provides the core operations needed to manage a Cayenne catalog,
@@ -1757,6 +1798,15 @@ pub trait MetadataCatalog: Send + Sync {
     /// from its data file replaces the earlier ones for that file. They are
     /// removed in the same transaction, so no reader sees a file's deletions
     /// missing or counted from two rows.
+    ///
+    /// `removed_files` names data files the delete takes out of the current
+    /// snapshot whole, in the same commit; their earlier vectors must be among
+    /// `replaced_delete_file_ids`. The commit fails, changing nothing, with
+    /// [`CatalogError::SnapshotReplaced`] once the snapshot is no longer current
+    /// and with [`CatalogError::InvalidOperationCausedBy`] when it does not name
+    /// one of the files. Only a catalog that keeps the retirement record
+    /// ([`Self::keeps_retirement_record`]) removes files; any other refuses a
+    /// non-empty `removed_files`.
     async fn commit_delete_files_with_inlined_rewrite(
         &self,
         delete_files: Vec<DeleteFile>,
@@ -1764,6 +1814,7 @@ pub trait MetadataCatalog: Send + Sync {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: RemovedDataFiles,
     ) -> CatalogResult<()>;
 
     /// Atomically persist all metadata effects of one mem-tier seal or checkpoint.
@@ -2146,7 +2197,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
@@ -2375,6 +2426,36 @@ pub trait MetadataCatalog: Send + Sync {
     ) -> CatalogResult<()> {
         self.verify_existing_stored_data_files(table_name, verify_digests)
             .await
+    }
+
+    /// Publish a protected snapshot, its files and its uploaded full-text run.
+    ///
+    /// Catalog wrappers must forward this method through their write fence.
+    async fn publish_protected_with_full_text_run(
+        &self,
+        _snapshot_id: &str,
+        _sequence: i64,
+        _files: &[SnapshotFile],
+        _run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Full-text run publication requires the object-native catalog".to_owned(),
+        })
+    }
+
+    /// Name the appended files and their uploaded run in the same mutation.
+    ///
+    /// Catalog wrappers must forward this method through their write fence.
+    async fn append_with_full_text_run(
+        &self,
+        _snapshot_id: &str,
+        _files: &[SnapshotFile],
+        _run: &IndexRunRecord,
+        _requires_current: bool,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Full-text run publication requires the object-native catalog".to_owned(),
+        })
     }
 
     /// List every cold-tier file for a table (the cold scan's file source).

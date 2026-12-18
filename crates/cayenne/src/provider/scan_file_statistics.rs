@@ -17,8 +17,13 @@ limitations under the License.
 //! Coalescing and publication fencing for per-file scan statistics.
 //!
 //! A scan that collects statistics takes each file's from the provider's
-//! in-memory cache, else from its persisted `cayenne_snapshot_file_statistics`
-//! row, else from the Vortex footer — and a footer read then rewrites the row.
+//! in-memory cache, else from what is stored for the file — the statistics its
+//! writer recorded with it in the table's manifest, or, for a table whose files
+//! carry none, its persisted `cayenne_snapshot_file_statistics` row — else from
+//! the Vortex footer. A footer read rewrites the persisted row of a table that
+//! keeps one, except in a scan of files a rewrite replaced. A scan of a whole
+//! snapshot first takes the statistics of every file the table's previous
+//! cached listing still lists unchanged from that listing.
 //! Scans of one table that miss together — a self-join or a CTE read twice in
 //! one plan, or two concurrent queries — would each read every footer and
 //! upsert every row. [`ScanFileStatisticsFlights`] runs one collection per file
@@ -29,7 +34,8 @@ limitations under the License.
 //! change to that state clears the cache, and a collection that a clear overtook
 //! must not publish into the emptied cache. The registry therefore carries a
 //! generation that each clear advances, and publication checks it under the same
-//! lock the clear takes, so the two cannot interleave.
+//! lock the clear takes, so the two cannot interleave. A cached listing lends
+//! its statistics only while the generation it was built in is current.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
