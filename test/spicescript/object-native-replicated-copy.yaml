@@ -179,7 +179,7 @@ steps:
     only: writer
   - source-exec: &metadata_only { lake: 'replicate writer copy exclude=/data/' }
     only: writer
-  - source-query: &writer_data_only { lake: 'keys-only-in writer copy contains=/data/' }
+  - source-query: &writer_data_only { lake: 'keys-only-in writer copy contains=.vortex' }
     expect: { count: '>=3' }
     only: writer
   - background:
@@ -249,6 +249,7 @@ steps:
     only: writer
   - source-exec: { lake: 'replicate writer copy exclude=/head exclude=/wal/ exclude=/checkpoints/ exclude=/pages/' }
     only: writer
+  # Check that every data file arrived. The writer can publish statistics blobs in the background.
   - source-query: *writer_data_only
     expect: *no_keys
     only: writer

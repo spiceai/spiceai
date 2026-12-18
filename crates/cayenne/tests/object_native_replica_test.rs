@@ -537,6 +537,64 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
     }
 }
 
+#[tokio::test]
+async fn a_writer_opens_a_provider_during_a_commit() {
+    use object_store_sim::fault::Fault;
+    use std::time::Duration;
+
+    let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let (writer, data_url) = Instance::open(&store, Access::Writer).await;
+    let table = writer
+        .builder(&store, &data_url)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig::default(),
+        })
+        .await
+        .expect("create writer table");
+    writer.register(table);
+    writer.insert(1, 1).await.expect("commit first row");
+
+    let writer = Arc::new(writer);
+    requests.arm(Op::Cas, |path| path.filename() == Some("head"), Fault::Hold);
+    let commit = tokio::spawn({
+        let writer = Arc::clone(&writer);
+        async move { writer.insert(2, 2).await }
+    });
+    let held = tokio::time::timeout(Duration::from_secs(10), requests.wait_held(None))
+        .await
+        .expect("second insert reaches its commit");
+    let opened = tokio::time::timeout(
+        Duration::from_secs(2),
+        writer.builder(&store, &data_url).open(TABLE),
+    )
+    .await;
+    requests.deliver(held).await.expect("deliver held commit");
+    requests.answer(held).expect("answer held commit");
+    commit
+        .await
+        .expect("insert task")
+        .expect("commit second row");
+
+    let provider = opened
+        .expect("writer opens while commit is held")
+        .expect("open writer table");
+    assert_eq!(provider.schema(), schema());
+    let from = requests.log().len();
+    assert_eq!(writer.count_and_sum().await, (2, 30));
+    assert_eq!(
+        head_polls(&requests, from),
+        0,
+        "the writer uses local state"
+    );
+}
+
 /// Concurrent queries on a replica share one read of the dataset head, and a
 /// query only shares a read sent after it started. One query's read is held in
 /// flight while A commits and sixteen more queries start: those sixteen cannot
@@ -2337,6 +2395,34 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
     let provider = provider
         .downcast_ref::<CayenneTableProvider>()
         .expect("Cayenne provider");
+    // The only follower is held at the pending file's presence check. Count
+    // only requests to this dataset's head while SQL reads the served rows.
+    let from = requests.log().len();
+    for _ in 0..3 {
+        assert_eq!(
+            copy_test_rows(&first).await.expect("query on served copy"),
+            [(1, 10), (2, 20)]
+        );
+    }
+    let query_gets = requests.log()[from..]
+        .iter()
+        .filter(|request| {
+            matches!(request.op, Op::Get | Op::GetConditional) && request.path == head
+        })
+        .count();
+    requests.fail_while(Op::GetConditional, {
+        let head = head.clone();
+        move |path| path == &head
+    });
+    let rows_with_head_failure = copy_test_rows(&first)
+        .await
+        .map_err(|error| error.to_string());
+    requests.clear_rules();
+    assert_eq!(
+        (query_gets, rows_with_head_failure),
+        (0, Ok(vec![(1, 10), (2, 20)]))
+    );
+
     let waiting = provider.replica_lag().expect("waiting lag");
     let waiting = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
