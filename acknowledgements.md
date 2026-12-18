@@ -6,13 +6,13 @@ Spice.ai acknowledges the following open source projects for making this project
 
 ## Rust Crates
 
-- adbc_core 0.25.0, Apache-2.0 
+- adbc_core 0.24.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-adbc
 
-- adbc_driver_manager 0.25.0, Apache-2.0 
+- adbc_driver_manager 0.24.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-adbc
 
-- adbc_ffi 0.25.0, Apache-2.0 
+- adbc_ffi 0.24.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-adbc
 
 - adobe-cmap-parser 0.4.1, MIT 
@@ -39,44 +39,47 @@ Spice.ai acknowledges the following open source projects for making this project
 - apache-avro 0.21.0, Apache-2.0 
   <br/>https://github.com/apache/avro-rs
 
-- arc-swap 1.9.3, Apache-2.0 OR MIT 
+- arc-swap 1.9.1, Apache-2.0 OR MIT 
   <br/>https://github.com/vorner/arc-swap
 
-- arrow 59.3.2, Apache-2.0 
+- arrow 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-array 59.3.2, Apache-2.0 AND MIT 
+- arrow-array 59.3.0, Apache-2.0 AND MIT 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-buffer 59.3.2, Apache-2.0 
+- arrow-buffer 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-cast 59.3.2, Apache-2.0 
+- arrow-cast 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-csv 59.3.2, Apache-2.0 
+- arrow-csv 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-flight 59.3.2, Apache-2.0 
+- arrow-flight 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-ipc 59.3.2, Apache-2.0 
+- arrow-ipc 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-json 59.3.2, Apache-2.0 
+- arrow-json 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
 - arrow-odbc 25.3.0, MIT 
   <br/>https://github.com/pacman82/arrow-odbc
 
-- arrow-row 59.3.2, Apache-2.0 
+- arrow-row 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
-- arrow-schema 59.3.2, Apache-2.0 
+- arrow-schema 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
 
 - assert_cmd 2.2.2, Apache-2.0 OR MIT 
   <br/>https://github.com/assert-rs/assert_cmd.git
+
+- async-channel 1.9.0, Apache-2.0 OR MIT 
+  <br/>https://github.com/smol-rs/async-channel
 
 - async-channel 2.5.0, Apache-2.0 OR MIT 
   <br/>https://github.com/smol-rs/async-channel
@@ -96,22 +99,28 @@ Spice.ai acknowledges the following open source projects for making this project
 - async-stream 0.3.6, MIT 
   <br/>https://github.com/tokio-rs/async-stream
 
-- async-trait 0.1.92, Apache-2.0 OR MIT 
+- async-trait 0.1.89, Apache-2.0 OR MIT 
   <br/>https://github.com/dtolnay/async-trait
 
 - aws-config 1.8.18, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
-- aws-credential-types 1.3.1, Apache-2.0 
+- aws-credential-types 1.3.0, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
-- aws-lc-rs 1.19.0, (Apache-2.0 OR ISC) AND ISC 
+- aws-lc-rs 1.18.1, (Apache-2.0 OR ISC) AND ISC 
   <br/>https://github.com/aws/aws-lc-rs
 
 - aws-runtime 1.7.5, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
 - aws-sdk-bedrockruntime 1.135.0, Apache-2.0 
+  <br/>https://github.com/awslabs/aws-sdk-rust
+
+- aws-sdk-cognitoidentity 1.104.0, Apache-2.0 
+  <br/>https://github.com/awslabs/aws-sdk-rust
+
+- aws-sdk-cognitoidentityprovider 1.123.0, Apache-2.0 
   <br/>https://github.com/awslabs/aws-sdk-rust
 
 - aws-sdk-dynamodb 1.116.0, Apache-2.0 
@@ -124,9 +133,6 @@ Spice.ai acknowledges the following open source projects for making this project
   <br/>https://github.com/awslabs/aws-sdk-rust
 
 - aws-sdk-glue 1.153.0, Apache-2.0 
-  <br/>https://github.com/awslabs/aws-sdk-rust
-
-- aws-sdk-kms 1.111.0, Apache-2.0 
   <br/>https://github.com/awslabs/aws-sdk-rust
 
 - aws-sdk-s3 1.137.0, Apache-2.0 
@@ -144,19 +150,16 @@ Spice.ai acknowledges the following open source projects for making this project
 - aws-sdk-sts 1.107.0, Apache-2.0 
   <br/>https://github.com/awslabs/aws-sdk-rust
 
-- aws-smithy-async 1.3.1, Apache-2.0 
+- aws-smithy-async 1.3.0, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
-- aws-smithy-http-client 1.5.3, Apache-2.0 
+- aws-smithy-runtime 1.16.0, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
-- aws-smithy-runtime 1.16.4, Apache-2.0 
+- aws-smithy-runtime-api 1.19.0, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
-- aws-smithy-runtime-api 1.22.1, Apache-2.0 
-  <br/>https://github.com/smithy-lang/smithy-rs
-
-- aws-smithy-types 1.9.5, Apache-2.0 
+- aws-smithy-types 1.8.1, Apache-2.0 
   <br/>https://github.com/smithy-lang/smithy-rs
 
 - axum 0.8.9, MIT 
@@ -168,16 +171,13 @@ Spice.ai acknowledges the following open source projects for making this project
 - azure_core 0.31.0, MIT 
   <br/>https://github.com/azure/azure-sdk-for-rust
 
-- azure_core 1.1.0, MIT 
-  <br/>https://github.com/azure/azure-sdk-for-rust
-
 - azure_data_cosmos 0.30.0, MIT 
   <br/>https://github.com/azure/azure-sdk-for-rust
 
-- azure_identity 1.0.0, MIT 
+- azure_identity 0.31.0, MIT 
   <br/>https://github.com/azure/azure-sdk-for-rust
 
-- azure_security_keyvault_secrets 1.0.1, MIT 
+- azure_security_keyvault_secrets 0.10.0, MIT 
   <br/>https://github.com/azure/azure-sdk-for-rust
 
 - ballista-core 55.0.0, Apache-2.0 
@@ -201,9 +201,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - base64 0.23.1, Apache-2.0 OR MIT 
   <br/>https://github.com/marshallpierce/rust-base64
 
-- base64ct 1.8.3, Apache-2.0 OR MIT 
-  <br/>https://github.com/RustCrypto/formats
-
 - bb8 0.9.1, MIT 
   <br/>https://github.com/djc/bb8
 
@@ -215,6 +212,9 @@ Spice.ai acknowledges the following open source projects for making this project
 
 - bigdecimal 0.4.10, Apache-2.0 OR MIT 
   <br/>https://github.com/akubera/bigdecimal-rs
+
+- bindgen 0.69.5, BSD-3-Clause 
+  <br/>https://github.com/rust-lang/rust-bindgen
 
 - bindgen 0.70.1, BSD-3-Clause 
   <br/>https://github.com/rust-lang/rust-bindgen
@@ -249,20 +249,14 @@ Spice.ai acknowledges the following open source projects for making this project
 - bytes 1.11.1, MIT 
   <br/>https://github.com/tokio-rs/bytes
 
-- calamine 0.38.0, MIT 
+- calamine 0.28.0, MIT 
   <br/>https://github.com/tafia/calamine
-
-- cayenne-metastore-model 2.5.0-rc.1, Apache-2.0 
-  <br/>
 
 - cbc 0.1.2, Apache-2.0 OR MIT 
   <br/>https://github.com/RustCrypto/block-modes
 
 - cbc 0.2.1, Apache-2.0 OR MIT 
   <br/>https://github.com/RustCrypto/block-modes
-
-- cc 1.2.63, Apache-2.0 OR MIT 
-  <br/>https://github.com/rust-lang/cc-rs
 
 - cff-parser 0.2.0, Apache-2.0 OR MIT 
   <br/>https://github.com/jrmuizel/cff-parser
@@ -276,16 +270,16 @@ Spice.ai acknowledges the following open source projects for making this project
 - chdb-rust 1.3.1, Apache-2.0 
   <br/>https://github.com/chdb-io/chdb-rust
 
-- chrono 0.4.45, Apache-2.0 
+- chrono 0.4.45, Apache-2.0 OR MIT 
   <br/>https://github.com/chronotope/chrono
 
 - chrono-tz 0.8.6, Apache-2.0 OR MIT 
   <br/>https://github.com/chronotope/chrono-tz
 
-- chrono-tz 0.9.0, Apache-2.0 
+- chrono-tz 0.9.0, Apache-2.0 OR MIT 
   <br/>https://github.com/chronotope/chrono-tz
 
-- chrono-tz 0.10.4, Apache-2.0 
+- chrono-tz 0.10.4, Apache-2.0 OR MIT 
   <br/>https://github.com/chronotope/chrono-tz
 
 - clap 4.6.1, Apache-2.0 OR MIT 
@@ -300,9 +294,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - cmac 0.7.2, Apache-2.0 OR MIT 
   <br/>https://github.com/RustCrypto/MACs
 
-- cmake 0.1.58, Apache-2.0 OR MIT 
-  <br/>https://github.com/rust-lang/cmake-rs
-
 - comfy-table 7.1.4, MIT 
   <br/>https://github.com/nukesor/comfy-table
 
@@ -314,9 +305,6 @@ Spice.ai acknowledges the following open source projects for making this project
 
 - crash-handler 0.8.0, Apache-2.0 OR MIT 
   <br/>https://github.com/EmbarkStudios/crash-handling
-
-- crc-fast 1.10.0, Apache-2.0 OR MIT 
-  <br/>https://github.com/awesomized/crc-fast-rust
 
 - criterion 0.5.1, Apache-2.0 OR MIT 
   <br/>https://github.com/bheisler/criterion.rs
@@ -342,79 +330,79 @@ Spice.ai acknowledges the following open source projects for making this project
 - ctrlc 3.5.2, Apache-2.0 OR MIT 
   <br/>https://github.com/Detegr/rust-ctrlc.git
 
-- cudarc 0.19.10, Apache-2.0 OR MIT 
+- cudarc 0.17.8, Apache-2.0 OR MIT 
+  <br/>https://github.com/coreylowman/cudarc
+
+- cudarc 0.19.8, Apache-2.0 OR MIT 
   <br/>https://github.com/chelsea0x3b/cudarc
 
 - dashmap 6.2.1, MIT 
   <br/>https://github.com/xacrimon/dashmap
 
-- datafusion 55.3.0, Apache-2.0 
+- datafusion 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-catalog 55.3.0, Apache-2.0 
+- datafusion-catalog 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-common 55.3.0, Apache-2.0 
+- datafusion-common 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-common-runtime 55.3.0, Apache-2.0 
+- datafusion-common-runtime 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-datasource 55.3.0, Apache-2.0 
+- datafusion-datasource 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-datasource-csv 55.3.0, Apache-2.0 
+- datafusion-execution 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-execution 55.3.0, Apache-2.0 
-  <br/>https://github.com/apache/datafusion
-
-- datafusion-expr 55.3.0, Apache-2.0 
+- datafusion-expr 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
 - datafusion-federation 0.4.2, Apache-2.0 
   <br/>https://github.com/datafusion-contrib/datafusion-federation
 
-- datafusion-functions 55.3.0, Apache-2.0 
+- datafusion-functions 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-functions-aggregate 55.3.0, Apache-2.0 
+- datafusion-functions-aggregate 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-functions-aggregate-common 55.3.0, Apache-2.0 
+- datafusion-functions-aggregate-common 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
 - datafusion-functions-json 0.55.6, Apache-2.0 
   <br/>https://github.com/datafusion-contrib/datafusion-functions-json/
 
-- datafusion-functions-nested 55.3.0, Apache-2.0 
+- datafusion-functions-nested 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-physical-expr 55.3.0, Apache-2.0 
+- datafusion-physical-expr 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-physical-expr-adapter 55.3.0, Apache-2.0 
+- datafusion-physical-expr-adapter 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-physical-expr-common 55.3.0, Apache-2.0 
+- datafusion-physical-expr-common 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-physical-plan 55.3.0, Apache-2.0 
+- datafusion-physical-plan 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-proto 55.3.0, Apache-2.0 
+- datafusion-proto 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-proto-common 55.3.0, Apache-2.0 
+- datafusion-proto-common 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-pruning 55.3.0, Apache-2.0 
+- datafusion-pruning 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-spark 55.3.0, Apache-2.0 
+- datafusion-spark 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
-- datafusion-substrait 55.3.0, Apache-2.0 
+- datafusion-substrait 55.2.0, Apache-2.0 
   <br/>https://github.com/apache/datafusion
 
 - datafusion-table-providers 0.1.0, Apache-2.0 
@@ -437,6 +425,9 @@ Spice.ai acknowledges the following open source projects for making this project
 
 - dotenv 0.15.0, MIT 
   <br/>https://github.com/dotenv-rs/dotenv
+
+- duckdb 1.4.4, MIT 
+  <br/>https://github.com/duckdb/duckdb-rs
 
 - dyn-clone 1.0.20, Apache-2.0 OR MIT 
   <br/>https://github.com/dtolnay/dyn-clone
@@ -504,12 +495,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - graphql-parser 0.4.1, Apache-2.0 OR MIT 
   <br/>
 
-- h2 0.3.27, MIT 
-  <br/>https://github.com/hyperium/h2
-
-- h2 0.4.20, MIT 
-  <br/>https://github.com/hyperium/h2
-
 - half 2.7.1, Apache-2.0 OR MIT 
   <br/>https://github.com/VoidStarKat/half-rs
 
@@ -540,6 +525,9 @@ Spice.ai acknowledges the following open source projects for making this project
 - hex 0.4.3, Apache-2.0 OR MIT 
   <br/>https://github.com/KokaKiwi/rust-hex
 
+- hf-hub 0.4.3, Apache-2.0 
+  <br/>https://github.com/huggingface/hf-hub
+
 - hickory-resolver 0.26.2, Apache-2.0 OR MIT 
   <br/>https://github.com/hickory-dns/hickory-dns
 
@@ -555,7 +543,7 @@ Spice.ai acknowledges the following open source projects for making this project
 - hostname 0.4.2, MIT 
   <br/>https://github.com/djc/hostname
 
-- hpke 0.14.1, Apache-2.0 OR MIT 
+- hpke 0.14.0, Apache-2.0 OR MIT 
   <br/>https://github.com/rozbb/rust-hpke
 
 - http 0.2.12, Apache-2.0 OR MIT 
@@ -588,9 +576,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - hyper-util 0.1.20, MIT 
   <br/>https://github.com/hyperium/hyper-util
 
-- iana-time-zone 0.1.65, Apache-2.0 OR MIT 
-  <br/>https://github.com/strawlab/iana-time-zone
-
 - iceberg 0.11.0, Apache-2.0 
   <br/>https://github.com/apache/iceberg-rust
 
@@ -620,9 +605,6 @@ Spice.ai acknowledges the following open source projects for making this project
 
 - imap 3.0.0-alpha.14, Apache-2.0 OR MIT 
   <br/>https://github.com/jonhoo/rust-imap
-
-- imbl 7.0.2, MPL-2.0+ 
-  <br/>https://github.com/jneem/imbl
 
 - indexmap 1.9.3, Apache-2.0 OR MIT 
   <br/>https://github.com/bluss/indexmap
@@ -660,9 +642,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - jsonpath-rust 0.7.5, MIT 
   <br/>https://github.com/besok/jsonpath-rust
 
-- jsonschema 0.60.2, MIT 
-  <br/>https://github.com/Stranger6667/jsonschema
-
 - jsonwebtoken 10.4.0, MIT 
   <br/>https://github.com/Keats/jsonwebtoken
 
@@ -696,12 +675,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - lopdf 0.43.0, MIT 
   <br/>https://github.com/J-F-Liu/lopdf.git
 
-- lru 0.16.4, MIT 
-  <br/>https://github.com/jeromefroe/lru-rs.git
-
-- lru 0.18.1, MIT 
-  <br/>https://github.com/jeromefroe/lru-rs.git
-
 - mach2 0.6.0, Apache-2.0 OR BSD-2-Clause OR MIT 
   <br/>https://github.com/JohnTitor/mach2
 
@@ -723,19 +696,13 @@ Spice.ai acknowledges the following open source projects for making this project
 - mediatype 0.21.0, MIT 
   <br/>https://github.com/picoHz/mediatype
 
-- memchr 2.8.1, MIT OR Unlicense 
-  <br/>https://github.com/BurntSushi/memchr
-
 - mimalloc 0.1.52, MIT 
   <br/>https://github.com/purpleprotocol/mimalloc_rust
 
-- mime 0.3.17, Apache-2.0 OR MIT 
-  <br/>https://github.com/hyperium/mime
-
-- mistralrs 0.9.4, MIT 
+- mistralrs 0.9.0, MIT 
   <br/>https://github.com/EricLBuehler/mistral.rs
 
-- mistralrs-core 0.9.4, MIT 
+- mistralrs-core 0.9.0, MIT 
   <br/>https://github.com/EricLBuehler/mistral.rs
 
 - model2vec-rs 0.1.3,  LICENSE
@@ -747,10 +714,10 @@ Spice.ai acknowledges the following open source projects for making this project
 - mongodb 3.7.0, Apache-2.0 
   <br/>https://github.com/mongodb/mongo-rust-driver
 
-- mysql_async 0.37.1, Apache-2.0 OR MIT 
+- mysql_async 0.36.2, Apache-2.0 OR MIT 
   <br/>https://github.com/blackbeam/mysql_async
 
-- mysql_common 0.37.1, Apache-2.0 OR MIT 
+- mysql_common 0.35.5, Apache-2.0 OR MIT 
   <br/>https://github.com/blackbeam/rust_mysql_common
 
 - native-tls 0.2.18, Apache-2.0 OR MIT 
@@ -792,13 +759,7 @@ Spice.ai acknowledges the following open source projects for making this project
 - opendal 0.58.2, Apache-2.0 
   <br/>https://github.com/apache/opendal
 
-- opendal-http-transport-reqwest 0.58.2, Apache-2.0 
-  <br/>https://github.com/apache/opendal
-
 - opentelemetry 0.32.0, Apache-2.0 
-  <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry
-
-- opentelemetry 0.33.1, Apache-2.0 
   <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry
 
 - opentelemetry-http 0.32.0, Apache-2.0 
@@ -813,16 +774,10 @@ Spice.ai acknowledges the following open source projects for making this project
 - opentelemetry-proto 0.32.0, Apache-2.0 
   <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto
 
-- opentelemetry-proto 0.33.1, Apache-2.0 
-  <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto
-
 - opentelemetry-zipkin 0.32.0, Apache-2.0 
   <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-zipkin
 
 - opentelemetry_sdk 0.32.1, Apache-2.0 
-  <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk
-
-- opentelemetry_sdk 0.33.1, Apache-2.0 
   <br/>https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk
 
 - oracle 0.6.3, Apache-2.0 OR UPL-1.0 
@@ -834,20 +789,11 @@ Spice.ai acknowledges the following open source projects for making this project
 - parking_lot 0.12.5, Apache-2.0 OR MIT 
   <br/>https://github.com/Amanieu/parking_lot
 
-- parquet 59.3.2, Apache-2.0 
+- parquet 59.3.0, Apache-2.0 
   <br/>https://github.com/apache/arrow-rs
-
-- parse-zoneinfo 0.3.1, MIT 
-  <br/>https://github.com/chronotope/chrono-tz
-
-- parse-zoneinfo 0.4.1, MIT 
-  <br/>https://github.com/chronotope/chrono-tz
 
 - paste 1.0.15, Apache-2.0 OR MIT 
   <br/>https://github.com/dtolnay/paste
-
-- pbjson-types 0.8.0, MIT 
-  <br/>https://github.com/influxdata/pbjson
 
 - pdf-extract 0.12.0, MIT 
   <br/>https://github.com/jrmuizel/pdf-extract
@@ -864,18 +810,6 @@ Spice.ai acknowledges the following open source projects for making this project
 - pgwire-replication 0.3.2, Apache-2.0 OR MIT 
   <br/>https://github.com/vnvo/pgwire-replication
 
-- phf 0.11.3, MIT 
-  <br/>https://github.com/rust-phf/rust-phf
-
-- phf 0.13.1, MIT 
-  <br/>https://github.com/rust-phf/rust-phf
-
-- phf_codegen 0.11.3, MIT 
-  <br/>https://github.com/rust-phf/rust-phf
-
-- phf_codegen 0.13.1, MIT 
-  <br/>https://github.com/rust-phf/rust-phf
-
 - pico-args 0.5.0, MIT 
   <br/>https://github.com/RazrFalcon/pico-args
 
@@ -887,9 +821,6 @@ Spice.ai acknowledges the following open source projects for making this project
 
 - pkcs8 0.10.2, Apache-2.0 OR MIT 
   <br/>https://github.com/RustCrypto/formats/tree/master/pkcs8
-
-- pkcs8 0.11.0, Apache-2.0 OR MIT 
-  <br/>https://github.com/RustCrypto/formats
 
 - postcard 1.1.3, Apache-2.0 OR MIT 
   <br/>https://github.com/jamesmunns/postcard
@@ -921,6 +852,9 @@ Spice.ai acknowledges the following open source projects for making this project
 - prost-types 0.14.3, Apache-2.0 
   <br/>https://github.com/tokio-rs/prost
 
+- quick-xml 0.37.5, MIT 
+  <br/>https://github.com/tafia/quick-xml
+
 - quick-xml 0.38.4, MIT 
   <br/>https://github.com/tafia/quick-xml
 
@@ -939,13 +873,16 @@ Spice.ai acknowledges the following open source projects for making this project
 - quote 1.0.45, Apache-2.0 OR MIT 
   <br/>https://github.com/dtolnay/quote
 
+- r2d2 0.8.10, Apache-2.0 OR MIT 
+  <br/>https://github.com/sfackler/r2d2
+
 - rand 0.8.6, Apache-2.0 OR MIT 
   <br/>https://github.com/rust-random/rand
 
 - rand 0.9.4, Apache-2.0 OR MIT 
   <br/>https://github.com/rust-random/rand
 
-- rand 0.10.4, Apache-2.0 OR MIT 
+- rand 0.10.1, Apache-2.0 OR MIT 
   <br/>https://github.com/rust-random/rand
 
 - rangemap 1.7.1, Apache-2.0 OR MIT 
@@ -984,10 +921,10 @@ Spice.ai acknowledges the following open source projects for making this project
 - reqwest-eventsource 0.6.0, Apache-2.0 OR MIT 
   <br/>https://github.com/jpopesculian/reqwest-eventsource
 
-- rmcp 3.10.0, Apache-2.0 
+- rmcp 3.3.0, Apache-2.0 
   <br/>https://github.com/modelcontextprotocol/rust-sdk/
 
-- roaring 0.11.5, Apache-2.0 OR MIT 
+- roaring 0.11.4, Apache-2.0 OR MIT 
   <br/>https://github.com/RoaringBitmap/roaring-rs
 
 - rstest 0.25.0, Apache-2.0 OR MIT 
@@ -1008,20 +945,11 @@ Spice.ai acknowledges the following open source projects for making this project
 - rustc-hash 2.1.2, Apache-2.0 OR MIT 
   <br/>https://github.com/rust-lang/rustc-hash
 
-- rustix 0.38.44, Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT 
-  <br/>https://github.com/bytecodealliance/rustix
-
-- rustix 1.1.4, Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT 
-  <br/>https://github.com/bytecodealliance/rustix
-
-- rustls 0.23.46, Apache-2.0 OR ISC OR MIT 
+- rustls 0.23.45, Apache-2.0 OR ISC OR MIT 
   <br/>https://github.com/rustls/rustls
 
 - rustls-native-certs 0.8.4, Apache-2.0 OR ISC OR MIT 
   <br/>https://github.com/rustls/rustls-native-certs
-
-- rustls-webpki 0.103.16, ISC 
-  <br/>https://github.com/rustls/webpki
 
 - rustyline 17.0.2, MIT 
   <br/>https://github.com/kkawakam/rustyline
@@ -1047,26 +975,17 @@ Spice.ai acknowledges the following open source projects for making this project
 - semver 1.0.28, Apache-2.0 OR MIT 
   <br/>https://github.com/dtolnay/semver
 
-- serde 1.0.229, Apache-2.0 OR MIT 
+- serde 1.0.228, Apache-2.0 OR MIT 
   <br/>https://github.com/serde-rs/serde
 
 - serde-value 0.7.0, MIT 
   <br/>https://github.com/arcnmx/serde-value
 
-- serde_bytes 0.11.19, Apache-2.0 OR MIT 
-  <br/>https://github.com/serde-rs/bytes
-
-- serde_json 1.0.157, Apache-2.0 OR MIT 
+- serde_json 1.0.150, Apache-2.0 OR MIT 
   <br/>https://github.com/serde-rs/json
 
 - serde_path_to_error 0.1.20, Apache-2.0 OR MIT 
   <br/>https://github.com/dtolnay/path-to-error
-
-- sha1 0.10.6, Apache-2.0 OR MIT 
-  <br/>https://github.com/RustCrypto/hashes
-
-- sha1 0.11.0, Apache-2.0 OR MIT 
-  <br/>https://github.com/RustCrypto/hashes
 
 - sha2 0.10.9, Apache-2.0 OR MIT 
   <br/>https://github.com/RustCrypto/hashes
@@ -1098,20 +1017,8 @@ Spice.ai acknowledges the following open source projects for making this project
 - spark-connect-rs 0.0.1-beta.4, Apache-2.0 
   <br/>https://github.com/sjrusso8/spark-connect-rs
 
-- sqllogictest 0.29.1, Apache-2.0 OR MIT 
-  <br/>https://github.com/risinglightdb/sqllogictest-rs
-
-- sqlparser 0.62.0, Apache-2.0 
-  <br/>https://github.com/apache/datafusion-sqlparser-rs
-
-- sse-stream 0.2.6, Apache-2.0 OR MIT 
-  <br/>https://github.com/4t145/sse-stream/
-
 - ssh2 0.9.5, Apache-2.0 OR MIT 
   <br/>https://github.com/alexcrichton/ssh2-rs
-
-- stateright 0.31.0, MIT 
-  <br/>https://github.com/stateright/stateright
 
 - static_assertions 1.1.0, Apache-2.0 OR MIT 
   <br/>https://github.com/nvzqz/static-assertions-rs
@@ -1122,7 +1029,7 @@ Spice.ai acknowledges the following open source projects for making this project
 - subtle 2.6.1, BSD-3-Clause 
   <br/>https://github.com/dalek-cryptography/subtle
 
-- suppaftp 12.2.1, Apache-2.0 OR MIT 
+- suppaftp 6.3.0, Apache-2.0 OR MIT 
   <br/>https://github.com/veeso/suppaftp
 
 - syn 1.0.109, Apache-2.0 OR MIT 
@@ -1197,10 +1104,10 @@ Spice.ai acknowledges the following open source projects for making this project
 - tokenizers 0.21.4, Apache-2.0 
   <br/>https://github.com/huggingface/tokenizers
 
-- tokenizers 0.23.2, Apache-2.0 
+- tokenizers 0.22.2, Apache-2.0 
   <br/>https://github.com/huggingface/tokenizers
 
-- tokio 1.54.1, MIT 
+- tokio 1.52.3, MIT 
   <br/>https://github.com/tokio-rs/tokio
 
 - tokio-postgres 0.7.18, Apache-2.0 OR MIT 
@@ -1217,12 +1124,6 @@ Spice.ai acknowledges the following open source projects for making this project
 
 - tokio-util 0.7.18, MIT 
   <br/>https://github.com/tokio-rs/tokio
-
-- toml 0.9.12+spec-1.1.0, Apache-2.0 OR MIT 
-  <br/>https://github.com/toml-rs/toml
-
-- toml 1.1.2+spec-1.1.0, Apache-2.0 OR MIT 
-  <br/>https://github.com/toml-rs/toml
 
 - tonic 0.14.6, MIT 
   <br/>https://github.com/hyperium/tonic
@@ -1275,14 +1176,14 @@ Spice.ai acknowledges the following open source projects for making this project
 - ttf-parser 0.25.1, Apache-2.0 OR MIT 
   <br/>https://github.com/harfbuzz/ttf-parser
 
+- ttf-parser 0.25.1, Apache-2.0 OR MIT 
+  <br/>https://github.com/harfbuzz/ttf-parser
+
 - twox-hash 2.1.2, MIT 
   <br/>https://github.com/shepmaster/twox-hash
 
 - type1-encoding-parser 0.1.1, MIT 
   <br/>https://github.com/jrmuizel/type1-encoding-parser
-
-- typetag 0.2.22, Apache-2.0 OR MIT 
-  <br/>https://github.com/dtolnay/typetag
 
 - unicode-normalization 0.1.25, Apache-2.0 OR MIT 
   <br/>https://github.com/unicode-rs/unicode-normalization
@@ -1305,7 +1206,7 @@ Spice.ai acknowledges the following open source projects for making this project
 - utoipa 6.0.0, Apache-2.0 OR MIT 
   <br/>https://github.com/juhaku/utoipa
 
-- utoipa-swagger-ui 10.0.2, Apache-2.0 OR MIT 
+- utoipa-swagger-ui 9.0.2, Apache-2.0 OR MIT 
   <br/>https://github.com/juhaku/utoipa
 
 - uuid 0.8.2, Apache-2.0 OR MIT 
@@ -1315,24 +1216,24 @@ Spice.ai acknowledges the following open source projects for making this project
   <br/>https://github.com/uuid-rs/uuid
 
 - vortex 0.1.0, Apache-2.0 
-  <br/>https://github.com/vortex-data/vortex
+  <br/>https://github.com/spiraldb/vortex
 
 - vortex-btrblocks 0.1.0, Apache-2.0 
-  <br/>https://github.com/vortex-data/vortex
+  <br/>https://github.com/spiraldb/vortex
 
 - vortex-io 0.1.0, Apache-2.0 
-  <br/>https://github.com/vortex-data/vortex
+  <br/>https://github.com/spiraldb/vortex
 
 - vortex-scan 0.1.0, Apache-2.0 
-  <br/>https://github.com/vortex-data/vortex
+  <br/>https://github.com/spiraldb/vortex
 
 - vortex-session 0.1.0, Apache-2.0 
-  <br/>https://github.com/vortex-data/vortex
+  <br/>https://github.com/spiraldb/vortex
 
 - vortex-utils 0.1.0, Apache-2.0 
-  <br/>https://github.com/vortex-data/vortex
+  <br/>https://github.com/spiraldb/vortex
 
-- vstd 0.0.0-2026-11-01-0251, MIT 
+- vstd 0.0.0-2026-09-20-0158, MIT 
   <br/>https://github.com/verus-lang/verus
 
 - walkdir 2.5.0, MIT OR Unlicense 
@@ -1341,19 +1242,16 @@ Spice.ai acknowledges the following open source projects for making this project
 - wasm-bindgen-test 0.3.72, Apache-2.0 OR MIT 
   <br/>https://github.com/wasm-bindgen/wasm-bindgen
 
-- wasmtime 48.0.11, Apache-2.0 WITH LLVM-exception 
+- wasmtime 47.0.3, Apache-2.0 WITH LLVM-exception 
   <br/>https://github.com/bytecodealliance/wasmtime
 
 - wat 1.251.0, Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT 
   <br/>https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wat
 
-- webpki-root-certs 1.0.11, CDLA-Permissive-2.0 
-  <br/>https://github.com/rustls/webpki-roots
-
 - webpki-roots 0.26.11, CDLA-Permissive-2.0 
   <br/>https://github.com/rustls/webpki-roots
 
-- webpki-roots 1.0.11, CDLA-Permissive-2.0 
+- webpki-roots 1.0.7, CDLA-Permissive-2.0 
   <br/>https://github.com/rustls/webpki-roots
 
 - weezl 0.1.12, Apache-2.0 OR MIT 
@@ -1362,20 +1260,11 @@ Spice.ai acknowledges the following open source projects for making this project
 - weezl 0.2.1, Apache-2.0 OR MIT 
   <br/>https://github.com/image-rs/weezl
 
-- windows-link 0.1.3, Apache-2.0 OR MIT 
-  <br/>https://github.com/microsoft/windows-rs
-
-- windows-link 0.2.1, Apache-2.0 OR MIT 
-  <br/>https://github.com/microsoft/windows-rs
-
 - winver 1.0.0, MIT 
   <br/>https://github.com/rhysd/winver
 
 - wiremock 0.6.5, Apache-2.0 OR MIT 
   <br/>https://github.com/LukeMathWalker/wiremock-rs
-
-- x-wing 0.1.1, Apache-2.0 OR MIT 
-  <br/>https://github.com/RustCrypto/KEMs/tree/master/x-wing
 
 - x509-certificate 0.25.0, MPL-2.0 
   <br/>https://github.com/indygreg/cryptography-rs.git
@@ -1392,15 +1281,24 @@ Spice.ai acknowledges the following open source projects for making this project
 - yaml-rust2 0.11.0, Apache-2.0 OR MIT 
   <br/>https://github.com/Ethiraric/yaml-rust2
 
-- zeroize 1.9.1, Apache-2.0 OR MIT 
+- zeroize 1.8.2, Apache-2.0 OR MIT 
   <br/>https://github.com/RustCrypto/utils
 
-- zip 9.1.3, MIT 
+- zip 3.0.0, MIT 
+  <br/>https://github.com/zip-rs/zip2.git
+
+- zip 4.6.1, MIT 
+  <br/>https://github.com/zip-rs/zip2.git
+
+- zip 6.0.0, MIT 
+  <br/>https://github.com/zip-rs/zip2.git
+
+- zip 7.2.0, MIT 
+  <br/>https://github.com/zip-rs/zip2.git
+
+- zip 8.6.0, MIT 
   <br/>https://github.com/zip-rs/zip2
 
-- zstd 0.13.6, BSD-3-Clause 
-  <br/>https://github.com/gyscos/zstd-rs
-
-- zstd 0.14.3, BSD-3-Clause 
+- zstd 0.13.3, MIT 
   <br/>https://github.com/gyscos/zstd-rs
 
