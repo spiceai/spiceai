@@ -3838,8 +3838,12 @@ impl Runtime {
                         status.set_dataset_read_replica(&ds.name, recorded_address, None);
                         return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
                     }
+                    // The dataset load repeats this check and reports the failure.
                     Err(source) => {
-                        tracing::warn!("{}", snapshot_bootstrap_skipped_message(&ds.name, &source));
+                        tracing::debug!(
+                            "Skipping acceleration bootstrap for dataset '{}': {source}",
+                            ds.name
+                        );
                         return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
                     }
                 }
@@ -4143,19 +4147,6 @@ fn replica_dataset_load_error_message(
             format!("Failed to load dataset '{dataset}' (cayenne): {source}")
         }
     }
-}
-
-fn snapshot_bootstrap_skipped_message(
-    dataset: &TableReference,
-    error: &data_accelerator_api::StoredReplicaTableError,
-) -> String {
-    let cause: &dyn std::fmt::Display = match error {
-        data_accelerator_api::StoredReplicaTableError::Storage { source } => source,
-        data_accelerator_api::StoredReplicaTableError::Unsupported => error,
-    };
-    format!(
-        "Failed to check the state location for dataset '{dataset}' (cayenne), so Spice skips preparing its acceleration from a snapshot. The dataset load checks the location again. Check that `runtime.state.location` is correct and accessible. See {RUNTIME_STATE_DOCS}. Cause: {cause}"
-    )
 }
 
 /// Whether a dataset whose accelerator failed to initialize with `err` retries the
