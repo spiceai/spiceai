@@ -1,0 +1,37 @@
+name: Set up the MySQL ADBC driver for spicescript
+description: Install the pinned MySQL ADBC driver that spicescript's `mysql` source offers as `adbc_params`.
+runs:
+  using: composite
+  steps:
+    - name: Configure apt mirrors
+      uses: $/.github/actions/configure-apt
+
+    - name: Install the MySQL ADBC driver
+      shell: bash
+      env:
+        # `dbc` checks the driver's signature. The checksum also refuses another
+        # build published under the same version.
+        DBC_VERSION: 0.3.1
+        MYSQL_DRIVER_VERSION: 0.9.0
+        MYSQL_DRIVER_SHA256: a5830e83a1cfc56e6d71bf7b233bea41774b14675f76c750e0660c1b5ac7e132
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/../../scripts/apt_get_update.sh"
+        sudo apt-get install -y python3-venv
+        venv="$RUNNER_TEMP/spicescript-mysql-adbc"
+        python3 -m venv "$venv"
+        "$venv/bin/pip" install "dbc==$DBC_VERSION"
+        # The driver comes from the registry `dbc` reads, which can fail for a moment.
+        for attempt in 1 2 3; do
+          if VIRTUAL_ENV="$venv" "$venv/bin/dbc" install "mysql=$MYSQL_DRIVER_VERSION"; then
+            break
+          fi
+          if [[ "$attempt" == 3 ]]; then
+            echo "::error::could not install the MySQL ADBC driver $MYSQL_DRIVER_VERSION with dbc $DBC_VERSION"
+            exit 1
+          fi
+          sleep $((attempt * 15))
+        done
+        driver="$venv/etc/adbc/drivers/mysql_linux_amd64_v$MYSQL_DRIVER_VERSION/libadbc_driver_mysql.so"
+        echo "$MYSQL_DRIVER_SHA256  $driver" | sha256sum --check --strict
+        echo "SPICESCRIPT_MYSQL_ADBC_DRIVER=$driver" >> "$GITHUB_ENV"

@@ -1,0 +1,39 @@
+name: adbc-mysql
+duration: 1s
+description: >
+  MySQL through its ADBC driver returns the rows of a join whose two output
+  columns share a name, also when Spice computes the projection above the
+  join. MySQL refuses two columns of one name inside a common table
+  expression, which is how Spice reads a query's schema when the driver
+  cannot give it, so the schema is read from the query itself. The queries
+  have no ORDER BY: a sort sent through an ADBC driver is written with NULLS
+  LAST, which MySQL refuses.
+requires-env: [SPICESCRIPT_MYSQL_ADBC_DRIVER]
+sources:
+  src: { kind: mysql }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-mysql
+  datasets:
+    - { from: 'adbc:t', name: ta, params: '${sources.src.adbc_params}' }
+    - { from: 'adbc:t', name: tb, params: '${sources.src.adbc_params}' }
+steps:
+  - source-exec:
+      src: CREATE TABLE t (id INT NOT NULL PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4), (5);
+  - start: {}
+  # regression guard for spiceai/datafusion-table-providers#146
+  - query: SELECT a.id, b.id FROM ta a JOIN tb b ON a.id + 1 = b.id
+    expect: { rows: [["1", "2"], ["2", "3"], ["3", "4"], ["4", "5"]] }
+  - query: SELECT a.id, b.id FROM ta a JOIN tb b ON a.id + 1 = b.id WHERE a.id < 3
+    expect: { rows: [["1", "2"], ["2", "3"]] }
+  # The join's own limit goes to MySQL with both columns.
+  - query: SELECT count(*) AS n FROM (SELECT a.id, b.id FROM ta a JOIN tb b ON a.id = b.id LIMIT 3) x
+    expect: { rows: [["3"]] }
+  - query: SELECT a.id, CAST(a.id + 0.5 AS BIGINT) AS c FROM ta a JOIN tb b ON a.id = b.id
+    expect: { rows: [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["5", "5"]] }
+  # A volatile call stays in Spice over an ADBC driver, above the join MySQL runs.
+  - query: SELECT a.id, uuid() IS NOT NULL AS has FROM ta a JOIN tb b ON a.id = b.id
+    expect: { rows: [["1", "true"], ["2", "true"], ["3", "true"], ["4", "true"], ["5", "true"]] }
+  - query: SELECT a.id, uuid() IS NOT NULL AS has FROM ta a, tb b WHERE a.id = b.id AND a.id < 3
+    expect: { rows: [["1", "true"], ["2", "true"]] }
