@@ -222,6 +222,8 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `retention-readers-checkpoint` / `retention-readers-remote-gc-checkpoint` | Removals durable only as records after the floor and as the checkpoint root's pending-removals list: one checkpoint moves the floor, writes every removal not yet deleted into the root and drops the records below the floor; a takeover (the writer's with GC in process, or the GC lease takeover) rebuilds the pending set from the root with the later records applied and restarts every timer. Same properties as `retention-readers` | As `retention-readers` with one checkpoint; clock 7, or 6 with remote GC |
 | `retention-deadline` | A replica query's scan deadline against GC's reclamation, as the code does it: the query confirms the head with a GET served when sent and answered within S, and stops before each read once its own clock reaches `confirm_sent + T`; a read is issued and served arbitrarily later, and a read that meets a deleted object is an error, reported as outlived when it arrives at or after the deadline. GC deletes a removed object `T + SKEW` after first observing the removal, on its own clock, while the reader's clock measures intervals within SKEW of GC's. Rows or an error, and a query fails only past `confirm_sent + T`, as outlived; witnesses include a query stopping at its deadline, a removed object collected under a query that started before its removal, a read served after another object's delete was issued, and a read in flight across the deadline that meets a delete and fails as outlived | Exhaustive: 2 objects, retention 3, staleness 1, skew 1, margin 1, 7 ticks, one query |
 | `replicas` / `replicas-readers` | Regional read-only replicas: writers and the source GC use only the source location; one-way replication copies objects and head versions to the replica one at a time in any order, with no delete replication and nothing committed to the replica; the replica head key holds whichever version arrived last. A replica reader adopts only a newer replicated head whose newly referenced objects are present in the replica, confirms it with a conditional GET on the source head timed from the request, starts a query from a head confirmed within S and reads only the replica. The source GC deletes a removed object T after its removal and an aged never-committed upload, after which the writer cannot commit it. The replica GC deletes a copy T after it reads the removal in the replica head, and a copy no replicated head mentions once the source returns 404. Checks that a head confirmed current references only replica objects, no lower head is adopted, a query within T - S never fails, rows or an error, and the replica GC never deletes an object the source head references | Exhaustive: 5 head versions, 8 clock ticks, retention 3, staleness 1, upload age 4; the GC graph has 2 objects and no reader, the reader graph 1 object and one query and stops once it settles; `replicas-orphan-head-age` keeps 4 versions |
+| `replicated-copy` | The reader polls only the copy. It tracks the read position separately from the served position and stops at a missing log object. Cold open and a floor jump select the newest read commit whose whole state is present. Between checkpoints the reader checks newly referenced objects one commit at a time. Checks monotonic service, a ready next commit behind an incomplete tip, read-only access, complete rows or an error, and catch-up when the final head remains visible or was read | Exhaustive: 4 heads, 2 data objects, 1 log object per head, 1 query, retention T = 3 ticks, 4 ticks after retirement. 6,779,001 unique states |
+| `replicated-copy-retired-tail` | Same reader rule with the original checkpoint and a final tail record that retires A. Cold open reaches the final commit even after a replicated delete hides A. | Exhaustive: same bounds as `replicated-copy`. 6,000,456 unique states |
 | `window-txn` | Transaction resolution composed with explicit delayed byte-batch sealing and eviction; I3–I6, I8 | Exhaustive 0; samples 2, 3 |
 | `concurrent-txn-overlap`, `concurrent-txn-disjoint` | Two transaction identities, overlapping/disjoint footprints, ordinary writer, rejected and late Prepare, opposite reservations, cleanup, checkpointed pending ids; I4, I6, I8 | Exhaustive/control 0; samples 1, 2 |
 | `concurrent-floor-aligned` | Published floor at batch boundaries, reader reopen, a query kept by retention and delayed deletion; I4, I7, I8 | Exhaustive 6 records; samples 7, 9 |
@@ -301,8 +303,8 @@ as a separate maintenance process does.
 ## Negative controls
 
 `list` prints every individual bound, seed and expected downstream failure. Rows below
-that hold are `rule-not-required` runs, `replicas-readers-adoption-all-present`
-is a `stronger-property` run, `standby-partition-current` is a
+that hold are `rule-not-required` runs. The replica runs marked as stronger
+properties below are `stronger-property` runs. `standby-partition-current` is a
 `current-defect` run, and the rest are
 `rule-required`.
 
@@ -383,6 +385,13 @@ is a `stronger-property` run, `standby-partition-current` is a
 | `replicas-readers-missing-as-empty` | A missing replica object reads as empty: wrong rows instead of an error |
 | `replicas-eu-age-only` | The replica GC deletes copies by age alone, without a removal record or source check: it deletes an object the source head references |
 | `replicas-eu-orphan-no-source-check` | The replica GC deletes a copy no replicated head mentions once the replica's clock is T_O past it, without a source HEAD: it deletes an object the source head references, both after an unreplicated commit and before the writer's commit of an upload on an idle head (a required witness) |
+| `replicated-copy-no-frontier` | Skip the check for newly referenced objects. A tail commit becomes served before its new file arrives. 67,502 unique states |
+| `replicated-copy-adopt-lower` | Adopt a lower head when it arrives out of order. The served position decreases. 37,305 unique states |
+| `replicated-copy-missing-as-empty` | A query reads a file hidden by a replicated delete as empty and returns partial rows. 537,302 unique states |
+| `replicated-copy-newest-only` | Check only the newest read commit. An already complete next commit cannot advance while the newest commit waits for its file. 67,488 unique states |
+| `replicated-copy-unchecked-checkpoint` | Serve the newest read commit at open without checking its whole state. Cold open can serve a state with a file still in flight. 4,280 unique states |
+| `replicated-copy-adoption-all-present` | Stronger property: every file of a newly served state is present at adoption. A carried file is hidden by a replicated delete before the next commit is adopted. 809,466 unique states |
+| `replicated-copy-every-final-head` | Stronger property: delivery of all versions alone guarantees catch-up. An older head arrives last and permanently hides the unread final head. 2,957,582 unique states |
 | `source-ack-before-acceptance` | Acknowledge buffered changes before CAS acceptance: I2 |
 | `source-position-before-data` | Separate offset record lands first: logged prefix lacks rows (I10) |
 | `source-position-after-data` | Separate data record lands first, crash/redelivery appends it again: I10 |
@@ -621,6 +630,41 @@ and so is not checked. The head is already superseded at the source, so it can n
 be confirmed and no query reads it: the checked guarantee is that a head confirmed
 current references only replica objects. HEADing every referenced object at adoption
 would restore the stronger property at one request per object.
+
+### Read replicas on a replicated copy
+
+`replicated-copy` uses no source GET or replica collector. The writer and
+collector use the source, and replication delivers the source delete after it
+is issued. Data and log objects, heads and the delete marker arrive
+independently. A delivered marker hides the older data version even if its
+copy arrives later. A log object represents a batch, spilled record or
+checkpoint page. The graph models one incarnation, data-file retirement,
+and two checkpoint floors. It keeps log objects once delivered and treats
+one poll or presence check as atomic.
+
+The bounded writer starts at a checkpoint containing A, commits an empty
+record, adds B, and removes A. In the main run the last commit is also a
+checkpoint. At cold open or after the floor passes the served commit, the
+reader loads the checkpoint and the contiguous records present after it and
+serves the newest read commit whose whole state is present. It stays unready
+at cold open, or keeps serving the old state after a floor jump, while no
+complete state exists. The retired-tail run keeps the original checkpoint
+and reaches the final commit after A has been deleted. While following, the
+reader waits at missing log objects or newly referenced objects. The
+newest-only control leaves the empty commit unable to advance while the
+subsequent commit waits for B. Both held runs check eventual catch-up when
+the final head remains visible or was read. In the `replicated-copy-every-final-head`
+control, an older head version shown last hides unread final commits until
+the writer commits again.
+
+The frontier check establishes presence of every newly referenced object at
+adoption. A carried reference can already be missing if its source retirement
+has replicated. The main run reaches an error from a query on a state adopted
+with a missing carried object. Queries check their pinned version's files and
+return full rows or an error. From query start, protection lasts for the writer's
+retention minus the copy's lag, if positive. The main run also reaches an error
+from a query that keeps an older version pinned after the replica catches up
+within T.
 
 ## Data-file retirement and reader protection
 
