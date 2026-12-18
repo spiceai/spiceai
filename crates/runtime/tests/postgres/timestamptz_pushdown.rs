@@ -686,3 +686,188 @@ async fn a_timestamp_is_read_exactly_or_refused() -> Result<(), anyhow::Error> {
         })
         .await
 }
+
+/// The database of [`a_typed_constant_that_only_postgres_reads_is_never_sent`].
+const UNREAD_DATABASE: &str = "timestamptz_unread_text";
+
+/// 48 rows, one an hour from 2026-03-04 00:30 UTC.
+const UNREAD_SEED: &str = "DROP TABLE IF EXISTS hours;
+     CREATE TABLE hours (id bigint PRIMARY KEY, ts timestamptz NOT NULL);
+     INSERT INTO hours
+       SELECT g, TIMESTAMPTZ '2026-03-04 00:30:00+00' + make_interval(hours => g)
+         FROM generate_series(0, 47) g;";
+
+/// Time text that `PostgreSQL` reads and `DataFusion` does not, each with an offset or a
+/// zone abbreviation that `PostgreSQL` applies.
+const UNREAD_TEXT: [&str; 4] = [
+    "2026-03-05 12:00:00 AM +09:00",
+    "2026-03-05 00:00:00 PST",
+    "Mar 5 2026 00:00:00 +09:00",
+    "20260305T000000+0900",
+];
+
+/// Every `id` that `sql` returns from `PostgreSQL`.
+async fn postgres_ids(
+    client: &tokio_postgres::Client,
+    sql: &str,
+) -> Result<Vec<i64>, anyhow::Error> {
+    Ok(client
+        .query(sql, &[])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// `DataFusion` types `TIMESTAMPTZ '...'` and `CAST('...' AS TIMESTAMP WITH TIME ZONE)` as
+/// a timestamp without a zone, so the SQL for `PostgreSQL` can only cast the text to
+/// `TIMESTAMP`, which drops an offset the text holds. Text that `DataFusion` reads goes
+/// as the UTC time it names. Text that only `PostgreSQL` reads is not sent: the query
+/// fails as it does on accelerated data, and never returns the rows of another bound.
+#[tokio::test]
+async fn a_typed_constant_that_only_postgres_reads_is_never_sent() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let (port, _container) = common::test_database().await?;
+            let admin = common::connect(u16::try_from(port)?).await?;
+            admin
+                .batch_execute(&format!(
+                    "DROP DATABASE IF EXISTS {UNREAD_DATABASE} WITH (FORCE)"
+                ))
+                .await?;
+            admin
+                .batch_execute(&format!("CREATE DATABASE {UNREAD_DATABASE}"))
+                .await?;
+            admin
+                .batch_execute(&format!(
+                    "ALTER DATABASE {UNREAD_DATABASE} SET timezone TO '{TIME_ZONE}'"
+                ))
+                .await?;
+            let client = connect(u16::try_from(port)?, UNREAD_DATABASE).await?;
+            client.batch_execute(UNREAD_SEED).await?;
+            // The answers of `PostgreSQL` below must not depend on the server's zone.
+            client.batch_execute("SET timezone TO 'UTC'").await?;
+
+            let mut local = dataset_in(port, UNREAD_DATABASE, "hours", "hours_local");
+            local.acceleration = Some(Acceleration {
+                enabled: true,
+                engine: Some("cayenne".to_string()),
+                refresh_mode: Some(RefreshMode::Full),
+                ..Acceleration::default()
+            });
+
+            register_test_connectors().await;
+            let app = AppBuilder::new("postgres_timestamptz_unread_text")
+                .with_dataset(dataset_in(port, UNREAD_DATABASE, "hours", "hours"))
+                .with_dataset(local)
+                .build();
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_mins(2)) => {
+                    anyhow::bail!("Timed out waiting for the datasets to load");
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+            runtime_ready_check(&rt).await;
+
+            let mut failures = Vec::new();
+            for text in UNREAD_TEXT {
+                // From `PostgreSQL` alone: the offset in the text decides the rows, so a
+                // cast to `TIMESTAMP`, which drops it, names other rows.
+                let instant =
+                    postgres_ids(&client, &format!("SELECT id FROM hours WHERE ts < TIMESTAMPTZ '{text}' ORDER BY id")).await?;
+                let dropped =
+                    postgres_ids(&client, &format!("SELECT id FROM hours WHERE ts < CAST('{text}' AS TIMESTAMP) ORDER BY id")).await?;
+                anyhow::ensure!(
+                    instant != dropped && !instant.is_empty() && !dropped.is_empty(),
+                    "'{text}' must name different rows with and without its offset: {} and {}",
+                    instant.len(),
+                    dropped.len()
+                );
+
+                for constant in [
+                    format!("TIMESTAMPTZ '{text}'"),
+                    format!("CAST('{text}' AS TIMESTAMP WITH TIME ZONE)"),
+                    format!("TIMESTAMP '{text}'"),
+                ] {
+                    let federated =
+                        run_query(&rt, &format!("SELECT id FROM hours WHERE ts < {constant} ORDER BY id")).await;
+                    let accelerated = run_query(
+                        &rt,
+                        &format!("SELECT id FROM hours_local WHERE ts < {constant} ORDER BY id"),
+                    )
+                    .await;
+                    // `DataFusion` itself decides what the accelerated rows are, and it
+                    // cannot read the text.
+                    let Err(expected) = accelerated else {
+                        anyhow::bail!("DataFusion now reads {constant}: move it to the constants that are sent");
+                    };
+                    match federated {
+                        Ok(batches) => failures.push(format!(
+                            "ts < {constant} returned {} rows from PostgreSQL, where the accelerated dataset fails with: {expected}",
+                            ids(&batches)?.len()
+                        )),
+                        Err(e) => {
+                            let (e, expected) = (e.to_string(), expected.to_string());
+                            if e != expected.replace("hours_local", "hours") {
+                                failures.push(format!(
+                                    "ts < {constant} fails with another error than on the accelerated dataset:\n    federated:   {e}\n    accelerated: {expected}"
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // Without a type the text is compared as the column's type, and `PostgreSQL`
+                // reads it with its offset.
+                let untyped = format!("SELECT id FROM hours WHERE ts < '{text}' ORDER BY id");
+                match run_query(&rt, &untyped).await.and_then(|batches| ids(&batches)) {
+                    Ok(rows) if rows == instant => {}
+                    Ok(rows) => failures.push(format!(
+                        "{untyped} returned {} rows, PostgreSQL returns {}",
+                        rows.len(),
+                        instant.len()
+                    )),
+                    Err(e) => failures.push(format!("{untyped} failed: {e}")),
+                }
+            }
+
+            // `infinity` holds no offset to drop, and `PostgreSQL` alone reads it.
+            for (condition, fragment) in [
+                ("ts < TIMESTAMPTZ 'infinity'", "infinity"),
+                ("ts > TIMESTAMP '-infinity'", "-infinity"),
+                ("ts < 'infinity'", "infinity"),
+            ] {
+                let sql = format!("SELECT id FROM hours WHERE {condition} ORDER BY id");
+                let expected = postgres_ids(&client, &sql).await?;
+                anyhow::ensure!(expected.len() == 48, "{condition} is every row");
+                match run_query(&rt, &sql).await.and_then(|batches| ids(&batches)) {
+                    Ok(rows) if rows == expected => {}
+                    Ok(rows) => failures.push(format!(
+                        "{sql} returned {} rows, PostgreSQL returns {}",
+                        rows.len(),
+                        expected.len()
+                    )),
+                    Err(e) => failures.push(format!("{sql} failed: {e}")),
+                }
+                let plan = run_query(&rt, &format!("EXPLAIN {sql}")).await?;
+                let sent = pushed_down_sql(&plan)?;
+                if !sent.contains(fragment) {
+                    failures.push(format!("{condition} is not in the SQL for PostgreSQL: {sent}"));
+                }
+            }
+
+            rt.shutdown().await;
+            anyhow::ensure!(
+                failures.is_empty(),
+                "{} failures:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+            Ok(())
+        })
+        .await
+}
