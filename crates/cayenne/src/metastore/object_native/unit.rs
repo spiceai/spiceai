@@ -53,7 +53,10 @@ limitations under the License.
 //!   same way before anything else stops, so another instance takes over
 //!   without waiting for the leases to lapse.
 
-use super::{Domain, LeaseSettings, invalid, shutdown_release_message, subject};
+use super::{
+    Domain, LeaseSettings, invalid, shutdown_release_failed_message, shutdown_release_message,
+    subject,
+};
 use crate::catalog::{CatalogError, CatalogResult};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, UpdateVersion, path::Path};
 use object_store_occ::lease::{Acquired, Holder, Lease, Role};
@@ -2000,7 +2003,14 @@ impl UnitLease {
                 released
             }
             Err(error) => {
-                tracing::debug!("Failed to hand back writer lease {}: {error}", self.path);
+                if matches!(handoff, Handoff::Shutdown) && datasets > 0 {
+                    tracing::warn!(
+                        "{}",
+                        shutdown_release_failed_message(datasets, &error.to_string())
+                    );
+                } else {
+                    tracing::debug!("Failed to hand back writer lease {}: {error}", self.path);
+                }
                 false
             }
         };

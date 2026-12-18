@@ -565,11 +565,33 @@ pub(crate) fn handed_over_message(dataset: &str, holder: Option<&str>) -> String
     )
 }
 
+/// Logged once when a graceful shutdown hands back what this instance wrote.
 pub(crate) fn shutdown_release_message(datasets: usize) -> String {
-    let resource = if datasets == 1 { "dataset" } else { "datasets" };
     format!(
-        "Released writing of {datasets} Cayenne {resource} for shutdown. Another instance sharing the state location can take over at its next lease renewal."
+        "Released writing of {} for shutdown, so another instance sharing the state location can take over writing them.",
+        datasets_noun(datasets)
     )
+}
+
+/// Logged when a graceful shutdown could not hand back a writer lease.
+pub(crate) fn shutdown_release_failed_message(datasets: usize, cause: &str) -> String {
+    format!(
+        "Failed to hand back writing of {} for shutdown, so another instance sharing the state location takes over writing them only once this instance's lease expires. Cause: {cause}",
+        datasets_noun(datasets)
+    )
+}
+
+/// The refusal of a change to a dataset whose instance is shutting down.
+pub(crate) fn shutting_down_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change because this instance is shutting down.",
+        subject(dataset)
+    )
+}
+
+fn datasets_noun(datasets: usize) -> String {
+    let noun = if datasets == 1 { "dataset" } else { "datasets" };
+    format!("{datasets} Cayenne {noun}")
 }
 
 /// *Took over writing* (#16245).
@@ -692,11 +714,19 @@ mod commit_outcome_message_tests {
         );
         assert_eq!(
             super::shutdown_release_message(1),
-            "Released writing of 1 Cayenne dataset for shutdown. Another instance sharing the state location can take over at its next lease renewal."
+            "Released writing of 1 Cayenne dataset for shutdown, so another instance sharing the state location can take over writing them."
         );
         assert_eq!(
             super::shutdown_release_message(2),
-            "Released writing of 2 Cayenne datasets for shutdown. Another instance sharing the state location can take over at its next lease renewal."
+            "Released writing of 2 Cayenne datasets for shutdown, so another instance sharing the state location can take over writing them."
+        );
+        assert_eq!(
+            super::shutdown_release_failed_message(2, "timed out"),
+            "Failed to hand back writing of 2 Cayenne datasets for shutdown, so another instance sharing the state location takes over writing them only once this instance's lease expires. Cause: timed out"
+        );
+        assert_eq!(
+            super::shutting_down_message("orders"),
+            "Dataset 'orders' (cayenne) accepts no change because this instance is shutting down."
         );
         assert_eq!(
             took_over_message("orders", "s3://bucket/state"),

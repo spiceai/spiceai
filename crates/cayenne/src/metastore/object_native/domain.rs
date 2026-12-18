@@ -175,7 +175,11 @@ impl Domain {
                 subject(&self.name)
             );
         }
-        let reloaded = inner.reload_committed(fenced_message(&self.name)).await;
+        let refusal = match handoff {
+            Handoff::Transfer(_) => fenced_message(&self.name),
+            Handoff::Shutdown => super::shutting_down_message(&self.name),
+        };
+        let reloaded = inner.reload_committed(refusal).await;
         if reloaded.is_err() {
             inner.stop = Some(Stop::Fenced);
         }
