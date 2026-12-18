@@ -863,6 +863,11 @@ impl<K: RunKey> RunMap<K> {
 /// bloom blocks, then their run slots, are prefetched before any is read.
 const PREFETCH_GROUP: usize = 32;
 
+/// Additions an `extend` fuses per chunk: their per-run bloom blocks, then the
+/// run buckets they probe, are prefetched before any is read: up to 16 x 8
+/// runs x 3 lines, about 48 KB.
+const EXTEND_PREFETCH_CHUNK: usize = 16;
+
 /// One frozen run in [`LayeredRuns`]: an immutable entry map plus the per-run
 /// maximum delete sequence. A protected-snapshot probe with cutoff `Some(S)`
 /// skips a run wholesale when `max_delete_seq <= S` — no entry in it can carry a
@@ -1236,54 +1241,86 @@ where
         let mut delete_count = self.delete_count;
         let mut insert_count = self.insert_count;
         let mut new_delete_hashes: Vec<u64> = Vec::with_capacity(additions.size_hint().0);
-        for (key, delete_seq, insert_seq) in additions {
-            debug_assert_ne!(
-                delete_seq, SEQUENCE_ABSENT,
-                "real sequences are non-negative"
-            );
-            // Counter/bloom/range flags vs the FUSED pre-state (active + all runs).
-            // A run's bloom holds every key it has a delete for, so a run it
-            // rejects can only hold the key as insert-only, and a run without
-            // insert-only entries can't hold it at all.
-            let bloom_hash = bloom_hash_of(&key);
-            let fused = Self::fuse_runs(
-                active.get(&key).copied(),
-                &runs,
-                &key,
-                key.run_hash(),
-                |run| run.has_insert_only_entries || run.bloom.might_contain(bloom_hash),
-            );
-            let outcome = merged_entry(fused, delete_seq, insert_seq);
-            if outcome.new_key {
-                entry_count += 1;
+        // Additions go in chunks: start loading every per-run bloom block the
+        // gate reads and every run bucket the probe reads for the whole chunk,
+        // then fuse key by key. One key at a time, each run probe waits on its
+        // own cache miss; a scan merging the in-memory tombstones into the file
+        // index pays that per key and per run.
+        let mut additions = additions;
+        let mut chunk: Vec<(K, i64, i64, u64, u64)> = Vec::with_capacity(EXTEND_PREFETCH_CHUNK);
+        loop {
+            chunk.clear();
+            chunk.extend(additions.by_ref().take(EXTEND_PREFETCH_CHUNK).map(
+                |(key, delete_seq, insert_seq)| {
+                    (
+                        key,
+                        delete_seq,
+                        insert_seq,
+                        bloom_hash_of(&key),
+                        key.run_hash(),
+                    )
+                },
+            ));
+            if chunk.is_empty() {
+                break;
             }
-            if outcome.new_delete {
-                delete_count += 1;
-                new_delete_hashes.push(bloom_hash);
-                if min_deleted_key.is_none_or(|min| key < min) {
-                    min_deleted_key = Some(key);
-                }
-                if max_deleted_key.is_none_or(|max| key > max) {
-                    max_deleted_key = Some(key);
+            for &(_, _, _, bloom_hash, _) in &chunk {
+                for run in runs.iter().filter(|run| !run.has_insert_only_entries) {
+                    run.bloom.prefetch(bloom_hash);
                 }
             }
-            if outcome.new_insert {
-                insert_count += 1;
+            for &(_, _, _, bloom_hash, run_hash) in &chunk {
+                for run in &runs {
+                    if run.has_insert_only_entries || run.bloom.might_contain(bloom_hash) {
+                        run.map.prefetch(run_hash);
+                    }
+                }
             }
-            if max_sequence_number.is_none_or(|max| outcome.entry.delete_seq > max) {
-                max_sequence_number = Some(outcome.entry.delete_seq);
-            }
-            // Write to ACTIVE only (merge within active; runs stay un-fused so
-            // they remain independently seq-skippable). Skip stale no-ops against
-            // the FUSED pre-state (active + all runs), not just active: an
-            // addition already covered by an older run must not be copied into the
-            // hot `active` tier — it would bloat active and trigger premature
-            // freezes/folds without changing the fused value.
-            if fused != Some(outcome.entry) {
-                let active_current = active.get(&key).copied();
-                let active_merged = merged_entry(active_current, delete_seq, insert_seq).entry;
-                active.insert(key, active_merged);
-                new_active_hashes.push(bloom_hash_of(&key));
+            for &(key, delete_seq, insert_seq, bloom_hash, run_hash) in &chunk {
+                debug_assert_ne!(
+                    delete_seq, SEQUENCE_ABSENT,
+                    "real sequences are non-negative"
+                );
+                // Counter/bloom/range flags vs the FUSED pre-state (active + all runs).
+                // A run's bloom holds every key it has a delete for, so a run it
+                // rejects can only hold the key as insert-only, and a run without
+                // insert-only entries can't hold it at all.
+                let fused =
+                    Self::fuse_runs(active.get(&key).copied(), &runs, &key, run_hash, |run| {
+                        run.has_insert_only_entries || run.bloom.might_contain(bloom_hash)
+                    });
+                let outcome = merged_entry(fused, delete_seq, insert_seq);
+                if outcome.new_key {
+                    entry_count += 1;
+                }
+                if outcome.new_delete {
+                    delete_count += 1;
+                    new_delete_hashes.push(bloom_hash);
+                    if min_deleted_key.is_none_or(|min| key < min) {
+                        min_deleted_key = Some(key);
+                    }
+                    if max_deleted_key.is_none_or(|max| key > max) {
+                        max_deleted_key = Some(key);
+                    }
+                }
+                if outcome.new_insert {
+                    insert_count += 1;
+                }
+                if max_sequence_number.is_none_or(|max| outcome.entry.delete_seq > max) {
+                    max_sequence_number = Some(outcome.entry.delete_seq);
+                }
+                // Write to ACTIVE only (merge within active; runs stay un-fused so
+                // they remain independently seq-skippable). Skip stale no-ops against
+                // the FUSED pre-state (active + all runs), not just active: an
+                // addition already covered by an older run must not be copied into the
+                // hot `active` tier — it would bloat active and trigger premature
+                // freezes/folds without changing the fused value.
+                if fused != Some(outcome.entry) {
+                    let active_current = active.get(&key).copied();
+                    let active_merged = merged_entry(active_current, delete_seq, insert_seq).entry;
+                    active.insert(key, active_merged);
+                    new_active_hashes.push(bloom_hash);
+                }
             }
         }
         // Cover the keys just written to `active`: add them to the shared bloom
@@ -3306,12 +3343,14 @@ mod tests {
     /// plus keys at the very top of the hash range, so probes walk past full
     /// buckets and through the tail buckets. Every present key is found with
     /// its entry; absent keys with the same or neighbouring hashes are not.
-    fn ordered_probe_holds_under_shared_high_bits<K: RunKey + std::fmt::Debug>(key_of: impl Fn(u64) -> K) {
+    fn ordered_probe_holds_under_shared_high_bits<K: RunKey + std::fmt::Debug>(
+        key_of: impl Fn(u64) -> K,
+    ) {
         let hi: u64 = 0x8000_0000;
         let mut sorted: Vec<(u64, K, TombstoneEntry)> = Vec::new();
         let entry_of = |i: u64| TombstoneEntry {
             delete_seq: 1_000 + i64::try_from(i).expect("small"),
-            insert_seq: if i % 3 == 0 { 2_000 } else { SEQUENCE_ABSENT },
+            insert_seq: if i.is_multiple_of(3) { 2_000 } else { SEQUENCE_ABSENT },
         };
         // 60 keys with one high half; low halves spaced so absent ones fit between.
         for i in 0..60_u64 {
@@ -3322,9 +3361,13 @@ mod tests {
             sorted.push((i * (u64::MAX / 61), key_of(1_000 + i), entry_of(1_000 + i)));
         }
         for i in 0..12_u64 {
-            sorted.push((u64::MAX - 100 + i * 4, key_of(2_000 + i), entry_of(2_000 + i)));
+            sorted.push((
+                u64::MAX - 100 + i * 4,
+                key_of(2_000 + i),
+                entry_of(2_000 + i),
+            ));
         }
-        sorted.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        sorted.sort_unstable_by_key(|a| (a.0, a.1));
         let mut range = None;
         for (_, _, e) in &sorted {
             range = SeqRange::add(range, e);
@@ -3341,19 +3384,36 @@ mod tests {
         for (b, bucket) in table.buckets.iter().enumerate() {
             for slot in 0..bucket.len() {
                 let key = bucket.key(slot);
-                let (mixed, _, _) = sorted.iter().find(|(_, k, _)| k == key).expect("built from sorted");
+                let (mixed, _, _) = sorted
+                    .iter()
+                    .find(|(_, k, _)| k == key)
+                    .expect("built from sorted");
                 displaced += usize::from(b > home_of(*mixed, homes));
             }
         }
-        assert!(displaced >= 40, "keys displaced past their home: {displaced}");
-        assert!(table.buckets.len() > homes, "tail buckets past the last home");
+        assert!(
+            displaced >= 40,
+            "keys displaced past their home: {displaced}"
+        );
+        assert!(
+            table.buckets.len() > homes,
+            "tail buckets past the last home"
+        );
         for (mixed, key, entry) in &sorted {
-            assert_eq!(run.get_hashed(key, hash_for_mixed(*mixed)), Some(*entry), "present key {key:?}");
+            assert_eq!(
+                run.get_hashed(key, hash_for_mixed(*mixed)),
+                Some(*entry),
+                "present key {key:?}"
+            );
             // A key the run doesn't hold, at this hash and at its neighbours
             // (same high half), where a probe walks the same buckets.
             let absent = key_of(9_000_000);
             for probe in [mixed.wrapping_sub(1), *mixed, mixed.wrapping_add(1)] {
-                assert_eq!(run.get_hashed(&absent, hash_for_mixed(probe)), None, "absent key at {probe:#x}");
+                assert_eq!(
+                    run.get_hashed(&absent, hash_for_mixed(probe)),
+                    None,
+                    "absent key at {probe:#x}"
+                );
             }
         }
     }
@@ -3377,10 +3437,34 @@ mod tests {
         for base in [0_i64, 7, i64::MAX - span_max] {
             for (span, want_wide) in [(span_max - 1, false), (span_max, true)] {
                 let entries = [
-                    (1_i64, TombstoneEntry { delete_seq: base, insert_seq: SEQUENCE_ABSENT }),
-                    (2, TombstoneEntry { delete_seq: SEQUENCE_ABSENT, insert_seq: base + span }),
-                    (3, TombstoneEntry { delete_seq: base + span - 1, insert_seq: base + 1 }),
-                    (4, TombstoneEntry { delete_seq: base + span / 2, insert_seq: SEQUENCE_ABSENT }),
+                    (
+                        1_i64,
+                        TombstoneEntry {
+                            delete_seq: base,
+                            insert_seq: SEQUENCE_ABSENT,
+                        },
+                    ),
+                    (
+                        2,
+                        TombstoneEntry {
+                            delete_seq: SEQUENCE_ABSENT,
+                            insert_seq: base + span,
+                        },
+                    ),
+                    (
+                        3,
+                        TombstoneEntry {
+                            delete_seq: base + span - 1,
+                            insert_seq: base + 1,
+                        },
+                    ),
+                    (
+                        4,
+                        TombstoneEntry {
+                            delete_seq: base + span / 2,
+                            insert_seq: SEQUENCE_ABSENT,
+                        },
+                    ),
                 ];
                 let run = RunMap::<i64>::from_entries(entries, entries.len());
                 assert_eq!(
@@ -3389,9 +3473,14 @@ mod tests {
                     "base {base} span {span}: wide"
                 );
                 for (key, entry) in entries {
-                    assert_eq!(run.get(&key), Some(entry), "base {base} span {span} key {key}");
+                    assert_eq!(
+                        run.get(&key),
+                        Some(entry),
+                        "base {base} span {span} key {key}"
+                    );
                 }
-                let mut listed: Vec<(i64, TombstoneEntry)> = run.iter().map(|(k, e)| (*k, e)).collect();
+                let mut listed: Vec<(i64, TombstoneEntry)> =
+                    run.iter().map(|(k, e)| (*k, e)).collect();
                 listed.sort_unstable_by_key(|(k, _)| *k);
                 assert_eq!(listed, entries.to_vec(), "base {base} span {span}: iter");
             }
