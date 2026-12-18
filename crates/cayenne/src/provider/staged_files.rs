@@ -3761,6 +3761,17 @@ impl CayenneTableProvider {
                 "its files' statistics cannot be read for the dataset's schema".to_string(),
             ));
         };
+        // The commit records the batch's files unsketched, as every write
+        // that defers its sketches does, and the statistics record that
+        // publishes the batch's NDV sketches names them as sketched. A batch
+        // that carries no sketches is named only when the dataset sketches no
+        // column: otherwise its sender may have failed to serialize them, so
+        // its files stay unsketched and the next open sketches them again.
+        if ndv_sketches.is_some() || !stats.tracks_ndv() {
+            stats.record_sketched_files(files.iter().map(|file| file.name.clone()));
+        } else {
+            stats.record_counted_unsketched_files(files.iter().map(|file| file.name.clone()));
+        }
         let uncommitted = self.uncommitted_files();
         if staged_here {
             // The files its write closed are the batch.
@@ -3805,6 +3816,7 @@ impl CayenneTableProvider {
                 super::uncommitted_files::WrittenFileRecord {
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
+                    sketch_pending: true,
                 },
             );
         }

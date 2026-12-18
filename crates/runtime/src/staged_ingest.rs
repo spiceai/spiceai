@@ -82,6 +82,7 @@ use crate::cluster::ResolvedClusterConfig;
 use crate::config::Role;
 use crate::datafusion::{DataFusion, request_context_extension::get_current_datafusion};
 use crate::dataupdate::{DataUpdate, UpdateType};
+use crate::otlp_datasets::OtlpSignal;
 
 /// The RPC that sends a staged batch to its dataset's publisher.
 const RPC: &str = "Publish";
@@ -89,6 +90,12 @@ const RPC: &str = "Publish";
 /// The wire format of [`RPC`]'s request and reply this build writes and
 /// reads.
 const FORMAT: u32 = 1;
+
+/// The format of a request whose batch holds one OpenTelemetry signal's
+/// records (`PublishRequest.signal`), which the publisher commits only while
+/// the dataset stores that signal. A publisher that reads only [`FORMAT`]
+/// refuses it before committing anything, rather than commit it unchecked.
+const SIGNAL_FORMAT: u32 = 2;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -248,15 +255,25 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The engine handle that stages and commits `dataset`'s batches on this
-/// instance, or the status to answer a request for it with.
+/// instance, or the status to answer a request for it with. With `signal`,
+/// the batches hold that OpenTelemetry signal's records, and a dataset that
+/// does not store it ([`crate::otlp_datasets::connector_store`]) is
+/// [`StoreLookup::Replaced`].
 async fn staging_store(
     df: &DataFusion,
     dataset: &str,
+    signal: Option<OtlpSignal>,
 ) -> std::result::Result<Arc<dyn AcceleratedStore>, StoreLookup> {
     let provider = df
         .get_accelerated_table_provider(dataset)
         .await
         .map_err(|error| StoreLookup::NotLoaded(error.to_string()))?;
+    if let Some(signal) = signal
+        && crate::otlp_datasets::connector_store(&provider)
+            .is_none_or(|store| store.signal != signal)
+    {
+        return Err(StoreLookup::Replaced(replaced_reason(dataset, signal)));
+    }
     let accelerated = spice_table::find_layer::<AcceleratedTable>(
         provider.as_ref(),
         spice_table::LayerWalk::Read,
@@ -294,9 +311,9 @@ async fn forget_cached_reads_in(caching: &Arc<Caching>, table: TableReference) {
 /// does: staging it then fails as retryable until it loads, rather than its
 /// write going another way meanwhile.
 pub(crate) async fn commits_staged_batches(df: &DataFusion, dataset: &str) -> bool {
-    match staging_store(df, dataset).await {
+    match staging_store(df, dataset, None).await {
         Ok(store) => store.stages_batches(),
-        Err(StoreLookup::NotLoaded(_)) => true,
+        Err(StoreLookup::NotLoaded(_) | StoreLookup::Replaced(_)) => true,
         Err(StoreLookup::Unsupported(_)) => false,
     }
 }
@@ -306,6 +323,51 @@ enum StoreLookup {
     NotLoaded(String),
     /// The dataset's acceleration cannot commit staged batches.
     Unsupported(String),
+    /// The dataset no longer stores the OpenTelemetry signal whose records
+    /// the batch holds: an edit changed what it stores since they were routed.
+    Replaced(String),
+}
+
+/// Why a change holding `signal`'s records is not committed into `dataset`.
+fn replaced_reason(dataset: &str, signal: OtlpSignal) -> String {
+    format!(
+        "dataset '{dataset}' no longer stores OpenTelemetry {}, so the records routed to it before its definition changed are not committed into it; retry them",
+        signal.name()
+    )
+}
+
+/// The OpenTelemetry signal a [`PublishRequest`] says its change holds, or
+/// `None` for other rows.
+///
+/// # Errors
+///
+/// The status refusing a request that names a signal this instance does not
+/// know, which it cannot check its dataset against.
+fn request_signal(request: &PublishRequest) -> std::result::Result<Option<OtlpSignal>, Status> {
+    // Only a format 2 request holds a signal's records, and it always names the signal.
+    if (request.format == SIGNAL_FORMAT) == request.signal.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "{RPC} request for dataset '{}' is format {} but {} OpenTelemetry signal; finish upgrading every instance",
+            request.dataset,
+            request.format,
+            if request.signal.is_empty() {
+                "names no"
+            } else {
+                "names an"
+            }
+        )));
+    }
+    if request.signal.is_empty() {
+        return Ok(None);
+    }
+    OtlpSignal::from_path(&request.signal)
+        .map(Some)
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "{RPC} request for dataset '{}' holds records of OpenTelemetry signal '{}', which this instance does not know; finish upgrading every instance",
+                request.dataset, request.signal
+            ))
+        })
 }
 
 /// `PublisherService`: commits the batches other instances staged for the
@@ -389,12 +451,13 @@ pub(crate) async fn handle_commit(
     queue: &tokio::sync::Semaphore,
     request: PublishRequest,
 ) -> std::result::Result<PublishReply, Status> {
-    if request.format != FORMAT {
+    if request.format != FORMAT && request.format != SIGNAL_FORMAT {
         return Err(Status::invalid_argument(format!(
-            "{RPC} request format {} is not supported by this instance, which reads format {FORMAT}; finish upgrading every instance",
+            "{RPC} request format {} is not supported by this instance, which reads formats {FORMAT} and {SIGNAL_FORMAT}; finish upgrading every instance",
             request.format
         )));
     }
+    let signal = request_signal(&request)?;
     let Some(change) = request.change else {
         return Err(Status::invalid_argument(format!(
             "{RPC} request for dataset '{}' carries no batch this instance can commit; finish upgrading every instance",
@@ -433,12 +496,12 @@ pub(crate) async fn handle_commit(
             let batch = match change {
                 Change::StagedFiles(batch) => batch,
                 Change::InlineRows(rows) => {
-                    return append_inline_rows(&df, &dataset, &rows)
+                    return append_inline_rows(&df, &dataset, &rows, signal)
                         .await
                         .map(|outcome| (outcome, false));
                 }
             };
-            match staging_store(&df, &dataset).await {
+            match staging_store(&df, &dataset, signal).await {
                 Ok(store) => {
                     // Said with every answer to a staged batch, so a sender
                     // learns it from the first: this instance commits a
@@ -458,7 +521,7 @@ pub(crate) async fn handle_commit(
                     outcome.map(|outcome| (outcome, takes_staged_rows))
                 }
                 Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
-                Err(StoreLookup::Unsupported(reason)) => {
+                Err(StoreLookup::Unsupported(reason) | StoreLookup::Replaced(reason)) => {
                     Ok((PublishOutcome::Refused { reason }, false))
                 }
             }
@@ -533,17 +596,69 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 }
 
 /// The instance this instance knows writes `dataset`, by instance ID.
+///
+/// The status keeps a dataset's writer under the name the dataset loaded with. The table that
+/// serves `dataset` records that name ([`AcceleratedTable::dataset_name`]), so any name of the
+/// table (`public.events` for `events`) finds the writer of the table it names now. Only a table
+/// loaded for that same table counts: one of another dataset, reached through this one's source
+/// (a `localpod:` parent), does not. Before a
+/// table serves the name (its load recorded the writer and has not registered the table yet),
+/// the writer is the one every name of the same table that keeps one agrees on, and none when
+/// they disagree: a stale entry under one spelling never sends a batch of the table to another
+/// writer than the rest name. No name of a table in another catalog or schema counts.
 fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
-    match df
-        .runtime_status()
-        .dataset_writer(&TableReference::parse_str(dataset))
-    {
+    let status = df.runtime_status();
+    let name = TableReference::parse_str(dataset);
+    let table = crate::datafusion::resolve_table_reference(name.clone());
+    let served = df.get_table_sync(&name).and_then(|provider| {
+        spice_table::find_layer::<AcceleratedTable>(provider.as_ref(), spice_table::LayerWalk::Read)
+            .map(|accelerated| accelerated.dataset_name().clone())
+            .filter(|loaded_as| {
+                crate::datafusion::resolve_table_reference(loaded_as.clone()) == table
+            })
+    });
+    if let Some(loaded_as) = served {
+        return writer_id(status.dataset_writer(&loaded_as));
+    }
+    let mut known = names_of(&table)
+        .into_iter()
+        .map(|other| status.dataset_writer(&other))
+        .filter(|known| !matches!(known, runtime_status::WriterKnown::Unknown))
+        .map(writer_id);
+    let first = known.next()?;
+    known.all(|other| other == first).then_some(first).flatten()
+}
+
+/// The instance `known` names as the writer, by instance ID: this instance when it alone writes.
+fn writer_id(known: runtime_status::WriterKnown) -> Option<String> {
+    match known {
         runtime_status::WriterKnown::Shared(writer) => writer,
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
         runtime_status::WriterKnown::Unknown => None,
     }
+}
+
+/// Every name of `table`: in full; without its catalog when that is the default catalog; and
+/// without its schema too when that is the default schema. A shorter name resolves to the
+/// default catalog and schema, so it names `table` only when `table` is in them.
+fn names_of(table: &datafusion::common::ResolvedTableReference) -> Vec<TableReference> {
+    let mut names = vec![TableReference::full(
+        Arc::clone(&table.catalog),
+        Arc::clone(&table.schema),
+        Arc::clone(&table.table),
+    )];
+    if &*table.catalog == crate::datafusion::SPICE_DEFAULT_CATALOG {
+        names.push(TableReference::partial(
+            Arc::clone(&table.schema),
+            Arc::clone(&table.table),
+        ));
+        if &*table.schema == crate::datafusion::SPICE_DEFAULT_SCHEMA {
+            names.push(TableReference::bare(Arc::clone(&table.table)));
+        }
+    }
+    names
 }
 
 /// Where a batch of a dataset goes.
@@ -620,6 +735,7 @@ pub(crate) async fn append_at(
     dataset: &str,
     writer: &str,
     batch: &RecordBatch,
+    signal: Option<OtlpSignal>,
 ) -> std::result::Result<u64, String> {
     let (endpoint, tls) = reach(df, dataset, writer).map_err(|error| error.to_string())?;
     let requests = encode_inline_rows(batch, MAX_INLINE_ROWS_BYTES)
@@ -633,6 +749,7 @@ pub(crate) async fn append_at(
             &endpoint,
             tls.clone(),
             Change::InlineRows(rows),
+            signal,
         )
         .await
         .map(|answer| answer.sent);
@@ -703,11 +820,13 @@ fn decode_inline_rows(
 
 /// Write the rows of an inline append ([`append_at`]) to `dataset` on this
 /// instance, as its own appends are written, when this instance writes the
-/// dataset; not the publisher, it writes nothing.
+/// dataset; not the publisher, it writes nothing. Rows of `signal` are
+/// refused unless the dataset stores it ([`DataFusion::write_data_storing`]).
 async fn append_inline_rows(
     df: &DataFusion,
     dataset: &str,
     stream: &[u8],
+    signal: Option<OtlpSignal>,
 ) -> std::result::Result<PublishOutcome, Status> {
     if known_writer(df, dataset).as_deref() != Some(util::instance_id::instance_id()) {
         return Ok(PublishOutcome::NotPublisher);
@@ -721,16 +840,30 @@ async fn append_inline_rows(
         }
     };
     let rows = data.iter().map(RecordBatch::num_rows).sum::<usize>();
-    df.write_data(
-        &TableReference::parse_str(dataset),
-        DataUpdate {
-            schema,
-            data,
-            update_type: UpdateType::Append,
-        },
-    )
-    .await
-    .map_err(|error| Status::internal(error.to_string()))?;
+    match df
+        .write_data_checked(
+            &TableReference::parse_str(dataset),
+            DataUpdate {
+                schema,
+                data,
+                update_type: UpdateType::Append,
+            },
+            signal,
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(error) => {
+            return match (error, signal) {
+                (crate::datafusion::Error::TableReplaced { .. }, Some(signal)) => {
+                    Ok(PublishOutcome::Refused {
+                        reason: replaced_reason(dataset, signal),
+                    })
+                }
+                (error, _) => Err(Status::internal(error.to_string())),
+            };
+        }
+    }
     Ok(PublishOutcome::Committed {
         rows: u64::try_from(rows).unwrap_or(u64::MAX),
     })
@@ -776,22 +909,39 @@ pub async fn stage(
     data: datafusion::execution::SendableRecordBatchStream,
     slice: &str,
     number: u64,
+    signal: Option<OtlpSignal>,
 ) -> std::result::Result<Vec<u8>, String> {
-    stage_as(df, dataset, data, slice, number, StageBatchAs::EngineChoice)
-        .await
-        .map(|staged| staged.bytes)
+    stage_as(
+        df,
+        dataset,
+        data,
+        slice,
+        number,
+        StageBatchAs::EngineChoice,
+        signal,
+    )
+    .await
+    .map(|staged| staged.bytes)
 }
 
 /// The largest batch of `dataset` this instance stages carrying its rows when
 /// the engine picks the form ([`stage`]): its engine's bound, with at most
 /// [`MAX_STAGED_ROWS_BYTES`] of rows. `None` when every batch of it is staged
 /// as data files: its engine stages none as rows, its writer is not known to
-/// commit one ([`RowsWriters`]), or the dataset is not loaded here.
-pub(crate) async fn staged_rows_bound(df: &DataFusion, dataset: &str) -> Option<StagedRowsBound> {
+/// commit one ([`RowsWriters`]), or the dataset is not loaded here, or, with
+/// `signal`, does not store that OpenTelemetry signal.
+pub(crate) async fn staged_rows_bound(
+    df: &DataFusion,
+    dataset: &str,
+    signal: Option<OtlpSignal>,
+) -> Option<StagedRowsBound> {
     if !writer_takes_staged_rows(df, dataset) {
         return None;
     }
-    let bound = staging_store(df, dataset).await.ok()?.staged_rows_bound()?;
+    let bound = staging_store(df, dataset, signal)
+        .await
+        .ok()?
+        .staged_rows_bound()?;
     Some(StagedRowsBound {
         max_rows: bound.max_rows,
         max_bytes: bound.max_bytes.min(MAX_STAGED_ROWS_BYTES),
@@ -812,10 +962,15 @@ pub(crate) async fn stage_as(
     slice: &str,
     number: u64,
     stage_as: StageBatchAs,
+    signal: Option<OtlpSignal>,
 ) -> std::result::Result<StagedBatch, String> {
-    let store = match staging_store(df, dataset).await {
+    let store = match staging_store(df, dataset, signal).await {
         Ok(store) => store,
-        Err(StoreLookup::NotLoaded(cause) | StoreLookup::Unsupported(cause)) => {
+        Err(
+            StoreLookup::NotLoaded(cause)
+            | StoreLookup::Unsupported(cause)
+            | StoreLookup::Replaced(cause),
+        ) => {
             return Err(cause);
         }
     };
@@ -834,9 +989,14 @@ pub(crate) async fn stage_as(
 /// [`Error::NotSent`] when nothing reached a publisher, and
 /// [`Error::OutcomeUnknown`] when the batch may have committed. Sending the
 /// batch again is safe after either.
-pub async fn send(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> {
+pub async fn send(
+    df: &DataFusion,
+    dataset: &str,
+    batch: &[u8],
+    signal: Option<OtlpSignal>,
+) -> Result<Sent> {
     match find_publisher(df, dataset)? {
-        Destination::Here => commit_here(df, dataset, batch).await,
+        Destination::Here => commit_here(df, dataset, batch, signal).await,
         Destination::At { id, endpoint, tls } => {
             let answer = send_change_to(
                 dataset,
@@ -844,6 +1004,7 @@ pub async fn send(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> 
                 &endpoint,
                 tls,
                 Change::StagedFiles(batch.to_vec()),
+                signal,
             )
             .await?;
             // Each answer of the writer says whether it commits a batch
@@ -861,7 +1022,12 @@ pub async fn send(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> 
 /// once kept, holding its permit until it ends, even when the caller stops
 /// waiting. Past the bound the caller waits for a permit; a caller that stops
 /// waiting before it has one has started nothing.
-async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> {
+async fn commit_here(
+    df: &DataFusion,
+    dataset: &str,
+    batch: &[u8],
+    signal: Option<OtlpSignal>,
+) -> Result<Sent> {
     let Ok(permit) = Arc::clone(&df.staged_commit_admission)
         .acquire_owned()
         .await
@@ -872,13 +1038,14 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
         }
         .fail();
     };
-    let store = staging_store(df, dataset).await.map_err(|lookup| {
-        let (StoreLookup::NotLoaded(cause) | StoreLookup::Unsupported(cause)) = lookup;
-        Error::NotSent {
-            dataset: dataset.to_string(),
-            cause,
+    let store = match staging_store(df, dataset, signal).await {
+        Ok(store) => store,
+        // Definite: the dataset does not take the batch, however often it is sent.
+        Err(StoreLookup::Replaced(reason)) => return Ok(Sent::Refused { reason }),
+        Err(StoreLookup::NotLoaded(cause) | StoreLookup::Unsupported(cause)) => {
+            return NotSentSnafu { dataset, cause }.fail();
         }
-    })?;
+    };
     let commit = {
         let batch = batch.to_vec();
         let caching = df.caching();
@@ -933,10 +1100,18 @@ async fn send_to(
     url: &str,
     tls: Option<tonic::transport::ClientTlsConfig>,
     batch: &[u8],
+    signal: Option<OtlpSignal>,
 ) -> Result<Sent> {
-    send_change_to(dataset, id, url, tls, Change::StagedFiles(batch.to_vec()))
-        .await
-        .map(|answer| answer.sent)
+    send_change_to(
+        dataset,
+        id,
+        url,
+        tls,
+        Change::StagedFiles(batch.to_vec()),
+        signal,
+    )
+    .await
+    .map(|answer| answer.sent)
 }
 
 async fn send_change_to(
@@ -945,6 +1120,7 @@ async fn send_change_to(
     url: &str,
     tls: Option<tonic::transport::ClientTlsConfig>,
     change: Change,
+    signal: Option<OtlpSignal>,
 ) -> Result<Answer> {
     let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
@@ -990,11 +1166,7 @@ async fn send_change_to(
     let mut client = PublisherServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    let request = PublishRequest {
-        format: FORMAT,
-        dataset: dataset.to_string(),
-        change: Some(change),
-    };
+    let request = publish_request(dataset, change, signal);
     // From here on the batch may reach the publisher.
     let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
         Ok(Ok(reply)) => reply.into_inner(),
@@ -1016,6 +1188,23 @@ async fn send_change_to(
         sent,
         takes_staged_rows,
     })
+}
+
+/// The request that sends `change` of `dataset`, holding `signal`'s records if any, in the
+/// format that tells a publisher to check the signal ([`SIGNAL_FORMAT`]) when there is one.
+fn publish_request(dataset: &str, change: Change, signal: Option<OtlpSignal>) -> PublishRequest {
+    PublishRequest {
+        format: if signal.is_some() {
+            SIGNAL_FORMAT
+        } else {
+            FORMAT
+        },
+        dataset: dataset.to_string(),
+        change: Some(change),
+        signal: signal
+            .map(|signal| signal.name().to_string())
+            .unwrap_or_default(),
+    }
 }
 
 /// The outcome a publisher's reply states.
@@ -1378,7 +1567,7 @@ async fn test_hook_stage(
             .execute_stream()
             .await
             .map_err(|error| error.to_string())?;
-        stage_as(df, &request.dataset, data, slice, number, form).await
+        stage_as(df, &request.dataset, data, slice, number, form, None).await
     };
     let form = request.stage_as();
     let staged = stage(form).await;
@@ -1469,7 +1658,7 @@ async fn test_hook_load(
 
 /// One send of the test hook's batch, as the hook answers it.
 async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_json::Value {
-    match send(df, dataset, batch).await {
+    match send(df, dataset, batch, None).await {
         Ok(Sent::Committed { rows }) => {
             serde_json::json!({ "outcome": "committed", "rows": rows })
         }
@@ -1647,6 +1836,263 @@ pub(crate) mod tests {
                 committed: Some(PublishCommitted { rows: 3 }),
             }
         );
+    }
+
+    /// A dataset's writer is found under every name of its table, before the table loads (from
+    /// the writers kept under the table's names) and after (through the table, which records the
+    /// name the dataset loaded with); never under a name of a table in another catalog or schema.
+    #[tokio::test]
+    async fn a_writer_is_known_under_every_name_of_its_table() {
+        let df = instance(&["--allow-insecure-connections"], "w", "http://127.0.0.1:1").await;
+        let keep = |name: TableReference, writer: &str| {
+            let (_, watch) = tokio::sync::watch::channel(Some(Arc::<str>::from(writer)));
+            df.runtime_status().set_dataset_writer(&name, watch);
+        };
+        // Datasets named `public.ev2` and `other.t`, whose tables are not loaded.
+        keep(TableReference::partial("public", "ev2"), "w2");
+        keep(TableReference::partial("other", "t"), "x");
+        for (name, writer) in [
+            ("public.ev2", "w2"),
+            ("ev2", "w2"),
+            ("spice.public.ev2", "w2"),
+            ("other.t", "x"),
+            ("spice.other.t", "x"),
+        ] {
+            assert_eq!(known_writer(&df, name).as_deref(), Some(writer), "{name}");
+        }
+        for name in [
+            "foo.public.ev2",
+            "foo.other.t",
+            "t",
+            "public.t",
+            "spice.public.t",
+        ] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
+        // Before a table loads, spellings of the table that keep different writers name none,
+        // whichever spelling is asked: a stale entry never wins.
+        keep(TableReference::bare("ev3"), "w3");
+        keep(TableReference::full("spice", "public", "ev3"), "stale");
+        for name in ["ev3", "public.ev3", "spice.public.ev3"] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
+        // A writer kept only under the full name is found under the shorter ones.
+        keep(TableReference::full("spice", "public", "ev4"), "w4");
+        for name in ["ev4", "public.ev4"] {
+            assert_eq!(known_writer(&df, name).as_deref(), Some("w4"), "{name}");
+        }
+        // A spelling whose writer is not elected yet disagrees with one that names a writer.
+        keep(TableReference::bare("ev5"), "w5");
+        let (_, unelected) = tokio::sync::watch::channel(None::<Arc<str>>);
+        df.runtime_status()
+            .set_dataset_writer(&TableReference::partial("public", "ev5"), unelected);
+        for name in ["ev5", "public.ev5", "spice.public.ev5"] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
+        // `instance` keeps writer `w` for `ev`: found under every name of its table before the
+        // table loads, and after, never under a name of `ev` in another schema.
+        for name in ["other.ev", "spice.other.ev"] {
+            assert_eq!(known_writer(&df, name), None, "{name}");
+        }
+        let ev_names = ["ev", "public.ev", "spice.public.ev"];
+        for name in ev_names {
+            assert_eq!(
+                known_writer(&df, name).as_deref(),
+                Some("w"),
+                "{name} before the table loads"
+            );
+        }
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("x", arrow::datatypes::DataType::Int64, true),
+        ]));
+        let mem = || -> Arc<dyn datafusion::datasource::TableProvider> {
+            Arc::new(
+                datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("mem table should be created"),
+            )
+        };
+        // `ev` loads: its table serves `spice.public.ev`. Stale writers kept under its other
+        // spellings, one naming this instance, do not change whom every name of it finds.
+        let mut builder = AcceleratedTable::builder(
+            df.runtime_status(),
+            TableReference::bare("ev"),
+            Arc::new(crate::federated::FederatedTable::new_unchecked(mem())),
+            "test".to_string(),
+            mem(),
+            crate::accelerated::refresh::Refresh::new(
+                crate::component::dataset::acceleration::RefreshMode::Disabled,
+            ),
+            tokio::runtime::Handle::current(),
+        );
+        builder.initial_load_complete(true);
+        let loaded =
+            Arc::new(builder.build().await.expect("table should be built")).table_provider();
+        df.ctx
+            .register_table(
+                TableReference::full("spice", "public", "ev"),
+                Arc::clone(&loaded),
+            )
+            .expect("table should be registered");
+        let here = util::instance_id::instance_id().to_string();
+        keep(TableReference::partial("public", "ev"), "stale");
+        keep(TableReference::full("spice", "public", "ev"), &here);
+        for name in ev_names {
+            assert_eq!(known_writer(&df, name).as_deref(), Some("w"), "{name}");
+            // Staged batches and appends of every name of the table go to that writer.
+            assert!(
+                matches!(find_publisher(&df, name), Ok(Destination::At { ref id, .. }) if id == "w"),
+                "{name}: a staged batch goes to the writer"
+            );
+            assert_eq!(writer_elsewhere(&df, name).as_deref(), Some("w"), "{name}");
+            // The stale entry naming this instance does not make it the publisher: an inline
+            // append is not written here.
+            assert!(
+                matches!(
+                    append_inline_rows(&df, name, &[], None).await,
+                    Ok(PublishOutcome::NotPublisher)
+                ),
+                "{name}: an inline append to a table another instance writes is not written here"
+            );
+        }
+        assert_eq!(known_writer(&df, "foo.public.ev"), None);
+        // A name served through another dataset's table (as a `localpod:` dataset reads its
+        // parent) finds no writer, and takes no inline append.
+        df.ctx
+            .register_table(TableReference::full("spice", "public", "child"), loaded)
+            .expect("table should be registered");
+        assert_eq!(known_writer(&df, "child"), None);
+        assert!(matches!(
+            append_inline_rows(&df, "child", &[], None).await,
+            Ok(PublishOutcome::NotPublisher)
+        ));
+    }
+
+    /// An inline append is written by the instance that writes the table, under every name of
+    /// the table: each spelling's rows are stored, in order.
+    #[tokio::test]
+    async fn an_inline_append_is_written_under_every_name_of_its_table() {
+        let df = instance(&["--allow-insecure-connections"], "w", "http://127.0.0.1:1").await;
+        let here = util::instance_id::instance_id().to_string();
+        let local = TableReference::bare("local");
+        let (_, writer) = tokio::sync::watch::channel(Some(Arc::<str>::from(here.as_str())));
+        df.runtime_status().set_dataset_writer(&local, writer);
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("x", arrow::datatypes::DataType::Int64, true),
+        ]));
+        let mem = || -> Arc<dyn datafusion::datasource::TableProvider> {
+            Arc::new(
+                datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("mem table should be created"),
+            )
+        };
+        let mut builder = AcceleratedTable::builder(
+            df.runtime_status(),
+            local.clone(),
+            Arc::new(crate::federated::FederatedTable::new_unchecked(mem())),
+            "test".to_string(),
+            mem(),
+            crate::accelerated::refresh::Refresh::new(
+                crate::component::dataset::acceleration::RefreshMode::Disabled,
+            ),
+            tokio::runtime::Handle::current(),
+        );
+        builder.write_to_accelerator_only();
+        builder.initial_load_complete(true);
+        let table = builder.build().await.expect("table should be built");
+        df.ctx
+            .register_table(
+                TableReference::full("spice", "public", "local"),
+                Arc::new(table).table_provider(),
+            )
+            .expect("table should be registered");
+        df.mark_dataset_writable(&local)
+            .expect("table should be marked writable");
+        let stored = || async {
+            df.ctx
+                .sql("SELECT x FROM spice.public.local ORDER BY x")
+                .await
+                .expect("query should plan")
+                .collect()
+                .await
+                .expect("query should run")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("x is Int64")
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        };
+        // Each append is stored when it is acknowledged, before the next is sent.
+        let mut expected = Vec::new();
+        for (value, name) in [
+            (1_i64, "local"),
+            (2, "public.local"),
+            (3, "spice.public.local"),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::Int64Array::from(vec![value]))],
+            )
+            .expect("batch should be built");
+            let encoded = encode_inline_rows(&batch, usize::MAX).expect("rows should encode");
+            assert_eq!(encoded.len(), 1);
+            assert!(
+                matches!(
+                    append_inline_rows(&df, name, &encoded[0], None).await,
+                    Ok(PublishOutcome::Committed { rows: 1 })
+                ),
+                "{name}: the writer stores the append"
+            );
+            expected.push(value);
+            assert_eq!(stored().await, expected, "{name}");
+        }
+    }
+
+    /// A batch of a signal's records goes in format 2, which a publisher that reads only
+    /// format 1 refuses before committing anything, rather than commit it unchecked; the
+    /// publisher reads back the signal it was sent, and refuses a request whose format and
+    /// signal disagree.
+    #[test]
+    fn a_batch_of_a_signal_is_sent_in_the_format_that_checks_it() {
+        let change = || Change::InlineRows(vec![1, 2, 3]);
+        let plain = publish_request("d", change(), None);
+        assert_eq!((plain.format, plain.signal.as_str()), (1, ""));
+        assert_eq!(
+            request_signal(&plain).expect("a plain request is read"),
+            None
+        );
+        for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+            let request = publish_request("d", change(), Some(signal));
+            assert_eq!(
+                (request.format, request.signal.as_str()),
+                (2, signal.name())
+            );
+            assert_eq!(
+                request_signal(&request).expect("a signal's request is read"),
+                Some(signal)
+            );
+        }
+        let unnamed = PublishRequest {
+            signal: String::new(),
+            ..publish_request("d", change(), Some(OtlpSignal::Traces))
+        };
+        let named_in_format_1 = PublishRequest {
+            format: FORMAT,
+            ..publish_request("d", change(), Some(OtlpSignal::Traces))
+        };
+        let unknown = PublishRequest {
+            signal: "spans".to_string(),
+            ..publish_request("d", change(), Some(OtlpSignal::Traces))
+        };
+        for request in [unnamed, named_in_format_1, unknown] {
+            let status = request_signal(&request).expect_err("the request is refused");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        }
     }
 
     #[test]
@@ -1974,7 +2420,7 @@ pub(crate) mod tests {
         let stager_args = mtls_args(&pki, "stager");
         let stager_args: Vec<&str> = stager_args.iter().map(String::as_str).collect();
         let stager = instance(&stager_args, "publisher-mtls-a", &url).await;
-        match send(&stager, "ev", b"declaration").await {
+        match send(&stager, "ev", b"declaration", None).await {
             Err(Error::OutcomeUnknown { dataset, cause }) => {
                 assert_eq!(dataset, "ev");
                 assert_eq!(
@@ -1990,7 +2436,7 @@ pub(crate) mod tests {
         let outsider_args = mtls_args(&other, "outsider");
         let outsider_args: Vec<&str> = outsider_args.iter().map(String::as_str).collect();
         let outsider = instance(&outsider_args, "publisher-mtls-b", &url).await;
-        let outcome = send(&outsider, "ev", b"declaration").await;
+        let outcome = send(&outsider, "ev", b"declaration", None).await;
         assert!(
             matches!(&outcome, Err(Error::NotSent { dataset, .. }) if dataset == "ev"),
             "another cluster's certificate is refused before anything is sent: {outcome:?}"
@@ -2018,6 +2464,7 @@ pub(crate) mod tests {
             &url,
             Some(client_tls(&pki, "member")),
             b"declaration",
+            None,
         )
         .await
         {
@@ -2033,6 +2480,7 @@ pub(crate) mod tests {
             &url,
             Some(client_tls(&other, "impostor")),
             b"declaration",
+            None,
         )
         .await;
         // Under TLS 1.3 the client's certificate is checked after the client
@@ -2045,7 +2493,7 @@ pub(crate) mod tests {
         );
 
         let plaintext = instance(&["--allow-insecure-connections"], "publisher-mtls-c", &url).await;
-        let outcome = send(&plaintext, "ev", b"declaration").await;
+        let outcome = send(&plaintext, "ev", b"declaration", None).await;
         assert!(
             matches!(&outcome, Err(Error::NotSent { cause, .. }) if cause.contains("accepts only cluster mTLS, which this instance does not have")),
             "{outcome:?}"
@@ -2055,7 +2503,7 @@ pub(crate) mod tests {
         let quiet = quiet_listener().await;
         let plain_writer = format!("http://{}", quiet.local_addr().expect("listener address"));
         let to_plaintext = instance(&stager_args, "publisher-mtls-d", &plain_writer).await;
-        let outcome = send(&to_plaintext, "ev", b"declaration").await;
+        let outcome = send(&to_plaintext, "ev", b"declaration", None).await;
         assert!(
             matches!(&outcome, Err(Error::NotSent { cause, .. }) if cause.contains("sends them only over cluster mTLS")),
             "{outcome:?}"
@@ -2075,6 +2523,7 @@ pub(crate) mod tests {
             &instance(&[], "publisher-plain-a", &quiet_endpoint).await,
             "ev",
             b"declaration",
+            None,
         )
         .await
         {
@@ -2094,7 +2543,7 @@ pub(crate) mod tests {
             serve(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await)
                 .await;
         let insecure = instance(&["--allow-insecure-connections"], "publisher-plain-b", &url).await;
-        match send(&insecure, "ev", b"declaration").await {
+        match send(&insecure, "ev", b"declaration", None).await {
             Err(Error::OutcomeUnknown { dataset, cause }) => {
                 assert_eq!(dataset, "ev");
                 assert_eq!(
@@ -2121,7 +2570,7 @@ pub(crate) mod tests {
             Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef,
         )])
         .expect("batch");
-        let outcome = append_at(&sender, "ev", "publisher-rows", &batch).await;
+        let outcome = append_at(&sender, "ev", "publisher-rows", &batch, None).await;
         assert_eq!(
             outcome,
             Err(
@@ -2191,6 +2640,7 @@ pub(crate) mod tests {
                 format: FORMAT,
                 dataset: "ev".to_string(),
                 change: Some(Change::StagedFiles(b"declaration".to_vec())),
+                signal: String::new(),
             })
             .await
             .expect_err("the gate refuses it");
@@ -2463,7 +2913,7 @@ pub(crate) mod tests {
         let stager_args = args("stager6");
         let stager_args: Vec<&str> = stager_args.iter().map(String::as_str).collect();
         let stager = instance(&stager_args, "publisher-mtls-6", &url).await;
-        match send(&stager, "ev", b"declaration").await {
+        match send(&stager, "ev", b"declaration", None).await {
             Err(Error::OutcomeUnknown { dataset, cause }) => {
                 assert_eq!(dataset, "ev");
                 assert_eq!(
@@ -2568,6 +3018,7 @@ pub(crate) mod tests {
             format: FORMAT,
             dataset: "ev".to_string(),
             change: Some(Change::StagedFiles(b"declaration".to_vec())),
+            signal: String::new(),
         }
     }
 
@@ -2816,7 +3267,7 @@ pub(crate) mod tests {
         for _ in 0..PUBLISHER_MAX_WAITING_COMMITS {
             if let Ok(answer) = tokio::time::timeout(
                 Duration::from_millis(20),
-                commit_here(&df, "ev", b"declaration"),
+                commit_here(&df, "ev", b"declaration", None),
             )
             .await
             {
@@ -2844,7 +3295,7 @@ pub(crate) mod tests {
         }
         let answer = tokio::time::timeout(
             Duration::from_secs(10),
-            commit_here(&df, "ev", b"declaration"),
+            commit_here(&df, "ev", b"declaration", None),
         )
         .await
         .expect("an own commit is answered once the kept commits ran")
