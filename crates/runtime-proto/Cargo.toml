@@ -9,9 +9,6 @@ repository.workspace = true
 exclude.workspace = true
 
 [dependencies]
-datafusion-common = { workspace = true }
-datafusion-expr = { workspace = true }
-datafusion-physical-plan = { workspace = true }
 prost = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = "0.14"

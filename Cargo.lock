@@ -17848,7 +17848,6 @@ dependencies = [
  "aws-sdk-sts",
  "aws-smithy-http-client",
  "axum",
- "axum-extra",
  "azure_core 0.31.0",
  "azure_data_cosmos",
  "ballista-core",
@@ -17922,18 +17921,14 @@ dependencies = [
  "elasticsearch",
  "evaluate-api",
  "evaluate-chat",
- "event_stream",
  "flate2",
  "flight_client",
  "fundu",
  "futures",
- "gemini-api",
- "gemini-chat",
  "gethostname",
  "globset",
  "governor",
  "graphql-parser",
- "headers-accept",
  "http 1.4.1",
  "http-body 1.0.1",
  "http-body-limit",
@@ -17954,7 +17949,6 @@ dependencies = [
  "linkme",
  "llms",
  "logos",
- "mediatype",
  "messages-api",
  "messages-chat",
  "model-capabilities",
@@ -17976,7 +17970,6 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
  "otlp-logs-decode",
- "package",
  "parking_lot",
  "paste",
  "pem",
@@ -18064,7 +18057,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
- "tonic-health",
  "tools",
  "tower 0.5.3",
  "tower-http 0.6.11",
@@ -18077,7 +18069,6 @@ dependencies = [
  "url",
  "util",
  "utoipa 6.0.0",
- "utoipa-swagger-ui",
  "uuid 1.23.2",
  "vortex",
  "vortex-datafusion",
@@ -18830,9 +18821,6 @@ dependencies = [
 name = "runtime-proto"
 version = "2.5.0-unstable"
 dependencies = [
- "datafusion-common",
- "datafusion-expr",
- "datafusion-physical-plan",
  "prost 0.14.3",
  "tonic",
  "tonic-prost",
@@ -20805,7 +20793,6 @@ dependencies = [
  "rustls",
  "rustyline",
  "secrecy",
- "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -22304,7 +22291,6 @@ dependencies = [
  "arrow-schema",
  "arrow_tools",
  "async-channel",
- "async-openai",
  "async-trait",
  "bytes",
  "chrono",
@@ -23153,19 +23139,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "tonic-health"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcfab99db777fba2802f0dfa861d1628d1ae916fb199d29819941f139ae85082"
-dependencies = [
- "prost 0.14.3",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
