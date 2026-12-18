@@ -584,7 +584,8 @@ fn nanoseconds(batches: &[RecordBatch], index: usize) -> Result<Vec<i64>, anyhow
 /// as a nanosecond timestamp's. A value inside the narrower range must arrive as the
 /// instant `PostgreSQL` holds, on the two ends and before 1970 too; a value outside it
 /// must fail the query with the column, the value and the range, never arrive as
-/// another instant.
+/// another instant. The value is the user's data, not a fault of Spice, so the error
+/// must not ask them to report a bug.
 #[tokio::test]
 async fn a_timestamp_is_read_exactly_or_refused() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
@@ -671,7 +672,7 @@ async fn a_timestamp_is_read_exactly_or_refused() -> Result<(), anyhow::Error> {
                         )),
                         Err(error) => {
                             let error = format!("{error:#}");
-                            if !error.contains(&expected) {
+                            if !error.contains(&expected) || error.contains("Report a bug") {
                                 failures.push(format!(
                                     "{query}: failed with `{error}`, expected `{expected}`"
                                 ));
