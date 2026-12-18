@@ -197,8 +197,8 @@ steps:
   - query: SELECT "DocId" FROM text_search(docs, 'zucchini')
     oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'zucchini')
     expect-empty: true
-  # The view over `docs` matches the same rows from its own acceleration.
-  - refresh: docs_view
+  # The view over `docs` matches the same rows from its own acceleration,
+  # loaded once `docs` was ready.
   - query: SELECT "DocId" FROM text_search(docs_view, 'apple') ORDER BY "DocId"
     oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
   - query: SELECT "DocId" FROM text_search(docs_view, '"apple pie"') ORDER BY "DocId"
