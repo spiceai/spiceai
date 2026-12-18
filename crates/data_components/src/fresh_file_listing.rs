@@ -542,11 +542,12 @@ mod tests {
         );
     }
 
-    /// Object-store LIST and HEAD requests, counted.
+    /// Object-store LIST and HEAD requests, counted, and the prefix of each LIST.
     #[derive(Debug, Default)]
     struct RequestCounts {
         list: AtomicUsize,
         head: AtomicUsize,
+        list_prefixes: parking_lot::Mutex<Vec<String>>,
     }
 
     impl RequestCounts {
@@ -564,6 +565,16 @@ mod tests {
         counts: RequestCounts,
     }
 
+    impl CountingStore {
+        fn record_list(&self, prefix: Option<&ObjectPath>) {
+            self.counts.list.fetch_add(1, Ordering::SeqCst);
+            self.counts
+                .list_prefixes
+                .lock()
+                .push(prefix.map(ToString::to_string).unwrap_or_default());
+        }
+    }
+
     impl std::fmt::Display for CountingStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "CountingStore")
@@ -576,7 +587,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.counts.list.fetch_add(1, Ordering::SeqCst);
+            self.record_list(prefix);
             self.inner.list(prefix)
         }
 
@@ -584,7 +595,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> object_store::Result<ListResult> {
-            self.counts.list.fetch_add(1, Ordering::SeqCst);
+            self.record_list(prefix);
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -770,5 +781,189 @@ mod tests {
                 "{label}: expected missing-source error, got {err:?}"
             );
         }
+    }
+
+    /// The prefix of every LIST `sql` sends, checking it answers `rows`.
+    async fn lists_per_query(
+        ctx: &SessionContext,
+        store: &CountingStore,
+        sql: &str,
+        rows: i64,
+    ) -> Vec<String> {
+        store.counts.list_prefixes.lock().clear();
+        assert_eq!(count(ctx, sql).await, rows, "{sql}");
+        std::mem::take(&mut *store.counts.list_prefixes.lock())
+    }
+
+    /// A `ListingTable` over `url` partitioned by `day`, the way a file dataset builds it,
+    /// with the empty-listing check (`guarded`) or without the layer at all.
+    fn day_partitioned(url: &str, guarded: bool) -> Arc<dyn TableProvider> {
+        let url = ListingTableUrl::parse(url).expect("listing url");
+        let config = ListingTableConfig::new(url.clone())
+            .with_listing_options(
+                ListingOptions::new(Arc::new(ParquetFormat::default()))
+                    .with_file_extension(".parquet")
+                    .with_table_partition_cols(vec![("day".to_string(), DataType::Utf8)]),
+            )
+            .with_schema(Arc::new(Schema::new(vec![Field::new(
+                "id",
+                DataType::Int64,
+                false,
+            )])));
+        let table: Arc<dyn TableProvider> =
+            Arc::new(ListingTable::try_new(config).expect("listing table"));
+        if guarded {
+            FreshFileListingLayer::over_rejecting_empty(
+                table,
+                vec![url],
+                "facts",
+                parquet_is_data_file,
+            )
+        } else {
+            table
+        }
+    }
+
+    /// The layer drops the cached listing before every scan, so every scan misses the
+    /// list-files cache. A scan whose partition filter names one partition lists only
+    /// that partition, every time, not the whole dataset. A scan that finds no file in
+    /// its partition then lists the dataset once to check that the source still has a
+    /// data file.
+    #[tokio::test]
+    async fn a_partition_filtered_scan_lists_only_its_partition() {
+        let ctx = SessionContext::new();
+        let store = Arc::new(CountingStore {
+            inner: InMemory::new(),
+            counts: RequestCounts::default(),
+        });
+        for (day, ids) in [("1", 1..=10), ("2", 11..=30)] {
+            store
+                .inner
+                .put(
+                    &ObjectPath::from(format!("facts/day={day}/part-0.parquet")),
+                    parquet_payload(ids),
+                )
+                .await
+                .expect("put partition file");
+        }
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("memory://probe").expect("store url"),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        ctx.register_table("t", day_partitioned("memory://probe/facts/", true))
+            .expect("register");
+
+        let in_partition = "SELECT count(*) FROM t WHERE day = '2'";
+        for _ in 0..2 {
+            assert_eq!(
+                lists_per_query(&ctx, &store, in_partition, 20).await,
+                ["facts/day=2"]
+            );
+        }
+        assert_eq!(
+            lists_per_query(&ctx, &store, "SELECT count(*) FROM t", 30).await,
+            ["facts"]
+        );
+        assert_eq!(
+            lists_per_query(&ctx, &store, in_partition, 20).await,
+            ["facts/day=2"]
+        );
+        assert_eq!(
+            lists_per_query(&ctx, &store, "SELECT count(*) FROM t WHERE day = '9'", 0).await,
+            ["facts/day=9", "facts"]
+        );
+    }
+
+    /// Tables that share a list-files cache entry (a guarded and a plain table over the
+    /// same path) and a table over another path, scanned one after another and at
+    /// overlapping times: each answers its own rows. A partition-filtered scan's listing
+    /// is never cached as the table's listing, so the plain table, which keeps its cached
+    /// listing, never reads one partition as the whole table. Removing the source files
+    /// fails only the dataset whose files are gone.
+    #[tokio::test]
+    async fn scans_sharing_a_list_files_cache_each_read_their_own_rows() {
+        let ctx = SessionContext::new();
+        let store = Arc::new(CountingStore {
+            inner: InMemory::new(),
+            counts: RequestCounts::default(),
+        });
+        let files = [
+            ("facts/day=1/part-0.parquet", 1..=10),
+            ("facts/day=2/part-0.parquet", 11..=30),
+            ("other/day=1/part-0.parquet", 31..=35),
+        ];
+        for (path, ids) in files.clone() {
+            store
+                .inner
+                .put(&ObjectPath::from(path), parquet_payload(ids))
+                .await
+                .expect("put partition file");
+        }
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("memory://probe").expect("store url"),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        ctx.register_table("t", day_partitioned("memory://probe/facts/", true))
+            .expect("register t");
+        ctx.register_table("p", day_partitioned("memory://probe/facts/", false))
+            .expect("register p");
+        ctx.register_table("o", day_partitioned("memory://probe/other/", true))
+            .expect("register o");
+
+        // The guarded table's partition scan misses the cache and lists one partition;
+        // the plain table sharing its cache entry then still reads every partition.
+        assert_eq!(
+            count(&ctx, "SELECT count(*) FROM t WHERE day = '2'").await,
+            20
+        );
+        assert_eq!(count(&ctx, "SELECT count(*) FROM p").await, 30);
+        assert_eq!(
+            count(&ctx, "SELECT count(*) FROM p WHERE day = '1'").await,
+            10
+        );
+
+        for _ in 0..20 {
+            let (t_day2, p_all, o_day1, t_all, p_day2) = tokio::join!(
+                count(&ctx, "SELECT count(*) FROM t WHERE day = '2'"),
+                count(&ctx, "SELECT count(*) FROM p"),
+                count(&ctx, "SELECT count(*) FROM o WHERE day = '1'"),
+                count(&ctx, "SELECT count(*) FROM t"),
+                count(&ctx, "SELECT count(*) FROM p WHERE day = '2'"),
+            );
+            assert_eq!((t_day2, p_all, o_day1, t_all, p_day2), (20, 30, 5, 30, 20));
+        }
+
+        // A partition with no file left answers zero rows while the source has a file.
+        store
+            .inner
+            .delete(&ObjectPath::from(files[1].0))
+            .await
+            .expect("delete day=2 file");
+        assert_eq!(
+            count(&ctx, "SELECT count(*) FROM t WHERE day = '2'").await,
+            0
+        );
+        assert_eq!(count(&ctx, "SELECT count(*) FROM t").await, 10);
+
+        // With every file of `facts` gone, its scans fail; the other path still reads.
+        store
+            .inner
+            .delete(&ObjectPath::from(files[0].0))
+            .await
+            .expect("delete day=1 file");
+        for sql in [
+            "SELECT count(*) FROM t WHERE day = '1'",
+            "SELECT count(*) FROM t",
+        ] {
+            let err = sql_err(&ctx, sql).await;
+            assert!(
+                err.contains("No data files are yet available for dataset facts"),
+                "{sql}: expected missing-source error, got {err:?}"
+            );
+        }
+        assert_eq!(
+            count(&ctx, "SELECT count(*) FROM o WHERE day = '1'").await,
+            5
+        );
     }
 }
