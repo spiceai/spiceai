@@ -1143,16 +1143,14 @@ impl Inner {
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = match inline_table_stats(
-            &stats.statistics_blob,
-            self.config.log.spill_above_bytes,
-        ) {
-            Some(inline) => inline,
-            None => {
-                self.stats_blob(&stats.table_id, &stats.statistics_blob)
-                    .await?
-            }
-        };
+        let blob =
+            match inline_table_stats(&stats.statistics_blob, self.config.log.spill_above_bytes) {
+                Some(inline) => inline,
+                None => {
+                    self.stats_blob(&stats.table_id, &stats.statistics_blob)
+                        .await?
+                }
+            };
         let ndv = match &stats.ndv_sketches {
             Some(bytes) => Some(self.stats_blob(&stats.table_id, bytes).await?),
             None => None,
