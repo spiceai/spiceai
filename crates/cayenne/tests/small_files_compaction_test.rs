@@ -1319,9 +1319,9 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
-/// An append-only table sorted on `id`, with `vortex_config`, whose memory pool
-/// gives one merge room for `runs` sorted runs (half the pool over 8 MiB a
-/// run). The pool holds 1 MiB more,
+/// An append-only table of `schema`, keyed by the column `partition_column`
+/// if any (a partition key, so each file holds one key), sorted on `id`, with `vortex_config`, whose memory pool gives one merge
+/// room for `runs` sorted runs (half the pool over 8 MiB a run). The pool holds 1 MiB more,
 /// so the few bytes other consumers keep reserved (a delete's state) leave a
 /// merge its `runs` instead of one fewer.
 async fn sorted_table_with_room_for_runs(
@@ -1329,6 +1329,8 @@ async fn sorted_table_with_room_for_runs(
     name: &str,
     runs: usize,
     vortex_config: VortexConfig,
+    schema: Arc<Schema>,
+    partition_column: Option<&str>,
 ) -> Result<(Arc<CayenneTableProvider>, SessionContext, String), Box<dyn std::error::Error>> {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -1336,7 +1338,7 @@ async fn sorted_table_with_room_for_runs(
 
     let options = CreateTableOptions {
         table_name: name.to_string(),
-        schema: pk_schema(),
+        schema,
         primary_key: Vec::new(),
         on_conflict: None,
         base_path: fixture.data_store.base_path(name),
@@ -1349,10 +1351,25 @@ async fn sorted_table_with_room_for_runs(
         )))
         .build_arc()?;
     let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
+    let key = partition_column.map(|column| {
+        vec![cayenne::provider::partition_key::PartitionKeyField {
+            name: column.to_string(),
+            expression: column.to_string(),
+            expr: col(column),
+        }]
+    });
     let table = Arc::new(
         fixture
             .data_store
-            .create(catalog, Arc::clone(&runtime_env), options)
+            .create_with(
+                catalog,
+                Arc::clone(&runtime_env),
+                options,
+                |builder| match key {
+                    Some(key) => builder.with_partition_key(key),
+                    None => builder,
+                },
+            )
             .await
             .expect("create_table"),
     );
@@ -1392,6 +1409,8 @@ async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
             compaction_trigger_files: WRITES,
             ..aggressive_sorted_compaction_config()
         },
+        Arc::clone(&schema),
+        None,
     )
     .await?;
 
@@ -1460,6 +1479,8 @@ async fn sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_
             compaction_trigger_files: WRITES,
             ..aggressive_sorted_compaction_config()
         },
+        Arc::clone(&schema),
+        None,
     )
     .await?;
 
@@ -1549,8 +1570,24 @@ fn interleaved_write_ids(rows: &[i64], write: usize) -> Vec<i64> {
     (0..rows[write]).map(|row| row * writes + offset).collect()
 }
 
+/// The batch of `ids` for [`pass_over_three_sorted_small_files`]: with
+/// `partition`, a third column `part` holding it on every row.
+fn ids_batch(schema: &Arc<Schema>, ids: Vec<i64>, partition: Option<&str>) -> RecordBatch {
+    let batch = make_batch_from_ids(&pk_schema(), ids);
+    let Some(partition) = partition else {
+        return batch;
+    };
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(StringArray::from(vec![
+        partition;
+        batch.num_rows()
+    ])));
+    RecordBatch::try_new(Arc::clone(schema), columns).expect("test batch is valid")
+}
+
 /// Three interleaved writes of `rows` rows into a sorted append-only table at a
-/// 2 MiB target, whose pool gives one merge room for 2 runs and whose pass is
+/// 2 MiB target (with `partition`, partitioned by a column `part` that holds
+/// it on every row, so every file is of one key), whose pool gives one merge room for 2 runs and whose pass is
 /// due at 3 files, a pick taking at most 3. Returns the sizes of the files the
 /// same writes make in a table whose pass is never due (smallest first), and
 /// the ids of each file of the table once its pass ran, fewest first.
@@ -1562,8 +1599,17 @@ async fn pass_over_three_sorted_small_files(
     fixture: &common::TestFixture,
     name: &str,
     rows: [i64; 3],
+    partition: Option<&str>,
 ) -> Result<(Vec<u64>, Vec<Vec<i64>>), Box<dyn std::error::Error>> {
-    let schema = pk_schema();
+    let schema = match partition {
+        Some(_) => Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, false),
+            Field::new("part", DataType::Utf8, false),
+        ])),
+        None => pk_schema(),
+    };
+    let partition_column = partition.map(|_| "part");
     let config = |trigger_files: usize| VortexConfig {
         target_vortex_file_size_mb: 2,
         compaction_trigger_files: trigger_files,
@@ -1571,11 +1617,18 @@ async fn pass_over_three_sorted_small_files(
         ..aggressive_sorted_compaction_config()
     };
 
-    let (probe, _probe_ctx, _probe_id) =
-        sorted_table_with_room_for_runs(fixture, &format!("{name}_probe"), 2, config(1000)).await?;
+    let (probe, _probe_ctx, _probe_id) = sorted_table_with_room_for_runs(
+        fixture,
+        &format!("{name}_probe"),
+        2,
+        config(1000),
+        Arc::clone(&schema),
+        partition_column,
+    )
+    .await?;
     for write in 0..rows.len() {
         let ids = interleaved_write_ids(&rows, write);
-        common::insert_batch(&probe, make_batch_from_ids(&schema, ids)).await?;
+        common::insert_batch(&probe, ids_batch(&schema, ids, partition)).await?;
     }
     let mut sizes: Vec<u64> = probe
         .list_snapshot_files_with_sizes(&probe.current_snapshot_id())
@@ -1587,11 +1640,18 @@ async fn pass_over_three_sorted_small_files(
     sizes.sort_unstable();
     eprintln!("{name}: probe file sizes {sizes:?}");
 
-    let (table, ctx, _table_id) =
-        sorted_table_with_room_for_runs(fixture, name, 2, config(rows.len())).await?;
+    let (table, ctx, _table_id) = sorted_table_with_room_for_runs(
+        fixture,
+        name,
+        2,
+        config(rows.len()),
+        Arc::clone(&schema),
+        partition_column,
+    )
+    .await?;
     for write in 0..rows.len() {
         let ids = interleaved_write_ids(&rows, write);
-        common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
+        common::insert_batch(&table, ids_batch(&schema, ids, partition)).await?;
     }
     let Some((_snap, files)) =
         wait_until_current_snapshot_compacts(&table, fixture, name, rows.len()).await?
@@ -1645,11 +1705,39 @@ test_on_data_store!(sorted_small_file_pass_picks_within_one_merge_by_the_size_ru
 async fn sorted_small_file_pass_picks_within_one_merge_by_the_size_rule(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    repick_within_one_merge_by_the_size_rule(&fixture, "sorted_pass_repick", None).await
+}
+
+/// Keyed tables need the object-native metastore, so this runs on it whatever
+/// data store the suite targets.
+#[test]
+fn sorted_partitioned_small_file_pass_picks_within_one_merge_by_the_size_rule_on_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        sorted_partitioned_small_file_pass_picks_within_one_merge_by_the_size_rule,
+    )
+}
+/// [`sorted_small_file_pass_picks_within_one_merge_by_the_size_rule`] on a
+/// partitioned table whose files are all of one key, which the keyed picker
+/// selects: within a key, too, the pass merges the window the size rule
+/// allows rather than the key's smallest files.
+async fn sorted_partitioned_small_file_pass_picks_within_one_merge_by_the_size_rule(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    repick_within_one_merge_by_the_size_rule(&fixture, "sorted_keyed_pass_repick", Some("p0")).await
+}
+
+async fn repick_within_one_merge_by_the_size_rule(
+    fixture: &common::TestFixture,
+    name: &str,
+    partition: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     const TINY_MAX: u64 = 32 * 1024;
     const SMALL_MAX: u64 = 512 * 1024;
     let rows = [1_100, 3_300, 5_500];
     let (sizes, file_ids) =
-        pass_over_three_sorted_small_files(&fixture, "sorted_pass_repick", rows).await?;
+        pass_over_three_sorted_small_files(fixture, name, rows, partition).await?;
     let [a, b, c] = sizes[..] else {
         panic!("one file a write: {sizes:?}");
     };
@@ -1681,7 +1769,7 @@ async fn sorted_small_file_pass_trims_when_no_pick_within_one_merge_qualifies(
     const SMALL_MAX: u64 = 512 * 1024;
     let rows = [1_100, 3_300, 7_500];
     let (sizes, file_ids) =
-        pass_over_three_sorted_small_files(&fixture, "sorted_pass_trim", rows).await?;
+        pass_over_three_sorted_small_files(&fixture, "sorted_pass_trim", rows, None).await?;
     let [a, b, c] = sizes[..] else {
         panic!("one file a write: {sizes:?}");
     };
