@@ -639,8 +639,7 @@ fn request_path(lease: &Path) -> Path {
     let mut parts: Vec<_> = lease.parts().collect();
     let file = parts
         .pop()
-        .map(|part| part.as_ref().trim_end_matches(".json").to_string())
-        .unwrap_or_default();
+        .map_or_default(|part| part.as_ref().trim_end_matches(".json").to_string());
     Path::from_iter(parts).join(format!("{file}-request.json"))
 }
 

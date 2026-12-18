@@ -557,7 +557,7 @@ mod tests {
                 .collect();
             let (payload, stream_len) =
                 splice(&parted.iter().collect::<Vec<_>>()).expect("equal leads and trails");
-            let mut expected = lead.clone();
+            let mut expected = lead;
             for middle in &middles {
                 expected.extend_from_slice(middle);
             }

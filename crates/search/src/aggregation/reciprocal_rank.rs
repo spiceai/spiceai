@@ -422,11 +422,7 @@ fn are_types_compatible(t1: &DataType, t2: &DataType) -> bool {
     let is_string_type =
         |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
 
-    if is_string_type(t1) && is_string_type(t2) {
-        return true;
-    }
-
-    false
+    is_string_type(t1) && is_string_type(t2)
 }
 
 /// Generates the LogicalPlan for the RRF aggregation using LogicalPlanBuilder API.

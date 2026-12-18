@@ -583,7 +583,7 @@ impl Domain {
                             },
                         });
                     }
-                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
+                    let message = reading_back.map_or_default(|(_, message, _)| message);
                     return Err(CatalogError::InvalidOperationNoSource { message });
                 }
             }
@@ -2578,8 +2578,7 @@ impl BlobHolds {
         self.0
             .lock()
             .get(table_id)
-            .map(|keys| keys.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|keys| keys.iter().cloned().collect())
     }
 }
 

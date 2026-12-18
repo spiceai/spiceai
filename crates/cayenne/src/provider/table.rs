@@ -9443,8 +9443,7 @@ impl ColdGcMarksRegistry {
                 marks: released
                     .remove(key)
                     .filter(|released| !released.expired(now))
-                    .map(|released| released.marks)
-                    .unwrap_or_default(),
+                    .map_or_default(|released| released.marks),
                 holders: 0,
             });
         held.holders += 1;
@@ -35788,14 +35787,13 @@ impl CayenneTableProvider {
         let (written_statistics, written_partition, sketch_pending) = self
             .uncommitted_files
             .written_record(file_name)
-            .map(|record| {
+            .map_or_default(|record| {
                 (
                     record.statistics,
                     record.partition_values,
                     record.sketch_pending,
                 )
-            })
-            .unwrap_or_default();
+            });
         let written_statistics = written_statistics.filter(|_| self.records_file_statistics());
         let statistics =
             written_statistics.or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
@@ -37785,8 +37783,7 @@ impl CayenneTableProvider {
             // synchronous statistics path consistent with the new snapshot.
             let covered_files = manifest_listed
                 .as_ref()
-                .map(|files| files.iter().map(|(key, _)| key.clone()).collect())
-                .unwrap_or_default();
+                .map_or_default(|files| files.iter().map(|(key, _)| key.clone()).collect());
             let statistics = self.begin_rewrite_statistics(input_epoch).await;
             // The survivors' files are read with the fence released, so scans
             // are not held behind the read.
@@ -47398,8 +47395,7 @@ impl CayenneTableProvider {
             .read()
             .carried_ndv
             .as_ref()
-            .map(|carried| carried.files.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|carried| carried.files.iter().cloned().collect());
         if let Err(error) = self
             .sketch_unsketched_files_except(&covered, ResketchPass::Background)
             .await

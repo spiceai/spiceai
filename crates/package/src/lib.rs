@@ -698,7 +698,7 @@ where
             let file_path =
                 PathBuf::from(component_ref.r#ref.clone()).join(format!("{component_name}.yaml"));
             linked_files.push(PathReference::Retrieved {
-                file_path: file_path.clone(),
+                file_path,
                 file_bytes: component_bytes.clone(),
             });
 
