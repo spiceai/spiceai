@@ -2463,6 +2463,13 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     )
     .await;
     eprintln!("A's registered runs: {before:?}");
+    if matches!(check, ReplicaIndexCheck::Stalled) {
+        // Drain statistics commits so the stalled-load check follows a single version.
+        writer
+            .flush_pending_maintenance()
+            .await
+            .expect("settle post-write maintenance before stalling a run");
+    }
     signal_index_test_step(directory, "runs-registered").await;
 
     if matches!(check, ReplicaIndexCheck::MovingHead) {
@@ -2514,7 +2521,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             wait_for_index_test_step(directory, &format!("corrupt-checked-{}", version - 1)).await;
             a.insert(100 + version, 100 + version)
                 .await
-                .expect("commit a new version while the corrupt run is registered");
+                .expect("commit a new version while the original run is registered");
             wait_for_runs(&a, &objects, &table_id, "persist the new run", |runs, _| {
                 runs.len() == usize::try_from(version + 1).expect("positive run count")
                     && runs.contains(&before[0])
@@ -2639,7 +2646,16 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     } else {
         assert_eq!(b.count_and_sum().await, (0, 0));
     }
-    if check.starts_with_saved_run()
+    if matches!(check, ReplicaIndexCheck::Stalled) {
+        let head = b
+            .native
+            .dataset_log(TABLE)
+            .expect("dataset log")
+            .join("head");
+        // Keep automatic refresh from following a head before the writer drains maintenance.
+        b.requests
+            .gate_polls(move |path| path == &head || is_lookup_run(path));
+    } else if check.starts_with_saved_run()
         || matches!(
             check,
             ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
@@ -3081,7 +3097,23 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .try_grow(POOL_BYTES - runtime.memory_pool.reserved() - 4096)
                 .expect("leave less than the run's minimum 8 KiB admission");
             b.requests.open_reads();
+            let before = b.requests.log().len();
             let followed = replica.follow_committed_revision().await;
+            let full_gets = b
+                .requests
+                .log()
+                .into_iter()
+                .skip(before)
+                .filter(|request| {
+                    request.op == Op::Get
+                        && is_lookup_run(&request.path)
+                        && request.mode.contains("range: None")
+                })
+                .count();
+            assert_eq!(
+                full_gets, 0,
+                "memory admission must precede the run download"
+            );
             drop(blocker);
             followed.expect("adopt the data when the run cannot fit in memory");
             assert_replica_rows(&b, 100).await;
@@ -3091,7 +3123,9 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .expect("verify coverage after admission refusal");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
             assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
-            eprintln!("Replica adopted rows 1..=100 with one uncovered file after memory refusal");
+            eprintln!(
+                "Replica adopted rows 1..=100 with one uncovered file and {full_gets} full run GETs after memory refusal"
+            );
         }
         ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt => {
             let follow = tokio::spawn({
@@ -3104,26 +3138,28 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             let files = stored_run_files(&objects).await;
             assert_eq!(files.len(), 1);
             let run_path = Path::from(files[0].as_str());
-            if matches!(check, ReplicaIndexCheck::Corrupt) {
-                let mut body = objects
+            let original = if matches!(check, ReplicaIndexCheck::Corrupt) {
+                let original = objects
                     .get(&run_path)
                     .await
                     .expect("read the registered run")
                     .bytes()
                     .await
-                    .expect("read the registered run body")
-                    .to_vec();
+                    .expect("read the registered run body");
+                let mut body = original.to_vec();
                 *body.last_mut().expect("checksum byte") ^= 1;
                 objects
                     .put(&run_path, body.into())
                     .await
                     .expect("corrupt the checksum before GET");
+                Some(original)
             } else {
                 objects
                     .delete(&run_path)
                     .await
                     .expect("delete the registered file before GET");
-            }
+                None
+            };
             b.requests.open_reads();
             follow
                 .await
@@ -3135,7 +3171,9 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .await
                 .expect("compare the uncovered file with Vortex");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
-            if matches!(check, ReplicaIndexCheck::Corrupt) {
+            if let Some(original) = original {
+                use crate::common::lookup_index::counters;
+
                 let full_gets = || {
                     b.requests
                         .log()
@@ -3146,22 +3184,39 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                         .count()
                 };
                 assert_eq!(full_gets(), 1, "the replica fetched the corrupt run once");
+                assert_eq!(counters(&replica).builds_started, 0);
+                objects
+                    .put(&run_path, original.into())
+                    .await
+                    .expect("restore the original run before the next version");
+                replica.set_replica_view_lag(Duration::ZERO);
                 for version in 1..=3 {
                     signal_index_test_step(path, &format!("corrupt-checked-{}", version - 1)).await;
                     wait_for_index_test_step(path, &format!("new-version-{version}")).await;
                     assert_replica_rows(&b, 100 + version).await;
+                    assert_eq!(
+                        full_gets(),
+                        2,
+                        "fetch the restored run on the next version and reuse it thereafter (version {version})"
+                    );
+                    let coverage = replica
+                        .verify_lookup_index_against_read_back()
+                        .await
+                        .expect("compare the loaded runs with Vortex");
+                    assert_eq!(
+                        (coverage.files, coverage.uncovered_files),
+                        (usize::try_from(version + 1).expect("positive run count"), 0)
+                    );
+                    assert!(coverage.agrees());
+                    assert_replica_point_lookup(&b, 37).await;
+                    let builds = counters(&replica).builds_started;
+                    assert_eq!(builds, 0);
+                    eprintln!(
+                        "Replica version {version}: exact rows 1..={}, point lookup (37, 370), {} full GETs of the original run, builds_started={builds}",
+                        100 + version,
+                        full_gets()
+                    );
                 }
-                let coverage = replica
-                    .verify_lookup_index_against_read_back()
-                    .await
-                    .expect("compare the new runs with Vortex");
-                assert_eq!((coverage.files, coverage.uncovered_files), (3, 1));
-                assert_eq!(
-                    full_gets(),
-                    1,
-                    "the replica must not refetch the corrupt run"
-                );
-                eprintln!("Replica fetched the corrupt run once across three later versions");
             }
             assert_replica_index_writes(&b, &replica).await;
         }
