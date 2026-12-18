@@ -82,6 +82,7 @@ GET of a block (at the cache's block size) an earlier GET already fetched.
 The cache's volume is fixed and roomy (1 PiB free), so `--disk-mb` alone sets
 its capacity whatever the machine's free space. Its directory is a fresh
 temporary directory per run unless `--cache-dir` is given.
+The warm tier keeps open at most half the shell's open-file limit of slab files (`ulimit -n`); `spiced` raises its own limit at startup, so run the tool with `ulimit -n` of at least 16384 to measure what `spiced` would do.
 
 ### Against RustFS
 
@@ -103,7 +104,7 @@ model on top.
 ## Workloads
 
 Every object's bytes follow from its path, so every byte read is checked
-against the source; a run with a wrong byte fails. Objects are named as
+against the source; a run with a wrong byte fails. Reads above 64 KiB are checked on the blocking pool, so the check does not hold a worker of the runtime under test. Objects are named as
 Cayenne names them (`<root>/cayenne/v1/datasets/<table>/data/g<gen>/<n>.vortex`,
 deletion vectors under `deletions/…arrow`), so the shipped binding decides
 what is cached. A request's latency counts from when it was due, not when it
@@ -144,20 +145,28 @@ The layout study's mixed workload. At `--size-scale 1`:
 | `b` | 8 × 64 MiB | lookups, analytical reads (1 of 3 queries) |
 | `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
 | `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` (15) by uploads through the cache, then the old generation evicted (`evict_unreferenced`) and deleted |
-| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups read the newest file not read yet (class `fresh`), else one of the newest 16 (class `lookup`) |
+| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups read the newest file old enough and not read yet (class `fresh`), else one of the 16 files read first most recently (class `lookup`) |
 | `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
 
 Lookups at `--lookup-rate` (2,000/s) pick one of `b c d e f g` uniformly and a
 file 90 % of the time in its first quarter; a pick of `f` reads the newest
-committed file no lookup has read yet, class `fresh` (its age since the
-commit is recorded, `fresh_age`), and only when every file was read, one of
-the 16 newest, class `lookup`. So `fresh` is each file's first read whatever
-the write rate, and repeat reads of `f` count as `lookup`; sizes follow the recorded mix (62 %
+committed file at least `--fresh-min-age-secs` (0) old that no lookup has read
+yet, class `fresh` (its age since the commit is recorded, `fresh_age`), and
+when there is none, one of the 16 files read first most recently, class
+`lookup`; before any file was read, a file of `g`. A repeat read takes only a
+file already read, so `fresh` is each file's first read whatever the write
+rate, and repeat reads of `f` count as `lookup`. With `--fresh-min-age-secs N`
+a first read takes the newest file at least N seconds old, which measures a
+new file first queried after the warm tier had time to free its copy; files
+younger than N are not read at all. With 0 the repeat files are the newest
+ones whenever every file was read. Sizes follow the recorded mix (62 %
 4–64 KiB, 35 % 64 KiB–1 MiB, 3 % 1–8 MiB), or 4–64 KiB with `--lookup-sizes
 small`. Analytical queries at `--query-rate` (0.5/s) read 4 runs of 1–16 MiB
 per file of their table, 8 in flight; class `query` is the whole query, class
-`analytical` each read. Uploads share `--write-mib-s` (32; the layout study's
-high rate was 256), half each to `e` and `f`, open loop. Phases `warm`
+`analytical` each read; the reads of a query, and of the scan of `h`, each run
+as their own task, so one read's byte check does not delay the others.
+Uploads share `--write-mib-s` (32; the layout study's high rate was 256),
+half each to `e` and `f`, open loop. Phases `warm`
 (`--warm-secs`, 30) and `measured` (`--secs`, 60). Budget default 6,144 MiB.
 
 ### `replay`: a recorded access log
@@ -193,7 +202,7 @@ so queueing is understated.
 | `--arm disk\|none` | `disk` | `none`: the store alone, the no-cache baseline |
 | `--disk-mb` | per workload | the cache budget |
 | `--block-kib` | 1024 | block size |
-| `--slab-mib` | quarter of the budget, at most 256 | slab size |
+| `--slab-mib` | 16, or an eighth of a budget under 128 MiB | slab size, of both write streams |
 | `--eviction value-per-byte\|least-recently-read` | `value-per-byte` | which slab a reclaim takes first: least worth per byte by the read-frequency sketch (shipped), or the slab whose newest read is oldest |
 | `--write-through on\|off` | `on` | `off`: uploads through the cache are not copied into it |
 | `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |
@@ -246,7 +255,7 @@ One JSON line per run and phase:
 | `run_canary_planted` | `--canary slow-read`, run-wide so far: `reads` delayed, `mean_us` and `max_us` of the delay actually planted (`null` without the canary) |
 | `open_secs` | `restart` phases: the reopen |
 | `table_e_refreshes_failed` | `mix`: refreshes not published because an upload failed |
-| `fresh_age`, `fresh_store_reads`, `fresh_never_read` | `mix`, with `fresh` reads: the files' age at their first read (`n`, `p50_ms`, `p99_ms`, `max_ms`); first reads that reached the store (a GET of the file; a repeat read racing the first can add one); committed files dropped unread after 4,096 waited |
+| `fresh_age`, `fresh_store_reads`, `fresh_never_read` | `mix`, with `fresh` reads: the files' age at their first read (`n`, `min_ms`, `p50_ms`, `p99_ms`, `max_ms`); first reads that reached the store (a GET of the file; a repeat read racing the first can add one); old-enough files dropped unread after 4,096 waited |
 | `write_path` | the cache's write path in the phase (`null` on `--arm none`), from `object_store_cache::testing::take_write_path` (feature `test-util`; no metric or log carries it): queue-full drops by where (`dropped_fill_queue_bytes`: a read's fills, the fill queue full; `dropped_backlog_full_bytes`: uploaded bytes, the write-through backlog full; `dropped_partial_after_gap_bytes`: the rest of a block a backlog gap cut short; `dropped_other_queue_full_bytes`: the cache's queue-full count less those three, 0 unless a site is missed), `backlog_held_bytes` at the phase's end and `backlog_peak_bytes` since the previous phase's line, `upload_lane_waits` and `upload_lane_wait_ms` (upload blocks that found the upload lane, 64 blocks, full), and `commit_to_insert` (per upload whose last block was inserted: `n`, `p50_ms`, `p99_ms`, `max_ms` from the store's answer to that insert) |
 | `bulk_deletes_not_replayed`, `role`, `requests` | `replay` |
 
@@ -284,8 +293,8 @@ reference = "shipped"    # the arm the others are compared with
 name = "shipped"
 
 [[arm]]
-name = "slab16"
-args = ["--slab-mib", "16"]
+name = "slab64"
+args = ["--slab-mib", "64"]
 # bin = "/path/to/other/warm-tier-bench"   # another build: A/B of a code change
 
 [[step]]

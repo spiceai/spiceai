@@ -1,0 +1,151 @@
+# Regression for #17336: a rolling update that adds a dataset completes while
+# an instance running the previous Spicepod still writes the location's
+# dataset registry. The new instance asks for the registry and creates the
+# dataset itself.
+name: object-native-rolling-add-dataset
+duration: 33s
+description: >
+  A rolling update that adds a dataset, over one shared state location. The
+  old instance (A) runs a Spicepod with dataset `t1` and writes the location.
+  A new instance (B) starts with the next Spicepod, which also has `t2`. B
+  must become ready and serve `t2` within a bounded time while A still runs
+  the old Spicepod, as a rolling update needs, and again after A stops. On
+  failure, B instead waits for "the instance that writes the location" to
+  create `t2`, which A never will, because its Spicepod has no `t2`.
+
+sources:
+  # One database for both instances: both load from it once, and it is the
+  # oracle.
+  src: { kind: postgres, shared: true }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-rolling-add-dataset
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.t1
+      name: t1
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t1 (id bigint PRIMARY KEY, v text);
+        INSERT INTO t1 SELECT i, 't1-' || i FROM generate_series(1, 100) AS i;
+        CREATE TABLE t2 (id bigint PRIMARY KEY, v text);
+        INSERT INTO t2 SELECT i, 't2-' || i FROM generate_series(1, 50) AS i;
+    only: a
+
+  # The old instance: the old Spicepod, and it writes the location.
+  - start: {}
+    only: a
+  - query: SELECT id, v FROM t1
+    eventually: 60s
+    only: a
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: '', length: 1 }
+        - { pointer: /0/name, equals: t1 }
+        - { pointer: /0/writer, equals: '${instances.a.id}' }
+    eventually: 30s
+    only: a
+
+  # The new instance: the next Spicepod adds `t2`. It does not wait for
+  # readiness here, so that the checks below report what it does instead.
+  - start:
+      wait: false
+      patch:
+        spicepod:
+          datasets:
+            - from: postgres:public.t1
+              name: t1
+              params: ${sources.src.params}
+              acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+            - from: postgres:public.t2
+              name: t2
+              params: ${sources.src.params}
+              acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+    only: b
+
+  # While A still runs the old Spicepod: B serves `t1` and `t2` and is ready.
+  - assert-status: { dataset: t2, status: Ready }
+    eventually: 180s
+    only: b
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+    only: b
+  - query: SELECT id, v FROM t2
+    eventually: 30s
+    only: b
+  - query: SELECT id, v FROM t1
+    eventually: 30s
+    only: b
+  # B writes the dataset it created, and A keeps writing `t1`.
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: '', length: 2 }
+        - { pointer: /0/name, equals: t1 }
+        - { pointer: /0/writer, equals: '${instances.a.id}' }
+        - { pointer: /1/name, equals: t2 }
+        - { pointer: /1/writer, equals: '${instances.b.id}' }
+    eventually: 30s
+    only: b
+  # A keeps writing `t1` after B took the registry: a change at the source
+  # reaches both instances through A's refresh.
+  - source-exec:
+      src: INSERT INTO t1 SELECT i, 't1-' || i FROM generate_series(101, 120) AS i;
+    only: a
+  - http: { method: POST, path: /v1/datasets/t1/acceleration/refresh }
+    expect: { status: 201 }
+    only: a
+  - query: SELECT id, v FROM t1
+    eventually: 60s
+    only: a
+  - query: SELECT id, v FROM t1
+    eventually: 60s
+    only: b
+  # What B logged about `t2` while A ran.
+  - assert-log: { lacks: "Dataset 't2' \\(cayenne\\) is not in the (shared )?state location" }
+    only: b
+
+  # The old instance goes away, as the rolling update's last step.
+  - stop: {}
+    only: a
+  - assert-status: { dataset: t2, status: Ready }
+    eventually: 240s
+    only: b
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+    only: b
+  - query: SELECT id, v FROM t2
+    eventually: 30s
+    only: b

@@ -116,7 +116,7 @@ Non-goals for v1:
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
 | **One generic warm tier of raw bytes under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one place, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the warm tier for exact segments recovers most of it: 3,419–3,530 q/s at 92×. The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What the warm tier holds](#what-the-warm-tier-holds) |
-| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. Not met yet: both share one slab ([Limitations](#limitations)) | [On-disk format](#on-disk-format) |
+| **Blocks packed into append-only 16 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against about 70,000 slabs (the benchmark ran 256 MiB slabs). Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. Each writes to its own active slab | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
 | **Write-through: uploads are kept as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
 | **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the warm tier; leaving it to space eviction | What the warm tier holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
@@ -353,6 +353,14 @@ declared), set `cayenne_warm_tier_mb`. The rules are under
 [Sizing and mount rules](#sizing-and-mount-rules); the parameters and log
 texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
+`cayenne_warm_tier_blocks_file_size_mb` (expert tuning, a whole number of MiB
+from 2 to an eighth of the budget; unset, the size is automatic) sets the size
+of new files under `blocks/slabs/`. Each file holds up to this many MiB of
+blocks, and the warm tier frees space a whole file at a time: smaller files
+free fewer recently read blocks at once but mean more files on disk. Files already on disk keep their size. A value outside
+the range is ignored with one WARN, and the automatic size applies. Keep the size
+well below the disk's free space: a file with writes pending cannot be freed.
+
 Where it applies but cannot hold data (a size of `0`, a refused or locked
 directory, an unsupported platform), the warm tier publishes
 `cayenne_capacity_bytes{tier="warm"}` and `cayenne_resident_bytes{tier="warm"}`
@@ -423,10 +431,10 @@ volume.
 
 Space is freed by deleting a whole slab, never by reusing space inside one,
 so every byte on disk is written once and an index never names a rewritten
-region. A reclaim takes the sealed slab whose live entries are worth least
-per byte, where an entry is worth `data length × (1 + estimated reads)`,
-oldest first on ties; a slab of dead entries is worth 0. When no sealed slab
-can go, the active slab is taken once no write is pending in it.
+region. A reclaim takes the slab with no write pending, sealed or active,
+whose live entries are worth least per byte, where an entry is worth
+`data length × (1 + estimated reads)`, oldest first on ties; an active slab
+taken is sealed first. A slab whose entries are all dead is deleted at once.
 
 The estimate is a count-min sketch, TinyLFU's frequency filter: four rows of
 counters that saturate at 15, a byte each, indexed by the block digest, sized
@@ -468,9 +476,9 @@ never a failed query or a wrong row.
 | Store returns another size or version | The read goes to the store; the object is evicted |
 | Store outage | Resident blocks are served with their size from disk and no HEAD, including a file this instance uploaded, whose modification time reads as the Unix epoch. Misses fail with the store's error. Writer only in v1 |
 | Live file deleted from the store out of band | A resident copy is still served until reconciliation evicts it; a node without it fails with the existing missing-file error |
-| Crash or kill | The unsealed slab is rescanned and its torn tail dropped: only refetches |
+| Crash or kill | The two active slabs are rescanned and their torn tails dropped: only refetches |
 | Eviction cannot be made durable | The warm tier turns off for that namespace and writes the discard marker; the change proceeds |
-| Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the last slab |
+| Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the slabs without an index |
 
 ## Performance
 
@@ -560,9 +568,6 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
   Not measured on the current code at larger budgets.
 - **A file this instance did not write is fetched on its first read**: on a
   new node, a reader, or after starting on an empty disk.
-- **Uploads and read fills share one slab.** A workload that mixes ingest
-  with reads loses 3–5× more resident data than with separate slabs (layout
-  benchmark).
 - **Restarts need a volume that outlives the process.** On an `emptyDir` or
   a container's writable layer a pod restart starts cold.
 - **Outage benefit is writer-only.** A replica confirms the dataset head on
@@ -636,10 +641,16 @@ directory is disposable:
 The root holds the tier's lock and one folder per component; besides the
 lock, the blocks touch nothing outside `blocks/`.
 
-`<id>` is a zero-padded `u32`, never reused. A slab holds up to 256 MiB, or a
-quarter of the budget when that is less. One active slab takes appends; a
-full one is sealed and never appended to again. The directory and its folders
-are mode `0700` and every file `0600`, whatever the umask.
+`<id>` is a zero-padded `u32`, never reused. A slab holds up to 16 MiB, or an
+eighth of the budget when that is less, so the two active slabs leave room for
+sealed ones to reclaim. Slabs of another size already in this folder stay
+readable. Uploads and read fills each append to
+their own active slab; a full one is sealed and never appended to again. The
+directory and its folders are mode `0700` and every file `0600`, whatever the
+umask.
+
+`cayenne_warm_tier_blocks_file_size_mb` (expert tuning) sets another size for
+new slabs; see [Sizing](#sizing) for its range.
 
 **Entry.** A 4 KiB header page, then the block's bytes padded to 4 KiB, so
 data is page-aligned; one positional write covers the entry.
@@ -693,26 +704,36 @@ Opening the warm tier rebuilds the in-memory index from the slabs:
    `blocks/DISCARD` marker empties `blocks/slabs` first.
 2. **List.** `*.tmp` files are removed, and any `.idx` or `.del` whose `.dat`
    is gone, so a later slab never inherits it.
-3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. The slab
+3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. A slab
    active at a crash is scanned from its start; an entry is listed only if its
    header, key and data CRC verify and it lies inside the file, and the scan
    stops at the first entry that does not (past a torn write, boundaries
-   cannot be trusted). It is then sealed and given an `.idx`; if that cannot
-   be written, the slab is served from the scan and rescanned next time.
+   cannot be trusted). It is sealed and given an `.idx` once step 6 has
+   tombstoned what it drops; if that cannot be written, the slab is served
+   from the scan and rescanned next time.
 4. **Apply tombstones.** Every `.del` record must be whole and verify; one
    that does not discards the whole slab (fail closed).
 5. **Quarantine** a slab whose `.idx` or `.del` does not verify: delete it,
    `.dat` first. If the `.dat` cannot be deleted, its `.idx` and `.del` stay
    so the next open quarantines it again. A slab whose files cannot be read
    fails the open and keeps every file.
-6. **Resolve duplicates.** A block in two slabs keeps its newest copy; older
-   copies are tombstoned (or their slab quarantined).
+6. **Resolve duplicates.** An object whose entries name more than one version
+   (a crash beat a refused entry's tombstone) keeps none: slab numbers and
+   offsets follow reservation, not admission, so neither tells which version
+   was admitted. So does an object with two copies of a block not proven
+   to be of one version: the slabs holding them must record the same e-tag
+   or version id for the object (a slab records one set of metadata per
+   object, and an upload's blocks have none until the upload completes). Otherwise a block in two slabs keeps its newest copy. Dropped entries and
+   older copies are tombstoned (or their slab quarantined). A second crash
+   part way through these tombstones can leave one version listed, possibly
+   the refused one; an object never lists two.
 
 A clean close skips queued writes, waits for running ones, seals the active
-slab and writes its index, so the next open reads indexes only. The runtime
+slabs and writes their indexes, so the next open reads indexes only. The runtime
 closes the warm tier at shutdown, after compaction drains and the catalogs close,
 within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
-one slab (at most 256 MiB).
+the slabs without an index: the two active ones (at most 16 MiB each) and any
+sealed one whose index was not yet written.
 
 ### Sizing and mount rules
 
@@ -753,8 +774,8 @@ texts are specified in [#15971](https://github.com/spiceai/spiceai/issues/15971)
 |---|---|---|
 | Slab store `index` (read-write lock) | Digest → slab, offset, length | Taken before `objects`; a reclaim takes it per slab |
 | Slab store `objects` (mutex) | Resident block digests and metadata per object | Taken after `index` |
-| Slab store `slabs` (mutex) | Active slab, reserved ends, pending writes | Neither of the above held while taking it; offsets reserved under it, written outside it |
-| Descriptor cache | Up to 512 open slab files, least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor |
+| Slab store `slabs` (mutex) | Active slab per stream, reserved ends, pending writes | Neither of the above held while taking it; offsets reserved under it, written outside it |
+| Descriptor cache | Up to 8,192 open slab files (128 GiB of 16 MiB slabs), or half the process's open-file limit when that is less; least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor |
 | In-flight map | Blocks being fetched | A block leaves only after its entry write finishes |
 | Gates (per object) | Read tickets, running puts, eviction generation | Eviction advances the generation, then waits for running puts |
 | Admission counter | Bytes admitted, not yet written | Check and reserve in one step |
