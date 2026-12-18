@@ -19,30 +19,30 @@ limitations under the License.
 //!
 //! `DataFusion` compares instants; `PostgreSQL` compares a `timestamptz` with a
 //! `timestamp` in the session `TimeZone`. A bound written as
-//! `CAST('...+00:00' AS TIMESTAMP)` therefore moves by the zone's offset on any
-//! server not at UTC, which is where CI's servers run. Each count below must equal
-//! what `PostgreSQL` itself returns for the same instant:
+//! `CAST('...' AS TIMESTAMP)` therefore moves by the zone's offset on a session
+//! that is not in UTC. Each query below must return the rows `PostgreSQL` itself
+//! returns for the same instants:
 //!
 //! - `ev_fed` is federated, so the filter is unparsed into the scan SQL;
 //! - `ev_fb` keeps one day in Cayenne and falls back to the source for a query
 //!   the window answers with zero rows, with `now()` already folded into the
 //!   literal it pushes down;
 //! - the rows `ev_fb` loads are selected by the refresh window, whose filter casts
-//!   the column to UTC. On a `timestamptz` column the dialect writes that cast as
-//!   `CAST(ts AS TIMESTAMP WITH TIME ZONE)`, which keeps the instant, so the window
-//!   does not depend on the session `TimeZone`;
-//! - a `date_trunc` on the column, and a comparison of the column cast to UTC with a
-//!   zone-less bound, are unparsed into `ev_fed`'s scan SQL, where `PostgreSQL` reads
-//!   the column in the session `TimeZone` and `DataFusion` in UTC, so they rely on the
-//!   connection pool setting every session's `TimeZone` to UTC;
-//! - the refresh window's comparison, as `ev_fed`'s scan writes it, has to count the
-//!   same rows on a session that is not pinned, for a `timestamptz` and a `timestamp`
-//!   column: the dialect writes both sides of it as instants.
+//!   the column to UTC and compares it with an instant.
+//!
+//! Two things make the scan SQL right, and each has a check of its own:
+//!
+//! - every session of the connection pool is in UTC, whatever the database's
+//!   default is. The scan SQL holds a bound as the time in UTC, and reads a
+//!   `timestamptz` column with `date_trunc` and casts, so it counts other rows on a
+//!   session in another zone. `session_zone` reads the pool's own `TimeZone`;
+//! - a time in a named zone is sent as SQL over the instant, with the zone's
+//!   offsets as `DataFusion` has them, never as `AT TIME ZONE` with the zone's name.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use app::AppBuilder;
-use arrow::array::{Array, Int64Array};
+use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use runtime::Runtime;
@@ -80,7 +80,9 @@ const SEED: &str = "DROP TABLE IF EXISTS events;
      INSERT INTO events
        SELECT 1000 + g, t, t AT TIME ZONE 'UTC'
          FROM generate_series(0, 7) g,
-              LATERAL (SELECT TIMESTAMPTZ '2026-11-01T03:30:00Z' + make_interval(hours => g)) s(t);";
+              LATERAL (SELECT TIMESTAMPTZ '2026-11-01T03:30:00Z' + make_interval(hours => g)) s(t);
+     -- The `TimeZone` of whichever session reads it.
+     CREATE OR REPLACE VIEW session_zone AS SELECT 1::bigint AS id, current_setting('TimeZone') AS zone;";
 
 fn dataset(port: usize, name: &str) -> Dataset {
     dataset_in(port, DATABASE, "events", name)
@@ -191,6 +193,7 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             let app = AppBuilder::new("postgres_timestamptz_pushdown")
                 .with_dataset(dataset(port, "ev_fed"))
                 .with_dataset(ev_fb)
+                .with_dataset(dataset_in(port, DATABASE, "session_zone", "session_zone"))
                 .build();
             configure_test_datafusion();
             let rt = Arc::new(Runtime::builder().with_app(app).build().await);
@@ -253,6 +256,18 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     format!(
                         "ts >= TIMESTAMPTZ '{day}' AND ts < TIMESTAMPTZ '{day}' + INTERVAL '24 hours'"
                     ),
+                ),
+                // The refresh window's comparison, for a `timestamptz` and a `timestamp`
+                // column.
+                (
+                    "ev_fed",
+                    format!("ts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
+                    format!("ts > TIMESTAMPTZ '{bound}'"),
+                ),
+                (
+                    "ev_fed",
+                    format!("nts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
+                    format!("nts > TIMESTAMP '{naive_bound}'"),
                 ),
                 // A bound that names its zone instead of an offset.
                 (
@@ -373,15 +388,41 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                 ));
             }
 
-            // The federated SQL names the bound as an instant.
+            // The pool's sessions are in UTC, and this test's own session is not.
+            let own_zone: String = client
+                .query_one("SELECT zone FROM session_zone", &[])
+                .await?
+                .get(0);
+            assert_eq!(own_zone, TIME_ZONE, "the view must report the session that reads it");
+            let pool_zone = run_query(&rt, "SELECT zone FROM session_zone").await?;
+            let pool_zone = pool_zone
+                .iter()
+                .find(|batch| batch.num_rows() > 0)
+                .map(|batch| arrow::compute::cast(batch.column(0), &DataType::Utf8))
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("session_zone returned no rows"))?;
+            let pool_zone = pool_zone
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| anyhow::anyhow!("zone is not text"))?
+                .value(0)
+                .to_string();
+            if pool_zone != "UTC" {
+                failures.push(format!(
+                    "a session of the connection pool is in {pool_zone}, not UTC"
+                ));
+            }
+
+            // The bound reaches `PostgreSQL`, as the time in UTC.
             let plan = run_query(
                 &rt,
                 &format!("EXPLAIN SELECT count(*) FROM ev_fed WHERE ts < TIMESTAMPTZ '{bound}'"),
             )
             .await?;
             let sql = pushed_down_sql(&plan)?;
-            if !sql.contains("AS TIMESTAMP WITH TIME ZONE)") {
-                failures.push(format!("the pushed-down bound is not a timestamptz: {sql}"));
+            let utc_bound = format!("'{}'", naive_bound.replace('T', " "));
+            if !(sql.contains("\"ts\" <") && sql.contains(&utc_bound)) {
+                failures.push(format!("the bound {utc_bound} was not pushed down: {sql}"));
             }
 
             // `date_trunc` reaches `PostgreSQL`, so the session `TimeZone` decides it.
@@ -396,23 +437,26 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             if !sql.to_ascii_lowercase().contains("date_trunc") {
                 failures.push(format!("date_trunc was not pushed down: {sql}"));
             }
-            // A day in another zone does too: `PostgreSQL` truncates the wall-clock time
-            // `AT TIME ZONE` gives it, as `DataFusion` does.
+            // A day in another zone does too, as the instant moved by the zone's offsets,
+            // which go as a table of `DataFusion`'s own. The zone's name does not.
             let plan = run_query(
                 &rt,
                 &format!("EXPLAIN SELECT count(*) FROM ev_fed WHERE {seoul_day}"),
             )
             .await?;
             let sql = pushed_down_sql(&plan)?;
-            if !sql.contains(&format!("AT TIME ZONE '{TIME_ZONE}'")) {
-                failures.push(format!("a day in {TIME_ZONE} was not pushed down: {sql}"));
+            if !(sql.contains("timezone(make_interval(") && sql.contains("width_bucket(")) {
+                failures.push(format!("a day in {TIME_ZONE} was not pushed down as offsets: {sql}"));
+            }
+            if sql.contains(TIME_ZONE) {
+                failures.push(format!("a day in {TIME_ZONE} was pushed down by the zone's name: {sql}"));
             }
 
-            // The refresh window's comparison, `col AT TIME ZONE 'UTC' > <instant>`, as the
-            // federated scan writes it, run on this test's own session. That session stays
-            // in `Asia/Seoul`; the connection pool pins its own sessions to UTC, which would
-            // hide SQL whose answer depends on the zone. `PostgreSQL`'s own count of the
-            // window is the oracle.
+            // The scan SQL of the refresh window's comparison is written for a session in
+            // UTC: run there by this test, it counts what `PostgreSQL` counts for the
+            // instant.
+            let utc_session = connect(u16::try_from(port)?, DATABASE).await?;
+            utc_session.batch_execute("SET timezone TO 'UTC'").await?;
             let window_cases = [
                 (
                     format!("ts AT TIME ZONE 'UTC' > TIMESTAMPTZ '{bound}'"),
@@ -433,20 +477,23 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                 let sql = pushed_down_sql(&plan)?
                     .trim_end_matches(|c: char| c == '|' || c.is_whitespace())
                     .to_string();
+                if !sql.contains(" > ") {
+                    failures.push(format!("WHERE {spice_filter} was not pushed down: {sql}"));
+                }
                 let expected =
                     postgres_count(&client, &format!("SELECT count(*) FROM events WHERE {pg_filter}"))
                         .await?;
-                let on_this_session =
-                    postgres_count(&client, &format!("SELECT count(*) FROM ({sql}) AS pushed"))
+                let on_a_utc_session =
+                    postgres_count(&utc_session, &format!("SELECT count(*) FROM ({sql}) AS pushed"))
                         .await?;
                 if expected == 0 {
                     failures.push(format!(
                         "{pg_filter}: PostgreSQL counted no rows, so the case proves nothing"
                     ));
                 }
-                if on_this_session != expected {
+                if on_a_utc_session != expected {
                     failures.push(format!(
-                        "WHERE {spice_filter} pushed down as `{sql}` counts {on_this_session} rows on a session in {TIME_ZONE}, PostgreSQL {expected}"
+                        "WHERE {spice_filter} pushed down as `{sql}` counts {on_a_utc_session} rows on a session in UTC, PostgreSQL {expected}"
                     ));
                 }
             }

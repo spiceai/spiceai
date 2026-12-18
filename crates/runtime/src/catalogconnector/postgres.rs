@@ -36,13 +36,13 @@ use data_components::{Read, RefreshableCatalogProvider};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
+use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use datafusion_table_providers::UnsupportedTypeAction;
 use datafusion_table_providers::postgres::DynPostgresConnectionPool;
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
 use datafusion_table_providers::sql::sql_provider_datafusion::{SqlTable, expr::Engine};
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
-use runtime_datafusion::dialect::SpicePostgreSqlDialect;
 use runtime_datafusion::function_support::deny_spice_functions_for_postgres_table_providers;
 use snafu::Snafu;
 use std::any::Any;
@@ -176,7 +176,7 @@ impl FederatedPostgresTableFactory {
         table_reference: TableReference,
     ) -> Arc<dyn TableProvider + 'static> {
         let table = table
-            .with_dialect(Arc::new(SpicePostgreSqlDialect::new()))
+            .with_dialect(Arc::new(PostgreSqlDialect {}))
             .with_zoned_timestamps(Some(self.zoned_timestamps.clone()));
         let schema = table.schema();
         Arc::new(create_spice_federated_table_provider(
