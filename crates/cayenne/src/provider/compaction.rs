@@ -2134,11 +2134,11 @@ mod tests {
 
     #[test]
     fn picker_picks_smallest_files_first_within_tier() {
-        // Cap max_files_per_pick = 8 so the picker MUST choose, and pick
-        // sizes that make the smallest 8 exceed small_max — otherwise the picker
-        // correctly skips. Target = 128 MiB → small_max = 32 MiB.
-        // Sizes 17..28 MiB are all in Small (< 32 MiB); smallest 8 sum to
-        // 17+18+19+20+21+22+23+24 = 164 MiB > 32 MiB.
+        // Cap max_files_per_pick = 8 so the picker must choose 8 of 12 files.
+        // Target = 128 MiB → small_max = 32 MiB. Sizes 17..28 MiB are all in
+        // Small (< 32 MiB); the tier qualifies on all 12 files' bytes, and no
+        // file holds more than twice the bytes of the smaller ones, so the pick
+        // is the 8 smallest: 17..24 MiB.
         let cfg = CompactionPickerConfig::new(8, 8, 128 * 1024 * 1024);
         let sizes_mib: [u64; 12] = [25, 17, 27, 19, 28, 21, 23, 18, 26, 20, 22, 24];
         let sizes: Vec<u64> = sizes_mib.iter().map(|m| m * 1024 * 1024).collect();
