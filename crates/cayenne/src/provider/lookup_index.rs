@@ -2273,14 +2273,20 @@ impl LookupIndexState {
         })
     }
 
-    /// Finish the run before the writer makes its files visible. An incomplete
-    /// build leaves those files uncovered and available for a read-back build.
+    /// Finish a write's runs for publication. An incomplete build leaves
+    /// its files uncovered and available for a read-back build.
     pub(crate) async fn finish_write(
         self: &Arc<Self>,
         observer: &RunObserver,
         write_key: Option<&str>,
     ) {
         observer.drain().await;
+        let replaces = observer.replaces;
+        let persisted_write = self
+            .persisted_runs
+            .get()
+            .filter(|persisted| persisted.native_catalog().is_some())
+            .zip(write_key);
         let observer = &*observer.shared;
         let builders = observer.builders.lock().take();
         let failure = observer.failure.lock().take();
@@ -2306,6 +2312,10 @@ impl LookupIndexState {
                     .is_some_and(|builder| !builder.files().is_empty()) =>
             {
                 let rows = builders.first().map_or(0, RunBuilder::rows);
+                if !replaces && persisted_write.is_none() && rows > DEFER_FINISH_ROWS {
+                    self.finish_in_background(builders, observer.reservation.lock().take());
+                    return;
+                }
                 let finishing = Instant::now();
                 let finished = finish_runs(builders).await;
                 super::table::record_cayenne_write_phase(
@@ -2333,9 +2343,7 @@ impl LookupIndexState {
             (None, _) => Vec::new(),
         };
         let remembered = |runs: Vec<WriteLookupRun>| {
-            if let Some((persisted, write_key)) = self.persisted_runs.get().zip(write_key)
-                && persisted.native_catalog().is_some()
-            {
+            if let Some((persisted, write_key)) = persisted_write {
                 persisted.in_flight.note_lookup_runs(
                     write_key,
                     WriteLookupRuns {
@@ -2347,6 +2355,35 @@ impl LookupIndexState {
         };
         self.publish_runs(runs, None, remembered);
         observer.reservation.lock().free();
+    }
+
+    /// Keep the working memory reserved through sorting and publication.
+    fn finish_in_background(
+        self: &Arc<Self>,
+        builders: Vec<RunBuilder>,
+        reservation: MemoryReservation,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(self);
+        runtime.spawn(async move {
+            let rows = builders.first().map_or(0, RunBuilder::rows);
+            let finishing = Instant::now();
+            match finish_runs(builders).await {
+                Ok(runs) => {
+                    state.publish_runs(runs, None, |_| {});
+                }
+                Err(cause) => state.write_unindexed(&cause),
+            }
+            tracing::debug!(
+                table = %state.table_name,
+                rows,
+                finish_ms = finishing.elapsed().as_millis(),
+                "Built a large write's secondary index runs in the background"
+            );
+            drop(reservation);
+        });
     }
 
     // Release coverage so the ordinary read-back path can rebuild this write.
@@ -2955,6 +2992,9 @@ impl vortex_datafusion::VortexWriteObserver for RunObserver {
         shared.index(&job);
     }
 }
+
+/// Large appends that cannot register runs in their data commit defer sorting.
+const DEFER_FINISH_ROWS: usize = 1 << 20;
 
 /// Serializes persistence for one durable table location across provider opens.
 /// The weak owner fences work queued by providers that have been replaced.
@@ -5424,25 +5464,111 @@ mod tests {
         );
     }
 
-    /// Finishing a large write makes its run available before its files become visible.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_large_write_is_covered_even_before_it_is_visible() {
+    /// A large append waits for sorting only when its runs can ride the data commit.
+    #[test]
+    fn a_large_write_is_covered_even_before_it_is_visible() {
         use vortex_datafusion::VortexWriteObserver;
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let state = keyed_state(&pool);
-        let rows = (1 << 20) + 1;
-        let tenants: Vec<Option<i64>> = (0..rows)
-            .map(|row| Some(i64::try_from(row % 1_000).expect("small")))
-            .collect();
-        let names: Vec<String> = (0..rows).map(|row| format!("s{row}")).collect();
-        let services: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
-        let observer = state.write_observer(false);
-        observer.batch_written(&path("large.vortex"), 0, &keyed_batch(&tenants, &services));
-        // No reconcile ever reports the file visible.
-        state.finish_write(&observer, None).await;
-        let view = state.published();
-        assert!(view.covers("table/snapshot/large.vortex"));
-        assert_eq!(view.rows, rows, "the run holds every row of the write");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime with one blocking worker");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("SQLite catalog directory");
+            let legacy = crate::cayenne_catalog::CayenneCatalog::new(format!(
+                "sqlite://{}/catalog.db",
+                temp.path().display()
+            ))
+            .expect("SQLite catalog");
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let native = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                object_store::path::Path::from("state/catalog"),
+                "s3://bucket/state",
+            )
+            .await
+            .expect("object-native catalog");
+            let catalogs: [(&str, Option<Arc<dyn MetadataCatalog>>); 3] = [
+                ("object-native", Some(Arc::new(native))),
+                ("SQLite", Some(Arc::new(legacy))),
+                ("unpersisted", None),
+            ];
+
+            let rows = (1 << 20) + 1;
+            let tenants = vec![Some(1); rows];
+            let services = vec![Some("a"); rows];
+            let batch = keyed_batch(&tenants, &services);
+            let mut returned_while_blocked = Vec::new();
+            for (name, catalog) in catalogs {
+                let state = keyed_state(&unbounded_pool());
+                if let Some(catalog) = catalog {
+                    state
+                        .open_persisted_runs(
+                            Arc::clone(&store),
+                            PersistedTable {
+                                catalog,
+                                table_id: name.to_owned(),
+                                in_flight: Arc::default(),
+                                writes: DataWriteGate::open(),
+                            },
+                            &datafusion::datasource::listing::ListingTableUrl::parse(format!(
+                                "s3://bucket/{name}/"
+                            ))
+                            .expect("run location"),
+                            Vec::new(),
+                            Some(Vec::new()),
+                        )
+                        .await;
+                }
+                let observer = state.write_observer(false);
+                observer.batch_written(&path("large.vortex"), 0, &batch);
+                observer.drain().await;
+
+                // Park the only blocking worker so an inline wait cannot
+                // complete while the background path can return immediately.
+                let (parked, entered) = tokio::sync::oneshot::channel();
+                let (release, held) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    parked.send(()).expect("signal the worker is parked");
+                    held.recv().expect("release the worker");
+                });
+                entered.await.expect("blocking worker entered");
+                let finish = state.finish_write(&observer, Some("snapshot"));
+                tokio::pin!(finish);
+                let returned = futures::poll!(finish.as_mut()).is_ready();
+                release.send(()).expect("release the worker");
+                blocker.await.expect("join the worker");
+                returned_while_blocked.push((name, returned));
+
+                if !returned {
+                    finish.await;
+                    assert_eq!(
+                        state.published().rows,
+                        rows,
+                        "{name} finishes before returning"
+                    );
+                }
+
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !state.published().covers("table/snapshot/large.vortex") {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the run covers the file before it is visible");
+                assert_eq!(state.published().rows, rows, "{name} indexes every row");
+            }
+            eprintln!("Append returned while sorting was blocked: {returned_while_blocked:?}");
+            assert_eq!(
+                returned_while_blocked,
+                [
+                    ("object-native", false),
+                    ("SQLite", true),
+                    ("unpersisted", true)
+                ]
+            );
+        });
     }
 
     fn tenant_values(values: &[i64]) -> impl Fn(&str) -> Option<Vec<ScalarValue>> + '_ {

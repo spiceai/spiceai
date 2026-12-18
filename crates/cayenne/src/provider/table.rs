@@ -53506,7 +53506,7 @@ impl CayenneTableProvider {
             "CDC memory mode must not use the position-based mem-tier checkpoint arm"
         );
         let stats = if self.pk_deletion_strategy.is_position_based() {
-            let mut fence = self.listing_fence.write().await;
+            let fence = self.listing_fence.write().await;
             let target_size_bytes = self.context.target_file_size_bytes();
             let current_snapshot_id = self.get_current_snapshot_id();
             let (_rows, _ops, stats) = self
@@ -53524,24 +53524,19 @@ impl CayenneTableProvider {
             // before its rows leave memory.
             if self.data_in_object_native_location() {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
-                // Native readers see only the manifest. If a concurrent
-                // publication changes the tier or its deletes while the run
-                // uploads, retry the checkpoint with a fresh capture.
-                let scan_input = self.scan_input_version.load(Ordering::Acquire);
-                drop(fence);
-                let lookup_runs = self.stage_lookup_runs(&current_snapshot_id, &written).await;
-                fence = self.listing_fence.write().await;
-                let lookup_runs = lookup_runs.and_then(|runs| {
-                    self.ensure_publication_outcome_known()?;
-                    ensure!(
-                        self.get_current_snapshot_id() == current_snapshot_id
-                            && self.scan_input_version.load(Ordering::Acquire) == scan_input,
-                        WriteConflictSnafu {
-                            table: self.table_metadata.table_name.clone(),
-                        }
-                    );
-                    Ok(runs)
-                });
+                // Keep the current snapshot's encode and manifest publication
+                // under one fence. The catalog also checks that the snapshot is
+                // still current when it commits these files and runs together.
+                #[cfg(test)]
+                self.test_mem_tier_step("PositionCheckpointBeforeIndexStage")
+                    .await;
+                let lookup_runs = self
+                    .stage_lookup_runs(&current_snapshot_id, &written)
+                    .await
+                    .and_then(|runs| {
+                        self.ensure_publication_outcome_known()?;
+                        Ok(runs)
+                    });
                 let lookup_runs = match lookup_runs {
                     Ok(runs) => runs,
                     Err(error) => {
@@ -71152,6 +71147,29 @@ mod tests {
         Arc<dyn MetadataCatalog>,
         crate::metadata::ObjectStoreConfig,
     ) {
+        create_object_native_test_table(
+            name,
+            ctx,
+            vortex_config,
+            ["id", "value"],
+            Some("id"),
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn create_object_native_test_table(
+        name: &str,
+        ctx: &SessionContext,
+        vortex_config: VortexConfig,
+        columns: [&str; 2],
+        primary_key: Option<&str>,
+        indexes: Vec<Vec<String>>,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        crate::metadata::ObjectStoreConfig,
+    ) {
         use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
         use arrow::datatypes::{DataType, Field, Schema};
 
@@ -71181,18 +71199,21 @@ mod tests {
         let catalog = Arc::new(catalog) as Arc<dyn MetadataCatalog>;
         let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
             .with_object_store(object_store.clone())
+            .with_secondary_indexes(indexes)
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Int64, false),
-                    Field::new("value", DataType::Int64, false),
+                    Field::new(columns[0], DataType::Int64, false),
+                    Field::new(columns[1], DataType::Int64, false),
                 ])),
-                primary_key: vec!["id".to_string()],
-                on_conflict: Some(OnConflict::Upsert(
-                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
-                        "id".to_string(),
-                    ]),
-                )),
+                primary_key: primary_key.into_iter().map(str::to_owned).collect(),
+                on_conflict: primary_key.map(|key| {
+                    OnConflict::Upsert(
+                        datafusion_table_providers::util::column_reference::ColumnReference::new(
+                            vec![key.to_owned()],
+                        ),
+                    )
+                }),
                 base_path: data_url,
                 partition_column: None,
                 vortex_config,
@@ -71201,6 +71222,134 @@ mod tests {
             .expect("create the object-native table");
         assert!(provider.data_in_object_native_location());
         (provider, catalog, object_store)
+    }
+
+    #[tokio::test]
+    async fn position_checkpoint_preserves_concurrent_append_without_lookup_index() {
+        position_checkpoint_preserves_concurrent_append(false).await;
+    }
+
+    #[tokio::test]
+    async fn position_checkpoint_preserves_concurrent_append_with_lookup_index() {
+        position_checkpoint_preserves_concurrent_append(true).await;
+    }
+
+    async fn position_checkpoint_preserves_concurrent_append(indexed: bool) {
+        let ctx = SessionContext::new();
+        let (provider, catalog, store) = create_object_native_test_table(
+            "position_checkpoint",
+            &ctx,
+            VortexConfig {
+                deletion_mode: crate::metadata::DeletionMode::Position,
+                inline_max_rows: 0,
+                cdc_mem_tier_shards: 1,
+                ..VortexConfig::default()
+            },
+            ["OrderId", "OrderValue"],
+            None,
+            if indexed {
+                vec![vec!["OrderValue".to_owned()]]
+            } else {
+                Vec::new()
+            },
+        )
+        .await;
+        assert!(provider.pk_deletion_strategy.is_position_based());
+        assert_eq!(provider.lookup_index.is_some(), indexed);
+        let schema = provider.table_schema();
+        let first = id_value_batch(Arc::clone(&schema), &[1], &[10]);
+        let bytes = first.get_array_memory_size() as u64;
+        assert_eq!(
+            provider
+                .append_to_mem_tier(vec![first], &OnConflictDeletions::default(), bytes, 0)
+                .await
+                .expect("seed the residual position-based tier"),
+            1
+        );
+
+        let writer = provider.clone_for_write();
+        let (appended, append_result) = tokio::sync::oneshot::channel();
+        let appended = ParkingMutex::new(Some(appended));
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let signal = (step == "PositionCheckpointBeforeIndexStage")
+                .then(|| appended.lock().take())
+                .flatten();
+            let writer = writer.clone_for_write();
+            let schema = Arc::clone(&schema);
+            Box::pin(async move {
+                if let Some(signal) = signal {
+                    let second = id_value_batch(schema, &[2], &[20]);
+                    let bytes = second.get_array_memory_size() as u64;
+                    let before = writer.scan_input_version.load(Ordering::Acquire);
+                    let epoch = writer
+                        .append_to_mem_tier(vec![second], &OnConflictDeletions::default(), bytes, 0)
+                        .await
+                        .expect("append while the checkpoint is at index staging");
+                    let advanced = writer.scan_input_version.load(Ordering::Acquire) > before;
+                    signal.send((epoch, advanced)).expect("send append outcome");
+                }
+            })
+        }));
+
+        let checkpoint = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            provider.checkpoint_mem_tier(),
+        )
+        .await
+        .expect("checkpoint completes");
+        *provider.test_mem_tier_step_hook.lock() = None;
+        assert_eq!(
+            append_result.await.expect("append ran during checkpoint"),
+            (2, true)
+        );
+        let runs = catalog
+            .list_index_runs(provider.table_id())
+            .await
+            .expect("read committed lookup runs");
+        let objects: Vec<_> = store
+            .store
+            .list(None)
+            .try_collect()
+            .await
+            .expect("list stored files");
+        let stored_runs = objects
+            .iter()
+            .filter(|object| {
+                object
+                    .location
+                    .parts()
+                    .any(|part| part.as_ref() == LOOKUP_INDEX_DIR_NAME)
+            })
+            .count();
+        eprintln!(
+            "indexed={indexed}: checkpoint={checkpoint:?}, stored lookup runs={stored_runs}, registered lookup runs={}",
+            runs.len()
+        );
+        assert_eq!(
+            checkpoint.expect("checkpoint succeeds with concurrent append"),
+            1
+        );
+        assert_eq!(stored_runs, usize::from(indexed));
+        assert_eq!(provider.mem_tier.total_rows(), 1);
+        assert_eq!(scan_sorted_ids(&provider).await, vec![1, 2]);
+        assert_eq!(
+            runs.iter().map(|run| run.row_count).collect::<Vec<_>>(),
+            if indexed { vec![1] } else { Vec::new() }
+        );
+
+        assert_eq!(
+            provider
+                .checkpoint_mem_tier()
+                .await
+                .expect("flush survivor"),
+            1
+        );
+        let reopened = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_object_store(store)
+            .open("position_checkpoint")
+            .await
+            .expect("reopen checkpointed table");
+        assert_eq!(scan_sorted_ids(&reopened).await, vec![1, 2]);
     }
 
     /// A table replacement can commit its catalog pointer while a full compaction

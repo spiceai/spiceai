@@ -2950,7 +2950,7 @@ impl MetadataCatalog for CayenneCatalog {
             publication.full_text_run.is_some() || !publication.lookup_runs.is_empty()
         }) {
             return Err(CatalogError::InvalidOperationNoSource {
-                message: "Full-text run publication requires the object-native catalog".to_owned(),
+                message: "Index run publication requires the object-native catalog".to_owned(),
             });
         }
         if publications.is_empty() {
@@ -3717,7 +3717,7 @@ impl MetadataCatalog for CayenneCatalog {
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
         if commit.full_text_run.is_some() || !commit.lookup_runs.is_empty() {
             return Err(CatalogError::InvalidOperationNoSource {
-                message: "Full-text run publication requires the object-native catalog".to_owned(),
+                message: "Index run publication requires the object-native catalog".to_owned(),
             });
         }
         commit.ensure_names_only_the_required_snapshot()?;
@@ -4682,7 +4682,7 @@ impl MetadataCatalog for CayenneCatalog {
             manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty()
         }) {
             return Err(CatalogError::InvalidOperationNoSource {
-                message: "Full-text runs require the object-native catalog".to_owned(),
+                message: "Index run publication requires the object-native catalog".to_owned(),
             });
         }
         let files = manifest.map(|manifest| manifest.files);
@@ -8463,6 +8463,62 @@ mod tests {
     use super::*;
     use crate::metadata::DeletionType;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn lookup_index_publication_refusal_names_index_runs() {
+        let temp = tempfile::tempdir().expect("SQLite catalog directory");
+        let catalog = CayenneCatalog::new(format!("sqlite://{}/catalog.db", temp.path().display()))
+            .expect("SQLite catalog");
+        let runs = [IndexRunRecord {
+            table_id: "table".to_owned(),
+            index_key: "OrderValue".to_owned(),
+            run_name: "run".to_owned(),
+            row_count: 1,
+            size_bytes: 1,
+        }];
+        let publication = crate::catalog::CatalogPublication {
+            table_id: "table",
+            snapshot_id: "snapshot",
+            snapshot_sequence: 1,
+            insert_sequence: None,
+            delete_files: &[],
+            insert_pk_bytes: &[],
+            inline_tombstone: None,
+            pending_durable_flips: &[],
+            dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+            files: &[],
+            full_text_run: None,
+            lookup_runs: &runs,
+        };
+        let manifest = crate::catalog::SnapshotManifest {
+            files: &[],
+            full_text_run: None,
+            lookup_runs: &runs,
+        };
+        let results = [
+            catalog.commit_publications(&[publication]).await,
+            catalog
+                .commit_mem_tier_durable(MemTierDurableCommit {
+                    table_id: "table".to_owned(),
+                    lookup_runs: runs.to_vec(),
+                    ..Default::default()
+                })
+                .await,
+            catalog
+                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None)
+                .await,
+        ];
+        let messages = results.map(
+            |result| match result.expect_err("SQLite refuses index runs") {
+                CatalogError::InvalidOperationNoSource { message } => message,
+                other => panic!("expected an invalid operation error, got {other:?}"),
+            },
+        );
+        assert_eq!(
+            messages,
+            ["Index run publication requires the object-native catalog"; 3]
+        );
+    }
 
     /// The snapshot `table_id` points at, read inside `tx` the way a compaction
     /// commit reads it.
