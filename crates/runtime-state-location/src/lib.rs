@@ -392,34 +392,37 @@ impl StoreIdentity {
 fn canonical_location(location: &str) -> Result<String> {
     let usage = StateFeature::StartupCheck.usage();
     let url = Url::parse(location).context(InvalidStateLocationSnafu { usage, location })?;
-    let scheme = url.scheme();
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let key = if scheme == "file" {
+    let url = if url.scheme() == "file" {
         let invalid = || Error::InvalidFileLocation {
             usage,
             location: location.to_string(),
         };
         let local_path = url.to_file_path().map_err(|()| invalid())?;
-        object_store::path::Path::from_absolute_path(local_path).map_err(|_| invalid())?
+        Url::from_file_path(local_path).map_err(|()| invalid())?
     } else {
-        object_store::path::Path::from_url_path(url.path()).map_err(|source| {
-            Error::ObjectStoreParse {
-                usage,
-                location: location.to_string(),
-                source: source.into(),
-            }
-        })?
+        url
     };
+    let scheme = match url.scheme() {
+        "gcs" => "gs",
+        "abfss" => "abfs",
+        scheme => scheme,
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let mut address = format!("{scheme}://");
-    if matches!(scheme, "abfs" | "abfss") && !url.username().is_empty() {
+    if scheme == "abfs" && !url.username().is_empty() {
         // The Hadoop-style ABFS URL puts the container name before the host.
         address.push_str(url.username());
         address.push('@');
     }
     address.push_str(&host);
-    if !key.as_ref().is_empty() {
+    // The startup store keeps the URL path encoded, and Path::from skips
+    // empty segments when turning its prefix into an object key.
+    for segment in url.path().split('/').filter(|segment| !segment.is_empty()) {
         address.push('/');
-        address.push_str(key.as_ref());
+        address.push_str(segment);
+    }
+    if address == "file://" {
+        address.push('/');
     }
     Ok(address)
 }
@@ -841,26 +844,70 @@ mod tests {
         for (configured, expected) in [
             (
                 "S3://user:password@US-BUCKET:9000/spice%20data/%252F/?region=test#fragment",
-                "s3://us-bucket/spice data/%2F",
+                "s3://us-bucket/spice%20data/%252F",
             ),
-            (
-                "gs://GCS-BUCKET/spice%2Fdata/",
-                "gs://gcs-bucket/spice/data",
-            ),
-            ("gcs://GCS-BUCKET/", "gcs://gcs-bucket"),
+            ("gs://GCS-BUCKET/spice%2Fdata/", "gs://gcs-bucket/spice%2Fdata"),
+            ("s3://bucket/team//spice/", "s3://bucket/team/spice"),
+            ("s3://bucket/team/./spice/", "s3://bucket/team/spice"),
+            ("gcs://GCS-BUCKET/", "gs://gcs-bucket"),
             ("abfs://CONTAINER/spice/", "abfs://container/spice"),
             (
                 "abfss://container@Account.dfs.core.windows.net/spice%20dir/",
-                "abfss://container@account.dfs.core.windows.net/spice dir",
+                "abfs://container@account.dfs.core.windows.net/spice%20dir",
             ),
             (
                 "file://localhost/tmp/spice%20data/",
-                "file:///tmp/spice data",
+                "file:///tmp/spice%20data",
             ),
+            ("file://localhost/", "file:///"),
         ] {
+            let address = canonical_location(configured).expect("canonical address");
+            assert_eq!(address, expected, "{configured}");
             assert_eq!(
-                canonical_location(configured).expect("canonical address"),
-                expected
+                canonical_location(&address).expect("the recorded address is valid"),
+                expected,
+                "{configured}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_check_accepts_locations_with_empty_or_dot_path_segments() {
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+
+        for location in ["s3://bucket/team//spice/", "s3://bucket/team/./spice/"] {
+            let built = build_unmetered_object_store(
+                secrets(),
+                Handle::current(),
+                &runtime_state(location, S3_KEY_PARAMS),
+                StateFeature::StartupCheck,
+            )
+            .await
+            .expect("the startup store builds for this URL");
+            let prefix = Path::from(built.prefix);
+            assert_eq!(prefix, Path::from("team/spice/_spice"), "{location}");
+
+            let store = InMemory::new();
+            assert_eq!(
+                check_location(&store, &prefix, location)
+                    .await
+                    .expect("the startup check accepts the location"),
+                StateLocationRole::Writer,
+                "{location}"
+            );
+            let bytes = store
+                .get(&prefix.join(FORMAT_FILE))
+                .await
+                .expect("format record exists at the builder's key")
+                .bytes()
+                .await
+                .expect("read the format record");
+            assert_eq!(
+                bytes.as_ref(),
+                br#"{"format-version":1,"location":"s3://bucket/team/spice"}"#,
+                "{location}"
             );
         }
     }
