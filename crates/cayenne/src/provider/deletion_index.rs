@@ -3289,6 +3289,115 @@ mod tests {
         }
     }
 
+    /// The run hash whose mixed hash is `mixed`: `mixed_of` multiplies by an
+    /// odd constant, so it inverts by multiplying by that constant's inverse.
+    fn hash_for_mixed(mixed: u64) -> u64 {
+        const C: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut inverse = C;
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2_u64.wrapping_sub(C.wrapping_mul(inverse)));
+        }
+        assert_eq!(C.wrapping_mul(inverse), 1, "inverse of the mixing constant");
+        mixed.wrapping_mul(inverse)
+    }
+
+    /// An ordered run where many keys share one home bucket and the high 32
+    /// bits of their mixed hash (the `last_hi` stop test compares only those),
+    /// plus keys at the very top of the hash range, so probes walk past full
+    /// buckets and through the tail buckets. Every present key is found with
+    /// its entry; absent keys with the same or neighbouring hashes are not.
+    fn ordered_probe_holds_under_shared_high_bits<K: RunKey + std::fmt::Debug>(key_of: impl Fn(u64) -> K) {
+        let hi: u64 = 0x8000_0000;
+        let mut sorted: Vec<(u64, K, TombstoneEntry)> = Vec::new();
+        let entry_of = |i: u64| TombstoneEntry {
+            delete_seq: 1_000 + i64::try_from(i).expect("small"),
+            insert_seq: if i % 3 == 0 { 2_000 } else { SEQUENCE_ABSENT },
+        };
+        // 60 keys with one high half; low halves spaced so absent ones fit between.
+        for i in 0..60_u64 {
+            sorted.push(((hi << 32) | (i * 4 + 2), key_of(i), entry_of(i)));
+        }
+        // 60 keys spread over the rest of the range, and 12 at the very top.
+        for i in 0..60_u64 {
+            sorted.push((i * (u64::MAX / 61), key_of(1_000 + i), entry_of(1_000 + i)));
+        }
+        for i in 0..12_u64 {
+            sorted.push((u64::MAX - 100 + i * 4, key_of(2_000 + i), entry_of(2_000 + i)));
+        }
+        sorted.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut range = None;
+        for (_, _, e) in &sorted {
+            range = SeqRange::add(range, e);
+        }
+        let len = sorted.len();
+        let run = RunMap::<K>::build(sorted.clone().into_iter(), len, range);
+        let Tables::Compact(table) = &run.tables else {
+            panic!("small sequence span must be compact");
+        };
+        // The probes really walk: most of the shared-high-half keys sit past
+        // their home bucket, and tail buckets exist past the last home.
+        let homes = table.homes;
+        let mut displaced = 0_usize;
+        for (b, bucket) in table.buckets.iter().enumerate() {
+            for slot in 0..bucket.len() {
+                let key = bucket.key(slot);
+                let (mixed, _, _) = sorted.iter().find(|(_, k, _)| k == key).expect("built from sorted");
+                displaced += usize::from(b > home_of(*mixed, homes));
+            }
+        }
+        assert!(displaced >= 40, "keys displaced past their home: {displaced}");
+        assert!(table.buckets.len() > homes, "tail buckets past the last home");
+        for (mixed, key, entry) in &sorted {
+            assert_eq!(run.get_hashed(key, hash_for_mixed(*mixed)), Some(*entry), "present key {key:?}");
+            // A key the run doesn't hold, at this hash and at its neighbours
+            // (same high half), where a probe walks the same buckets.
+            let absent = key_of(9_000_000);
+            for probe in [mixed.wrapping_sub(1), *mixed, mixed.wrapping_add(1)] {
+                assert_eq!(run.get_hashed(&absent, hash_for_mixed(probe)), None, "absent key at {probe:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn i64_ordered_probe_holds_under_shared_high_bits() {
+        ordered_probe_holds_under_shared_high_bits::<i64>(|i| i64::try_from(i).expect("small"));
+    }
+
+    #[test]
+    fn key16_ordered_probe_holds_under_shared_high_bits() {
+        ordered_probe_holds_under_shared_high_bits::<u128>(u128::from);
+    }
+
+    /// Sequence offsets at the 32-bit boundary: a run whose present sequences
+    /// (either side) span `u32::MAX - 1` is compact, one spanning `u32::MAX`
+    /// is wide, and both return every entry exactly, including near `i64::MAX`.
+    #[test]
+    fn sequence_offsets_hold_at_the_32_bit_boundary() {
+        let span_max = i64::from(u32::MAX);
+        for base in [0_i64, 7, i64::MAX - span_max] {
+            for (span, want_wide) in [(span_max - 1, false), (span_max, true)] {
+                let entries = [
+                    (1_i64, TombstoneEntry { delete_seq: base, insert_seq: SEQUENCE_ABSENT }),
+                    (2, TombstoneEntry { delete_seq: SEQUENCE_ABSENT, insert_seq: base + span }),
+                    (3, TombstoneEntry { delete_seq: base + span - 1, insert_seq: base + 1 }),
+                    (4, TombstoneEntry { delete_seq: base + span / 2, insert_seq: SEQUENCE_ABSENT }),
+                ];
+                let run = RunMap::<i64>::from_entries(entries, entries.len());
+                assert_eq!(
+                    matches!(run.tables, Tables::Wide(_)),
+                    want_wide,
+                    "base {base} span {span}: wide"
+                );
+                for (key, entry) in entries {
+                    assert_eq!(run.get(&key), Some(entry), "base {base} span {span} key {key}");
+                }
+                let mut listed: Vec<(i64, TombstoneEntry)> = run.iter().map(|(k, e)| (*k, e)).collect();
+                listed.sort_unstable_by_key(|(k, _)| *k);
+                assert_eq!(listed, entries.to_vec(), "base {base} span {span}: iter");
+            }
+        }
+    }
+
     /// Frozen runs against a naive reference when sequences jump past 2^32, so
     /// some runs fit 32-bit sequence offsets (compact) and the runs spanning a
     /// jump don't (wide), for both key types. Many keys per run, so probes walk
