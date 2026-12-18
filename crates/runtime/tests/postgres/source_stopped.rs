@@ -31,7 +31,6 @@ use std::{
 };
 
 use app::AppBuilder;
-use arrow::array::{Array, Int64Array};
 use runtime::Runtime;
 use secrecy::ExposeSecret;
 use spicepod::{
@@ -60,23 +59,6 @@ const PORT_CLOSED_WITHIN: Duration = Duration::from_secs(30);
 const SEED: &str = "DROP TABLE IF EXISTS stopped_source;
      CREATE TABLE stopped_source (id bigint PRIMARY KEY);
      INSERT INTO stopped_source SELECT g FROM generate_series(1, 3) g;";
-
-fn count(batches: &[arrow::record_batch::RecordBatch]) -> Result<i64, anyhow::Error> {
-    let batch = batches
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .ok_or_else(|| anyhow::anyhow!("no rows"))?;
-    let counts = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or_else(|| anyhow::anyhow!("count(*) is not Int64"))?;
-    anyhow::ensure!(
-        counts.len() == 1 && !counts.is_null(0),
-        "expected one count"
-    );
-    Ok(counts.value(0))
-}
 
 /// Waits until `port` refuses connections, so the timed queries measure the pool
 /// rather than a port that is still closing.
@@ -149,7 +131,7 @@ async fn every_query_fails_fast_while_postgres_is_stopped() -> Result<(), anyhow
                 runtime_ready_check(&rt).await;
 
                 let query = "SELECT count(*) FROM stopped_source";
-                let served = count(&run_query(&rt, query).await?)?;
+                let served = common::single_count(&run_query(&rt, query).await?)?;
                 anyhow::ensure!(
                     served == expected,
                     "before the stop, Spice counted {served} rows and PostgreSQL {expected}"

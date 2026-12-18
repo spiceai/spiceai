@@ -43,6 +43,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use app::AppBuilder;
 use arrow::array::{Array, Int64Array};
+use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use runtime::Runtime;
 use secrecy::ExposeSecret;
@@ -82,24 +83,31 @@ const SEED: &str = "DROP TABLE IF EXISTS events;
               LATERAL (SELECT TIMESTAMPTZ '2026-11-01T03:30:00Z' + make_interval(hours => g)) s(t);";
 
 fn dataset(port: usize, name: &str) -> Dataset {
-    let mut ds = Dataset::new("postgres:public.events".to_string(), name.to_string());
+    dataset_in(port, DATABASE, "events", name)
+}
+
+/// The dataset `name`, reading `table` of `database`.
+fn dataset_in(port: usize, database: &str, table: &str, name: &str) -> Dataset {
+    let mut ds = Dataset::new(format!("postgres:public.{table}"), name.to_string());
     ds.params = Some(Params::from_string_map(
         get_pg_params(port)
             .into_iter()
             .map(|(k, v)| (k, v.expose_secret().to_string()))
-            .chain([("pg_db".to_string(), DATABASE.to_string())])
+            .chain([("pg_db".to_string(), database.to_string())])
             .collect::<HashMap<String, String>>(),
     ));
     ds
 }
 
-async fn connect(port: u16) -> Result<tokio_postgres::Client, anyhow::Error> {
+/// A session of this test's own in `database`, which the connection pool does not pin
+/// to UTC.
+async fn connect(port: u16, database: &str) -> Result<tokio_postgres::Client, anyhow::Error> {
     let (client, connection) = tokio_postgres::Config::new()
         .host("localhost")
         .port(port)
         .user("postgres")
         .password(common::PG_PASSWORD)
-        .dbname(DATABASE)
+        .dbname(database)
         .connect(tokio_postgres::NoTls)
         .await?;
     tokio::spawn(async move {
@@ -110,23 +118,6 @@ async fn connect(port: u16) -> Result<tokio_postgres::Client, anyhow::Error> {
 
 async fn postgres_count(client: &tokio_postgres::Client, sql: &str) -> Result<i64, anyhow::Error> {
     Ok(client.query_one(sql, &[]).await?.get(0))
-}
-
-fn single_count(batches: &[RecordBatch]) -> Result<i64, anyhow::Error> {
-    let batch = batches
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .ok_or_else(|| anyhow::anyhow!("no rows"))?;
-    let counts = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or_else(|| anyhow::anyhow!("count(*) is not Int64"))?;
-    anyhow::ensure!(
-        counts.len() == 1 && !counts.is_null(0),
-        "expected one count"
-    );
-    Ok(counts.value(0))
 }
 
 /// Every `id` in `batches`, in order.
@@ -159,7 +150,7 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             admin
                 .batch_execute(&format!("ALTER DATABASE {DATABASE} SET timezone TO '{TIME_ZONE}'"))
                 .await?;
-            let client = connect(u16::try_from(port)?).await?;
+            let client = connect(u16::try_from(port)?, DATABASE).await?;
             let zone: String = client.query_one("SHOW timezone", &[]).await?.get(0);
             assert_eq!(zone, TIME_ZONE, "the source must default to a non-UTC zone");
             client.batch_execute(SEED).await?;
@@ -370,7 +361,7 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
             }
 
             // The rows the one-day refresh window loaded into Cayenne.
-            let loaded = single_count(&run_query(&rt, "SELECT count(*) FROM ev_fb").await?)?;
+            let loaded = common::single_count(&run_query(&rt, "SELECT count(*) FROM ev_fb").await?)?;
             let window = postgres_count(
                 &client,
                 "SELECT count(*) FROM events WHERE ts > now() - interval '1 day'",
@@ -457,6 +448,167 @@ async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), 
                     failures.push(format!(
                         "WHERE {spice_filter} pushed down as `{sql}` counts {on_this_session} rows on a session in {TIME_ZONE}, PostgreSQL {expected}"
                     ));
+                }
+            }
+
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+            Ok(())
+        })
+        .await
+}
+
+/// The database of [`a_timestamp_is_read_exactly_or_refused`].
+const RANGE_DATABASE: &str = "timestamp_range";
+
+/// The ids below 10 are inside the range a nanosecond timestamp holds, 1 and 2 on its
+/// two ends. The ids from 10 are outside it, 10 and 11 by one microsecond.
+const RANGE_SEED: &str = "DROP TABLE IF EXISTS instants;
+     CREATE TABLE instants (id bigint PRIMARY KEY, ts timestamptz NOT NULL, nts timestamp NOT NULL);
+     INSERT INTO instants VALUES
+       (1, '1677-09-21 00:12:43.145225+00', '1677-09-21 00:12:43.145225'),
+       (2, '2262-04-11 23:47:16.854775+00', '2262-04-11 23:47:16.854775'),
+       (3, '1969-12-31 23:59:59.999999+00', '1969-12-31 23:59:59.999999'),
+       (4, '1883-11-18 17:00:00+00', '1883-11-18 17:00:00'),
+       (5, '1970-01-01 00:00:00+00', '1970-01-01 00:00:00'),
+       (6, '2026-12-05 01:02:03.000004+00', '2026-12-05 01:02:03.000004'),
+       (10, '1677-09-21 00:12:43.145224+00', '1677-09-21 00:12:43.145224'),
+       (11, '2262-04-11 23:47:16.854776+00', '2262-04-11 23:47:16.854776'),
+       (12, 'infinity', 'infinity'),
+       (13, '-infinity', '-infinity'),
+       (14, '0001-01-01 00:00:00+00', '0001-01-01 00:00:00');";
+
+/// The values of [`RANGE_SEED`] that no nanosecond timestamp holds, as the error names
+/// them.
+const OUT_OF_RANGE: [(i64, &str); 5] = [
+    (10, "1677-09-21 00:12:43.145224"),
+    (11, "2262-04-11 23:47:16.854776"),
+    (12, "infinity"),
+    (13, "-infinity"),
+    (14, "0001-01-01 00:00:00"),
+];
+
+/// The nanoseconds since 1970 of column `index`, which must be a nanosecond timestamp.
+fn nanoseconds(batches: &[RecordBatch], index: usize) -> Result<Vec<i64>, anyhow::Error> {
+    let mut nanoseconds = Vec::new();
+    for batch in batches {
+        let column = batch.column(index);
+        anyhow::ensure!(
+            matches!(
+                column.data_type(),
+                DataType::Timestamp(TimeUnit::Nanosecond, _)
+            ),
+            "column {index} is {}, not a nanosecond timestamp",
+            column.data_type()
+        );
+        let values = arrow::compute::cast(column, &DataType::Int64)?;
+        let values = values
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| anyhow::anyhow!("the cast did not give Int64"))?;
+        anyhow::ensure!(values.null_count() == 0, "column {index} is never NULL");
+        nanoseconds.extend_from_slice(values.values());
+    }
+    Ok(nanoseconds)
+}
+
+/// `PostgreSQL` stores a timestamp as microseconds over a range some 64 times as wide
+/// as a nanosecond timestamp's. A value inside the narrower range must arrive as the
+/// instant `PostgreSQL` holds, on the two ends and before 1970 too; a value outside it
+/// must fail the query with the column, the value and the range, never arrive as
+/// another instant.
+#[tokio::test]
+async fn a_timestamp_is_read_exactly_or_refused() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let (port, _container) = common::test_database().await?;
+            let admin = common::connect(u16::try_from(port)?).await?;
+            admin
+                .batch_execute(&format!(
+                    "DROP DATABASE IF EXISTS {RANGE_DATABASE} WITH (FORCE)"
+                ))
+                .await?;
+            admin
+                .batch_execute(&format!("CREATE DATABASE {RANGE_DATABASE}"))
+                .await?;
+            admin
+                .batch_execute(&format!(
+                    "ALTER DATABASE {RANGE_DATABASE} SET timezone TO '{TIME_ZONE}'"
+                ))
+                .await?;
+            let client = connect(u16::try_from(port)?, RANGE_DATABASE).await?;
+            client.batch_execute(RANGE_SEED).await?;
+
+            register_test_connectors().await;
+            let app = AppBuilder::new("postgres_timestamp_range")
+                .with_dataset(dataset_in(port, RANGE_DATABASE, "instants", "instants"))
+                .build();
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_mins(2)) => {
+                    anyhow::bail!("Timed out waiting for the dataset to load");
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+            runtime_ready_check(&rt).await;
+
+            // `PostgreSQL`'s own microseconds since 1970, which `extract` gives exactly.
+            let expected = client
+                .query(
+                    "SELECT (extract(epoch FROM ts) * 1000000)::bigint, \
+                            (extract(epoch FROM nts) * 1000000)::bigint \
+                       FROM instants WHERE id < 10 ORDER BY id",
+                    &[],
+                )
+                .await?;
+            let expected_ts: Vec<i64> = expected
+                .iter()
+                .map(|row| row.get::<_, i64>(0) * 1_000)
+                .collect();
+            let expected_nts: Vec<i64> = expected
+                .iter()
+                .map(|row| row.get::<_, i64>(1) * 1_000)
+                .collect();
+            anyhow::ensure!(
+                expected_ts.first() == Some(&-9_223_372_036_854_775_000)
+                    && expected_ts.get(1) == Some(&9_223_372_036_854_775_000),
+                "the first two rows must be the two ends of the range: {expected_ts:?}"
+            );
+
+            let read = run_query(
+                &rt,
+                "SELECT ts, nts FROM instants WHERE id < 10 ORDER BY id",
+            )
+            .await?;
+            assert_eq!(nanoseconds(&read, 0)?, expected_ts, "ts");
+            assert_eq!(nanoseconds(&read, 1)?, expected_nts, "nts");
+
+            let mut failures = Vec::new();
+            for (id, value) in OUT_OF_RANGE {
+                for (column, pg_type) in [("ts", "timestamptz"), ("nts", "timestamp")] {
+                    let query = format!("SELECT {column} FROM instants WHERE id = {id}");
+                    let expected = format!(
+                        "Failed to read column '{column}': the {pg_type} {value} is outside \
+                         1677-09-21 00:12:43.145225 to 2262-04-11 23:47:16.854775, the range of \
+                         a nanosecond timestamp. Exclude the value with a filter, or read the \
+                         column as text at the source."
+                    );
+                    match run_query(&rt, &query).await {
+                        Ok(batches) => failures.push(format!(
+                            "{query}: returned {:?}, expected an error",
+                            nanoseconds(&batches, 0)
+                        )),
+                        Err(error) => {
+                            let error = format!("{error:#}");
+                            if !error.contains(&expected) {
+                                failures.push(format!(
+                                    "{query}: failed with `{error}`, expected `{expected}`"
+                                ));
+                            }
+                        }
+                    }
                 }
             }
 
