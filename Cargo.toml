@@ -326,7 +326,7 @@ datafusion-proto-common = "55.3.0"
 datafusion-pruning = "55.3.0"
 datafusion-spark = "55.3.0"
 datafusion-substrait = "55.3.0"
-datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "d9f3e75c7c623c56b0fb82baf59b8a2718c40158" } # branch: spiceai-55
+datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "eb278afde7ccc72ee4893d2ed46c630a7789c7b2" } # branch: spiceai-55
 delta_kernel = { version = "0.27.1", features = ["arrow-59", "internal-api"] }
 delta_kernel_default_engine = { version = "0.27.1", default-features = false, features = [
     "arrow-59",
