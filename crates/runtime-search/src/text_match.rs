@@ -63,7 +63,7 @@ use search::{
             TextMatchProvider, TextMatchQuery,
         },
     },
-    index::native_text::{NativeTextIndex, NativeTextRequest},
+    index::native_text::NativeTextIndex,
 };
 
 use crate::table_provider_explorer::TableProviderExplorer;
@@ -415,6 +415,7 @@ mod tests {
     use search::generation::text_search::{
         index::FullTextDatabaseIndex, text_match::TextMatchProvider,
     };
+    use search::index::native_text::{NativeTextIndex, NativeTextRequest};
     use spice_table::{Index, IndexLayer, LayerWalk, SpiceTable};
 
     use super::{TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME, TextMatchToIndexScan, TextMatchUdf};
