@@ -50,8 +50,8 @@ limitations under the License.
 //! lock-free.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use arrow_array::ArrayRef;
@@ -1023,6 +1023,11 @@ struct TableFilter {
     distinct: AtomicUsize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TABLE_FILTER_KEYS_PROCESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TableFilter {
     /// A filter over no keys, for an index with no run.
     fn empty() -> Self {
@@ -1037,6 +1042,8 @@ impl TableFilter {
     /// reader can see it.
     fn of_runs<'a>(runs: impl Iterator<Item = &'a IndexRun> + Clone) -> Self {
         let keys = runs.clone().map(IndexRun::keys).sum();
+        #[cfg(test)]
+        TABLE_FILTER_KEYS_PROCESSED.with(|count| count.set(count.get() + keys));
         let mut filter = SplitBlockBloomFilter::new(keys);
         let distinct =
             filter.extend(runs.flat_map(|run| run.words.iter().map(|&word| word_hash(word))));
@@ -1054,6 +1061,8 @@ impl TableFilter {
     }
 
     fn insert_run(&self, run: &IndexRun) {
+        #[cfg(test)]
+        TABLE_FILTER_KEYS_PROCESSED.with(|count| count.set(count.get() + run.keys()));
         for &word in &run.words {
             self.insert(word_hash(word));
         }
@@ -1111,9 +1120,9 @@ impl Layers {
     }
 
     /// The filter after publishing `add` into `current`, whose other live runs
-    /// are `kept`. The new runs' words go into the current filter (unless
-    /// `prefilled` shows [`TieredIndex::prefill`] put them there), except that
-    /// an index with no other run gets a filter sized for the new runs. An
+    /// are `kept`. Reuse a filter prepared before publication when possible.
+    /// Otherwise insert the new runs' words into the current filter, or size
+    /// a new filter if no other run remains. An
     /// overfull filter is otherwise left for
     /// [`TieredIndex::rebuild_overfull_filter`]: rebuilding it reads every
     /// run, and only its false-positive rate depends on it, so it is never
@@ -1124,11 +1133,27 @@ impl Layers {
         add: &[IndexRun],
         prefilled: Option<&Prefilled>,
     ) -> Arc<TableFilter> {
+        if let Some(Prefilled {
+            filter: PreparedFilter::New(filter),
+        }) = prefilled
+            && !add.is_empty()
+        {
+            // No run was expected to survive. Add the keys of any runs
+            // published during the load that are still live.
+            for entry in kept {
+                filter.insert_run(&entry.run);
+            }
+            return Arc::clone(filter);
+        }
         if kept.is_empty() {
             return Arc::new(TableFilter::of_runs(add.iter()));
         }
-        // `TieredIndex::prefill` already put the keys into this very filter.
-        if prefilled.is_some_and(|prefilled| Arc::ptr_eq(&prefilled.filter, current)) {
+        // The preparation already put the keys into this very filter.
+        if let Some(Prefilled {
+            filter: PreparedFilter::Existing(filter),
+        }) = prefilled
+            && std::ptr::eq(filter.as_ptr(), Arc::as_ptr(current))
+        {
             return Arc::clone(current);
         }
         for run in add {
@@ -1389,7 +1414,21 @@ impl IndexView {
 /// again when that filter is still the one the index uses.
 #[derive(Debug)]
 pub struct Prefilled {
-    filter: Arc<TableFilter>,
+    filter: PreparedFilter,
+}
+
+#[derive(Debug)]
+enum PreparedFilter {
+    // Identity survives without retaining the filter's allocation after a swap.
+    Existing(Weak<TableFilter>),
+    New(Arc<TableFilter>),
+}
+
+/// Loaded runs and the filter prepared for their publication.
+#[derive(Debug)]
+pub struct PreparedFollowed {
+    runs: Vec<IndexRun>,
+    prefilled: Prefilled,
 }
 
 /// An index over one key of one table, layered by its storage tiers. See the
@@ -1458,7 +1497,45 @@ impl TieredIndex {
         for run in add.iter().filter(|run| run.encoding == encoding) {
             filter.insert_run(run);
         }
-        Prefilled { filter }
+        Prefilled {
+            filter: PreparedFilter::Existing(Arc::downgrade(&filter)),
+        }
+    }
+
+    /// Prepare the table filter for a replica's loaded runs. If a current run
+    /// has a file in the target listing, extend the current filter off-lock.
+    /// Otherwise size a fresh filter for the loaded runs, whose publication
+    /// reservation already accounts for it.
+    #[must_use]
+    pub fn prepare_followed(
+        &self,
+        mut runs: Vec<IndexRun>,
+        live: &HashSet<&str>,
+    ) -> PreparedFollowed {
+        let encoding = self.encoder.word_identity();
+        runs.retain(|run| run.encoding == encoding);
+        let current = self.layers.load_full();
+        let filter = if current.runs.iter().any(|entry| {
+            entry
+                .run
+                .files
+                .iter()
+                .any(|file| live.contains(file.as_ref()))
+        }) {
+            let filter = Arc::clone(&current.filter);
+            drop(current);
+            for run in &runs {
+                filter.insert_run(run);
+            }
+            PreparedFilter::Existing(Arc::downgrade(&filter))
+        } else {
+            drop(current);
+            PreparedFilter::New(Arc::new(TableFilter::of_runs(runs.iter())))
+        };
+        PreparedFollowed {
+            runs,
+            prefilled: Prefilled { filter },
+        }
     }
 
     /// Make a write visible to the index: add the runs it produced and retire
@@ -1520,6 +1597,12 @@ impl TieredIndex {
     /// admit the new run only for its remaining live files.
     pub fn publish_followed(&self, add: Vec<IndexRun>, live: &HashSet<&str>) {
         self.publish_visible_runs(add, live, true, None);
+    }
+
+    /// Publish the prepared runs after reconciling the target listing. A
+    /// concurrently replaced filter may need the ordinary insertion path.
+    pub fn publish_prepared_followed(&self, prepared: PreparedFollowed, live: &HashSet<&str>) {
+        self.publish_visible_runs(prepared.runs, live, true, Some(&prepared.prefilled));
     }
 
     fn publish_visible_runs(

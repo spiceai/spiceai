@@ -104,7 +104,9 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use futures::StreamExt;
-use key_index::tiered::{Candidate, IndexRun, IndexView, Prefilled, RunBuilder, TieredIndex};
+use key_index::tiered::{
+    Candidate, IndexRun, IndexView, Prefilled, PreparedFollowed, RunBuilder, TieredIndex,
+};
 use key_index::{KeyEncoder, KeyField};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parking_lot::Mutex;
@@ -1732,7 +1734,8 @@ impl LookupIndexState {
         }
     }
 
-    /// Loads runs against the target listing without changing the live index.
+    /// Loads runs and prepares their filters against the target listing,
+    /// without making new coverage visible.
     pub(crate) async fn load_followed(
         &self,
         registered: Vec<IndexRunRecord>,
@@ -1767,7 +1770,7 @@ impl LookupIndexState {
             .iter()
             .map(|shape| shape.persisted_dir())
             .collect();
-        let loaded = persisted
+        let mut loaded = persisted
             .load_registered(
                 &keys,
                 registered,
@@ -1782,11 +1785,26 @@ impl LookupIndexState {
         if loaded.runs.iter().all(Vec::is_empty) {
             return Ok(None);
         }
-        Ok(Some(PreparedFollowedRuns {
-            keys,
-            live: Arc::new(live),
-            loaded,
-        }))
+        tokio::task::spawn_blocking(move || {
+            let live_names: HashSet<_> = live.iter().map(String::as_str).collect();
+            let runs = std::mem::take(&mut loaded.runs)
+                .into_iter()
+                .zip(view.shapes.iter())
+                .map(|(runs, shape)| {
+                    (!runs.is_empty()).then(|| shape.index.prepare_followed(runs, &live_names))
+                })
+                .collect();
+            Some(PreparedFollowedRuns {
+                keys,
+                live: Arc::new(live),
+                runs,
+                reservation: loaded.reservation,
+            })
+        })
+        .await
+        .map_err(|error| PersistedReadError::Interrupted {
+            message: error.to_string(),
+        })
     }
 
     pub(crate) fn follows_persisted_runs(&self) -> bool {
@@ -1855,7 +1873,7 @@ impl LookupIndexState {
         if cancel.is_cancelled() {
             return;
         }
-        if !self.reserve_loaded_publication(prepared.loaded.reservation.take()) {
+        if !self.reserve_loaded_publication(prepared.reservation.take()) {
             self.report_refusal();
             return;
         }
@@ -1865,12 +1883,14 @@ impl LookupIndexState {
         for ((key, runs), shape) in prepared
             .keys
             .into_iter()
-            .zip(prepared.loaded.runs)
+            .zip(prepared.runs)
             .zip(shapes.iter())
         {
             shape.index.reconcile_followed(&live_names);
-            if shape.persisted_dir() == key && !runs.is_empty() {
-                shape.index.publish_followed(runs, &live_names);
+            if shape.persisted_dir() == key
+                && let Some(runs) = runs
+            {
+                shape.index.publish_prepared_followed(runs, &live_names);
             }
         }
         // Pin the live layers, including runtime builds published during the
@@ -2934,11 +2954,12 @@ pub(crate) struct PersistedTable {
     pub(crate) writes: DataWriteGate,
 }
 
-/// Field order keeps decoded runs charged until their allocations are freed.
+/// Field order keeps decoded runs and prepared filters charged until freed.
 pub(crate) struct PreparedFollowedRuns {
     keys: Vec<String>,
     live: Arc<HashSet<String>>,
-    loaded: LoadedRuns,
+    runs: Vec<Option<PreparedFollowed>>,
+    reservation: Option<LookupIndexReservation>,
 }
 
 struct LoadedRuns {
