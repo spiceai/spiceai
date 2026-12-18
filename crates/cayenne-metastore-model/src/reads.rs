@@ -5,9 +5,11 @@
 //! keeps a cached head with the time its GET was sent and answers queries from
 //! it when it is fresh for the staleness bound S, otherwise it waits for a
 //! newer GET. A bounded replica may answer from its previous cache even
-//! after S while a lookup index load is in progress. If the load fails, it
-//! adopts the confirmed head and reads the uncovered files in full. A strict
-//! replica still requires a fresh served head.
+//! after S while a lookup index load is in progress, without renewing the
+//! cache's confirmation time. On failure or G ticks without download or
+//! decode progress, it adopts the confirmed head and reads uncovered files
+//! in full. A strict query can serve the head it confirmed after it started,
+//! even if a newer head is already loading.
 //! Several queries may share one GET. A GET observes the head when
 //! it is sent, the worst case for freshness, and responses can arrive late and
 //! out of order. With S = 0, events within one tick are ordered, so a query must
@@ -24,6 +26,8 @@ const COMMITS: u8 = 2;
 const GETS: u8 = 3;
 /// Last tick of the discrete clock.
 const CLOCK: u8 = 3;
+/// An index load stalls after G ticks with no progress.
+const G: u8 = 2;
 /// Queries the reader answers.
 const QUERIES: usize = 2;
 /// A real time: the tick and the event's position within it. Positions are
@@ -113,6 +117,13 @@ pub(crate) struct State {
     /// The current head was adopted after an index load failed.
     scan_in_full: bool,
     loading: Option<Copy>,
+    last_index_progress: u8,
+    /// A load stalled and the reader adopted its head.
+    index_stalled: bool,
+    /// A load completed after G ticks because it kept making progress.
+    progress_extended_load: bool,
+    /// A strict query used a confirmed head while a newer one loaded.
+    served_during_newer_load: bool,
     /// GETs in flight: the head they observed and when they were sent.
     gets: Vec<(u8, Time)>,
     sent: u8,
@@ -133,7 +144,9 @@ pub(crate) enum Action {
     Send,
     Deliver(usize),
     IndexReady,
+    IndexProgress,
     IndexFailed,
+    IndexStalled,
     Start(usize),
     Serve(usize),
 }
@@ -212,6 +225,10 @@ impl Model for Protocol {
             cache: Copy::default(),
             scan_in_full: false,
             loading: None,
+            last_index_progress: 0,
+            index_stalled: false,
+            progress_extended_load: false,
+            served_during_newer_load: false,
             gets: vec![],
             sent: 0,
             queries: vec![None; QUERIES],
@@ -229,7 +246,15 @@ impl Model for Protocol {
             a.push(Action::Deliver(j));
         }
         if s.loading.is_some() {
-            a.extend([Action::IndexReady, Action::IndexFailed]);
+            if s.clock - s.last_index_progress >= G {
+                a.push(Action::IndexStalled);
+            } else {
+                a.extend([
+                    Action::IndexReady,
+                    Action::IndexProgress,
+                    Action::IndexFailed,
+                ]);
+            }
         }
         for q in 0..QUERIES {
             a.extend([Action::Start(q), Action::Serve(q)]);
@@ -276,6 +301,7 @@ impl Model for Protocol {
                         // newer head again after this load completes.
                         if s.loading.is_none() {
                             next.loading = Some(received);
+                            next.last_index_progress = s.clock;
                         }
                     } else {
                         next.cache = received;
@@ -289,9 +315,16 @@ impl Model for Protocol {
                     next.late_ignored = true;
                 }
             }
-            Action::IndexReady | Action::IndexFailed => {
+            Action::IndexProgress => {
+                next.last_index_progress = s.clock;
+            }
+            Action::IndexReady | Action::IndexFailed | Action::IndexStalled => {
                 next.cache = next.loading.take()?;
-                next.scan_in_full = action == Action::IndexFailed;
+                next.progress_extended_load |=
+                    action == Action::IndexReady && s.clock - next.cache.received.0 >= G;
+                next.last_index_progress = 0;
+                next.scan_in_full = action != Action::IndexReady;
+                next.index_stalled = action == Action::IndexStalled;
             }
             Action::Start(q) => {
                 if s.queries[q].is_some() {
@@ -310,12 +343,17 @@ impl Model for Protocol {
             }
             Action::Serve(q) => {
                 let query = s.queries[q]?;
-                let waiting_for_index =
-                    s.loading.is_some() && self.s > 0 && !self.fresh(s.cache, query);
+                let waiting_for_index = s.loading.is_some()
+                    && s.clock - s.last_index_progress < G
+                    && self.s > 0
+                    && !self.fresh(s.cache, query);
                 if query.served.is_some() || (!waiting_for_index && !self.fresh(s.cache, query)) {
                     return None;
                 }
                 next.cached_answer |= !query.waited;
+                next.served_during_newer_load |= self.s == 0
+                    && s.cache.commit > 0
+                    && s.loading.is_some_and(|load| load.commit > s.cache.commit);
                 next.shared |= query.waited
                     && s.queries
                         .iter()
@@ -344,6 +382,8 @@ impl Model for Protocol {
             Action::Send => "the reader sends a head GET".into(),
             Action::Deliver(i) => format!("GET response {i} arrives"),
             Action::IndexReady => "lookup index load completes".into(),
+            Action::IndexProgress => "lookup index receives bytes or decodes a run".into(),
+            Action::IndexStalled => "lookup index stalls for G ticks; adopt with full reads".into(),
             Action::IndexFailed => {
                 "lookup index load fails; adopt the head with full file reads".into()
             }
@@ -479,7 +519,10 @@ impl Model for Protocol {
                     reader,
                     format!("index ready: cache now commit {}", after.cache.commit),
                 ),
-                Action::IndexFailed => Event::on(
+                Action::IndexProgress => {
+                    Event::on(reader, "lookup index receives bytes or decodes a run")
+                }
+                Action::IndexFailed | Action::IndexStalled => Event::on(
                     reader,
                     format!(
                         "index unavailable: read files in full at commit {}",
@@ -551,6 +594,26 @@ impl Model for Protocol {
             ));
         }
         if self.has("index-load") {
+            p.push(Property::sometimes(
+                "index load completes after G ticks while making progress",
+                |_, s: &State| s.progress_extended_load,
+            ));
+            if self.s == 0 {
+                p.push(Property::sometimes(
+                    "strict query serves its confirmed head while a newer one loads",
+                    |_, s: &State| s.served_during_newer_load,
+                ));
+            }
+            p.push(Property::sometimes(
+                "query serves a new head after G ticks without index progress",
+                |_, s: &State| {
+                    s.index_stalled
+                        && s.queries
+                            .iter()
+                            .flatten()
+                            .any(|q| q.served == Some(s.cache.commit))
+                },
+            ));
             p.push(Property::sometimes(
                 "query serves a new head after its index load fails",
                 |_, s: &State| {

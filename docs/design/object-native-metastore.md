@@ -77,10 +77,12 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
 - **A replica's query sees every commit acknowledged at least S (the view
   lag) before it started, except while a lookup index load is in progress.**
   During the load a bounded replica serves the previous version even past S,
-  and `dataset_acceleration_replica_lag_ms` reports the gap. A run that cannot
-  load leaves its files readable in full at the new version. With S = 0, the
-  query waits for the new version and any in-progress load under the head-read
-  deadline.
+  and `dataset_acceleration_replica_lag_ms` reports the gap. The previous
+  version keeps its original confirmation time. A run that cannot load leaves
+  its files readable in full at the new version, including when a load makes
+  no progress for G. With S = 0, a query waits under the head-read deadline for
+  a version confirmed after it arrived, even if a newer version is already
+  loading.
   S is the dataset's scan view lag, the one a read-only `changes` dataset's
   writer reuses a view for
   (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the

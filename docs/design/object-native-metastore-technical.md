@@ -558,9 +558,12 @@ same way; see
   least each commit acknowledged S (the view lag) before it started, except
   while a lookup index load is in progress. During the load a bounded replica
   serves the previous version even past S, and
-  `dataset_acceleration_replica_lag_ms` reports the gap. A run that cannot load
-  leaves its files readable in full at the new version. S = 0 waits for the
-  new version and any in-progress load under the head-read deadline. A query reuses
+  `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that cannot load leaves its
+  files readable in full at the new version. A load with no bytes received or
+  run decoded for G fails its unfinished runs. S = 0 waits under the head-read
+  deadline for the version it confirmed, even if a newer version is already
+  loading. A query reuses
   a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only

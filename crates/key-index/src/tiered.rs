@@ -1160,7 +1160,9 @@ fn pick_merge(runs: &[RunEntry]) -> Option<Vec<usize>> {
         .into_values()
         .find(|runs| runs.len() >= MERGE_FANOUT)
         .map(|mut picked| {
-            picked.sort_by_key(|&i| runs[i].run.len());
+            // Use the same input order on the writer and on replicas, which
+            // can receive equally sized runs in different orders.
+            picked.sort_by_cached_key(|&i| (runs[i].run.len(), runs[i].run.file_name()));
             picked.truncate(MERGE_FANOUT);
             picked
         })

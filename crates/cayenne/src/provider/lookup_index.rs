@@ -131,6 +131,8 @@ const RUNTIME_INDEX_MAX_ROWS: usize = 1_000_000;
 /// Runs a key holds before a background merge folds a size tier together: a
 /// lookup probes every run, so their number bounds its cost.
 const MERGE_ABOVE_RUNS: usize = 8;
+// Publication can duplicate the held runs' metadata and filters.
+const PUBLISH_SCRATCH_FACTOR: usize = 8;
 
 /// Name of the file-local row position column the read-back build projects.
 const READ_BACK_POSITION_COLUMN: &str = "__cayenne_lookup_row_idx";
@@ -1708,18 +1710,19 @@ impl LookupIndexState {
         let state = Arc::clone(self);
         let covered = tokio::task::spawn_blocking(move || {
             let files = live.len();
-            let published =
-                state.publish_loaded(loaded, &live, persisted_runs.native_catalog().is_some());
-            if published {
-                persisted_runs.loaded.store(true, Ordering::Release);
-                persisted_runs.schedule(state.published().persisted_views());
+            let followed =
+                persisted_runs.native_catalog().is_some() && !persisted_runs.writes.allows();
+            if !state.publish_loaded(loaded, &live, followed) {
+                return None;
             }
             let view = state.published();
-            (files, live.iter().filter(|name| view.covers(name)).count())
+            persisted_runs.loaded.store(true, Ordering::Release);
+            persisted_runs.schedule(view.persisted_views());
+            Some((files, live.iter().filter(|name| view.covers(name)).count()))
         })
         .await;
         if bytes > 0
-            && let Ok((files, covered)) = covered
+            && let Ok(Some((files, covered))) = covered
         {
             tracing::info!(
                 table = %self.table_name,
@@ -1844,7 +1847,7 @@ impl LookupIndexState {
     }
 
     pub(crate) fn adopt_followed(
-        &self,
+        self: &Arc<Self>,
         mut prepared: PreparedFollowedRuns,
         cancel: &tokio_util::sync::CancellationToken,
     ) {
@@ -1852,9 +1855,8 @@ impl LookupIndexState {
         if cancel.is_cancelled() {
             return;
         }
-        // Each decoded run retained its reservation, including publication
-        // headroom, before the table began reloading the catalog.
-        if !self.absorb_loaded(prepared.loaded.reservation.take()) {
+        if !self.reserve_loaded_publication(prepared.loaded.reservation.take()) {
+            self.report_refusal();
             return;
         }
         let live_names: HashSet<_> = prepared.live.iter().map(String::as_str).collect();
@@ -1876,16 +1878,32 @@ impl LookupIndexState {
         self.index.store(Arc::new(LookupIndexView::of(shapes)));
         self.scan_input_version.fetch_add(1, Ordering::Release);
         let settled = self.charge(self.run_bytes());
-        debug_assert!(settled, "published runs fit their admitted decode bounds");
+        debug_assert!(
+            settled,
+            "published runs fit their admitted publication bounds"
+        );
         drop(publishing);
         self.report_coverage();
+        self.maybe_merge();
     }
 
-    fn absorb_loaded(&self, reservation: Option<LookupIndexReservation>) -> bool {
-        let Some(reservation) = reservation else {
-            self.report_refusal();
+    /// The caller holds the publication lock. The decoded runs already pay
+    /// for their own publication. Budget for duplicated metadata of runs
+    /// already held before modifying any of the layers.
+    fn reserve_loaded_publication(&self, reservation: Option<LookupIndexReservation>) -> bool {
+        let Some(mut reservation) = reservation else {
             return false;
         };
+        let Some(peak) = self
+            .run_bytes()
+            .checked_mul(PUBLISH_SCRATCH_FACTOR)
+            .and_then(|scratch| reservation.bytes().checked_add(scratch))
+        else {
+            return false;
+        };
+        if !reservation.try_resize(peak) {
+            return false;
+        }
         let mut held = self.reservation.lock();
         if let Some(held) = held.as_mut() {
             if let Err(reservation) = held.absorb(reservation) {
@@ -1907,7 +1925,8 @@ impl LookupIndexState {
         let publishing = self.publish_lock.lock();
         let live_names: HashSet<&str> = live.iter().map(String::as_str).collect();
         *self.live_files.lock() = Some(Arc::new(live.clone()));
-        if !self.absorb_loaded(loaded.reservation.take()) {
+        if !self.reserve_loaded_publication(loaded.reservation.take()) {
+            self.report_refusal();
             return false;
         }
         for (shape, runs) in self.shapes.load().iter().zip(loaded.runs) {
@@ -1920,7 +1939,10 @@ impl LookupIndexState {
         }
         self.repin();
         let settled = self.charge(self.run_bytes());
-        debug_assert!(settled, "published runs fit their admitted decode bounds");
+        debug_assert!(
+            settled,
+            "published runs fit their admitted publication bounds"
+        );
         drop(publishing);
         self.report_coverage();
         true
@@ -2064,13 +2086,6 @@ impl LookupIndexState {
     /// filter once it is overfull (a publish never rebuilds it, so no write
     /// waits for that). One at a time.
     fn maybe_merge(self: &Arc<Self>) {
-        if self
-            .persisted_runs
-            .get()
-            .is_some_and(|runs| !runs.writes.allows())
-        {
-            return;
-        }
         let busy = self.shapes.load().iter().any(|shape| {
             shape.index.view().runs() > MERGE_ABOVE_RUNS || shape.index.filter_overfull()
         });
@@ -2933,6 +2948,45 @@ struct LoadedRuns {
     refused: bool,
 }
 
+/// Shared by the runs in a follow attempt. A slow transfer can continue
+/// while it receives bytes or decodes runs.
+#[derive(Clone)]
+struct RunLoadProgress(Arc<Mutex<tokio::time::Instant>>);
+
+impl RunLoadProgress {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(tokio::time::Instant::now())))
+    }
+
+    fn record(&self) {
+        *self.0.lock() = tokio::time::Instant::now();
+    }
+
+    fn received(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.record();
+        }
+    }
+
+    async fn until_stalled<T>(
+        &self,
+        read: impl Future<Output = Result<T, PersistedReadError>>,
+    ) -> Result<T, PersistedReadError> {
+        tokio::pin!(read);
+        loop {
+            let deadline = *self.0.lock() + crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+            if deadline <= tokio::time::Instant::now() {
+                return Err(PersistedReadError::Interrupted {
+                    message: "no download or decode progress before the deadline".to_string(),
+                });
+            }
+            if let Ok(result) = tokio::time::timeout_at(deadline, read.as_mut()).await {
+                return result;
+            }
+        }
+    }
+}
+
 #[derive(Debug, snafu::Snafu)]
 pub(crate) enum PersistedReadError {
     #[snafu(display("The query memory pool refused persisted secondary index runs"))]
@@ -3329,8 +3383,8 @@ impl PersistedRuns {
             .flatten()
     }
 
-    /// Every key's persisted runs. A registered run whose file cannot be read
-    /// is removed ([`Self::remove`]), and so is a file no run is registered
+    /// Every key's persisted runs. A registered run whose file is missing or
+    /// invalid is removed ([`Self::remove`]), and so is a file no run is registered
     /// for, left by a write that stopped before registering it
     /// ([`Self::delete_unregistered`]); in the object-native location either
     /// keeps its file while every data file it covers can still be read. An error
@@ -3393,6 +3447,19 @@ impl PersistedRuns {
         };
         let mut kept = HashSet::new();
         let mut reads = Vec::new();
+        let progress = replica.map(|_| RunLoadProgress::new());
+        let read = |slot, path, record| {
+            let progress = progress.as_ref();
+            async move {
+                let account = account.ok_or(PersistedReadError::BudgetRefused)?;
+                let read = self.read_registered(slot, path, record, account, replica, progress);
+                if let Some(progress) = progress {
+                    progress.until_stalled(read).await
+                } else {
+                    read.await
+                }
+            }
+        };
         for record in registered {
             if crate::full_text_index::owns_index_key(&record.index_key) {
                 continue;
@@ -3416,19 +3483,17 @@ impl PersistedRuns {
             reads.push((slot, path, record));
         }
         if !reads.is_empty() {
-            let account = account.ok_or(PersistedReadError::BudgetRefused)?;
             // Finish a wave before retrying refused reservations, so its other
             // reads have released their transient buffers and decode scratch.
             for wave in reads.chunks(PARALLEL_RUN_READS) {
                 let mut pending = Vec::with_capacity(wave.len());
                 for (slot, path, record) in wave {
-                    pending.push(self.read_registered(*slot, path, record, account, replica));
+                    pending.push(read(*slot, path, record));
                 }
                 let results = futures::future::join_all(pending).await;
                 for ((slot, path, record), result) in wave.iter().zip(results) {
                     let result = if matches!(result, Err(PersistedReadError::BudgetRefused)) {
-                        self.read_registered(*slot, path, record, account, replica)
-                            .await
+                        read(*slot, path, record).await
                     } else {
                         result
                     };
@@ -3474,7 +3539,14 @@ impl PersistedRuns {
                             error @ (PersistedReadError::BudgetRefused
                             | PersistedReadError::Interrupted { .. }),
                         ) if replica.is_none() => return Err(error),
-                        Err(error) if replica.is_none() && self.writes.allows() => {
+                        Err(error @ PersistedReadError::Transport { .. })
+                            if replica.is_none() && self.writes.allows() =>
+                        {
+                            return Err(error);
+                        }
+                        Err(error @ PersistedReadError::Unreadable { .. })
+                            if replica.is_none() && self.writes.allows() =>
+                        {
                             tracing::debug!(table = %self.table_name, run_file = %path, %error, "Deleting a persisted secondary index run that cannot be read; its files are indexed again");
                             if let Err(error) =
                                 self.remove(&record.index_key, &record.run_name).await
@@ -3503,16 +3575,22 @@ impl PersistedRuns {
         record: &IndexRunRecord,
         account: &Arc<CayenneMemoryAccount>,
         replica: Option<(&LookupIndexView, &HashSet<String>)>,
+        progress: Option<&RunLoadProgress>,
     ) -> Result<Option<(IndexRun, u64, LookupIndexReservation)>, PersistedReadError> {
         if let Some((view, live)) = replica {
             let id = (record.index_key.clone(), record.run_name.clone());
             let skipped = self.skipped.lock().get(&id).cloned();
             let files: Option<CoveredFiles> = match skipped {
                 Some(files) => Some(files),
-                None => describe_run_file(self.store.as_ref(), path, &record.run_name)
-                    .await
-                    .map_err(PersistedReadError::store)?
-                    .map(Into::into),
+                None => describe_run_file_with_progress(
+                    self.store.as_ref(),
+                    path,
+                    &record.run_name,
+                    progress,
+                )
+                .await
+                .map_err(PersistedReadError::store)?
+                .map(Into::into),
             };
             if let Some(files) = files
                 && files
@@ -3523,7 +3601,9 @@ impl PersistedRuns {
                 return Ok(None);
             }
         }
-        let loaded = self.read(path, account, record.size_bytes).await?;
+        let loaded = self
+            .read(path, account, record.size_bytes, progress)
+            .await?;
         if loaded.0.len() as u64 != record.row_count || loaded.0.file_name() != record.run_name {
             return Err(PersistedReadError::unreadable(
                 "persisted run does not match its registry record",
@@ -3537,161 +3617,168 @@ impl PersistedRuns {
         path: &object_store::path::Path,
         account: &Arc<CayenneMemoryAccount>,
         registered_size: u64,
+        progress: Option<&RunLoadProgress>,
     ) -> Result<(IndexRun, u64, LookupIndexReservation), PersistedReadError> {
-        let store = Arc::clone(&self.store);
-        let path = path.clone();
-        let account = Arc::clone(account);
-        // Dropping the caller's future leaves this task running. Its buffers
-        // retain their reservations until the read and decode actually finish.
-        tokio::spawn(async move {
-            use futures::TryStreamExt;
+        use futures::TryStreamExt;
 
-            enum RunBody {
-                Bytes(Vec<u8>),
-                Parts(Vec<bytes::Bytes>),
-                File(std::fs::File),
+        enum RunBody {
+            Bytes(Vec<u8>),
+            Parts(Vec<bytes::Bytes>),
+            File(std::fs::File),
+        }
+
+        let store = self.store.as_ref();
+        let reserved_bytes = |size: u64| {
+            usize::try_from(size)
+                .ok()
+                .and_then(|size| size.checked_mul(2))
+                .and_then(|size| size.checked_add(8192))
+                .ok_or(PersistedReadError::BudgetRefused)
+        };
+        let mut reservation = account
+            .try_reserve_lookup_index(reserved_bytes(registered_size)?)
+            .ok_or(PersistedReadError::BudgetRefused)?;
+        let split_fetch = registered_size >= RUN_RANGE_BYTES * PARALLEL_RUN_RANGES as u64;
+        let (result, size_bytes) = if split_fetch {
+            let meta = store.head(path).await.map_err(PersistedReadError::store)?;
+            (None, meta.size)
+        } else {
+            let result = store.get(path).await.map_err(PersistedReadError::store)?;
+            if result.range.start != 0 || result.range.end != result.meta.size {
+                return Err(PersistedReadError::unreadable("incomplete object range"));
             }
-
-            let reserved_bytes = |size: u64| {
-                usize::try_from(size)
-                    .ok()
-                    .and_then(|size| size.checked_mul(2))
-                    .and_then(|size| size.checked_add(8192))
-                    .ok_or(PersistedReadError::BudgetRefused)
-            };
-            let mut reservation = account
-                .try_reserve_lookup_index(reserved_bytes(registered_size)?)
-                .ok_or(PersistedReadError::BudgetRefused)?;
-            let split_fetch = registered_size >= RUN_RANGE_BYTES * PARALLEL_RUN_RANGES as u64;
-            let (result, size_bytes) = if split_fetch {
-                let meta = store.head(&path).await.map_err(PersistedReadError::store)?;
-                (None, meta.size)
-            } else {
-                let result = store.get(&path).await.map_err(PersistedReadError::store)?;
-                if result.range.start != 0 || result.range.end != result.meta.size {
-                    return Err(PersistedReadError::unreadable("incomplete object range"));
+            let size = result.meta.size;
+            (Some(result), size)
+        };
+        let size = usize::try_from(size_bytes).map_err(|_| PersistedReadError::BudgetRefused)?;
+        // A collected buffer can coexist with the current stream chunk
+        // or the ranged parts. Validate the actual object's size too.
+        if !reservation.try_resize(reserved_bytes(size_bytes)?) {
+            return Err(PersistedReadError::BudgetRefused);
+        }
+        let body = match result.map(|result| result.payload) {
+            None => {
+                use futures::{StreamExt, stream};
+                let ranges = std::iter::successors(Some(0_u64), |start| {
+                    start
+                        .checked_add(RUN_RANGE_BYTES)
+                        .filter(|&next| next < size_bytes)
+                });
+                let parts = stream::iter(ranges)
+                    .map(|start| {
+                        let end = start.saturating_add(RUN_RANGE_BYTES).min(size_bytes);
+                        async move {
+                            let part = fetch_run_range(store, path, start..end, progress)
+                                .await
+                                .map_err(PersistedReadError::store)?;
+                            if part.len() as u64 != end - start {
+                                return Err(PersistedReadError::unreadable(
+                                    "incomplete object range",
+                                ));
+                            }
+                            Ok::<_, PersistedReadError>(part)
+                        }
+                    })
+                    .buffered(PARALLEL_RUN_RANGES);
+                RunBody::Parts(parts.try_collect().await?)
+            }
+            Some(object_store::GetResultPayload::File(file, _)) => RunBody::File(file),
+            Some(object_store::GetResultPayload::Stream(mut stream)) => {
+                let mut bytes = Vec::with_capacity(size);
+                while let Some(chunk) =
+                    stream.try_next().await.map_err(PersistedReadError::store)?
+                {
+                    if chunk.len() > size.saturating_sub(bytes.len()) {
+                        return Err(PersistedReadError::unreadable("object grew while reading"));
+                    }
+                    if let Some(progress) = progress {
+                        progress.received(&chunk);
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
-                let size = result.meta.size;
-                (Some(result), size)
+                if bytes.len() != size {
+                    return Err(PersistedReadError::unreadable("incomplete object body"));
+                }
+                RunBody::Bytes(bytes)
+            }
+        };
+        let admitted = (body, reservation);
+        let file_progress = progress.cloned();
+        let decoded = tokio::task::spawn_blocking(move || {
+            // Keep the body charged even if a queued closure never runs.
+            let (body, mut reservation) = admitted;
+            let bytes = match body {
+                RunBody::Bytes(bytes) => bytes,
+                RunBody::Parts(parts) => {
+                    let mut bytes = Vec::with_capacity(size);
+                    for part in parts {
+                        bytes.extend_from_slice(&part);
+                    }
+                    bytes
+                }
+                RunBody::File(mut file) => {
+                    use std::io::{Read, Seek, SeekFrom};
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
+                    let mut bytes = vec![0; size];
+                    let mut remaining = bytes.as_mut_slice();
+                    while !remaining.is_empty() {
+                        let read = match file.read(remaining) {
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            result => result.map_err(|error| {
+                                PersistedReadError::unreadable(error.to_string())
+                            })?,
+                        };
+                        if read == 0 {
+                            return Err(PersistedReadError::unreadable("incomplete object body"));
+                        }
+                        if let Some(progress) = &file_progress {
+                            progress.record();
+                        }
+                        remaining = &mut remaining[read..];
+                    }
+                    let mut extra = [0_u8];
+                    if file
+                        .read(&mut extra)
+                        .map_err(|error| PersistedReadError::unreadable(error.to_string()))?
+                        != 0
+                    {
+                        return Err(PersistedReadError::unreadable("object grew while reading"));
+                    }
+                    bytes
+                }
             };
-            let size =
-                usize::try_from(size_bytes).map_err(|_| PersistedReadError::BudgetRefused)?;
-            // A collected buffer can coexist with the current stream chunk
-            // or the ranged parts. Validate the actual object's size too.
-            if !reservation.try_resize(reserved_bytes(size_bytes)?) {
+            let decoded = IndexRun::decode_memory_bound(&bytes)
+                .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
+            let peak = bytes
+                .capacity()
+                .checked_add(decoded)
+                .ok_or(PersistedReadError::BudgetRefused)?;
+            if !reservation.try_resize(peak) {
                 return Err(PersistedReadError::BudgetRefused);
             }
-            let body = match result.map(|result| result.payload) {
-                None => {
-                    use futures::{StreamExt, stream};
-                    let ranges = std::iter::successors(Some(0_u64), |start| {
-                        start
-                            .checked_add(RUN_RANGE_BYTES)
-                            .filter(|&next| next < size_bytes)
-                    });
-                    let parts = stream::iter(ranges)
-                        .map(|start| {
-                            let end = start.saturating_add(RUN_RANGE_BYTES).min(size_bytes);
-                            let store = &store;
-                            let path = &path;
-                            async move {
-                                let part = store
-                                    .get_range(path, start..end)
-                                    .await
-                                    .map_err(PersistedReadError::store)?;
-                                if part.len() as u64 != end - start {
-                                    return Err(PersistedReadError::unreadable(
-                                        "incomplete object range",
-                                    ));
-                                }
-                                Ok::<_, PersistedReadError>(part)
-                            }
-                        })
-                        .buffered(PARALLEL_RUN_RANGES);
-                    RunBody::Parts(parts.try_collect().await?)
-                }
-                Some(object_store::GetResultPayload::File(file, _)) => RunBody::File(file),
-                Some(object_store::GetResultPayload::Stream(mut stream)) => {
-                    let mut bytes = Vec::with_capacity(size);
-                    while let Some(chunk) =
-                        stream.try_next().await.map_err(PersistedReadError::store)?
-                    {
-                        if chunk.len() > size.saturating_sub(bytes.len()) {
-                            return Err(PersistedReadError::unreadable(
-                                "object grew while reading",
-                            ));
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    if bytes.len() != size {
-                        return Err(PersistedReadError::unreadable("incomplete object body"));
-                    }
-                    RunBody::Bytes(bytes)
-                }
-            };
-            let admitted = (body, reservation);
-            tokio::task::spawn_blocking(move || {
-                // Keep the body charged even if a queued closure never runs.
-                let (body, mut reservation) = admitted;
-                let bytes = match body {
-                    RunBody::Bytes(bytes) => bytes,
-                    RunBody::Parts(parts) => {
-                        let mut bytes = Vec::with_capacity(size);
-                        for part in parts {
-                            bytes.extend_from_slice(&part);
-                        }
-                        bytes
-                    }
-                    RunBody::File(mut file) => {
-                        use std::io::{Read, Seek, SeekFrom};
-                        file.seek(SeekFrom::Start(0))
-                            .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                        let mut bytes = vec![0; size];
-                        file.read_exact(&mut bytes)
-                            .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                        let mut extra = [0_u8];
-                        if file
-                            .read(&mut extra)
-                            .map_err(|error| PersistedReadError::unreadable(error.to_string()))?
-                            != 0
-                        {
-                            return Err(PersistedReadError::unreadable(
-                                "object grew while reading",
-                            ));
-                        }
-                        bytes
-                    }
-                };
-                let decoded = IndexRun::decode_memory_bound(&bytes)
-                    .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                let peak = bytes
-                    .capacity()
-                    .checked_add(decoded)
-                    .ok_or(PersistedReadError::BudgetRefused)?;
-                if !reservation.try_resize(peak) {
-                    return Err(PersistedReadError::BudgetRefused);
-                }
-                let run = IndexRun::from_bytes(&bytes)
-                    .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                drop(bytes);
-                // Decoder scratch is gone. Keep only resident bytes and the
-                // run's share of publication headroom while later runs load.
-                let publish = run
-                    .publication_memory_bound()
-                    .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
-                debug_assert!(publish <= decoded, "publication fits decode headroom");
-                reservation.try_resize(publish);
-                Ok((run, size_bytes, reservation))
-            })
-            .await
-            .map_err(|error| PersistedReadError::Interrupted {
-                message: error.to_string(),
-            })?
+            let run = IndexRun::from_bytes(&bytes)
+                .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
+            drop(bytes);
+            // Decoder scratch is gone. Keep only resident bytes and the
+            // run's share of publication headroom while later runs load.
+            let publish = run
+                .publication_memory_bound()
+                .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
+            debug_assert!(publish <= decoded, "publication fits decode headroom");
+            reservation.try_resize(publish);
+            Ok((run, size_bytes, reservation))
         })
         .await
         .map_err(|error| PersistedReadError::Interrupted {
             message: error.to_string(),
-        })?
+        })??;
+        if let Some(progress) = progress {
+            progress.record();
+        }
+        Ok(decoded)
     }
 
     /// The table's catalog when it is the object-native one, whose instances
@@ -3843,10 +3930,19 @@ pub(crate) async fn describe_run_file(
     path: &object_store::path::Path,
     name: &str,
 ) -> object_store::Result<Option<Vec<String>>> {
+    describe_run_file_with_progress(store, path, name, None).await
+}
+
+async fn describe_run_file_with_progress(
+    store: &dyn ObjectStore,
+    path: &object_store::path::Path,
+    name: &str,
+    progress: Option<&RunLoadProgress>,
+) -> object_store::Result<Option<Vec<String>>> {
     let size = store.head(path).await?.size;
     let mut end = DESCRIBE_FIRST_READ.min(size);
     loop {
-        let bytes = store.get_range(path, 0..end).await?;
+        let bytes = fetch_run_range(store, path, 0..end, progress).await?;
         match IndexRun::describe(&bytes) {
             Ok(Some(described)) => {
                 return Ok((described.file_name() == name).then_some(described.files));
@@ -3855,6 +3951,37 @@ pub(crate) async fn describe_run_file(
             _ => return Ok(None),
         }
     }
+}
+
+async fn fetch_run_range(
+    store: &dyn ObjectStore,
+    path: &object_store::path::Path,
+    range: std::ops::Range<u64>,
+    progress: Option<&RunLoadProgress>,
+) -> object_store::Result<bytes::Bytes> {
+    use futures::TryStreamExt;
+
+    let Some(progress) = progress else {
+        return store.get_range(path, range).await;
+    };
+    let mut result = store
+        .get_opts(
+            path,
+            object_store::GetOptions::new().with_range(Some(range)),
+        )
+        .await?;
+    if let object_store::GetResultPayload::Stream(stream) = result.payload {
+        let progress = progress.clone();
+        result.payload = object_store::GetResultPayload::Stream(
+            stream
+                .inspect_ok(move |chunk| progress.received(chunk))
+                .boxed(),
+        );
+        return result.bytes().await;
+    }
+    let bytes = result.bytes().await?;
+    progress.received(&bytes);
+    Ok(bytes)
 }
 
 // Four runs let a fetch overlap decode without unbounded query-pool demand.
@@ -4149,6 +4276,8 @@ pub struct LookupIndexVerification {
     /// More than one means the writer's file-roll path — where positions
     /// restart — was exercised.
     pub files: usize,
+    /// Names of the published runs per lookup shape.
+    pub runs_per_shape: Vec<Vec<String>>,
     /// Files of the snapshot no run covers, which lookups read in full.
     pub uncovered_files: usize,
     /// Distinct keys per lookup shape, as `(shape, published, read-back)`.
@@ -4264,7 +4393,11 @@ pub(crate) async fn verify_against_read_back(
             ..LookupIndexVerification::default()
         };
         for ((shape, read), key) in view.views.iter().zip(read).zip(view.shapes.iter()) {
-            let published = entries_of(&shape.run_list(), &names);
+            let runs = shape.run_list();
+            report
+                .runs_per_shape
+                .push(runs.iter().map(|run| run.file_name()).collect());
+            let published = entries_of(&runs, &names);
             let read = entries_of(&[Arc::new(read)], &names);
             diff_entries(&key.label, &published, &read, &mut report);
         }
