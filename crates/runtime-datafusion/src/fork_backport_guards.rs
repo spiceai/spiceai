@@ -2193,8 +2193,8 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
             Ok(owned(&["1,0", "1,1"])),
             "three arms, target_partitions = {target_partitions}"
         );
-        // The query the `sample_distinct_columns` tool runs: every distinct
-        // value first, then the column's other rows.
+        // Every distinct value first, then the column's other rows, each arm
+        // tagged with its own priority.
         assert_eq!(
             answer(
                 &ctx,

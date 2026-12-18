@@ -7,7 +7,7 @@ description: >
   accelerated into Cayenne. The partitioned TopK under the merge keeps the
   per-arm constant in its sort key, so a threshold one arm learns on the column
   alone cannot discard the rows another arm needs (spiceai/datafusion#338). The
-  last query is the one the MCP `sample_distinct_columns` tool runs.
+  last query lists every distinct value before the other rows.
 
 sources:
   lake: { kind: files }
