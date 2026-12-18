@@ -1705,6 +1705,67 @@ async fn a_copy_sends_no_requests_for_an_unopened_dataset() {
     assert_no_mutations(&requests, 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_copy_opens_different_datasets_concurrently_and_opens_each_once() {
+    use std::time::Duration;
+
+    let (target, customers) = copy_with_orders_and_customers().await;
+    let requests = Arc::new(FaultStore::new(target));
+    let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let copy = open_copy(store).await.expect("open the copy catalog");
+    let customers_head = customers.join("head");
+    requests.gate_reads({
+        let customers_head = customers_head.clone();
+        move |path| path == &customers_head
+    });
+    let from = requests.log().len();
+
+    let open_orders = async {
+        requests.wait_gated(1).await;
+        let orders = copy
+            .get_table(TABLE)
+            .await
+            .expect("look up orders while the customers GET is held");
+        requests.open_reads();
+        orders
+    };
+    let (customers, same_customers, orders) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            copy.get_table("customers"),
+            copy.get_table("customers"),
+            open_orders
+        )
+    })
+    .await
+    .expect("orders must open before the customers head GET is released");
+    let customers = customers.expect("first customers lookup");
+    let same_customers = same_customers.expect("concurrent customers lookup");
+    assert_eq!(customers.table_name, "customers");
+    assert_eq!(customers.table_id, same_customers.table_id);
+    assert_eq!(orders.table_name, TABLE);
+
+    let orders_head = copy
+        .dataset_log(TABLE)
+        .expect("opened orders log")
+        .join("head");
+    // Let each follower complete two rounds using Tokio's paused clock.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let log = requests.log();
+    let head_requests = [customers_head, orders_head].map(|head| {
+        [Op::Get, Op::GetConditional].map(|op| {
+            log[from..]
+                .iter()
+                .filter(|request| request.op == op && request.path == head)
+                .count()
+        })
+    });
+    assert_eq!(
+        head_requests,
+        [[1, 2], [1, 2]],
+        "one open and one follower per dataset"
+    );
+}
+
 #[tokio::test]
 async fn a_copy_serves_a_dataset_beside_a_corrupt_dataset_log() {
     use object_store::ObjectStoreExt;
@@ -2190,6 +2251,11 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         copy_test_replica(&copy, &copy_store),
         copy_test_replica(&copy, &copy_store)
     );
+    let table_id = copy
+        .get_table(TABLE)
+        .await
+        .expect("copy table metadata")
+        .table_id;
     let (initial_reader, _) = Reader::open_copy(Arc::clone(&copy_objects), prefix.clone())
         .await
         .expect("read the writer's initial records at the copy");
@@ -2291,6 +2357,7 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
     let provider = provider
         .downcast_ref::<CayenneTableProvider>()
         .expect("Cayenne provider");
+    assert_copy_follow_revision(&copy, &table_id, &requests, 0).await;
     assert_eq!(
         copy_test_rows(&second)
             .await
@@ -2306,21 +2373,16 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
             [(1, 10)]
         );
     }
-    requests.fail_while(Op::GetConditional, {
-        let head = head.clone();
-        move |path| path == &head
-    });
-    let rows_with_head_failure = copy_test_rows(&first)
-        .await
-        .map_err(|error| error.to_string());
-    requests.clear_rules();
     let query_gets = requests.log()[from..]
         .iter()
         .filter(|request| {
             matches!(request.op, Op::Get | Op::GetConditional) && request.path == head
         })
         .count();
-    assert_eq!((query_gets, rows_with_head_failure), (0, Ok(vec![(1, 10)])));
+    assert_eq!(
+        query_gets, 0,
+        "queries use the served version without reading the head"
+    );
 
     let min_wait = delay_since_commit(waiting_commit_ms);
     let waiting = provider.replica_lag().expect("waiting lag");
@@ -2373,8 +2435,39 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
     .expect("the follower keeps checking its target after reading the lower head");
     assert_eq!(copy_test_rows(&first).await.expect("lower head"), [(1, 10)]);
 
+    // FaultStore does not log GETs that fail before I/O. Observe the matching
+    // fault directly while the follower is running.
+    let head_failed = Arc::new(tokio::sync::Notify::new());
+    requests.fail_while(Op::GetConditional, {
+        let head = head.clone();
+        let head_failed = Arc::clone(&head_failed);
+        move |path| {
+            if path != &head {
+                return false;
+            }
+            head_failed.notify_one();
+            true
+        }
+    });
     let minimum_delay = delay_since_commit(latest_commit_ms);
     replicate(third_data[0].clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), head_failed.notified())
+        .await
+        .expect("the follower's conditional head GET hits the injected failure");
+    assert_eq!(
+        (
+            copy_test_rows(&first)
+                .await
+                .expect("first reader during head failure"),
+            copy_test_rows(&second)
+                .await
+                .expect("second reader during head failure"),
+        ),
+        (vec![(1, 10)], vec![(1, 10)]),
+        "the follower's failed head read keeps the previously served rows"
+    );
+    requests.clear_rules();
+
     let wanted = [(1, 10), (2, 20), (3, 30)];
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -2395,6 +2488,7 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
     })
     .await
     .expect("both readers serve the retained target when the missing file arrives");
+    assert_copy_follow_revision(&copy, &table_id, &requests, 1).await;
     copy_objects
         .put(&head, third_head.into())
         .await
@@ -2432,6 +2526,29 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
     ))
     .await;
     assert_no_mutations(&requests, 0);
+}
+
+async fn assert_copy_follow_revision(
+    copy: &ObjectNativeCatalog,
+    table_id: &str,
+    requests: &FaultStore,
+    expected: u64,
+) {
+    let before = requests.log().len();
+    let revision = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        copy.follow_commits(table_id, 0),
+    )
+    .await
+    .expect("follow_commits returns without waiting for the follower")
+    .expect("follow_commits reads the published revision")
+    .revision;
+    assert_eq!(revision, expected, "published revision");
+    assert_eq!(
+        requests.log().len() - before,
+        0,
+        "follow_commits store requests at revision {expected}"
+    );
 }
 
 async fn copy_missing_file_and_recovery<F, Fut>(

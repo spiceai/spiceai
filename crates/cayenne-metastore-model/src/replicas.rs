@@ -317,12 +317,9 @@ impl Protocol {
             .read
             .map_or(floor, |read| (read + 1).max(floor));
         let missing = (first..=head).find(|&v| s.copy_reader.metadata & bit(usize::from(v)) == 0);
-        if let Some(missing) = missing {
+        if missing.is_some() {
+            // An open or a poll reads the listed log objects all or none.
             n.copy_reader.waiting_head = Some(head);
-            // An open can use the readable prefix without waiting on the rest of the log.
-            if s.copy_reader.served.is_none_or(|served| served < floor) && missing > first {
-                n.copy_reader.read = Some(missing - 1);
-            }
         } else {
             n.copy_reader.retried_log |= s.copy_reader.waiting_head == Some(head);
             n.copy_reader.read = Some(head);

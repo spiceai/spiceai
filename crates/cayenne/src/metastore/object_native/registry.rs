@@ -147,9 +147,10 @@ pub struct ObjectNativeCatalog {
     /// Serializes creating and dropping datasets, and deleting a dropped
     /// dataset's folder.
     pub(super) ddl: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes opening the logs of datasets other instances created, so two
-    /// readers that find the same dataset unopened open its log once.
+    /// Serializes discovering and opening new logs at the writer's location.
     opening_logs: tokio::sync::Mutex<()>,
+    /// On a copy, only lookups of the same registered dataset share an open lock.
+    opening_copy_logs: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Folders of datasets dropped in this process whose deletion is pending.
     pub(super) dropping: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// Restore-point and export holds on each table's deletions, by table id.
@@ -529,6 +530,7 @@ impl ObjectNativeCatalog {
             units,
             ddl: Arc::new(tokio::sync::Mutex::new(())),
             opening_logs: tokio::sync::Mutex::new(()),
+            opening_copy_logs: parking_lot::Mutex::default(),
             dropping: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
             anchor,
@@ -1683,15 +1685,25 @@ impl ObjectNativeCatalog {
     /// Open registered logs this catalog has yet to open. A copy opens only
     /// the dataset whose lookup prompted discovery.
     async fn open_new_dataset_logs(&self, only: Option<&str>) -> CatalogResult<()> {
-        let _opening = self.opening_logs.lock().await;
-        let entries = match only {
-            Some(name) => self
-                .dataset_registration(name)
+        let copy_opening;
+        let _opening;
+        let entries = if let Some(name) = only {
+            if self.dataset_registration(name).await.is_none() {
+                return Ok(());
+            }
+            copy_opening = {
+                let mut opening = self.opening_copy_logs.lock();
+                Arc::clone(opening.entry(name.to_string()).or_default())
+            };
+            _opening = copy_opening.lock().await;
+            self.dataset_registration(name)
                 .await
                 .map(|folder| (name.to_string(), folder))
                 .into_iter()
-                .collect(),
-            None => self.registry.positions_under(REGISTRY).await,
+                .collect()
+        } else {
+            _opening = self.opening_logs.lock().await;
+            self.registry.positions_under(REGISTRY).await
         };
         let mut pending = Vec::new();
         for (name, folder) in entries {

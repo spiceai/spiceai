@@ -400,14 +400,21 @@ impl CopyDomain {
     }
 
     fn warn_waiting(&self, follower: &mut Follower, dataset: &str, now: u64, missing: usize) {
+        let (time, missing) = match &follower.target {
+            Some(target) => (Some(target.commit.time), missing),
+            None => (
+                follower.waiting(),
+                missing.max(usize::from(follower.unread_head.is_some())),
+            ),
+        };
         if !follower.warned_while_waiting
-            && let Some(time) = follower.waiting()
+            && let Some(time) = time
             && let Some(message) = warning_message(
                 dataset,
                 &self.location.configured_address,
                 time,
                 now,
-                missing.max(usize::from(follower.unread_head.is_some())),
+                missing,
             )
         {
             follower.warned_while_waiting = true;
@@ -1098,7 +1105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ten_waiting_commits_warn_only_for_the_oldest_until_the_copy_advances() {
+    async fn ten_waiting_commits_warn_only_for_the_target_until_the_copy_advances() {
         use tracing::instrument::WithSubscriber;
 
         let (store, prefix, mut writer) = new_log().await;
@@ -1119,16 +1126,16 @@ mod tests {
                 }
                 commit(&mut writer, first + i * 1_000, actions).await;
             }
-            let past_due = first + WAIT_WARNING_MS + 9_000;
+            let due = first + 9_000 + WAIT_WARNING_MS;
             assert_eq!(
-                copy.advance(&domain, 0, || past_due)
+                copy.advance(&domain, 0, || due)
                     .await
                     .expect("wait for replication")
                     .revision,
                 0
             );
             assert_eq!(
-                copy.advance(&domain, 0, || past_due + 1)
+                copy.advance(&domain, 0, || due + 1)
                     .await
                     .expect("still waiting")
                     .revision,
@@ -1140,7 +1147,7 @@ mod tests {
                     .map(|line| line.trim())
                     .collect::<Vec<_>>(),
                 [
-                    "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
+                    "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:09Z to arrive in 's3://copy/state'. Check bucket replication."
                 ]
             );
 
@@ -1148,7 +1155,7 @@ mod tests {
                 .put(&data_file_key("missing.vortex"), "file".into())
                 .await
                 .expect("deliver the shared file");
-            let retry_at = past_due + PRESENCE_RETRY_INTERVAL_MS;
+            let retry_at = due + PRESENCE_RETRY_INTERVAL_MS;
             assert_eq!(
                 copy.advance(&domain, 0, || retry_at)
                     .await
@@ -1802,6 +1809,62 @@ mod tests {
             None
         );
         assert_eq!(copy.lag_at(served_at), Duration::from_millis(1_001));
+    }
+
+    #[tokio::test]
+    async fn waiting_warning_uses_the_target_commit_time() {
+        use tracing::instrument::WithSubscriber;
+
+        let (store, prefix, mut writer) = new_log().await;
+        let older = 1_767_225_600_000;
+        let target_time = older + 10 * 60_000;
+        commit(&mut writer, older - 1_000, vec![create_table()]).await;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+        assert_eq!(copy.follower.lock().await.served, 1);
+
+        commit(&mut writer, older, Vec::new()).await;
+        commit(
+            &mut writer,
+            target_time,
+            vec![add_data_file("missing.vortex")],
+        )
+        .await;
+        let log = WarningLog::default();
+        async {
+            let due = target_time + 15 * 60_000;
+            for (now, warnings) in [
+                (older + 15 * 60_000, 0),
+                (due - 1, 0),
+                (due, 1),
+                (due + PRESENCE_RETRY_INTERVAL_MS, 1),
+            ] {
+                let status = copy
+                    .advance(&domain, 0, || now)
+                    .await
+                    .expect("poll the copy");
+                assert_eq!(status.revision, 0);
+                let follower = copy.follower.lock().await;
+                assert_eq!(
+                    follower.target.as_ref().map(|target| target.commit.number),
+                    Some(3)
+                );
+                assert_eq!(copy.lag_at(now), Duration::from_millis(now - older));
+                let lines = log.lines();
+                assert_eq!(lines.len(), warnings, "warning output at {now}: {lines:?}");
+            }
+        }
+        .with_subscriber(log.subscriber())
+        .await;
+        assert_eq!(
+            log.lines()
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>(),
+            [
+                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:10:00Z to arrive in 's3://copy/state'. Check bucket replication."
+            ]
+        );
     }
 
     #[tokio::test]

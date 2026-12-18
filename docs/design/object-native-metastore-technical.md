@@ -2336,8 +2336,9 @@ Replicating data, and the state one way, works with a single writer
   It checks presence at most once every 10 seconds and can serve the target
   on any poll once its objects are confirmed.
   On cold open or after the log floor passes the served position, the follower
-  loads the checkpoint and the contiguous records present after it. A later
-  record can retire a checkpoint file that the writer has already deleted.
+  loads the checkpoint and the records after it, and retries while a listed
+  log object is missing. A later record can retire a checkpoint file that the
+  writer has already deleted.
   A target chosen before the floor moved is kept. Otherwise the newest read
   commit in that window becomes the target and is served as soon as its whole
   state is present. Until then the dataset stays unready at cold open, and
@@ -2360,12 +2361,14 @@ Replicating data, and the state one way, works with a single writer
   so lag grows from its publication time if no newer commit has been read and
   the same 15-minute warning applies. Lag keeps growing if following fails
   while a version is waiting. The follower logs one warning per error streak.
-  It also warns when the oldest waiting version has waited 15 minutes and can
-  warn again after the served position advances.
+  It also warns once when the target's commit is 15 minutes old and objects
+  are still missing, and can warn again after the served position advances.
 - **Retention.** The writer can delete a replaced file after T, and replicated
-  deletes can reach a copy that still serves a state using that file. During
-  ordinary following, an adopted state can carry forward a confirmed file
-  that a replicated delete has already hidden. A query that finds a missing
+  deletes can reach a copy that still serves a state using that file. The
+  follower checks each object once and remembers it, so an adopted state can
+  hold a file that a replicated delete hid after the check: one carried
+  forward from the served state, or one of the target found present while
+  the target waited for the rest. A query that finds a missing
   file fails with the same error as any instance, without returning partial rows.
   From query start, protection lasts for the writer's retention minus the
   copy's lag, if positive. A query that pins an old state can outlive its
