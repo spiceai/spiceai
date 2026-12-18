@@ -31,6 +31,7 @@ use cayenne::metastore::object_native::{
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::TableProvider;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
@@ -2275,14 +2276,9 @@ fn index_test_builder(instance: &Instance, data_url: &str) -> CayenneTableProvid
         .with_secondary_indexes(vec![vec!["OrderId".to_string()]])
 }
 
-async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
-    use crate::common::lookup_index::poll_until;
-
-    let compact = matches!(check, ReplicaIndexCheck::Compaction);
-    let objects = index_test_store(directory);
-    let a = Instance::start(&objects, "a", check.lease()).await;
+async fn create_indexed_writer(a: &Instance) -> Arc<CayenneTableProvider> {
     let writer = Arc::new(
-        index_test_builder(&a, &a.data_url)
+        index_test_builder(a, &a.data_url)
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: Arc::new(Schema::new(vec![
@@ -2305,6 +2301,16 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     a.ctx
         .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
         .expect("register A's table");
+    writer
+}
+
+async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
+    use crate::common::lookup_index::poll_until;
+
+    let compact = matches!(check, ReplicaIndexCheck::Compaction);
+    let objects = index_test_store(directory);
+    let a = Instance::start(&objects, "a", check.lease()).await;
+    let writer = create_indexed_writer(&a).await;
     let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
     assert!(a.writes_dataset());
     assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
@@ -3627,6 +3633,344 @@ async fn a_refused_lookup_run_upload_leaves_committed_rows_unchanged() {
         ReplicaIndexCheck::UploadFailure,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_completes_during_lookup_run_upload() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    let writer = create_indexed_writer(&a).await;
+    a.insert(1, 50).await.expect("commit initial rows");
+    let _hold = writer.persist_lookup_index_for_snapshot().await;
+    a.requests.arm(Op::Put, is_lookup_run, Fault::Hold);
+    let append = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.insert(51, 100).await }
+    });
+    let upload = tokio::time::timeout(Duration::from_secs(15), a.requests.wait_held(None))
+        .await
+        .expect("append reaches the lookup-run PUT");
+    let query = tokio::time::timeout(Duration::from_secs(3), assert_replica_rows(&a, 50)).await;
+    a.requests.deliver(upload).await.expect("deliver the PUT");
+    a.requests.answer(upload).expect("release the PUT response");
+    tokio::time::timeout(Duration::from_secs(15), append)
+        .await
+        .expect("append completes after the PUT")
+        .expect("append task")
+        .expect("append commits");
+    query.expect("query completes while the lookup-run PUT is held");
+    assert_replica_rows(&a, 100).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_index_retires_merged_inputs_during_ingest() {
+    use crate::common::lookup_index::poll_until;
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    let writer = create_indexed_writer(&a).await;
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    for file in 0..8 {
+        a.insert(
+            file * INDEX_MERGE_FILE_ROWS + 1,
+            (file + 1) * INDEX_MERGE_FILE_ROWS,
+        )
+        .await
+        .expect("write a merge input");
+    }
+    let before = registered_runs(&a, &table_id).await;
+    assert_eq!(before.len(), 8);
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    let trigger_end = 9 * INDEX_MERGE_FILE_ROWS + 1;
+    a.insert(8 * INDEX_MERGE_FILE_ROWS + 1, trigger_end)
+        .await
+        .expect("trigger a merge while persistence is held");
+
+    a.requests.arm(Op::Put, is_lookup_run, Fault::Hold);
+    let append = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.insert(trigger_end + 1, trigger_end + 2).await }
+    });
+    let upload = tokio::time::timeout(Duration::from_secs(15), a.requests.wait_held(None))
+        .await
+        .expect("next append reaches its run PUT");
+    drop(hold);
+
+    let merged_rows = u64::try_from(4 * INDEX_MERGE_FILE_ROWS).expect("positive row count");
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        async || {
+            let records = a
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs");
+            let merges = records
+                .iter()
+                .filter(|run| run.row_count == merged_rows)
+                .count();
+            (merges == 1).then_some(()).ok_or(merges)
+        },
+        |merges| format!("expected one committed four-file merge during ingest, found {merges}"),
+    )
+    .await;
+    let mut retired = 0;
+    for _ in 0..3 {
+        let _sync = writer.persist_lookup_index_for_snapshot().await;
+        let during = registered_runs(&a, &table_id).await;
+        retired = before.iter().filter(|run| !during.contains(run)).count();
+        if retired == 4 {
+            assert_eq!(during.len(), 6);
+            break;
+        }
+    }
+    a.requests
+        .deliver(upload)
+        .await
+        .expect("deliver the pending PUT");
+    a.requests.answer(upload).expect("release the PUT response");
+    tokio::time::timeout(Duration::from_secs(15), append)
+        .await
+        .expect("append completes after the PUT")
+        .expect("append task")
+        .expect("append commits");
+    assert_eq!(
+        retired, 4,
+        "merged inputs retire within three syncs while a later append is pending"
+    );
+    assert_replica_rows(&a, trigger_end + 2).await;
+}
+
+#[derive(Debug, Default)]
+struct RefuseIndexEncodingPool {
+    inner: datafusion::execution::memory_pool::UnboundedMemoryPool,
+    builder: std::sync::OnceLock<usize>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for RefuseIndexEncodingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lookup-run encoding fault pool")
+    }
+}
+
+impl datafusion::execution::memory_pool::MemoryPool for RefuseIndexEncodingPool {
+    fn name(&self) -> &'static str {
+        "lookup-run encoding fault pool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, bytes: usize) {
+        self.inner.shrink(reservation, bytes);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        let consumer = reservation.consumer();
+        // Admit the one write observer and the published index. Refuse the
+        // separate build reservation taken to serialize that run for upload.
+        if consumer.name() == "cayenne_index_build:orders"
+            && *self.builder.get_or_init(|| consumer.id()) != consumer.id()
+        {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(datafusion::error::DataFusionError::ResourcesExhausted(
+                "injected lookup-run encoding refusal".into(),
+            ));
+        }
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_index_encoding_refusal_keeps_writer_coverage() {
+    use crate::common::lookup_index::{counters, poll_until};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut a = Instance::start(&objects, "a", LEASE).await;
+    let pool = Arc::new(RefuseIndexEncodingPool::default());
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as _)
+        .build_arc()
+        .expect("runtime with encoding refusal");
+    a.ctx = SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), runtime);
+    let writer = create_indexed_writer(&a).await;
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    a.insert(1, 100).await.expect("commit without a saved run");
+    assert_eq!(pool.refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
+    assert_replica_rows(&a, 100).await;
+    assert_replica_point_lookup(&a, 43).await;
+    let counts = counters(&writer);
+    eprintln!("After the encoding refusal, writer lookup counters: {counts:?}");
+    assert_eq!((counts.full, counts.none, counts.builds_started), (1, 0, 0));
+
+    drop(hold);
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        async || {
+            let records = a
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs");
+            let rows: Vec<_> = records.iter().map(|run| run.row_count).collect();
+            (rows == [100]).then_some(()).ok_or(rows)
+        },
+        |rows| format!("background sync did not register the local run: {rows:?}"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trimmed_lookup_index_matches_replica_scan() {
+    use crate::common::lookup_index::counters;
+    use arrow::record_batch::RecordBatch;
+    use cayenne::metadata::DeletionMode;
+    use datafusion_table_providers::util::{
+        column_reference::ColumnReference, on_conflict::OnConflict,
+    };
+
+    const SEED: u64 = 0x17625;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("OrderId", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let writer = index_test_builder(&a, &a.data_url)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["OrderId".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "OrderId".to_string(),
+            ]))),
+            base_path: a.data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                deletion_mode: DeletionMode::Key,
+                target_vortex_file_size_mb: 512,
+                write_concurrency: Some(2),
+                compaction_background_interval_ms: 0,
+                compaction_trigger_files: usize::MAX,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the indexed primary-key table");
+
+    // Shuffle a non-NULL key domain reproducibly. Only keys from the first
+    // batch repeat, so one of the two source files survives the fold.
+    let mut random = SEED;
+    let mut keys: Vec<i64> = (1..=128).collect();
+    for last in (1..keys.len()).rev() {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let pick = usize::try_from((random >> 32) % (last as u64 + 1)).expect("shuffle index");
+        keys.swap(last, pick);
+    }
+    let batch = |keys: &[i64], delta: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(keys.iter().copied())),
+                Arc::new(Int64Array::from_iter_values(
+                    keys.iter().map(|key| key * 10 + delta),
+                )),
+            ],
+        )
+        .expect("seeded input batch")
+    };
+    let _hold = writer.persist_lookup_index_for_snapshot().await;
+    crate::common::insert_batches(
+        &writer,
+        vec![
+            batch(&keys[..64], 0),
+            batch(&keys[64..], 0),
+            batch(&keys[..16], 1),
+        ],
+    )
+    .await
+    .expect("ingest repeated keys under key deletion");
+    let uploads = a
+        .requests
+        .log()
+        .iter()
+        .filter(|request| uploaded_data_file(request))
+        .count();
+    assert_eq!(
+        uploads, 3,
+        "two input files and one folded file (seed {SEED})"
+    );
+
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    let records = a
+        .catalog
+        .list_index_runs(&table_id)
+        .await
+        .expect("committed runs");
+    assert_eq!(
+        records.len(),
+        2,
+        "one trimmed and one folded run (seed {SEED})"
+    );
+    assert_eq!(records.iter().map(|run| run.row_count).sum::<u64>(), 128);
+
+    let b = Instance::start(&objects, "b", LEASE).await;
+    let replica = Arc::new(
+        index_test_builder(&b, &a.data_url)
+            .open(TABLE)
+            .await
+            .expect("open replica"),
+    );
+    b.ctx
+        .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register replica");
+    replica.set_replica_view_lag(Duration::ZERO);
+    let full_scan = replica_lookup_rows(
+        &b,
+        &format!("SELECT \"OrderId\", v FROM {TABLE} ORDER BY \"OrderId\""),
+    )
+    .await;
+    let expected: Vec<_> = (1..=128)
+        .map(|key| {
+            (
+                Some(key),
+                Some(key * 10 + i64::from(keys[..16].contains(&key))),
+            )
+        })
+        .collect();
+    assert_eq!(full_scan, expected, "full scan for seed {SEED}");
+    for row in full_scan {
+        let key = row.0.expect("non-null key");
+        let point = replica_lookup_rows(
+            &b,
+            &format!("SELECT \"OrderId\", v FROM {TABLE} WHERE \"OrderId\" = {key}"),
+        )
+        .await;
+        assert_eq!(point, [row], "key {key}, seed {SEED}");
+    }
+    let counts = counters(&replica);
+    eprintln!("Trimmed run replica counters for seed {SEED}: {counts:?}");
+    assert_eq!((counts.full, counts.builds_started), (128, 0));
 }
 
 fn is_lookup_run(path: &Path) -> bool {

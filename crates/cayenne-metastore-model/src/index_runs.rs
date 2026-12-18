@@ -29,8 +29,9 @@
 //! set or retired set names it and its own process does not hold it as an
 //! upload. A run file is written, then registered by a commit that accepts
 //! it only while none of its data files is gone and its name is not retired. A
-//! write can include that registration in the commit that makes the run's
-//! data files live. The run upload must precede that commit. Background
+//! write can include registration in the commit that makes the run's
+//! data files live. The data commit requires ownership of the uploads or a
+//! manifest for the covered files and an uploaded run. Background
 //! merges and read-back builds use a registration of their own. A run no longer wanted is unregistered and its file kept, since
 //! the same run may be built again. A run file is retired, by a commit that
 //! also unregisters it, only once one of its data files is gone: no run over
@@ -51,7 +52,8 @@
 //! `manifest-not-readable` counts a file named only by a not-yet-live
 //! snapshot's manifest as gone; `in-flight-unseen` counts a file its own
 //! process holds as an upload as gone, as a provider that does not share the
-//! record of the provider it replaced would.
+//! record of the provider it replaced would; `register-before-files-live`
+//! registers the data commit's run without making the data files live.
 use stateright::{Model, Property};
 
 /// Data files.
@@ -95,7 +97,7 @@ enum Rule {
     PersistForgotten,
     ManifestNotReadable,
     InFlightUnseen,
-    SplitDataCommit,
+    RegisterBeforeFilesLive,
 }
 
 #[derive(Clone, Debug)]
@@ -199,8 +201,8 @@ impl Protocol {
             Rule::ManifestNotReadable
         } else if mode.contains("in-flight-unseen") {
             Rule::InFlightUnseen
-        } else if mode.contains("split-data-commit") {
-            Rule::SplitDataCommit
+        } else if mode.contains("register-before-files-live") {
+            Rule::RegisterBeforeFilesLive
         } else {
             Rule::Protocol
         };
@@ -235,7 +237,7 @@ impl Protocol {
             Rule::Protocol
             | Rule::ManifestNotReadable
             | Rule::InFlightUnseen
-            | Rule::SplitDataCommit => !retired && !self.any_gone(s, w, name),
+            | Rule::RegisterBeforeFilesLive => !retired && !self.any_gone(s, w, name),
             Rule::SkipRetired | Rule::PersistForgotten => !retired,
             Rule::DeleteWhileLive => true,
         }
@@ -248,7 +250,7 @@ impl Protocol {
             | Rule::PersistForgotten
             | Rule::ManifestNotReadable
             | Rule::InFlightUnseen
-            | Rule::SplitDataCommit => self.any_gone(s, w, name),
+            | Rule::RegisterBeforeFilesLive => self.any_gone(s, w, name),
             Rule::DeleteWhileLive | Rule::SkipRetired => true,
         }
     }
@@ -344,19 +346,19 @@ impl Model for Protocol {
             Action::DataPublish(f) => next.data[f] = Data::Live,
             Action::DataCommitWithRun(w) => {
                 let name = s.writers[w].put?;
-                if !Self::holds_lease(s, w) {
-                    Self::refuse(&mut next, w);
-                } else if self.may_register(s, w, name) {
-                    for (f, data) in next.data.iter_mut().enumerate() {
-                        if covers(name, f) {
-                            *data = Data::Live;
+                if Self::holds_lease(s, w) {
+                    if self.rule != Rule::RegisterBeforeFilesLive {
+                        for (f, data) in next.data.iter_mut().enumerate() {
+                            if covers(name, f) {
+                                *data = Data::Live;
+                            }
                         }
                     }
                     next.last_indexed_data_commit = Some(name);
-                    if self.rule != Rule::SplitDataCommit {
-                        next.registered |= bit(name);
-                        next.writers[w].put = None;
-                    }
+                    next.registered |= bit(name);
+                    next.writers[w].put = None;
+                } else {
+                    Self::refuse(&mut next, w);
                 }
             }
             Action::DataRetire(f) => next.data[f] = Data::Retired,
@@ -487,9 +489,13 @@ impl Model for Protocol {
             Property::always("registered run's file exists", |_, s: &State| {
                 s.registered & !s.store == 0
             }),
-            Property::always("indexed data commits with its run", |_, s: &State| {
-                s.last_indexed_data_commit
-                    .is_none_or(|name| s.registered & bit(name) != 0)
+            Property::always("a data commit's run covers live files", |_, s: &State| {
+                s.last_indexed_data_commit.is_none_or(|name| {
+                    s.data
+                        .iter()
+                        .enumerate()
+                        .all(|(file, data)| !covers(name, file) || *data == Data::Live)
+                })
             }),
             Property::sometimes("run file deleted and forgotten", |_, s: &State| s.reclaimed),
             Property::sometimes(

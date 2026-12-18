@@ -163,9 +163,10 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
 - **Lookup indexes follow the data commit.** An append or rewrite that builds a
   lookup-index run uploads its file before committing and records the run with
   the files it indexes. The first reader of that version can load the run as
-  it follows the head (model: `index-runs`; split publication:
-  `index-runs-split-data-commit`). Read-back builds and runtime merges register
-  their runs in their own commits.
+  it follows the head. The model checks that registered run objects exist and
+  the files covered by a data commit's run are live in that record (model:
+  `index-runs`, `index-runs-register-before-files-live`). Read-back builds
+  and runtime merges register their runs in their own commits.
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,

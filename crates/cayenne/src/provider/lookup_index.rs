@@ -2316,22 +2316,10 @@ impl LookupIndexState {
             if let Some((persisted, write_key)) = self.persisted_runs.get().zip(write_key)
                 && persisted.native_catalog().is_some()
             {
-                let memory = observer.reservation.lock().take();
-                let bytes = runs.iter().map(|write| write.run.heap_bytes()).sum();
-                if memory.try_resize(bytes).is_err() {
-                    self.report_refusal();
-                    if let Some(write) = runs.first() {
-                        let files: Vec<&str> =
-                            write.run.files().iter().map(AsRef::as_ref).collect();
-                        self.uncover_write(&files);
-                    }
-                    return;
-                }
                 persisted.in_flight.note_lookup_runs(
                     write_key,
                     WriteLookupRuns {
                         runs,
-                        _memory: memory,
                         state: Arc::downgrade(self),
                     },
                 );
@@ -2373,15 +2361,7 @@ impl LookupIndexState {
             let files: Vec<&str> = names.iter().copied().collect();
             self.uncover_write(&files);
         };
-        {
-            let mut write_runs = persisted.write_runs.lock();
-            write_runs.retain(|_, run| run.strong_count() != 0);
-            for indexed in &indexed {
-                for WriteLookupRun { key, run } in &indexed.runs {
-                    write_runs.insert((key.clone(), run_file_name(run)), Arc::downgrade(run));
-                }
-            }
-        }
+        let mut owned = Vec::new();
         let mut records = Vec::new();
         for indexed in indexed {
             for WriteLookupRun { key, run } in &indexed.runs {
@@ -2396,8 +2376,9 @@ impl LookupIndexState {
                     })
                     .is_err()
                 {
-                    self.report_refusal();
-                    uncover();
+                    // The run is still useful to this writer. With no
+                    // same-record registration, background sync can save it
+                    // after the data commit releases its files.
                     return Ok(Vec::new());
                 }
                 let keep = trim.then(|| {
@@ -2408,6 +2389,7 @@ impl LookupIndexState {
                         .collect::<Vec<_>>()
                 });
                 let original = Arc::downgrade(run);
+                let original_name = run_file_name(run);
                 let run = Arc::clone(run);
                 let encoded =
                     tokio::task::spawn_blocking(move || -> key_index::tiered::Result<_> {
@@ -2455,14 +2437,18 @@ impl LookupIndexState {
                         source,
                     })?;
                 if trim {
-                    persisted
-                        .write_runs
-                        .lock()
-                        .insert((key.clone(), record.run_name.clone()), original);
+                    owned.push((
+                        (key.clone(), original_name),
+                        std::sync::Weak::clone(&original),
+                    ));
                 }
+                owned.push(((key.clone(), record.run_name.clone()), original));
                 records.push(record);
             }
         }
+        let mut write_runs = persisted.write_runs.lock();
+        write_runs.retain(|_, run| run.strong_count() != 0);
+        write_runs.extend(owned);
         Ok(records)
     }
 
@@ -2976,7 +2962,6 @@ impl PersistenceCoordinator {
 #[derive(Debug)]
 pub(crate) struct WriteLookupRuns {
     pub(crate) runs: Vec<WriteLookupRun>,
-    _memory: MemoryReservation,
     state: std::sync::Weak<LookupIndexState>,
 }
 
@@ -3327,7 +3312,8 @@ impl PersistedRuns {
             .list_index_runs(&self.table_id)
             .await
             .map_err(|e| format!("list persisted runs: {e}"))?;
-        let mut waiting_for_files = false;
+        let mut waiting_files: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut registered_files: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut existing: HashSet<(String, String)> = registered
             .into_iter()
             .filter(|record| !crate::full_text_index::owns_index_key(&record.index_key))
@@ -3341,6 +3327,12 @@ impl PersistedRuns {
                 if existing.remove(&id) {
                     // Registered, so no longer kept: an earlier registration
                     // whose outcome was unknown may have committed.
+                    if held.is_some() {
+                        registered_files
+                            .entry(key)
+                            .or_default()
+                            .extend(files.iter().cloned());
+                    }
                     self.covering.lock().insert(id.clone(), files.into());
                     self.kept.lock().remove(&id);
                     continue;
@@ -3349,7 +3341,7 @@ impl PersistedRuns {
                     .as_ref()
                     .is_some_and(|held| files.iter().any(|file| held.contains(file)))
                 {
-                    waiting_for_files = true;
+                    waiting_files.entry(key).or_default().extend(files);
                     continue;
                 }
                 if self
@@ -3404,7 +3396,13 @@ impl PersistedRuns {
                         .map_err(|e| format!("register {path}: {e}"))?;
                     true
                 };
-                if self.native_catalog().is_some() {
+                if held.is_some() {
+                    if registered {
+                        registered_files
+                            .entry(key)
+                            .or_default()
+                            .extend(files.iter().cloned());
+                    }
                     self.covering.lock().insert(id.clone(), files.into());
                     if registered {
                         self.kept.lock().remove(&id);
@@ -3413,12 +3411,6 @@ impl PersistedRuns {
                     }
                 }
             }
-        }
-        // A newer view can already have committed runs which did not exist in
-        // this view. A merge waiting for its inputs to commit also cannot
-        // replace any coverage yet.
-        if self.native_catalog().is_some() && (waiting_for_files || self.pending.lock().is_some()) {
-            return self.retire_kept().await;
         }
         // What is left is registered but no longer wanted: runs merged or
         // retired since, and runs of a key the table no longer has.
@@ -3430,6 +3422,31 @@ impl PersistedRuns {
                 .lock()
                 .get(&id)
                 .and_then(std::sync::Weak::upgrade);
+            if held.is_some() {
+                let (key, _) = &id;
+                let waiting = waiting_files.get(key.as_str());
+                // Newer commits may already appear in `existing`. Only retire a
+                // run from a stale view if this sync has registered coverage for
+                // every one of its files.
+                let pending = self.pending.lock().is_some();
+                if pending || waiting.is_some() {
+                    let known = self.covering.lock().get(&id).cloned();
+                    let Some(files) = known else {
+                        continue;
+                    };
+                    if waiting
+                        .is_some_and(|waiting| files.iter().any(|file| waiting.contains(file)))
+                        || (pending
+                            && !registered_files
+                                .get(key.as_str())
+                                .is_some_and(|registered| {
+                                    files.iter().all(|file| registered.contains(file))
+                                }))
+                    {
+                        continue;
+                    }
+                }
+            }
             let (key, name) = id;
             if source.is_some_and(|source| {
                 views.iter().any(|(dir, view)| {

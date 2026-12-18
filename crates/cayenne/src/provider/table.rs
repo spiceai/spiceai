@@ -1033,12 +1033,7 @@ impl CayenneCdcWrite {
                 &publish.prepared_append.final_key_files(),
             )
             .await?;
-        let lookup_runs = table
-            .stage_lookup_runs(
-                publish.prepared_append.staging_snapshot_id(),
-                &publish.prepared_append.final_key_files(),
-            )
-            .await?;
+        let lookup_runs = std::mem::take(&mut publish.prepared_append.lookup_runs);
         // The tombstone commits active in the record that makes its replacement
         // live. Until the publish adds the replacement to the scanned
         // snapshots, inline-view rebuilds skip it.
@@ -15479,30 +15474,22 @@ impl CayenneTableProvider {
         Ok(())
     }
 
-    /// Move all files from the staging directory into the current snapshot directory.
-    ///
-    /// On local filesystems `rename()` is used, which is atomic on the same filesystem
-    /// (staging and snapshot dirs share `{table_path}/{table_id}/`).
-    ///
-    /// On S3, files are copied to the current snapshot prefix first, then the staging
-    /// originals are deleted (copy-all-then-delete-all ordering to avoid data loss if
-    /// the operation is interrupted).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if any file move/copy fails.
-    pub(crate) async fn move_staged_files_to_current_snapshot(
+    /// Stage the index of a final-key append before acquiring its listing fence.
+    pub(crate) async fn stage_final_key_lookup_runs(
         &self,
-        staging_snapshot_id: &str,
-    ) -> Result<()> {
-        let target_snapshot = self.get_current_snapshot_id();
-
-        self.move_staged_files_to_snapshot(
-            staging_snapshot_id,
-            &target_snapshot,
-            StagingWalTargetKind::CurrentSnapshot,
-        )
-        .await
+        write_key: &str,
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        if !self.is_final_key_write(write_key) {
+            return Ok(Vec::new());
+        }
+        let files = self.uncommitted_files.files(write_key);
+        let result = self.stage_lookup_runs(write_key, &files).await;
+        if result.is_err()
+            && let Err(cleanup) = self.clear_staging_snapshot_dir(write_key).await
+        {
+            tracing::debug!(table = self.table_name(), %cleanup, "Index write cleanup deferred to orphan collection");
+        }
+        result
     }
 
     /// Commits the staged append `staging_snapshot_id` into `target_snapshot_id`,
@@ -15514,6 +15501,7 @@ impl CayenneTableProvider {
         staging_snapshot_id: &str,
         target_snapshot_id: &str,
         target_kind: StagingWalTargetKind,
+        lookup_runs: &[crate::metadata::IndexRunRecord],
     ) -> Result<()> {
         if let Some(directory) = self
             .uncommitted_files
@@ -15522,11 +15510,11 @@ impl CayenneTableProvider {
             return self
                 .commit_final_key_write(
                     staging_snapshot_id,
-                    &directory,
-                    target_snapshot_id,
+                    (&directory, target_snapshot_id),
                     None,
                     None,
                     target_kind,
+                    lookup_runs,
                 )
                 .await;
         }
@@ -15587,11 +15575,11 @@ impl CayenneTableProvider {
     pub(crate) async fn commit_final_key_write(
         &self,
         write_key: &str,
-        directory: &str,
-        target_snapshot_id: &str,
+        (directory, target_snapshot_id): (&str, &str),
         sequence: Option<i64>,
         position: Option<&super::staged_files::SlicePosition<'_>>,
         target_kind: StagingWalTargetKind,
+        lookup_runs: &[crate::metadata::IndexRunRecord],
     ) -> Result<()> {
         // Under the listing fence, which a commit marked unknown held until it
         // was marked: the catalog may have replaced the snapshot this table
@@ -15622,18 +15610,10 @@ impl CayenneTableProvider {
             .fail();
         }
         let files = self.uncommitted_files.files(write_key);
-        let staged = async {
-            let full_text_run = self
-                .stage_full_text_run(write_key, target_snapshot_id, &files)
-                .await?;
-            let lookup_runs = if position.is_none() {
-                self.stage_lookup_runs(write_key, &files).await?
-            } else {
-                Vec::new()
-            };
-            Ok((full_text_run, lookup_runs))
-        };
-        let (index_run, lookup_runs) = match staged.await {
+        let index_run = match self
+            .stage_full_text_run(write_key, target_snapshot_id, &files)
+            .await
+        {
             Ok(run) => run,
             Err(error) => {
                 if let Err(cleanup) = self.clear_staging_snapshot_dir(write_key).await {
@@ -15662,7 +15642,7 @@ impl CayenneTableProvider {
                     &files,
                     sequence,
                     index_run.as_ref(),
-                    &lookup_runs,
+                    lookup_runs,
                     true,
                 )
                 .await
@@ -15673,7 +15653,7 @@ impl CayenneTableProvider {
                     &files,
                     sequence,
                     index_run.as_ref(),
-                    &lookup_runs,
+                    lookup_runs,
                     false,
                 )
                 .await
@@ -52441,7 +52421,7 @@ impl CayenneTableProvider {
             "CDC memory mode must not use the position-based mem-tier checkpoint arm"
         );
         let stats = if self.pk_deletion_strategy.is_position_based() {
-            let _fence = self.listing_fence.write().await;
+            let mut fence = self.listing_fence.write().await;
             let target_size_bytes = self.context.target_file_size_bytes();
             let current_snapshot_id = self.get_current_snapshot_id();
             let (_rows, _ops, stats) = self
@@ -52459,11 +52439,25 @@ impl CayenneTableProvider {
             // before its rows leave memory.
             if self.data_in_object_native_location() {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
-                let full_text_run = self
-                    .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
-                    .await?;
-                let lookup_runs = match self.stage_lookup_runs(&current_snapshot_id, &written).await
-                {
+                // Native readers see only the manifest. If a concurrent
+                // publication changes the tier or its deletes while the run
+                // uploads, retry the checkpoint with a fresh capture.
+                let scan_input = self.scan_input_version.load(Ordering::Acquire);
+                drop(fence);
+                let lookup_runs = self.stage_lookup_runs(&current_snapshot_id, &written).await;
+                fence = self.listing_fence.write().await;
+                let lookup_runs = lookup_runs.and_then(|runs| {
+                    self.ensure_publication_outcome_known()?;
+                    ensure!(
+                        self.get_current_snapshot_id() == current_snapshot_id
+                            && self.scan_input_version.load(Ordering::Acquire) == scan_input,
+                        WriteConflictSnafu {
+                            table: self.table_metadata.table_name.clone(),
+                        }
+                    );
+                    Ok(runs)
+                });
+                let lookup_runs = match lookup_runs {
                     Ok(runs) => runs,
                     Err(error) => {
                         self.uncommitted_files.drop_files(
@@ -52473,6 +52467,9 @@ impl CayenneTableProvider {
                         return Err(error);
                     }
                 };
+                let full_text_run = self
+                    .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
+                    .await?;
                 self.record_files_with_index_runs(
                     &current_snapshot_id,
                     &written,
@@ -52508,6 +52505,7 @@ impl CayenneTableProvider {
             )
             .await?;
             self.refresh_listing_table_under_held_fence().await?;
+            drop(fence);
             stats
         } else {
             // PHASE 1 — durable, OUTSIDE the fence (does not block appends). The
@@ -55276,6 +55274,20 @@ impl CayenneTableProvider {
                 .enter(super::inline_flush::InlineFlushStep::Commit)
                 .await,
         );
+        let lookup_runs = match self
+            .stage_lookup_runs(snapshot_id, &self.uncommitted_files.files(snapshot_id))
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                if self.data_in_object_native_location() {
+                    self.uncommitted_files.forget(snapshot_id);
+                } else {
+                    self.discard_inline_flush_snapshot(snapshot_id).await;
+                }
+                return Err(error);
+            }
+        };
         let _fence = self.listing_fence.write().await;
         let sequence_number = self.reserve_sequences_local(1).await?;
         let publication = InlineFlushPublication::begin(self);
@@ -55302,9 +55314,7 @@ impl CayenneTableProvider {
             commit.insert_records = insert_records;
             commit.manifest_files = manifest_files;
             commit.full_text_run = full_text_run;
-            commit.lookup_runs = self
-                .stage_lookup_runs(snapshot_id, &self.uncommitted_files.files(snapshot_id))
-                .await?;
+            commit.lookup_runs = lookup_runs;
             self.catalog.commit_mem_tier_durable(commit).await?;
             self.catalog.commit_pending_for(&table_id).await?;
             Ok::<_, Error>(())
@@ -55415,6 +55425,22 @@ impl CayenneTableProvider {
                 .enter(super::inline_flush::InlineFlushStep::Commit)
                 .await,
         );
+        // A file written at its final key is listed by this flush's own commit.
+        let final_key_files = if final_key_directory.is_some() {
+            self.uncommitted_files.files(staging_snapshot_id)
+        } else {
+            Vec::new()
+        };
+        let lookup_runs = match self
+            .stage_lookup_runs(staging_snapshot_id, &final_key_files)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.discard_inline_flush_staging(staging_snapshot_id).await;
+                return Err(error);
+            }
+        };
         // The listing fence alone, as every flush has published: a caller that
         // rewrites the current snapshot already holds the visibility lock, and
         // the fence orders this publish with every other one.
@@ -55432,19 +55458,10 @@ impl CayenneTableProvider {
             });
         }
 
-        // A file written at its final key is listed by this flush's own commit.
-        let final_key_files = if final_key_directory.is_some() {
-            self.uncommitted_files.files(staging_snapshot_id)
-        } else {
-            Vec::new()
-        };
         // The run over those files is uploaded before the publication begins, so
         // a failed upload leaves nothing to settle.
         let full_text_run = self
             .stage_full_text_run(staging_snapshot_id, &target_snapshot_id, &final_key_files)
-            .await?;
-        let lookup_runs = self
-            .stage_lookup_runs(staging_snapshot_id, &final_key_files)
             .await?;
         let publication = InlineFlushPublication::begin(self);
         let committed = if final_key_directory.is_some() {
@@ -55588,6 +55605,7 @@ impl CayenneTableProvider {
                     staging_snapshot_id,
                     &target_snapshot_id,
                     StagingWalTargetKind::CurrentSnapshot,
+                    &[],
                 )
                 .await
             {

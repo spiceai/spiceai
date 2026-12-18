@@ -129,6 +129,14 @@ impl PreparedResolvedAppend {
             .table
             .prehash_new_snapshot_digests(&self.snapshot_id)
             .await;
+        let lookup_runs = self
+            .table
+            .stage_lookup_runs(
+                &self.snapshot_id,
+                &self.table.uncommitted_files().files(&self.snapshot_id),
+            )
+            .await
+            .map_err(Failure::discard)?;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
@@ -168,14 +176,6 @@ impl PreparedResolvedAppend {
             .table
             .stage_full_text_run(
                 &self.snapshot_id,
-                &self.snapshot_id,
-                &self.table.uncommitted_files().files(&self.snapshot_id),
-            )
-            .await
-            .map_err(Failure::discard)?;
-        let lookup_runs = self
-            .table
-            .stage_lookup_runs(
                 &self.snapshot_id,
                 &self.table.uncommitted_files().files(&self.snapshot_id),
             )

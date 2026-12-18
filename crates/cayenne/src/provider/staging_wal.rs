@@ -283,19 +283,33 @@ impl CayenneStagedAppend {
     ///
     /// Returns an error if moving the staged files fails.
     pub async fn move_staged_files(&self) -> Result<()> {
-        if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
-            self.table
-                .move_staged_files_to_current_snapshot(&self.staging_snapshot_id)
-                .await
+        let lookup_runs = self.stage_lookup_runs().await?;
+        self.move_staged_files_with_lookup_runs(&lookup_runs).await
+    }
+
+    async fn stage_lookup_runs(&self) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        self.table
+            .stage_final_key_lookup_runs(&self.staging_snapshot_id)
+            .await
+    }
+
+    async fn move_staged_files_with_lookup_runs(
+        &self,
+        lookup_runs: &[crate::metadata::IndexRunRecord],
+    ) -> Result<()> {
+        let target = if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
+            self.table.get_current_snapshot_id()
         } else {
-            self.table
-                .move_staged_files_to_snapshot(
-                    &self.staging_snapshot_id,
-                    &self.target_snapshot_id,
-                    self.target_kind,
-                )
-                .await
-        }
+            self.target_snapshot_id.clone()
+        };
+        self.table
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target,
+                self.target_kind,
+                lookup_runs,
+            )
+            .await
     }
 
     /// Removes the staging WAL after a successful move.
@@ -344,6 +358,8 @@ impl CayenneStagedAppend {
             Vec::new()
         };
 
+        let lookup_runs = self.stage_lookup_runs().await?;
+
         let lock_start = Instant::now();
         let visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
         let fence = self.table.lock_listing_fence_write_owned().await;
@@ -351,7 +367,8 @@ impl CayenneStagedAppend {
         let moved_into = self.table.get_current_snapshot_id();
 
         let move_start = Instant::now();
-        self.move_staged_files().await?;
+        self.move_staged_files_with_lookup_runs(&lookup_runs)
+            .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_move_files", move_start);
 
         let commit_start = Instant::now();
@@ -414,6 +431,7 @@ impl CayenneStagedAppend {
         // append can be a fresh table's very first write, and its committed
         // keys must land in live caches for the warm-index invariant to hold.
         self.table.maybe_install_warm_pk_caches().await;
+        let lookup_runs = self.stage_lookup_runs().await?;
         // Register the in-flight append BEFORE its WAL becomes discoverable on
         // disk. Recovery treats any committed WAL whose id is not in the
         // in-flight set as a crash leftover; writing the WAL first opened a
@@ -479,6 +497,7 @@ impl CayenneStagedAppend {
             ivm_feed_batches: None,
             prepared_on_conflict: None,
             deferred_manifest: None,
+            lookup_runs,
             validated_file_keys: None,
             append_sequence: None,
             overlay: false,
@@ -534,6 +553,7 @@ pub struct PreparedStagedAppend {
     ivm_feed_batches: Option<Arc<Vec<RecordBatch>>>,
     prepared_on_conflict: Option<PreparedOnConflictDeletionPublish>,
     deferred_manifest: Option<Vec<SnapshotFile>>,
+    pub(crate) lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     validated_file_keys: Option<super::pk_index::PkDigestSet>,
     append_sequence: Option<i64>,
     /// The target holds only this append's rows and publishes as a protected
@@ -561,6 +581,7 @@ impl std::fmt::Debug for PreparedStagedAppend {
             .field("has_ivm_feed", &self.ivm_feed_batches.is_some())
             .field("has_on_conflict", &self.prepared_on_conflict.is_some())
             .field("has_deferred_manifest", &self.deferred_manifest.is_some())
+            .field("lookup_run_count", &self.lookup_runs.len())
             .field(
                 "has_validated_file_keys",
                 &self.validated_file_keys.is_some(),
@@ -1083,6 +1104,7 @@ impl PreparedStagedAppend {
                 &self.staging_snapshot_id,
                 &target_snapshot_id,
                 self.target_kind,
+                &self.lookup_runs,
             )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
@@ -1127,6 +1149,7 @@ impl PreparedStagedAppend {
                 &self.staging_snapshot_id,
                 &target_snapshot_id,
                 self.target_kind,
+                &self.lookup_runs,
             )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
@@ -2933,6 +2956,7 @@ impl CayenneTableProvider {
                     &staging_snapshot_id,
                     &wal.target_snapshot,
                     wal.target_kind,
+                    &[],
                 )
                 .await
             {

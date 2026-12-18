@@ -843,9 +843,10 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   can commit without coverage and the uncovered files are read in full.
   A run produced by a read-back build or a background merge is uploaded and
   registered in a separate record. A replica can therefore load a write's run
-  as soon as it follows the data commit (model: `index-runs`). The split
-  publication control observes live data without its uploaded run
-  (model: `index-runs-split-data-commit`).
+  as soon as it follows the data commit. The model checks that a registered
+  run's object exists and that every file covered by a data commit's run is
+  live in that record. Its control registers a run before its files go live
+  (model: `index-runs`, `index-runs-register-before-files-live`).
 - **Small writes:** the inline tier's rows and deletes, and the insert records
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,
   `RemoveInlinedData`, `AddInlinedDelete`, `SetInlinedDeletesPublished`,

@@ -3722,8 +3722,8 @@ fn additional_runs() -> Vec<Run> {
     for (name, failure) in [
         ("index-runs", ""),
         (
-            "index-runs-split-data-commit",
-            "indexed data commits with its run",
+            "index-runs-register-before-files-live",
+            "a data commit's run covers live files",
         ),
         (
             "index-runs-delete-while-live",
