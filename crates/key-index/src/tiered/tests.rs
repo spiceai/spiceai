@@ -559,6 +559,33 @@ fn a_run_is_retired_only_when_all_its_files_are() {
 }
 
 #[test]
+fn a_followed_run_covers_a_file_that_becomes_live_later() {
+    let index = TieredIndex::new(encoder());
+    let mut builder = RunBuilder::new(encoder());
+    for file in ["a", "b"] {
+        builder.add_batch(file, 0, &column(&[37])).expect("batch");
+    }
+    let merged = builder.finish().expect("run");
+    index.publish_followed(vec![merged], &HashSet::from(["a"]));
+    let previous = index.view();
+    let candidates = |view: &IndexView| {
+        let mut candidates = Vec::new();
+        view.candidates(&encoded(37), |row| {
+            candidates.push((row.file.to_string(), row.position));
+        });
+        candidates.sort_unstable();
+        candidates
+    };
+    assert_eq!(candidates(&previous), [("a".to_string(), 0)]);
+    assert!(index.reconcile_followed(&HashSet::from(["a", "b"])));
+    assert_eq!(
+        candidates(&index.view()),
+        [("a".to_string(), 0), ("b".to_string(), 0)]
+    );
+    assert_eq!(candidates(&previous), [("a".to_string(), 0)]);
+}
+
+#[test]
 fn reconcile_retires_files_seen_live_and_then_gone() {
     let index = TieredIndex::new(encoder());
     index.publish(vec![run_of("a", &[1]), run_of("b", &[2])], &[]);
