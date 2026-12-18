@@ -2330,6 +2330,34 @@ mod replica_open_tests {
         ));
     }
 
+    #[tokio::test]
+    async fn stored_replica_table_reports_a_change_to_the_state_location() {
+        use data_accelerator_api::StoredReplicaTableError;
+
+        let directory = tempfile::tempdir().expect("test directory");
+        let state = directory.path().join("state");
+        let location = url::Url::from_directory_path(&state).expect("dataset location");
+        let dataset_check = StateLocationCheck::new(location.as_str());
+        let startup_check = StateLocationCheck::new("s3://copy/state");
+        startup_check.pass(StateLocationRole::ReadReplica {
+            recorded_address: Arc::from("s3://writer/state"),
+        });
+        let dataset = source(directory.path(), "orders", &dataset_check)
+            .with_state_location_check(startup_check);
+
+        let error = CayenneAccelerator::new()
+            .stored_replica_table(&dataset, "sink:")
+            .await
+            .expect_err("the checked location differs from the dataset's location");
+        let StoredReplicaTableError::Storage { source } = error else {
+            panic!("expected a state location error, got {error}");
+        };
+        assert_eq!(
+            source.to_string(),
+            "the state location for dataset 'orders' differs from the copy checked at startup, so this instance cannot load the dataset. Set `runtime.state.location` to the copy that contains the dataset and restart Spice."
+        );
+    }
+
     #[test]
     fn object_native_replica_drop_refusal_names_the_writer_and_the_fix() {
         assert_eq!(

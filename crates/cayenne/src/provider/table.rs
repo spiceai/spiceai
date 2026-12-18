@@ -16946,7 +16946,7 @@ impl CayenneTableProvider {
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>();
         let initial_catalog_revision = match native {
-            Some(native) if !table_writes.is_on_copy() => {
+            Some(native) if !table_writes.allows() && !table_writes.is_on_copy() => {
                 native.dataset_revision(&table_metadata.table_id).await
             }
             _ => u64::MAX,
@@ -45598,9 +45598,10 @@ impl CayenneTableProvider {
     }
 
     /// Bring this table up to the commits the instance that writes it has
-    /// made: one conditional read of the dataset head, and a reload of what
-    /// the table caches from the catalog whenever the catalog's revision
-    /// differs from the one the table last loaded at: after the head moved,
+    /// made. A same-location replica reads the dataset head. A copy uses the
+    /// revision its follower published. In both cases, reload the table's
+    /// caches when the catalog's revision differs from the one it last loaded:
+    /// after the head moved,
     /// after a reload of its own that failed, and after another table on the
     /// same log followed the writer or the log was handed over. Called while
     /// building a scan view, under its build admission, so concurrent queries
@@ -45612,7 +45613,8 @@ impl CayenneTableProvider {
     /// query then fails rather than answer from a state it could not confirm.
     ///
     /// The caller holds `write_lock`, taken before the scan view's build
-    /// admission: a rewrite takes them in that order too.
+    /// admission: a rewrite takes them in that order too. For a copy it also
+    /// holds the publication read lock.
     async fn confirm_head(&self) -> Result<()> {
         let loaded = self.loaded_revision.load(Ordering::Acquire);
         // Opening establishes the first served catalog revision. A first
@@ -45622,7 +45624,19 @@ impl CayenneTableProvider {
         } else {
             loaded
         };
-        let followed = self.follow_head_within_deadline(previous).await?;
+        let followed = if self.table_writes.is_on_copy()
+            && let Some(native) =
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            // The follower has already checked the files for this revision.
+            native
+                .published_copy_commits(&self.table_metadata.table_id, previous)
+                .await
+        } else {
+            self.follow_head_within_deadline(previous).await?
+        };
         let revision = followed.revision;
         if loaded != revision {
             // Not served until the reload below completes; a reload that
@@ -50705,11 +50719,11 @@ impl CayenneTableProvider {
             Some(publication) => Some(publication.read_owned().await),
             None => None,
         };
-        // Stamped before the read is sent: the view holds at least every
-        // commit the head named by then. The suspend-counting reading taken
-        // with it bounds how long the view's files are kept (see
-        // `ReadDeadline`); taken here, not converted from `sent_at` later,
-        // so a suspend during the read itself counts.
+        // Stamp the view before confirming the head or adopting the copy's
+        // published revision. For a head read, the view holds at least every
+        // commit the head named when the read was sent. Take the
+        // suspend-counting reading now as well, so a suspend during the read
+        // counts toward the deadline for using the view's files.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
             let sent_at = Instant::now();
             let sent_at_boot_ns = crate::boot_clock::now_ns();

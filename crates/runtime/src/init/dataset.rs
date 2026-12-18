@@ -76,6 +76,7 @@ use futures::StreamExt;
 use futures::future::join_all;
 use opentelemetry::KeyValue;
 use runtime_metrics::{self as metrics, components::register_component_metric};
+use runtime_state_location::RUNTIME_STATE_DOCS;
 use runtime_table::accelerated::checkpoint_primary_key::records_acceleration_primary_key;
 use snafu::prelude::*;
 use tokio::sync::Semaphore;
@@ -846,11 +847,11 @@ impl Runtime {
     ) -> Result<()> {
         use data_accelerator_api::StoredReplicaTable;
         match stored.map_err(|source| {
+            let message = replica_dataset_load_error_message(&ds.name.to_string(), &source);
             let error = Error::StoredReplicaTable {
                 dataset: ds.name.clone(),
                 source,
             };
-            let message = error.to_string();
             self.status.update_dataset(
                 &ds.name,
                 status::ComponentStatus::error_with_message(&message),
@@ -3725,7 +3726,10 @@ impl Runtime {
                         }
                         return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
                     }
-                    Err(_) => return (ds.name.clone(), Ok(BootstrapStatus::None.into())),
+                    Err(source) => {
+                        tracing::warn!("{}", snapshot_bootstrap_skipped_message(&ds.name, &source));
+                        return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
+                    }
                 }
 
                 match df
@@ -4012,6 +4016,33 @@ fn cayenne_on_conflict_warning(
 fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str) -> String {
     format!(
         "Dataset '{dataset_name}' keeps the newest version of each key by '{time_column}', but without `refresh_append_overlap` an append never re-reads late rows, so a late update is not loaded. Set `refresh_append_overlap` to how late rows can arrive. See: https://spiceai.org/docs/features/data-acceleration/constraints"
+    )
+}
+
+fn replica_dataset_load_error_message(
+    dataset: &str,
+    source: &data_accelerator_api::StoredReplicaTableError,
+) -> String {
+    match source {
+        data_accelerator_api::StoredReplicaTableError::Storage { source } => format!(
+            "Failed to load dataset '{dataset}' (cayenne) from its state location. Check that `runtime.state.location` is correct and accessible. See {RUNTIME_STATE_DOCS}. Cause: {source}"
+        ),
+        data_accelerator_api::StoredReplicaTableError::Unsupported => {
+            format!("Failed to load dataset '{dataset}' (cayenne): {source}")
+        }
+    }
+}
+
+fn snapshot_bootstrap_skipped_message(
+    dataset: &TableReference,
+    error: &data_accelerator_api::StoredReplicaTableError,
+) -> String {
+    let cause: &dyn std::fmt::Display = match error {
+        data_accelerator_api::StoredReplicaTableError::Storage { source } => source,
+        data_accelerator_api::StoredReplicaTableError::Unsupported => error,
+    };
+    format!(
+        "Failed to check the state location for dataset '{dataset}' (cayenne), so Spice skips preparing its acceleration from a snapshot. The dataset load checks the location again. Check that `runtime.state.location` is correct and accessible. See {RUNTIME_STATE_DOCS}. Cause: {cause}"
     )
 }
 
@@ -4625,6 +4656,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn replica_storage_load_error_explains_how_to_check_the_state_location() {
+        let error = data_accelerator_api::StoredReplicaTableError::Storage {
+            source: "permission denied".into(),
+        };
+        assert_eq!(
+            replica_dataset_load_error_message("orders", &error),
+            "Failed to load dataset 'orders' (cayenne) from its state location. Check that `runtime.state.location` is correct and accessible. See https://spiceai.org/docs/reference/spicepod/runtime#runtimestate. Cause: permission denied"
+        );
+    }
 
     #[test]
     fn initialization_retries_pending_recovery_but_never_an_untyped_ambiguous_write() {

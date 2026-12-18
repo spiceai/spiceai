@@ -20,7 +20,7 @@ use super::{
     Domain, NativeCatalogConfig, OpenSummary, ValueChange, invalid, position, store_error, subject,
 };
 use crate::{
-    catalog::{CatalogError, CatalogResult, MetadataCatalog},
+    catalog::{CatalogError, CatalogResult, FollowedCommits, MetadataCatalog},
     dataset_storage::{object_key_of_url, url_of_object_key},
     definition::{DatasetDefinition, DefinitionRecord},
     metadata::CreateTableOptions,
@@ -1774,6 +1774,20 @@ impl ObjectNativeCatalog {
             .await
             .followed(0)
             .revision
+    }
+
+    /// Status of the copy's served state. The caller holds the publication
+    /// read lock through the provider reload so it uses this same revision.
+    pub(crate) async fn published_copy_commits(
+        &self,
+        table_id: &str,
+        served_revision: u64,
+    ) -> FollowedCommits {
+        self.for_table(table_id)
+            .inner
+            .take()
+            .await
+            .followed(served_revision)
     }
 
     pub(crate) fn copy_lag(&self, table_id: &str) -> Option<std::time::Duration> {
