@@ -1,5 +1,5 @@
 name: otel-logs
-duration: 2s
+duration: 3s
 tags: [macos-smoke]
 description: >
   A `sink:otel_logs` dataset with `otlp_logs: all` and no acceleration block
@@ -7,9 +7,11 @@ description: >
   string body as is, a map body as JSON, an all-zero trace id as NULL, a record
   with no time at its observed time, and `service.name` from the resource. A
   body that is not OTLP (`text/plain`) is refused with 415 and stores nothing.
-  The rows are served after a restart, before any new export. A second logs
-  dataset with its acceleration disabled fails to load with a message naming
-  the fix.
+  The rows are served after a restart, before any new export, and still after
+  the dataset gains an `acceleration` block that sets only a retention period:
+  the block's unset `mode` stays `file`, so a record acknowledged under it also
+  survives a restart. A second logs dataset with its acceleration disabled
+  fails to load with a message naming the fix.
 
 spicepod:
   version: v1
@@ -63,6 +65,40 @@ steps:
       FROM otel_logs ORDER BY timestamp
     expect: { rows: *logs }
 
+  # An `acceleration` block that sets something other than `mode` keeps the logs
+  # in a file. The rows stored before the block are still served, and a record
+  # acknowledged under it survives the next restart. As `mode: memory`, which an
+  # unset `mode` is for other datasets, both would be gone.
+  - restart:
+      patch:
+        datasets:
+          otel_logs: { acceleration: { retention_period: 3650d } }
+  - query: >-
+      SELECT severity_text, body, trace_id, span_id, service_name, scope_name,
+      CAST(timestamp AS BIGINT) AS ts
+      FROM otel_logs ORDER BY timestamp
+    expect: { rows: *logs }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},
+        "scopeLogs":[{"scope":{"name":"app","version":"1.0"},"logRecords":[
+        {"timeUnixNano":"1700000003000000000","severityNumber":9,"severityText":"INFO","body":{"stringValue":"order shipped"}}
+        ]}]}]}
+    expect: { status: 200 }
+  - restart: {}
+  - query: >-
+      SELECT severity_text, body, CAST(timestamp AS BIGINT) AS ts
+      FROM otel_logs ORDER BY timestamp
+    expect:
+      rows:
+        - [INFO, order placed, '1700000000000000000']
+        - [WARN, '{"k":"v"}', '1700000001000000000']
+        - [ERROR, no time, '1700000002000000000']
+        - [INFO, order shipped, '1700000003000000000']
+
   # Only Cayenne stores logs: a logs dataset with acceleration disabled fails
   # to load, naming the fix, while the first one serves.
   - restart:
@@ -78,5 +114,5 @@ steps:
       message-contains: 'Set `acceleration.enabled: true` and `acceleration.engine: cayenne`'
     eventually: 30s
   - query: SELECT count(*) FROM otel_logs
-    expect: { rows: [['3']] }
+    expect: { rows: [['4']] }
     eventually: 30s

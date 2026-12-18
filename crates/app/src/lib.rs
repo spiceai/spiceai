@@ -596,7 +596,7 @@ fn cayenne_metastore_dir_conflict(datasets: &[Dataset]) -> Option<String> {
             let declared_cayenne_file = (engine.eq_ignore_ascii_case("cayenne")
                 || engine.eq_ignore_ascii_case("vortex"))
                 && matches!(
-                    acceleration.mode,
+                    acceleration.mode(),
                     AccelerationMode::File
                         | AccelerationMode::FileCreate
                         | AccelerationMode::FileUpdate
@@ -1217,7 +1217,7 @@ mod tests {
         let mut dataset = Dataset::new("file:data.parquet", name);
         dataset.acceleration = Some(Acceleration {
             engine: Some("cayenne".to_string()),
-            mode: AccelerationMode::File,
+            mode: Some(AccelerationMode::File),
             params: (!params.is_empty()).then(|| Params::from_string_map(params)),
             ..Default::default()
         });
@@ -1615,7 +1615,7 @@ mod tests {
             )])));
             let acceleration = dataset.acceleration.as_mut().expect("acceleration");
             acceleration.engine = None;
-            acceleration.mode = AccelerationMode::default();
+            acceleration.mode = None;
             dataset
         };
 

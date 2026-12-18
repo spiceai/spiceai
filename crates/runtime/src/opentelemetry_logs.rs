@@ -151,8 +151,11 @@ pub fn is_logs_dataset(dataset: &SpicepodDataset) -> bool {
 ///
 /// - `access: read_write`, since the receiver writes every record to it;
 /// - `time_column: timestamp` with `time_format: timestamptz`, the store's fixed time column;
-/// - with no `acceleration` block, Cayenne in `mode: file` appending, so logs survive a
-///   restart; with one, an unset `engine` is `cayenne` and an unset `refresh_mode` is `append`.
+/// - Cayenne in `mode: file` appending, so logs survive a restart: an unset `mode` is `file`,
+///   an unset `engine` is `cayenne` and an unset `refresh_mode` is `append`, whether or not
+///   the dataset has an `acceleration` block. The acceleration is the only copy of the
+///   records, so an `acceleration` block that sets something else, such as a
+///   `retention_period`, must not make them volatile. An explicit `mode: memory` is kept.
 ///
 /// An explicit non-Cayenne engine is kept, and the sink connector rejects it when the dataset
 /// loads. Other datasets are left as they are.
@@ -167,10 +170,10 @@ pub fn apply_dataset_defaults(dataset: &mut SpicepodDataset) {
             dataset.time_format = Some(TimeFormat::Timestamptz);
         }
     }
-    let acceleration = dataset.acceleration.get_or_insert_with(|| Acceleration {
-        mode: Mode::File,
-        ..Acceleration::default()
-    });
+    let acceleration = dataset
+        .acceleration
+        .get_or_insert_with(Acceleration::default);
+    acceleration.mode.get_or_insert(Mode::File);
     acceleration
         .engine
         .get_or_insert_with(|| "cayenne".to_string());
@@ -1630,8 +1633,52 @@ mod tests {
         let acceleration = ds.acceleration.expect("acceleration");
         assert!(acceleration.enabled);
         assert_eq!(acceleration.engine.as_deref(), Some("cayenne"));
-        assert_eq!(acceleration.mode, Mode::File);
+        assert_eq!(acceleration.mode, Some(Mode::File));
         assert_eq!(acceleration.refresh_mode, Some(RefreshMode::Append));
+    }
+
+    #[test]
+    fn a_logs_acceleration_block_without_a_mode_is_stored_in_a_file() {
+        // The block sets only a retention period. Its unset `mode` must stay the logs default,
+        // `file`: as `memory` every acknowledged record is gone after a restart.
+        let mut ds = dataset(
+            "from: sink:otel_logs\nname: otel_logs\nparams:\n  otlp_logs: all\n\
+             acceleration:\n  retention_period: 7d\n",
+        );
+        assert_eq!(ds.acceleration.as_ref().expect("acceleration").mode, None);
+        apply_dataset_defaults(&mut ds);
+        let acceleration = ds.acceleration.expect("acceleration");
+        assert_eq!(acceleration.mode, Some(Mode::File));
+        assert_eq!(acceleration.retention_period.as_deref(), Some("7d"));
+        assert_eq!(acceleration.engine.as_deref(), Some("cayenne"));
+        assert_eq!(acceleration.refresh_mode, Some(RefreshMode::Append));
+    }
+
+    #[test]
+    fn an_unset_logs_mode_stays_unset_when_the_spicepod_is_written_out() {
+        // A Spicepod that is serialized and read again must not carry `mode: memory` for a
+        // block that never set a mode: the logs defaults keep an explicit `memory`, so that
+        // would make the sink volatile again.
+        let ds = dataset(
+            "from: sink:otel_logs\nname: otel_logs\nparams:\n  otlp_logs: all\n\
+             acceleration:\n  retention_period: 7d\n",
+        );
+        let written = yaml::to_string(&ds).expect("dataset should serialize");
+        let mut read: SpicepodDataset = yaml::from_str(&written).expect("dataset should parse");
+        assert_eq!(read.acceleration.as_ref().expect("acceleration").mode, None);
+        apply_dataset_defaults(&mut read);
+        assert_eq!(
+            read.acceleration.as_ref().expect("acceleration").mode,
+            Some(Mode::File)
+        );
+
+        // Once the defaults have run, the mode they chose is written out.
+        let resolved = yaml::to_string(&read).expect("dataset should serialize");
+        let read_again: SpicepodDataset = yaml::from_str(&resolved).expect("dataset should parse");
+        assert_eq!(
+            read_again.acceleration.expect("acceleration").mode,
+            Some(Mode::File)
+        );
     }
 
     #[test]
@@ -1642,7 +1689,7 @@ mod tests {
         );
         apply_dataset_defaults(&mut ds);
         let acceleration = ds.acceleration.expect("acceleration");
-        assert_eq!(acceleration.mode, Mode::Memory);
+        assert_eq!(acceleration.mode, Some(Mode::Memory));
         assert_eq!(acceleration.retention_period.as_deref(), Some("7d"));
         assert_eq!(acceleration.engine.as_deref(), Some("cayenne"));
         assert_eq!(acceleration.refresh_mode, Some(RefreshMode::Append));

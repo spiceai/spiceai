@@ -83,7 +83,7 @@ impl CatalogAcceleration {
             }),
             // Under a file mode each table lands in its own directory beneath the
             // configured `cayenne_file_path`, named for the dataset.
-            mode: self.mode.into(),
+            mode: Some(self.mode.into()),
             params: (!self.params.is_empty()).then(|| Params::from_string_map(self.params.clone())),
             ..spicepod::acceleration::Acceleration::default()
         }
