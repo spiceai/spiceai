@@ -474,17 +474,15 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// timestamp; [`divides_a_decimal`] refuses a decimal `/`, which `DataFusion`
 /// truncates at 4 more digits of scale than the dividend while `PostgreSQL`
 /// keeps at least 16 significant digits (`dd / e` is `-6.575402` against
-/// `-6.5754026354319180`), and a `/` whose operand types cannot be read;
-/// [`window_distinct_is_renderable`] refuses a window function with `DISTINCT`; and
-/// [`postgres::reads_other_zones_as_datafusion`] refuses a use of a timestamp in a zone
-/// other than UTC that `PostgreSQL`, which has no such type, reads as another instant.
+/// `-6.5754026354319180`), and a `/` whose operand types cannot be read; and
+/// [`window_distinct_is_renderable`] refuses a window function with
+/// `DISTINCT`.
 #[must_use]
 pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     integer_cast_is_renderable(expr, scope)
         && string_timestamp_cast_is_renderable(expr, scope)
         && !divides_a_decimal(expr, scope)
         && window_distinct_is_renderable(expr)
-        && postgres::reads_other_zones_as_datafusion(expr, scope)
 }
 
 /// Whether this is anything but a window function with `DISTINCT`, such as

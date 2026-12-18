@@ -41,6 +41,7 @@ use datafusion_table_providers::postgres::DynPostgresConnectionPool;
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
 use datafusion_table_providers::sql::sql_provider_datafusion::{SqlTable, expr::Engine};
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
+use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
 use runtime_datafusion::dialect::SpicePostgreSqlDialect;
 use runtime_datafusion::function_support::deny_spice_functions_for_postgres_table_providers;
 use snafu::Snafu;
@@ -159,6 +160,10 @@ struct FederatedPostgresTableFactory {
     /// registered user functions, instead of whichever one its own turn in the
     /// refresh happened to see.
     function_support: FunctionSupport,
+    /// Which timestamps in a named zone the server can answer. Read once from the
+    /// pool, which knows the server version, so every table of the catalog follows
+    /// one rule.
+    zoned_timestamps: ZonedTimestamps,
 }
 
 impl FederatedPostgresTableFactory {
@@ -170,7 +175,9 @@ impl FederatedPostgresTableFactory {
         table: SqlTable<T, P>,
         table_reference: TableReference,
     ) -> Arc<dyn TableProvider + 'static> {
-        let table = table.with_dialect(Arc::new(SpicePostgreSqlDialect::new()));
+        let table = table
+            .with_dialect(Arc::new(SpicePostgreSqlDialect::new()))
+            .with_zoned_timestamps(Some(self.zoned_timestamps.clone()));
         let schema = table.schema();
         Arc::new(create_spice_federated_table_provider(
             table,
@@ -234,6 +241,7 @@ impl Read for FederatedPostgresTableFactory {
 #[must_use]
 pub fn build_table_factory(pool: Arc<PostgresConnectionPool>) -> Arc<dyn Read> {
     Arc::new(FederatedPostgresTableFactory {
+        zoned_timestamps: pool.zoned_timestamps(),
         pool,
         function_support: deny_spice_functions_for_postgres_table_providers(),
     })

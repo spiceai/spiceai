@@ -1032,6 +1032,7 @@ async fn federated_postgres_table_provider(
     table_reference: TableReference,
 ) -> std::result::Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>>
 {
+    let zoned_timestamps = pool.zoned_timestamps();
     let dyn_pool: Arc<DynPostgresConnectionPool> = pool;
     #[expect(
         clippy::disallowed_methods,
@@ -1045,7 +1046,8 @@ async fn federated_postgres_table_provider(
     )
     .await
     .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-    .with_dialect(Arc::new(SpicePostgreSqlDialect::new()));
+    .with_dialect(Arc::new(SpicePostgreSqlDialect::new()))
+    .with_zoned_timestamps(Some(zoned_timestamps));
 
     let schema = sql_table.schema();
     Ok(Arc::new(create_spice_federated_table_provider(
@@ -2059,6 +2061,66 @@ mod inferred_schema_tests {
             correlation: None,
         };
         assert_eq!(unknown.normalize(Some(10_000)).distinct_count, None);
+    }
+}
+
+#[cfg(test)]
+mod zoned_timestamps_tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::datasource::empty::EmptyTable;
+    use datafusion::optimizer::{Optimizer, OptimizerContext};
+    use datafusion::prelude::SessionContext;
+    use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
+
+    /// Whether a server that reports `version` is sent a day in a named zone.
+    async fn is_sent_a_local_day(version: &str) -> bool {
+        let schema = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+            false,
+        )]);
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(EmptyTable::new(Arc::new(schema))))
+            .expect("register t");
+        let plan = ctx
+            .sql("SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d FROM t")
+            .await
+            .expect("plan the query")
+            .into_unoptimized_plan();
+
+        let zoned = ZonedTimestamps::for_server(version);
+        let rewritten = Optimizer::with_rules(vec![zoned.optimizer_rule()])
+            .optimize(plan, &OptimizerContext::new(), |_, _| {})
+            .expect("rewrite the plan");
+        zoned.supports_plan(&rewritten)
+    }
+
+    /// A table's pool builds its rule from the server's `version()`. The rule writes SQL
+    /// that only `PostgreSQL` 10 and later is known to answer as `DataFusion` does, so
+    /// every other engine that speaks the protocol keeps a named zone in `DataFusion`.
+    /// The texts are what the servers report.
+    #[tokio::test]
+    async fn only_postgres_itself_is_sent_a_zoned_timestamp() {
+        for version in [
+            "PostgreSQL 10.21 (Debian 10.21-1.pgdg90+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 6.3.0-18+deb9u1) 6.3.0 20170516, 64-bit",
+            "PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+            "PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+        ] {
+            assert!(is_sent_a_local_day(version).await, "{version}");
+        }
+        for version in [
+            "PostgreSQL 9.6 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "CockroachDB CCL v25.2.32 (aarch64-unknown-linux-gnu, built 2026/12/16 04:47:42, go1.23.12 X:nocoverageredesign)",
+            "PostgreSQL 13.14.0-RisingWave-3.1.2 (f9581c23dac51d91996f9976d6ba490f0b86a4fe)",
+            "PostgreSQL 9.5 on aarch64-unknown-linux-gnu (Materialize 26.55.0)",
+            "PostgreSQL 12.3, compiled by Visual C++ build 1914, 64-bit, QuestDB",
+            "PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2, Redshift 1.0.12345",
+            "",
+        ] {
+            assert!(!is_sent_a_local_day(version).await, "{version}");
+        }
     }
 }
 
