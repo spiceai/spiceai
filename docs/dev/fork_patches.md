@@ -119,7 +119,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `e4a8239209543981f6aadd6a3925c5bfa2171d27` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d9f3e75c7c623c56b0fb82baf59b8a2718c40158` | `spiceai-55` (carries spiceai/datafusion-table-providers#139 and #140) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `eb278afde7ccc72ee4893d2ed46c630a7789c7b2` | `spiceai-55` (carries spiceai/datafusion-table-providers#139, #140, #144, #145 and #146) |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
@@ -642,12 +642,19 @@ Between `b0464de` and `d16a4c8` (spiceai/datafusion-table-providers#132 and #133
 scan through one helper that keeps a filter the source does not accept out of the SQL and applies it locally (the
 SQL-scan row below; `core/src/sql/sql_provider_datafusion/mod.rs` and each backend's `sql_table.rs`), with its test,
 and moves its own federation pin to match this workspace's.
-Between `d16a4c8` and `d9f3e75` (spiceai/datafusion-table-providers#140, then #139, squash-merged on
-`spiceai-55`), it changes only the PostgreSQL connection pool (`core/src/sql/db_connection_pool/postgrespool.rs`)
-and its tests (`core/tests/postgres/`), and no manifest. A pool checkout returns the connection error as soon as
-a connection attempt fails, with bb8's connection retry off (the fail-fast row below), and every connection the
-pool opens pins its session `TimeZone` to UTC (the session-time-zone row below). Every other row below was
-re-confirmed present at `d9f3e75`: the diff touches no other file.
+Between `d16a4c8` and `eb278af` (spiceai/datafusion-table-providers#140, #139, #144, #145 and #146, squash-merged on
+`spiceai-55` in that order), it changes no manifest. #140, #139 and #144 change only the PostgreSQL connection pool
+(`core/src/sql/db_connection_pool/postgrespool.rs`) and its tests: a pool checkout returns the connection error as
+soon as a connection attempt fails, with bb8's connection retry off (the fail-fast row below), unless the server only
+has no connection slot free, when it waits (the connection-slot row below); and every connection the pool opens pins
+its session `TimeZone` to UTC (the session-time-zone row below). #145 adds the plan rule for timestamps in a named
+zone and for constants with an offset (`core/src/util/zoned_timestamps.rs`, `core/src/util/timestamp_text.rs`), calls
+it from the SQL table and its federation provider (`core/src/sql/sql_provider_datafusion/mod.rs` and `federation.rs`,
+`core/src/postgres.rs`), reads the server version for it in the pool, and makes the row reader refuse a timestamp it
+cannot hold (`core/src/sql/arrow_sql_gen/postgres.rs`); the four zoned-timestamp rows below. #146 changes only the
+order of the ADBC schema probes (`core/src/sql/db_connection_pool/dbconnection/adbcconn.rs`); the ADBC row below.
+Every other row below was re-confirmed present at `eb278af`: the diff touches no other file than these, their tests
+(`core/tests/postgres/`) and the `Makefile`.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
@@ -1145,11 +1152,7 @@ They are not equal in consequence; this is the order to close them in.
    evidence is the three models served on the 3-node DGX Spark cluster.
 6. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
    #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
-   refuses and checks that the filter stays out of the SQL and is applied above the scan. Its session `TimeZone`
-   pin (table-providers PR #139) is the same kind of loss: pushed-down `date_trunc`, `extract` and `::date` on a
-   `timestamptz` evaluate in a non-UTC source's own zone. Its guard, which counts a pushed-down `date_trunc` on a
-   database set to `Asia/Seoul` against `PostgreSQL`'s own count, lands with
-   [#17422](https://github.com/spiceai/spiceai/pull/17422), which replaces its **GAP** marker.
+   refuses and checks that the filter stays out of the SQL and is applied above the scan.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
@@ -1255,14 +1258,7 @@ writing a test; each says what would unblock it:
 18. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
    `endpoint` is retried through the whole backoff budget before reporting, so a
    configuration error looks like a slow provider. What changes is *when* the
-   error arrives, and asserting that is a timing test. The same holds for
-   `datafusion-table-providers` failing a PostgreSQL pool checkout as soon as its
-   connection attempt fails, with bb8's connection retry off (table-providers PR
-   #140): without it, each query on a stopped PostgreSQL source waits up to the
-   pool's 30 s connection timeout before failing. Its guard, which stops PostgreSQL
-   under a running runtime and bounds how long each federated query takes to fail,
-   lands with [#17449](https://github.com/spiceai/spiceai/pull/17449), which
-   replaces its **GAP** marker.
+   error arrives, and asserting that is a timing test.
 
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
