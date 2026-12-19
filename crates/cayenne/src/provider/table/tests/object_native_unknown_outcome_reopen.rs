@@ -284,3 +284,265 @@ async fn a_failed_change_asks_for_no_reopen_once_the_table_closes() {
         "premise: writes are still suspended, so only the close ended the wait"
     );
 }
+
+/// A store that, while cut, refuses every request at once: one instance's
+/// path to a shared state location that stops accepting connections, while
+/// another instance still reaches it.
+#[derive(Debug)]
+struct CutStore {
+    inner: Arc<dyn ObjectStore>,
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl CutStore {
+    fn refuse(&self) -> object_store::Result<()> {
+        if self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "CutStore",
+                source: "connection refused".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for CutStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CutStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CutStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.refuse()?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.refuse()?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.refuse()?;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        if let Err(error) = self.refuse() {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        if let Err(error) = self.refuse() {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.refuse()?;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.refuse()?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Polls `done` every 20 ms until it holds, failing after `within`.
+async fn eventually(within: std::time::Duration, what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(within, async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+}
+
+/// Two instances share one location under a short writer lease. The writer
+/// loses the location, so its lease lapses and its writes are suspended; a
+/// change it could not store asks for a reopen, which waits. Meanwhile the
+/// other instance takes the lease over. Once the first reaches the location
+/// again, its renewal finds the other holder and ends its writes: the waiting
+/// request ends without reopening a table it no longer writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_change_asks_for_no_reopen_once_another_instance_takes_the_lease() {
+    const LEASE: std::time::Duration = std::time::Duration::from_millis(1_000);
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+    let leased = |identity: &'static str| crate::metastore::object_native::NativeCatalogConfig {
+        access: crate::metastore::object_native::Access::Leased(
+            crate::metastore::object_native::LeaseSettings {
+                duration: LEASE,
+                identity: Some(identity),
+                process: None,
+            },
+        ),
+        ..crate::metastore::object_native::NativeCatalogConfig::default()
+    };
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a_path = Arc::new(CutStore {
+        inner: Arc::clone(&bucket),
+        cut: std::sync::atomic::AtomicBool::new(false),
+    });
+    let open = |store: Arc<dyn ObjectStore>, identity: &'static str| async move {
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                store,
+                ObjectStorePath::from(CATALOG_PREFIX),
+                LOCATION,
+                leased(identity),
+            )
+            .await
+            .expect("open the object-native catalog"),
+        );
+        catalog.init().await.expect("init the catalog");
+        catalog
+    };
+    let builder = |catalog: &Arc<ObjectNativeCatalog>,
+                   store: Arc<dyn ObjectStore>,
+                   data_url: &str,
+                   ctx: &SessionContext| {
+        CayenneTableProviderBuilder::new(
+            Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::parse(data_url).expect("data url"),
+            store,
+        })
+    };
+
+    let a_catalog = open(Arc::clone(&a_path) as Arc<dyn ObjectStore>, "a").await;
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        a_catalog.datasets_prefix(),
+        new_dataset_folder("orders")
+    );
+    let a_ctx = SessionContext::new();
+    let a = builder(
+        &a_catalog,
+        Arc::clone(&a_path) as Arc<dyn ObjectStore>,
+        &data_url,
+        &a_ctx,
+    )
+    .create(CreateTableOptions {
+        table_name: "orders".to_string(),
+        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: data_url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            cdc_durability: CdcDurability::File,
+            deletion_mode: DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    })
+    .await
+    .expect("create the table on the first instance");
+    eventually(WITHIN, "the first instance writes the table", || {
+        a.table_writes.allows()
+    })
+    .await;
+    let reopens = a_catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+
+    let b_catalog = open(Arc::clone(&bucket), "b").await;
+    let b_ctx = SessionContext::new();
+    let b = builder(&b_catalog, Arc::clone(&bucket), &data_url, &b_ctx)
+        .open("orders")
+        .await
+        .expect("open the table on the second instance");
+    let b_writes = b_catalog
+        .writer_watch("orders")
+        .expect("the second instance follows the dataset's writer role");
+    assert!(
+        !*b_writes.borrow(),
+        "precondition: the second instance follows while the first holds the lease"
+    );
+
+    // The first instance loses the location: its lease lapses, and its
+    // writes are suspended rather than ended.
+    a_path.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+    eventually(WITHIN, "the first instance's writes are suspended", || {
+        a.table_writes.is_suspended()
+    })
+    .await;
+    assert!(a.reload_after_failed_change(), "a reopen is asked for");
+
+    // The second instance takes the lease over while the first waits.
+    eventually(WITHIN, "the second instance writes the dataset", || {
+        *b_writes.borrow()
+    })
+    .await;
+    assert_eq!(
+        a.table_writes.after_suspension(),
+        crate::catalog::AfterSuspension::Suspended,
+        "precondition: the first instance does not know yet, so its request waits"
+    );
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "no reopen while the first instance's writes are suspended"
+    );
+
+    // The first instance reaches the location again: its renewal finds the
+    // other holder, which ends its writes, and so the waiting request.
+    a_path.cut.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(WITHIN, a.test_wait_for_reopen_request())
+        .await
+        .expect("the waiting request ends once another instance holds the lease");
+    assert_eq!(
+        a.table_writes.after_suspension(),
+        crate::catalog::AfterSuspension::Ended,
+        "the first instance's writes ended"
+    );
+    assert!(
+        !a.table_writes.is_suspended(),
+        "the first instance's writes are no longer suspended"
+    );
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "no reopen is asked for a table that no longer writes"
+    );
+    assert!(
+        *b_writes.borrow(),
+        "the second instance still writes the dataset"
+    );
+    b.quiesce().await;
+    a.quiesce().await;
+}
