@@ -18,6 +18,8 @@ limitations under the License.
 //! writes, the others follow as replicas, and writing passes on when the
 //! holder restarts, stops, or shuts down.
 
+use std::path::{Path as FsPath, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,7 @@ use cayenne::metastore::object_native::{
 };
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::TableProvider;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
@@ -2216,6 +2219,1779 @@ async fn wait_for_runs(
     }
 }
 
+const INDEX_WRITER_DIRECTORY: &str = "CAYENNE_TEST_REPLICA_INDEX_WRITER_DIRECTORY";
+const INDEX_TEST_LEASE: Duration = Duration::from_secs(120);
+// Four merged Int64 runs exceed the 64 KiB header probe.
+const INDEX_MERGE_FILE_ROWS: i64 = 2_000;
+// A unique Int64 key uses 12 bytes per row, so this run exceeds 32 MiB.
+const RANGED_RUN_ROWS: i64 = 3_000_000;
+
+struct IndexTestWriter(Child);
+
+impl Drop for IndexTestWriter {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+async fn signal_index_test_step(directory: &FsPath, step: &str) {
+    tokio::fs::write(directory.join(step), [])
+        .await
+        .expect("signal the other process");
+}
+
+async fn wait_for_index_test_step(directory: &FsPath, step: &str) {
+    let path = directory.join(step);
+    crate::common::lookup_index::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        async || {
+            tokio::fs::try_exists(&path)
+                .await
+                .expect("check the other process's signal")
+                .then_some(())
+                .ok_or(())
+        },
+        |()| format!("the other process never signaled {step}"),
+    )
+    .await;
+}
+
+fn index_test_store(directory: &FsPath) -> Arc<dyn ObjectStore> {
+    Arc::new(
+        object_store_occ::LocalConditionalPut::new(directory.join("objects"))
+            .expect("open the shared object store"),
+    )
+}
+
+fn index_test_builder(instance: &Instance, data_url: &str) -> CayenneTableProviderBuilder {
+    instance
+        .builder(data_url)
+        .with_secondary_indexes(vec![vec!["OrderId".to_string()]])
+}
+
+async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
+    use crate::common::lookup_index::poll_until;
+
+    let compact = matches!(check, ReplicaIndexCheck::Compaction);
+    let objects = index_test_store(directory);
+    let a = Instance::start(&objects, "a", check.lease()).await;
+    let writer = Arc::new(
+        index_test_builder(&a, &a.data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("OrderId", DataType::Int64, false),
+                    Field::new("v", DataType::Int64, false),
+                ])),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: a.data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("A creates the indexed table"),
+    );
+    a.ctx
+        .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
+        .expect("register A's table");
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    assert!(a.writes_dataset());
+    assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
+    if check.starts_with_saved_run() {
+        a.insert(1, 100).await.expect("write the initial file");
+        wait_for_runs(&a, &objects, &table_id, "persist initial run", |r, _| {
+            r.len() == 1
+        })
+        .await;
+    }
+    signal_index_test_step(directory, "table-created").await;
+    wait_for_index_test_step(directory, "replica-open").await;
+
+    if matches!(check, ReplicaIndexCheck::Ranged) {
+        a.ctx
+            .sql(&format!(
+                "INSERT OVERWRITE {TABLE} SELECT value, value * 10 FROM generate_series(1, {RANGED_RUN_ROWS})"
+            ))
+            .await
+            .expect("plan the indexed overwrite")
+            .collect()
+            .await
+            .expect("write the indexed overwrite");
+        wait_for_runs(
+            &a,
+            &objects,
+            &table_id,
+            "persist the large run",
+            |runs, _| runs.len() == 1,
+        )
+        .await;
+        signal_index_test_step(directory, "runs-registered").await;
+        wait_for_index_test_step(directory, "replica-checked").await;
+        return;
+    }
+
+    if matches!(check, ReplicaIndexCheck::Merge) {
+        for file in 0..8 {
+            a.insert(
+                file * INDEX_MERGE_FILE_ROWS + 1,
+                (file + 1) * INDEX_MERGE_FILE_ROWS,
+            )
+            .await
+            .expect("write one indexed file");
+            wait_for_runs(
+                &a,
+                &objects,
+                &table_id,
+                "persist each merge input",
+                |r, _| r.len() == usize::try_from(file + 1).expect("positive file count"),
+            )
+            .await;
+        }
+        let before = registered_runs(&a, &table_id).await;
+        signal_index_test_step(directory, "runs-registered").await;
+        wait_for_index_test_step(directory, "replica-followed-inserts").await;
+        a.insert(8 * INDEX_MERGE_FILE_ROWS + 1, 9 * INDEX_MERGE_FILE_ROWS + 1)
+            .await
+            .expect("trigger the lookup merge");
+        wait_for_runs(
+            &a,
+            &objects,
+            &table_id,
+            "replace four runs with one",
+            |runs, _| {
+                runs.len() == 6 && before.iter().filter(|run| !runs.contains(run)).count() == 4
+            },
+        )
+        .await;
+        signal_index_test_step(directory, "merge-registered").await;
+        wait_for_index_test_step(directory, "replica-ready-for-takeover").await;
+        {
+            let _hold = writer.persist_lookup_index_for_snapshot().await;
+            let merged_rows = u64::try_from(4 * INDEX_MERGE_FILE_ROWS).expect("positive row count");
+            let merged = a
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs")
+                .into_iter()
+                .find(|run| run.row_count == merged_rows)
+                .expect("merged run");
+            a.catalog
+                .remove_index_run(&table_id, &merged.index_key, &merged.run_name)
+                .await
+                .expect("remove the merged registration");
+            signal_index_test_step(directory, "merge-unlisted").await;
+            wait_for_index_test_step(directory, "replica-followed-unlisted").await;
+            a.catalog
+                .register_index_run(&merged)
+                .await
+                .expect("restore the merged registration");
+            signal_index_test_step(directory, "merge-relisted").await;
+            wait_for_index_test_step(directory, "replica-followed-relisted").await;
+        }
+        a.native.release_writer_leases().await;
+        wait_for_index_test_step(directory, "replica-checked").await;
+        return;
+    }
+
+    let missing_at_open = if matches!(check, ReplicaIndexCheck::ConcurrentBuild) {
+        registered_runs(&a, &table_id).await.into_iter().next()
+    } else {
+        None
+    };
+    match check {
+        ReplicaIndexCheck::Loading
+        | ReplicaIndexCheck::FreshAfterLoad
+        | ReplicaIndexCheck::MovingHead
+        | ReplicaIndexCheck::PanickedLoad
+        | ReplicaIndexCheck::ScratchRefused
+        | ReplicaIndexCheck::ConcurrentBuild => {
+            a.insert(101, 200)
+                .await
+                .expect("A appends to the initial file");
+        }
+        ReplicaIndexCheck::StuckFetch
+        | ReplicaIndexCheck::StrictFetch
+        | ReplicaIndexCheck::Stalled => {
+            a.insert(101, 150).await.expect("A appends a second file");
+            wait_for_runs(&a, &objects, &table_id, "persist the second run", |r, _| {
+                r.len() == 2
+            })
+            .await;
+            a.insert(151, 200).await.expect("A appends a third file");
+        }
+        _ => a.insert(1, 100).await.expect("A writes the first file"),
+    }
+    if compact {
+        a.insert(101, 200).await.expect("A writes the second file");
+    }
+    let files = a
+        .requests
+        .log()
+        .iter()
+        .filter(|request| uploaded_data_file(request))
+        .count();
+    let expected_files = if check.fails_fetch() {
+        3
+    } else if compact || check.starts_with_saved_run() {
+        2
+    } else {
+        1
+    };
+    assert_eq!(files, expected_files, "A's uploaded data files");
+    let (before, _) = wait_for_runs(
+        &a,
+        &objects,
+        &table_id,
+        "A saves and registers its runs",
+        |r, f| {
+            r.len() == expected_files
+                && r.iter().all(|run| {
+                    Some(run) == missing_at_open.as_ref()
+                        || f.iter().any(|file| file.ends_with(run))
+                })
+        },
+    )
+    .await;
+    eprintln!("A's registered runs: {before:?}");
+    if matches!(check, ReplicaIndexCheck::Stalled) {
+        // Drain statistics commits so the stalled-load check follows a single version.
+        writer
+            .flush_pending_maintenance()
+            .await
+            .expect("settle post-write maintenance before stalling a run");
+    }
+    signal_index_test_step(directory, "runs-registered").await;
+
+    if matches!(check, ReplicaIndexCheck::MovingHead) {
+        wait_for_index_test_step(directory, "query-waiting").await;
+        for end in 201..=203 {
+            a.insert(end, end)
+                .await
+                .expect("commit while the query waits");
+            wait_for_runs(&a, &objects, &table_id, "persist a newer run", |runs, _| {
+                runs.len() == usize::try_from(end - 198).expect("positive run count")
+            })
+            .await;
+        }
+        signal_index_test_step(directory, "head-moved").await;
+    }
+    if compact {
+        wait_for_index_test_step(directory, "replica-followed-inserts").await;
+        poll_until(
+            Duration::from_secs(20),
+            Duration::from_millis(100),
+            async || {
+                writer
+                    .force_full_compaction()
+                    .await
+                    .expect("compact A's files")
+                    .then_some(())
+                    .ok_or(())
+            },
+            |()| "A never committed a full compaction".to_string(),
+        )
+        .await;
+        let (after, _) = wait_for_runs(
+            &a,
+            &objects,
+            &table_id,
+            "A saves the compacted run",
+            |r, f| {
+                r.len() == 1
+                    && !before.contains(&r[0])
+                    && f.iter().any(|file| file.ends_with(&r[0]))
+            },
+        )
+        .await;
+        eprintln!("A's registered run after compaction: {after:?}");
+        signal_index_test_step(directory, "compact-run-registered").await;
+    }
+    if matches!(check, ReplicaIndexCheck::Corrupt) {
+        for version in 1..=3 {
+            wait_for_index_test_step(directory, &format!("corrupt-checked-{}", version - 1)).await;
+            a.insert(100 + version, 100 + version)
+                .await
+                .expect("commit a new version while the original run is registered");
+            wait_for_runs(&a, &objects, &table_id, "persist the new run", |runs, _| {
+                runs.len() == usize::try_from(version + 1).expect("positive run count")
+                    && runs.contains(&before[0])
+            })
+            .await;
+            signal_index_test_step(directory, &format!("new-version-{version}")).await;
+        }
+    }
+    wait_for_index_test_step(directory, "replica-checked").await;
+}
+
+#[derive(Clone, Copy)]
+enum ReplicaIndexCheck {
+    Reuse,
+    NoWrites,
+    Compaction,
+    Loading,
+    FreshAfterLoad,
+    MovingHead,
+    PanickedLoad,
+    Stalled,
+    ConcurrentBuild,
+    StuckFetch,
+    StrictFetch,
+    RefusedRun,
+    ScratchRefused,
+    Missing,
+    Corrupt,
+    Ranged,
+    Merge,
+}
+
+impl ReplicaIndexCheck {
+    fn starts_with_saved_run(self) -> bool {
+        matches!(
+            self,
+            Self::Loading
+                | Self::FreshAfterLoad
+                | Self::MovingHead
+                | Self::PanickedLoad
+                | Self::ConcurrentBuild
+                | Self::ScratchRefused
+        ) || self.fails_fetch()
+    }
+
+    fn fails_fetch(self) -> bool {
+        matches!(self, Self::StuckFetch | Self::StrictFetch | Self::Stalled)
+    }
+
+    fn lease(self) -> Duration {
+        match self {
+            Self::Merge => Duration::from_secs(3),
+            _ => INDEX_TEST_LEASE,
+        }
+    }
+}
+
+async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
+    use crate::common::lookup_index::poll_until;
+
+    const POOL_BYTES: usize = 64 * 1024 * 1024;
+    let compact = matches!(check, ReplicaIndexCheck::Compaction);
+    if let Some(directory) = std::env::var_os(INDEX_WRITER_DIRECTORY) {
+        write_saved_indexes(&PathBuf::from(directory), check).await;
+        return;
+    }
+
+    // Persistence ownership is process-local. Run the writer in a separate
+    // process so opening the replica leaves the writer's persistence active.
+    let directory = tempfile::tempdir().expect("temporary shared location");
+    let path = directory.path();
+    tokio::fs::create_dir(path.join("objects"))
+        .await
+        .expect("create the store directory");
+    let mut writer = IndexTestWriter(
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--nocapture", "--exact", test_name])
+            .env(INDEX_WRITER_DIRECTORY, path)
+            .spawn()
+            .expect("start the writer process"),
+    );
+    wait_for_index_test_step(path, "table-created").await;
+
+    let objects = index_test_store(path);
+    let initial_runs = if check.starts_with_saved_run() {
+        let runs = stored_run_files(&objects).await;
+        assert_eq!(runs.len(), 1);
+        if matches!(check, ReplicaIndexCheck::ConcurrentBuild) {
+            objects
+                .delete(&Path::from(runs[0].as_str()))
+                .await
+                .expect("lose the initial persisted run before opening the replica");
+        }
+        runs
+    } else {
+        Vec::new()
+    };
+    let mut b = Instance::start(&objects, "b", check.lease()).await;
+    if matches!(
+        check,
+        ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::ScratchRefused
+    ) {
+        let (runtime, _) = crate::common::lookup_index::runtime_with_pool(POOL_BYTES);
+        b.ctx =
+            SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), runtime);
+    }
+    let data_url = b.catalog.get_table(TABLE).await.expect("A's table").path;
+    let replica = Arc::new(
+        index_test_builder(&b, &data_url)
+            .open(TABLE)
+            .await
+            .expect("B opens the empty table"),
+    );
+    b.ctx
+        .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register B's table");
+    assert!(!b.writes_dataset());
+    assert_eq!(b.named_writer().as_deref(), Some("a"));
+    if check.starts_with_saved_run() {
+        assert_eq!(b.count_and_sum().await, expected(1..=100));
+        replica.set_replica_view_lag(Duration::from_millis(1));
+    } else {
+        assert_eq!(b.count_and_sum().await, (0, 0));
+    }
+    if matches!(check, ReplicaIndexCheck::Stalled) {
+        let head = b
+            .native
+            .dataset_log(TABLE)
+            .expect("dataset log")
+            .join("head");
+        // Keep automatic refresh from following a head before the writer drains maintenance.
+        b.requests
+            .gate_polls(move |path| path == &head || is_lookup_run(path));
+    } else if check.starts_with_saved_run()
+        || matches!(
+            check,
+            ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
+        )
+    {
+        b.requests.gate_reads(is_lookup_run);
+    }
+    signal_index_test_step(path, "replica-open").await;
+    wait_for_index_test_step(path, "runs-registered").await;
+
+    let last = if compact { 200 } else { 100 };
+    if matches!(
+        check,
+        ReplicaIndexCheck::Reuse | ReplicaIndexCheck::NoWrites | ReplicaIndexCheck::Compaction
+    ) {
+        assert_eq!(b.count_and_sum().await, expected(1..=last));
+    }
+    match check {
+        ReplicaIndexCheck::Reuse => assert_replica_reuses_saved_index(&b, &replica, 37).await,
+        ReplicaIndexCheck::NoWrites => {
+            assert_replica_index_writes(&b, &replica).await;
+            let stored = stored_run_files(&objects).await;
+            let (name, bytes) = run_file(&["01b0000000000000000000000000000e_00000.vortex"]);
+            let (root, _) = stored[0].rsplit_once('/').expect("run directory");
+            let stray = Path::from(format!("{root}/{name}"));
+            objects
+                .put(&stray, PutPayload::from(bytes))
+                .await
+                .expect("writer's unregistered upload");
+            let reopened = index_test_builder(&b, &data_url)
+                .open(TABLE)
+                .await
+                .expect("reopen replica");
+            reopened.reclaim_retired_snapshots_now().await;
+            assert!(
+                objects.head(&stray).await.is_ok(),
+                "the unregistered upload remains"
+            );
+            assert!(
+                !b.requests.log().iter().any(|request| request.path == stray),
+                "opening and sweeping a replica should not inspect an unregistered run",
+            );
+            assert_replica_index_writes(&b, &replica).await;
+        }
+        ReplicaIndexCheck::Compaction => {
+            let original_snapshot = replica.current_snapshot_id();
+            signal_index_test_step(path, "replica-followed-inserts").await;
+            wait_for_index_test_step(path, "compact-run-registered").await;
+            assert_eq!(b.count_and_sum().await, expected(1..=last));
+            assert_ne!(replica.current_snapshot_id(), original_snapshot);
+            assert_replica_reuses_saved_index(&b, &replica, 137).await;
+        }
+        ReplicaIndexCheck::Loading => {
+            let before = replica
+                .follow_committed_revision()
+                .await
+                .expect("start following");
+            tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                .await
+                .expect("the replica started fetching the new run");
+            tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&b, 100))
+                .await
+                .expect("the scan did not wait for the blocked run");
+            assert!(replica.replica_lag().expect("replica lag") > Duration::ZERO);
+            tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&b, 100))
+                .await
+                .expect("the previous view is still available past the lag bound");
+            replica.set_replica_view_lag(Duration::ZERO);
+            let budget = cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE;
+            let counts = || crate::common::lookup_index::counters(&replica);
+            let before_lookup = counts();
+            let started = tokio::time::Instant::now();
+            let strict_query = async {
+                assert_replica_point_lookup(&b, 137).await;
+                assert!(
+                    started.elapsed() > budget,
+                    "the lookup must cross the old deadline"
+                );
+            };
+            let release_run = async {
+                let header_at = allow_lookup_run_header(&b, is_lookup_run).await;
+                // Cross the old query deadline while the run is still making progress.
+                tokio::time::sleep_until(header_at + budget * 3 / 4).await;
+                b.requests.open_reads();
+            };
+            tokio::time::timeout(budget * 2, async {
+                tokio::join!(strict_query, release_run);
+            })
+            .await
+            .expect("the strict point lookup completes after the body is released");
+            let after_lookup = counts();
+            assert_eq!(after_lookup.full - before_lookup.full, 1);
+            assert_eq!(
+                after_lookup.candidate_rows - before_lookup.candidate_rows,
+                1
+            );
+            assert_eq!(
+                after_lookup.access_plans_attached - before_lookup.access_plans_attached,
+                1
+            );
+            assert_eq!(after_lookup.builds_started, 0);
+            assert_ne!(
+                replica
+                    .follow_committed_revision()
+                    .await
+                    .expect("follow the new index"),
+                before
+            );
+            assert_replica_rows(&b, 200).await;
+            eprintln!(
+                "Strict lookup waited past {budget:?} and returned (137, 1370) with one indexed row and no full-file fallback"
+            );
+            assert_replica_reuses_saved_index(&b, &replica, 137).await;
+        }
+        ReplicaIndexCheck::FreshAfterLoad => {
+            let lag = Duration::from_secs(2);
+            // Age the initially confirmed view beyond S before asking for the old rows.
+            tokio::time::sleep(lag).await;
+            replica.set_replica_view_lag(lag);
+            replica
+                .follow_committed_revision()
+                .await
+                .expect("start loading");
+            tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                .await
+                .expect("the new run is in flight");
+            assert_replica_rows(&b, 100).await;
+            b.requests.open_reads();
+            let started = Instant::now();
+            poll_until(
+                lag / 2,
+                Duration::from_millis(10),
+                async || {
+                    let result = b.count_and_sum().await;
+                    (result == expected(1..=200)).then_some(()).ok_or(result)
+                },
+                |result| format!("the next scans reused the obsolete view within S: {result:?}"),
+            )
+            .await;
+            assert!(started.elapsed() < lag);
+            assert_replica_rows(&b, 200).await;
+            assert_replica_reuses_saved_index(&b, &replica, 137).await;
+            eprintln!(
+                "Bounded scans served rows 1..=100 during the load and 1..=200 after it, within S"
+            );
+        }
+        ReplicaIndexCheck::MovingHead => {
+            let loading_run = stored_run_files(&objects)
+                .await
+                .into_iter()
+                .find(|run| !initial_runs.contains(run))
+                .expect("the first new run");
+            replica.set_replica_view_lag(Duration::ZERO);
+            let query = assert_replica_rows(&b, 200);
+            let advance_writer = async {
+                tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                    .await
+                    .expect("the strict query's head was read and the run is in flight");
+                signal_index_test_step(path, "query-waiting").await;
+                wait_for_index_test_step(path, "head-moved").await;
+                b.requests
+                    .gate_reads(move |path| is_lookup_run(path) && path.as_ref() != loading_run);
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(query, advance_writer);
+            })
+            .await
+            .expect("the strict query serves the head it confirmed even with newer runs pending");
+            eprintln!(
+                "Strict scan served rows 1..=200 while commits through row 203 awaited their indexes"
+            );
+            b.requests.open_reads();
+            assert_replica_rows(&b, 203).await;
+        }
+        ReplicaIndexCheck::Stalled => {
+            let new_runs: Vec<_> = stored_run_files(&objects)
+                .await
+                .into_iter()
+                .filter(|name| !initial_runs.contains(name))
+                .collect();
+            assert_eq!(new_runs.len(), 2);
+            let stalled = new_runs[0].clone();
+            let stalled_run = stalled.clone();
+            b.requests
+                .gate_reads(move |path| path.as_ref() == stalled_run);
+            let before = replica
+                .follow_committed_revision()
+                .await
+                .expect("start loading");
+            tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                .await
+                .expect("the selected run's header is blocked");
+            assert_replica_rows(&b, 100).await;
+            replica.set_replica_view_lag(Duration::ZERO);
+            let budget = cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE;
+            let ((), header_at) = tokio::time::timeout(budget * 2, async {
+                tokio::join!(
+                    assert_replica_rows(&b, 200),
+                    allow_lookup_run_header(&b, move |path| path.as_ref() == stalled)
+                )
+            })
+            .await
+            .expect("the strict scan completes when the stalled body is dropped");
+            assert!(
+                header_at.elapsed() >= budget,
+                "the run must reach its idle deadline"
+            );
+            assert_ne!(
+                replica.follow_committed_revision().await.expect("follow"),
+                before
+            );
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&b, 200))
+                    .await
+                    .expect("strict queries do not wait on the failed run again");
+            }
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("coverage");
+            assert_eq!((coverage.files, coverage.uncovered_files), (2, 1));
+            assert!(coverage.agrees());
+            // A lookup can start rebuilding the uncovered file, so check the
+            // adopted coverage before issuing the lookup.
+            let counts = || crate::common::lookup_index::counters(&replica);
+            let before_lookup = counts();
+            let sql = format!(
+                "SELECT \"OrderId\", v FROM {TABLE} WHERE \"OrderId\" IN (37, 137, 175) ORDER BY \"OrderId\""
+            );
+            let rows = replica_lookup_rows(&b, &sql).await;
+            assert_eq!(
+                rows,
+                [
+                    (Some(37), Some(370)),
+                    (Some(137), Some(1370)),
+                    (Some(175), Some(1750))
+                ]
+            );
+            assert_eq!(
+                counts().partial - before_lookup.partial,
+                1,
+                "the uncovered file was scanned in full"
+            );
+            eprintln!(
+                "Strict scan returned rows 1..=200 after the run stalled. Subsequent strict scans finished within 2s and the lookup returned {rows:?} with one full-file fallback."
+            );
+        }
+        ReplicaIndexCheck::PanickedLoad => {
+            replica.set_replica_view_lag(Duration::ZERO);
+            let head = b
+                .native
+                .dataset_log(TABLE)
+                .expect("dataset log")
+                .join("head");
+            let head_reads = || {
+                b.requests
+                    .log()
+                    .iter()
+                    .filter(|request| {
+                        request.path == head && matches!(request.op, Op::Get | Op::GetConditional)
+                    })
+                    .count()
+            };
+            let before = head_reads();
+            b.requests.gate_reads(|path| {
+                assert!(!is_lookup_run(path), "injected lookup index task panic");
+                false
+            });
+            tokio::time::timeout(Duration::from_secs(3), assert_replica_rows(&b, 200))
+                .await
+                .expect("a dropped load sender must wake the strict query");
+            b.requests.open_reads();
+            assert_eq!(
+                head_reads() - before,
+                2,
+                "the query must confirm the head again"
+            );
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("coverage after the load task panicked");
+            assert_eq!((coverage.files, coverage.uncovered_files), (1, 1));
+            assert!(coverage.agrees());
+            eprintln!(
+                "Strict scan re-confirmed the head and returned rows 1..=200 with one uncovered file after the task exited"
+            );
+        }
+        ReplicaIndexCheck::ConcurrentBuild => {
+            replica
+                .follow_committed_revision()
+                .await
+                .expect("start following");
+            tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                .await
+                .expect("the follow load captured its index view");
+            tokio::time::timeout(Duration::from_secs(10), replica.catch_up_lookup_index())
+                .await
+                .expect("the read-back build publishes while the load is blocked");
+            assert_eq!(
+                crate::common::lookup_index::counters(&replica).builds_published,
+                1
+            );
+            assert_replica_rows(&b, 100).await;
+            b.requests.open_reads();
+            replica.set_replica_view_lag(Duration::ZERO);
+            assert_replica_rows(&b, 200).await;
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("verify the live and loaded runs against the data files");
+            assert_eq!((coverage.files, coverage.uncovered_files), (2, 0));
+            assert!(coverage.agrees(), "{coverage:?}");
+            assert_replica_point_lookup(&b, 37).await;
+            assert_replica_point_lookup(&b, 137).await;
+            assert_eq!(
+                crate::common::lookup_index::counters(&replica).builds_started,
+                1
+            );
+            eprintln!(
+                "Replica adopted rows 1..=200 with both files covered and one read-back build"
+            );
+        }
+        ReplicaIndexCheck::StuckFetch | ReplicaIndexCheck::StrictFetch => {
+            let table_id = b
+                .catalog
+                .get_table(TABLE)
+                .await
+                .expect("writer's table")
+                .table_id;
+            let expected_revision = b
+                .catalog
+                .follow_commits(&table_id, 0)
+                .await
+                .expect("read the committed revision from the writer's head")
+                .revision;
+            let new_runs: Vec<_> = stored_run_files(&objects)
+                .await
+                .into_iter()
+                .filter(|name| !initial_runs.contains(name))
+                .collect();
+            assert_eq!(new_runs.len(), 2);
+            let failed_run = Path::from(new_runs[0].as_str());
+            b.requests
+                .fail_while(Op::Get, move |path| *path == failed_run);
+            b.requests.open_reads();
+            if matches!(check, ReplicaIndexCheck::StrictFetch) {
+                replica.set_replica_view_lag(Duration::ZERO);
+                assert_eq!(
+                    replica
+                        .follow_committed_revision()
+                        .await
+                        .expect("strict follow despite a failed GET"),
+                    expected_revision,
+                );
+            } else {
+                poll_until(
+                    Duration::from_secs(2),
+                    Duration::from_millis(10),
+                    async || {
+                        let revision = replica
+                            .follow_committed_revision()
+                            .await
+                            .expect("bounded follow despite a failed GET");
+                        (revision == expected_revision).then_some(()).ok_or(revision)
+                    },
+                    |revision| format!("replica serves revision {revision}; writer committed {expected_revision}"),
+                ).await;
+            }
+            assert_replica_rows(&b, 200).await;
+            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("verify the successful run was kept");
+            assert_eq!((coverage.files, coverage.uncovered_files), (2, 1));
+            eprintln!(
+                "Replica adopted revision {expected_revision} with rows 1..=200, two indexed files, one uncovered file and zero lag"
+            );
+            assert_replica_index_writes(&b, &replica).await;
+        }
+        ReplicaIndexCheck::ScratchRefused => {
+            use datafusion::execution::memory_pool::MemoryConsumer;
+            use key_index::tiered::IndexRun;
+
+            let new_run = stored_run_files(&objects)
+                .await
+                .into_iter()
+                .find(|name| !initial_runs.contains(name))
+                .expect("new run");
+            let bytes = objects
+                .get(&Path::from(new_run.as_str()))
+                .await
+                .expect("fetch the fixture")
+                .bytes()
+                .await
+                .expect("run bytes");
+            let decoded = IndexRun::decode_memory_bound(&bytes).expect("decode bound");
+            let headroom = (bytes.len() * 2 + 8192).max(bytes.len() + decoded);
+            let existing =
+                usize::try_from(crate::common::lookup_index::counters(&replica).index_bytes)
+                    .expect("existing index fits usize");
+            assert!(
+                existing * 8 > headroom,
+                "decode needs {headroom} bytes; publishing needs scratch for {existing} resident bytes"
+            );
+
+            let runtime = b.ctx.runtime_env();
+            let blocker =
+                MemoryConsumer::new("test lookup index publication").register(&runtime.memory_pool);
+            blocker
+                .try_grow(POOL_BYTES - runtime.memory_pool.reserved() - headroom)
+                .expect("leave memory for decoding the new run only");
+            b.requests.open_reads();
+            replica.set_replica_view_lag(Duration::ZERO);
+            replica
+                .follow_committed_revision()
+                .await
+                .expect("adopt with full reads on publication refusal");
+            drop(blocker);
+            assert_replica_rows(&b, 200).await;
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("coverage");
+            eprintln!(
+                "Publication scratch check: {} files covered and {} uncovered with {headroom} bytes free",
+                coverage.files, coverage.uncovered_files
+            );
+            assert_eq!((coverage.files, coverage.uncovered_files), (1, 1));
+            assert!(coverage.agrees());
+        }
+        ReplicaIndexCheck::RefusedRun => {
+            use datafusion::execution::memory_pool::MemoryConsumer;
+
+            let runtime = b.ctx.runtime_env();
+            let blocker =
+                MemoryConsumer::new("test lookup index admission").register(&runtime.memory_pool);
+            blocker
+                .try_grow(POOL_BYTES - runtime.memory_pool.reserved() - 4096)
+                .expect("leave less than the run's minimum 8 KiB admission");
+            b.requests.open_reads();
+            let before = b.requests.log().len();
+            let followed = replica.follow_committed_revision().await;
+            let full_gets = b
+                .requests
+                .log()
+                .into_iter()
+                .skip(before)
+                .filter(|request| {
+                    request.op == Op::Get
+                        && is_lookup_run(&request.path)
+                        && request.mode.contains("range: None")
+                })
+                .count();
+            assert_eq!(
+                full_gets, 0,
+                "memory admission must precede the run download"
+            );
+            drop(blocker);
+            followed.expect("adopt the data when the run cannot fit in memory");
+            assert_replica_rows(&b, 100).await;
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("verify coverage after admission refusal");
+            assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
+            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            eprintln!(
+                "Replica adopted rows 1..=100 with one uncovered file and {full_gets} full run GETs after memory refusal"
+            );
+        }
+        ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt => {
+            let follow = tokio::spawn({
+                let replica = Arc::clone(&replica);
+                async move { replica.follow_committed_revision().await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
+                .await
+                .expect("the replica listed the run and reached its fetch");
+            let files = stored_run_files(&objects).await;
+            assert_eq!(files.len(), 1);
+            let run_path = Path::from(files[0].as_str());
+            let original = if matches!(check, ReplicaIndexCheck::Corrupt) {
+                let original = objects
+                    .get(&run_path)
+                    .await
+                    .expect("read the registered run")
+                    .bytes()
+                    .await
+                    .expect("read the registered run body");
+                let mut body = original.to_vec();
+                *body.last_mut().expect("checksum byte") ^= 1;
+                objects
+                    .put(&run_path, body.into())
+                    .await
+                    .expect("corrupt the checksum before GET");
+                Some(original)
+            } else {
+                objects
+                    .delete(&run_path)
+                    .await
+                    .expect("delete the registered file before GET");
+                None
+            };
+            b.requests.open_reads();
+            follow
+                .await
+                .expect("join follow")
+                .expect("an unavailable run did not stop adoption");
+            assert_replica_rows(&b, 100).await;
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("compare the uncovered file with Vortex");
+            assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
+            if let Some(original) = original {
+                use crate::common::lookup_index::counters;
+
+                let full_gets = || {
+                    b.requests
+                        .log()
+                        .iter()
+                        .filter(|r| {
+                            r.op == Op::Get && r.path == run_path && r.mode.contains("range: None")
+                        })
+                        .count()
+                };
+                assert_eq!(full_gets(), 1, "the replica fetched the corrupt run once");
+                assert_eq!(counters(&replica).builds_started, 0);
+                objects
+                    .put(&run_path, original.into())
+                    .await
+                    .expect("restore the original run before the next version");
+                replica.set_replica_view_lag(Duration::ZERO);
+                for version in 1..=3 {
+                    signal_index_test_step(path, &format!("corrupt-checked-{}", version - 1)).await;
+                    wait_for_index_test_step(path, &format!("new-version-{version}")).await;
+                    assert_replica_rows(&b, 100 + version).await;
+                    assert_eq!(
+                        full_gets(),
+                        2,
+                        "fetch the restored run on the next version and reuse it thereafter (version {version})"
+                    );
+                    let coverage = replica
+                        .verify_lookup_index_against_read_back()
+                        .await
+                        .expect("compare the loaded runs with Vortex");
+                    assert_eq!(
+                        (coverage.files, coverage.uncovered_files),
+                        (usize::try_from(version + 1).expect("positive run count"), 0)
+                    );
+                    assert!(coverage.agrees());
+                    assert_replica_point_lookup(&b, 37).await;
+                    let builds = counters(&replica).builds_started;
+                    assert_eq!(builds, 0);
+                    eprintln!(
+                        "Replica version {version}: exact rows 1..={}, point lookup (37, 370), {} full GETs of the original run, builds_started={builds}",
+                        100 + version,
+                        full_gets()
+                    );
+                }
+            }
+            assert_replica_index_writes(&b, &replica).await;
+        }
+        ReplicaIndexCheck::Ranged => {
+            replica.set_replica_view_lag(Duration::ZERO);
+            assert_eq!(
+                b.count_and_sum().await,
+                (RANGED_RUN_ROWS, RANGED_RUN_ROWS * (RANGED_RUN_ROWS + 1) * 5)
+            );
+            let table_id = b
+                .catalog
+                .get_table(TABLE)
+                .await
+                .expect("A's table")
+                .table_id;
+            let records = b
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("saved run");
+            assert_eq!(records.len(), 1);
+            let run = &records[0];
+            assert_eq!(
+                run.row_count,
+                u64::try_from(RANGED_RUN_ROWS).expect("positive rows")
+            );
+            let part_size = 8 * 1024 * 1024;
+            assert!(run.size_bytes > 4 * part_size);
+            let run_reads = |start| {
+                b.requests
+                    .log()
+                    .into_iter()
+                    .skip(start)
+                    .filter(|request| {
+                        request.op == Op::Get && request.path.as_ref().ends_with(&run.run_name)
+                    })
+                    .map(|request| request.mode)
+                    .collect::<Vec<_>>()
+            };
+            let parts = run.size_bytes.div_ceil(part_size);
+            let assert_payload_ranges = |reads: &[String]| {
+                for part in 0..parts {
+                    let start = part * part_size;
+                    let end = (start + part_size).min(run.size_bytes);
+                    let range = format!("range: Some(Bounded({start}..{end}))");
+                    assert_eq!(reads.iter().filter(|read| read.contains(&range)).count(), 1);
+                }
+            };
+            let reads = run_reads(0);
+            eprintln!("B's large run requests: {reads:?}");
+            assert_eq!(reads.len() as u64, 1 + parts);
+            assert!(
+                reads
+                    .iter()
+                    .any(|read| read.contains("range: Some(Bounded(0..65536))"))
+            );
+            assert_payload_ranges(&reads);
+            assert_replica_point_lookup(&b, 1).await;
+            assert_replica_point_lookup(&b, RANGED_RUN_ROWS).await;
+            let counts = crate::common::lookup_index::counters(&replica);
+            assert_eq!((counts.full, counts.builds_started), (2, 0));
+
+            let before_open = b.requests.log().len();
+            let reopened = Arc::new(
+                index_test_builder(&b, &data_url)
+                    .open(TABLE)
+                    .await
+                    .expect("open with the large saved run"),
+            );
+            let reads = run_reads(before_open);
+            eprintln!("B's large run requests at open: {reads:?}");
+            assert_eq!(reads.len() as u64, parts);
+            assert_payload_ranges(&reads);
+            b.ctx
+                .deregister_table(TABLE)
+                .expect("remove the first provider");
+            b.ctx
+                .register_table(TABLE, Arc::clone(&reopened) as Arc<dyn TableProvider>)
+                .expect("register the reopened replica");
+            assert_replica_point_lookup(&b, RANGED_RUN_ROWS).await;
+            let counts = crate::common::lookup_index::counters(&reopened);
+            assert_eq!((counts.full, counts.builds_started), (1, 0));
+        }
+        ReplicaIndexCheck::Merge => {
+            let table_id = b
+                .catalog
+                .get_table(TABLE)
+                .await
+                .expect("A's table")
+                .table_id;
+            assert_eq!(
+                b.count_and_sum().await,
+                expected(1..=8 * INDEX_MERGE_FILE_ROWS)
+            );
+            assert_replica_reuses_saved_index(&b, &replica, 37).await;
+            let before = registered_runs(&b, &table_id).await;
+            assert_eq!(before.len(), 8);
+            signal_index_test_step(path, "replica-followed-inserts").await;
+            wait_for_index_test_step(path, "merge-registered").await;
+            assert_eq!(
+                b.count_and_sum().await,
+                expected(1..=9 * INDEX_MERGE_FILE_ROWS + 1)
+            );
+            let records = b
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("merged registry");
+            let merge_file_rows = u64::try_from(INDEX_MERGE_FILE_ROWS).expect("positive rows");
+            let merged: Vec<_> = records
+                .iter()
+                .filter(|run| run.row_count == 4 * merge_file_rows)
+                .collect();
+            assert_eq!(merged.len(), 1);
+            assert!(merged[0].size_bytes > 65_536);
+            let name = &merged[0].run_name;
+            let reads: Vec<_> = b
+                .requests
+                .log()
+                .into_iter()
+                .filter(|request| request.op == Op::Get && request.path.as_ref().ends_with(name))
+                .collect();
+            assert_eq!(reads.len(), 1, "one header read: {reads:?}");
+            assert!(
+                reads[0].mode.contains("range: Some(Bounded(0..65536))"),
+                "the merged run body was fetched: {reads:?}"
+            );
+            let expected_registry = registered_runs(&b, &table_id).await;
+            assert_eq!(
+                before
+                    .iter()
+                    .filter(|run| !expected_registry.contains(run))
+                    .count(),
+                4
+            );
+            for file in 0..9 {
+                let id = file * INDEX_MERGE_FILE_ROWS + 37;
+                assert_replica_point_lookup(&b, id).await;
+            }
+            assert_eq!(
+                crate::common::lookup_index::counters(&replica).builds_started,
+                0
+            );
+            let run_names = poll_until(
+                Duration::from_secs(3),
+                Duration::from_millis(25),
+                async || {
+                    let coverage = replica
+                        .verify_lookup_index_against_read_back()
+                        .await
+                        .expect("compare replica coverage to Vortex");
+                    assert_eq!((coverage.files, coverage.uncovered_files), (9, 0));
+                    assert!(coverage.agrees());
+                    let runs = &coverage.runs_per_shape[0];
+                    (runs.len() == 6 && runs.contains(name))
+                        .then(|| runs.clone())
+                        .ok_or_else(|| runs.clone())
+                },
+                |runs| {
+                    format!(
+                        "replica has {} runs and should hold six including {name}: {runs:?}",
+                        runs.len()
+                    )
+                },
+            )
+            .await;
+            eprintln!(
+                "Replica holds {} runs, including the writer's merged run {name}",
+                run_names.len()
+            );
+            assert_replica_index_writes(&b, &replica).await;
+            signal_index_test_step(path, "replica-ready-for-takeover").await;
+            wait_for_index_test_step(path, "merge-unlisted").await;
+            replica.set_replica_view_lag(Duration::ZERO);
+            let before = replica
+                .follow_committed_revision()
+                .await
+                .expect("follow without the registration");
+            signal_index_test_step(path, "replica-followed-unlisted").await;
+            wait_for_index_test_step(path, "merge-relisted").await;
+            let after = replica
+                .follow_committed_revision()
+                .await
+                .expect("follow restored registration");
+            assert!(after > before);
+            let reads_after_relisting = b
+                .requests
+                .log()
+                .into_iter()
+                .filter(|request| request.op == Op::Get && request.path.as_ref().ends_with(name))
+                .count();
+            assert_eq!(reads_after_relisting, reads.len());
+            eprintln!(
+                "Replica followed the restored registration at revision {after} without fetching the locally held merge again"
+            );
+            signal_index_test_step(path, "replica-followed-relisted").await;
+            poll_until(
+                Duration::from_secs(20),
+                Duration::from_millis(25),
+                async || b.writes_dataset().then_some(()).ok_or(()),
+                |()| "B did not acquire the writer lease".to_string(),
+            )
+            .await;
+            let before = b.requests.log().len();
+            let reopened = Arc::new(
+                index_test_builder(&b, &data_url)
+                    .open(TABLE)
+                    .await
+                    .expect("open as writer"),
+            );
+            {
+                let _hold = reopened.persist_lookup_index_for_snapshot().await;
+                assert_eq!(registered_runs(&b, &table_id).await, expected_registry);
+            }
+            reopened
+                .sweep_orphan_files_now()
+                .await
+                .expect("run the writer's orphan sweep");
+            let reopened_reads: Vec<_> = b
+                .requests
+                .log()
+                .into_iter()
+                .skip(before)
+                .filter(|request| {
+                    request.op == Op::Get
+                        && expected_registry
+                            .iter()
+                            .any(|run| request.path.as_ref().ends_with(run))
+                })
+                .collect();
+            assert!(
+                reopened_reads
+                    .iter()
+                    .any(|request| request.path.as_ref().ends_with(name)),
+                "the new writer loads the merged run from storage: {reopened_reads:?}"
+            );
+            b.ctx
+                .deregister_table(TABLE)
+                .expect("remove replica registration");
+            b.ctx
+                .register_table(TABLE, Arc::clone(&reopened) as Arc<dyn TableProvider>)
+                .expect("register writer");
+            assert_eq!(
+                b.count_and_sum().await,
+                expected(1..=9 * INDEX_MERGE_FILE_ROWS + 1)
+            );
+            for file in 0..9 {
+                let id = file * INDEX_MERGE_FILE_ROWS + 37;
+                assert_replica_point_lookup(&b, id).await;
+            }
+            assert_eq!(
+                crate::common::lookup_index::counters(&reopened).builds_started,
+                0
+            );
+            let coverage = reopened
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("compare writer coverage to Vortex");
+            assert_eq!((coverage.files, coverage.uncovered_files), (9, 0));
+            assert!(coverage.agrees());
+        }
+    }
+    signal_index_test_step(path, "replica-checked").await;
+    let status = poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        async || {
+            writer
+                .0
+                .try_wait()
+                .expect("check the writer process")
+                .ok_or(())
+        },
+        |()| "the writer process did not finish".to_string(),
+    )
+    .await;
+    assert!(status.success(), "the writer process exited with {status}");
+}
+
+async fn allow_lookup_run_header(
+    replica: &Instance,
+    matches_run: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> tokio::time::Instant {
+    // Progress partway through the strict query's wait gives the body its own idle window.
+    tokio::time::sleep(cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE / 2).await;
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let released = tokio::time::Instant::now();
+    replica.requests.gate_reads(move |path| {
+        matches_run(path) && reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
+    });
+    released
+}
+
+async fn assert_replica_point_lookup(replica: &Instance, id: i64) {
+    let sql = format!("SELECT \"OrderId\", v FROM {TABLE} WHERE \"OrderId\" = {id}");
+    assert_eq!(
+        replica_lookup_rows(replica, &sql).await,
+        [(Some(id), Some(id * 10))]
+    );
+}
+
+async fn assert_replica_rows(replica: &Instance, last: i64) {
+    let sql = format!("SELECT \"OrderId\", v FROM {TABLE} ORDER BY \"OrderId\"");
+    let expected: Vec<_> = (1..=last).map(|id| (Some(id), Some(id * 10))).collect();
+    assert_eq!(replica_lookup_rows(replica, &sql).await, expected);
+}
+
+async fn replica_lookup_rows(replica: &Instance, sql: &str) -> Vec<(Option<i64>, Option<i64>)> {
+    let batches = replica
+        .ctx
+        .sql(sql)
+        .await
+        .expect("plan the replica query")
+        .collect()
+        .await
+        .expect("run the replica query");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let column = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+            };
+            column(0).iter().zip(column(1).iter())
+        })
+        .collect()
+}
+
+async fn assert_replica_reuses_saved_index(
+    replica: &Instance,
+    table: &Arc<CayenneTableProvider>,
+    id: i64,
+) {
+    use crate::common::lookup_index::counters;
+
+    // Check readiness without a point lookup, which can trigger the very
+    // rebuild this test measures while a background load is still in flight.
+    let loaded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let coverage = table
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("check B's published index coverage");
+            if coverage.files > 0 && coverage.uncovered_files == 0 {
+                return coverage;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let before = counters(table);
+    assert_replica_point_lookup(replica, id).await;
+    let after = counters(table);
+    eprintln!(
+        "B returned ({id}, {}) with lookup counters {after:?}",
+        id * 10
+    );
+    assert_eq!(
+        after.builds_started, 0,
+        "B's builds_started for the writer's indexed files"
+    );
+    assert_eq!(after.full - before.full, 1, "B's fully indexed probes");
+    assert_eq!(
+        after.candidate_rows - before.candidate_rows,
+        1,
+        "B's indexed candidate rows"
+    );
+    assert!(
+        loaded
+            .expect("B loads coverage for the adopted files")
+            .agrees()
+    );
+}
+
+async fn assert_replica_index_writes(b: &Instance, replica: &Arc<CayenneTableProvider>) {
+    use crate::common::lookup_index::{counters, poll_until};
+
+    assert_replica_point_lookup(b, 37).await;
+    assert_replica_point_lookup(b, 83).await;
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        async || {
+            let counts = counters(replica);
+            if counts.builds_published + counts.builds_unpublished >= counts.builds_started {
+                Ok(())
+            } else {
+                Err(counts)
+            }
+        },
+        |last| format!("B's lookup builds did not settle: {last:?}"),
+    )
+    .await;
+    assert!(!b.writes_dataset());
+    let writes: Vec<_> = b
+        .writes()
+        .into_iter()
+        .filter(|request| request.contains("/_lookup_index/"))
+        .collect();
+    eprintln!("B's lookup-index writes: {writes:?}");
+    assert_eq!(writes, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_for_files_it_adopts() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_for_files_it_adopts",
+        ReplicaIndexCheck::Reuse,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_writes_nothing_under_lookup_index() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_writes_nothing_under_lookup_index",
+        ReplicaIndexCheck::NoWrites,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_after_compaction() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_after_compaction",
+        ReplicaIndexCheck::Compaction,
+    )
+    .await;
+}
+
+fn is_lookup_run(path: &Path) -> bool {
+    path.as_ref().contains("/_lookup_index/")
+        && FsPath::new(path.as_ref())
+            .extension()
+            .is_some_and(|extension| extension == "run")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_serves_the_previous_version_while_a_saved_run_loads() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_serves_the_previous_version_while_a_saved_run_loads",
+        ReplicaIndexCheck::Loading,
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_refreshes_the_scan_view_after_loading() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_refreshes_the_scan_view_after_loading",
+        ReplicaIndexCheck::FreshAfterLoad,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_strict_scan_does_not_chase_the_head() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_strict_scan_does_not_chase_the_head",
+        ReplicaIndexCheck::MovingHead,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_adopts_after_a_stalled_run_get() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_adopts_after_a_stalled_run_get",
+        ReplicaIndexCheck::Stalled,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_reconfirms_the_head_after_a_lookup_index_task_panics() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_reconfirms_the_head_after_a_lookup_index_task_panics",
+        ReplicaIndexCheck::PanickedLoad,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_keeps_a_build_published_during_follow() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_keeps_a_build_published_during_follow",
+        ReplicaIndexCheck::ConcurrentBuild,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_despite_persistent_run_get_failure() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_despite_persistent_run_get_failure",
+        ReplicaIndexCheck::StuckFetch,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_despite_persistent_run_get_failure_in_strict_mode() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_despite_persistent_run_get_failure_in_strict_mode",
+        ReplicaIndexCheck::StrictFetch,
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_when_run_memory_is_refused() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_when_run_memory_is_refused",
+        ReplicaIndexCheck::RefusedRun,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_when_publish_scratch_is_refused() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_follows_when_publish_scratch_is_refused",
+        ReplicaIndexCheck::ScratchRefused,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_scans_a_file_when_its_registered_run_disappears() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_scans_a_file_when_its_registered_run_disappears",
+        ReplicaIndexCheck::Missing,
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_scans_a_file_when_its_registered_run_has_a_bad_checksum() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_scans_a_file_when_its_registered_run_has_a_bad_checksum",
+        ReplicaIndexCheck::Corrupt,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_a_large_saved_run_in_bounded_ranges() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_a_large_saved_run_in_bounded_ranges",
+        ReplicaIndexCheck::Ranged,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_skips_a_merged_run_whose_files_it_already_indexes() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_skips_a_merged_run_whose_files_it_already_indexes",
+        ReplicaIndexCheck::Merge,
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_reopen_rejects_a_merged_run_overlapping_its_inputs() {
+    use key_index::tiered::RunBuilder;
+    let (a, objects, table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("write the first file");
+    let (_, stored) = wait_for_runs(&a, &objects, &table_id, "persist first run", |r, _| {
+        r.len() == 1
+    })
+    .await;
+    let run_file_name = |path: &str| path.rsplit('/').next().expect("object name").to_string();
+    let first_run = stored[0].clone();
+    a.insert(101, 200).await.expect("write the second file");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "persist second run", |r, _| {
+            r.len() == 2
+        })
+        .await;
+    let second_run = stored
+        .iter()
+        .find(|path| **path != first_run)
+        .expect("second run");
+
+    let files = async |path: &str| {
+        let bytes = objects
+            .get(&Path::from(path))
+            .await
+            .expect("get input run")
+            .bytes()
+            .await
+            .expect("run bytes");
+        let run = key_index::tiered::IndexRun::from_bytes(&bytes).expect("decode input run");
+        assert_eq!(run.files().len(), 1);
+        run.files()[0].to_string()
+    };
+    let first_file = files(&first_run).await;
+    let second_file = files(second_run).await;
+    let directory = first_run.rsplit_once('/').expect("run directory").0;
+    let key = registered[0].split_once('/').expect("index key").0;
+    let encoder =
+        key_index::KeyEncoder::new(vec![key_index::KeyField::new(DataType::Int64, false)])
+            .expect("encode v");
+
+    // The registry is sorted by name. Choose test run names ordered first
+    // input, merge, second input so the merge overlaps when it publishes.
+    let make_run = |files: &[(&str, i64)], range: std::ops::Range<u8>| {
+        (0..256)
+            .find_map(|nonce| {
+                let mut builder = RunBuilder::new(encoder.clone());
+                for &(file, first) in files {
+                    let keys: arrow::array::ArrayRef = Arc::new(Int64Array::from_iter_values(
+                        (first..first + 100).map(|id| id * 10),
+                    ));
+                    builder
+                        .add_batch(file, 0, &[keys])
+                        .expect("index the real file");
+                }
+                builder
+                    .add_file(&format!("retired-{nonce}.vortex"))
+                    .expect("vary the name with a retired file");
+                let run = builder.finish().expect("encode the registered run");
+                range
+                    .contains(&run.file_name().as_bytes()[0])
+                    .then_some(run)
+            })
+            .expect("ordered run fixture")
+    };
+    let first = make_run(&[(&first_file, 1)], b'0'..b'4');
+    let merged = make_run(&[(&first_file, 1), (&second_file, 101)], b'4'..b'8');
+    let second = make_run(&[(&second_file, 101)], b'8'..b'g');
+    assert_ne!(first.file_name(), run_file_name(&first_run));
+    let expected_runs = vec![first.file_name(), second.file_name()];
+    {
+        let _hold = table.persist_lookup_index_for_snapshot().await;
+        for record in &registered {
+            let (key, name) = record.split_once('/').expect("registered run key");
+            a.catalog
+                .remove_index_run(&table_id, key, name)
+                .await
+                .expect("replace the fixture registry");
+        }
+        for run in [first, merged, second] {
+            let name = run.file_name();
+            let bytes = run.to_bytes();
+            let size = bytes.len() as u64;
+            objects
+                .put(&Path::from(format!("{directory}/{name}")), bytes.into())
+                .await
+                .expect("write the run fixture");
+            a.catalog
+                .register_index_run(&cayenne::metadata::IndexRunRecord {
+                    table_id: table_id.clone(),
+                    index_key: key.to_string(),
+                    run_name: name,
+                    row_count: run.len() as u64,
+                    size_bytes: size,
+                })
+                .await
+                .expect("register the run fixture");
+        }
+    }
+    let reopened = a
+        .builder(&a.data_url)
+        .with_secondary_indexes(vec![vec!["v".to_string()]])
+        .open(TABLE)
+        .await
+        .expect("reopen the writer");
+    assert!(a.writes_dataset());
+    let coverage = reopened
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("compare to Vortex");
+    assert_eq!((coverage.files, coverage.uncovered_files), (2, 0));
+    assert!(coverage.agrees(), "{coverage:?}");
+    eprintln!(
+        "Writer reopen held runs {:?}; original input runs {expected_runs:?}",
+        coverage.runs_per_shape
+    );
+    assert_eq!(coverage.runs_per_shape, [expected_runs]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_reopen_keeps_a_run_after_a_transient_get_failure() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("write a file");
+    let (before, stored) = wait_for_runs(&a, &objects, &table_id, "persist one run", |r, f| {
+        r.len() == 1 && f.len() == 1
+    })
+    .await;
+    let path = Path::from(stored[0].as_str());
+    a.requests.arm(Op::Get, move |p| *p == path, Fault::Fail);
+    let builder = || {
+        a.builder(&a.data_url)
+            .with_secondary_indexes(vec![vec!["v".to_string()]])
+    };
+    let failed = builder()
+        .open(TABLE)
+        .await
+        .expect("open the writer with the transient GET failure");
+    let coverage = failed
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("compare after the failed GET");
+    assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
+    let after = registered_runs(&a, &table_id).await;
+    eprintln!("Registered runs after transient GET failure: {after:?}; before: {before:?}");
+    assert_eq!(after, before);
+    assert_eq!(stored_run_files(&objects).await, stored);
+    let retried = builder()
+        .open(TABLE)
+        .await
+        .expect("retry by opening the writer again");
+    let coverage = retried
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("compare the retried loader to Vortex");
+    assert_eq!((coverage.files, coverage.uncovered_files), (1, 0));
+    assert!(coverage.agrees());
+    let retried = Arc::new(retried);
+    a.ctx
+        .deregister_table(TABLE)
+        .expect("remove the first writer");
+    a.ctx
+        .register_table(TABLE, Arc::clone(&retried) as Arc<dyn TableProvider>)
+        .expect("register the reopened writer");
+    let sql = format!("SELECT id, v FROM {TABLE} WHERE v = 370");
+    assert_eq!(replica_lookup_rows(&a, &sql).await, [(Some(37), Some(370))]);
+    let counters = crate::common::lookup_index::counters(&retried);
+    assert_eq!((counters.full, counters.builds_started), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_open_keeps_other_runs_after_a_transient_get_failure() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    for (first, last) in [(1, 100), (101, 200)] {
+        a.insert(first, last).await.expect("write one indexed file");
+        let count = usize::try_from(last / 100).expect("positive file count");
+        wait_for_runs(
+            &a,
+            &objects,
+            &table_id,
+            "persist a run for each file",
+            |r, f| r.len() == count && f.len() == count,
+        )
+        .await;
+    }
+    let data_url = a.catalog.get_table(TABLE).await.expect("shared table").path;
+    let b = Instance::start(&objects, "b", LEASE).await;
+    assert!(!b.writes_dataset());
+    let run = Path::from(stored_run_files(&objects).await[0].as_str());
+    b.requests.arm(Op::Get, move |p| *p == run, Fault::Fail);
+    let opened = Arc::new(
+        b.builder(&data_url)
+            .with_secondary_indexes(vec![vec!["v".to_string()]])
+            .open(TABLE)
+            .await
+            .expect("open the replica with one failed GET"),
+    );
+    let coverage = opened
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("compare the loaded run to Vortex");
+    eprintln!(
+        "Replica open after one transient GET failure: {} files covered and {} uncovered",
+        coverage.files, coverage.uncovered_files
+    );
+    assert_eq!((coverage.files, coverage.uncovered_files), (1, 1));
+    assert!(coverage.agrees());
+    b.ctx
+        .register_table(TABLE, opened)
+        .expect("register replica");
+    assert_eq!(b.count_and_sum().await, expected(1..=200));
+}
+
 /// A run file no run is registered for, as a sync that stopped before
 /// registering it leaves, over a data file that is gone: no run over that
 /// file is ever built again, so loading the persisted index retires the
@@ -2421,6 +4197,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 digest: None,
                 recorded_statistics: None,
                 partition_values: None,
+                sketch_pending: false,
             }],
         )
         .await

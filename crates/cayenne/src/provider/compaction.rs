@@ -610,11 +610,26 @@ pub(crate) struct CompactionPickerConfig {
     /// hard-links the rest; otherwise the runner falls back to a full-snapshot
     /// rewrite.
     pub max_files_per_pick: usize,
+    /// Most files one pass merges, whatever else would add files to it: the
+    /// picker's window, a partitioned table's keys and an append-only table's
+    /// extension each stop here. Unlike `max_files_per_pick` it never decides
+    /// whether a tier qualifies, only how many of its files a pass takes, so
+    /// lowering it never makes a pass run sooner. Unbounded unless a pass sets
+    /// it (a table written in sorted runs, to keep its pass one merge); a
+    /// value under two counts as two, so a pick still merges.
+    pub max_merge_files: usize,
     /// Tier thresholds derived from `target_vortex_file_size_mb`.
     pub tiers: CompactionTiers,
 }
 
 impl CompactionPickerConfig {
+    /// How many files a pick takes at most: `max_files_per_pick`, cut to
+    /// `max_merge_files` (at least two).
+    #[must_use]
+    pub(crate) fn pick_files(&self) -> usize {
+        self.max_files_per_pick.min(self.max_merge_files.max(2))
+    }
+
     /// Convenience constructor matching the config fields surfaced on
     /// `VortexConfig`.
     #[must_use]
@@ -626,6 +641,7 @@ impl CompactionPickerConfig {
         Self {
             trigger_files: trigger_files.max(2),
             max_files_per_pick: max_files_per_pick.max(2),
+            max_merge_files: usize::MAX,
             tiers: CompactionTiers::from_target_file_size_bytes(target_file_size_bytes),
         }
     }
@@ -719,14 +735,14 @@ fn pick_from_bucket<P: Clone>(
     }
 
     let picked: &[FileEntry<P>] = match tier {
-        Tier::Small => small_merge_window(bucket, cfg.max_files_per_pick, &cfg.tiers)?,
+        Tier::Small => small_merge_window(bucket, cfg.pick_files(), &cfg.tiers)?,
         Tier::Mid => {
             // We only need the K smallest entries — `select_nth_unstable_by_key`
             // runs in O(N) expected time vs O(N log N) for a full sort, and the
             // candidate downstream consumers (path collection + byte sum) don't
             // depend on ordering within the picked set. See `compaction_picker`
             // bench.
-            let max_pick = cfg.max_files_per_pick.min(bucket.len());
+            let max_pick = cfg.pick_files().min(bucket.len());
             if max_pick < bucket.len() {
                 let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
             }
@@ -754,7 +770,9 @@ fn pick_from_bucket<P: Clone>(
 /// first, each its smallest files first, taking at most `max_files` files and
 /// at most `max_bytes` (the pass an unpartitioned table with these files would
 /// run); a key's Small files so cut are cut again to what one merge takes
-/// ([`small_merge_len`]). As in [`pick_candidates`], the pass's first
+/// ([`small_merge_len`]). When that leaves fewer than two, the key's window
+/// starts past its smallest file instead, as [`small_merge_window`]'s does, so
+/// a cut that breaks the size rule does not skip a key that holds a merge. As in [`pick_candidates`], the pass's first
 /// `max_files_per_pick` files are taken whatever their bytes, so a key whose
 /// files are larger than the unpartitioned pass's (which merged files that no
 /// key holds two of) still merges; a pass never merges more than the
@@ -785,35 +803,46 @@ pub(crate) fn pick_keyed_candidates<P>(
         })
         .collect();
     groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
-    let max_files = max_files.max(2);
+    let max_files = max_files.max(2).min(cfg.max_merge_files.max(2));
     // `max_files_per_pick` is at least two, so the first key always merges.
-    let unbounded_files = cfg.max_files_per_pick.min(max_files);
+    let unbounded_files = cfg.pick_files().min(max_files);
     let mut paths = Vec::new();
     let mut total_bytes = 0_u64;
-    for (_, files) in groups {
+    for (_, mut files) in groups {
         if max_files.saturating_sub(paths.len()) < 2 {
             break;
         }
-        let mut picked = Vec::new();
-        let mut picked_bytes = 0_u64;
-        for entry in files {
-            let count = paths.len() + picked.len();
-            let bytes = total_bytes
-                .saturating_add(picked_bytes)
-                .saturating_add(entry.size_bytes);
-            if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
-                break;
+        // How many of `window`'s files, smallest first, fit the pass's file
+        // and byte budget after the files already taken.
+        let fits = |window: &[FileEntry<P>]| {
+            let mut picked_bytes = 0_u64;
+            let mut len = 0;
+            for entry in window {
+                let count = paths.len() + len;
+                let bytes = total_bytes
+                    .saturating_add(picked_bytes)
+                    .saturating_add(entry.size_bytes);
+                if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
+                    break;
+                }
+                picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
+                len += 1;
             }
-            picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
-            picked.push(entry);
-        }
-        if tier == Tier::Small {
-            picked.truncate(small_merge_len(&picked, &cfg.tiers));
-        }
+            len
+        };
+        let window = if tier == Tier::Small {
+            (0..files.len().saturating_sub(1)).find_map(|start| {
+                let len = small_merge_len(&files[start..start + fits(&files[start..])], &cfg.tiers);
+                (len >= 2).then_some(start..start + len)
+            })
+        } else {
+            Some(0..fits(&files))
+        };
         // One file of a key merges with nothing: its rows come back unchanged.
-        if picked.len() < 2 {
+        let Some(window) = window.filter(|window| window.len() >= 2) else {
             continue;
-        }
+        };
+        let picked: Vec<FileEntry<P>> = files.drain(window).collect();
         for entry in picked {
             total_bytes = total_bytes.saturating_add(entry.size_bytes);
             paths.push(entry.path);
@@ -846,12 +875,13 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
             .filter(|entry| Tier::classify(entry.size_bytes, &cfg.tiers) == Some(Tier::Small))
             .cloned()
             .collect();
-        // Qualifies at a full pick, or at the trigger when that is larger, and keeps at
-        // most a pick of paths, as `pick_from_bucket` does.
-        if small.len() < cfg.max_files_per_pick.max(cfg.trigger_files) {
+        // Qualifies at a full pick (the most files a pass takes, `pick_files`, so a pass
+        // limited to one merge qualifies at that many), or at the trigger when that is
+        // larger, and keeps at most a pick of paths, as `pick_from_bucket` does.
+        if small.len() < cfg.pick_files().max(cfg.trigger_files) {
             return None;
         }
-        let picked = small_merge_window(&mut small, cfg.max_files_per_pick, &cfg.tiers)?;
+        let picked = small_merge_window(&mut small, cfg.pick_files(), &cfg.tiers)?;
         Some(CompactionCandidate {
             tier: Tier::Small,
             paths: picked.iter().map(|entry| entry.path.clone()).collect(),
@@ -952,6 +982,14 @@ pub(crate) trait CompactionRunner: Send + Sync {
     /// queries over its manifest. Default no-op so scheduler stubs need not
     /// implement it.
     async fn sample_footprint_metrics(&self) {}
+
+    /// Called once per background wake, after
+    /// [`Self::sample_footprint_metrics`], so a table's statistics converge
+    /// without a write or a reopen: the table publishes the distinct-value
+    /// sketches it has carried past their age, and sketches the data files
+    /// still recorded as in no published sketch. Default no-op so scheduler
+    /// stubs need not implement it; a runner that wraps a table forwards it.
+    async fn backfill_statistics(&self) {}
 
     /// The (possibly dynamically-tuned) background interval to use for the NEXT
     /// wake. `None` keeps the spawn-time interval. Lets the auto-tuner widen or
@@ -1080,6 +1118,7 @@ impl BackgroundCompactor {
                 // just-applied cadence change takes effect on the next sleep.
                 runner.on_background_tick();
                 runner.sample_footprint_metrics().await;
+                runner.backfill_statistics().await;
                 if let Some(next) = runner.background_interval_hint() {
                     current = next;
                 }
@@ -1610,6 +1649,24 @@ mod tests {
                 10 * MIB,
             ),
         );
+        // A pass limited to six files stops at six, as `max_files` does.
+        let six = CompactionPickerConfig {
+            max_merge_files: 6,
+            ..cfg
+        };
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                32,
+                u64::MAX,
+                &six
+            ))
+            .1,
+            ["five4", "five3", "five2", "five1", "five0"]
+                .map(String::from)
+                .to_vec(),
+        );
         // Thousands of keys with one tiny file each (which the unpartitioned pass
         // would merge, 16 MiB of them) and one key with 256 files just under the
         // small bound: the pass merges a full pick of that key's files, not all
@@ -1863,6 +1920,81 @@ mod tests {
             .expect("the trigger's count qualifies");
         assert_eq!(candidate.paths.len(), 4, "at most a pick of paths");
         assert_eq!(candidate.total_bytes, 4 * 1024);
+    }
+
+    /// A pass limited to fewer files than a pick (`max_merge_files`) takes a
+    /// window of that many files that the size-ratio rule allows, not the
+    /// first files of a pick: past the tiny bound, no file holds more than
+    /// twice the bytes of the smaller files merged with it. Qualifying is not
+    /// changed by the limit.
+    #[test]
+    fn a_pass_limited_to_fewer_files_keeps_the_size_ratio_rule() {
+        const MIB: u64 = 1024 * 1024;
+        // Target 256 MiB: tiny below 4 MiB, small below 64 MiB.
+        let cfg = CompactionPickerConfig::new(3, 3, 256 * MIB);
+        let files: Vec<FileEntry<String>> = [5 * MIB, 15 * MIB, 20 * MIB]
+            .into_iter()
+            .enumerate()
+            .map(|(index, size)| FileEntry {
+                path: format!("file{index}"),
+                size_bytes: size,
+            })
+            .collect();
+        // Unlimited: 20 MiB is at most twice the 20 MiB before it, so all three.
+        let all = pick_append_only_candidates(&files, &cfg).expect("three files qualify");
+        assert_eq!(all.paths, ["file0", "file1", "file2"].map(String::from));
+        // Two files: 15 MiB holds more than twice 5 MiB, so the first two
+        // break the rule; 20 MiB is at most twice 15 MiB.
+        let two = CompactionPickerConfig {
+            max_merge_files: 2,
+            ..cfg
+        };
+        let limited = pick_append_only_candidates(&files, &two).expect("still qualifies");
+        assert_eq!(limited.tier, Tier::Small);
+        assert_eq!(limited.paths, ["file1", "file2"].map(String::from));
+        assert_eq!(limited.total_bytes, 35 * MIB);
+    }
+
+    /// A key whose smallest files, cut to the pass's file budget, break the
+    /// size-ratio rule merges a later window of its files that keeps it, as
+    /// the unpartitioned picker does, rather than being skipped.
+    #[test]
+    fn a_keyed_pass_cut_to_fewer_files_slides_to_a_window_the_size_rule_allows() {
+        const MIB: u64 = 1024 * 1024;
+        // Target 256 MiB: tiny below 4 MiB, small below 64 MiB.
+        let cfg = CompactionPickerConfig::new(3, 3, 256 * MIB);
+        let key = || {
+            vec![
+                [5 * MIB, 15 * MIB, 20 * MIB]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, size)| FileEntry {
+                        path: format!("file{index}"),
+                        size_bytes: size,
+                    })
+                    .collect::<Vec<_>>(),
+            ]
+        };
+        let all = pick_keyed_candidates(key(), Tier::Small, 3, u64::MAX, &cfg)
+            .expect("the key's three files merge");
+        assert_eq!(all.paths, ["file0", "file1", "file2"].map(String::from));
+        // Two files: 15 MiB holds more than twice 5 MiB; 20 MiB at most twice 15.
+        for (max_files, limited_cfg) in [
+            (2, cfg.clone()),
+            (
+                3,
+                CompactionPickerConfig {
+                    max_merge_files: 2,
+                    ..cfg
+                },
+            ),
+        ] {
+            let limited =
+                pick_keyed_candidates(key(), Tier::Small, max_files, u64::MAX, &limited_cfg)
+                    .expect("a later window of the key merges");
+            assert_eq!(limited.paths, ["file1", "file2"].map(String::from));
+            assert_eq!(limited.total_bytes, 35 * MIB);
+        }
     }
 
     #[test]

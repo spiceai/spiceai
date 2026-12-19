@@ -6027,8 +6027,7 @@ mod tests {
         metadata
             .datasets
             .get(DATASET_NAME)
-            .map(|dataset| dataset.snapshots.clone())
-            .unwrap_or_default()
+            .map_or_default(|dataset| dataset.snapshots.clone())
     }
 
     /// A manager that publishes `<dir>/accelerated.db` to a `file://` location in `dir`,
@@ -10410,8 +10409,7 @@ mod tests {
         metadata
             .datasets
             .get(DATASET_NAME)
-            .map(|dataset| dataset.properties.clone())
-            .unwrap_or_default()
+            .map_or_default(|dataset| dataset.properties.clone())
     }
 
     /// A publish drops the snapshots older than 28 days but keeps their files for a day,

@@ -335,7 +335,7 @@ pub(crate) fn resolve_stored_partition_key(
     Err(super::Error::PartitionKeyChanged {
         table: table_name.to_string(),
         stored: entries(stored.unwrap_or_default()),
-        configured: entries(&key.as_ref().map(PartitionKey::spec).unwrap_or_default()),
+        configured: entries(&key.as_ref().map_or_default(PartitionKey::spec)),
     })
 }
 

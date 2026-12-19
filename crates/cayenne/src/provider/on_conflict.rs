@@ -781,8 +781,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
             let removed_files = prepared_file_delete
                 .as_ref()
-                .map(|prepared| prepared.removed_data_files().clone())
-                .unwrap_or_default();
+                .map_or_default(|prepared| prepared.removed_data_files().clone());
             // Held from before the commit through the publish when the delete takes
             // data files out of the snapshot (see `lock_delete_publish`).
             let removal_fences = if removed_files.is_empty() {

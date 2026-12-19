@@ -100,6 +100,13 @@ pub enum InvalidRefreshOverrides {
         "Append mode requires either `time_column` or `primary_key` to be specified in the dataset configuration. For details, visit: https://spiceai.org/docs/components/data-accelerators/data-refresh#append"
     ))]
     AppendRequiresTimeColumnOrPrimaryKey,
+
+    /// A refresh other than `append` of a dataset whose source reads no rows (`sink`,
+    /// `otlp`): it would replace every row written to the dataset with none.
+    #[snafu(display(
+        "A '{mode}' refresh of dataset '{dataset}' would replace every row written to it with its source's, and its source holds none. Refresh it with `refresh_mode: append`. See: https://spiceai.org/docs/components/data-accelerators/data-refresh"
+    ))]
+    ReplacesWrittenRows { dataset: String, mode: &'static str },
 }
 
 /// The name a refresh mode is written with in a spicepod or a refresh request.
@@ -254,6 +261,30 @@ impl RefreshOverrides {
             && !has_primary_key
         {
             return AppendRequiresTimeColumnOrPrimaryKeySnafu.fail();
+        }
+        Ok(())
+    }
+
+    /// Checks that the refresh keeps the rows of a dataset whose source reads none
+    /// (`sink`, `otlp`): its mode, or the dataset's own when the overrides set none, is
+    /// `append`, which adds the source's rows (none) to those written. Any other mode
+    /// replaces the written rows with the source's, deleting them all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidRefreshOverrides::ReplacesWrittenRows`] for any other mode.
+    pub fn validate_keeps_written_rows(
+        &self,
+        dataset_name: &TableReference,
+        refresh: &Refresh,
+    ) -> Result<(), InvalidRefreshOverrides> {
+        let mode = self.mode.unwrap_or(refresh.mode);
+        if mode != RefreshMode::Append {
+            return ReplacesWrittenRowsSnafu {
+                dataset: dataset_name.to_string(),
+                mode: refresh_mode_name(mode),
+            }
+            .fail();
         }
         Ok(())
     }
@@ -2427,6 +2458,45 @@ mod tests {
             .validate_append_keys(&full, false)
             .expect("only an append override is checked");
         }
+    }
+
+    /// A dataset whose rows all arrive by write keeps them only through an append, which
+    /// adds its source's rows (none); any other mode replaces them with none.
+    #[test]
+    fn a_refresh_of_written_rows_must_append() {
+        let dataset = TableReference::bare("otel_traces");
+        let overrides = |mode| RefreshOverrides {
+            sql: None,
+            mode,
+            max_jitter: None,
+        };
+        let append = Refresh::new(RefreshMode::Append);
+        for mode in [None, Some(RefreshMode::Append)] {
+            overrides(mode)
+                .validate_keeps_written_rows(&dataset, &append)
+                .expect("an append keeps the written rows");
+        }
+        let err = overrides(Some(RefreshMode::Full))
+            .validate_keeps_written_rows(&dataset, &append)
+            .expect_err("a full refresh would replace them");
+        assert_eq!(
+            err.to_string(),
+            "A 'full' refresh of dataset 'otel_traces' would replace every row written to it with its source's, and its source holds none. Refresh it with `refresh_mode: append`. See: https://spiceai.org/docs/components/data-accelerators/data-refresh"
+        );
+        // With no mode of its own, the refresh runs in the dataset's.
+        let err = overrides(None)
+            .validate_keeps_written_rows(&dataset, &Refresh::new(RefreshMode::Full))
+            .expect_err("the dataset refreshes in full");
+        assert!(
+            matches!(
+                err,
+                InvalidRefreshOverrides::ReplacesWrittenRows { mode: "full", .. }
+            ),
+            "{err}"
+        );
+        overrides(Some(RefreshMode::Append))
+            .validate_keeps_written_rows(&dataset, &Refresh::new(RefreshMode::Full))
+            .expect("an append override keeps them");
     }
 
     #[test]
