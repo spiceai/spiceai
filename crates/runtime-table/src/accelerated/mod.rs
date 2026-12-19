@@ -423,6 +423,10 @@ pub struct AcceleratedTable {
     io_runtime: Handle,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations
     accelerator_write_mutex: Arc<Mutex<()>>,
+    /// Set when post-write external index synchronization fails after a base
+    /// table commit, forcing the next direct write to replay indexes from the
+    /// committed accelerator state.
+    needs_index_repair: Arc<AtomicBool>,
     /// Tracks in-flight revalidation requests to avoid duplicate upstream requests during SWR window
     in_flight_revalidations: caching::InFlightRevalidations,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1959,6 +1963,7 @@ impl Builder {
             cache_stale_if_error: self.caching_stale_if_error,
             io_runtime: self.io_runtime,
             accelerator_write_mutex: self.accelerator_write_mutex,
+            needs_index_repair: Arc::new(AtomicBool::new(false)),
             in_flight_revalidations,
             last_updated_at,
             batch_write_tx,
@@ -2945,6 +2950,19 @@ impl AcceleratedTable {
     ///
     /// `superseded` holds the rows the write does not keep, recorded with the
     /// timestamp.
+    fn direct_write_indexes(&self) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
+        // WriteBack requires explicit transactions whose staging is published at
+        // COMMIT; leave WriteBack on its existing transaction path.
+        if !self.write_mode.reaches_accelerator() || matches!(self.write_mode, WriteMode::WriteBack)
+        {
+            return Vec::new();
+        }
+        refresh_task::collect_all_indexes(&self.accelerator, &self.federated)
+            .into_iter()
+            .filter(|idx| idx.requires_external_sync())
+            .collect()
+    }
+
     fn guard_accelerator_write(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -2964,6 +2982,37 @@ impl AcceleratedTable {
             Arc::clone(&self.accelerator_write_mutex),
             last_updated_at,
             superseded,
+            self.dataset_name.clone(),
+        ))
+    }
+
+    fn guard_indexed_accelerator_write(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        state: &dyn Session,
+        indexes: Vec<Arc<dyn spice_table::Index + Send + Sync>>,
+        op: write::index_sync::DirectWriteIndexOp,
+        superseded: Option<Arc<util::session_state::SupersededRows>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        if !self.write_mode.reaches_accelerator() || indexes.is_empty() {
+            return self.guard_accelerator_write(plan, superseded);
+        }
+
+        let last_updated_at = match self.write_mode {
+            WriteMode::WriteBack => None,
+            _ => Some(Arc::clone(&self.last_updated_at)),
+        };
+
+        Arc::new(write::index_sync::DirectWriteIndexSyncExec::new(
+            plan,
+            Arc::clone(&self.accelerator),
+            Arc::clone(&self.accelerator_write_mutex),
+            last_updated_at,
+            superseded,
+            Arc::clone(&self.needs_index_repair),
+            indexes,
+            op,
+            write::index_sync::capture_session_state(state),
             self.dataset_name.clone(),
         ))
     }
@@ -3129,6 +3178,21 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
+        let captured = if indexes.is_empty() {
+            None
+        } else {
+            Some(Arc::new(write::index_sync::CapturedInsertBatches::new()))
+        };
+        let input: Arc<dyn ExecutionPlan> = match captured.as_ref() {
+            Some(captured) => Arc::new(write::index_sync::CaptureInputBatchesExec::new(
+                input,
+                Arc::clone(captured),
+                &indexes,
+            )),
+            None => input,
+        };
+
         let mut superseded = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
@@ -3186,7 +3250,20 @@ impl TableLayer for AcceleratedTable {
             )?,
         };
 
-        Ok(self.guard_accelerator_write(plan, superseded))
+        match captured {
+            Some(captured) if !indexes.is_empty() => Ok(self.guard_indexed_accelerator_write(
+                plan,
+                state,
+                indexes,
+                write::index_sync::DirectWriteIndexOp::Insert {
+                    op: overwrite,
+                    captured,
+                    superseded: superseded.as_ref().map(Arc::clone),
+                },
+                superseded,
+            )),
+            _ => Ok(self.guard_accelerator_write(plan, superseded)),
+        }
     }
 
     async fn delete_from(
@@ -3213,6 +3290,13 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
+        let sync_filters = if indexes.is_empty() {
+            Vec::new()
+        } else {
+            filters.clone()
+        };
+
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => self.accelerator.delete_from(state, filters).await?,
             WriteMode::WriteThrough => {
@@ -3234,7 +3318,15 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Delete {
+                filters: sync_filters,
+            },
+            None,
+        ))
     }
 
     async fn update(
@@ -3253,6 +3345,13 @@ impl TableLayer for AcceleratedTable {
         self.refuse_accelerator_only_write_on_scheduler("UPDATE")?;
 
         self.stamp_unguarded_write();
+
+        let indexes = self.direct_write_indexes();
+        let (sync_assignments, sync_filters) = if indexes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (assignments.clone(), filters.clone())
+        };
 
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
@@ -3288,7 +3387,16 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Update {
+                assignments: sync_assignments,
+                filters: sync_filters,
+            },
+            None,
+        ))
     }
 
     async fn truncate(
@@ -3318,6 +3426,7 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => self.accelerator.truncate(state).await?,
             WriteMode::WriteThrough => {
@@ -3329,7 +3438,13 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Truncate,
+            None,
+        ))
     }
 
     async fn scan_with_args<'a>(

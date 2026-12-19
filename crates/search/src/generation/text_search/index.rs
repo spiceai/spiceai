@@ -322,11 +322,29 @@ impl Index for FullTextDatabaseIndex {
     }
 
     fn required_columns(&self) -> Vec<String> {
-        // Return both the primary key and search fields, deduplicated.
+        // Return primary key, search fields, and any stored metadata columns
+        // present in both the Tantivy schema and the base table, deduplicated.
+        let base_schema = self.base_table.schema();
         let mut required_columns = HashSet::new();
         required_columns.extend(self.primary_key.iter().cloned());
         required_columns.extend(self.search_fields.iter().cloned());
+        let searcher = self.reader.searcher();
+        let tantivy_schema = searcher.schema();
+        for (_, entry) in tantivy_schema.fields() {
+            let name = entry.name();
+            if base_schema.index_of(name).is_ok() {
+                required_columns.insert(name.to_string());
+            }
+        }
         required_columns.into_iter().collect()
+    }
+
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        Some(self.primary_key.clone())
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        true
     }
 
     async fn compute_index(
