@@ -2235,7 +2235,8 @@ const INDEX_WRITER_DIRECTORY: &str = "CAYENNE_TEST_REPLICA_INDEX_WRITER_DIRECTOR
 const INDEX_TEST_LEASE: Duration = Duration::from_secs(120);
 // Four merged Int64 runs exceed the 64 KiB header probe.
 const INDEX_MERGE_FILE_ROWS: i64 = 2_000;
-// One row above the former background-finish threshold.
+// One row above DEFER_FINISH_ROWS, where appends that cannot register runs
+// in their commit defer sorting.
 const LARGE_APPEND_ROWS: i64 = (1 << 20) + 1;
 // A unique Int64 key uses 12 bytes per row, so this run exceeds 32 MiB.
 const RANGED_RUN_ROWS: i64 = 3_000_000;
@@ -2326,6 +2327,55 @@ async fn create_indexed_writer_with_key(a: &Instance, keyed: bool) -> Arc<Cayenn
         .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
         .expect("register A's table");
     writer
+}
+
+fn assert_lookup_runs_share_data_record(
+    records: &[object_store_occ::headlog::RecordWithCommit],
+    table_id: &str,
+    expected_rows: i64,
+) {
+    use cayenne_metastore_actions::{Kind, Record};
+    use object_store_occ::headlog::Group;
+    use prost::Message;
+
+    let mut data_and_index_rows = Vec::new();
+    let mut standalone_runs = 0;
+    let payloads = records.iter().flat_map(|entry| {
+        Group::decode(entry.record.payload.clone())
+            .expect("decode the durable group")
+            .payloads
+    });
+    for payload in payloads {
+        let record = Record::decode(payload).expect("decode the dataset record");
+        let mut adds_data = false;
+        let mut index_rows = 0;
+        for action in record.actions {
+            match action.kind {
+                Some(Kind::AddFiles(files))
+                    if files.table_id == table_id && !files.files.is_empty() =>
+                {
+                    adds_data = true;
+                }
+                Some(Kind::AddFilesFrom(files)) if files.table_id == table_id => {
+                    adds_data = true;
+                }
+                Some(Kind::AddIndexRun(run)) if run.table_id == table_id => {
+                    index_rows += i64::try_from(run.rows).expect("test row count fits i64");
+                }
+                _ => {}
+            }
+        }
+        if adds_data {
+            data_and_index_rows.push(index_rows);
+        } else if index_rows != 0 {
+            standalone_runs += 1;
+        }
+    }
+    assert_eq!(
+        (data_and_index_rows, standalone_runs),
+        (vec![expected_rows], 0),
+        "one durable record adds the data files and all their lookup rows"
+    );
 }
 
 async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
@@ -2454,7 +2504,15 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             | ReplicaIndexCheck::UploadFailure
     ) {
         // The snapshot hold owns the same lock as background persistence.
-        let _hold = writer.persist_lookup_index_for_snapshot().await;
+        let hold = writer.persist_lookup_index_for_snapshot().await;
+        assert!(
+            hold.is_held(),
+            "the snapshot hold acquired the persistence lock"
+        );
+        let log = a.native.dataset_log(TABLE).expect("dataset log");
+        let (mut log, _) = object_store_occ::headlog::Reader::open(Arc::clone(&objects), log)
+            .await
+            .expect("read the head before the write");
         let last = if matches!(check, ReplicaIndexCheck::LargeAppend) {
             LARGE_APPEND_ROWS
         } else {
@@ -2482,6 +2540,14 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             assert_replica_rows(&a, 50).await;
         } else {
             result.expect("commit the write while background sync is held");
+            let object_store_occ::headlog::Poll::Records(records) = log
+                .poll()
+                .await
+                .expect("read the durable records after the write")
+            else {
+                panic!("the write did not advance the dataset log");
+            };
+            assert_lookup_runs_share_data_record(&records, &table_id, last - first + 1);
         }
         signal_index_test_step(directory, "runs-registered").await;
         wait_for_index_test_step(directory, "replica-checked").await;
@@ -3870,6 +3936,8 @@ async fn lookup_index_retires_merged_inputs_during_ingest() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
     let writer = create_indexed_writer(&a).await;
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    assert!(hold.is_held());
     let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
     for file in 0..8 {
         a.insert(
@@ -3881,7 +3949,6 @@ async fn lookup_index_retires_merged_inputs_during_ingest() {
     }
     let before = registered_runs(&a, &table_id).await;
     assert_eq!(before.len(), 8);
-    let hold = writer.persist_lookup_index_for_snapshot().await;
     let trigger_end = 9 * INDEX_MERGE_FILE_ROWS + 1;
     a.insert(8 * INDEX_MERGE_FILE_ROWS + 1, trigger_end)
         .await
@@ -3916,16 +3983,9 @@ async fn lookup_index_retires_merged_inputs_during_ingest() {
         |merges| format!("expected one committed four-file merge during ingest, found {merges}"),
     )
     .await;
-    let mut retired = 0;
-    for _ in 0..3 {
-        let _sync = writer.persist_lookup_index_for_snapshot().await;
-        let during = registered_runs(&a, &table_id).await;
-        retired = before.iter().filter(|run| !during.contains(run)).count();
-        if retired == 4 {
-            assert_eq!(during.len(), 6);
-            break;
-        }
-    }
+    let _sync = writer.persist_lookup_index_for_snapshot().await;
+    let during = registered_runs(&a, &table_id).await;
+    let retired = before.iter().filter(|run| !during.contains(run)).count();
     a.requests
         .deliver(upload)
         .await
@@ -3938,9 +3998,85 @@ async fn lookup_index_retires_merged_inputs_during_ingest() {
         .expect("append commits");
     assert_eq!(
         retired, 4,
-        "merged inputs retire within three syncs while a later append is pending"
+        "four merged inputs retire while a later append is pending"
+    );
+    assert_eq!(
+        during.len(),
+        6,
+        "keep the merged run and the five inputs it did not replace"
     );
     assert_replica_rows(&a, trigger_end + 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_index_large_upload_uses_multipart_and_aborts_a_failed_part() {
+    const ROWS: i64 = 1_500_000;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", INDEX_TEST_LEASE).await;
+    let writer = create_indexed_writer(&a).await;
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    assert!(hold.is_held());
+    a.requests
+        .arm(Op::MultipartPart, is_lookup_run, Fault::Fail);
+    let error = a
+        .insert(1, ROWS)
+        .await
+        .expect_err("a failed lookup-run part must fail the write");
+    assert!(
+        error
+            .to_string()
+            .contains("MultipartPart failed before I/O"),
+        "{error}"
+    );
+    let uploads = || {
+        a.requests
+            .log()
+            .into_iter()
+            .filter(|request| is_lookup_run(&request.path))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        uploads()
+            .iter()
+            .filter(|request| request.op == Op::MultipartAbort && request.result.is_ok())
+            .count(),
+        1
+    );
+    assert_eq!(
+        registered_runs(&a, writer.table_id()).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(stored_run_files(&objects).await, Vec::<String>::new());
+    assert_eq!(a.count_and_sum().await, (0, 0));
+    a.insert(1, ROWS).await.expect("retry the multipart write");
+    assert_eq!(
+        uploads()
+            .iter()
+            .filter(|request| request.op == Op::MultipartComplete && request.result.is_ok())
+            .count(),
+        1
+    );
+    assert_eq!(
+        uploads()
+            .iter()
+            .filter(|request| request.op == Op::Put)
+            .count(),
+        0
+    );
+    assert_eq!(a.count_and_sum().await, expected(1..=ROWS));
+    let reopened = index_test_builder(&a, &a.data_url).open(TABLE);
+    drop(hold);
+    let replica = reopened.await.expect("load the saved multipart run");
+    let coverage = replica
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("verify saved coverage");
+    assert_eq!(coverage.uncovered_files, 0);
+    assert_eq!(
+        coverage.keys_compared,
+        usize::try_from(ROWS).expect("positive row count")
+    );
+    assert!(coverage.agrees(), "{coverage:?}");
 }
 
 #[derive(Debug, Default)]

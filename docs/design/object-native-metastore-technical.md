@@ -855,7 +855,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   for the uploaded run, alongside any full-text run. A replica can load those
   runs as soon as it follows the data commit. Staged ingest registers lookup
   runs in a separate record (#17654), as do read-back builds and background
-  merges. If the upload for the data commit fails, the record is not published.
+  merges. A run up to 8 MiB uses one PUT, and larger runs use multipart upload
+  with at most four parts in flight. If the upload for the data commit fails,
+  the record is not published.
   If the lookup build cannot complete, the data can commit without coverage
   and uncovered files are read in full. If memory is refused during upload,
   the writer retains its coverage and registers the runs later. Until then,

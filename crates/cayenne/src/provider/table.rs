@@ -1688,7 +1688,16 @@ impl Drop for FileDeletionHold {
 /// Keeps the table's persisted secondary index runs as they were written until
 /// dropped. See [`CayenneTableProvider::persist_lookup_index_for_snapshot`].
 pub struct LookupIndexSnapshotHold {
-    _runs: Option<super::lookup_index::PersistedRunsHold>,
+    runs: Option<super::lookup_index::PersistedRunsHold>,
+}
+
+impl LookupIndexSnapshotHold {
+    /// Whether the best-effort flush acquired the background persistence lock.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.runs.is_some()
+    }
 }
 
 /// What one superseded-snapshot sweep must preserve.
@@ -6806,6 +6815,31 @@ struct MemTierCheckpointGuards {
     /// N>1 capture `write_lock`; `checkpoint_mem_tier_inner` releases it right after
     /// capture so the encode runs off `write_lock`. `None` at N==1 (capture is atomic).
     write: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Releases new position-checkpoint files before the listing fence drops if
+/// encoding or staging stops. Once publication starts, its outcome may be unknown.
+struct PositionCheckpointFiles<'a> {
+    files: &'a super::uncommitted_files::UncommittedFiles,
+    snapshot: &'a str,
+    previous: HashSet<String>,
+    commit_attempted: bool,
+}
+
+impl Drop for PositionCheckpointFiles<'_> {
+    fn drop(&mut self) {
+        if self.commit_attempted {
+            return;
+        }
+        let written = self.files.files(self.snapshot);
+        self.files.drop_files(
+            self.snapshot,
+            written
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| !self.previous.contains(*name)),
+        );
+    }
 }
 
 impl MemTierCheckpointGuards {
@@ -13600,25 +13634,34 @@ impl CayenneTableProvider {
         let rows = self
             .snapshot_file_rows(snapshot_id, files, sequence)
             .await?;
-        let recorded = if full_text_run.is_some() || !lookup_runs.is_empty() {
+        self.record_manifest_with_index_runs(
+            snapshot_id,
+            crate::catalog::SnapshotManifest {
+                files: &rows,
+                full_text_run,
+                lookup_runs,
+            },
+            requires_current,
+        )
+        .await
+    }
+
+    async fn record_manifest_with_index_runs(
+        &self,
+        snapshot_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
+        requires_current: bool,
+    ) -> Result<()> {
+        let recorded = if manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty() {
             self.catalog
-                .append_with_index_runs(
-                    snapshot_id,
-                    self.table_id(),
-                    crate::catalog::SnapshotManifest {
-                        files: &rows,
-                        full_text_run,
-                        lookup_runs,
-                    },
-                    requires_current,
-                )
+                .append_with_index_runs(snapshot_id, self.table_id(), manifest, requires_current)
                 .await
         } else if requires_current {
             self.catalog
-                .upsert_current_snapshot_files(self.table_id(), snapshot_id, &rows)
+                .upsert_current_snapshot_files(self.table_id(), snapshot_id, manifest.files)
                 .await
         } else {
-            self.catalog.upsert_snapshot_files(&rows).await
+            self.catalog.upsert_snapshot_files(manifest.files).await
         };
         recorded.map_err(|source| {
             if requires_current {
@@ -32010,7 +32053,7 @@ impl CayenneTableProvider {
             }
             None => None,
         };
-        LookupIndexSnapshotHold { _runs: runs }
+        LookupIndexSnapshotHold { runs }
     }
 
     /// Claim file deletion for a snapshot-directory sweep, held until its
@@ -53476,6 +53519,19 @@ impl CayenneTableProvider {
             let fence = self.listing_fence.write().await;
             let target_size_bytes = self.context.target_file_size_bytes();
             let current_snapshot_id = self.get_current_snapshot_id();
+            let mut cleanup =
+                self.data_in_object_native_location()
+                    .then(|| PositionCheckpointFiles {
+                        files: &self.uncommitted_files,
+                        snapshot: &current_snapshot_id,
+                        previous: self
+                            .uncommitted_files
+                            .files(&current_snapshot_id)
+                            .into_iter()
+                            .map(|(name, _)| name)
+                            .collect(),
+                        commit_attempted: false,
+                    });
             let (_rows, _ops, stats) = self
                 .write_to_snapshot(
                     stream,
@@ -53489,7 +53545,7 @@ impl CayenneTableProvider {
             // A table in the object-native location scans only its manifest: the
             // files the checkpoint wrote into the current snapshot are recorded
             // before its rows leave memory.
-            if self.data_in_object_native_location() {
+            if let Some(cleanup) = &mut cleanup {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
                 // Keep the current snapshot's encode and manifest publication
                 // under one fence. The catalog also checks that the snapshot is
@@ -53499,35 +53555,30 @@ impl CayenneTableProvider {
                     .await;
                 let lookup_runs = self
                     .stage_lookup_runs(&current_snapshot_id, &written)
-                    .await
-                    .and_then(|runs| {
-                        self.ensure_publication_outcome_known()?;
-                        Ok(runs)
-                    });
-                let lookup_runs = match lookup_runs {
-                    Ok(runs) => runs,
-                    Err(error) => {
-                        self.uncommitted_files.drop_files(
-                            &current_snapshot_id,
-                            written.iter().map(|(name, _)| name.as_str()),
-                        );
-                        return Err(error);
-                    }
-                };
+                    .await?;
+                self.ensure_publication_outcome_known()?;
                 let full_text_run = self
                     .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
                     .await?;
-                self.record_files_with_index_runs(
-                    &current_snapshot_id,
-                    &written,
-                    None,
-                    full_text_run.as_ref(),
-                    &lookup_runs,
-                    true,
-                )
-                .await?;
+                if !written.is_empty() {
+                    let rows = self
+                        .snapshot_file_rows(&current_snapshot_id, &written, None)
+                        .await?;
+                    cleanup.commit_attempted = true;
+                    self.record_manifest_with_index_runs(
+                        &current_snapshot_id,
+                        crate::catalog::SnapshotManifest {
+                            files: &rows,
+                            full_text_run: full_text_run.as_ref(),
+                            lookup_runs: &lookup_runs,
+                        },
+                        true,
+                    )
+                    .await?;
+                }
                 self.uncommitted_files.forget(&current_snapshot_id);
             }
+            drop(cleanup);
             if clear_inlined {
                 self.catalog
                     .commit_mem_tier_durable(MemTierDurableCommit {
@@ -71137,11 +71188,34 @@ mod tests {
         Arc<dyn MetadataCatalog>,
         crate::metadata::ObjectStoreConfig,
     ) {
+        create_object_native_test_table_on_store(
+            name,
+            ctx,
+            vortex_config,
+            columns,
+            primary_key,
+            indexes,
+            Arc::new(object_store::memory::InMemory::new()),
+        )
+        .await
+    }
+
+    async fn create_object_native_test_table_on_store(
+        name: &str,
+        ctx: &SessionContext,
+        vortex_config: VortexConfig,
+        columns: [&str; 2],
+        primary_key: Option<&str>,
+        indexes: Vec<Vec<String>>,
+        bucket: Arc<dyn object_store::ObjectStore>,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        crate::metadata::ObjectStoreConfig,
+    ) {
         use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
         use arrow::datatypes::{DataType, Field, Schema};
 
-        let bucket: Arc<dyn object_store::ObjectStore> =
-            Arc::new(object_store::memory::InMemory::new());
         let catalog = ObjectNativeCatalog::open_or_create_at(
             Arc::clone(&bucket),
             object_store::path::Path::from("state/cayenne/v1/catalog"),
@@ -71274,6 +71348,289 @@ mod tests {
         })
         .await
         .expect("background sync registers the now-committed staged run");
+    }
+
+    #[tokio::test]
+    async fn lookup_index_cancelled_position_checkpoint_does_not_duplicate_rows() {
+        use cayenne_metastore_actions::{Kind, Record};
+        use object_store_occ::headlog::Group;
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+        use prost::Message;
+
+        const NAME: &str = "cancelled_position_checkpoint";
+        let ctx = SessionContext::new();
+        let faults = Arc::new(FaultStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let (provider, catalog, store) = create_object_native_test_table_on_store(
+            NAME,
+            &ctx,
+            VortexConfig {
+                deletion_mode: crate::metadata::DeletionMode::Position,
+                inline_max_rows: 0,
+                cdc_mem_tier_shards: 1,
+                ..VortexConfig::default()
+            },
+            ["OrderId", "OrderValue"],
+            None,
+            vec![vec!["OrderValue".to_owned()]],
+            Arc::clone(&faults) as Arc<dyn object_store::ObjectStore>,
+        )
+        .await;
+        assert!(provider.pk_deletion_strategy.is_position_based());
+        let schema = provider.table_schema();
+        let input = id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]);
+        let hold = provider.persist_lookup_index_for_snapshot().await;
+        assert!(hold.is_held());
+        let bytes = input.get_array_memory_size() as u64;
+        assert_eq!(
+            provider
+                .append_to_mem_tier(vec![input], &OnConflictDeletions::default(), bytes, 0)
+                .await
+                .expect("seed the position tier"),
+            1
+        );
+        faults.arm(
+            Op::Put,
+            |path| {
+                path.parts()
+                    .any(|part| part.as_ref() == LOOKUP_INDEX_DIR_NAME)
+            },
+            Fault::Hold,
+        );
+        {
+            let checkpoint = std::pin::pin!(provider.checkpoint_mem_tier());
+            tokio::select! {
+                result = checkpoint => panic!("checkpoint returned before the held run PUT: {result:?}"),
+                held = tokio::time::timeout(Duration::from_secs(10), faults.wait_held(None)) => {
+                    held.expect("checkpoint reaches the held run PUT");
+                }
+            }
+        }
+        let log = catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            .expect("object-native catalog")
+            .dataset_log(NAME)
+            .expect("dataset log");
+        let (mut log, _) = object_store_occ::headlog::Reader::open(Arc::clone(&store.store), log)
+            .await
+            .expect("read the head before the retry");
+        assert_eq!(
+            provider
+                .checkpoint_mem_tier()
+                .await
+                .expect("retry the checkpoint"),
+            2
+        );
+        let object_store_occ::headlog::Poll::Records(records) = log
+            .poll()
+            .await
+            .expect("read the records published by the checkpoint")
+        else {
+            panic!("checkpoint must publish a record");
+        };
+        let publications = records
+            .into_iter()
+            .flat_map(|entry| {
+                Group::decode(entry.record.payload)
+                    .expect("decode the durable group")
+                    .payloads
+            })
+            .filter_map(|payload| {
+                let record = Record::decode(payload).expect("decode the checkpoint record");
+                let mut files = 0;
+                let mut indexed = 0;
+                for action in record.actions {
+                    match action.kind {
+                        Some(Kind::AddFiles(add)) => files += add.files.len(),
+                        Some(Kind::AddIndexRun(run)) => indexed += run.rows,
+                        _ => {}
+                    }
+                }
+                (files != 0 || indexed != 0).then_some((files, indexed))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            publications,
+            [(1, 2)],
+            "one record names the file and its lookup run"
+        );
+        drop(hold);
+        let reopened = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_object_store(store)
+            .open(NAME)
+            .await
+            .expect("reopen from the manifest");
+        ctx.register_table(NAME, Arc::new(reopened))
+            .expect("register the reopened table");
+        let batches = ctx
+            .sql(&format!(r#"SELECT * FROM {NAME} ORDER BY "OrderId""#))
+            .await
+            .expect("plan reopened scan")
+            .collect()
+            .await
+            .expect("scan reopened rows");
+        let actual =
+            arrow::compute::concat_batches(&schema, &batches).expect("combine sorted rows");
+        assert_eq!(
+            actual,
+            id_value_batch(schema, &[1, 2], &[10, 20]),
+            "retry publishes each row once"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_index_failed_transaction_prepare_discards_its_staged_files() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        const NAME: &str = "failed_index_transaction";
+        let ctx = SessionContext::new();
+        let faults = Arc::new(FaultStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let (provider, catalog, store) = create_object_native_test_table_on_store(
+            NAME,
+            &ctx,
+            VortexConfig {
+                inline_max_rows: 0,
+                ..VortexConfig::default()
+            },
+            ["OrderId", "OrderValue"],
+            Some("OrderId"),
+            vec![vec!["OrderValue".to_owned()]],
+            Arc::clone(&faults) as Arc<dyn object_store::ObjectStore>,
+        )
+        .await;
+        let native = catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            .expect("object-native catalog");
+        let other_url = url::Url::parse(&format!(
+            "s3://bucket/{}/{}/data",
+            native.datasets_prefix(),
+            crate::metastore::object_native::new_dataset_folder("other"),
+        ))
+        .expect("other dataset URL");
+        let other = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_object_store(crate::metadata::ObjectStoreConfig {
+                url: other_url.clone(),
+                store: Arc::clone(&store.store),
+            })
+            .create(CreateTableOptions {
+                table_name: "other".to_owned(),
+                schema: provider.table_schema(),
+                primary_key: vec!["OrderId".to_owned()],
+                on_conflict: Some(OnConflict::Upsert(
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "OrderId".to_owned(),
+                    ]),
+                )),
+                base_path: other_url.to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the other transaction participant");
+        let tables = [&provider, &other];
+        let stage = async || {
+            let txn = crate::CayenneTransaction::new();
+            for table in tables {
+                let token = table.transaction_write_token().await;
+                txn.register(
+                    table.table_id().to_owned(),
+                    token,
+                    table.clone_for_write_operations(),
+                );
+                let batch = id_value_batch(table.table_schema(), &[1, 2], &[10, 20]);
+                let staged = table
+                    .begin_staged_upsert_occ(
+                        token,
+                        Box::pin(
+                            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                                batch.schema(),
+                                futures::stream::iter([Ok(batch)]),
+                            ),
+                        ),
+                        1,
+                    )
+                    .await
+                    .expect("stage one participant");
+                txn.set_staged(table.table_id(), staged);
+            }
+            txn
+        };
+        let txn = stage().await;
+        for table in tables {
+            assert_eq!(table.uncommitted_files.held().len(), 1);
+        }
+        faults.arm(
+            Op::Put,
+            |path| {
+                path.parts()
+                    .any(|part| part.as_ref() == LOOKUP_INDEX_DIR_NAME)
+            },
+            Fault::Fail,
+        );
+        let error = txn
+            .commit()
+            .await
+            .expect_err("the run PUT fails the transaction");
+        assert!(
+            error.to_string().contains("put failed before I/O"),
+            "{error}"
+        );
+        for table in tables {
+            assert_eq!(
+                table.uncommitted_files.held(),
+                HashSet::new(),
+                "failed preparation releases the staged snapshot"
+            );
+        }
+        assert_eq!(
+            store
+                .store
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list data objects")
+                .iter()
+                .filter(|obj| obj.location.as_ref().ends_with(".vortex"))
+                .count(),
+            0
+        );
+        stage().await.commit().await.expect("retry the transaction");
+        for table in tables {
+            ctx.register_table(
+                table.table_name(),
+                Arc::new(table.clone_for_write_operations()),
+            )
+            .expect("register the participant");
+            let rows = ctx
+                .sql(&format!(
+                    r#"SELECT * FROM {} ORDER BY "OrderId""#,
+                    table.table_name()
+                ))
+                .await
+                .expect("plan scan")
+                .collect()
+                .await
+                .expect("read the committed rows");
+            let schema = table.table_schema();
+            assert_eq!(
+                arrow::compute::concat_batches(&schema, &rows).expect("combine sorted rows"),
+                id_value_batch(schema, &[1, 2], &[10, 20])
+            );
+        }
     }
 
     #[tokio::test]

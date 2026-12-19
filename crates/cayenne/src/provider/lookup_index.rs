@@ -95,6 +95,7 @@ use arrow::datatypes::UInt64Type;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, FieldRef};
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_common::{ScalarValue, Statistics};
 use datafusion_datasource::{PartitionedFile, file_groups::FileGroup};
@@ -108,7 +109,7 @@ use key_index::tiered::{
     Candidate, IndexRun, IndexView, Prefilled, PreparedFollowed, RunBuilder, TieredIndex,
 };
 use key_index::{KeyEncoder, KeyField};
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
 use parking_lot::Mutex;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
@@ -2461,17 +2462,18 @@ impl LookupIndexState {
                 let run = Arc::clone(run);
                 let encoded =
                     tokio::task::spawn_blocking(move || -> key_index::tiered::Result<_> {
-                        if let Some(keep) = keep {
+                        let (name, rows, bytes) = if let Some(keep) = keep {
                             let keep = keep.iter().map(AsRef::as_ref).collect();
                             let restricted = run.restrict_to_files(&keep)?;
-                            Ok((
+                            (
                                 run_file_name(&restricted),
                                 restricted.len(),
                                 restricted.to_bytes(),
-                            ))
+                            )
                         } else {
-                            Ok((run_file_name(&run), run.len(), run.to_bytes()))
-                        }
+                            (run_file_name(&run), run.len(), run.to_bytes())
+                        };
+                        Ok((name, rows, charge_encoded_run(bytes, scratch)))
                     })
                     .await;
                 let (run_name, rows, bytes) = match encoded {
@@ -2495,15 +2497,13 @@ impl LookupIndexState {
                     size_bytes: bytes.len() as u64,
                 };
                 let path = persisted.path(key, &record.run_name);
-                persisted
-                    .store
-                    .put(&path, bytes.into())
-                    .await
-                    .map_err(|source| super::Error::ObjectStore {
+                persisted.upload_run(&path, bytes).await.map_err(|source| {
+                    super::Error::ObjectStore {
                         operation: "write a lookup index run",
                         table: self.table_name.clone(),
                         source,
-                    })?;
+                    }
+                })?;
                 if trim {
                     owned.push((
                         (key.clone(), original_name),
@@ -3343,17 +3343,51 @@ impl PersistedRuns {
         if !std::sync::Weak::ptr_eq(&generation, &Arc::downgrade(&self.owner)) {
             return Err("a newer instance of the table persists its runs".to_string());
         }
-        self.pending.lock().take();
+        let queued = self.pending.lock().take();
         let views = views();
-        if !distinct_dirs(views.iter().map(|(dir, _)| dir.as_str())) {
-            return Err("two keys share a run directory".to_string());
+        let result = if distinct_dirs(views.iter().map(|(dir, _)| dir.as_str())) {
+            self.sync_views(&views).await
+        } else {
+            Err("two keys share a run directory".to_string())
+        };
+        if let Err(error) = result {
+            if let Some(queued) = queued {
+                self.pending.lock().get_or_insert(queued);
+            }
+            return Err(error);
         }
-        self.sync_views(&views).await?;
         Ok(PersistedRunsHold { _owner: generation })
     }
 
     fn path(&self, key: &str, run_name: &str) -> object_store::path::Path {
         self.root.clone().join(key).join(run_name)
+    }
+
+    async fn upload_run(
+        &self,
+        path: &object_store::path::Path,
+        bytes: Bytes,
+    ) -> object_store::Result<()> {
+        let part_bytes = RUN_PART_BYTES;
+        if bytes.len() <= part_bytes {
+            self.store.put(path, bytes.into()).await?;
+            return Ok(());
+        }
+
+        // S3 allows at most 10,000 parts. Slicing Bytes keeps the original
+        // allocation (and its reservation) shared with every in-flight part.
+        let part_bytes = part_bytes.max(bytes.len().div_ceil(10_000));
+        let upload = self.store.put_multipart(path).await?;
+        let mut upload = WriteMultipart::new_with_chunk_size(upload, part_bytes);
+        for start in (0..bytes.len()).step_by(part_bytes) {
+            if let Err(error) = upload.wait_for_capacity(PARALLEL_RUN_RANGES).await {
+                let _ = upload.abort().await;
+                return Err(error);
+            }
+            upload.put(bytes.slice(start..bytes.len().min(start.saturating_add(part_bytes))));
+        }
+        upload.finish().await?;
+        Ok(())
     }
 
     async fn sync_views(&self, views: &[(String, IndexView)]) -> Result<(), String> {
@@ -3424,8 +3458,7 @@ impl PersistedRuns {
                 if !self.writes.allows() {
                     return Ok(());
                 }
-                self.store
-                    .put(&path, bytes.into())
+                self.upload_run(&path, bytes.into())
                     .await
                     .map_err(|e| format!("write {path}: {e}"))?;
                 if !self.writes.allows() {
@@ -3487,8 +3520,19 @@ impl PersistedRuns {
                 let pending = self.pending.lock().is_some();
                 if pending || waiting.is_some() {
                     let known = self.covering.lock().get(&id).cloned();
-                    let Some(files) = known else {
-                        continue;
+                    // A run a data commit registered may have merged out
+                    // before sync ever saw it. Read its file list only after
+                    // observing the registration, so aborted writes add no
+                    // entries to the coverage map.
+                    let files = match known {
+                        Some(files) => files,
+                        None => {
+                            let Some(files) = self.describe(&self.path(key, &id.1), &id.1).await
+                            else {
+                                continue;
+                            };
+                            CoveredFiles::from(files)
+                        }
                     };
                     if waiting
                         .is_some_and(|waiting| files.iter().any(|file| waiting.contains(file)))
@@ -3501,6 +3545,7 @@ impl PersistedRuns {
                     {
                         continue;
                     }
+                    self.covering.lock().insert(id.clone(), files);
                 }
             }
             let (key, name) = id;
@@ -4227,11 +4272,33 @@ const PARALLEL_RUN_READS: usize = 4;
 // Four ranges per large run keep up to 32 MiB of parts in flight.
 const PARALLEL_RUN_RANGES: usize = 4;
 // Amortize request latency while keeping parts small relative to large runs.
-const RUN_RANGE_BYTES: u64 = 8 * 1024 * 1024;
+const RUN_PART_BYTES: usize = 8 * 1024 * 1024;
+const RUN_RANGE_BYTES: u64 = RUN_PART_BYTES as u64;
 
 /// The first read of a run file's start: the file list of a run over a few
 /// hundred files. A longer list is read in reads four times as long.
 const DESCRIBE_FIRST_READ: u64 = 64 * 1024;
+
+/// Keeps serialization memory charged through background encoding and until
+/// the last reference to the upload payload is released.
+fn charge_encoded_run(bytes: Vec<u8>, scratch: MemoryReservation) -> Bytes {
+    struct EncodedRun {
+        bytes: Vec<u8>,
+        _scratch: MemoryReservation,
+    }
+
+    impl AsRef<[u8]> for EncodedRun {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    scratch.shrink(scratch.size().saturating_sub(bytes.capacity()));
+    Bytes::from_owner(EncodedRun {
+        bytes,
+        _scratch: scratch,
+    })
+}
 
 /// A persisted run's name: a digest of the run's files and size, so the same run
 /// always has the same name ([`IndexRun::file_name`]).
