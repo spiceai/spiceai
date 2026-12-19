@@ -1,0 +1,89 @@
+name: spicepod-dependencies
+duration: 1s
+description: >
+  Spicepod dependencies load from `spicepods/`. `spice add` of a local Spicepod
+  installs it in `spicepods/<name>/` and lists it as `<name>`, so the runtime
+  finds it and serves its dataset after a restart. A dependency that declares
+  a component whose name resolves to one the root Spicepod declares (`T` and
+  `t` are both `public.t`) stops spiced with an error that names both, instead
+  of replacing the root dataset. A dependency whose YAML anchors and aliases
+  expand to about a billion nodes stops spiced with an error, instead of
+  growing without bound while it loads.
+
+sources:
+  f: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spicepod-dependencies
+  datasets:
+    - from: 'file://${sources.f.path}/t/'
+      name: t
+      params: { file_format: parquet }
+
+steps:
+  - generate:
+      f: { table: t, rows: 10, seed: 1, columns: [{ name: id, sequence: 1 }] }
+  - generate:
+      f: { table: g, rows: 4, seed: 2, columns: [{ name: id, sequence: 1 }] }
+  - source-exec:
+      f: |
+        good/spicepod.yaml: |
+          version: v1
+          kind: Spicepod
+          name: good
+          datasets:
+            - from: 'file://${sources.f.path}/g/'
+              name: g
+              params: { file_format: parquet }
+        clash/spicepod.yaml: |
+          version: v1
+          kind: Spicepod
+          name: clash
+          datasets:
+            - from: 'file://${sources.f.path}/g/'
+              name: T
+              params: { file_format: parquet }
+        # Nine anchors, each ten aliases of the one before: 10^9 copies of `lol`.
+        bomb/spicepod.yaml: |
+          version: v1
+          kind: Spicepod
+          name: bomb
+          metadata:
+            a0: &a0 [lol, lol, lol, lol, lol, lol, lol, lol, lol, lol]
+            a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]
+            a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]
+            a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]
+            a4: &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]
+            a5: &a5 [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]
+            a6: &a6 [*a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5]
+            a7: &a7 [*a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6]
+            a8: &a8 [*a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7]
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['10']] }
+
+  - spice: [add, '${sources.f.path}/good']
+    output-contains: added
+  - assert-files: { contains: ['^spicepods/good/spicepod\.yaml$'] }
+  - restart: {}
+  - query: SELECT count(*) AS n FROM g
+    expect: { rows: [['4']] }
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['10']] }
+
+  # `T` in the dependency is the root's `t`.
+  - spice: [add, '${sources.f.path}/clash']
+    output-contains: added
+  - stop: {}
+  - start:
+      exits: "Spicepod dependency 'clash' declares dataset 'T', but spicepod.yaml already declares dataset 't'"
+
+  - spice: [add, '${sources.f.path}/bomb']
+    output-contains: added
+  - start:
+      patch:
+        spicepod:
+          dependencies: [good, bomb]
+      exits: 'anchors and aliases'
