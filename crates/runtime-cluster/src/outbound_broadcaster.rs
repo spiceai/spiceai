@@ -33,8 +33,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use runtime_proto::{
-    BytesArray, ExecutorControlMessage, ExecutorStatistics, FlightEndpoint, PartitionsLoaded,
-    executor_control_message::Message as ExecutorMessage,
+    BytesArray, ExecutorControlMessage, ExecutorStatistics, FlightEndpoint, GpuInventory,
+    PartitionsLoaded, executor_control_message::Message as ExecutorMessage,
 };
 use tokio::sync::{RwLock, mpsc};
 
@@ -108,6 +108,10 @@ struct ExecutorOutboundBroadcasterInner {
     /// schedulers on (re)connect. A scheduler drops an executor's endpoint when
     /// its control stream ends, so every new stream must carry it again.
     flight_endpoint: RwLock<Option<String>>,
+    /// The executor's GPUs once it has listed them, replayed to schedulers on
+    /// (re)connect like the Flight endpoint: a scheduler places models only on
+    /// the GPUs its streams have reported.
+    gpu_inventory: RwLock<Option<GpuInventory>>,
 }
 
 impl ExecutorOutboundBroadcaster {
@@ -121,6 +125,7 @@ impl ExecutorOutboundBroadcaster {
                 load_sequence: AtomicU64::new(0),
                 loads_in_flight: parking_lot::Mutex::default(),
                 flight_endpoint: RwLock::new(None),
+                gpu_inventory: RwLock::new(None),
             }),
         }
     }
@@ -321,7 +326,57 @@ impl ExecutorOutboundBroadcaster {
         *self.inner.flight_endpoint.write().await = Some(executor_url.clone());
 
         let executor_id = self.inner.executor_id.read().await.clone();
-        let payload = flight_endpoint_message(executor_id, executor_url);
+        self.send_to_every_stream(
+            flight_endpoint_message(executor_id, executor_url),
+            "FlightEndpoint",
+        )
+        .await
+    }
+
+    /// Sends the executor's GPUs to every connected scheduler and caches them
+    /// for schedulers that connect later ([`Self::replay_gpu_inventory`]), as
+    /// [`Self::announce_flight_endpoint`] does the endpoint. Returns the number
+    /// of schedulers they are sent to.
+    pub async fn announce_gpu_inventory(&self, inventory: GpuInventory) -> usize {
+        *self.inner.gpu_inventory.write().await = Some(inventory.clone());
+
+        let executor_id = self.inner.executor_id.read().await.clone();
+        self.send_to_every_stream(
+            gpu_inventory_message(executor_id, inventory),
+            "GpuInventory",
+        )
+        .await
+    }
+
+    /// Sends the cached GPUs, if any, to the scheduler whose just-established
+    /// control stream sender is `tx`, as [`Self::replay_flight_endpoint`] does
+    /// the endpoint. Returns whether they were sent.
+    pub async fn replay_gpu_inventory(
+        &self,
+        scheduler_address: &str,
+        tx: &mpsc::Sender<ExecutorControlMessage>,
+    ) -> bool {
+        let Some(inventory) = self.inner.gpu_inventory.read().await.clone() else {
+            return false;
+        };
+        let executor_id = self.inner.executor_id.read().await.clone();
+        if let Err(err) = tx.send(gpu_inventory_message(executor_id, inventory)).await {
+            tracing::debug!(
+                "GpuInventory replay to {scheduler_address} aborted (channel closed): {err}"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Sends `payload` to every connected scheduler, each in its own task that
+    /// waits for room in its stream, so a stalled scheduler cannot hold up the
+    /// others. Returns the number of schedulers it is sent to.
+    async fn send_to_every_stream(
+        &self,
+        payload: ExecutorControlMessage,
+        what: &'static str,
+    ) -> usize {
         let targets: Vec<(String, mpsc::Sender<ExecutorControlMessage>)> = {
             let streams = self.inner.streams.read().await;
             streams
@@ -336,7 +391,7 @@ impl ExecutorOutboundBroadcaster {
             tokio::spawn(async move {
                 if let Err(err) = tx.send(payload).await {
                     tracing::debug!(
-                        "FlightEndpoint send to {scheduler_address} failed (channel closed): {err}"
+                        "{what} send to {scheduler_address} failed (channel closed): {err}"
                     );
                 }
             });
@@ -499,6 +554,14 @@ fn flight_endpoint_message(executor_id: String, executor_url: String) -> Executo
         message: Some(ExecutorMessage::FlightEndpoint(FlightEndpoint {
             executor_url,
         })),
+        process_id: String::new(),
+    }
+}
+
+fn gpu_inventory_message(executor_id: String, inventory: GpuInventory) -> ExecutorControlMessage {
+    ExecutorControlMessage {
+        executor_id,
+        message: Some(ExecutorMessage::GpuInventory(inventory)),
         process_id: String::new(),
     }
 }
@@ -788,6 +851,49 @@ mod tests {
         assert_eq!(
             expect_flight_endpoint(rx2.recv().await.expect("replayed endpoint")).executor_url,
             "https://127.0.0.1:50051"
+        );
+    }
+
+    /// The GPUs reach the schedulers connected when they are announced, and
+    /// each scheduler that connects later through the replay.
+    #[tokio::test]
+    async fn gpu_inventory_reaches_connected_and_later_schedulers() {
+        let inventory = GpuInventory {
+            gpus: vec![runtime_proto::Gpu {
+                description: "NVIDIA H100 80GB HBM3".to_string(),
+                total_bytes: 85_029_158_912,
+                free_bytes: 84_399_521_792,
+            }],
+        };
+        let broadcaster = ExecutorOutboundBroadcaster::new("exec-1".to_string());
+        let (tx1, mut rx1) = mpsc::channel(8);
+        broadcaster
+            .register("scheduler-1".to_string(), tx1.clone())
+            .await;
+        assert!(
+            !broadcaster.replay_gpu_inventory("scheduler-1", &tx1).await,
+            "nothing to replay before the GPUs are announced"
+        );
+
+        assert_eq!(
+            broadcaster.announce_gpu_inventory(inventory.clone()).await,
+            1
+        );
+        let msg = rx1.recv().await.expect("announced GPUs");
+        assert_eq!(msg.executor_id, "exec-1");
+        assert_eq!(
+            msg.message,
+            Some(ExecutorMessage::GpuInventory(inventory.clone()))
+        );
+
+        let (tx2, mut rx2) = mpsc::channel(8);
+        broadcaster
+            .register("scheduler-2".to_string(), tx2.clone())
+            .await;
+        assert!(broadcaster.replay_gpu_inventory("scheduler-2", &tx2).await);
+        assert_eq!(
+            rx2.recv().await.expect("replayed GPUs").message,
+            Some(ExecutorMessage::GpuInventory(inventory))
         );
     }
 

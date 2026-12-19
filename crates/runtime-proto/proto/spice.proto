@@ -150,6 +150,7 @@ message ExecutorControlMessage {
         PartitionsLoaded partitions_loaded = 6;
         ExecutorStatistics executor_statistics = 7;
         FlightEndpoint flight_endpoint = 9;
+        GpuInventory gpu_inventory = 10;
     }
     // Per-process id of the executor, set on the first message of a stream. A
     // new value under the same executor_id means the executor restarted.
@@ -280,6 +281,21 @@ message ExecutorHeartbeat {
 message FlightEndpoint {
     // Executor's advertise URL, used to reach it.
     string executor_url = 1;
+}
+
+// The executor's GPUs, sent on every control stream once the executor has listed them. The
+// scheduler places models that run on GPUs by them. An executor without a GPU sends none.
+message GpuInventory {
+    repeated Gpu gpus = 1;
+}
+
+// One GPU of an executor, as the inference engine reports it.
+message Gpu {
+    // What the device is, such as "NVIDIA H100 80GB HBM3".
+    string description = 1;
+    uint64 total_bytes = 2;
+    // Free when the executor listed it.
+    uint64 free_bytes = 3;
 }
 
 // Executor shutdown notification sent by executor to scheduler.

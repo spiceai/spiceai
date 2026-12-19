@@ -285,7 +285,7 @@ fn spawn_control_stream(
             tracing::debug!("Control stream established to scheduler {scheduler_address}");
             backoff.reset();
 
-            // Replay the Flight endpoint and cached PartitionsLoaded acks now
+            // Replay the Flight endpoint, the GPUs and cached PartitionsLoaded acks now
             // that the stream is established and draining the outbound channel.
             // The scheduler drops the executor's endpoint when a stream ends, and
             // a scheduler this executor did not start against never received it,
@@ -301,6 +301,7 @@ fn spawn_control_stream(
                 let replay_tx = outbound_tx.clone();
                 tokio::spawn(async move {
                     b.replay_flight_endpoint(&address, &replay_tx).await;
+                    b.replay_gpu_inventory(&address, &replay_tx).await;
                     b.replay_partitions_loaded(&address, &replay_tx).await;
                 });
             }

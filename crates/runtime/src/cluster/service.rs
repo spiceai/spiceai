@@ -83,7 +83,7 @@ use crate::datafusion::{
 };
 use crate::task_history::{DEFAULT_TASK_HISTORY_TABLE, LOCAL_TASK_HISTORY_TABLE};
 use runtime_cluster::peer::PeerCertificate;
-use runtime_cluster::{ExecutorRegistration, Registered};
+use runtime_cluster::{ExecutorRegistration, GpuReport, Registered};
 use telemetry::metrics_reader::MetricsReader;
 
 /// How long a scheduler waits for any message on an executor's control stream
@@ -804,6 +804,14 @@ impl ClusterService for ClusterServiceImpl {
                                                 .await;
                                             }
                                         }
+                                        ExecutorMessage::GpuInventory(inventory) => {
+                                            record_executor_gpus(
+                                                &executor_registry,
+                                                &executor_id,
+                                                &process_id,
+                                                inventory.gpus.clone(),
+                                            );
+                                        }
                                         ExecutorMessage::Shutdown(_) => {
                                             handle_executor_message(
                                                 &executor_id,
@@ -1142,6 +1150,53 @@ async fn register_executor_flight_endpoint(
     }
 }
 
+/// Records the GPUs the process `process_id` of `executor_id` reported, for
+/// placing models that run on GPUs, and logs them when they are new or changed.
+fn record_executor_gpus(
+    executor_registry: &ExecutorRegistry,
+    executor_id: &str,
+    process_id: &str,
+    gpus: Vec<runtime_proto::Gpu>,
+) {
+    let listed = describe_gpus(&gpus);
+    match executor_registry.record_gpus(executor_id, process_id, gpus) {
+        GpuReport::Changed => tracing::info!("Executor '{executor_id}' has {listed}."),
+        GpuReport::Unchanged => {
+            tracing::debug!("Executor '{executor_id}' still has {listed}.");
+        }
+        GpuReport::Refused => tracing::debug!(
+            "Ignoring the GPUs of a replaced process of executor '{executor_id}': {listed}"
+        ),
+    }
+}
+
+/// `2 GPUs: NVIDIA H100 80GB HBM3 (79.2 GiB free of 79.6 GiB), ...`, or `no GPU`.
+fn describe_gpus(gpus: &[runtime_proto::Gpu]) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "a size shown to one decimal")]
+    let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / f64::from(1_u32 << 30));
+    if gpus.is_empty() {
+        return "no GPU".to_string();
+    }
+    let each = gpus
+        .iter()
+        .map(|gpu| {
+            format!(
+                "{} ({} free of {})",
+                gpu.description,
+                gib(gpu.free_bytes),
+                gib(gpu.total_bytes)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = if gpus.len() == 1 {
+        "1 GPU".to_string()
+    } else {
+        format!("{} GPUs", gpus.len())
+    };
+    format!("{count}: {each}")
+}
+
 fn create_executor_flight_client(
     endpoint: &str,
     client_tls_config: Option<ClientTlsConfig>,
@@ -1200,6 +1255,10 @@ async fn handle_executor_message(
             tracing::warn!(
                 "Unexpected Flight endpoint in handle_executor_message for {executor_id}"
             );
+        }
+        ExecutorMessage::GpuInventory(_) => {
+            // Handled in the stream handler, as the Flight endpoint is.
+            tracing::warn!("Unexpected GPUs in handle_executor_message for {executor_id}");
         }
         ExecutorMessage::PartitionsLoaded(loaded) => {
             handle_partitions_loaded(executor_id, process_id, loaded, datafusion).await;
@@ -1820,6 +1879,24 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Channel;
+
+    #[test]
+    fn an_executors_gpus_are_logged_with_their_free_memory() {
+        let gpu = |description: &str, free: u64| runtime_proto::Gpu {
+            description: description.to_string(),
+            total_bytes: 80 << 30,
+            free_bytes: free,
+        };
+        assert_eq!(describe_gpus(&[]), "no GPU");
+        assert_eq!(
+            describe_gpus(&[gpu("NVIDIA H100 80GB HBM3", 79 << 30)]),
+            "1 GPU: NVIDIA H100 80GB HBM3 (79.0 GiB free of 80.0 GiB)"
+        );
+        assert_eq!(
+            describe_gpus(&[gpu("NVIDIA L40S", 40 << 30), gpu("NVIDIA L40S", 3 << 29)]),
+            "2 GPUs: NVIDIA L40S (40.0 GiB free of 80.0 GiB), NVIDIA L40S (1.5 GiB free of 80.0 GiB)"
+        );
+    }
 
     /// Fixed-map secret store for `ExpandSecret` allowlist tests.
     struct FakeSecretStore(HashMap<String, String>);

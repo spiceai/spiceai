@@ -2067,6 +2067,9 @@ pub async fn initialize_cluster_executor(
             broadcaster
                 .announce_flight_endpoint(flight_url.clone())
                 .await;
+            broadcaster
+                .announce_gpu_inventory(local_gpu_inventory().await)
+                .await;
         }
         rt.set_partition_assignments(initial_partitions).await;
 
@@ -2729,6 +2732,30 @@ async fn executor_bind_app(
     Arc::clone(rt).load_datasets().await;
 
     Ok(())
+}
+
+/// This executor's GPUs, for the schedulers to place models on: none in a build without local
+/// models. Listing them starts the inference engine's backend, which can block.
+async fn local_gpu_inventory() -> runtime_proto::GpuInventory {
+    #[cfg(feature = "models")]
+    let gpus = tokio::task::spawn_blocking(llms::chat::engine::gpus)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "Could not list this executor's GPUs, so the scheduler places no model on them: {e}"
+            );
+            Vec::new()
+        })
+        .into_iter()
+        .map(|gpu| runtime_proto::Gpu {
+            description: gpu.description,
+            total_bytes: gpu.total_bytes,
+            free_bytes: gpu.free_bytes,
+        })
+        .collect();
+    #[cfg(not(feature = "models"))]
+    let gpus = Vec::new();
+    runtime_proto::GpuInventory { gpus }
 }
 
 /// Replays DDL SQL statements on the executor's local `DataFusion` context.

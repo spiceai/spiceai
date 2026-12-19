@@ -38,7 +38,8 @@ use flight_client::cookie::CookieStore;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
 use runtime_datafusion::error::SpiceExternalError;
 use runtime_proto::{
-    Ack, BytesArray, MetricsRequest, MetricsResponse, SchedulerControlMessage, UpdatePartitions,
+    Ack, BytesArray, Gpu, MetricsRequest, MetricsResponse, SchedulerControlMessage,
+    UpdatePartitions,
 };
 use snafu::prelude::*;
 use tokio::sync::{RwLock, mpsc};
@@ -463,6 +464,17 @@ impl ExecutorTableStatistics {
     }
 }
 
+/// What [`ExecutorRegistry::record_gpus`] did with an executor's report of its GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuReport {
+    /// The first report since the executor registered, or GPUs other than those reported last.
+    Changed,
+    /// The GPUs reported last, sent again on a new control stream.
+    Unchanged,
+    /// A process replaced under the executor's id reported them, so they are not recorded.
+    Refused,
+}
+
 /// Registry for tracking executor control stream connections.
 ///
 /// Schedulers use this registry to:
@@ -523,6 +535,10 @@ pub struct ExecutorRegistry {
     /// executors have reported loaded. Queries route by it.
     coverage: Arc<parking_lot::RwLock<HashMap<String, TableCoverage>>>,
 
+    /// Map of `executor_id` -> the GPUs its current process reported. Models
+    /// that run on GPUs are placed by them.
+    gpus: Arc<parking_lot::RwLock<HashMap<String, Vec<Gpu>>>>,
+
     /// Append-only log of DDL SQL statements applied to the cluster.
     ddl_log: Arc<RwLock<DdlLog>>,
 
@@ -574,6 +590,7 @@ impl ExecutorRegistry {
             federated_partition_store,
             executor_statistics: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             coverage: Arc::default(),
+            gpus: Arc::default(),
             ddl_log: Arc::new(RwLock::new(DdlLog::default())),
             process_order,
             node_id,
@@ -633,6 +650,34 @@ impl ExecutorRegistry {
             .read()
             .get(&normalized_table_name(table))
             .is_some_and(|per_executor| !per_executor.is_empty())
+    }
+
+    /// Records the GPUs the process `process_id` of `executor_id` reported,
+    /// replacing any it reported before. A report from a process that another
+    /// one registered under the id has replaced is refused: it must not report
+    /// GPUs its successor holds.
+    #[must_use]
+    pub fn record_gpus(&self, executor_id: &str, process_id: &str, gpus: Vec<Gpu>) -> GpuReport {
+        let current = self.current_process(executor_id);
+        if !process_id.is_empty() && !current.is_empty() && current != process_id {
+            return GpuReport::Refused;
+        }
+        let mut reported = self.gpus.write();
+        let unchanged = reported
+            .get(executor_id)
+            .is_some_and(|before| *before == gpus);
+        reported.insert(executor_id.to_string(), gpus);
+        if unchanged {
+            GpuReport::Unchanged
+        } else {
+            GpuReport::Changed
+        }
+    }
+
+    /// The GPUs of each executor that reported them, by executor id.
+    #[must_use]
+    pub fn gpus_snapshot(&self) -> HashMap<String, Vec<Gpu>> {
+        self.gpus.read().clone()
     }
 
     /// Returns the scheduler's `node_id` if one was provided at construction.
@@ -964,6 +1009,7 @@ impl ExecutorRegistry {
             return true;
         }
         self.partitions.write().await.remove(executor_id);
+        self.gpus.write().remove(executor_id);
 
         // Drop the disconnected executor's reported statistics across all tables
         // so a departed executor's stale row counts don't linger in planning.
@@ -1917,6 +1963,53 @@ mod tests {
 
         let executors = registry.connected_executors().await;
         assert_eq!(executors, [] as [String; 0]);
+    }
+
+    /// An executor's GPUs are the ones its current process reported: a report
+    /// from a process its restart replaced is refused, and the GPUs go when the
+    /// executor unregisters.
+    #[tokio::test]
+    async fn an_executors_gpus_are_its_current_processs() {
+        let gpu = |description: &str| Gpu {
+            description: description.to_string(),
+            total_bytes: 80 << 30,
+            free_bytes: 79 << 30,
+        };
+        let registry = make_registry().await;
+        let (tx1, _rx1) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-1", None, tx1)
+            .await;
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-1", vec![gpu("H100 0")]),
+            GpuReport::Changed
+        );
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-1", vec![gpu("H100 0")]),
+            GpuReport::Unchanged,
+            "the same GPUs again, as a reconnected stream replays them"
+        );
+
+        let (tx2, _rx2) = mpsc::channel(1);
+        let restart = registry
+            .register("exec-a".to_string(), "run-2", None, tx2)
+            .await;
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-2", vec![gpu("H100 1")]),
+            GpuReport::Changed
+        );
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-1", vec![gpu("H100 0")]),
+            GpuReport::Refused,
+            "the replaced process reports late"
+        );
+        assert_eq!(
+            registry.gpus_snapshot(),
+            HashMap::from([("exec-a".to_string(), vec![gpu("H100 1")])])
+        );
+
+        assert!(registry.unregister("exec-a", restart.connection).await);
+        assert!(registry.gpus_snapshot().is_empty());
     }
 
     /// An executor id belongs to the node whose certificate registered it for as

@@ -109,8 +109,25 @@ llms::register_local_chat_engine!(
         distributed: Some(llama_cpp::rpc::splits_by_tensor),
         load: load_weights,
         free_memory,
+        gpus,
     }
 );
+
+/// This node's GPUs, as llama.cpp's backend registry lists them: another node's GPU this node
+/// has reached over RPC is not one of them.
+fn gpus() -> Vec<llms::chat::engine::Gpu> {
+    llama_cpp::rpc::Device::local_gpus(Backend::get())
+        .iter()
+        .map(|device| {
+            let (free, total) = device.memory();
+            llms::chat::engine::Gpu {
+                description: device.description(),
+                total_bytes: u64::try_from(total).unwrap_or(u64::MAX),
+                free_bytes: u64::try_from(free).unwrap_or(u64::MAX),
+            }
+        })
+        .collect()
+}
 
 /// The memory free for a model, for choosing a quantization: on llama.cpp's GPUs, or on a
 /// machine without one, the memory this process can still use.
