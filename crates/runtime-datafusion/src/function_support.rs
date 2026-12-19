@@ -712,8 +712,9 @@ pub const POSTGRES_PUSHABLE_ARRAY_FUNCTIONS: &[&str] = &[
 ///
 /// A cast from a fractional value into an integer stays local too, because
 /// `PostgreSQL` rounds it where `DataFusion` truncates, and so do a decimal `/`,
-/// which `PostgreSQL` answers with more digits than `DataFusion`'s scale, and a
-/// window function with `DISTINCT`, which `PostgreSQL` does not implement
+/// which `PostgreSQL` answers with more digits than `DataFusion`'s scale, a
+/// window function with `DISTINCT`, which `PostgreSQL` does not implement, and a
+/// `TRY_CAST`, which it does not have
 /// ([`crate::dialect::postgres_can_evaluate_expression`]).
 #[must_use]
 pub fn deny_spice_functions_for_postgres_table_providers() -> FunctionSupport {

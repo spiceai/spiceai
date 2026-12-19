@@ -472,12 +472,15 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// timestamp; [`divides_a_decimal`] refuses a decimal `/`, which `DataFusion`
 /// truncates at 4 more digits of scale than the dividend while `PostgreSQL`
 /// keeps at least 16 significant digits (`dd / e` is `-6.575402` against
-/// `-6.5754026354319180`), and a `/` whose operand types cannot be read; and
+/// `-6.5754026354319180`), and a `/` whose operand types cannot be read;
 /// [`window_distinct_is_renderable`] refuses a window function with
-/// `DISTINCT`.
+/// `DISTINCT`; and a `TRY_CAST` is refused, because `PostgreSQL` has none
+/// (`syntax error at or near "AS"`) and its `CAST` fails where `TRY_CAST`
+/// answers `NULL`.
 #[must_use]
 pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
-    integer_cast_is_renderable(expr, scope)
+    !matches!(expr, Expr::TryCast(_))
+        && integer_cast_is_renderable(expr, scope)
         && string_timestamp_cast_is_renderable(expr, scope)
         && !divides_a_decimal(expr, scope)
         && window_distinct_is_renderable(expr)
@@ -1259,9 +1262,48 @@ mod tests {
                 "{expr} answers the same on every engine and must federate"
             );
             assert!(duckdb_can_evaluate_expression(&expr, Some(&scope)));
-            assert!(postgres_can_evaluate_expression(&expr, Some(&scope)));
+            // `PostgreSQL` has no `TRY_CAST`; see the test below.
+            assert_eq!(
+                postgres_can_evaluate_expression(&expr, Some(&scope)),
+                !matches!(expr, Expr::TryCast(_)),
+                "{expr}"
+            );
             assert!(mysql_can_evaluate_expression(&expr, Some(&scope)));
         }
+    }
+
+    /// `PostgreSQL` has no `TRY_CAST`: it answers `syntax error at or near "AS"`, and its
+    /// `CAST` fails where `TRY_CAST` answers `NULL`. So a `TRY_CAST` stays in Spice whatever
+    /// it casts, also one whose text operand the zone rule has made a `timestamptz`.
+    #[test]
+    fn postgres_is_never_handed_a_try_cast() {
+        use arrow_schema::TimeUnit;
+        let scope = scope_of(&[
+            ("n", DataType::Int64),
+            ("s", DataType::Utf8),
+            ("t", DataType::Timestamp(TimeUnit::Microsecond, None)),
+        ]);
+        for expr in [
+            try_cast(col("n"), DataType::Int64),
+            try_cast(col("n"), DataType::Utf8),
+            try_cast(col("s"), DataType::Int64),
+            try_cast(col("s"), DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            try_cast(col("t"), DataType::Date32),
+            try_cast(lit("2021-05-02"), DataType::Date32),
+        ] {
+            assert!(
+                !postgres_can_evaluate_expression(&expr, Some(&scope)),
+                "PostgreSQL must not be handed {expr}"
+            );
+            assert!(
+                !postgres_can_evaluate_expression(&expr, None),
+                "PostgreSQL must not be handed {expr} without a scope"
+            );
+        }
+        assert!(postgres_can_evaluate_expression(
+            &cast(col("n"), DataType::Utf8),
+            Some(&scope)
+        ));
     }
 
     /// `MySQL` reads `\` as an escape unless `sql_mode` holds
