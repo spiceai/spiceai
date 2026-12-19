@@ -151,20 +151,13 @@ pub(crate) fn tombstone_exclusion_filter(
         return None;
     }
 
-    // Probe in chunks so each chunk takes the batched probe path.
-    let mut keys = tombstones
-        .iter_entries()
-        .filter(|(_, entry)| {
-            !deleted_after.is_some_and(|after| {
-                entry
-                    .delete_sequence()
-                    .is_none_or(|delete_sequence| delete_sequence <= after)
-            })
-        })
-        .map(|(pk, _)| pk)
-        .fuse();
+    // Walk the keys whose fused delete is newer than `deleted_after` lazily,
+    // newest tier first, probing a chunk at a time so a set past `max_keys`
+    // stops after reading only what it took to find that out. A key held by
+    // several tiers repeats, so hidden keys are deduplicated.
+    let mut keys = tombstones.deleted_keys_after(deleted_after).fuse();
     let mut chunk: Vec<i64> = Vec::with_capacity(EXCLUSION_PROBE_CHUNK);
-    let mut hidden_keys = Vec::new();
+    let mut hidden: std::collections::HashSet<i64> = std::collections::HashSet::new();
     loop {
         chunk.clear();
         chunk.extend(keys.by_ref().take(EXCLUSION_PROBE_CHUNK));
@@ -176,12 +169,16 @@ pub(crate) fn tombstone_exclusion_filter(
             tombstones,
             insert_record_handling,
             min_delete_seq_to_apply,
-            |i| hidden_keys.push(chunk[i]),
+            |i| {
+                hidden.insert(chunk[i]);
+            },
         );
-        if hidden_keys.len() > max_keys {
+        if hidden.len() > max_keys {
             return None;
         }
     }
+    let mut hidden_keys: Vec<i64> = hidden.into_iter().collect();
+    hidden_keys.sort_unstable();
 
     if hidden_keys.is_empty() {
         return None;
@@ -695,6 +692,107 @@ mod tests {
             .is_none(),
             "no key is deleted after the newest datalake file"
         );
+    }
+
+    /// The exclusion filter over multi-run indexes agrees with a naive per-key
+    /// oracle of every delete and re-insert: which keys are excluded, the
+    /// `deleted_after` bound, both insert-record modes, and the `max_keys`
+    /// cutoff exactly at and one past the hidden count.
+    #[test]
+    fn tombstone_exclusion_matches_naive_oracle() {
+        fn next(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn keys_of(filter: Option<Expr>) -> Option<Vec<i64>> {
+            let Expr::InList(in_list) = filter? else {
+                panic!("expected negated IN list");
+            };
+            assert!(in_list.negated);
+            let mut keys: Vec<i64> = in_list
+                .list
+                .iter()
+                .map(|e| match e {
+                    Expr::Literal(ScalarValue::Int64(Some(v)), _) => *v,
+                    other => panic!("unexpected literal {other:?}"),
+                })
+                .collect();
+            let len = keys.len();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), len, "a key is excluded twice");
+            Some(keys)
+        }
+        let runs_before = crate::provider::deletion_index::runs_built();
+        let (mut compared, mut nonempty) = (0_usize, 0_usize);
+        for seed in 0..10_u64 {
+            let mut state = seed;
+            let mut del: HashMap<i64, i64> = HashMap::new();
+            let mut ins: HashMap<i64, i64> = HashMap::new();
+            let mut index = DeletionIndex::empty();
+            let mut seq = 1_i64;
+            for step in 0..40 {
+                let count = 20 + (next(&mut state) % 60) as usize;
+                let keys: Vec<i64> = (0..count).map(|_| (next(&mut state) % 500) as i64).collect();
+                let mut pure = Vec::new();
+                let mut conflicts = Vec::new();
+                for &pk in &keys {
+                    match next(&mut state) % 3 {
+                        0 => pure.push((pk, seq)),
+                        1 => conflicts.push((pk, seq, seq + 1)),
+                        _ => conflicts.push((pk, seq, seq - 1)),
+                    }
+                }
+                for &(pk, d) in &pure {
+                    let e = del.entry(pk).or_insert(d);
+                    *e = (*e).max(d);
+                }
+                for &(pk, d, i) in &conflicts {
+                    let e = del.entry(pk).or_insert(d);
+                    *e = (*e).max(d);
+                    let e = ins.entry(pk).or_insert(i);
+                    *e = (*e).max(i);
+                }
+                index = index.extend_max(pure, conflicts);
+                seq += 3;
+                if step % 8 != 7 {
+                    continue;
+                }
+                for handling in [InsertRecordHandling::Apply, InsertRecordHandling::Ignore] {
+                    for after in [None, Some(0), Some(seq / 2), Some(seq - 4), Some(seq + 5)] {
+                        let mut expected: Vec<i64> = del
+                            .iter()
+                            .filter(|&(_, &d)| after.is_none_or(|a| d > a))
+                            .filter(|&(pk, &d)| match handling {
+                                InsertRecordHandling::Apply => ins.get(pk).is_none_or(|&i| i <= d),
+                                InsertRecordHandling::Ignore => true,
+                            })
+                            .map(|(&pk, _)| pk)
+                            .collect();
+                        expected.sort_unstable();
+                        let n = expected.len();
+                        for max_keys in [n.saturating_sub(1), n, n + 1, 4096] {
+                            let got = keys_of(tombstone_exclusion_filter(
+                                "id", &index, handling, None, after, max_keys,
+                            ));
+                            let want = (n > 0 && n <= max_keys).then(|| expected.clone());
+                            assert_eq!(
+                                got, want,
+                                "seed={seed} step={step} {handling:?} after={after:?} max_keys={max_keys}"
+                            );
+                            compared += 1;
+                            nonempty += usize::from(want.is_some());
+                        }
+                    }
+                }
+            }
+        }
+        let built = crate::provider::deletion_index::runs_built();
+        assert!(built[0] + built[1] > runs_before[0] + runs_before[1] + 20, "multi-run indexes exercised");
+        assert!(compared > 1000 && nonempty > 500, "compared={compared} nonempty={nonempty}");
     }
 
     #[test]

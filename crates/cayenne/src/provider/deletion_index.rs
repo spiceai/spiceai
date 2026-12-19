@@ -1120,23 +1120,34 @@ where
             || run.bloom.might_contain(hash)
     }
 
-    /// Main-scan tombstones for `candidates` (positions into `keys`, each with
-    /// its bloom `hash`; all already passed the global bloom), reported through
-    /// `on_hit` in candidate order. Equivalent to calling
-    /// `tombstone_of(key, hash, None)` per candidate. Works through groups of
-    /// [`PREFETCH_GROUP`]: it prefetches every candidate's per-run bloom
-    /// blocks, then the home slot of each run the key may be in, and only then
-    /// probes, so a group's cache misses overlap.
-    fn tombstones_of_main_scan(
+    /// Whether a probe of `key` under cutoff `min_delete_seq` must read `run`:
+    /// the gate [`Self::tombstone_of`] applies.
+    #[inline]
+    fn probe_reads(&self, run: &RunData<K, S>, hash: u64, min_delete_seq: Option<i64>) -> bool {
+        match min_delete_seq {
+            None => self.main_scan_reads(run, hash),
+            Some(s) => run.max_delete_seq > s && run.bloom.might_contain(hash),
+        }
+    }
+
+    /// Tombstones under cutoff `min_delete_seq` for `candidates` (positions
+    /// into `keys`, each with its bloom `hash`; all already passed the global
+    /// bloom), reported through `on_hit` in candidate order. Equivalent to
+    /// calling `tombstone_of(key, hash, min_delete_seq)` per candidate. Works
+    /// through groups of [`PREFETCH_GROUP`]: it prefetches every candidate's
+    /// per-run bloom blocks, then the home slot of each run the key may be in,
+    /// and only then probes, so a group's cache misses overlap.
+    fn tombstones_of_batch(
         &self,
         keys: &[K],
         candidates: &[(u32, u64)],
+        min_delete_seq: Option<i64>,
         mut on_hit: impl FnMut(u32, Tombstone),
     ) {
         let runs = &self.runs[..];
         if runs.len() > 64 {
             for &(i, hash) in candidates {
-                if let Some(t) = self.tombstone_of(&keys[i as usize], hash, None) {
+                if let Some(t) = self.tombstone_of(&keys[i as usize], hash, min_delete_seq) {
                     on_hit(i, t);
                 }
             }
@@ -1147,7 +1158,13 @@ where
             // 1. Start loading every per-run bloom block the gate will read.
             for &(_, hash) in group {
                 for run in runs {
-                    if !run.has_insert_only_entries && !Arc::ptr_eq(&run.bloom, &self.bloom) {
+                    let reads_bloom = match min_delete_seq {
+                        None => {
+                            !run.has_insert_only_entries && !Arc::ptr_eq(&run.bloom, &self.bloom)
+                        }
+                        Some(s) => run.max_delete_seq > s,
+                    };
+                    if reads_bloom {
                         run.bloom.prefetch(hash);
                     }
                 }
@@ -1159,7 +1176,7 @@ where
             for (j, &(_, hash)) in group.iter().enumerate() {
                 let mut bits = 0_u64;
                 for (r, run) in runs.iter().enumerate() {
-                    if self.main_scan_reads(run, hash) {
+                    if self.probe_reads(run, hash, min_delete_seq) {
                         bits |= 1 << r;
                         run.map.prefetch(hash);
                     }
@@ -1187,6 +1204,37 @@ where
                 }
             }
         }
+    }
+
+    /// Every key some tier holds a delete newer than `after` for (every key
+    /// with a delete when `after` is `None`), lazily, newest tier first, once
+    /// per tier holding such a delete, so a key may repeat. A run whose newest
+    /// delete is at or below `after` is skipped whole. A key's fused delete is
+    /// the maximum over its tiers, so it is newer than `after` exactly when
+    /// some tier's is: the keys yielded are exactly those whose fused delete is
+    /// newer than `after`.
+    fn deleted_keys_after(&self, after: Option<i64>) -> impl Iterator<Item = K> + '_ {
+        let keep = move |entry: &TombstoneEntry| {
+            entry.delete_seq != SEQUENCE_ABSENT
+                && after.is_none_or(|after| entry.delete_seq > after)
+        };
+        let active = self
+            .active
+            .iter()
+            .filter(move |(_, entry)| keep(entry))
+            .map(|(key, _)| *key);
+        let runs = self
+            .runs
+            .iter()
+            .rev()
+            .filter(move |run| after.is_none_or(|after| run.max_delete_seq > after))
+            .flat_map(move |run| {
+                run.map
+                    .iter()
+                    .filter(move |(_, entry)| keep(entry))
+                    .map(|(key, _)| *key)
+            });
+        active.chain(runs)
     }
 
     /// All effective entries, each key once with its fully-fused (all-runs +
@@ -2088,7 +2136,21 @@ impl DeletionIndex {
     ///
     /// Keys are processed in [`BATCH_SWEEP_CHUNK`]-sized chunks so the
     /// candidate buffer is still cache-hot when pass 2 consumes it.
-    pub fn get_batch(&self, pks: &[i64], mut on_hit: impl FnMut(usize, Tombstone)) {
+    pub fn get_batch(&self, pks: &[i64], on_hit: impl FnMut(usize, Tombstone)) {
+        self.get_batch_with_min_seq(pks, None, on_hit);
+    }
+
+    /// [`get_batch`](Self::get_batch) under the protected-snapshot cutoff
+    /// `min_delete_seq`: invokes `on_hit(index, tombstone)` for every
+    /// `pks[index]` for which [`get_with_min_seq`](Self::get_with_min_seq)
+    /// returns `Some`, with that tombstone, in ascending `index` order. `None`
+    /// is [`get_batch`](Self::get_batch).
+    pub fn get_batch_with_min_seq(
+        &self,
+        pks: &[i64],
+        min_delete_seq: Option<i64>,
+        mut on_hit: impl FnMut(usize, Tombstone),
+    ) {
         // The bloom is keyed on deletion membership only: with no recorded
         // deletions every probe would miss (insert-only entries probe as
         // absent), so skip the sweep entirely.
@@ -2124,7 +2186,7 @@ impl DeletionIndex {
             }
             // Pass 2: tier walk for the bloom survivors only, prefetched.
             self.core
-                .tombstones_of_main_scan(chunk, &candidates, |i, tombstone| {
+                .tombstones_of_batch(chunk, &candidates, min_delete_seq, |i, tombstone| {
                     on_hit(chunk_base + i as usize, tombstone);
                 });
         }
@@ -2136,6 +2198,16 @@ impl DeletionIndex {
     /// its newest value.
     pub fn iter_entries(&self) -> impl Iterator<Item = (i64, TombstoneEntry)> + '_ {
         self.core.iter_entries()
+    }
+
+    /// Every key whose fused delete sequence is newer than `after` (every key
+    /// with a recorded deletion when `after` is `None`), lazily and possibly
+    /// more than once: a key yields once per tier holding a delete newer than
+    /// `after`. Unlike [`iter_entries`](Self::iter_entries) it builds no fused
+    /// map, so a caller that stops early pays only for what it read; probe a
+    /// yielded key for its fused value.
+    pub fn deleted_keys_after(&self, after: Option<i64>) -> impl Iterator<Item = i64> + '_ {
+        self.core.deleted_keys_after(after)
     }
 
     /// Build a new index from `self`'s entries plus delete-only `additions`
@@ -2587,7 +2659,7 @@ impl KeyDeletionIndex {
                     .map(|&i| (i, bloom_half(hashes[i as usize]))),
             );
             self.core
-                .tombstones_of_main_scan(hashes, &hashed_candidates, |i, tombstone| {
+                .tombstones_of_batch(hashes, &hashed_candidates, None, |i, tombstone| {
                     on_hit(chunk_base + i as usize, tombstone);
                 });
             chunk_base += hashes.len();
@@ -2718,6 +2790,60 @@ mod tests {
     // Random u64 test keys are intentionally bit-cast to i64 (wrap is fine for keys).
     #![allow(clippy::cast_possible_wrap)]
     use super::*;
+
+    /// `get_batch_with_min_seq` reports exactly the tombstones per-key
+    /// `get_with_min_seq` returns under the same cutoff, across multi-run
+    /// indexes with deletes, re-inserts before and after their delete, and
+    /// cutoffs below, inside and above the history.
+    #[test]
+    fn batched_probe_matches_per_key_under_every_cutoff() {
+        fn next(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let runs_before = runs_built();
+        let mut hits_under_cutoff = 0_usize;
+        for seed in 0..12_u64 {
+            let mut state = seed;
+            let mut index = DeletionIndex::empty();
+            let mut seq = 1_i64;
+            for _ in 0..40 {
+                let count = 20 + (next(&mut state) % 60) as usize;
+                let keys: Vec<i64> = (0..count).map(|_| (next(&mut state) % 400) as i64).collect();
+                let mut pure = Vec::new();
+                let mut conflicts = Vec::new();
+                for &pk in &keys {
+                    match next(&mut state) % 3 {
+                        0 => pure.push((pk, seq)),
+                        1 => conflicts.push((pk, seq, seq + 1)),
+                        _ => conflicts.push((pk, seq, seq - 1)),
+                    }
+                }
+                index = index.extend_max(pure, conflicts);
+                seq += 3;
+            }
+            let pks: Vec<i64> = (-5..5000).map(|i| i % 405).collect();
+            for min in [None, Some(0), Some(seq / 3), Some(seq / 2), Some(seq - 4), Some(seq + 10)] {
+                let expected: Vec<(usize, Tombstone)> = pks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &pk)| index.get_with_min_seq(pk, min).map(|t| (i, t)))
+                    .collect();
+                let mut batched = Vec::new();
+                index.get_batch_with_min_seq(&pks, min, |i, t| batched.push((i, t)));
+                assert_eq!(batched, expected, "seed={seed} min={min:?}");
+                if min.is_some() {
+                    hits_under_cutoff += batched.len();
+                }
+            }
+        }
+        let built = runs_built();
+        assert!(built[0] + built[1] > runs_before[0] + runs_before[1] + 20, "multi-run indexes exercised");
+        assert!(hits_under_cutoff > 10_000, "hits under a cutoff: {hits_under_cutoff}");
+    }
 
     fn byte_key(value: u64) -> Box<[u8]> {
         value.to_be_bytes().to_vec().into_boxed_slice()
@@ -3305,7 +3431,7 @@ mod tests {
                     .filter(|&(_, h)| idx.bloom.might_contain(h))
                     .collect();
                 let mut batched: Vec<Option<Tombstone>> = vec![None; probes.len()];
-                idx.tombstones_of_main_scan(&probes, &candidates, |i, t| {
+                idx.tombstones_of_batch(&probes, &candidates, None, |i, t| {
                     batched[i as usize] = Some(t);
                 });
                 for (i, &probe) in probes.iter().enumerate() {
@@ -3592,7 +3718,7 @@ mod tests {
                 .filter(|&(_, h)| idx.bloom.might_contain(h))
                 .collect();
             let mut batched: Vec<Option<Tombstone>> = vec![None; keys.len()];
-            idx.tombstones_of_main_scan(&keys, &candidates, |i, t| batched[i as usize] = Some(t));
+            idx.tombstones_of_batch(&keys, &candidates, None, |i, t| batched[i as usize] = Some(t));
             for (i, &id) in ids.iter().enumerate() {
                 assert_eq!(
                     batched[i],
@@ -3721,7 +3847,7 @@ mod tests {
                 .filter(|&(_, h)| idx.bloom.might_contain(h))
                 .collect();
             let mut batched: Vec<Option<Tombstone>> = vec![None; probes.len()];
-            idx.tombstones_of_main_scan(&probes, &candidates, |i, t| {
+            idx.tombstones_of_batch(&probes, &candidates, None, |i, t| {
                 batched[i as usize] = Some(t);
             });
             for (i, &probe) in probes.iter().enumerate() {

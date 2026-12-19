@@ -202,12 +202,9 @@ pub(crate) fn is_pk_visible_i64(
 /// Calls `on_hidden(i)`, in ascending `i`, for every `pks[i]` that
 /// [`is_pk_visible_i64`] reports hidden.
 ///
-/// A main-scan probe (`min_delete_seq_to_apply == None`) goes through
-/// [`DeletionIndex::get_batch`], which reports exactly the keys
-/// `get_with_min_seq(pk, None)` finds but prefetches each key's bloom block and
-/// run slots before reading any. A protected-snapshot probe skips the runs that
-/// can't carry a delete newer than its cutoff, which the batch probe doesn't, so
-/// it stays per row.
+/// Probes through [`DeletionIndex::get_batch_with_min_seq`], which reports
+/// exactly the tombstones `get_with_min_seq` finds under the same cutoff but
+/// prefetches each key's bloom block and run slots before reading any.
 pub(crate) fn for_each_hidden_i64(
     pks: &[i64],
     tombstones: &DeletionIndex,
@@ -215,24 +212,11 @@ pub(crate) fn for_each_hidden_i64(
     min_delete_seq_to_apply: Option<i64>,
     mut on_hidden: impl FnMut(usize),
 ) {
-    if min_delete_seq_to_apply.is_none() {
-        tombstones.get_batch(pks, |i, tombstone| {
-            if !tombstone_visible(tombstone, insert_record_handling, None) {
-                on_hidden(i);
-            }
-        });
-    } else {
-        for (i, &pk) in pks.iter().enumerate() {
-            if !is_pk_visible_i64(
-                pk,
-                tombstones,
-                insert_record_handling,
-                min_delete_seq_to_apply,
-            ) {
-                on_hidden(i);
-            }
+    tombstones.get_batch_with_min_seq(pks, min_delete_seq_to_apply, |i, tombstone| {
+        if !tombstone_visible(tombstone, insert_record_handling, min_delete_seq_to_apply) {
+            on_hidden(i);
         }
-    }
+    });
 }
 
 /// Check if a row with the given byte key is visible (not deleted, or re-inserted after deletion).
