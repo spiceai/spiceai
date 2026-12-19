@@ -1537,8 +1537,10 @@ mod tests {
     /// Regression test for #17396: unparsing is top-down, and each row limit was
     /// written over the one already on the query, so `LIMIT 3 OFFSET 2` over
     /// `LIMIT 5` came out as `LIMIT 5 OFFSET 2` and returned five rows. Stacked
-    /// limits are merged, and a limit that runs before another clause is refused.
-    /// Guards the fork's row-limit fix (spiceai/datafusion#331).
+    /// limits are merged, and a limit that runs before another clause reads its
+    /// rows from a named derived table (spiceai/datafusion#269), so the outer
+    /// clause cannot decide which rows the limit keeps. Guards the fork's
+    /// row-limit fixes (spiceai/datafusion#331, spiceai/datafusion#269).
     #[tokio::test]
     async fn stacked_row_limits_return_the_plans_rows() {
         let a: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
@@ -1569,6 +1571,33 @@ mod tests {
                     .expect("build"),
             ),
             (
+                // A sort over a limit runs after it. One `SELECT` cannot state that,
+                // because its `ORDER BY` would decide which rows the `LIMIT` keeps,
+                // so the limited rows come from a derived table.
+                "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // Rows are compared as sets, so the outer limit is what makes a
+                // lost outer sort visible: it keeps 3 and 2, not 1 and 2.
+                "LIMIT 2 over ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("outer limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
                 "UNION ALL of (a LIMIT 1) and b",
                 LogicalPlanBuilder::from(
                     sorted()
@@ -1587,25 +1616,6 @@ mod tests {
         for (shape, plan) in &shapes {
             assert_unparsed_sql_returns_the_plans_rows(shape, plan, &tables).await;
         }
-
-        // A sort over a limit runs after it, which one `SELECT` cannot state:
-        // its `ORDER BY` would decide which rows the `LIMIT` keeps.
-        let sort_over_limit = sorted()
-            .limit(0, Some(3))
-            .expect("limit")
-            .sort(vec![col("a.id").sort(false, false)])
-            .expect("outer sort")
-            .build()
-            .expect("build");
-        let error = Unparser::new(&DefaultDialect {})
-            .plan_to_sql(&sort_over_limit)
-            .expect_err("a sort over a limit has no single-SELECT spelling");
-        assert!(
-            error
-                .to_string()
-                .contains("Unparsing a row limit below another row limit or sort"),
-            "refused for another reason: {error}"
-        );
     }
 
     /// Regression test for #17399: a join input that projects a filtered scan
@@ -2648,6 +2658,39 @@ mod tests {
         &sql[start..]
     }
 
+    /// The alias the unparser gave a derived table itself (`) AS derived_limit`,
+    /// spiceai/datafusion#269), when that alias is what qualifies `reference`.
+    ///
+    /// A shape with no relation alias of its own can still reach the enclosing
+    /// scope through a derived table the unparser named, and then the enclosing
+    /// reference is qualified by that name. The derived table still has to name
+    /// the column half, so the guard strips the qualifier the statement chose.
+    fn derived_alias_qualifying<'a>(sql: &'a str, reference: &str) -> Option<&'a str> {
+        from_clause(sql)
+            .match_indices(") AS ")
+            .find_map(|(at, marker)| {
+                let rest = &from_clause(sql)[at + marker.len()..];
+                let alias = if let Some(quote @ ('"' | '`')) = rest.chars().next() {
+                    let close = rest[1..].find(quote)?;
+                    &rest[1..=close]
+                } else {
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    &rest[..end]
+                };
+                let qualifies = !alias.is_empty()
+                    && [
+                        format!("{alias}."),
+                        format!("\"{alias}\"."),
+                        format!("`{alias}`."),
+                    ]
+                    .iter()
+                    .any(|prefix| reference.starts_with(prefix.as_str()));
+                qualifies.then_some(alias)
+            })
+    }
+
     /// The column half of a reference the enclosing scope qualifies by `relation`.
     ///
     /// Spelled as the three ways a dialect writes the relation name rather than by
@@ -2741,6 +2784,10 @@ mod tests {
                     // enclosing scope uses. `AS <column>` cannot be satisfied by the
                     // derived table's own alias — that names the relation, not a column,
                     // and it is a different identifier (`derived_projection`, `x`).
+                    let relation = match relation {
+                        Some(relation) => Some(relation),
+                        None => derived_alias_qualifying(&sql, reference),
+                    };
                     let column = column_of(reference, relation);
                     let binding = format!("AS {column}");
                     let Some(binding_at) = sql.find(&binding) else {
