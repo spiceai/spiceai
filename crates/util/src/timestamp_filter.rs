@@ -117,6 +117,54 @@ fn convert_timestamp_expr(
     }
 }
 
+/// The string `col` with an ISO 8601 *basic* (compact) spelling rewritten to the
+/// extended spelling, so the timestamp cast parses it.
+///
+/// ISO 8601 writes a calendar date as `YYYY-MM-DD` (extended) or `YYYYMMDD`
+/// (basic), and a date-time as `YYYYMMDDTHHMMSS` with optional fraction and
+/// offset. Arrow's timestamp parser only reads the extended spelling and fails
+/// the whole filter on a basic one (`timestamp must contain at least 10
+/// characters` for `YYYYMMDD`). Each rewrite only fires on a basic spelling:
+/// an extended value has `-` after the year, `:` in its time, or `:` in its
+/// offset, so it passes through unchanged and keeps its current behaviour,
+/// errors included. A basic offset `+HHMM`/`-HHMM` gains its colon.
+fn iso8601_extended_spelling(col: Expr) -> Expr {
+    use datafusion::functions::regex::expr_fn::regexp_replace;
+    let date = regexp_replace(
+        col,
+        lit("^([0-9]{4})([0-9]{2})([0-9]{2})"),
+        lit("${1}-${2}-${3}"),
+        None,
+    );
+    // `THHMM[SS]`: with seconds.
+    let time = regexp_replace(
+        date,
+        lit(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2})(\d{2})(\d{2}(?:\.\d+)?|\.\d+)"),
+        lit("${1}T${2}:${3}:${4}"),
+        None,
+    );
+    // `THHMM` without seconds, followed by the end or a zone.
+    let time = regexp_replace(
+        time,
+        lit(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2})(\d{2})($|[Zz]|[+-])"),
+        lit("${1}T${2}:${3}:00${4}"),
+        None,
+    );
+    // `THH` without minutes, followed by the end or a zone.
+    let time = regexp_replace(
+        time,
+        lit(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2})($|[Zz]|[+-])"),
+        lit("${1}T${2}:00:00${3}"),
+        None,
+    );
+    regexp_replace(
+        time,
+        lit(r"([+-]\d{2})(\d{2})$"),
+        lit("${1}:${2}"),
+        None,
+    )
+}
+
 /// `CAST(col AS Timestamp(ns)) op <timestamp_in_nanos>`.
 #[expect(clippy::cast_possible_truncation)]
 fn instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: Operator) -> Expr {
@@ -148,7 +196,7 @@ fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: O
     let bound_micros = bound.div_euclid(1_000);
     let micros = || {
         cast(
-            ident(time_column),
+            iso8601_extended_spelling(ident(time_column)),
             DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
         )
     };
@@ -161,7 +209,7 @@ fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: O
     let within_bound_micro = || {
         binary_expr(micros(), Operator::Eq, micros_bound()).and(binary_expr(
             try_cast(
-                ident(time_column),
+                iso8601_extended_spelling(ident(time_column)),
                 DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None),
             ),
             op,
@@ -197,16 +245,30 @@ fn iso8601_text_superset(
     op: Operator,
 ) -> Option<Expr> {
     let day = chrono::DateTime::from_timestamp_nanos(timestamp_in_nanos as i64).date_naive();
+    // A basic-format value starts `YYYYMMDD`, and `'0' > '-'`, so within one
+    // calendar year it sorts after every extended value of that year. For `>`/`>=`
+    // that only widens the bound, which stays a superset. For `<`/`<=` an expired
+    // basic value of the bound's own year sorts after a `YYYY-MM-DD` literal of
+    // that year, so the bound moves up to January 1 of the year after next: every
+    // value before the bound has a local date at most one day after it, so its
+    // year is at most the bound's year + 1 (when the bound is December 31), and
+    // both spellings of that year sort before `<next year + 1>-01-01`.
     let (text_op, date) = match op {
-        Operator::Gt | Operator::GtEq => {
-            (Operator::GtEq, day.checked_sub_days(chrono::Days::new(1))?)
-        }
+        Operator::Gt | Operator::GtEq => (
+            Operator::GtEq,
+            day.checked_sub_days(chrono::Days::new(1))?
+                .format("%Y-%m-%d")
+                .to_string(),
+        ),
         Operator::Lt | Operator::LtEq => {
-            (Operator::Lt, day.checked_add_days(chrono::Days::new(2))?)
+            let year = chrono::Datelike::year(&day).checked_add(2)?;
+            if !(0..=9999).contains(&year) {
+                return None;
+            }
+            (Operator::Lt, format!("{year:04}-01-01"))
         }
         _ => return None,
     };
-    let date = date.format("%Y-%m-%d").to_string();
     let literal = match string_type {
         DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(date)),
         DataType::Utf8View => ScalarValue::Utf8View(Some(date)),
@@ -571,7 +633,64 @@ pub fn parse_iso8601_to_nanos(s: &str) -> Option<u128> {
     if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
         return Some(dt.and_utc().timestamp_nanos_opt()? as u128);
     }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_nanos_opt()? as u128);
+    }
+    // ISO 8601 basic (compact) spellings, read as the extended spelling they name.
+    let extended = iso8601_extended_spelling_str(s);
+    if extended != s {
+        return parse_iso8601_to_nanos(&extended);
+    }
     None
+}
+
+/// [`iso8601_extended_spelling`] on one string, for values read outside a query.
+///
+/// Only a value starting with eight digits (`YYYYMMDD`) is rewritten; anything
+/// else is returned as is.
+fn iso8601_extended_spelling_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.len() < 8 || !bytes[..8].iter().all(u8::is_ascii_digit) {
+        return s.to_string();
+    }
+    let mut out = format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..8]);
+    let rest = &s[8..];
+    if rest.is_empty() {
+        return out;
+    }
+    let Some(time) = rest
+        .strip_prefix(['T', 't', ' '])
+    else {
+        // Not a date-time this rewrite knows; leave the original to fail as before.
+        return s.to_string();
+    };
+    let digits = time.bytes().take_while(u8::is_ascii_digit).count();
+    let (clock, tail) = time.split_at(digits);
+    let clock = match clock.len() {
+        6 => format!("{}:{}:{}", &clock[..2], &clock[2..4], &clock[4..]),
+        4 if tail.is_empty() || tail.starts_with(['Z', 'z', '+', '-']) => {
+            format!("{}:{}:00", &clock[..2], &clock[2..])
+        }
+        2 if tail.is_empty() || tail.starts_with(['Z', 'z', '+', '-']) => {
+            format!("{clock}:00:00")
+        }
+        _ => return s.to_string(),
+    };
+    out.push('T');
+    out.push_str(&clock);
+    // A basic offset `+HHMM` gains its colon.
+    let tail_bytes = tail.as_bytes();
+    if tail_bytes.len() == 5
+        && matches!(tail_bytes[0], b'+' | b'-')
+        && tail_bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        out.push_str(&tail[..3]);
+        out.push(':');
+        out.push_str(&tail[3..]);
+    } else {
+        out.push_str(tail);
+    }
+    out
 }
 
 #[cfg(test)]
