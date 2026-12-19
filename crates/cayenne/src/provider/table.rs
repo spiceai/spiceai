@@ -33750,6 +33750,12 @@ impl CayenneTableProvider {
         min_files: usize,
         max_batch: usize,
     ) -> OrphanDvSweepPass {
+        // Only the instance that writes the table removes its deletion vectors; on any
+        // other the catalog refuses the removal.
+        if !self.table_writes.allows() {
+            return OrphanDvSweepPass::Complete;
+        }
+
         let Some((floor, orphaned)) = self.capture_orphan_dv_candidates(max_batch).await else {
             return OrphanDvSweepPass::Complete;
         };
