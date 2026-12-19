@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::HashMap;
 use std::fmt::Formatter;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::Weak;
 
+use arrow_schema::DataType;
+use arrow_schema::Field;
+use arrow_schema::SortOptions;
 use datafusion_common::Result as DFResult;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::exec_datafusion_err;
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
@@ -21,6 +26,7 @@ use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
+use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
@@ -31,6 +37,7 @@ use datafusion_physical_plan::PhysicalExpr;
 use datafusion_physical_plan::apply_expression_roots;
 use datafusion_physical_plan::filter_pushdown::FilterPushdownPropagation;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
+use datafusion_physical_plan::metrics::Count;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use object_store::ObjectStore;
 use object_store::path::Path;
@@ -62,6 +69,40 @@ use crate::convert::schema::calculate_physical_schema;
 use crate::metrics::PATH_LABEL;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
+
+/// Immutable within a two-pass scan. The reader factory is resolved once, by
+/// the first partition, even if the store registry changes between passes.
+#[derive(Clone)]
+pub(super) struct RowAddresses {
+    pub(super) files: Arc<HashMap<Path, u64>>,
+    reader: Arc<OnceLock<AddressReader>>,
+    pub(super) payload_rows: Option<Count>,
+}
+
+struct AddressReader {
+    factory: Arc<dyn VortexReaderFactory>,
+    share_caches: bool,
+}
+
+/// A cloned source can retain the same caches while resolving a different
+/// store at execution. Even the store URL and file metadata can be identical.
+#[derive(Clone)]
+enum ReaderOrigin {
+    Store(Weak<dyn ObjectStore>),
+    Factory(Weak<dyn VortexReaderFactory>),
+}
+
+impl ReaderOrigin {
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Store(a), Self::Store(b)) => a.ptr_eq(b),
+            (Self::Factory(a), Self::Factory(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+const ADDRESS_FIELDS: [&str; 2] = ["__vortex_file_ordinal", "__vortex_row_index"];
 
 /// Execution plan for reading one or more Vortex files, intended to be consumed by [`DataSourceExec`].
 ///
@@ -107,6 +148,13 @@ pub struct VortexSource {
     runtime_access_plan_provider: Option<Arc<dyn VortexRuntimeAccessPlanProvider>>,
     /// Column whose equality predicates are answered from per-file key blocks.
     key_column: Option<Arc<str>>,
+    /// Leading Top-K key in the file schema. This is a scheduling hint only.
+    topk_order: Option<(usize, SortOptions)>,
+    /// Identity of the sort's dynamic filter, shared by its remapped children.
+    topk_filter: Option<u64>,
+    addresses: Option<RowAddresses>,
+    /// Shared across independent address maps made from this source.
+    address_cache_origin: Arc<OnceLock<ReaderOrigin>>,
 }
 
 impl VortexSource {
@@ -141,6 +189,10 @@ impl VortexSource {
             allow_repartitioning: true,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_order: None,
+            topk_filter: None,
+            addresses: None,
+            address_cache_origin: Arc::default(),
         }
     }
 
@@ -248,6 +300,132 @@ impl VortexSource {
     pub fn with_key_column(mut self, column: impl Into<Arc<str>>) -> Self {
         self.key_column = Some(column.into());
         self
+    }
+
+    /// Visit promising files first without advertising any row ordering. Only
+    /// the sort itself can identify which dynamic predicate is its threshold.
+    #[must_use]
+    pub fn with_topk_order(
+        mut self,
+        column: usize,
+        options: SortOptions,
+        filter_id: Option<u64>,
+    ) -> Self {
+        self.topk_order = Some((column, options));
+        self.topk_filter = filter_id;
+        self
+    }
+
+    /// A projection change rebuilds the producing sort with new column
+    /// indices. Point both copies of its pushed predicate at that new sort,
+    /// preserving the scan-side remapping and every other predicate.
+    ///
+    /// # Errors
+    /// Returns an error if the dynamic predicate cannot be rebound.
+    pub fn rebind_topk_filter(
+        mut self,
+        replacement: &Arc<DynamicFilterPhysicalExpr>,
+    ) -> DFResult<Self> {
+        let Some(id) = self.topk_filter else {
+            return Ok(self);
+        };
+        let rebind = |predicate: PhysicalExprRef| {
+            predicate
+                .transform_down(|expr| {
+                    if expr.is::<DynamicFilterPhysicalExpr>() && expr.expression_id() == Some(id) {
+                        let children = expr.children().into_iter().cloned().collect();
+                        Ok(Transformed::yes(
+                            Arc::clone(replacement).with_new_children(children)?,
+                        ))
+                    } else {
+                        Ok(Transformed::no(expr))
+                    }
+                })
+                .data()
+        };
+        self.full_predicate = self.full_predicate.map(rebind).transpose()?;
+        self.vortex_predicate = self.vortex_predicate.map(rebind).transpose()?;
+        self.topk_filter = replacement.expression_id();
+        Ok(self)
+    }
+
+    /// Project physical file columns followed by two non-null `UInt64` columns:
+    /// the snapshot's file ordinal and the row's zero-based offset in that
+    /// file, before any selection or filter. Byte ranges share file ordinals.
+    #[must_use]
+    pub fn with_row_addresses(
+        mut self,
+        columns: &[usize],
+        files: HashMap<Path, u64>,
+    ) -> Option<Self> {
+        let schema = self.table_schema.file_schema();
+        if schema.fields().len() != self.table_schema.table_schema().fields().len()
+            || ADDRESS_FIELDS
+                .iter()
+                .any(|name| schema.index_of(name).is_ok())
+        {
+            return None;
+        }
+        self.table_schema = TableSchema::builder(Arc::clone(schema))
+            .with_virtual_columns(
+                ADDRESS_FIELDS
+                    .map(|name| {
+                        Field::new(name, DataType::UInt64, false).with_metadata(HashMap::from([(
+                            "ARROW:extension:name".to_string(),
+                            format!("vortex.{name}"),
+                        )]))
+                    })
+                    .to_vec(),
+            )
+            .build();
+        // These scan-local caches use only the path as a key. A second
+        // address map built from the same template may resolve a different
+        // store. Both passes of this map still share all three caches.
+        self.layout_readers = Arc::default();
+        self.natural_split_ranges = Arc::default();
+        self.proven_true_by_file = Arc::default();
+        self.addresses = Some(RowAddresses {
+            files: Arc::new(files),
+            reader: Arc::default(),
+            payload_rows: None,
+        });
+        self.project_with_addresses(columns)
+    }
+
+    fn project_with_addresses(mut self, columns: &[usize]) -> Option<Self> {
+        self.addresses.as_ref()?;
+        let count = self.table_schema.file_schema().fields().len();
+        if columns.iter().any(|&index| index >= count) {
+            return None;
+        }
+        let mut indices = columns.to_vec();
+        indices.extend([count, count + 1]);
+        self.projection = ProjectionExprs::from_indices(&indices, self.table_schema.table_schema());
+        Some(self)
+    }
+
+    /// Re-read selected physical positions from the very same files. The
+    /// first pass has decided all predicates and deletions. In particular
+    /// the final strict Top-K threshold would reject the cutoff row itself.
+    #[must_use]
+    pub fn row_address_gather(&self, columns: &[usize], payload_rows: Count) -> Option<Self> {
+        let mut source = self.clone().project_with_addresses(columns)?;
+        source.addresses.as_mut()?.payload_rows = Some(payload_rows);
+        source.full_predicate = None;
+        source.vortex_predicate = None;
+        source.runtime_access_plan_provider = None;
+        source.key_column = None;
+        source.topk_order = None;
+        source.topk_filter = None;
+        source.df_metrics = ExecutionPlanMetricsSet::new();
+        Some(source)
+    }
+
+    /// Whether two projections share the exact same file-to-ordinal map and
+    /// reader, including across a plan rewrite.
+    #[must_use]
+    pub fn shares_row_addresses(&self, other: &Self) -> bool {
+        matches!((&self.addresses, &other.addresses), (Some(a), Some(b)) if Arc::ptr_eq(&a.files, &b.files))
     }
 
     /// The number of splits this source decodes CONCURRENTLY inside one file scan
@@ -376,6 +554,56 @@ impl VortexSource {
 }
 
 impl FileSource for VortexSource {
+    fn reorder_files(&self, mut files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        let Some((column, options)) = self.topk_order else {
+            return files;
+        };
+        let Some(field) = self.table_schema.file_schema().fields().get(column) else {
+            return files;
+        };
+        // A stable ordering preserves equal candidates. Unknown bounds,
+        // including a missing statistic or mismatched type, stay in the
+        // queue. Only FilePruner can exclude a file.
+        files.sort_by(|a, b| {
+            use std::cmp::Ordering;
+
+            let [(null_a, a), (null_b, b)] = [a, b].map(|file| {
+                let stats = file
+                    .statistics
+                    .as_ref()
+                    .and_then(|s| s.column_statistics.get(column));
+                let nulls = options.nulls_first
+                    && stats
+                        .and_then(|s| s.null_count.get_value())
+                        .is_some_and(|&n| n > 0);
+                let bound = stats
+                    .and_then(|s| {
+                        if options.descending {
+                            s.max_value.get_value()
+                        } else {
+                            s.min_value.get_value()
+                        }
+                    })
+                    .filter(|v| !v.is_null() && &v.data_type() == field.data_type());
+                (nulls, bound)
+            });
+            null_b.cmp(&null_a).then_with(|| match (a, b) {
+                (Some(a), Some(b)) => {
+                    let order = a.partial_cmp(b).unwrap_or(Ordering::Equal);
+                    if options.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+        });
+        files
+    }
+
     fn create_file_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,
@@ -391,10 +619,31 @@ impl FileSource for VortexSource {
             .as_ref()
             .map_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory), Arc::clone);
 
-        let vortex_reader_factory = self.vortex_reader_factory.as_ref().map_or_else(
-            || Arc::new(DefaultVortexReaderFactory::new(object_store)),
-            Arc::clone,
-        );
+        let reader = |object_store| {
+            self.vortex_reader_factory.as_ref().map_or_else(
+                || {
+                    Arc::new(DefaultVortexReaderFactory::new(object_store))
+                        as Arc<dyn VortexReaderFactory>
+                },
+                Arc::clone,
+            )
+        };
+        let (vortex_reader_factory, share_caches) = if let Some(addresses) = &self.addresses {
+            let pinned = addresses.reader.get_or_init(|| {
+                let origin = self.vortex_reader_factory.as_ref().map_or_else(
+                    || ReaderOrigin::Store(Arc::downgrade(&object_store)),
+                    |factory| ReaderOrigin::Factory(Arc::downgrade(factory)),
+                );
+                let owner = self.address_cache_origin.get_or_init(|| origin.clone());
+                AddressReader {
+                    factory: reader(object_store),
+                    share_caches: owner.same_as(&origin),
+                }
+            });
+            (Arc::clone(&pinned.factory), pinned.share_caches)
+        } else {
+            (reader(object_store), true)
+        };
 
         let planned_file_count = planned_file_count(&base_config.file_groups);
         let target_partitions = self.effective_target_partitions(base_config);
@@ -427,8 +676,16 @@ impl FileSource for VortexSource {
             natural_split_ranges: Arc::clone(&self.natural_split_ranges),
             has_output_ordering: !base_config.output_ordering.is_empty(),
             expression_convertor: Arc::clone(&self.expression_convertor),
-            file_metadata_cache: self.file_metadata_cache.as_ref().map(Arc::clone),
-            segment_cache: self.segment_cache.as_ref().map(Arc::clone),
+            file_metadata_cache: self
+                .file_metadata_cache
+                .as_ref()
+                .filter(|_| share_caches)
+                .cloned(),
+            segment_cache: self
+                .segment_cache
+                .as_ref()
+                .filter(|_| share_caches)
+                .cloned(),
             object_store_url: Arc::from(base_config.object_store_url.as_str()),
             projection_pushdown: self.options.projection_pushdown.enabled(),
             scan_concurrency: Some(scan_concurrency),
@@ -436,7 +693,10 @@ impl FileSource for VortexSource {
                 .runtime_access_plan_provider
                 .as_ref()
                 .map(Arc::clone),
-            key_column: self.key_column.as_ref().map(Arc::clone),
+            // The key-block cache also identifies objects by URL and path.
+            key_column: self.key_column.as_ref().filter(|_| share_caches).cloned(),
+            topk_filter: self.topk_filter,
+            addresses: self.addresses.clone(),
             proven_true: ProvenTrue::new(
                 Arc::clone(&self.proven_true_by_file),
                 self.vx_metrics_registry.as_ref(),
@@ -597,6 +857,10 @@ impl FileSource for VortexSource {
         &self,
         projection: &ProjectionExprs,
     ) -> DFResult<Option<Arc<dyn FileSource>>> {
+        // A gather consumes the address pair in the final two positions.
+        if self.addresses.is_some() {
+            return Ok(None);
+        }
         let mut source = self.clone();
         source.projection = self.projection.try_merge(projection)?;
         Ok(Some(Arc::new(source)))
@@ -651,6 +915,59 @@ fn resolve_scan_concurrency(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{ScalarValue, Statistics};
+    use vortex::VortexSessionDefault;
+
+    #[test]
+    fn topk_orders_files_by_bounds_without_dropping_unknowns() {
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, true)]));
+        let file = |name: &str, min, max, nulls| {
+            let mut stats = Statistics::new_unknown(&schema);
+            let ts = &mut stats.column_statistics[0];
+            ts.min_value = Precision::Exact(ScalarValue::Int64(min));
+            ts.max_value = Precision::Inexact(ScalarValue::Int64(max));
+            ts.null_count = Precision::Exact(nulls);
+            PartitionedFile::new(name.to_string(), 100).with_statistics(Arc::new(stats))
+        };
+        let files = vec![
+            PartitionedFile::new("unknown", 100),
+            file("old", Some(0), Some(1), 0),
+            file("overlap", Some(-1), Some(4), 1),
+            file("null", None, None, 3),
+            file("new", Some(2), Some(4), 0),
+        ];
+        let source = VortexSource::new(TableSchema::from(schema), VortexSession::default());
+        let order = |descending, nulls_first| {
+            source
+                .clone()
+                .with_topk_order(
+                    0,
+                    SortOptions {
+                        descending,
+                        nulls_first,
+                    },
+                    None,
+                )
+                .reorder_files(files.clone())
+                .into_iter()
+                .map(|file| file.path().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(true, false),
+            ["overlap", "new", "old", "unknown", "null"]
+        );
+        assert_eq!(
+            order(false, false),
+            ["overlap", "old", "new", "unknown", "null"]
+        );
+        assert_eq!(
+            order(true, true),
+            ["overlap", "null", "new", "old", "unknown"]
+        );
+    }
 
     /// A ceiling high enough not to bind, for the cases under test.
     const UNCAPPED: usize = usize::MAX;

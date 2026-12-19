@@ -59,6 +59,9 @@ use datafusion_physical_plan::{
 };
 use vortex_datafusion::VortexSource;
 
+#[path = "topk_late_materialize.rs"]
+pub(crate) mod topk_late_materialize;
+
 /// Keeps a scan's snapshot directories alive for the FULL lifetime of the scan —
 /// plan-build AND execution. Increments a per-snapshot in-flight-scan ref-count on
 /// creation and decrements it on `Drop` (when the scan's `ExecutionPlan` and all its
