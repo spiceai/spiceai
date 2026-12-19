@@ -118,7 +118,10 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
             self.chat_request(req).instrument(span.clone()).await
         } else {
             req.max_tokens = Some(300);
-            let result = self.chat_request(req.clone()).instrument(span.clone()).await;
+            let result = self
+                .chat_request(req.clone())
+                .instrument(span.clone())
+                .await;
             // A model the name does not mark as reasoning, behind an endpoint the API base does
             // not identify, may still refuse `max_tokens`: ask once more with the parameter the
             // error names instead of failing the load.
