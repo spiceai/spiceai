@@ -45749,7 +45749,11 @@ impl CayenneTableProvider {
         let fresh_for_caller = |read: ReplicaHeadRead| {
             strict_requested_at.is_some_and(|requested_at| read.sent_at >= requested_at)
         };
+        // On a copy the follower switches versions, not this table's read, so an
+        // earlier confirmation does not cover the version published since. The
+        // comparison below sends no request there.
         if !reload_incomplete
+            && !self.follows_late_arrival()
             && self
                 .replica_served_read
                 .lock()
