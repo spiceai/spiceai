@@ -566,7 +566,6 @@ impl<K: TombstoneKey> TombstoneRuns<K> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn run_count(&self) -> usize {
         self.runs.len()
     }
@@ -697,6 +696,11 @@ impl InMemTombstones {
     /// Whether background maintenance has a fold or a Bloom rebuild to do.
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.int64_pk.needs_maintenance() || self.row_keys.needs_maintenance()
+    }
+
+    /// Frozen runs across both key maps (temporary timing instrumentation).
+    pub(crate) fn run_count(&self) -> usize {
+        self.int64_pk.run_count() + self.row_keys.run_count()
     }
 
     /// Plan one maintenance step. CPU-bound; runs off the publish lock.
@@ -1023,6 +1027,11 @@ impl MemTier {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.segments.is_empty() && self.tombstones.is_empty()
+    }
+
+    /// Frozen tombstone runs in this tier (temporary timing instrumentation).
+    pub(crate) fn tombstone_run_count(&self) -> usize {
+        self.tombstones.run_count()
     }
 
     /// Whether this tier's tombstones have background maintenance to do.

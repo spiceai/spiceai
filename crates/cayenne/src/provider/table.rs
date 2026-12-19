@@ -52559,27 +52559,48 @@ impl CayenneTableProvider {
         }
         let mem_tier = Arc::clone(&self.mem_tier);
         let locks = Arc::clone(&self.mem_tier_publish_locks);
+        let table_name = self.table_metadata.table_name.clone();
         tokio::spawn(async move {
+            let task_start = Instant::now();
             loop {
                 loop {
                     let tier = mem_tier.shard(shard_id).load_full();
                     let (tx, rx) = tokio::sync::oneshot::channel();
+                    let plan_start = Instant::now();
                     rayon::spawn(move || {
                         let _ = tx.send(tier.plan_tombstone_maintenance());
                     });
                     let Ok(Some(step)) = rx.await else {
                         break;
                     };
+                    record_cayenne_write_phase(&table_name, "tombstone_maint_plan", plan_start);
+                    let lock_wait_start = Instant::now();
                     let replaced = {
                         let _publish = locks[shard_id].lock().await;
+                        record_cayenne_write_phase(
+                            &table_name,
+                            "tombstone_maint_lock_wait",
+                            lock_wait_start,
+                        );
+                        let held_start = Instant::now();
                         let cur = mem_tier.shard(shard_id).load_full();
-                        match cur.with_tombstone_maintenance(&step) {
+                        let replaced = match cur.with_tombstone_maintenance(&step) {
                             Some(next) => {
                                 mem_tier.shard(shard_id).store(Arc::new(next));
                                 Some(cur)
                             }
                             None => None,
-                        }
+                        };
+                        record_cayenne_write_phase(
+                            &table_name,
+                            if replaced.is_some() {
+                                "tombstone_maint_install"
+                            } else {
+                                "tombstone_maint_discard"
+                            },
+                            held_start,
+                        );
+                        replaced
                     };
                     // Free the folded inputs and the replaced tier off the runtime.
                     rayon::spawn(move || drop((step, replaced)));
@@ -52596,6 +52617,7 @@ impl CayenneTableProvider {
                     break;
                 }
             }
+            record_cayenne_write_phase(&table_name, "tombstone_maint_task", task_start);
             // A table dropped meanwhile leaves this task the tiers' last owner.
             rayon::spawn(move || drop(mem_tier));
         });
@@ -52914,7 +52936,17 @@ impl CayenneTableProvider {
             // work out of this lock-held section matters: the apply is the CDC
             // throughput bottleneck (an eager lock-held O(tier) re-filter
             // measured ~72% of `cdc_path_inmemory`).
+            // Temporary timing instrumentation: the run count after this append,
+            // recorded as milliseconds so the phase histogram carries it.
+            let runs_after = next.tombstone_run_count();
             self.mem_tier.shard(shard_id).store(Arc::new(next));
+            telemetry::cayenne::track_write_phase_duration(
+                Duration::from_millis(u64::try_from(runs_after).unwrap_or(u64::MAX)),
+                &[
+                    telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
+                    telemetry::KeyValue::new("phase", "tombstone_runs_after_append"),
+                ],
+            );
             self.schedule_mem_tier_tombstone_maintenance(shard_id);
             // §5 Phase 6: record this shard's kept keys into the cached sharded
             // existence index for THIS shard, still UNDER `locks[shard_id]`, so the
