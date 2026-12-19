@@ -1,0 +1,156 @@
+name: huggingface-hub-mock
+duration: 1s
+description: >
+  Hugging Face datasets (`hf://`) read a Hub that a Spicepod `hf_endpoint`
+  names (a mock here). A dataset reads its file's rows. A download that the Hub
+  redirects to a link-local address is refused, and the dataset is in `Error`
+  with a message that names the refused address; a redirect to another path on
+  the Hub's own host is followed. The `HF_TOKEN` of the environment never goes
+  to a Spicepod `hf_endpoint`, while a Spicepod `hf_token` does.
+
+sources:
+  hub: { kind: mock-http }
+
+variants:
+  hub:
+    env: { HF_TOKEN: hf_env_token }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-hub-mock
+  datasets:
+    - from: hf://datasets/acme/small@1111111111111111111111111111111111111111/data.csv
+      name: ok
+      params: { hf_endpoint: '${sources.hub.url}' }
+    - from: hf://datasets/acme/small@1111111111111111111111111111111111111111/moved.csv
+      name: moved
+      params: { hf_endpoint: '${sources.hub.url}' }
+    - from: hf://datasets/acme/small@1111111111111111111111111111111111111111/redirected.csv
+      name: redirected
+      params: { hf_endpoint: '${sources.hub.url}' }
+    - from: hf://datasets/acme/small@1111111111111111111111111111111111111111/token.csv
+      name: own_token
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_pod_token }
+
+steps:
+  # The Hub's API for one commit of `acme/small`, its files and their git blob ids.
+  - source-exec:
+      hub:
+        - |
+          path: /api/datasets/acme/small/revision/1111111111111111111111111111111111111111
+          method: GET
+          headers: { content-type: application/json }
+          body: '{"id":"acme/small","sha":"1111111111111111111111111111111111111111","lastModified":"2026-01-02T03:04:05.000Z","siblings":[{"rfilename":"data.csv","blobId":"3a1724cfa4e8e035dbf28cf2c573522d1692f6ef","size":23},{"rfilename":"moved.csv","blobId":"506f9652ee1b5bd1c53f55af182a60470e074f67","size":16},{"rfilename":"redirected.csv","blobId":"506f9652ee1b5bd1c53f55af182a60470e074f67","size":16},{"rfilename":"token.csv","blobId":"6df3cc4e608af2dc6e9efa324d5e816d4177dc82","size":16}]}'
+        - |
+          path: /api/datasets/acme/small/paths-info/1111111111111111111111111111111111111111
+          method: POST
+          headers: { content-type: application/json }
+          body: '[{"type":"file","oid":"3a1724cfa4e8e035dbf28cf2c573522d1692f6ef","size":23,"path":"data.csv"},{"type":"file","oid":"506f9652ee1b5bd1c53f55af182a60470e074f67","size":16,"path":"moved.csv"},{"type":"file","oid":"506f9652ee1b5bd1c53f55af182a60470e074f67","size":16,"path":"redirected.csv"},{"type":"file","oid":"6df3cc4e608af2dc6e9efa324d5e816d4177dc82","size":16,"path":"token.csv"}]'
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/data.csv
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"3a1724cfa4e8e035dbf28cf2c573522d1692f6ef"' }
+          body: "id,name\n1,alpha\n2,beta\n"
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/token.csv
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"6df3cc4e608af2dc6e9efa324d5e816d4177dc82"' }
+          body: "id,name\n3,gamma\n"
+        # The ranges the connector reads: the first byte, to check the file is there, the first
+        # MiB, for the CSV header, and the whole file, for a query. (A mock route answers whatever
+        # `Range` asks, so each range gets a route.)
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/data.csv
+          headers-match: { range: bytes=0-0 }
+          status: 206
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"3a1724cfa4e8e035dbf28cf2c573522d1692f6ef"', content-range: bytes 0-0/23 }
+          body: i
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/token.csv
+          headers-match: { range: bytes=0-0 }
+          status: 206
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"6df3cc4e608af2dc6e9efa324d5e816d4177dc82"', content-range: bytes 0-0/16 }
+          body: i
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/data.csv
+          headers-match: { range: bytes=0-1048575 }
+          status: 206
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"3a1724cfa4e8e035dbf28cf2c573522d1692f6ef"', content-range: bytes 0-22/23 }
+          body: "id,name\n1,alpha\n2,beta\n"
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/data.csv
+          headers-match: { range: bytes=0-22 }
+          status: 206
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"3a1724cfa4e8e035dbf28cf2c573522d1692f6ef"', content-range: bytes 0-22/23 }
+          body: "id,name\n1,alpha\n2,beta\n"
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/token.csv
+          headers-match: { range: bytes=0-1048575 }
+          status: 206
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"6df3cc4e608af2dc6e9efa324d5e816d4177dc82"', content-range: bytes 0-15/16 }
+          body: "id,name\n3,gamma\n"
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/token.csv
+          headers-match: { range: bytes=0-15 }
+          status: 206
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', etag: '"6df3cc4e608af2dc6e9efa324d5e816d4177dc82"', content-range: bytes 0-15/16 }
+          body: "id,name\n3,gamma\n"
+        # A redirect to another path on the Hub's own host.
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/moved.csv
+          status: 302
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', x-linked-etag: '"506f9652ee1b5bd1c53f55af182a60470e074f67"', location: '${sources.hub.url}/cdn/moved.csv' }
+        - |
+          path: /cdn/moved.csv
+          headers: { etag: '"506f9652ee1b5bd1c53f55af182a60470e074f67"' }
+          body: "id,name\n4,delta\n"
+        - |
+          path: /cdn/moved.csv
+          headers-match: { range: bytes=0-0 }
+          status: 206
+          headers: { etag: '"506f9652ee1b5bd1c53f55af182a60470e074f67"', content-range: bytes 0-0/16 }
+          body: i
+        - |
+          path: /cdn/moved.csv
+          headers-match: { range: bytes=0-1048575 }
+          status: 206
+          headers: { etag: '"506f9652ee1b5bd1c53f55af182a60470e074f67"', content-range: bytes 0-15/16 }
+          body: "id,name\n4,delta\n"
+        - |
+          path: /cdn/moved.csv
+          headers-match: { range: bytes=0-15 }
+          status: 206
+          headers: { etag: '"506f9652ee1b5bd1c53f55af182a60470e074f67"', content-range: bytes 0-15/16 }
+          body: "id,name\n4,delta\n"
+        # A redirect to the link-local cloud metadata address.
+        - |
+          path: /datasets/acme/small/resolve/1111111111111111111111111111111111111111/redirected.csv
+          status: 302
+          headers: { x-repo-commit: '1111111111111111111111111111111111111111', location: 'http://169.254.169.254/latest/x' }
+  - start: { ready: false }
+
+  - query: SELECT id, name FROM ok ORDER BY id
+    expect: { rows: [['1', alpha], ['2', beta]] }
+    eventually: 60s
+  - query: SELECT id, name FROM moved
+    expect: { rows: [['4', delta]] }
+    eventually: 60s
+  - query: SELECT id, name FROM own_token
+    expect: { rows: [['3', gamma]] }
+    eventually: 60s
+  - assert-status:
+      dataset: redirected
+      status: Error
+      message-contains: "the download of 'redirected.csv' redirected to http://169.254.169.254, a private, loopback, or link-local address, which was not followed"
+    eventually: 60s
+
+  # The environment's token never reached the Spicepod's endpoint, on any of the six reads of
+  # each file; the Spicepod's own token did.
+  - source-query: { hub: header /datasets/acme/small/resolve/1111111111111111111111111111111111111111/data.csv authorization }
+    expect: { rows: [[null], [null], [null], [null], [null], [null]] }
+  - source-query: { hub: header /cdn/moved.csv authorization }
+    expect: { rows: [[null], [null], [null], [null], [null], [null]] }
+  - source-query: { hub: header /datasets/acme/small/resolve/1111111111111111111111111111111111111111/token.csv authorization }
+    expect: { rows: [['Bearer hf_pod_token'], ['Bearer hf_pod_token'], ['Bearer hf_pod_token'], ['Bearer hf_pod_token'], ['Bearer hf_pod_token'], ['Bearer hf_pod_token']] }
+  # A file is read by its revision and path, with no listing of the repository's tree.
+  - source-query: { hub: count /api/datasets/acme/small/tree/1111111111111111111111111111111111111111 }
+    expect: { rows: [['0']] }

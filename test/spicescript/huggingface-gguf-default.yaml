@@ -1,5 +1,5 @@
 name: huggingface-gguf-default
-duration: 5s
+duration: 3s
 description: >
   A Hugging Face GGUF repository named with no `files` loads the quantization
   llama.cpp's `-hf` loads, `Q4_K_M`, and not the largest the machine holds:
@@ -17,12 +17,22 @@ spicepod:
   models:
     - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
       name: qwen3
+    # The same repository, one quantization named in `files`.
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3_q8
+      files: [{ path: Q8_0 }]
+    # A quantization the repository does not have.
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3_bad
+      files: [{ path: Q9_X }]
 
 steps:
-  - start: { ready-timeout: 600s }
+  # `qwen3_bad` fails, so wait only for HTTP, then for the other models to answer.
+  - start: { ready: false }
   - assert-log:
       count:
         "INFO .*Model 'qwen3' loads quantization Q4_K_M \\(1 file, 0\\.4 GB\\) from Hugging Face repo 'unsloth/Qwen3-0\\.6B-GGUF', the quantization a model with no `files` loads: its Q4_K_M, as llama\\.cpp loads it\\. To load another of its 26 complete GGUF quantizations, name it in the model's `files`: BF16 \\(1\\.2 GB\\), ": 1
+    eventually: 600s
   - http:
       method: POST
       path: /v1/chat/completions
@@ -34,6 +44,9 @@ steps:
         - { pointer: /choices/0/message/content, equals: '144' }
         - { pointer: /choices/0/finish_reason, equals: stop }
         - { pointer: /choices/0/message/reasoning_content, exists: false }
+      # With reasoning off, no completion token is a reasoning token.
+      body-lacks: '"reasoning_tokens"\s*:\s*[1-9]'
+    eventually: 600s
   # No `reasoning_effort`: the model's own default, which for Qwen3 is to reason.
   - http:
       method: POST
@@ -47,6 +60,8 @@ steps:
       body-matches: '"content"\s*:\s*"[^"]*\b144\b|"finish_reason"\s*:\s*"length"'
       json:
         - { pointer: /choices/0/message/reasoning_content, matches: '\S' }
+        # The reasoning tokens are counted, and are part of the 64 completion tokens at most.
+        - { pointer: /usage/completion_tokens_details/reasoning_tokens, above: 0, below: 65 }
   # Qwen3's template takes any level as "reasoning on".
   - http:
       method: POST
@@ -60,3 +75,57 @@ steps:
       body-matches: '"content"\s*:\s*"[^"]*\b144\b|"finish_reason"\s*:\s*"length"'
       json:
         - { pointer: /choices/0/message/reasoning_content, matches: '\S' }
+        # The reasoning tokens are counted, and are part of the 64 completion tokens at most.
+        - { pointer: /usage/completion_tokens_details/reasoning_tokens, above: 0, below: 65 }
+  # The last chunk of a stream that asks for usage counts the reasoning tokens too.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "reasoning_effort": "high", "max_tokens": 64, "stream": true, "stream_options": {"include_usage": true}}'
+    expect:
+      status: 200
+      body-matches: '"reasoning_tokens"\s*:\s*[1-9]'
+
+  # A schema no value satisfies (`minItems` above `maxItems`) is refused before llama.cpp turns
+  # it into a grammar; such a grammar used to make llama.cpp's parser loop without end.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "List some numbers."}], "reasoning_effort": "none", "max_tokens": 16, "response_format": {"type": "json_schema", "json_schema": {"name": "numbers", "strict": true, "schema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "integer"}, "minItems": 5, "maxItems": 2}}, "required": ["items"]}}}}'
+    expect:
+      status: 400
+      body-contains: "minItems 5 above maxItems 2"
+  - http: { path: /health }
+    expect: { status: 200 }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "reasoning_effort": "none", "max_tokens": 16}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '144' }
+
+  # `files` naming a quantization loads it: the log names it and its size.
+  - assert-log:
+      count:
+        "INFO .*Model 'qwen3_q8' loads quantization Q8_0 \\(1 file\\) from Hugging Face repo 'unsloth/Qwen3-0\\.6B-GGUF'\\.": 1
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3_q8", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "reasoning_effort": "none", "max_tokens": 16}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '144' }
+    eventually: 600s
+
+  # A quantization the repository does not offer fails the model, and the error lists the ones
+  # it does.
+  - assert-log:
+      contains: "Failed to download model 'qwen3_bad' from Hugging Face repo 'unsloth/Qwen3-0\\.6B-GGUF' \\(revision '50968a4468ef4233ed78cd7c3de230dd1d61a56b'\\): the repository has no file or quantization 'Q9_X'; its quantizations are BF16, UD-Q8_K_XL, Q8_0, "
+    eventually: 120s
