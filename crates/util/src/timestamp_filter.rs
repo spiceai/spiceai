@@ -160,6 +160,18 @@ fn iso8601_extended_spelling(col: Expr) -> Expr {
     regexp_replace(time, lit(r"([+-]\d{2})(\d{2})$"), lit("${1}:${2}"), None)
 }
 
+/// Render `expr` with the ISO 8601 basic-to-extended rewrite wrapping of
+/// `columns` removed, so a test can assert the comparison itself.
+#[must_use]
+pub fn without_iso8601_rewrite(expr: &str, columns: &[&str]) -> String {
+    let mut out = expr.to_string();
+    for column in columns {
+        let rewritten = iso8601_extended_spelling(ident(*column)).to_string();
+        out = out.replace(&rewritten, column);
+    }
+    out
+}
+
 /// `CAST(col AS Timestamp(ns)) op <timestamp_in_nanos>`.
 #[expect(clippy::cast_possible_truncation)]
 fn instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: Operator) -> Expr {
@@ -711,7 +723,10 @@ mod tests {
             data_type_to_timestamp_format(data_type, unix_scale).expect("format should resolve");
         let converter = TimestampFilterConvert::new("timestamp".to_string(), format, None, None);
         let expr = converter.convert(timestamp, Operator::Gt);
-        assert_eq!(without_iso8601_rewrite(&expr.to_string()), expected);
+        assert_eq!(
+            without_iso8601_rewrite(&expr.to_string(), &["timestamp"]),
+            expected
+        );
     }
 
     #[test]
@@ -912,18 +927,10 @@ mod tests {
         let format = data_type_to_timestamp_format(data_type, None).expect("format resolves");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None)
             .with_day_granular_columns(is_day_granular(data_type), false);
-        without_iso8601_rewrite(&converter.convert_high_water_mark(TS_NANOS).to_string())
-    }
-
-    /// The rendered `expr` with the ISO 8601 basic-to-extended rewrite removed, so
-    /// the expectations read as the comparison itself.
-    fn without_iso8601_rewrite(expr: &str) -> String {
-        let mut out = expr.to_string();
-        for column in ["timestamp", "ts"] {
-            let rewritten = iso8601_extended_spelling(ident(column)).to_string();
-            out = out.replace(&rewritten, column);
-        }
-        out
+        without_iso8601_rewrite(
+            &converter.convert_high_water_mark(TS_NANOS).to_string(),
+            &["ts"],
+        )
     }
 
     #[test]
