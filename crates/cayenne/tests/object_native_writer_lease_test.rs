@@ -1254,6 +1254,141 @@ async fn an_update_run_after_a_takeover_does_not_claim_nothing_changed() {
     );
 }
 
+/// A delete that empties one file and keeps rows of another commits the first
+/// file's removal and a deletion vector for the second together. Here its
+/// commit is held in the network while B takes the dataset over and deletes
+/// `b_deletes` itself; A's commit then reaches a head B moved, so it never
+/// lands. A does not acknowledge it, and refuses queries until it reloads from
+/// what committed, after which it serves what B serves (`b_serves`).
+async fn file_removing_delete_fenced_by_a_takeover(
+    b_deletes: &str,
+    b_serves: impl Iterator<Item = i64> + Clone,
+) {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let table = a
+        .builder(&a.data_url)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: a.data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                // Each insert stays its own file.
+                compaction_trigger_files: 1_000,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the table");
+    a.ctx
+        .register_table(TABLE, Arc::new(table))
+        .expect("register");
+    let data_url = a.data_url.clone();
+    for first in [1, 11, 21] {
+        a.insert(first, first + 9).await.expect("A writes a file");
+    }
+    let b = Instance::start(&objects, "b", LEASE).await;
+    b.open_table(&data_url).await;
+    assert_eq!(b.count_and_sum().await, expected(1..=30));
+
+    let mut reopens = a.native.reopen_watch(TABLE).expect("reopen requests");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    a.requests
+        .arm(Op::Cas, move |path: &Path| path == &head, Fault::Hold);
+    let ctx = a.ctx.clone();
+    let delete = tokio::spawn(async move {
+        ctx.sql(&format!("DELETE FROM {TABLE} WHERE id <= 15"))
+            .await?
+            .collect()
+            .await
+    });
+    let request = tokio::time::timeout(Duration::from_secs(15), a.requests.wait_held(None))
+        .await
+        .expect("A's delete attempts a head CAS");
+
+    let is_lease = |path: &Path| path.as_ref().contains("/leases/");
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests.fail_while(op, is_lease);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        b.open_table(&data_url).await;
+        let deleted = match b
+            .ctx
+            .sql(&format!("DELETE FROM {TABLE} WHERE {b_deletes}"))
+            .await
+        {
+            Ok(frame) => frame.collect().await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        match deleted {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "B never took over; last refusal: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    assert_eq!(b.count_and_sum().await, expected(b_serves.clone()));
+
+    a.requests
+        .deliver(request)
+        .await
+        .expect_err("A's CAS reaches the head B moved");
+    a.requests
+        .answer(request)
+        .expect("A learns its CAS was refused");
+    let deleted = tokio::time::timeout(Duration::from_secs(70), delete)
+        .await
+        .expect("A's delete resolves")
+        .expect("A's delete task");
+    deleted.expect_err("A's delete, which never landed, is not acknowledged");
+    let refused = a
+        .ctx
+        .sql(&format!("SELECT count(*) FROM {TABLE}"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect_err("A refuses queries until it reloads")
+        .to_string();
+    assert!(
+        refused.contains("writes and queries are refused until the dataset reloads"),
+        "{refused}"
+    );
+    tokio::time::timeout(Duration::from_secs(30), reopens.changed())
+        .await
+        .expect("A asks to reload")
+        .expect("the log is open");
+    a.open_table(&data_url).await;
+    assert_eq!(a.count_and_sum().await, expected(b_serves.clone()));
+    assert_eq!(b.count_and_sum().await, expected(b_serves));
+}
+
+/// B removes the file A's delete removes, so the state A's catalog reloads no
+/// longer names it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_removing_delete_fenced_by_a_takeover_that_removed_its_file_is_not_acknowledged() {
+    file_removing_delete_fenced_by_a_takeover("id <= 10", 11..=30).await;
+}
+
+/// B removes another file, so the state A's catalog reloads differs from what
+/// A's table holds in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_removing_delete_fenced_by_a_takeover_that_removed_another_file_is_not_acknowledged()
+{
+    file_removing_delete_fenced_by_a_takeover("id > 20", 1..=20).await;
+}
+
 /// `orders` from one `from`, at the server `host` names.
 fn defined_at(app: &str, host: &str) -> cayenne::DatasetDefinition {
     cayenne::DatasetDefinition::new(app)
@@ -2286,6 +2421,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 digest: None,
                 recorded_statistics: None,
                 partition_values: None,
+                sketch_pending: false,
             }],
         )
         .await

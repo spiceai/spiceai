@@ -67,11 +67,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, Clone, JsonSchema, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
 pub struct TopSamplesParams {
     #[serde(rename = "dataset")]
     /// The SQL dataset to sample data from.
     pub tbl: String,
-    /// The number of rows, each with distinct values per column, to sample.
+    /// The number of rows to return.
     pub limit: usize,
 
     /// How to order the samples before retrieving the top N.

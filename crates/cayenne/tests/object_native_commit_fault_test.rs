@@ -1990,6 +1990,97 @@ mod data_path {
         }
     }
 
+    /// A delete that empties one file and keeps five rows of another, so its
+    /// commit takes the first file out and writes a vector for the second,
+    /// whose commit lands, or does not, with its response lost while the head
+    /// cannot be read. The delete is not acknowledged, and the table refuses
+    /// queries until it reloads, then serves what the store holds.
+    async fn file_removing_delete_with_lost_response(landed: bool) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let placed = place_with_config(
+            &store,
+            &shared,
+            "orders",
+            true,
+            None,
+            false,
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                // Each insert stays its own file.
+                compaction_trigger_files: 1_000,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        insert(&placed.ctx, "orders", 1, 10)
+            .await
+            .expect("first file");
+        insert(&placed.ctx, "orders", 11, 20)
+            .await
+            .expect("second file");
+        let before: Vec<(i64, i64)> = (1..=20).map(|id| (id, id * 10)).collect();
+        assert_eq!(rows(&placed.ctx).await, before);
+        let mut reopens = native.reopen_watch("orders").expect("reopen requests");
+        let head = dataset_head(&native, "orders");
+        let cas_head = head.clone();
+        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Hold);
+        let ctx = placed.ctx.clone();
+        let delete = tokio::spawn(async move {
+            ctx.sql("DELETE FROM orders WHERE id <= 15")
+                .await?
+                .collect()
+                .await
+        });
+        let request =
+            tokio::time::timeout(std::time::Duration::from_secs(15), faults.wait_held(None))
+                .await
+                .expect("the delete attempts a head CAS");
+        let get_head = head.clone();
+        faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
+        if landed {
+            faults.deliver(request).await.expect("the delete lands");
+        } else {
+            let retry_head = head.clone();
+            faults.fail_while(Op::Cas, move |path: &Path| path == &retry_head);
+        }
+        faults.drop_response(request).expect("the response is lost");
+        let deleted = tokio::time::timeout(std::time::Duration::from_secs(70), delete)
+            .await
+            .expect("the delete resolves")
+            .expect("the delete task");
+        deleted.expect_err("a delete whose outcome is unknown is not acknowledged");
+        let refused = count(&placed.ctx, "orders")
+            .await
+            .expect_err("a delete whose outcome is unknown refuses queries")
+            .to_string();
+        assert!(
+            refused.contains("writes and queries are refused until the dataset reloads"),
+            "{refused}"
+        );
+        faults.clear_rules();
+        tokio::time::timeout(std::time::Duration::from_secs(30), reopens.changed())
+            .await
+            .expect("the dataset asks to reload once its log serves reads")
+            .expect("the log is open");
+        let placed = place(&store, &shared, "orders", false, Some(placed.data_url)).await;
+        let after: Vec<(i64, i64)> = (16..=20).map(|id| (id, id * 10)).collect();
+        let expected = if landed { after } else { before };
+        assert_eq!(rows(&placed.ctx).await, expected, "landed: {landed}");
+    }
+
+    #[tokio::test]
+    async fn a_file_removing_delete_whose_outcome_is_unknown_refuses_queries_until_reload() {
+        tokio::join!(
+            file_removing_delete_with_lost_response(true),
+            file_removing_delete_with_lost_response(false),
+        );
+    }
+
     #[tokio::test]
     async fn an_overwrite_whose_commit_response_is_lost_and_unreadable_refuses_work_until_reload() {
         tokio::join!(
@@ -3622,6 +3713,16 @@ fn protected_snapshot<'a>(
 
 use crate::common::one_file;
 
+/// `keys` without the table's blobs (`blobs/<id>`), and how many blobs there
+/// were.
+fn split_blob_keys(
+    keys: std::collections::BTreeSet<String>,
+) -> (std::collections::BTreeSet<String>, usize) {
+    let (blobs, files): (std::collections::BTreeSet<String>, _) =
+        keys.into_iter().partition(|key| key.starts_with("blobs/"));
+    (files, blobs.len())
+}
+
 /// A retirement licenses deleting files only once it is committed. While the
 /// change that takes a protected snapshot's file out of the live set is
 /// buffered, the retired set is not answered; once committed it is, from
@@ -3652,9 +3753,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes live files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes live files, and the table's schema blob"
     );
 
     cayenne::catalog::with_deferred_commits(async {
@@ -3697,9 +3799,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes retired files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes retired files, and the table's schema blob"
     );
 
     // A successor reads the record from storage alone, and fences this catalog.
@@ -3777,21 +3880,35 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let orders = create(&catalog, "orders").await;
     let before = dataset_head_commit(&store, "orders").await;
 
-    let statistics_blob = b"statistics whose upload is held".to_vec();
+    // Column statistics too large to carry in the record (8 KiB at most), so
+    // they upload.
+    let statistics_blob = vec![b's'; 64 * 1024];
     let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
     // Hold both blob uploads, so a commit waiting on either one shows. A rule
-    // holds one request, so each blob gets its own.
-    for blob in [&statistics_blob, &ndv_sketches] {
-        let digest = blake3::hash(blob).to_hex().to_string();
+    // holds one request, so each blob gets its own. Each is created once under
+    // the table's `blobs/`.
+    let table_blobs = format!("/{orders}/blobs/");
+    for _ in 0..2 {
+        let table_blobs = table_blobs.clone();
         faults.arm(
-            Op::Put,
-            move |path| {
-                path.as_ref().contains("/objects/blobs/")
-                    && path.as_ref().ends_with(digest.as_str())
-            },
+            Op::Create,
+            move |path| path.as_ref().contains(&table_blobs),
             Fault::Hold,
         );
     }
+    let blob_keys = |keys: Option<std::collections::BTreeSet<String>>| {
+        keys.expect("settled state")
+            .into_iter()
+            .filter(|key| key.starts_with("blobs/"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let schema_only = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(schema_only.len(), 1, "the table's schema blob");
     let update = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let stats = TableStatistics {
@@ -3800,6 +3917,7 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
             num_rows: 7,
             num_rows_exact: true,
             ndv_sketches: Some(ndv_sketches.clone()),
+            sketched_files: Vec::new(),
         };
         async move { catalog.upsert_table_statistics(&stats).await }
     });
@@ -3827,6 +3945,19 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let mut still_held = faults.held_ids();
     still_held.sort_unstable();
     assert_eq!(still_held, held, "both uploads are still held");
+    // An upload no commit names yet counts as named, so the orphan sweep
+    // never retires it, whatever its age.
+    let while_held = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(
+        (while_held.len(), while_held.is_superset(&schema_only)),
+        (3, true),
+        "the schema blob and both held uploads: {while_held:?}"
+    );
     assert!(
         catalog
             .get_table_statistics(&orders)
@@ -3856,4 +3987,15 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     assert_eq!(stored.ndv_sketches, Some(ndv_sketches));
     assert_eq!(stored.num_rows, 7);
     assert!(stored.num_rows_exact);
+    // Once committed, the uploads are named by the state, not held.
+    assert_eq!(
+        blob_keys(
+            catalog
+                .committed_file_keys(&orders)
+                .await
+                .expect("read committed keys")
+        ),
+        while_held,
+        "the schema, statistics and NDV blobs, live"
+    );
 }
