@@ -548,6 +548,177 @@ async fn data_files_in_location(store: &Arc<dyn ObjectStore>, name: &str) -> usi
     data_files
 }
 
+async fn state_objects(
+    store: &dyn ObjectStore,
+    label: &str,
+) -> std::collections::BTreeMap<StorePath, (u64, bytes::Bytes)> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+
+    let mut listing = store.list(None);
+    let mut objects = std::collections::BTreeMap::new();
+    while let Some(meta) = listing.try_next().await.expect("list the state objects") {
+        let contents = store
+            .get(&meta.location)
+            .await
+            .expect("get the state object")
+            .bytes()
+            .await
+            .expect("read the state object");
+        objects.insert(meta.location, (meta.size, contents));
+    }
+    eprintln!("{label} state objects (key, bytes):");
+    for (key, (size, _)) in &objects {
+        eprintln!("  {key} {size}");
+    }
+    objects
+}
+
+#[tokio::test]
+async fn dropping_a_table_on_a_read_replica_preserves_its_saved_state() {
+    use cayenne::metastore::object_native::{
+        NativeCatalogConfig, ObjectNativeCatalog, ReplicatedLocation,
+    };
+    use object_store::ObjectStoreExt;
+    use runtime_state_location::{StateFeature, StateLocationCheck, StateLocationRole};
+
+    const TABLE: &str = "orders";
+    const COPY: &str = "s3://copy/state";
+    let writer_dir = tempfile::tempdir().expect("writer directory");
+    let replica_dir = tempfile::tempdir().expect("replica directory");
+    let writer_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let replica_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer_address: Arc<str> = Arc::from("s3://bucket/state");
+    let writer_source = placed_dataset(writer_dir.path(), TABLE, Mode::File);
+    let (writer, table) = start_with(placed_accelerator(&writer_store).await, &writer_source).await;
+    load(&writer, &writer_source, &table, 1..4).await;
+
+    let writer_objects = state_objects(writer_store.as_ref(), "writer").await;
+    assert!(
+        writer_objects
+            .keys()
+            .any(|key| key.as_ref().ends_with(".vortex")),
+        "the writer must have stored a data file in the state location"
+    );
+    for (key, (_, contents)) in &writer_objects {
+        replica_store
+            .put(key, contents.clone().into())
+            .await
+            .expect("replicate the state object");
+    }
+
+    let replica_source = placed_dataset(replica_dir.path(), TABLE, Mode::File);
+    let mut app = replica_source.app().as_ref().clone();
+    app.runtime.state.as_mut().expect("state location").location = COPY.to_string();
+    let mut acceleration = replica_source
+        .acceleration()
+        .expect("file acceleration")
+        .clone();
+    acceleration.params.insert(
+        "cayenne_file_path".to_string(),
+        replica_dir
+            .path()
+            .join("local-data")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let check = StateLocationCheck::new(COPY);
+    check.pass(StateLocationRole::ReadReplica {
+        recorded_address: Arc::clone(&writer_address),
+    });
+    let catalog = ObjectNativeCatalog::open_read_replica_at(
+        check.guard(StateFeature::CayenneMetastore, Arc::clone(&replica_store)),
+        StorePath::from("state/cayenne/v1/catalog"),
+        ReplicatedLocation {
+            recorded_address: Arc::clone(&writer_address),
+            configured_address: Arc::from(COPY),
+        },
+        NativeCatalogConfig::default(),
+    )
+    .await
+    .expect("open the copied catalog")
+    .with_data_store(check.guard(StateFeature::CayenneData, Arc::clone(&replica_store)));
+    cayenne::MetadataCatalog::init(&catalog)
+        .await
+        .expect("init the copied catalog");
+    let replica_source = replica_source
+        .with_app(app)
+        .with_acceleration(acceleration)
+        .with_state_location_check(check);
+    let replica = Arc::new(CayenneAccelerator::new());
+    assert!(
+        replica
+            .native_catalogs
+            .write()
+            .entry(COPY.to_string())
+            .or_default()
+            .set(Arc::new(catalog))
+            .is_ok(),
+        "the copied catalog is the replica accelerator's"
+    );
+    let role = replica
+        .writer_role(&replica_source)
+        .await
+        .expect("replica role");
+    assert!(!*role.writes.borrow());
+    assert_eq!(role.read_replica_of.as_ref(), Some(&writer_address));
+
+    let local_data = replica
+        .cayenne_data_dir(&replica_source)
+        .expect("local data path");
+    let local_data = Path::new(&local_data);
+    std::fs::create_dir_all(local_data).expect("create a local data directory");
+    let marker = local_data.join("keep");
+    std::fs::write(&marker, b"keep").expect("mark the local data directory");
+
+    let before = state_objects(replica_store.as_ref(), "before drop").await;
+    assert_eq!(before, writer_objects);
+    let error = replica
+        .drop_table(TABLE, &replica_source)
+        .await
+        .expect_err("drop must fail on a replicated copy");
+    eprintln!("drop error: {error}");
+
+    let after = state_objects(replica_store.as_ref(), "after drop").await;
+    assert_eq!(after, before);
+    assert_eq!(
+        std::fs::read(&marker).expect("local data survives the drop"),
+        b"keep"
+    );
+    eprintln!("local data directory marker: keep");
+
+    let table = create_with(&replica, &replica_source, schema())
+        .await
+        .expect("open the replica table after the drop");
+    let ctx = SessionContext::new();
+    let plan = table
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan the replica scan");
+    let batches = collect(plan, ctx.task_ctx())
+        .await
+        .expect("scan the replica");
+    let expected = [
+        "+----+----+",
+        "| id | v  |",
+        "+----+----+",
+        "| 1  | 10 |",
+        "| 2  | 20 |",
+        "| 3  | 30 |",
+        "+----+----+",
+    ];
+    datafusion::assert_batches_sorted_eq!(expected, &batches);
+    eprintln!(
+        "replica rows after drop:\n{}",
+        arrow::util::pretty::pretty_format_batches(&batches).expect("format the replica rows")
+    );
+
+    assert_eq!(
+        error.to_string(),
+        "Invalid operation: Dataset 'orders' (cayenne) is written by another Spice instance; this instance serves its queries from the saved state and accepts no change."
+    );
+}
+
 /// A dataset whose data files go to the state location has no local data directory:
 /// its start creates none under `.spice/data`, and its rows land in the location.
 #[tokio::test]

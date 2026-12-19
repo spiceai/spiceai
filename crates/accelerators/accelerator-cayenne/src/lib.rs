@@ -6605,13 +6605,6 @@ impl DataAccelerator for CayenneAccelerator {
         let mut placed_folder = None;
         if source.acceleration().is_some() {
             let catalog = self.catalog_for_source(source).await?;
-            if let Some(copy) = catalog
-                .as_any()
-                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
-                .and_then(|native| native.copy_of())
-            {
-                return Err(replica_drop_refusal(table_name, &copy.recorded_address).into());
-            }
             // A failed lookup must not fall back to the configured directory: that is
             // where the dataset now puts its data, which may already hold files. Only a
             // table that is not there leaves the configured directory to clear.
@@ -7359,12 +7352,6 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
         "Failed to load dataset '{dataset}' (cayenne): {what} is not supported yet with `runtime.params.cayenne_vnext` enabled. \
         {fix}, or set `runtime.params.cayenne_vnext: disabled`. \
         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-    )
-}
-
-fn replica_drop_refusal(dataset: &str, recorded_address: &str) -> String {
-    format!(
-        "Failed to drop dataset '{dataset}' (cayenne): this instance is a read replica of '{recorded_address}' and does not change datasets. Drop it on the deployment that writes that location."
     )
 }
 

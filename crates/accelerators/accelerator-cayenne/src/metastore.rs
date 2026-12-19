@@ -2366,14 +2366,6 @@ mod replica_open_tests {
     }
 
     #[test]
-    fn object_native_replica_drop_refusal_names_the_writer_and_the_fix() {
-        assert_eq!(
-            super::super::replica_drop_refusal("orders", "s3://writer/state"),
-            "Failed to drop dataset 'orders' (cayenne): this instance is a read replica of 's3://writer/state' and does not change datasets. Drop it on the deployment that writes that location."
-        );
-    }
-
-    #[test]
     fn object_native_replica_vnext_disabled_message_names_the_writer_and_the_fix() {
         assert_eq!(
             replica_vnext_disabled_message("orders", "s3://writer/state"),
