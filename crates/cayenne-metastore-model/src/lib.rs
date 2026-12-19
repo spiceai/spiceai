@@ -814,6 +814,22 @@ pub fn runs() -> Vec<Run> {
             failure: "healthy holder keeps its lease",
         },
         Run {
+            name: "standby-slow-load",
+            family: "standby",
+            mode: "standby-slow-load",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-slow-load-renew-after-load",
+            family: "standby",
+            mode: "standby-slow-load-renew-after-load",
+            bound: 0,
+            seed: None,
+            failure: "healthy holder keeps its lease",
+        },
+        Run {
             name: "standby-handoff",
             family: "standby",
             mode: "standby-handoff",
