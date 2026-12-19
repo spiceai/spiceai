@@ -43,9 +43,12 @@ pub(super) struct LateArrivalFollower {
     warned_on_follow_failure: AtomicBool,
 }
 
-struct LateArrivalLag {
-    settled_ms: u64,
-    waiting_ms: Option<u64>,
+#[derive(Clone, Copy)]
+pub(crate) struct LateArrivalLag {
+    /// Delay from commit to publication of the last version the follower published.
+    pub(crate) settled_ms: u64,
+    /// Unix timestamp of the oldest commit the follower has yet to publish.
+    pub(crate) waiting_ms: Option<u64>,
 }
 
 struct Follower {
@@ -240,12 +243,13 @@ impl LateArrivalFollower {
         pending_open(dataset, &self.location)
     }
 
-    pub(super) fn lag(&self) -> std::time::Duration {
-        self.lag_at(clock_ms())
+    pub(super) fn lag(&self) -> LateArrivalLag {
+        *self.lag.lock()
     }
 
+    #[cfg(test)]
     fn lag_at(&self, now: u64) -> std::time::Duration {
-        let lag = self.lag.lock();
+        let lag = self.lag();
         std::time::Duration::from_millis(
             lag.waiting_ms
                 .map_or(lag.settled_ms, |ms| now.saturating_sub(ms)),

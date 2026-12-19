@@ -17,7 +17,8 @@ limitations under the License.
 //! The dataset registry and catalog routing.
 
 use super::{
-    Domain, NativeCatalogConfig, OpenSummary, ValueChange, invalid, position, store_error, subject,
+    Domain, NativeCatalogConfig, OpenSummary, ValueChange, invalid, late_arrival::LateArrivalLag,
+    position, store_error, subject,
 };
 use crate::{
     catalog::{CatalogError, CatalogResult, FollowedCommits, MetadataCatalog},
@@ -1828,7 +1829,7 @@ impl ObjectNativeCatalog {
             .followed(served_revision)
     }
 
-    pub(crate) fn late_arrival_lag(&self, table_id: &str) -> Option<std::time::Duration> {
+    pub(crate) fn late_arrival_lag(&self, table_id: &str) -> Option<LateArrivalLag> {
         let domain = self.routes.read().by_table.get(table_id).cloned()?;
         domain
             .late_arrival_follower

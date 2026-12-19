@@ -46110,18 +46110,31 @@ impl CayenneTableProvider {
     }
 
     /// Age of the oldest waiting commit, or the last commit-to-serve delay
-    /// while caught up. Reported as `dataset_acceleration_replica_lag_ms`.
+    /// while caught up. On a copy a commit waits until its files have arrived
+    /// and this table has adopted it. Reported as
+    /// `dataset_acceleration_replica_lag_ms`.
     #[must_use]
     pub fn replica_lag(&self) -> Option<Duration> {
         if !self.serves_from_writer() {
             return None;
         }
         if self.follows_late_arrival() {
-            return self
+            let lag = self
                 .catalog
                 .as_any()
                 .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?
-                .late_arrival_lag(&self.table_metadata.table_id);
+                .late_arrival_lag(&self.table_metadata.table_id)?;
+            let table_waiting = self.oldest_unserved_commit_ms.load(Ordering::Acquire);
+            let oldest = lag
+                .waiting_ms
+                .map_or(table_waiting, |waiting| waiting.min(table_waiting));
+            let lag_ms = if oldest == u64::MAX {
+                lag.settled_ms
+                    .max(self.settled_replica_lag_ms.load(Ordering::Acquire))
+            } else {
+                unix_time_ms_now().saturating_sub(oldest)
+            };
+            return Some(Duration::from_millis(lag_ms));
         }
         let prepared_ms = self.oldest_unserved_commit_ms.load(Ordering::Acquire);
         if prepared_ms == u64::MAX {

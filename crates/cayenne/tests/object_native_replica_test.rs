@@ -1351,7 +1351,7 @@ async fn replica_refuses_a_stored_schema_it_cannot_widen_to() {
 
 const COPY_LOCATION: &str = "s3://copy/state";
 
-async fn open_read_replica(
+pub(super) async fn open_read_replica(
     store: Arc<dyn ObjectStore>,
 ) -> Result<ObjectNativeCatalog, cayenne::CatalogError> {
     use cayenne::metastore::object_native::ReplicatedLocation;
@@ -2980,7 +2980,10 @@ async fn write_copy_test_rows(
         .expect("finish insert maintenance");
 }
 
-async fn mirror_copy_test_objects(source: &Arc<dyn ObjectStore>, target: &Arc<dyn ObjectStore>) {
+pub(super) async fn mirror_copy_test_objects(
+    source: &Arc<dyn ObjectStore>,
+    target: &Arc<dyn ObjectStore>,
+) {
     use futures::TryStreamExt;
     use object_store::ObjectStoreExt;
     use std::collections::HashSet;
