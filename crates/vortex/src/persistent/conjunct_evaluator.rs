@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2024-2026 The Spice.ai OSS Authors
 
-//! Evaluates one conjunct of a scan's predicate over every row of a file, the way
-//! the scan's own filter evaluates it, for a runtime access plan provider that
-//! keeps the result (see [`crate::VortexConjunctEvaluator`]).
+//! Reuse and observe the rows a scan actually filters. Providers that explicitly
+//! need every row of a file can also use [`crate::VortexConjunctEvaluator`].
 
 use std::collections::HashMap;
 use std::ops::BitAnd;
@@ -26,15 +25,22 @@ use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use futures::StreamExt;
 use futures::stream;
 use object_store::path::Path;
+use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 use vortex::array::MaskFuture;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::BitBufferMut;
+use vortex::dtype::DType;
+use vortex::dtype::FieldMask;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::ArrayFuture;
 use vortex::layout::LayoutReader;
+use vortex::layout::RowSplits;
+use vortex::layout::SplitRange;
 use vortex::mask::AllOr;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
@@ -42,6 +48,7 @@ use vortex::metrics::MetricsRegistry;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
+use crate::VortexAccessPlan;
 use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
@@ -53,6 +60,209 @@ use crate::persistent::opener::open_vortex_file;
 use crate::persistent::opener::shared_layout_reader;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
+
+/// A runtime provider registers its cache on this open's copy of the file.
+/// An immutable file can have many concurrent opens with different filters.
+#[derive(Default)]
+pub(super) struct ConjunctCaches(Mutex<Vec<(PhysicalExprRef, ConjunctCache)>>);
+
+struct ConjunctCache {
+    known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
+    record: Arc<dyn Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync>,
+}
+
+impl VortexAccessPlan {
+    /// Reuse and extend a partial answer for a deterministic conjunct on an
+    /// immutable file. Called by a runtime plan provider while opening `file`.
+    ///
+    /// `known` holds the positions already evaluated and the subset that were
+    /// TRUE. For each successful evaluation, `record` receives the file's row
+    /// count, the number of rows reused, the newly evaluated positions and the
+    /// TRUE subset. On a hit the latter two sets are empty. All positions
+    /// are absolute. Neither a skipped split nor a masked row is reported.
+    ///
+    /// The conjunct stays in the filter. A scan that cannot match it to the
+    /// bound Vortex expression simply evaluates it normally.
+    pub fn cache_conjunct(
+        file: &PartitionedFile,
+        conjunct: &PhysicalExprRef,
+        known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
+        record: impl Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync + 'static,
+    ) {
+        if let Some(caches) = file.extensions.get::<ConjunctCaches>() {
+            caches.0.lock().push((
+                Arc::clone(conjunct),
+                ConjunctCache {
+                    known,
+                    record: Arc::new(record),
+                },
+            ));
+        }
+    }
+}
+
+impl ConjunctCaches {
+    /// Providers register conjuncts against the table schema. Rewrite them as
+    /// the scan does before matching the static conjuncts pushed into this file.
+    pub(super) fn bind(
+        &self,
+        inner: Arc<dyn LayoutReader>,
+        pushed: &[PhysicalExprRef],
+        convertor: &dyn ExpressionConvertor,
+        rewrite: impl Fn(PhysicalExprRef) -> DFResult<PhysicalExprRef>,
+    ) -> DFResult<Arc<dyn LayoutReader>> {
+        let pending = std::mem::take(&mut *self.0.lock());
+        let mut caches = Vec::with_capacity(pending.len());
+        for (conjunct, cache) in pending {
+            if contains_dynamic_filter(&conjunct) {
+                continue;
+            }
+            let adapted = rewrite(conjunct)?;
+            if pushed.contains(&adapted) {
+                let bound = convertor
+                    .convert_predicate(adapted.as_ref())?
+                    .bind(inner.dtype())
+                    .map_err(|e| {
+                        exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
+                    })?;
+                caches.push((bound, cache));
+            }
+        }
+        if caches.is_empty() {
+            Ok(inner)
+        } else {
+            Ok(Arc::new(CachingReader { inner, caches }))
+        }
+    }
+}
+
+struct CachingReader {
+    inner: Arc<dyn LayoutReader>,
+    caches: Vec<(BoundExpression, ConjunctCache)>,
+}
+
+/// Read the requested split from a shared bitmap. `Selection::IncludeRoaring`
+/// takes ownership, which would copy the entire file bitmap per byte split.
+fn positions_mask(
+    positions: &RoaringTreemap,
+    range: &Range<u64>,
+    len: usize,
+) -> VortexResult<Mask> {
+    match positions.range_cardinality(range.clone()) {
+        0 => return Ok(Mask::new_false(len)),
+        count if count == len as u64 => return Ok(Mask::new_true(len)),
+        _ => {}
+    }
+    let mut bits = BitBufferMut::new_unset(len);
+    let mut rows = positions.iter();
+    rows.advance_to(range.start);
+    for row in rows.take_while(|&row| row < range.end) {
+        let offset = usize::try_from(row - range.start)
+            .map_err(|_| vortex_err!("Vortex split row offset exceeds usize"))?;
+        bits.set(offset);
+    }
+    Ok(Mask::from_buffer(bits.freeze()))
+}
+
+impl LayoutReader for CachingReader {
+    fn name(&self) -> &Arc<str> {
+        self.inner.name()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn dtype(&self) -> &DType {
+        self.inner.dtype()
+    }
+
+    fn row_count(&self) -> u64 {
+        self.inner.row_count()
+    }
+
+    fn register_splits(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        splits: &mut RowSplits,
+    ) -> VortexResult<()> {
+        self.inner.register_splits(field_mask, split_range, splits)
+    }
+
+    fn pruning_evaluation(
+        &self,
+        range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        self.inner.pruning_evaluation(range, expr, mask)
+    }
+
+    fn filter_evaluation(
+        &self,
+        range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<MaskFuture> {
+        // The split task supplies a ready mask *after* row selection, zone
+        // pruning and earlier conjuncts. An unresolved input is not coverage.
+        let (Some((_, cache)), Some(input)) = (
+            self.caches.iter().find(|(bound, _)| bound == expr),
+            mask.peek(),
+        ) else {
+            return self.inner.filter_evaluation(range, expr, mask);
+        };
+        let len = input.len();
+        let missing = match &cache.known {
+            Some((covered, _)) => input
+                .clone()
+                .bitand_not(&positions_mask(covered, range, len)?),
+            None => input.clone(),
+        };
+        let reused = (input.true_count() - missing.true_count()) as u64;
+        let hits = match &cache.known {
+            Some((_, matches)) if reused > 0 => input & &positions_mask(matches, range, len)?,
+            _ => Mask::new_false(len),
+        };
+        if missing.all_false() {
+            (cache.record)(
+                self.row_count(),
+                reused,
+                RoaringTreemap::new(),
+                RoaringTreemap::new(),
+            );
+            return Ok(MaskFuture::ready(hits));
+        }
+        let mask = if reused == 0 {
+            mask
+        } else {
+            MaskFuture::ready(missing.clone())
+        };
+        let evaluated = self.inner.filter_evaluation(range, expr, mask)?;
+        let range = range.clone();
+        let rows = self.row_count();
+        let record = Arc::clone(&cache.record);
+        Ok(MaskFuture::new(len, async move {
+            let result = evaluated.await?;
+            let mut covered = RoaringTreemap::new();
+            let mut matches = RoaringTreemap::new();
+            insert_true_rows(&mut covered, &range, &missing);
+            insert_true_rows(&mut matches, &range, &result);
+            record(rows, reused, covered, matches);
+            Ok(result | &hits)
+        }))
+    }
+
+    fn projection_evaluation(
+        &self,
+        range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<ArrayFuture> {
+        self.inner.projection_evaluation(range, expr, mask)
+    }
+}
 
 /// The opener's view of one file, enough to open it and evaluate a conjunct of
 /// the scan's predicate over all of its rows.
@@ -245,6 +455,19 @@ fn insert_true_rows(positions: &mut RoaringTreemap, range: &Range<u64>, mask: &M
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_hits_are_relative_to_the_split_even_across_u32() -> VortexResult<()> {
+        let start = u64::from(u32::MAX) - 3;
+        let covered = [start - 1, start, start + 3, start + 4, start + 7, start + 8]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            positions_mask(&covered, &(start..start + 8), 8)?,
+            Mask::from_indices(8, [0, 3, 4, 7])
+        );
+        Ok(())
+    }
 
     #[test]
     fn mask_rows_land_at_absolute_positions() {
