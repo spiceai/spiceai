@@ -173,22 +173,13 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_delete_reaches() {
     );
 }
 
-/// A rewrite retires a file's deletes from the live map while a scan that
-/// captured them still reads the file under them; that scan takes no row for
-/// the file either.
-#[tokio::test]
-async fn a_persisted_row_is_not_taken_for_a_file_a_capture_reads_under_deletes() {
-    let (provider, _dir) = reopened_with_an_adjusted_row("persisted_row_captured_delete").await;
+/// The exact row count of each file a listing built from `captured` lists,
+/// smallest first.
+async fn captured_row_counts(
+    provider: &CayenneTableProvider,
+    captured: &CapturedSnapshotFiles,
+) -> Vec<usize> {
     let snapshot_id = provider.get_current_snapshot_id();
-    let captured = provider
-        .capture_snapshot_files_under_fence(&snapshot_id)
-        .await
-        .expect("capture the files");
-    provider
-        .pk_deletion_strategy
-        .position_cache()
-        .store(Arc::new(PositionBitmap::new()));
-
     let ctx = SessionContext::new();
     let state = ctx.state();
     let table_url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
@@ -212,7 +203,7 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_capture_reads_under_deletes()
         limit: None,
         scan_schema: CayenneTableProvider::snapshot_scan_schema(&provider.table_schema(), &options),
         file_statistics_schema: provider.table_schema(),
-        captured_files: Some(&captured),
+        captured_files: Some(captured),
     };
     let (files, _) = provider
         .build_snapshot_files_with_stats(&request, true, captured.dir_generation)
@@ -229,10 +220,51 @@ async fn a_persisted_row_is_not_taken_for_a_file_a_capture_reads_under_deletes()
         })
         .collect();
     rows.sort_unstable();
+    rows
+}
+
+/// A rewrite retires a file's deletes from the live map while a scan that
+/// captured them still reads the file under them; that scan takes no row for
+/// the file either.
+#[tokio::test]
+async fn a_persisted_row_is_not_taken_for_a_file_a_capture_reads_under_deletes() {
+    let (provider, _dir) = reopened_with_an_adjusted_row("persisted_row_captured_delete").await;
+    let captured = provider
+        .capture_snapshot_files_under_fence(&provider.get_current_snapshot_id())
+        .await
+        .expect("capture the files");
+    provider
+        .pk_deletion_strategy
+        .position_cache()
+        .store(Arc::new(PositionBitmap::new()));
     assert_eq!(
-        rows,
+        captured_row_counts(&provider, &captured).await,
         vec![9, 10],
         "the file the captured delete reaches counts its live rows once"
+    );
+}
+
+/// A scan that captured its files before a delete reads them without it, while
+/// a row persisted after the delete counts the rows the delete left; that scan
+/// takes no row for the file the live delete reaches either.
+#[tokio::test]
+async fn a_persisted_row_is_not_taken_for_a_file_a_live_delete_reaches_after_the_capture() {
+    let (provider, _dir) =
+        reopened_with_an_adjusted_row("persisted_row_capture_before_delete").await;
+    let live = provider
+        .capture_snapshot_files_under_fence(&provider.get_current_snapshot_id())
+        .await
+        .expect("capture the files");
+    let before_the_delete = CapturedSnapshotFiles::new(
+        live.dir_generation,
+        live.listing_epoch,
+        Arc::clone(&live.files),
+        Arc::new(PositionBitmap::new()),
+    );
+    assert_eq!(
+        captured_row_counts(&provider, &before_the_delete).await,
+        vec![10, 10],
+        "the file the scan reads without the delete counts every row"
     );
 }
 

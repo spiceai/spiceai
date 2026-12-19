@@ -454,6 +454,33 @@ async fn a_listing_a_delete_overtakes_does_not_replace_the_newer_one() {
     );
 }
 
+/// A statistics clear empties the listing slot, and a build that sampled the
+/// statistics generation before the clear does not fill it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statistics_clear_leaves_the_listing_slot_empty() {
+    let provider = placed("listing_statistics_clear_empties").await;
+    for k in 0..3 {
+        append(&provider, k).await;
+    }
+    assert_eq!(scan_sorted_ids(&provider).await, ids(3));
+    append(&provider, 3).await;
+    let clearing = provider.clone_for_write();
+    *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            clearing.clear_scan_file_statistics_cache();
+            assert!(
+                clearing.cached_snapshot_listing.load().is_none(),
+                "the clear empties the slot"
+            );
+        })
+    }));
+    assert_eq!(scan_sorted_ids(&provider).await, ids(4));
+    assert!(
+        provider.cached_snapshot_listing.load().is_none(),
+        "the build the clear overtook does not store its listing"
+    );
+}
+
 /// A build that checked the listing-cache epoch before a statistics clear can
 /// store its listing after it. The next listing must not take that listing's
 /// statistics: the clear may have invalidated what they describe.
