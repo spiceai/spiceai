@@ -218,6 +218,92 @@ async fn a_change_that_fails_while_the_lease_is_confirmed_asks_for_no_reopen() {
     provider.quiesce().await;
 }
 
+/// A table whose writes were suspended settles its changes before it is
+/// replaced only once its state is readable. When a commit's outcome is
+/// unknown and the catalog stays unreachable, it gives up after about a writer
+/// lease's duration, and its failed close stays unforgiven: nothing can show
+/// what committed.
+#[tokio::test(flavor = "current_thread")]
+async fn settling_gives_up_once_the_state_stays_unreadable_for_a_lease() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_path = Arc::new(CutStore {
+        inner: Arc::clone(&bucket),
+        cut: std::sync::atomic::AtomicBool::new(false),
+    });
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&catalog_path) as Arc<dyn ObjectStore>,
+            ObjectStorePath::from(CATALOG_PREFIX),
+            LOCATION,
+        )
+        .await
+        .expect("open the object-native catalog"),
+    );
+    catalog.init().await.expect("init the catalog");
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder("orders")
+    );
+    let ctx = SessionContext::new();
+    let provider = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .with_object_store(ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&bucket),
+    })
+    .create(CreateTableOptions {
+        table_name: "orders".to_string(),
+        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: data_url,
+        partition_column: None,
+        vortex_config: VortexConfig {
+            cdc_durability: CdcDurability::File,
+            deletion_mode: DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    })
+    .await
+    .expect("create the placed table");
+
+    // The data upload lands; the commit that would publish it cannot learn
+    // whether it did.
+    catalog_path.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::pause();
+    ctx.register_table("orders", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let insert = match ctx.sql("INSERT INTO orders VALUES (1)").await {
+        Ok(frame) => frame.collect().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    assert!(insert.is_err(), "the insert cannot commit: {insert:?}");
+    assert!(
+        provider.refuses_work_until_reload(),
+        "premise: the commit's outcome is unknown"
+    );
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+
+    let started = tokio::time::Instant::now();
+    let lease = crate::metastore::object_native::writer_lease_duration();
+    let settled = tokio::time::timeout(lease * 10, provider.settle_before_replacement())
+        .await
+        .expect("settling ends while the state stays unreadable");
+    assert!(!settled, "a close is not forgiven while nothing shows what committed");
+    assert!(
+        started.elapsed() + UNKNOWN_OUTCOME_REOPEN_RETRY >= lease,
+        "settling tried for a writer lease's duration ({lease:?}), not {:?}",
+        started.elapsed()
+    );
+}
+
 /// A write whose outcome is unknown asks for a reopen that does not wait for
 /// suspended writes to resume, even after a failed change's request began
 /// waiting: the table refuses work until the reopen, so it must not wait on
