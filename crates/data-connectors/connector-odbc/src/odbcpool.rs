@@ -161,15 +161,15 @@ where
         let env = self.pool;
         let connection_string = self.connection_string.clone();
         let zoned_timestamps = Arc::clone(&self.zoned_timestamps);
-        let cxn = tokio::task::spawn_blocking(
-            move || -> Result<Connection<'static>, Box<dyn std::error::Error + Send + Sync>> {
+        let (cxn, postgres) = tokio::task::spawn_blocking(
+            move || -> Result<(Connection<'static>, bool), Box<dyn std::error::Error + Send + Sync>> {
                 let cxn = env.connect_with_connection_string(
                     &connection_string,
                     ConnectionOptions::default(),
                 )?;
-                postgres_session::prepare_connection(&cxn, &zoned_timestamps)
+                let postgres = postgres_session::prepare_connection(&cxn, &zoned_timestamps)
                     .context(PostgresSessionSnafu)?;
-                Ok(cxn)
+                Ok((cxn, postgres))
             },
         )
         .await??;
@@ -178,6 +178,7 @@ where
             conn: Arc::new(cxn.into()),
             params: Arc::clone(&self.params),
             sql_check: self.sql_check,
+            postgres_session_in_utc: postgres,
         };
 
         Ok(Box::new(odbc_cxn))

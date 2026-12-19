@@ -85,7 +85,8 @@ pub enum Error {
 /// Prepares a new connection before anything else uses it. A connection to `PostgreSQL` runs
 /// [`SET_SESSION_TIME_ZONE`]; the first one of a pool also reads [`SERVER_SQL`], checks that
 /// the session is in UTC, and sets `rule` to the rule of the server's version. A connection to
-/// another server sets `rule` to `None`.
+/// another server sets `rule` to `None`. Returns whether the server is `PostgreSQL`, whose
+/// session now runs in UTC.
 ///
 /// # Errors
 ///
@@ -95,7 +96,7 @@ pub enum Error {
 pub(crate) fn prepare_connection(
     cxn: &Connection<'_>,
     rule: &OnceLock<Option<ZonedTimestamps>>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let postgres = cxn
         .database_management_system_name()
         .context(ServerNameSnafu)?
@@ -111,7 +112,8 @@ pub(crate) fn prepare_connection(
     } else {
         rule.get_or_init(|| None);
     }
-    agrees_with_pool(postgres, rule)
+    agrees_with_pool(postgres, rule)?;
+    Ok(postgres)
 }
 
 /// One pool reaches one server. A connection that finds another kind of server than the pool's

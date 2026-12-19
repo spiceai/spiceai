@@ -36,8 +36,8 @@ use data_connector_api::{
 };
 use datafusion::datasource::TableProvider;
 use datafusion::sql::unparser::dialect::{
-    CustomDialect, CustomDialectBuilder, DateFieldExtractStyle, DefaultDialect, Dialect,
-    IntervalStyle, MySqlDialect, PostgreSqlDialect, SqliteDialect,
+    CustomDialect, CustomDialectBuilder, DateFieldExtractStyle, Dialect, IntervalStyle,
+    MySqlDialect, PostgreSqlDialect, SqliteDialect,
 };
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use runtime_component::dataset::DatasetSpec;
@@ -207,7 +207,9 @@ impl From<ODBCProfile> for Option<Arc<dyn Dialect + Send + Sync>> {
             ODBCProfile::Sqlite => Some(Arc::new(SqliteDialect {})),
             ODBCProfile::Databricks => Some(Arc::new(databricks_dialect())),
             ODBCProfile::Athena => Some(Arc::new(athena_dialect())),
-            ODBCProfile::Unknown => Some(Arc::new(DefaultDialect {})),
+            // The factory decides: `PostgreSQL`'s dialect for a server that reports it is
+            // `PostgreSQL`, and `DataFusion`'s default dialect for any other.
+            ODBCProfile::Unknown => None,
         }
     }
 }

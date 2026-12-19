@@ -18,8 +18,11 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
-use arrow::datatypes::SchemaRef;
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::{
+    DataType, Field, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+};
 use arrow::record_batch::RecordBatch;
 use arrow_odbc::OdbcReader;
 use arrow_odbc::OdbcReaderBuilder;
@@ -38,6 +41,7 @@ use dyn_clone::DynClone;
 use futures::lock::Mutex;
 use odbc_api::Cursor;
 use odbc_api::CursorImpl;
+use odbc_api::handles::AsStatementRef;
 use odbc_api::handles::SqlResult;
 use odbc_api::handles::Statement;
 use odbc_api::handles::StatementImpl;
@@ -91,6 +95,12 @@ pub enum Error {
     UnableToBindIntParameter { source: std::num::TryFromIntError },
     #[snafu(display("Internal communication channel error: {message}"))]
     ChannelError { message: String },
+    #[snafu(display(
+        "the ODBC driver did not report the type name of result column {column} \
+         (`SQL_DESC_TYPE_NAME`), which Spice reads to tell a PostgreSQL `timestamptz` from a \
+         `timestamp`: {message}"
+    ))]
+    ColumnTypeName { column: u16, message: String },
 }
 
 /// A check of SQL text that a connection runs before it sends the text.
@@ -100,6 +110,10 @@ pub struct ODBCConnection<'a> {
     pub conn: Arc<Mutex<Connection<'a>>>,
     pub params: Arc<HashMap<String, SecretString>>,
     pub sql_check: Option<SqlCheck>,
+    /// The server is `PostgreSQL` and the session runs in UTC
+    /// ([`crate::postgres_session::prepare_connection`]), so a `timestamptz` column reads as
+    /// its instant in UTC.
+    pub postgres_session_in_utc: bool,
 }
 
 impl ODBCConnection<'_> {
@@ -181,12 +195,10 @@ where
             .boxed()
             .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
 
-        let odbc_schema = arrow_schema_from(&mut prepared, None, false)
-            .boxed()
+        let schema = ResultSchema::read(&mut prepared, self.postgres_session_in_utc)
             .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
-        let schema = Arc::new(odbc_schema_to_arrow(&odbc_schema));
 
-        Ok(schema)
+        Ok(schema.spice)
     }
 
     async fn query_arrow(
@@ -208,6 +220,7 @@ where
         // DynClone provides an object-safe clone trait, which we use to clone the boxed parameters
         let params = params.iter().map(dyn_clone::clone).collect::<Vec<_>>();
         let secrets = Arc::clone(&self.params);
+        let postgres_session_in_utc = self.postgres_session_in_utc;
 
         let cancellation_token = tokio_util::sync::CancellationToken::new();
         let cloned_token = cancellation_token.clone();
@@ -229,9 +242,8 @@ where
             let cxn = handle.block_on(async { conn.lock().await });
 
             let mut prepared = cxn.prepare(&sql)?;
-            let odbc_schema = Arc::new(arrow_schema_from(&mut prepared, None, false)?);
-            let schema = Arc::new(odbc_schema_to_arrow(&odbc_schema));
-            blocking_channel_send(&schema_tx, Arc::clone(&schema))?;
+            let result_schema = ResultSchema::read(&mut prepared, postgres_session_in_utc)?;
+            blocking_channel_send(&schema_tx, Arc::clone(&result_schema.spice))?;
 
             let mut statement = prepared.into_handle();
 
@@ -295,7 +307,7 @@ where
                 Ok::<_, GenericError>(CursorImpl::new(statement.as_stmt_ref()))
             }?;
 
-            let reader = build_odbc_reader(cursor, &odbc_schema, &secrets)?;
+            let reader = build_odbc_reader(cursor, &result_schema.odbc, &secrets)?;
             for batch in reader {
                 if cloned_token.is_cancelled() {
                     return Err(Error::ChannelError {
@@ -304,7 +316,7 @@ where
                     .into());
                 }
                 let batch = batch.context(ODBCArrowReadSnafu)?;
-                blocking_channel_send(&batch_tx, odbc_record_batch_to_arrow(&batch))?;
+                blocking_channel_send(&batch_tx, result_schema.to_spice(&batch)?)?;
             }
             if !cloned_token.is_cancelled() {
                 cloned_token.cancel();
@@ -433,19 +445,155 @@ fn build_odbc_reader<C: Cursor>(
     builder.build(cursor).context(ArrowODBCSnafu)
 }
 
-// arrow-odbc is built against the workspace Arrow (its `arrow` dep resolves to the
-// patched workspace Arrow), so its schema type is already the workspace `Schema` —
-// no conversion (previously an Arrow-57 -> 58 IPC round-trip) is needed.
-fn odbc_schema_to_arrow(schema: &arrow_odbc::arrow::datatypes::Schema) -> Schema {
-    schema.clone()
+/// The type name `PostgreSQL`'s ODBC driver reports for a `timestamp with time zone` result
+/// column (`SQL_DESC_TYPE_NAME`). It reports the column's SQL type as `SQL_TYPE_TIMESTAMP`,
+/// as for a `timestamp`, and reads its value as the time on the session's clock.
+pub(crate) const POSTGRES_TIMESTAMPTZ_TYPE_NAME: &str = "timestamptz";
+
+/// The schema arrow-odbc reads a result set in, and the one Spice gives it.
+///
+/// arrow-odbc types every `SQL_TYPE_TIMESTAMP` column as a timestamp without a zone. On a
+/// `PostgreSQL` session in UTC, the time a `timestamptz` reads as is its instant in UTC, so
+/// Spice types such a column `Timestamp(unit, "UTC")`, as the `PostgreSQL` connector does, and
+/// `DataFusion` evaluates `AT TIME ZONE`, `date_trunc` and comparisons on it as instants.
+/// arrow-odbc's schema and record batches are the workspace Arrow's, so every other column
+/// passes through as it is.
+pub(crate) struct ResultSchema {
+    /// What arrow-odbc reads.
+    pub(crate) odbc: SchemaRef,
+    /// What Spice gives the table and the query.
+    pub(crate) spice: SchemaRef,
+    /// The columns that are `timestamptz` instants in UTC.
+    in_utc: Vec<usize>,
 }
 
-// arrow-odbc record batches are already workspace Arrow batches (Arrow clones are
-// shallow Arc bumps), so we pass them through directly.
-fn odbc_record_batch_to_arrow(
-    record_batch: &arrow_odbc::arrow::record_batch::RecordBatch,
-) -> RecordBatch {
-    record_batch.clone()
+impl ResultSchema {
+    pub(crate) fn read(
+        prepared: &mut (impl odbc_api::ResultSetMetadata + AsStatementRef),
+        postgres_session_in_utc: bool,
+    ) -> Result<Self> {
+        let odbc = Arc::new(arrow_schema_from(prepared, None, false)?);
+        let mut in_utc = Vec::new();
+        if postgres_session_in_utc {
+            for (index, field) in odbc.fields().iter().enumerate() {
+                if matches!(field.data_type(), DataType::Timestamp(_, None)) {
+                    let column = u16::try_from(index + 1).context(TryFromSnafu)?;
+                    if column_type_name(prepared, column)? == POSTGRES_TIMESTAMPTZ_TYPE_NAME {
+                        in_utc.push(index);
+                    }
+                }
+            }
+        }
+        Ok(Self::new(odbc, in_utc))
+    }
+
+    fn new(odbc: SchemaRef, in_utc: Vec<usize>) -> Self {
+        let spice = if in_utc.is_empty() {
+            Arc::clone(&odbc)
+        } else {
+            let fields: Vec<Field> = odbc
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(index, field)| match field.data_type() {
+                    DataType::Timestamp(unit, None) if in_utc.contains(&index) => field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Timestamp(*unit, Some("UTC".into()))),
+                    _ => field.as_ref().clone(),
+                })
+                .collect();
+            Arc::new(Schema::new_with_metadata(fields, odbc.metadata().clone()))
+        };
+        Self {
+            odbc,
+            spice,
+            in_utc,
+        }
+    }
+
+    /// A batch arrow-odbc read, in Spice's schema. Giving the instants their zone shares the
+    /// buffers.
+    pub(crate) fn to_spice(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if self.in_utc.is_empty() {
+            return Ok(batch.clone());
+        }
+        let mut columns = batch.columns().to_vec();
+        for &index in &self.in_utc {
+            let column = &columns[index];
+            columns[index] = match column.data_type() {
+                DataType::Timestamp(TimeUnit::Second, None) => Arc::new(
+                    column
+                        .as_primitive::<TimestampSecondType>()
+                        .clone()
+                        .with_timezone("UTC"),
+                ) as ArrayRef,
+                DataType::Timestamp(TimeUnit::Millisecond, None) => Arc::new(
+                    column
+                        .as_primitive::<TimestampMillisecondType>()
+                        .clone()
+                        .with_timezone("UTC"),
+                ),
+                DataType::Timestamp(TimeUnit::Microsecond, None) => Arc::new(
+                    column
+                        .as_primitive::<TimestampMicrosecondType>()
+                        .clone()
+                        .with_timezone("UTC"),
+                ),
+                DataType::Timestamp(TimeUnit::Nanosecond, None) => Arc::new(
+                    column
+                        .as_primitive::<TimestampNanosecondType>()
+                        .clone()
+                        .with_timezone("UTC"),
+                ),
+                other => {
+                    return Err(Error::ODBCAPIErrorNoSource {
+                        message: format!(
+                            "ODBC read column {index} as {other}, not as the timestamp its schema \
+                             names. Report a bug at https://github.com/spiceai/spiceai/issues"
+                        ),
+                    }
+                    .into());
+                }
+            };
+        }
+        Ok(RecordBatch::try_new(Arc::clone(&self.spice), columns).context(ArrowSnafu)?)
+    }
+}
+
+/// The name the driver gives the type of result column `column` (from 1), its
+/// `SQL_DESC_TYPE_NAME`. odbc-api reads the column's SQL type, but not this name.
+fn column_type_name(statement: &mut impl AsStatementRef, column: u16) -> Result<String, Error> {
+    // A type name is short; one that does not fit is not one Spice looks for.
+    let mut buffer = [0u8; 256];
+    let mut length: i16 = 0;
+    let statement = statement.as_stmt_ref();
+    // SAFETY: the handle is a live statement with a result set, the driver writes at most
+    // `buffer.len()` bytes into `buffer`, which outlives the call, and its length into `length`.
+    let result = unsafe {
+        odbc_api::sys::SQLColAttribute(
+            statement.as_sys(),
+            column,
+            odbc_api::sys::Desc::TypeName,
+            buffer.as_mut_ptr().cast(),
+            i16::try_from(buffer.len()).unwrap_or(i16::MAX),
+            &raw mut length,
+            std::ptr::null_mut(),
+        )
+    };
+    if !matches!(
+        result,
+        odbc_api::sys::SqlReturn::SUCCESS | odbc_api::sys::SqlReturn::SUCCESS_WITH_INFO
+    ) {
+        return Err(Error::ColumnTypeName {
+            column,
+            message: odbc_error_message(&statement, "SQLColAttribute"),
+        });
+    }
+    let written = usize::try_from(length)
+        .unwrap_or(0)
+        .min(buffer.len().saturating_sub(1));
+    Ok(String::from_utf8_lossy(&buffer[..written]).into_owned())
 }
 
 /// Extracts diagnostic error messages from an ODBC handle after a failed call.
@@ -504,6 +652,69 @@ mod tests {
     use std::str;
 
     use super::*;
+
+    /// On a `PostgreSQL` session in UTC, a `timestamptz` column of every precision reads as
+    /// the same instants typed in UTC, and every other column, a `timestamp` included, as
+    /// arrow-odbc read it. `odbc-postgres.yaml` reads the type names from psqlODBC.
+    #[test]
+    fn a_timestamptz_column_reads_as_its_instants_in_utc() {
+        use arrow::array::{
+            Int32Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, TimestampSecondArray,
+        };
+
+        let instants = [Some(-1), Some(0), None, Some(1_767_225_600)];
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampSecondArray::from(instants.to_vec())),
+            Arc::new(TimestampMillisecondArray::from(instants.to_vec())),
+            Arc::new(TimestampMicrosecondArray::from(instants.to_vec())),
+            Arc::new(TimestampNanosecondArray::from(instants.to_vec())),
+            Arc::new(TimestampMicrosecondArray::from(instants.to_vec())),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(4)])),
+        ];
+        let odbc = Arc::new(Schema::new(
+            ["s", "ms", "us", "ns", "nts", "id"]
+                .iter()
+                .zip(&columns)
+                .map(|(name, column)| Field::new(*name, column.data_type().clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(Arc::clone(&odbc), columns.clone()).expect("a batch");
+
+        let schema = ResultSchema::new(Arc::clone(&odbc), vec![0, 1, 2, 3]);
+        let read = schema
+            .to_spice(&batch)
+            .expect("the batch in Spice's schema");
+        assert_eq!(read.schema(), schema.spice);
+        let utc = |unit| DataType::Timestamp(unit, Some("UTC".into()));
+        assert_eq!(
+            read.schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect::<Vec<_>>(),
+            [
+                utc(TimeUnit::Second),
+                utc(TimeUnit::Millisecond),
+                utc(TimeUnit::Microsecond),
+                utc(TimeUnit::Nanosecond),
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                DataType::Int32,
+            ]
+        );
+        for (index, (read, odbc)) in read.columns().iter().zip(&columns).enumerate() {
+            assert_eq!(
+                read.to_data().buffers(),
+                odbc.to_data().buffers(),
+                "{index}"
+            );
+            assert_eq!(read.nulls(), odbc.nulls(), "{index}");
+        }
+
+        let unchanged = ResultSchema::new(Arc::clone(&odbc), vec![]);
+        assert_eq!(unchanged.spice, odbc);
+        assert_eq!(unchanged.to_spice(&batch).expect("the batch"), batch);
+    }
 
     // This test crudely validates that parameters are being received by the ODBC driver.
     // Requires SQLite ODBC driver to be installed: `apt install libsqliteodbc` or equivalent.

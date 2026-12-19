@@ -19,7 +19,9 @@ use crate::odbcpool::ODBCPool;
 use async_trait::async_trait;
 use data_components::function_support::FunctionSupport;
 use datafusion::{
-    common::TableReference, datasource::TableProvider, sql::unparser::dialect::Dialect,
+    common::TableReference,
+    datasource::TableProvider,
+    sql::unparser::dialect::{Dialect, PostgreSqlDialect},
 };
 use datafusion_table_providers::sql::sql_provider_datafusion::{SqlTable, expr::Engine};
 use snafu::prelude::*;
@@ -45,7 +47,9 @@ pub struct ODBCTableFactory {
 impl ODBCTableFactory {
     /// Each table sends a time in a named zone by the rule of `pool`
     /// ([`ODBCPool::zoned_timestamps`]): the server's, for a connection to `PostgreSQL`, whose
-    /// session the pool runs in UTC.
+    /// session the pool runs in UTC. A table writes its SQL in `dialect`, or without one in the
+    /// `PostgreSQL` dialect for such a connection and in `DataFusion`'s default dialect for any
+    /// other.
     #[must_use]
     pub fn new(pool: Arc<ODBCPool>, dialect: Option<Arc<dyn Dialect + Send + Sync>>) -> Self {
         Self {
@@ -88,13 +92,22 @@ impl Read for ODBCTableFactory {
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
-        let table = if let Some(dialect) = &self.dialect {
-            table.with_dialect(Arc::clone(dialect))
+        // Reading the schema above opened a connection, which found the pool's rule.
+        let zoned_timestamps = self.pool.zoned_timestamps().await?;
+        // The rule writes `PostgreSQL`'s SQL, such as an `ARRAY[…]` of a zone's offsets, so a
+        // table to `PostgreSQL` that neither a profile nor `sql_dialect` gave a dialect writes in
+        // the `PostgreSQL` dialect, as the `PostgreSQL` connector's tables do.
+        let dialect = self.dialect.clone().or_else(|| {
+            zoned_timestamps
+                .as_ref()
+                .map(|_| Arc::new(PostgreSqlDialect {}) as Arc<dyn Dialect + Send + Sync>)
+        });
+        let table = if let Some(dialect) = dialect {
+            table.with_dialect(dialect)
         } else {
             table
         };
-        // Reading the schema above opened a connection, which found the pool's rule.
-        let table = table.with_zoned_timestamps(self.pool.zoned_timestamps().await?);
+        let table = table.with_zoned_timestamps(zoned_timestamps);
         // `create_spice_federated_table_provider` installs the policy on the
         // scan's own filter pushdown as well as on the federation decision.
         let schema = table.schema();
