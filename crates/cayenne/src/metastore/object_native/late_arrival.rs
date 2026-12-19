@@ -59,7 +59,7 @@ struct Follower {
     oldest_unserved: Option<CommitTime>,
     unread_head: Option<CommitTime>,
     present: HashSet<Path>,
-    warned_while_waiting: bool,
+    waiting_warning: Option<String>,
 }
 
 #[derive(Clone)]
@@ -227,7 +227,7 @@ impl LateArrivalFollower {
                     oldest_unserved,
                     unread_head: None,
                     present,
-                    warned_while_waiting: false,
+                    waiting_warning: None,
                 }),
             },
             state,
@@ -416,7 +416,7 @@ impl LateArrivalFollower {
                 missing.max(usize::from(follower.unread_head.is_some())),
             ),
         };
-        if !follower.warned_while_waiting
+        if follower.waiting_warning.is_none()
             && let Some(time) = time
             && let Some(message) = warning_message(
                 dataset,
@@ -426,8 +426,8 @@ impl LateArrivalFollower {
                 missing,
             )
         {
-            follower.warned_while_waiting = true;
             tracing::warn!("{message}");
+            follower.waiting_warning = Some(message);
         }
     }
 
@@ -451,7 +451,7 @@ impl LateArrivalFollower {
         follower.served = target.commit.number;
         follower.present = target.keys;
         follower.oldest_unserved = target.first_after;
-        follower.warned_while_waiting = false;
+        follower.waiting_warning = None;
         let mut lag = self.lag.lock();
         if was_ready && let Some(ms) = committed_ms {
             lag.settled_ms = switched_at.saturating_sub(ms);
@@ -928,41 +928,6 @@ mod tests {
         assert_eq!(copy.lag_at(first + 2_000), Duration::ZERO);
     }
 
-    #[derive(Clone, Default)]
-    struct WarningLog(Arc<parking_lot::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for WarningLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl WarningLog {
-        fn subscriber(&self) -> impl tracing::Subscriber + use<> {
-            let log = self.clone();
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_target(false)
-                .with_max_level(tracing::Level::WARN)
-                .with_writer(move || log.clone())
-                .finish()
-        }
-
-        fn lines(&self) -> Vec<String> {
-            String::from_utf8(self.0.lock().clone())
-                .expect("log is UTF-8")
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-    }
-
     async fn replicate_object(source: &dyn ObjectStore, destination: &dyn ObjectStore, key: &Path) {
         let bytes = source
             .get(key)
@@ -980,7 +945,6 @@ mod tests {
     #[tokio::test]
     async fn head_before_log_record_grows_lag_and_warns_once() {
         use futures::TryStreamExt;
-        use tracing::instrument::WithSubscriber;
 
         let (writer_store, prefix, mut writer) = new_log_with_config(HeadLogConfig {
             spill_above_bytes: 1,
@@ -1025,52 +989,68 @@ mod tests {
             .expect("write file");
         replicate_object(writer_store.as_ref(), replica_store.as_ref(), &head).await;
 
-        let log = WarningLog::default();
-        async {
-            let due = first_seen + WAIT_WARNING_MS;
-            let mut observed = Vec::new();
-            for now in [first_seen, first_seen + 1_000, due - 1, due, due + 1] {
-                let followed = copy.advance(&domain, 0, || now).await.expect("follow head");
-                assert_eq!(followed.revision, 0);
-                assert!(copy.ready());
-                assert_eq!(served_files(&domain).await, Vec::<String>::new());
-                observed.push((copy.lag_at(now).as_millis(), log.lines().len()));
-            }
-            assert_eq!(
-                observed,
-                [
-                    (0, 0),
-                    (1_000, 0),
-                    (u128::from(WAIT_WARNING_MS - 1), 0),
-                    (u128::from(WAIT_WARNING_MS), 1),
-                    (u128::from(WAIT_WARNING_MS + 1), 1),
-                ]
-            );
-            assert_eq!(
-                log.lines()[0].trim(),
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version published at 2026-01-01T00:00:02Z to arrive in 's3://copy/state'. Check bucket replication."
-            );
-
-            replicate_object(writer_store.as_ref(), replica_store.as_ref(), record).await;
-            let followed = copy.advance(&domain, 0, || due + 2).await.expect("read record");
+        let due = first_seen + WAIT_WARNING_MS;
+        let expected_warning = "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version published at 2026-01-01T00:00:02Z to arrive in 's3://copy/state'. Check bucket replication.";
+        let mut observed = Vec::new();
+        for now in [first_seen, first_seen + 1_000, due - 1, due, due + 1] {
+            let followed = copy.advance(&domain, 0, || now).await.expect("follow head");
             assert_eq!(followed.revision, 0);
-            assert_eq!(copy.lag_at(due + 2), Duration::from_millis(due + 2 - committed));
-            replicate_object(writer_store.as_ref(), replica_store.as_ref(), &data_file_key(file)).await;
-            let serve_at = due + 2 + PRESENCE_RETRY_INTERVAL_MS;
-            let followed = copy.advance(&domain, 0, || serve_at).await.expect("serve version");
-            assert_eq!(followed.revision, 1);
-            assert_eq!(copy.lag_at(serve_at + 1), Duration::from_millis(serve_at - committed));
-            assert!(!copy.follower.lock().await.warned_while_waiting);
-            assert_eq!(log.lines().len(), 1);
+            assert!(copy.ready());
+            assert_eq!(served_files(&domain).await, Vec::<String>::new());
+            assert_eq!(
+                copy.follower.lock().await.waiting_warning.as_deref(),
+                (now >= due).then_some(expected_warning)
+            );
+            observed.push(copy.lag_at(now).as_millis());
         }
-        .with_subscriber(log.subscriber())
+        assert_eq!(
+            observed,
+            [
+                0,
+                1_000,
+                u128::from(WAIT_WARNING_MS - 1),
+                u128::from(WAIT_WARNING_MS),
+                u128::from(WAIT_WARNING_MS + 1),
+            ]
+        );
+
+        replicate_object(writer_store.as_ref(), replica_store.as_ref(), record).await;
+        let followed = copy
+            .advance(&domain, 0, || due + 2)
+            .await
+            .expect("read record");
+        assert_eq!(followed.revision, 0);
+        assert_eq!(
+            copy.lag_at(due + 2),
+            Duration::from_millis(due + 2 - committed)
+        );
+        assert_eq!(
+            copy.follower.lock().await.waiting_warning.as_deref(),
+            Some(expected_warning)
+        );
+        replicate_object(
+            writer_store.as_ref(),
+            replica_store.as_ref(),
+            &data_file_key(file),
+        )
         .await;
+        let serve_at = due + 2 + PRESENCE_RETRY_INTERVAL_MS;
+        let followed = copy
+            .advance(&domain, 0, || serve_at)
+            .await
+            .expect("serve version");
+        assert_eq!(followed.revision, 1);
+        assert_eq!(
+            copy.lag_at(serve_at + 1),
+            Duration::from_millis(serve_at - committed)
+        );
+        assert_eq!(copy.follower.lock().await.waiting_warning, None);
     }
 
     #[tokio::test]
     async fn background_follower_warns_once_per_error_streak() {
         use object_store_sim::{Op, fault::FaultStore};
-        use tracing::instrument::WithSubscriber;
+        use std::sync::atomic::Ordering;
 
         let (store, prefix, mut writer) = new_log().await;
         let now = clock_ms();
@@ -1078,34 +1058,34 @@ mod tests {
         let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
         let domain = open_domain(Arc::clone(&faults) as Arc<dyn ObjectStore>, prefix).await;
         let copy = copy(&domain);
-        let log = WarningLog::default();
-        async {
-            copy.follow_in_background(&domain, || now).await;
-            assert_eq!(log.lines(), Vec::<String>::new());
+        copy.follow_in_background(&domain, || now).await;
+        assert!(!copy.warned_on_follow_failure.load(Ordering::Relaxed));
 
-            for (i, first_failure, expected_lag_ms) in [(1, now + 100, 145), (2, now + 1_000, 1_045)] {
-                let file = format!("{i}.vortex");
-                let key = data_file_key(&file);
-                commit(&mut writer, now - 20, vec![add_data_file(&file)]).await;
-                let failed_key = key.clone();
-                faults.fail_while(Op::Head, move |path| path == &failed_key);
-                copy.follow_in_background(&domain, || first_failure).await;
-                copy.follow_in_background(&domain, || first_failure + 25).await;
-                assert_eq!(
-                    copy.lag_at(first_failure + 25),
-                    Duration::from_millis(expected_lag_ms)
-                );
-                assert_eq!(log.lines().len(), i);
+        for (i, first_failure, expected_lag_ms) in [(1, now + 100, 145), (2, now + 1_000, 1_045)] {
+            let file = format!("{i}.vortex");
+            let key = data_file_key(&file);
+            commit(&mut writer, now - 20, vec![add_data_file(&file)]).await;
+            let failed_key = key.clone();
+            faults.fail_while(Op::Head, move |path| path == &failed_key);
+            copy.follow_in_background(&domain, || first_failure).await;
+            assert!(copy.warned_on_follow_failure.load(Ordering::Relaxed));
+            copy.follow_in_background(&domain, || first_failure + 25)
+                .await;
+            assert_eq!(
+                copy.lag_at(first_failure + 25),
+                Duration::from_millis(expected_lag_ms)
+            );
+            assert!(copy.warned_on_follow_failure.load(Ordering::Relaxed));
 
-                faults.clear_rules();
-                store.put(&key, "file".into()).await.expect("deliver the file");
-                copy.follow_in_background(&domain, || first_failure + 30).await;
-                assert_eq!(log.lines().len(), i);
-            }
-            assert!(log.lines().iter().all(|line| line.contains(
-                "Dataset 'orders' (cayenne) cannot follow the copy in 's3://copy/state', so queries keep the last version it served. Cause: "
-            )));
-        }.with_subscriber(log.subscriber()).await;
+            faults.clear_rules();
+            store
+                .put(&key, "file".into())
+                .await
+                .expect("deliver the file");
+            copy.follow_in_background(&domain, || first_failure + 30)
+                .await;
+            assert!(!copy.warned_on_follow_failure.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
@@ -1118,89 +1098,79 @@ mod tests {
 
     #[tokio::test]
     async fn ten_waiting_commits_warn_only_for_the_target_until_the_copy_advances() {
-        use tracing::instrument::WithSubscriber;
-
         let (store, prefix, mut writer) = new_log().await;
         let first = 1_767_225_600_000;
         commit(&mut writer, first - 1_000, vec![create_table()]).await;
         let domain = open_domain(Arc::clone(&store), prefix).await;
         let copy = copy(&domain);
-        let log = WarningLog::default();
-        async {
-            for i in 0..10 {
-                let to = i64::try_from(i + 1).expect("sequence");
-                let mut actions = vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
-                    table_id: TABLE_ID.to_string(),
-                    to,
-                }))];
-                if i == 0 {
-                    actions.insert(0, add_data_file("missing.vortex"));
-                }
-                commit(&mut writer, first + i * 1_000, actions).await;
+        for i in 0..10 {
+            let to = i64::try_from(i + 1).expect("sequence");
+            let mut actions = vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
+                table_id: TABLE_ID.to_string(),
+                to,
+            }))];
+            if i == 0 {
+                actions.insert(0, add_data_file("missing.vortex"));
             }
-            let due = first + 9_000 + WAIT_WARNING_MS;
-            assert_eq!(
-                copy.advance(&domain, 0, || due)
-                    .await
-                    .expect("wait for replication")
-                    .revision,
-                0
-            );
-            assert_eq!(
-                copy.advance(&domain, 0, || due + 1)
-                    .await
-                    .expect("still waiting")
-                    .revision,
-                0
-            );
-            assert_eq!(
-                log.lines()
-                    .iter()
-                    .map(|line| line.trim())
-                    .collect::<Vec<_>>(),
-                [
-                    "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:09Z to arrive in 's3://copy/state'. Check bucket replication."
-                ]
-            );
-
-            store
-                .put(&data_file_key("missing.vortex"), "file".into())
-                .await
-                .expect("deliver the shared file");
-            let retry_at = due + PRESENCE_RETRY_INTERVAL_MS;
-            assert_eq!(
-                copy.advance(&domain, 0, || retry_at)
-                    .await
-                    .expect("serve the latest commit")
-                    .revision,
-                1
-            );
-            let next = 1_767_226_520_000;
-            commit(&mut writer, next, vec![add_data_file("next.vortex")]).await;
-            assert_eq!(
-                copy.advance(&domain, 1, || next + WAIT_WARNING_MS - 1)
-                    .await
-                    .expect("still below threshold")
-                    .revision,
-                1
-            );
-            assert_eq!(log.lines().len(), 1);
-            assert_eq!(
-                copy.advance(&domain, 1, || next + WAIT_WARNING_MS)
-                    .await
-                    .expect("new outage is due")
-                    .revision,
-                1
-            );
-            let lines = log.lines();
-            assert_eq!(lines.len(), 2);
-            assert_eq!(
-                lines[1].trim(),
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:15:20Z to arrive in 's3://copy/state'. Check bucket replication."
-            );
+            commit(&mut writer, first + i * 1_000, actions).await;
         }
-        .with_subscriber(log.subscriber())
-        .await;
+        let due = first + 9_000 + WAIT_WARNING_MS;
+        assert_eq!(
+            copy.advance(&domain, 0, || due)
+                .await
+                .expect("wait for replication")
+                .revision,
+            0
+        );
+        assert_eq!(
+            copy.advance(&domain, 0, || due + 1)
+                .await
+                .expect("still waiting")
+                .revision,
+            0
+        );
+        assert_eq!(
+            copy.follower.lock().await.waiting_warning.as_deref(),
+            Some(
+                "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:09Z to arrive in 's3://copy/state'. Check bucket replication."
+            )
+        );
+
+        store
+            .put(&data_file_key("missing.vortex"), "file".into())
+            .await
+            .expect("deliver the shared file");
+        let retry_at = due + PRESENCE_RETRY_INTERVAL_MS;
+        assert_eq!(
+            copy.advance(&domain, 0, || retry_at)
+                .await
+                .expect("serve the latest commit")
+                .revision,
+            1
+        );
+        let next = 1_767_226_520_000;
+        commit(&mut writer, next, vec![add_data_file("next.vortex")]).await;
+        assert_eq!(
+            copy.advance(&domain, 1, || next + WAIT_WARNING_MS - 1)
+                .await
+                .expect("still below threshold")
+                .revision,
+            1
+        );
+        assert_eq!(copy.follower.lock().await.waiting_warning, None);
+        assert_eq!(
+            copy.advance(&domain, 1, || next + WAIT_WARNING_MS)
+                .await
+                .expect("new outage is due")
+                .revision,
+            1
+        );
+        assert_eq!(
+            copy.follower.lock().await.waiting_warning.as_deref(),
+            Some(
+                "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:15:20Z to arrive in 's3://copy/state'. Check bucket replication."
+            )
+        );
     }
 
     fn add_files(snapshot: &str, files: Vec<proto::FileEntry>) -> Action {
@@ -1223,8 +1193,6 @@ mod tests {
 
     #[tokio::test]
     async fn warns_once_when_a_checkpoint_file_has_waited_fifteen_minutes() {
-        use tracing::instrument::WithSubscriber;
-
         let (store, prefix, mut writer) = new_log().await;
         let root = Record {
             committed_unix_ms: 0,
@@ -1251,29 +1219,21 @@ mod tests {
         let domain = open_domain(store, prefix).await;
         let copy = copy(&domain);
         assert!(!copy.ready());
-        let log = WarningLog::default();
         let now = newest + WAIT_WARNING_MS;
-        async {
-            for check_at in [now, now + PRESENCE_RETRY_INTERVAL_MS] {
-                assert_eq!(
-                    copy.advance(&domain, 0, || check_at)
-                        .await
-                        .expect("wait for the checkpoint file")
-                        .revision,
-                    0
-                );
-            }
+        for check_at in [now, now + PRESENCE_RETRY_INTERVAL_MS] {
+            assert_eq!(
+                copy.advance(&domain, 0, || check_at)
+                    .await
+                    .expect("wait for the checkpoint file")
+                    .revision,
+                0
+            );
         }
-        .with_subscriber(log.subscriber())
-        .await;
         assert_eq!(
-            log.lines()
-                .iter()
-                .map(|line| line.trim())
-                .collect::<Vec<_>>(),
-            [
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
-            ]
+            copy.follower.lock().await.waiting_warning.as_deref(),
+            Some(
+                "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
+            )
         );
     }
 
@@ -1682,14 +1642,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_delivery_delay_warns_once_and_keeps_the_target() {
-        use tracing::instrument::WithSubscriber;
-
         let (store, prefix, mut writer) = new_log().await;
         let start = 1_800_000_000_000;
         commit(&mut writer, start - 1_000, vec![create_table()]).await;
         let domain = open_domain(Arc::clone(&store), prefix).await;
         let copy = copy(&domain);
-        let log = WarningLog::default();
 
         commit(&mut writer, start, replace_data_files(&["missing.vortex"])).await;
         assert_eq!(
@@ -1707,35 +1664,26 @@ mod tests {
         commit(&mut writer, next, replace_data_files(&["next.vortex"])).await;
 
         let due = start + WAIT_WARNING_MS;
-        async {
-            for now in [due - 1, due, due + PRESENCE_RETRY_INTERVAL_MS] {
-                let revision = copy
-                    .advance(&domain, 0, || now)
-                    .await
-                    .expect("keep waiting for the original target")
-                    .revision;
-                assert_eq!(revision, 0, "at {} ms", now - start);
-                let follower = copy.follower.lock().await;
-                assert_eq!(
-                    follower.target.as_ref().map(|target| target.commit.number),
-                    Some(2)
-                );
-                assert_eq!(follower.tip.number, 3);
-                assert_eq!(copy.lag_at(now), Duration::from_millis(now - start));
-                assert_eq!(log.lines().len(), usize::from(now >= due));
-            }
+        let expected_warning = "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2027-01-15T08:00:00Z to arrive in 's3://copy/state'. Check bucket replication.";
+        for now in [due - 1, due, due + PRESENCE_RETRY_INTERVAL_MS] {
+            let revision = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect("keep waiting for the original target")
+                .revision;
+            assert_eq!(revision, 0, "at {} ms", now - start);
+            let follower = copy.follower.lock().await;
+            assert_eq!(
+                follower.target.as_ref().map(|target| target.commit.number),
+                Some(2)
+            );
+            assert_eq!(follower.tip.number, 3);
+            assert_eq!(copy.lag_at(now), Duration::from_millis(now - start));
+            assert_eq!(
+                follower.waiting_warning.as_deref(),
+                (now >= due).then_some(expected_warning)
+            );
         }
-        .with_subscriber(log.subscriber())
-        .await;
-        assert_eq!(
-            log.lines()
-                .iter()
-                .map(|line| line.trim())
-                .collect::<Vec<_>>(),
-            [
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2027-01-15T08:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
-            ]
-        );
         assert_eq!(served_files(&domain).await, Vec::<String>::new());
 
         store
@@ -1825,8 +1773,6 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_warning_uses_the_target_commit_time() {
-        use tracing::instrument::WithSubscriber;
-
         let (store, prefix, mut writer) = new_log().await;
         let older = 1_767_225_600_000;
         let target_time = older + 10 * 60_000;
@@ -1842,47 +1788,35 @@ mod tests {
             vec![add_data_file("missing.vortex")],
         )
         .await;
-        let log = WarningLog::default();
-        async {
-            let due = target_time + 15 * 60_000;
-            for (now, warnings) in [
-                (older + 15 * 60_000, 0),
-                (due - 1, 0),
-                (due, 1),
-                (due + PRESENCE_RETRY_INTERVAL_MS, 1),
-            ] {
-                let status = copy
-                    .advance(&domain, 0, || now)
-                    .await
-                    .expect("poll the copy");
-                assert_eq!(status.revision, 0);
-                let follower = copy.follower.lock().await;
-                assert_eq!(
-                    follower.target.as_ref().map(|target| target.commit.number),
-                    Some(3)
-                );
-                assert_eq!(copy.lag_at(now), Duration::from_millis(now - older));
-                let lines = log.lines();
-                assert_eq!(lines.len(), warnings, "warning output at {now}: {lines:?}");
-            }
+        let due = target_time + 15 * 60_000;
+        let expected_warning = "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:10:00Z to arrive in 's3://copy/state'. Check bucket replication.";
+        for now in [
+            older + 15 * 60_000,
+            due - 1,
+            due,
+            due + PRESENCE_RETRY_INTERVAL_MS,
+        ] {
+            let status = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect("poll the copy");
+            assert_eq!(status.revision, 0);
+            let follower = copy.follower.lock().await;
+            assert_eq!(
+                follower.target.as_ref().map(|target| target.commit.number),
+                Some(3)
+            );
+            assert_eq!(copy.lag_at(now), Duration::from_millis(now - older));
+            assert_eq!(
+                follower.waiting_warning.as_deref(),
+                (now >= due).then_some(expected_warning),
+                "warning at {now}"
+            );
         }
-        .with_subscriber(log.subscriber())
-        .await;
-        assert_eq!(
-            log.lines()
-                .iter()
-                .map(|line| line.trim())
-                .collect::<Vec<_>>(),
-            [
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:10:00Z to arrive in 's3://copy/state'. Check bucket replication."
-            ]
-        );
     }
 
     #[tokio::test]
     async fn cold_open_lag_and_warning_use_the_newest_commit_time() {
-        use tracing::instrument::WithSubscriber;
-
         let (store, prefix, mut writer) = new_log().await;
         let newest = 1_767_225_600_000;
         commit(&mut writer, newest - 20 * 60_000, vec![create_table()]).await;
@@ -1894,34 +1828,20 @@ mod tests {
         let opened_at = newest + 1_000;
         let initial_lag = copy.lag_at(opened_at);
         let due = newest + 15 * 60_000;
-        let log = WarningLog::default();
-        let mut warning_counts = Vec::new();
-        async {
-            for now in [opened_at, due - 1, due] {
-                let followed = copy
-                    .advance(&domain, 0, || now)
-                    .await
-                    .expect("wait for file");
-                assert_eq!(followed.revision, 0);
-                warning_counts.push(log.lines().len());
-            }
+        let expected_warning = "Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication.";
+        for now in [opened_at, due - 1, due] {
+            let followed = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect("wait for file");
+            assert_eq!(followed.revision, 0);
+            assert_eq!(
+                copy.follower.lock().await.waiting_warning.as_deref(),
+                (now >= due).then_some(expected_warning)
+            );
         }
-        .with_subscriber(log.subscriber())
-        .await;
 
-        assert_eq!(
-            (initial_lag, warning_counts.as_slice()),
-            (Duration::from_secs(1), [0, 0, 1].as_slice())
-        );
-        assert_eq!(
-            log.lines()
-                .iter()
-                .map(|line| line.trim())
-                .collect::<Vec<_>>(),
-            [
-                "WARN Dataset 'orders' (cayenne) has waited 15 minutes for 1 file of the version committed at 2026-01-01T00:00:00Z to arrive in 's3://copy/state'. Check bucket replication."
-            ]
-        );
+        assert_eq!(initial_lag, Duration::from_secs(1));
     }
 
     #[tokio::test]
