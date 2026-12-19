@@ -1,0 +1,224 @@
+# Regression test for #17563: a state location that stops answering for
+# longer than the writer lease makes the writer suspend its writes and stop
+# the change stream, and a CDC write waiting behind a commit the paused
+# location holds times out. Once the location answers, the lease renews and
+# the dataset reloads; the reload's drain of the old table meets that failed
+# write, and must settle the table and read back what committed rather than
+# keep the dataset fenced until a restart.
+#
+# The store is paused, not cut: requests in flight get no answer until it
+# resumes, as #17563's MinIO pause did, for 120 s with the default 30 s lease,
+# as in #17563. (A 10 s test lease with a 30 s pause recovers on its own.)
+#
+# Every key is updated at most once (37 and 41 are coprime with the table
+# sizes, and the run is far shorter than either), so each row has at most two
+# legal versions, which the source's final row determines.
+name: object-native-cdc-long-outage-rejoins
+duration: 300s
+description: >
+  One object-native instance applies PostgreSQL CDC changes to two datasets
+  while the state location stops answering for 120 s, four times its writer
+  lease. Once the location answers again and the source stops changing, each
+  dataset holds exactly the rows the source holds, without a restart, and its
+  status is Ready.
+
+sources:
+  src: { kind: postgres }
+  # The instance reaches the state location through the proxy; pausing the
+  # store leaves its requests unanswered.
+  lake: { kind: rustfs, latency: 1ms }
+
+variants:
+  a: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-cdc-long-outage
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    # Defaults only, as a user writes it.
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+    - from: postgres:public.lines
+      name: lines
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+    # The source tables, unaccelerated, to compare against.
+    - from: postgres:public.orders
+      name: orders_source
+      params: ${sources.src.params}
+    - from: postgres:public.lines
+      name: lines_source
+      params: ${sources.src.params}
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, amount numeric(12, 2) NOT NULL, status text NOT NULL);
+        CREATE TABLE lines (id bigint PRIMARY KEY, order_id bigint NOT NULL, qty int NOT NULL);
+        INSERT INTO orders SELECT i, i * 0.25, 'new' FROM generate_series(1, 20000) AS i;
+        INSERT INTO lines SELECT i, i / 5, 1 FROM generate_series(1, 50000) AS i;
+  - start: {}
+  - query: SELECT count(*) AS n, sum(amount) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 90s
+  - query: SELECT count(*) AS n, sum(qty) AS q FROM lines
+    expect: { oracle: src }
+    eventually: 90s
+
+  # Ten transactions a second: each inserts a row into both tables and
+  # updates one loaded row of each, never the same one twice.
+  - background:
+      id: changes
+      every: 100ms
+      source-exec:
+        src: >-
+          INSERT INTO orders VALUES (100000 + ${round}, ${round} % 97, 'new');
+          UPDATE orders SET status = 'upd', amount = amount + 1 WHERE id = (${round} * 37) % 20000 + 1;
+          INSERT INTO lines VALUES (100000 + ${round}, 100000 + ${round}, ${round} % 9);
+          UPDATE lines SET qty = qty + 1 WHERE id = (${round} * 41) % 50000 + 1;
+
+  # Every answer is a state the location committed: one row per key, no
+  # loaded key lost, and every row the source's row for its key or the version
+  # before its one update. While the location does not answer, a query may
+  # fail only as documented, saying so.
+  - background:
+      id: orders_reads_outage
+      every: 500ms
+      query: >-
+        SELECT
+          (SELECT count(*) - count(DISTINCT id) FROM orders) AS extra_rows,
+          (SELECT count(DISTINCT id) FROM orders WHERE id <= 20000) AS loaded,
+          (SELECT count(*) FROM orders o LEFT JOIN orders_source s ON o.id = s.id
+           WHERE s.id IS NULL OR ((o.amount = s.amount AND o.status = s.status)
+             OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1)) IS NOT TRUE) AS illegal_rows
+      expect: { extra_rows: 0, loaded: 20000, illegal_rows: 0 }
+  - background:
+      id: lines_reads_outage
+      every: 500ms
+      query: >-
+        SELECT
+          (SELECT count(*) - count(DISTINCT id) FROM lines) AS extra_rows,
+          (SELECT count(DISTINCT id) FROM lines WHERE id <= 50000) AS loaded,
+          (SELECT count(*) FROM lines o LEFT JOIN lines_source s ON o.id = s.id
+           WHERE s.id IS NULL OR ((o.order_id = s.order_id AND o.qty = s.qty)
+             OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE) AS illegal_rows
+      expect: { extra_rows: 0, loaded: 50000, illegal_rows: 0 }
+  - sleep: 5s
+
+  # The location stops answering for four lease lengths.
+  - pause-source: lake
+  - sleep: 120s
+  # The path under test ran: the lease lapsed and the writer stopped the
+  # change streams.
+  - assert-log: { contains: ["stopped consuming PostgreSQL replication slot"] }
+  - unpause-source: lake
+  - stop-background: { id: orders_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
+  - stop-background: { id: lines_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
+  # Once the location answers, every query answers, through the reload that
+  # follows, and every answer is still a committed state. The longest
+  # iteration this reader prints is the longest the dataset went without
+  # answering.
+  - background:
+      id: orders_reads
+      every: 500ms
+      query: >-
+        SELECT
+          (SELECT count(*) - count(DISTINCT id) FROM orders) AS extra_rows,
+          (SELECT count(DISTINCT id) FROM orders WHERE id <= 20000) AS loaded,
+          (SELECT count(*) FROM orders o LEFT JOIN orders_source s ON o.id = s.id
+           WHERE s.id IS NULL OR ((o.amount = s.amount AND o.status = s.status)
+             OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1)) IS NOT TRUE) AS illegal_rows
+      expect: { extra_rows: 0, loaded: 20000, illegal_rows: 0 }
+  - background:
+      id: lines_reads
+      every: 500ms
+      query: >-
+        SELECT
+          (SELECT count(*) - count(DISTINCT id) FROM lines) AS extra_rows,
+          (SELECT count(DISTINCT id) FROM lines WHERE id <= 50000) AS loaded,
+          (SELECT count(*) FROM lines o LEFT JOIN lines_source s ON o.id = s.id
+           WHERE s.id IS NULL OR ((o.order_id = s.order_id AND o.qty = s.qty)
+             OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE) AS illegal_rows
+      expect: { extra_rows: 0, loaded: 50000, illegal_rows: 0 }
+  - sleep: 20s
+  - stop-background: changes
+  - stop-background: orders_reads
+  - stop-background: lines_reads
+
+  # Every row is the source's row for its key, or, for a loaded key the
+  # source shows updated, the one version before that update.
+  - query: >-
+      SELECT count(*) AS illegal_rows FROM orders o LEFT JOIN orders_source s ON o.id = s.id
+      WHERE s.id IS NULL OR ((o.amount = s.amount AND o.status = s.status)
+        OR (s.id <= 20000 AND s.status = 'upd' AND o.status = 'new' AND o.amount = s.amount - 1)) IS NOT TRUE
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - query: >-
+      SELECT count(*) AS illegal_rows FROM lines o LEFT JOIN lines_source s ON o.id = s.id
+      WHERE s.id IS NULL OR ((o.order_id = s.order_id AND o.qty = s.qty)
+        OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE
+    expect: { rows: [[0]] }
+    eventually: 30s
+  # Every source row is there, and one row per key: with the checks above,
+  # exactly the source's rows, with no restart.
+  - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)
+    expect: { rows: [[true]] }
+    eventually: 120s
+  - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)
+    expect: { rows: [[true]] }
+    eventually: 60s
+  # No loaded key is lost (#17520), and one row per key (#17341).
+  - query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000
+    expect: { rows: [[20000]] }
+    eventually: 30s
+  - query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000
+    expect: { rows: [[50000]] }
+    eventually: 30s
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM orders
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines
+    expect: { rows: [[0]] }
+    eventually: 30s
+  # Status tells the truth again once the datasets apply changes.
+  - assert-status: { dataset: orders, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: lines, status: Ready }
+    eventually: 30s
+  # A change made now is applied too: the streams run, not just caught up once.
+  - source-exec:
+      src: |
+        INSERT INTO orders VALUES (900001, 1, 'late');
+        INSERT INTO lines VALUES (900001, 900001, 7);
+  - query: SELECT count(*) AS late FROM orders WHERE id = 900001
+    expect: { rows: [[1]] }
+    eventually: 60s
+  - query: SELECT count(*) AS late FROM lines WHERE id = 900001
+    expect: { rows: [[1]] }
+    eventually: 60s
+  # The drain of the replaced table did not fence the dataset.
+  - assert-log: { lacks: ['remains fenced'] }

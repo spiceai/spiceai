@@ -1,17 +1,15 @@
-# Known failing (#17514): when the state location is unreachable for a few seconds
-# while a PostgreSQL CDC change is being stored, the write fails, the dataset
-# leaves the replication slot, and it doesn't rejoin: the instance renews its
-# writer lease and keeps serving the dataset, but applies no later change from
-# the source until spiced restarts. The outage rarely also loses loaded keys
-# the source still holds until a restart (#17520). After a 60 s outage the
-# dataset does rejoin (object-native-cdc-location-outage-duplicate-key.yaml).
+# Regression test for #17514: a state location unreachable for a few seconds
+# while a PostgreSQL CDC change is stored fails that write and stops the
+# dataset's change stream, while the instance renews its writer lease and
+# keeps serving. The dataset must reload from what its location committed and
+# resume the replication slot from there, without a restart. The outage
+# rarely also loses loaded keys the source still holds until a restart
+# (#17520), which the ledger allows.
 #
 # Every key is updated at most once (37 and 41 are coprime with the table
 # sizes, and the run is far shorter than either), so each row has at most two
-# legal versions, which the source's final row determines. The checks of those
-# versions and of gaps have no ledger entry: while the changes are stuck, only
-# rows the source has not yet delivered may differ. The ledger lets the
-# timing-dependent loaded-key checks pass, and bounds what they may show: at
+# legal versions, which the source's final row determines. The ledger lets the
+# timing-dependent loaded-key checks fail, and bounds what they may show: at
 # most 1,000 lost loaded keys (#17520).
 name: object-native-cdc-short-outage-stops-changes
 duration: 189s
@@ -157,9 +155,9 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS extra_rows FROM lines
     expect: { rows: [[0]] }
     eventually: 30s
-  # Every source row is there. These fail: no change after the first failed
-  # write is applied. With the checks above, they amount to holding exactly
-  # the source's rows.
+  # Every source row is there, with no restart: the dataset resumed applying
+  # changes after the failed write. With the checks above, these amount to
+  # holding exactly the source's rows.
   - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)
     expect: { rows: [[true]] }
     eventually: 120s

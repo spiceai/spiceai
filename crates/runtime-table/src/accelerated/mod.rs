@@ -2224,6 +2224,30 @@ impl AcceleratedTable {
                         }
                         result => result,
                     };
+                    // A change this table could not store failed its change
+                    // stream: the close returns that failure without saving
+                    // what the table buffered. In the object-native location
+                    // those changes settle, committed or failed, and the
+                    // location's state is read back, so none can land after
+                    // the table that replaces this one opens, and that table
+                    // holds every change that committed. Its source resumes
+                    // from the position committed with them: nothing it had
+                    // not saved was acknowledged. Elsewhere the failure keeps
+                    // the dataset fenced.
+                    let storage_result = match storage_result {
+                        Err(error)
+                            if write::dual_write::cayenne_settle_before_replacement(
+                                &accelerator,
+                            )
+                            .await =>
+                        {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is replaced by a table that reads what its location committed, so the changes it could not save are dropped: {error}"
+                            );
+                            Ok(())
+                        }
+                        result => result,
+                    };
                     // The accelerator's own background maintenance — compaction,
                     // sweeps, checkpoints — is not a change producer, so nothing
                     // above stops it, and the generation that replaces this one

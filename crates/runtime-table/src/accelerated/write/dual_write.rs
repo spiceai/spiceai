@@ -686,6 +686,35 @@ pub async fn cayenne_refuses_work_until_reload(table_provider: &Arc<dyn TablePro
         .any(|store| store.refuses_work_until_reload())
 }
 
+/// Ask every Cayenne instance `table_provider` serves from to have its
+/// dataset reloaded from what its catalog committed, after a change it could
+/// not store stopped the change stream
+/// ([`AcceleratedStore::reload_after_failed_change`]). Returns whether any
+/// asked for a reload.
+pub async fn cayenne_reload_after_failed_change(table_provider: &Arc<dyn TableProvider>) -> bool {
+    let mut asked = false;
+    for store in cayenne_instances(table_provider).await {
+        asked |= store.reload_after_failed_change();
+    }
+    asked
+}
+
+/// Settle every Cayenne instance `table_provider` serves from before a table
+/// replaces it ([`AcceleratedStore::settle_before_replacement`]). Returns
+/// whether there is at least one and every one settled.
+pub async fn cayenne_settle_before_replacement(table_provider: &Arc<dyn TableProvider>) -> bool {
+    let instances = cayenne_instances(table_provider).await;
+    if instances.is_empty() {
+        return false;
+    }
+    for store in instances {
+        if !store.settle_before_replacement().await {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `error` is the refusal of a write by a Cayenne instance
 /// `table_provider` serves from while the renewal of its writer lease is late
 /// ([`AcceleratedStore::refused_until_renewal`]).

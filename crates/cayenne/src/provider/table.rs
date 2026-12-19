@@ -10662,7 +10662,7 @@ impl CayenneTableProvider {
                         tracing::debug!(
                             table = table_name.as_str(),
                             %error,
-                            "Dataset '{table_name}' cannot reopen yet after a write whose outcome it could not learn, because its state cannot be read; it tries again"
+                            "Dataset '{table_name}' cannot reopen yet from what its location committed, because its state cannot be read; it tries again"
                         );
                         tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
                     }
@@ -10675,6 +10675,61 @@ impl CayenneTableProvider {
         #[cfg(test)]
         {
             *test_reopen_task.lock() = Some(task);
+        }
+    }
+
+    /// Ask for this table's dataset to be reopened from what its location
+    /// committed, once its state can be read, after a change it could not
+    /// store stopped the dataset's change stream; the reopened table resumes
+    /// the stream from the last change it committed. Unlike
+    /// [`Self::mark_publication_outcome_unknown`] the table keeps serving
+    /// until then: a change is published into its in-memory view only once
+    /// it commits, and a change whose outcome it could not learn marks the
+    /// table itself. Returns whether a reopen was asked for: `false` for a
+    /// table outside the object-native location, which no reopen reaches.
+    #[must_use]
+    pub fn reload_after_failed_change(&self) -> bool {
+        if !self.data_in_object_native_location() {
+            return false;
+        }
+        self.request_reopen();
+        true
+    }
+
+    /// Settle every change of this table that is buffered or in flight, and
+    /// read back what its location committed, retrying while its state
+    /// cannot be read
+    /// ([`crate::metastore::object_native::ObjectNativeCatalog::settle_table_once_readable`]):
+    /// afterwards nothing of this table can still land, and a table that
+    /// replaces it holds every change that committed. Returns whether it did:
+    /// `false` for a table outside the object-native location. Waits as long
+    /// as the state cannot be read: until then no table can replace this one
+    /// safely.
+    pub async fn settle_before_replacement(&self) -> bool {
+        if !self.data_in_object_native_location() {
+            return false;
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return false;
+        };
+        let table_id = &self.table_metadata.table_id;
+        let table_name = &self.table_metadata.table_name;
+        loop {
+            match native.settle_table_once_readable(table_id).await {
+                Ok(()) => return true,
+                Err(error) => {
+                    tracing::debug!(
+                        table = table_name.as_str(),
+                        %error,
+                        "Dataset '{table_name}' cannot settle its changes before it is replaced, because its state cannot be read; it tries again"
+                    );
+                    tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
+                }
+            }
         }
     }
 
