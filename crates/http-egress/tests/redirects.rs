@@ -578,9 +578,7 @@ async fn a_token_client_refuses_to_leave_its_origin() {
         .send()
         .await
         .expect_err("the redirect is refused");
-    let source = std::error::Error::source(&error)
-        .map(ToString::to_string)
-        .unwrap_or_default();
+    let source = std::error::Error::source(&error).map_or_default(ToString::to_string);
     assert_eq!(
         source,
         format!(

@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 mod catalog;
 mod domain;
+pub(crate) use domain::ReplicaCatalogView;
 mod domain_catalog;
 mod group_commit;
 mod publish;

@@ -319,10 +319,7 @@ pub fn set_sqlite_metastore_config(config: SqliteMetastoreConfig) {
 
 /// The process-wide `SQLite` metastore pragma config.
 pub fn sqlite_metastore_config() -> SqliteMetastoreConfig {
-    SQLITE_METASTORE_CONFIG
-        .read()
-        .map(|cfg| *cfg)
-        .unwrap_or_default()
+    SQLITE_METASTORE_CONFIG.read().map_or_default(|cfg| *cfg)
 }
 
 fn is_sqlite_lock_error(error: &tokio_rusqlite::Error<rusqlite::Error>) -> bool {

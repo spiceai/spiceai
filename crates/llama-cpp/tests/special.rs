@@ -39,8 +39,7 @@ fn vocabularies() -> Vec<(String, Model)> {
         .map(|path| {
             let name = path
                 .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|name| name.to_string_lossy().into_owned());
             let model = Model::load(Backend::get(), &path, &params)
                 .unwrap_or_else(|e| panic!("{name} loads: {e}"));
             (name, model)

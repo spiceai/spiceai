@@ -122,8 +122,7 @@ impl Objects {
     /// The digests of the object's resident blocks.
     pub(crate) fn digests_of(&self, key: &ObjectKey) -> Vec<Digest> {
         self.find(key)
-            .map(|r| r.digests.iter().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|r| r.digests.iter().copied().collect())
     }
 
     /// The paths of `store` with resident blocks at `prefix` or under it on a
@@ -140,8 +139,7 @@ impl Objects {
         self.stores
             .get(store)
             .and_then(|paths| paths.get(path))
-            .map(|held| held.iter().map(|r| (*r.key).clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|held| held.iter().map(|r| (*r.key).clone()).collect())
     }
 
     fn find(&self, key: &ObjectKey) -> Option<&Resident> {
