@@ -74,6 +74,7 @@ members = [
     "crates/cayenne",
     "crates/cayenne-metastore-actions",
     "crates/cayenne-metastore-model",
+    "crates/cayenne-text-search",
     "crates/runtime-object-store",
     "crates/runtime-otel-push",
     "crates/runtime-state-location",
@@ -175,7 +176,7 @@ homepage = "https://spice.ai"
 license-file = "LICENSE"
 publish = false
 repository = "https://github.com/spiceai/spiceai"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 version = "2.5.0-unstable"
 
 # Clippy lint levels for the workspace. Each member crate opts in with
@@ -535,7 +536,7 @@ uuid = "1"
 # so it carries no runtime cost. Pinned to the Verus release CI runs: the
 # verifier and `vstd` ship together, so this moves with `VERUS_VSTD_VERSION` in
 # `.github/workflows/verus_verify.yml`.
-vstd = "=0.0.0-2026-11-01-0251"
+vstd = "=0.0.0-2026-12-13-1030"
 wasmtime = { version = "48.0.9", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1.248.0"
 
@@ -554,7 +555,7 @@ vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "84add30
 vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "84add30d561f03c48036a5f3227bb50ba6c802dc" } # branch: spiceai-55 (vortex 0.93.0)
 
 x509-certificate = "0.25.0"
-spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "f53c2c1c96791bea14c37cee93cae38626d9cfbc" } # branch: trunk (arrow 59.3)
+spiceai = "5.1.0"
 
 [profile.release-lto]
 inherits = "release"

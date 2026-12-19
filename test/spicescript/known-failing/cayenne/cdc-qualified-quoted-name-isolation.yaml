@@ -1,0 +1,96 @@
+name: cdc-qualified-quoted-name-isolation
+duration: 1s
+description: CDC writes to a qualified name and a quoted name containing a dot must stay in separate datasets.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-qualified-quoted-name-isolation
+  datasets:
+  - from: cdc:input1
+    name: shop.events
+    columns:
+    - name: id
+      type: bigint
+    - name: v
+      type: text
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: changes
+      primary_key: id
+  - from: cdc:input2
+    name: '"shop.events"'
+    columns:
+    - name: id
+      type: bigint
+    - name: v
+      type: text
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: changes
+      primary_key: id
+defaults:
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+steps:
+- start: {}
+- http:
+    path: /v1/datasets/shop.events/cdc
+    method: POST
+    headers:
+      content-type: application/json
+    body: '[{"before": null, "after": {"id": 2, "v": "target1"}, "op": "c", "ts_ms": 2, "source": {}}]'
+  expect:
+    status: 200
+- query: SELECT id,v FROM shop.events
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '2'
+      - target1
+  eventually: 30s
+- query: SELECT count(*) AS n FROM "shop.events"
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '0'
+- http:
+    path: /v1/datasets/%22shop.events%22/cdc
+    method: POST
+    headers:
+      content-type: application/json
+    body: '[{"before": null, "after": {"id": 3, "v": "target2"}, "op": "c", "ts_ms": 3, "source": {}}]'
+  expect:
+    status: 200
+- query: SELECT count(*) AS n FROM "shop.events" WHERE id=3
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '1'
+  eventually: 30s
+- query: SELECT id,v FROM "shop.events"
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '3'
+      - target2
+- query: SELECT id,v FROM shop.events
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '2'
+      - target1

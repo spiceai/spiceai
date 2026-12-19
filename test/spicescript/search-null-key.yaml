@@ -1,5 +1,5 @@
 name: search-null-key
-duration: 5s
+duration: 4s
 description: >
   Search finds a row whose `row_id` has a NULL component as it finds any other
   row: the NULL is part of the row's key. text_search returns the row with its

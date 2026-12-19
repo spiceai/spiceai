@@ -1110,6 +1110,15 @@ impl CayenneTableProvider {
         // it, so a stage cancelled before then leaves no write behind (its
         // files are the orphan sweep's). A failure or an empty batch also
         // deletes its files (`discard_staged_files`).
+        // A staged batch is rows its caller already holds in memory, so
+        // measuring it reads ahead nothing new, and its sort reserves room for
+        // all of it instead of spilling it to disk. The sort reserves twice
+        // what it buffers, so a batch past half the cap goes unmeasured.
+        let (data, sort_input_bytes) = super::table::measure_small_input(
+            data,
+            util::stream_utils::MAX_MEASURED_WRITE_SORT_BYTES / 2,
+        )
+        .await;
         let written = self
             .write_to_snapshot(
                 data,
@@ -1119,6 +1128,7 @@ impl CayenneTableProvider {
                 None,
                 WritePolicy {
                     fan_out: EncodeFanOut::PerCaller,
+                    sort_input_bytes,
                     ..WritePolicy::DELTA
                 },
             )
@@ -1156,9 +1166,8 @@ impl CayenneTableProvider {
             .into_iter()
             .map(|(name, size)| {
                 let record = self.uncommitted_files().written_record(&name);
-                let (statistics, partition_values) = record
-                    .map(|record| (record.statistics, record.partition_values))
-                    .unwrap_or_default();
+                let (statistics, partition_values) =
+                    record.map_or_default(|record| (record.statistics, record.partition_values));
                 StagedFile {
                     name,
                     size,
@@ -1183,8 +1192,7 @@ impl CayenneTableProvider {
             ndv_sketches,
             partition_spec: self
                 .partition_key()
-                .map(super::partition_key::PartitionKey::spec)
-                .unwrap_or_default(),
+                .map_or_default(super::partition_key::PartitionKey::spec),
             written_not_before_ms,
         })
     }
@@ -1703,6 +1711,7 @@ impl CayenneTableProvider {
                             &current,
                             &batch.files,
                             Some(sequence),
+                            None,
                             &position,
                         )
                         .await
@@ -1905,6 +1914,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
+        full_text_run: Option<&crate::metadata::IndexRunRecord>,
         position: &SlicePosition<'_>,
     ) -> Result<()> {
         // The slice's file time commits with its files, so a retirement that
@@ -1926,6 +1936,7 @@ impl CayenneTableProvider {
             .native_catalog()?
             .add_new_snapshot_files_and_advance_counters_under(
                 &rows,
+                full_text_run,
                 &[
                     (
                         position.key.as_str(),
@@ -2383,6 +2394,17 @@ impl CayenneTableProvider {
                 "its files' statistics cannot be read for the dataset's schema".to_string(),
             ));
         };
+        // The commit records the batch's files unsketched, as every write
+        // that defers its sketches does, and the statistics record that
+        // publishes the batch's NDV sketches names them as sketched. A batch
+        // that carries no sketches is named only when the dataset sketches no
+        // column: otherwise its sender may have failed to serialize them, so
+        // its files stay unsketched and the next open sketches them again.
+        if ndv_sketches.is_some() || !stats.tracks_ndv() {
+            stats.record_sketched_files(files.iter().map(|file| file.name.clone()));
+        } else {
+            stats.record_counted_unsketched_files(files.iter().map(|file| file.name.clone()));
+        }
         let uncommitted = self.uncommitted_files();
         if staged_here {
             // The files its write closed are the batch.
@@ -2422,6 +2444,7 @@ impl CayenneTableProvider {
                 super::uncommitted_files::WrittenFileRecord {
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
+                    sketch_pending: true,
                 },
             );
         }

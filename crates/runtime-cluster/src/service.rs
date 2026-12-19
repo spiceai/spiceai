@@ -837,8 +837,7 @@ impl PartitionService {
                 let loaded = acks
                     .get(executor_id)
                     .filter(|ack| ack.process_id == process)
-                    .map(|ack| ack.partitions.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|ack| ack.partitions.clone());
                 let delivered = self
                     .executor_registry
                     .delivered_partitions(executor_id, &table_name)
@@ -1090,7 +1089,7 @@ fn assign_unassigned_partitions(
 
         assignments.push(Assignment {
             table: unassigned_partition.table.clone(),
-            partition_value: unassigned_partition.partition_value.clone(),
+            partition_value: unassigned_partition.partition_value,
             executor_id: executor_id.clone(),
         });
 
@@ -2059,8 +2058,7 @@ mod tests {
         meta.partitions
             .iter()
             .find(|p| p.partition_value == *value)
-            .map(|p| p.assigned_executors.clone())
-            .unwrap_or_default()
+            .map_or_default(|p| p.assigned_executors.clone())
     }
 
     /// An assignment another scheduler commits while this one adds new

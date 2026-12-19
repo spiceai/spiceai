@@ -1584,6 +1584,20 @@ mod tests {
                     .expect("build"),
             ),
             (
+                // Rows are compared as sets, so the outer limit is what makes a
+                // lost outer sort visible: it keeps 3 and 2, not 1 and 2.
+                "LIMIT 2 over ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("outer limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
                 "UNION ALL of (a LIMIT 1) and b",
                 LogicalPlanBuilder::from(
                     sorted()

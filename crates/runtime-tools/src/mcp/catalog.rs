@@ -391,8 +391,7 @@ impl McpToolCatalog {
     pub(crate) fn listed_tool_names(&self) -> Vec<String> {
         self.tool_cache
             .read()
-            .map(|cache| cache.tools.keys().map(ToString::to_string).collect())
-            .unwrap_or_default()
+            .map_or_default(|cache| cache.tools.keys().map(ToString::to_string).collect())
     }
 
     pub async fn try_new(cfg: MCPConfig, name: &str, description: Option<String>) -> Result<Self> {
@@ -534,8 +533,7 @@ impl McpToolCatalog {
         self.tool_cache
             .read()
             .ok()
-            .map(|cache| cache.tools.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|cache| cache.tools.values().cloned().collect())
     }
 
     /// Prefixes the Spicepod description to the upstream tool description.
