@@ -1,11 +1,13 @@
 name: mssql
-duration: 20s
+duration: 56s
 description: >
   A Microsoft SQL Server table with the common types, and a row of NULLs,
   answers through the `mssql` connector with the values inserted: federated,
   and accelerated into Cayenne by its time column. The columns SQL Server
   alone has (XML, GEOGRAPHY, MONEY, DATETIMEOFFSET, binary) are read without
-  error.
+  error. Names that need quotes (a reserved word, a space, mixed case, `]`)
+  read their columns, and text filters and sorts answer with exact,
+  case-sensitive byte comparison, federated as accelerated.
 
 sources:
   mssql:
@@ -27,6 +29,16 @@ spicepod:
     - from: mssql:test_mssql_table
       name: t
       time_column: col_datetime
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:quoted
+      name: q
       params:
         mssql_host: ${sources.mssql.host}
         mssql_port: '${sources.mssql.port.1433}'
@@ -63,6 +75,14 @@ steps:
             '2024-01-01 12:34:56.1234567', '2024-01-01 12:34:56.1234567 +02:00', 1,
             geography::STGeomFromText('POINT(47.6062 -22.3321)', 4326));
         INSERT INTO test_mssql_table (col_datetime) VALUES ('2024-01-02 00:00:00');"
+  # Column names that need quotes, and text under the default case-insensitive
+  # collation, which pads trailing spaces when it compares.
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q "
+        CREATE TABLE quoted (id INT, [order] INT, [my col] INT, [MixedCase] INT, [a]]b] INT, [user] VARCHAR(20), s VARCHAR(20));
+        INSERT INTO quoted VALUES (1, 10, 100, 1000, 7, 'u1', 'a'), (2, 20, 200, 2000, 7, 'u2', 'a '), (3, 30, 300, 3000, 7, 'u3', 'A'),
+          (4, 40, 400, 4000, 7, 'u4', 'b'), (5, 50, 500, 5000, 7, 'u5', '[a]x'), (6, 60, 600, 6000, 7, 'u6', NULL), (7, 70, 700, 7000, 7, 'u7', 'ab');"
   - start: {}
 
   # Every column decodes, the NULL row included.
@@ -80,4 +100,47 @@ steps:
            varchar_val, text_val, nvarchar_val, ntext_val, '2024-01-01', 'true']
   - query: SELECT col_int, col_varchar, col_date, col_bit FROM t WHERE col_int IS NULL
     expect: { rows: [[null, null, null, null]] }
+
+  # Every name is quoted, so a reserved word, a space, mixed case and `]`
+  # name the column, not a keyword or T-SQL's current user.
+  - query: SELECT id, "order", "my col", "MixedCase", "a]b", "user" FROM q ORDER BY id
+    expect:
+      rows:
+        - ['1', '10', '100', '1000', '7', u1]
+        - ['2', '20', '200', '2000', '7', u2]
+        - ['3', '30', '300', '3000', '7', u3]
+        - ['4', '40', '400', '4000', '7', u4]
+        - ['5', '50', '500', '5000', '7', u5]
+        - ['6', '60', '600', '6000', '7', u6]
+        - ['7', '70', '700', '7000', '7', u7]
+  - query: SELECT id FROM q WHERE "user" = 'u3'
+    expect: { rows: [['3']] }
+  # A plain integer filter reaches SQL Server, quoted.
+  - query: SELECT id FROM q WHERE "order" > 40 AND "my col" < 700 ORDER BY id
+    expect: { rows: [['5'], ['6']] }
+    sent: [{ place: [federated], fragment: 'WHERE (("order" > 40)) AND (("my col" < 700))', sent: true, whole_plan: true }]
+  # Text compares exactly: case-sensitive, no trailing-space padding, `[` is
+  # not a LIKE character class, and ranges and sorts use byte order. SQL
+  # Server alone would answer under its collation.
+  - query: SELECT id FROM q WHERE s = 'a '
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM q WHERE s = 'A'
+    expect: { rows: [['3']] }
+  - query: SELECT id FROM q WHERE s = 'a'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM q WHERE s IN ('a', 'B')
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM q WHERE s LIKE '[a]%'
+    expect: { rows: [['5']] }
+    sent: [{ place: [federated], fragment: '"quoted" WHERE', sent: false, whole_plan: true }]
+  - query: SELECT id FROM q WHERE s < 'b' ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3'], ['5'], ['7']] }
+    sent: [{ place: [federated], fragment: '"quoted" WHERE', sent: false, whole_plan: true }]
+  - query: SELECT id, s FROM q ORDER BY s NULLS FIRST, id LIMIT 4
+    expect: { rows: [['6', null], ['3', A], ['5', '[a]x'], ['1', a]] }
+    sent: [{ place: [federated], fragment: 'ORDER BY "s"', sent: false, whole_plan: true }]
+  # `=` on text is sent, and Spice filters the rows SQL Server returns again.
+  - explain: SELECT id FROM q WHERE s = 'A'
+    contains: [FilterExec, "WHERE ((\"s\" = 'A'))"]
+    only: federated
   - assert-log: { clean: true }

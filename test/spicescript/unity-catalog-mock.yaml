@@ -1,0 +1,171 @@
+name: unity-catalog-mock
+duration: 141s
+tags: [long]
+description: >
+  A Unity Catalog served by a mock of its REST API, over Delta tables in an
+  S3 store. A table stored in object storage answers with its Delta rows. A
+  table whose storage location is on the Spice host (`file://`) is not
+  registered and is not read, with a warning that names the scheme. A
+  catalog-managed table is skipped with one warning, and a table the
+  `include` filter leaves out gets none. The catalog refresh follows the
+  catalog: a new schema registers, a dropped table goes, and a table given a
+  new location with another column answers from it.
+
+sources:
+  store: { kind: rustfs }
+  # The Unity Catalog REST API. It answers from /srv/uc.json, which the steps
+  # rewrite, and logs each request it gets.
+  uc:
+    kind: docker
+    image: python:3.12-slim
+    ports: [8080]
+    command:
+      - python
+      - -c
+      - |
+        import http.server, json, re, sys
+        class H(http.server.BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def do_GET(self):
+                print('GET', self.path, flush=True)
+                try:
+                    state = json.load(open('/srv/uc.json'))
+                except Exception:
+                    state = {'schemas': {}}
+                path, _, query = self.path.partition('?')
+                params = dict(p.split('=', 1) for p in query.split('&') if '=' in p)
+                tables = lambda s: [dict(t, catalog_name='cat', schema_name=s, full_name='cat.%s.%s' % (s, t['name']),
+                                         table_type='EXTERNAL', data_source_format='DELTA', table_id='%s-%s-%s' % (s, t['name'], t['storage_location']))
+                                    for t in state['schemas'].get(s, [])]
+                if path == '/api/2.1/unity-catalog/catalogs/cat':
+                    return self.answer(200, {'name': 'cat'})
+                if path == '/api/2.1/unity-catalog/schemas':
+                    return self.answer(200, {'schemas': [{'name': s, 'catalog_name': 'cat', 'full_name': 'cat.' + s} for s in state['schemas']]})
+                if path == '/api/2.1/unity-catalog/tables':
+                    return self.answer(200, {'tables': tables(params.get('schema_name', ''))})
+                m = re.fullmatch(r'/api/2\.1/unity-catalog/tables/cat\.([^.]+)\.([^.]+)', path)
+                if m:
+                    for t in tables(m.group(1)):
+                        if t['name'] == m.group(2):
+                            return self.answer(200, t)
+                return self.answer(404, {'error_code': 'NOT_FOUND', 'message': self.path})
+            def do_POST(self):
+                print('POST', self.path, flush=True)
+                self.answer(403, {'error_code': 'PERMISSION_DENIED', 'message': 'no credential vending here'})
+        http.server.ThreadingHTTPServer(('0.0.0.0', 8080), H).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/2.1/unity-catalog/catalogs/cat')"
+  # Writes Delta tables into the store with delta-rs.
+  writer:
+    kind: docker
+    image: python:3.12-slim
+    host-network: true
+    command: [sleep, infinity]
+    ready: python -c 'import deltalake, pyarrow' 2>/dev/null || pip install -q --disable-pip-version-check deltalake==1.6.6 pyarrow==21.0.0
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: unity-catalog-mock
+  catalogs:
+    - from: unity_catalog:http://127.0.0.1:${sources.uc.port.8080}/api/2.1/unity-catalog/catalogs/cat
+      name: cat
+      include: ['s1.*', 's2.*']
+      params:
+        # Vending is asked for and refused, so tables are read with these
+        # credentials; vending also turns on the catalog-managed check.
+        unity_catalog_credential_vending: enabled
+        unity_catalog_aws_endpoint: ${sources.store.endpoint}
+        unity_catalog_aws_allow_http: 'true'
+        unity_catalog_aws_region: us-east-1
+        unity_catalog_aws_access_key_id: ${sources.store.key}
+        unity_catalog_aws_secret_access_key: ${sources.store.secret}
+
+steps:
+  # `good` and `good_v2` (the same rows and one more column); `t2` for the
+  # schema added later.
+  - source-exec:
+      writer: |
+        python - <<'PY'
+        import pyarrow as pa
+        from deltalake import write_deltalake
+        opts = {'AWS_ENDPOINT_URL': '${sources.store.endpoint}'.replace('127.0.0.1', '${sources.writer.host_from_container}'),
+                'AWS_ACCESS_KEY_ID': '${sources.store.key}', 'AWS_SECRET_ACCESS_KEY': '${sources.store.secret}',
+                'AWS_REGION': 'us-east-1', 'AWS_ALLOW_HTTP': 'true', 'AWS_S3_ALLOW_UNSAFE_RENAME': 'true'}
+        root = 's3://${sources.store.bucket}'
+        write_deltalake(root + '/good', pa.table({'id': pa.array([1, 2], pa.int64()), 'v': ['one', 'two']}), storage_options=opts)
+        write_deltalake(root + '/good_v2', pa.table({'id': pa.array([1, 2, 3], pa.int64()), 'v': ['one', 'two', 'three'], 'w': pa.array([10, 20, 30], pa.int32())}), storage_options=opts)
+        write_deltalake(root + '/t2', pa.table({'k': ['x']}), storage_options=opts)
+        write_deltalake(root + '/dropped', pa.table({'k': ['y']}), storage_options=opts)
+        PY
+  - source-exec:
+      uc: |
+        cat > /srv/uc.json <<'JSON'
+        {"schemas": {
+          "s1": [
+            {"name": "good", "storage_location": "s3://${sources.store.bucket}/good"},
+            {"name": "dropped", "storage_location": "s3://${sources.store.bucket}/dropped"},
+            {"name": "local", "storage_location": "file://${instance.dir}/local_delta"},
+            {"name": "managed", "storage_location": "s3://${sources.store.bucket}/good", "properties": {"delta.feature.catalogManaged": "supported"}}
+          ],
+          "hidden": [
+            {"name": "hidden_managed", "storage_location": "s3://${sources.store.bucket}/good", "properties": {"delta.feature.catalogManaged": "supported"}}
+          ]
+        }}
+        JSON
+  - start: {}
+
+  - query: SELECT id, v FROM cat.s1.good ORDER BY id
+    expect: { rows: [['1', one], ['2', two]] }
+  - query: SELECT k FROM cat.s1.dropped
+    expect: { rows: [[y]] }
+  # A location on the Spice host is not read.
+  - query: SELECT * FROM cat.s1.local
+    expect-error: not found
+  - assert-log:
+      contains: ["Table 'cat\\.s1\\.local' is not registered, so queries against it will not resolve: its storage location uses the 'file' scheme, and catalog tables are only read from object storage \\(s3, s3a, abfss, abfs, az, azure, wasbs, wasb, gs\\)"]
+  # A catalog-managed table is skipped with a warning; one outside `include`
+  # is never looked at.
+  - query: SELECT * FROM cat.s1.managed
+    expect-error: not found
+  - assert-log:
+      count:
+        "Table 'cat\\.s1\\.managed' is a catalog-managed Delta table and is not registered": 1
+        "hidden_managed": 0
+
+  # The catalog changes: schema `s2` is added, `dropped` is dropped, and `good`
+  # moves to a location with one more column. The refresh, once a minute,
+  # follows it.
+  - source-exec:
+      uc: |
+        cat > /srv/uc.json <<'JSON'
+        {"schemas": {
+          "s1": [
+            {"name": "good", "storage_location": "s3://${sources.store.bucket}/good_v2"},
+            {"name": "local", "storage_location": "file://${instance.dir}/local_delta"},
+            {"name": "managed", "storage_location": "s3://${sources.store.bucket}/good", "properties": {"delta.feature.catalogManaged": "supported"}}
+          ],
+          "s2": [
+            {"name": "t", "storage_location": "s3://${sources.store.bucket}/t2"}
+          ],
+          "hidden": [
+            {"name": "hidden_managed", "storage_location": "s3://${sources.store.bucket}/good", "properties": {"delta.feature.catalogManaged": "supported"}}
+          ]
+        }}
+        JSON
+  - query: SELECT k FROM cat.s2.t
+    expect: { rows: [[x]] }
+    eventually: 150s
+  - query: SELECT id, v, w FROM cat.s1.good ORDER BY id
+    expect: { rows: [['1', one, '10'], ['2', two, '20'], ['3', three, '30']] }
+    eventually: 150s
+  - query: SELECT k FROM cat.s1.dropped
+    expect-error: not found
+    eventually: 150s
+  - assert-log:
+      lacks: [hidden_managed]

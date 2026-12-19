@@ -1,0 +1,170 @@
+name: iceberg-rest-catalog-mock
+duration: 2s
+description: >
+  An Iceberg REST catalog whose `GET /v1/config` replaces the catalog URL or
+  the OAuth2 token endpoint with one on another loopback origin, or with a
+  value that is not an http or https URL, is refused: the dataset and the
+  catalog report an error that names only the refused origin, and no request
+  reaches that origin. A replacement on the catalog's own origin is used. A
+  `loadTable` answer that does not parse leaves the credentials it vends out
+  of the dataset status, the HTTP API and the log.
+
+sources:
+  # The REST catalog.
+  cat: { kind: mock-http }
+  # A second loopback origin that a refused override points at.
+  other: { kind: mock-http }
+
+matrix:
+  case: [uri-other, oauth-other, non-http, same-origin, parse-error]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-rest-catalog-mock
+  datasets:
+    - from: iceberg:${sources.cat.url}/v1/namespaces/ns/tables/t
+      name: t
+  catalogs:
+    - from: iceberg:${sources.cat.url}/v1/namespaces
+      name: ice
+
+steps:
+  - source-exec:
+      cat: |
+        path: /v1/config
+        headers: { content-type: application/json }
+        body: '{"defaults": {}, "overrides": {"uri": "${sources.other.url}/hidden?token=CANARY-URI-1"}}'
+    when: { case: uri-other }
+  - source-exec:
+      cat: |
+        path: /v1/config
+        headers: { content-type: application/json }
+        body: '{"defaults": {"oauth2-server-uri": "${sources.other.url}/token?token=CANARY-URI-1"}, "overrides": {}}'
+    when: { case: oauth-other }
+  - source-exec:
+      cat: |
+        path: /v1/config
+        headers: { content-type: application/json }
+        body: '{"defaults": {}, "overrides": {"uri": "file:///CANARY-URI-1"}}'
+    when: { case: non-http }
+  - source-exec:
+      cat: |
+        path: /v1/config
+        headers: { content-type: application/json }
+        body: '{"defaults": {}, "overrides": {"uri": "${sources.cat.url}/alt"}}'
+    when: { case: same-origin }
+  - source-exec:
+      cat: |
+        path: /v1/config
+        headers: { content-type: application/json }
+        body: '{"defaults": {}, "overrides": {}}'
+    when: { case: parse-error }
+  # What a followed override would reach: a namespace with table `t`.
+  - source-exec:
+      other: |
+        path: /hidden/v1/namespaces
+        headers: { content-type: application/json }
+        body: '{"namespaces": [["ns"]]}'
+  - source-exec:
+      cat: |
+        path: /alt/v1/namespaces
+        headers: { content-type: application/json }
+        body: '{"namespaces": [["ns"]]}'
+  - source-exec:
+      cat: |
+        path: /alt/v1/namespaces/ns/tables
+        headers: { content-type: application/json }
+        body: '{"identifiers": [{"namespace": ["ns"], "name": "t"}]}'
+  - source-exec:
+      cat: |
+        path: /v1/namespaces
+        headers: { content-type: application/json }
+        body: '{"namespaces": [["ns"]]}'
+  - source-exec:
+      cat: |
+        path: /v1/namespaces/ns/tables
+        headers: { content-type: application/json }
+        body: '{"identifiers": [{"namespace": ["ns"], "name": "t"}]}'
+  # A 200 answer to `loadTable` that vends credentials, with metadata that does
+  # not parse.
+  - source-exec:
+      cat: |
+        path: /v1/namespaces/ns/tables/t
+        headers: { content-type: application/json }
+        body: '{"metadata-location": "s3://warehouse/ns/t/metadata/00000.json", "metadata": {"format-version": 2, "not-metadata": true}, "config": {"s3.access-key-id": "CANARY-KEY-1", "s3.secret-access-key": "CANARY-SECRET-1", "s3.session-token": "CANARY-TOKEN-1"}}'
+    when: { case: parse-error }
+  - start: { ready: false }
+
+  # A refused override: the error names only the origin, and nothing reaches it.
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: "answered `GET /v1/config` with `uri` set to an endpoint on \"http://127.0.0.1:"
+    eventually: 30s
+    when: { case: uri-other }
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: "answered `GET /v1/config` with `oauth2-server-uri` set to an endpoint on"
+    eventually: 30s
+    when: { case: oauth-other }
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: "with `uri` set to a value that is not an http or https URL"
+    eventually: 30s
+    when: { case: non-http }
+  - assert-log:
+      contains: ["Correct `uri` in the catalog server's configuration"]
+    when: { case: non-http }
+  # The origin named is the other server's, and nothing after it.
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-contains: 'on \"http://127.0.0.1:${sources.other.port}\", but it is a private, loopback, or link-local address' }
+    when: { case: [uri-other, oauth-other] }
+  - assert-log:
+      contains: ["make its full URL the part before `/v1/` in the Spicepod's catalog URL"]
+    when: { case: uri-other }
+  - assert-log:
+      contains: ["set the `iceberg_oauth2_server_url` parameter to its full token endpoint URL"]
+    when: { case: oauth-other }
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-lacks: CANARY-URI-1 }
+  - assert-log: { lacks: [CANARY-URI-1] }
+  - source-query: { other: count /hidden/v1/namespaces }
+    expect: { rows: [['0']] }
+  - source-query: { other: count /token }
+    expect: { rows: [['0']] }
+
+  # An override on the catalog's own origin is used: requests go under the
+  # new path (where `t` is missing), and none under the configured one.
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: TableNotFound
+    eventually: 60s
+    when: { case: same-origin }
+  - source-query: { cat: count /v1/namespaces/ns/tables/t }
+    expect: { rows: [['0']] }
+    when: { case: same-origin }
+  - source-query: { cat: count /v1/namespaces }
+    expect: { rows: [['0']] }
+    when: { case: same-origin }
+  - assert-log: { lacks: ['answered `GET /v1/config`'] }
+    when: { case: same-origin }
+
+  # A `loadTable` answer that does not parse: an error, without the body.
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: Failed to parse response from rest catalog server
+    eventually: 30s
+    when: { case: parse-error }
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-lacks: CANARY-SECRET-1 }
+    when: { case: parse-error }
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-lacks: CANARY-KEY-1 }
+    when: { case: parse-error }
+  - assert-log: { lacks: [CANARY-SECRET-1, CANARY-KEY-1, CANARY-TOKEN-1] }
+    when: { case: parse-error }
