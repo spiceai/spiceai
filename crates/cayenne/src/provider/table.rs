@@ -225,9 +225,11 @@ const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const POSITION_DELETE_SETTLE_TIME: Duration = Duration::from_secs(300);
 
 /// How many settle times ([`POSITION_DELETE_SETTLE_TIME`]) a file whose position
-/// deletes keep changing stays out of the small-file picks before one takes it in
+/// deletes keep changing stays out of the small-file picks before they take it in
 /// anyway, so its deletes are retired: retention on a column that does not follow
 /// arrival, or deletes spread over the table, can keep a file changing for good.
+/// The time counts from the first pick that left it out, however far apart the picks
+/// run, and the picks take it in until one merges it.
 const POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES: u32 = 6;
 
 /// What the small-file picks know of one file's position deletion vector
@@ -238,9 +240,10 @@ struct PositionDeleteChange {
     length: u64,
     /// When a pick last saw it change, or a subset pass lost to a change of it.
     changed_at: Instant,
-    /// When it last started changing after it had settled, or a pick last took it
-    /// in for having been left out too long.
-    unsettled_since: Instant,
+    /// When the picks began leaving the file out, while they still do or, once it is
+    /// due, take it in; cleared when a pick finds it settled or a subset pass that
+    /// took it in lost to a change of it.
+    left_out_since: Option<Instant>,
 }
 
 impl PositionDeleteChange {
@@ -248,16 +251,12 @@ impl PositionDeleteChange {
         Self {
             length,
             changed_at: now,
-            unsettled_since: now,
+            left_out_since: None,
         }
     }
 
-    /// Records a change to `length` seen at `now`: one after the vector had settled
-    /// (`settle_time`) starts a new unsettled spell.
-    fn changed(&mut self, length: u64, now: Instant, settle_time: Duration) {
-        if now.duration_since(self.changed_at) >= settle_time {
-            self.unsettled_since = now;
-        }
+    /// Records a change to `length` seen at `now`.
+    fn changed(&mut self, length: u64, now: Instant) {
         self.length = length;
         self.changed_at = now;
     }
@@ -3902,6 +3901,10 @@ pub struct CayenneTableProvider {
     /// can drive the whole-table pass of a table with no primary key.
     #[cfg(test)]
     test_subset_rewrite_closed: Arc<AtomicBool>,
+    /// Test-only: while set, reloading the table's deletes from its catalog fails
+    /// ([`Self::refresh_deletion_cache`]).
+    #[cfg(test)]
+    test_fail_deletion_cache_refresh: Arc<AtomicBool>,
     /// Test-only: the settle time picks use in place of
     /// [`POSITION_DELETE_SETTLE_TIME`] while set. Zero, so a vector settles at once,
     /// unless a test sets it.
@@ -9271,18 +9274,26 @@ enum SmallFileSelection<'a> {
 
 /// Whether a small-file pass chooses among `settled`, the files of `files` whose
 /// position deletes have settled: when some of `files` are not among them, and at
-/// least two of them are files a tier can pick.
+/// least two of them are files a tier can pick. On a partitioned table (`tags`, each
+/// file's key) those are the files that can merge with another of their key
+/// ([`files_that_can_merge`]): a key's lone file never joins a pick.
 fn picks_among_settled_files(
     files: &[(String, u64)],
     settled: &[(String, u64)],
+    tags: Option<&HashMap<String, Vec<String>>>,
     tiers: &super::compaction::CompactionTiers,
 ) -> bool {
-    settled.len() < files.len()
-        && settled
+    if settled.len() >= files.len() {
+        return false;
+    }
+    let pickable = match tags {
+        Some(tags) => files_that_can_merge(settled, tags, tiers).len(),
+        None => settled
             .iter()
             .filter(|(_, size)| super::compaction::Tier::classify(*size, tiers).is_some())
-            .count()
-            >= 2
+            .count(),
+    };
+    pickable >= 2
 }
 
 /// `candidate` with the files of `files` whose position deletion vector has settled
@@ -9352,10 +9363,11 @@ struct SubsetCommitDeletes {
 /// (`applied`); a row of a file the new snapshot carries stays when the vectors in
 /// memory hold it (`held`), and with `relink` (the source and new snapshot ids)
 /// names the file's link in the new snapshot's folder. A row of any other file,
-/// such as a cold-tier file or one retention unlinked, or of no file, stays as it
-/// is: the commit changes only the rows it lists. `None` when a picked or carried
-/// file's row is not one the scan applied or memory holds, or names a carried file
-/// outside the source snapshot's folder ([`SubsetDeleteRefusal`]).
+/// such as a cold-tier file, or of no file, stays as it is: the commit changes only
+/// the rows it lists. Retention retires the rows of the files it unlinks
+/// ([`CayenneTableProvider::retire_position_deletes_of_removed_files`]). `None` when
+/// a picked or carried file's row is not one the scan applied or memory holds, or
+/// names a carried file outside the source snapshot's folder ([`SubsetDeleteRefusal`]).
 fn split_subset_delete_rows(
     rows: Vec<crate::metadata::DeleteFile>,
     picked: &HashSet<&str>,
@@ -9387,6 +9399,26 @@ fn split_subset_delete_rows(
         }
     }
     Ok(split)
+}
+
+/// Held across the reload of a table's deletes once they are known to differ from
+/// its catalog's: dropped before [`Self::reloaded`], as when the reload fails or the
+/// pass is dropped during it, it marks the table as refusing work until it is
+/// reloaded ([`CayenneTableProvider::mark_publication_outcome_unknown`]).
+struct RefuseWorkUnlessReloaded<'a>(Option<&'a CayenneTableProvider>);
+
+impl RefuseWorkUnlessReloaded<'_> {
+    fn reloaded(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RefuseWorkUnlessReloaded<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.0.take() {
+            table.mark_publication_outcome_unknown();
+        }
+    }
 }
 
 /// Why a subset commit refuses the catalog's delete rows ([`split_subset_delete_rows`]).
@@ -17562,6 +17594,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
             #[cfg(test)]
+            test_fail_deletion_cache_refresh: Arc::default(),
+            #[cfg(test)]
             test_position_delete_settle_time: Arc::new(ParkingMutex::new(Some(Duration::ZERO))),
             #[cfg(test)]
             test_post_keyset_capture_hook: Arc::new(ParkingMutex::new(None)),
@@ -20684,6 +20718,8 @@ impl CayenneTableProvider {
             test_fail_subset_rewrite: Arc::clone(&self.test_fail_subset_rewrite),
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::clone(&self.test_subset_rewrite_closed),
+            #[cfg(test)]
+            test_fail_deletion_cache_refresh: Arc::clone(&self.test_fail_deletion_cache_refresh),
             #[cfg(test)]
             test_position_delete_settle_time: Arc::clone(&self.test_position_delete_settle_time),
             #[cfg(test)]
@@ -30762,16 +30798,41 @@ impl CayenneTableProvider {
         files: &'a [(String, u64)],
         cfg: &super::compaction::CompactionPickerConfig,
     ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
+        let tags = self.small_file_partition_tags(snapshot_id).await?;
+        Ok(self.small_file_merge_set_of(files, tags.as_ref(), cfg))
+    }
+
+    /// A partitioned table's file keys for its small-file selection
+    /// ([`Self::snapshot_file_partition_tags`]); `None` for any other table.
+    async fn small_file_partition_tags(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<HashMap<String, Vec<String>>>> {
         if self.partition_key.is_none() {
-            return Ok(self
+            return Ok(None);
+        }
+        self.snapshot_file_partition_tags(snapshot_id)
+            .await
+            .map(Some)
+    }
+
+    /// [`Self::small_file_merge_set`] with a partitioned table's file keys (`tags`)
+    /// already read; `None` for an unpartitioned table.
+    fn small_file_merge_set_of<'a>(
+        &self,
+        files: &'a [(String, u64)],
+        tags: Option<&HashMap<String, Vec<String>>>,
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Option<(usize, CompactionCandidate<&'a str>)> {
+        let Some(tags) = tags else {
+            return self
                 .pick_small_file_candidates(files, cfg)
                 .map(|candidate| {
                     let picked = candidate.paths.len();
                     (picked, self.append_only_merge_set(candidate, files, cfg))
-                }));
-        }
-        let tags = self.snapshot_file_partition_tags(snapshot_id).await?;
-        let mut qualifying = files_that_can_merge(files, &tags, &cfg.tiers);
+                });
+        };
+        let mut qualifying = files_that_can_merge(files, tags, &cfg.tiers);
         while let Some(trigger) = self.pick_small_file_candidates(&qualifying, cfg) {
             let tier = trigger.tier;
             let unpartitioned = self.append_only_merge_set(trigger, &qualifying, cfg);
@@ -30794,13 +30855,13 @@ impl CayenneTableProvider {
                 max_bytes,
                 cfg,
             ) {
-                return Ok(Some((candidate.paths.len(), candidate)));
+                return Some((candidate.paths.len(), candidate));
             }
             qualifying.retain(|(_, size)| {
                 super::compaction::Tier::classify(*size, &cfg.tiers) != Some(tier)
             });
         }
-        Ok(None)
+        None
     }
 
     /// The encoded partition key of each of `snapshot_id`'s files that records
@@ -30923,16 +30984,14 @@ impl CayenneTableProvider {
         settled: &'a [(String, u64)],
         cfg: &super::compaction::CompactionPickerConfig,
     ) -> Result<SmallFileSelection<'a>> {
-        if picks_among_settled_files(files, settled, &cfg.tiers) {
-            if let Some((picked, candidate)) =
-                self.small_file_merge_set(snapshot_id, settled, cfg).await?
-            {
+        let tags = self.small_file_partition_tags(snapshot_id).await?;
+        let tags = tags.as_ref();
+        if picks_among_settled_files(files, settled, tags, &cfg.tiers) {
+            if let Some((picked, candidate)) = self.small_file_merge_set_of(settled, tags, cfg) {
                 *self.small_file_pass_deferred_since.lock() = None;
                 return Ok(SmallFileSelection::Merge(picked, candidate));
             }
-            let Some((picked, candidate)) =
-                self.small_file_merge_set(snapshot_id, files, cfg).await?
-            else {
+            let Some((picked, candidate)) = self.small_file_merge_set_of(files, tags, cfg) else {
                 *self.small_file_pass_deferred_since.lock() = None;
                 return Ok(SmallFileSelection::Nothing);
             };
@@ -30947,18 +31006,17 @@ impl CayenneTableProvider {
         }
         *self.small_file_pass_deferred_since.lock() = None;
         Ok(self
-            .small_file_merge_set(snapshot_id, files, cfg)
-            .await?
+            .small_file_merge_set_of(files, tags, cfg)
             .map_or(SmallFileSelection::Nothing, |(picked, candidate)| {
                 SmallFileSelection::Merge(picked, candidate)
             }))
     }
 
     /// The names of the files whose position deletion vector in `positions` has not
-    /// settled ([`Self::unsettled_position_deleted_files_now`]), but for a file left
-    /// out for [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`] settle times, which this
-    /// pick takes in. Records each vector's length, and forgets the files `positions`
-    /// no longer names.
+    /// settled ([`Self::unsettled_position_deleted_files_now`]), but for a file the
+    /// picks have left out for [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`] settle
+    /// times, which they take in from then on. Records each vector's length, and
+    /// forgets the files `positions` no longer names.
     fn unsettled_position_deleted_files(&self, positions: &PositionBitmap) -> HashSet<String> {
         let settle_time = self.position_delete_settle_time();
         let now = Instant::now();
@@ -30972,7 +31030,7 @@ impl CayenneTableProvider {
         for (name, length) in lengths {
             match changes.get_mut(name) {
                 Some(change) if change.length == length => {}
-                Some(change) => change.changed(length, now, settle_time),
+                Some(change) => change.changed(length, now),
                 None => {
                     changes.insert(name.to_string(), PositionDeleteChange::new(length, now));
                 }
@@ -30981,12 +31039,12 @@ impl CayenneTableProvider {
         let mut unsettled = HashSet::new();
         for (name, change) in changes.iter_mut() {
             if now.duration_since(change.changed_at) >= settle_time {
+                change.left_out_since = None;
                 continue;
             }
-            // Left out for long enough: this pick takes it in, and the next one only
-            // as long again after.
-            if now.duration_since(change.unsettled_since) >= max_unsettled {
-                change.unsettled_since = now;
+            // Left out for long enough: the picks take it in until one merges it.
+            let left_out_since = *change.left_out_since.get_or_insert(now);
+            if now.duration_since(left_out_since) >= max_unsettled {
                 continue;
             }
             unsettled.insert(name.clone());
@@ -30996,20 +31054,24 @@ impl CayenneTableProvider {
 
     /// Records as changed now the vectors of the files a subset pass picked that a
     /// delete changed during its encode (`live` against `applied`), so the next picks
-    /// leave those files out until they settle ([`Self::with_position_deleted_files`]).
+    /// leave those files out until they settle ([`Self::with_position_deleted_files`]),
+    /// or for [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`] settle times again.
     fn note_position_deletes_a_pass_lost_to(
         &self,
         live: &HashMap<&str, u64>,
         applied: &HashMap<&str, u64>,
     ) {
         let now = Instant::now();
-        let settle_time = self.position_delete_settle_time();
         let mut changes = self.position_delete_changes.lock();
         for (name, &length) in live {
             if applied.get(name) != Some(&length) {
                 changes
                     .entry((*name).to_string())
-                    .and_modify(|change| change.changed(length, now, settle_time))
+                    .and_modify(|change| {
+                        // Taken in and lost: left out again, for as long again.
+                        change.changed(length, now);
+                        change.left_out_since = None;
+                    })
                     .or_insert_with(|| PositionDeleteChange::new(length, now));
             }
         }
@@ -31667,9 +31729,16 @@ impl CayenneTableProvider {
                     {
                         return Ok(false);
                     }
+                    // Until the reload lands, a delete would write a file's vector from
+                    // memory and replace the committed one, which would bring back rows
+                    // the catalog records as deleted. A reload that fails, or a pass
+                    // dropped during it, leaves the table refusing work until it is
+                    // reloaded.
+                    let fence = RefuseWorkUnlessReloaded(Some(self));
                     self.refresh_deletion_cache()
                         .await
                         .map_err(|source| Error::Catalog { source })?;
+                    fence.reloaded();
                     // Scans recapture their view, so they apply the reloaded deletes.
                     self.mark_maintained_aggregates_stale();
                     self.clear_scan_file_statistics_cache();
@@ -31812,7 +31881,7 @@ impl CayenneTableProvider {
             self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             outcome.disarm();
             if append_only {
-                self.retire_subset_position_deletes(
+                self.retire_position_deletes(
                     &picked_names,
                     (!flat).then_some((source_snapshot_id, new_snapshot_id.as_str())),
                 );
@@ -32106,13 +32175,13 @@ impl CayenneTableProvider {
         }))
     }
 
-    /// After a subset commit of a table with no primary key, with writers held: drops
-    /// the vectors of the files it merged (`picked`, by file name), whose rows the
-    /// commit retired, and on a table that links the files it carries into the new
-    /// snapshot's folder (`relink`: the source and new snapshot ids), keys every other
-    /// vector of the source snapshot's folder at its file's link, as the commit pointed
-    /// their rows.
-    fn retire_subset_position_deletes(&self, picked: &HashSet<&str>, relink: Option<(&str, &str)>) {
+    /// With writers held, after a subset commit of a table with no primary key or a
+    /// retention pass that unlinked files: drops the vectors of the files it merged or
+    /// unlinked (`picked`, by file name), whose rows it retired, and on a table that
+    /// links the files a subset commit carries into the new snapshot's folder
+    /// (`relink`: the source and new snapshot ids), keys every other vector of the
+    /// source snapshot's folder at its file's link, as the commit pointed their rows.
+    fn retire_position_deletes(&self, picked: &HashSet<&str>, relink: Option<(&str, &str)>) {
         let cache = self.pk_deletion_strategy.position_cache();
         let positions = cache.load_full();
         if positions.is_empty() {
@@ -32129,6 +32198,64 @@ impl CayenneTableProvider {
             })
             .collect();
         cache.store(Arc::new(kept));
+    }
+
+    /// After a retention pass unlinked the data files at `removed`, with writers held:
+    /// retires their position deletes, which no scan applies again and no commit
+    /// names, so nothing else would retire them. Their catalog rows go, their vectors
+    /// leave memory and their vector files are reclaimed. Best-effort, like the
+    /// retention pass's other cleanup: a row left behind keeps a vector no scan reads.
+    pub(crate) async fn retire_position_deletes_of_removed_files(
+        &self,
+        removed: &[object_store::path::Path],
+    ) {
+        let names: HashSet<&str> = removed
+            .iter()
+            .filter_map(object_store::path::Path::filename)
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let table_id = self.table_metadata.table_id.as_str();
+        let retired: Vec<crate::metadata::DeleteFile> =
+            match self.catalog.get_table_delete_files(table_id).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|row| {
+                        row.source_data_file_path
+                            .as_deref()
+                            .is_some_and(|source| names.contains(file_name_of(source)))
+                    })
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(
+                        table = self.table_metadata.table_name.as_str(),
+                        %error,
+                        "Retention: failed to read the deletes of the files it removed, so \
+                         their rows and vectors are kept"
+                    );
+                    return;
+                }
+            };
+        if retired.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = retired
+            .iter()
+            .map(|row| row.delete_file_id.clone())
+            .collect();
+        if let Err(error) = self.catalog.remove_delete_files(table_id, &ids).await {
+            tracing::warn!(
+                table = self.table_metadata.table_name.as_str(),
+                %error,
+                "Retention: failed to drop the delete rows of the files it removed, so \
+                 their rows and vectors are kept"
+            );
+            return;
+        }
+        self.retire_position_deletes(&names, None);
+        self.refresh_deletion_memory_accounting();
+        self.remove_dropped_deletion_vector_files(retired);
     }
 
     async fn snapshot_rows_by_name(
@@ -44348,6 +44475,15 @@ impl CayenneTableProvider {
     ///
     /// Returns an error if deletion vectors cannot be loaded from the catalog.
     async fn refresh_deletion_cache(&self) -> CatalogResult<()> {
+        #[cfg(test)]
+        if self
+            .test_fail_deletion_cache_refresh
+            .load(Ordering::Acquire)
+        {
+            return Err(CatalogError::Database {
+                message: "test: the deletes cannot be reloaded".to_string(),
+            });
+        }
         let current_snapshot_id = self.get_current_snapshot_id();
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
@@ -67783,21 +67919,38 @@ mod tests {
         assert!(!picks_among_settled_files(
             &files,
             &[large("a"), large("b")],
+            None,
             &tiers
         ));
         assert!(!picks_among_settled_files(
             &files,
             &[large("a"), large("b"), small("c")],
+            None,
             &tiers
         ));
         assert!(picks_among_settled_files(
             &files,
             &[large("a"), small("c"), small("d")],
+            None,
             &tiers
         ));
         assert!(
-            !picks_among_settled_files(&files, &files, &tiers),
+            !picks_among_settled_files(&files, &files, None, &tiers),
             "every file settled: the pick is among all of them"
+        );
+
+        // On a partitioned table a key's lone settled file joins no pick.
+        let tags: HashMap<String, Vec<String>> = [("c", "k1"), ("d", "k2"), ("e", "k2")]
+            .into_iter()
+            .map(|(name, key)| (format!("t/{name}.vortex"), vec![key.to_string()]))
+            .collect();
+        assert!(
+            !picks_among_settled_files(&files, &[small("c"), small("d")], Some(&tags), &tiers),
+            "c and d are each the only settled file of their key"
+        );
+        assert!(
+            picks_among_settled_files(&files, &[small("d"), small("e")], Some(&tags), &tiers),
+            "d and e are of one key and can merge"
         );
     }
 

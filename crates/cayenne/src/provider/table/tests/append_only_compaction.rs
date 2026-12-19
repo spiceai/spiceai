@@ -565,10 +565,14 @@ async fn a_file_whose_deletes_keep_changing_is_merged_after_a_bounded_time() {
 
     let bound = settle_time * POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES;
     for change in provider.position_delete_changes.lock().values_mut() {
-        change.unsettled_since = change
-            .unsettled_since
-            .checked_sub(bound)
-            .expect("the bound before now is an instant");
+        let left_out_since = change
+            .left_out_since
+            .expect("fixture: the picks left the file out");
+        change.left_out_since = Some(
+            left_out_since
+                .checked_sub(bound)
+                .expect("the bound before now is an instant"),
+        );
     }
     let candidate = pass_pick(&provider, &listed.files);
     assert_eq!(
@@ -589,9 +593,46 @@ async fn a_file_whose_deletes_keep_changing_is_merged_after_a_bounded_time() {
     assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
 }
 
-/// A delete row of a file the snapshot does not hold, such as a cold-tier file or one
-/// retention unlinked, is neither merged nor carried: the subset commit leaves it as it
-/// is, and pass after pass commits.
+/// Deletes that keep landing on a file keep it out of the picks for at most
+/// [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`] settle times, however far apart the
+/// picks run: a pick that sees a new change a settle time after the last one still
+/// counts the time the file has been left out. Once due, the file stays in the picks
+/// while its deletes keep changing.
+#[tokio::test]
+async fn a_file_whose_deletes_keep_changing_joins_the_picks_however_far_apart_they_run() {
+    const NAME: &str = "pk_less_subset_deletes_change_between_picks";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    let settle_time = Duration::from_millis(250);
+    settle_position_deletes_after(&provider, settle_time);
+    let bound = settle_time * POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES;
+    let listed = list_current(&provider).await;
+    let started = std::time::Instant::now();
+    let mut joined = None;
+    for change in 0..4 * i64::from(POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES) {
+        delete_ids(&provider, &ctx, 60 + change, 61 + change).await;
+        if pass_pick(&provider, &listed.files).paths.len() == 4 {
+            joined = Some(started.elapsed());
+            break;
+        }
+        // The next pick runs a settle time after this one.
+        tokio::time::sleep(settle_time).await;
+    }
+    let joined = joined.expect("the file joins a pick while its deletes keep changing");
+    assert!(
+        joined >= bound,
+        "the file joins only once left out for the bound: {joined:?}"
+    );
+    delete_ids(&provider, &ctx, 90, 91).await;
+    assert_eq!(
+        pass_pick(&provider, &listed.files).paths.len(),
+        4,
+        "and stays in the picks while its deletes keep changing"
+    );
+}
+
+/// A delete row of a file the snapshot does not hold, such as a cold-tier file, is
+/// neither merged nor carried: the subset commit leaves it as it is, and pass after
+/// pass commits.
 #[tokio::test]
 async fn pk_less_subset_rewrite_keeps_a_delete_of_a_file_the_snapshot_lacks() {
     const NAME: &str = "pk_less_subset_foreign_delete";
@@ -1056,6 +1097,83 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
     );
     assert_eq!(scan_sorted_ids(&provider).await, rows);
     assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// As in [`pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick`], a
+/// delete committed but its vector never reached memory, and a pass finds the
+/// divergence; here the reload of the table's deletes fails. Memory still lacks the
+/// delete, and a later delete of the same file would write that file's vector from
+/// memory, replacing the committed one, so the deleted rows would return. The table
+/// refuses work until it is reloaded instead, and its catalog keeps every delete.
+#[tokio::test]
+async fn a_divergence_whose_reload_fails_leaves_the_table_refusing_work() {
+    const NAME: &str = "pk_less_subset_divergence_reload_fails";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    let unseen = cache
+        .load()
+        .keys()
+        .find(|location| !before.contains_key(*location))
+        .cloned()
+        .expect("fixture: the delete names a file no earlier delete did");
+    cache.store(before);
+    let listed = list_current(&provider).await;
+    let others: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(path, _)| file_name_of(path) != file_name_of(&unseen))
+        .cloned()
+        .collect();
+    let candidate = provider.with_position_deleted_files(
+        whole_set(&others),
+        &listed.files,
+        &provider.unsettled_position_deleted_files_now(),
+    );
+    provider
+        .test_fail_deletion_cache_refresh
+        .store(true, Ordering::Release);
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the reload fails");
+    provider
+        .test_fail_deletion_cache_refresh
+        .store(false, Ordering::Release);
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+
+    // A later delete of the same file is refused, or keeps the committed delete.
+    let later = match provider
+        .delete_from(
+            &ctx.state(),
+            vec![
+                datafusion_expr::col("id")
+                    .gt_eq(datafusion_expr::lit(155_i64))
+                    .and(datafusion_expr::col("id").lt(datafusion_expr::lit(160_i64))),
+            ],
+        )
+        .await
+    {
+        Ok(plan) => datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    let reopened = ids_after_reopen(&provider, NAME).await;
+    assert!(
+        !reopened.iter().any(|id| (150..155).contains(id)),
+        "the catalog keeps the delete of ids 150 to 154 (the later delete: {later:?}): {reopened:?}"
+    );
+    assert!(
+        provider.refuses_work_until_reload(),
+        "the table refuses work until it is reloaded: {error}"
+    );
 }
 
 /// A table's first delete committed, but its vector never reached memory, which
@@ -1738,11 +1856,14 @@ enum UnlinkWindow {
     AfterEncode,
 }
 
-async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
+/// A table with no primary key whose retention reads `event_time`, with a period no
+/// row reaches, so only an explicit retention-pattern delete expires rows, and four
+/// files of 50 rows each, ids 0 to 199: every row of the first at time 1, the others
+/// at 10, 20 and 30. Returns the table, its temp dir and its data dir.
+async fn four_timed_files(
     name: &str,
-    window: UnlinkWindow,
-) {
-    let ctx = SessionContext::new();
+    ctx: &SessionContext,
+) -> (CayenneTableProvider, tempfile::TempDir, std::path::PathBuf) {
     let temp_dir = tempfile::tempdir().expect("temp dir created");
     let metadata_dir = temp_dir.path().join("metadata");
     let data_dir = temp_dir.path().join("data");
@@ -1797,6 +1918,38 @@ async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
         )
         .await;
     }
+    (provider, temp_dir, data_dir)
+}
+
+/// The retention-pattern delete of the rows before time 2, which unlinks the first
+/// file of [`four_timed_files`]. Returns the count it reports.
+async fn expire_the_first_timed_file(provider: &CayenneTableProvider, ctx: &SessionContext) -> u64 {
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("event_time").lt(datafusion_expr::lit(
+                ScalarValue::TimestampNanosecond(Some(2), None),
+            ))],
+        )
+        .await
+        .expect("retention delete plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention delete executed");
+    output[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::UInt64Array>()
+        .expect("delete count is UInt64")
+        .value(0)
+}
+
+async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
+    name: &str,
+    window: UnlinkWindow,
+) {
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, data_dir) = four_timed_files(name, &ctx).await;
     let listed = list_current(&provider).await;
     assert_eq!(listed.files.len(), 4, "fixture: one file per append");
     let candidate = whole_set(&listed.files);
@@ -1811,24 +1964,7 @@ async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
     };
     *hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
-            let plan = racer
-                .delete_from(
-                    &racer_ctx.state(),
-                    vec![datafusion_expr::col("event_time").lt(datafusion_expr::lit(
-                        ScalarValue::TimestampNanosecond(Some(2), None),
-                    ))],
-                )
-                .await
-                .expect("retention delete plan");
-            let output = datafusion::physical_plan::collect(plan, racer_ctx.task_ctx())
-                .await
-                .expect("retention delete executed");
-            let deleted = output[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::UInt64Array>()
-                .expect("delete count is UInt64")
-                .value(0);
+            let deleted = expire_the_first_timed_file(&racer, &racer_ctx).await;
             assert_eq!(deleted, 50, "precondition: the expired file is deleted");
             assert!(
                 !racer.has_rows_hidden_from_file_statistics(),
@@ -1876,6 +2012,78 @@ async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
         expected,
         "after a restart the expired rows are still deleted"
     );
+}
+
+/// A file-unlinking retention delete removes a file a position delete had hit. The
+/// file's deletes go with it, from the catalog and from memory, and no later pass
+/// keeps them.
+#[tokio::test]
+async fn retention_that_unlinks_a_file_retires_its_position_deletes() {
+    const NAME: &str = "pk_less_retention_unlink_retires_deletes";
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, _data_dir) = four_timed_files(NAME, &ctx).await;
+    delete_ids(&provider, &ctx, 10, 20).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed");
+    let [delete] = recorded.as_slice() else {
+        panic!("fixture: one delete recorded: {recorded:?}");
+    };
+    let first = file_name_of(
+        delete
+            .source_data_file_path
+            .as_deref()
+            .expect("fixture: a position delete names its file"),
+    )
+    .to_string();
+    expire_the_first_timed_file(&provider, &ctx).await;
+    assert!(
+        provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .keys()
+            .all(|location| file_name_of(location) == first),
+        "precondition: the retention delete unlinked the file rather than writing a vector"
+    );
+    assert!(
+        !list_current(&provider)
+            .await
+            .files
+            .iter()
+            .any(|(path, _)| file_name_of(path) == first),
+        "precondition: the first file is out of the snapshot"
+    );
+
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+    provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the pass runs");
+    let kept: Vec<crate::metadata::DeleteFile> = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed")
+        .into_iter()
+        .filter(|row| {
+            row.source_data_file_path.as_deref().map(file_name_of) == Some(first.as_str())
+        })
+        .collect();
+    assert_eq!(
+        (kept.len(), position_vectors(&provider)),
+        (0, 0),
+        "the unlinked file's deletes are gone from the catalog and from memory: {kept:?}"
+    );
+    let expected: Vec<i64> = (50..200).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
 }
 
 /// A file-based retention delete that unlinks a file after a small-file pass listed

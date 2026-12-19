@@ -214,6 +214,29 @@ async fn count_rows(ctx: &SessionContext, table_name: &str) -> i64 {
         .value(0)
 }
 
+/// Every `id` the table serves, sorted, each as often as it is served.
+async fn sorted_ids(ctx: &SessionContext, table_name: &str) -> Vec<i64> {
+    let batches = ctx
+        .sql(&format!("SELECT id FROM {table_name} ORDER BY id"))
+        .await
+        .expect("id sql planned")
+        .collect()
+        .await
+        .expect("ids collected");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
 async fn count_rows_matching(ctx: &SessionContext, table_name: &str, where_clause: &str) -> i64 {
     let df = ctx
         .sql(&format!(
@@ -1381,11 +1404,14 @@ async fn subset_rewrite_carries_new_position_deletes(
         "the commit keeps the new deletes, carried with their files"
     );
 
-    let expected_rows = (0..seed_rows + batch_rows * batches)
+    let expected: Vec<i64> = (0..seed_rows + batch_rows * batches)
         .filter(|id| id % 7 != 0 || *id >= seed_rows)
-        .count();
-    let expected_rows = i64::try_from(expected_rows).expect("fits");
-    assert_eq!(count_rows(&ctx, NAME).await, expected_rows);
+        .collect();
+    assert_eq!(
+        sorted_ids(&ctx, NAME).await,
+        expected,
+        "every kept row once and no deleted row"
+    );
 
     drop(table);
     let reopen_ctx = SessionContext::new();
@@ -1396,16 +1422,10 @@ async fn subset_rewrite_carries_new_position_deletes(
             .await?,
     );
     reopen_ctx.register_table(NAME, reopened as Arc<dyn TableProvider>)?;
-    assert_eq!(count_rows(&reopen_ctx, NAME).await, expected_rows);
     assert_eq!(
-        count_rows_matching(
-            &reopen_ctx,
-            NAME,
-            &format!("id % 7 = 0 AND id < {seed_rows}")
-        )
-        .await,
-        0,
-        "no deleted row comes back after a reopen"
+        sorted_ids(&reopen_ctx, NAME).await,
+        expected,
+        "the same rows after a reopen, and no deleted row"
     );
     Ok(())
 }

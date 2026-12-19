@@ -921,6 +921,81 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
         "ORDER BY v with files grouped by statistics: {group_files_by_statistics}"
     );
 }
+/// A key's lone file is not one a pick can merge, settled or not, so settled lone
+/// files do not make a pass wait for other files' deletes to settle. Each key with two
+/// files has a new delete on one of them: no key holds two settled files, so the pass
+/// merges among all its files at once, as it does when fewer than two have settled.
+#[tokio::test]
+async fn settled_lone_files_do_not_hold_back_a_merge_of_keys_whose_deletes_have_not_settled() {
+    let table = keyed_table(
+        "settled_lone_files_no_deferral",
+        Layout::Unordered,
+        Rows::AppendOnly,
+    )
+    .await;
+    *table.provider.test_position_delete_settle_time.lock() =
+        Some(std::time::Duration::from_secs(3_600));
+    table.insert_and_settle(&every_key()).await;
+
+    // The gaining keys gain a second file; no write starts a pass.
+    table
+        .provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    insert_batch(&table.provider, rows(&more_of(GAINING, ROWS_PER_KEY))).await;
+    // Id `key` is in each key's first file.
+    let ctx = SessionContext::new();
+    let delete = table
+        .provider
+        .delete_from(
+            &ctx.state(),
+            vec![
+                datafusion_expr::col("id")
+                    .gt_eq(datafusion_expr::lit(GAINING.start))
+                    .and(datafusion_expr::col("id").lt(datafusion_expr::lit(GAINING.end))),
+            ],
+        )
+        .await
+        .expect("plan the delete");
+    datafusion::physical_plan::collect(delete, ctx.task_ctx())
+        .await
+        .expect("run the delete");
+    table
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' maintenance runs");
+    let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
+    assert_eq!(
+        table
+            .provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .len(),
+        gaining,
+        "fixture: a vector on each gaining key's first file"
+    );
+
+    let before = table.files().await;
+    assert!(
+        table
+            .provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass runs"),
+        "the pass commits rather than wait for the deletes to settle"
+    );
+    let after = table.files().await;
+    let replaced = before.iter().filter(|name| !after.contains(name)).count();
+    let written = after.iter().filter(|name| !before.contains(name)).count();
+    assert_eq!(
+        (replaced, written),
+        (2 * gaining, gaining),
+        "the pass merged the gaining keys' two files each: before {before:?}, after {after:?}"
+    );
+}
+
 /// A small-file pick chooses among the files whose position deletes have settled
 /// first, grouped by key as the picker groups them. Key 0's first file has a new
 /// delete, so key 0 holds one settled file and is left whole, rather than that file
