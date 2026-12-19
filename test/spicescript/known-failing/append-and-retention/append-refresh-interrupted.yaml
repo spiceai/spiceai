@@ -1,0 +1,81 @@
+name: append-refresh-interrupted
+duration: 55s
+tags: [long]
+description: >
+  Known failing: silent row loss. An append refresh into a Cayenne table
+  without a primary key that already holds rows publishes what it has read
+  every 10 s while it still reads. When the source fails mid-read, the rows
+  published so far stay, and the next refresh starts after their newest time,
+  so the unpublished rows older than that are never loaded. Expected: a
+  refresh is all-or-nothing, so no new row is served while it reads or after
+  it fails, and once refreshes settle every source row is served exactly
+  once, also after a restart.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+variants:
+  # Cayenne with its SQLite metastore (the default).
+  cayenne-file: cayenne-file
+  # The object-native Cayenne metastore with its state location in S3.
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-refresh-interrupted
+  datasets:
+    # The view sleeps 1.5 s on every 1000th row, so reading 20,000 new rows
+    # takes about 30 s: three times the 10 s publish interval.
+    - from: postgres:public.events_slow
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_check_interval: 1h
+
+defaults:
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz NOT NULL, v int NOT NULL);
+        INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(1, 1000) i;
+        CREATE VIEW events_slow AS SELECT id, ts, v FROM events WHERE CASE WHEN id % 1000 = 0 THEN pg_sleep(1.5) IS NOT NULL ELSE true END;
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM events
+    expect: { oracle: src }
+    eventually: 60s
+
+  # 20,000 new rows, stored newest first, so the source returns them in that
+  # order and the first rows published carry the newest times.
+  - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(21000, 1001, -1) i" }
+  - refresh: { dataset: events, wait: false }
+  # No new row is served while the refresh still reads.
+  - query: SELECT count(*) > 1000 AND count(*) < 21000 AS partial FROM events
+    expect: { rows: [['false']] }
+    consistently: 22s
+  # The source fails mid-read: the connection serving this instance's refresh is closed.
+  - source-exec: { src: "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%events_slow%' AND pid <> pg_backend_pid()" }
+  # Time for the refresh to see the closed connection and fail.
+  - sleep: 3s
+  # The failed refresh left no new row behind.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS m FROM events
+    expect: { rows: [['1000', '1000', '1000']] }
+
+  # Once refreshes settle, every source row is there exactly once.
+  - refresh: events
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
+    expect: { oracle: src }
+  - restart: {}
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM events
+    expect: { oracle: src }
