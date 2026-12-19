@@ -14099,9 +14099,8 @@ impl CayenneTableProvider {
     /// Discards `snapshot_id`, a snapshot this process wrote and no commit made
     /// live, of a table whose data is in the object-native location: deletes by
     /// name ([`Self::delete_uncommitted_uploads`]) the files its writer's record
-    /// holds and the files the manifest its writer recorded before the commit
-    /// names, and stops holding them. A file a live snapshot also names (one a
-    /// compaction carries) is kept.
+    /// holds and the files any manifest recorded for it names, and stops holding
+    /// them. A file a live snapshot also names (one a compaction carries) is kept.
     pub(crate) async fn discard_uncommitted_snapshot(&self, snapshot_id: &str) -> Result<()> {
         let mut written: BTreeMap<String, u64> = self
             .uncommitted_files
@@ -41776,7 +41775,7 @@ impl CayenneTableProvider {
             if files.is_empty() {
                 // Empty manifest ⟹ a CDC-published snapshot whose async manifest
                 // population has not landed yet — both compaction paths author the
-                // manifest BEFORE the protected-set swap, so a protected snapshot is
+                // manifest before or with the protected-set swap, so a protected snapshot is
                 // never empty-while-protected for any other reason. Every row of a
                 // CDC snapshot was committed at its single allocated sequence = its
                 // `protected_snapshots` value (`threshold`), so bake it with

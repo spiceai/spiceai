@@ -1114,9 +1114,9 @@ impl CayenneTableProvider {
 
     /// Remove an unpublished snapshot's files, best-effort: a file left behind
     /// is an object no commit names. In an object store, the snapshot's own
-    /// prefix is listed and deleted in batched requests, and the manifest rows
-    /// recorded for it before the commit are dropped; the caller guarantees
-    /// that no commit made the snapshot live.
+    /// prefix is listed and deleted in batched requests, and any manifest rows
+    /// recorded for it are dropped; the caller guarantees that no commit made
+    /// the snapshot live.
     async fn remove_unpublished_snapshot_dir(&self, snapshot_id: &str) {
         if self.data_in_store() {
             self.remove_unpublished_snapshot_objects(snapshot_id).await;

@@ -119,9 +119,6 @@ struct HeldUploads {
     inner: Arc<dyn ObjectStore>,
     /// Which uploads an armed store holds, by location.
     holds: fn(&ObjectStorePath) -> bool,
-    /// How many of those uploads an armed store lets through before it holds
-    /// the next.
-    skip: std::sync::atomic::AtomicUsize,
     armed: tokio::sync::watch::Sender<bool>,
     /// How many uploads have been held, ever.
     held: tokio::sync::watch::Sender<usize>,
@@ -134,15 +131,6 @@ impl HeldUploads {
         }
         let mut armed = self.armed.subscribe();
         if !*armed.borrow_and_update() {
-            return;
-        }
-        if self
-            .skip
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |skip| {
-                skip.checked_sub(1)
-            })
-            .is_ok()
-        {
             return;
         }
         self.held.send_modify(|held| *held += 1);
@@ -337,7 +325,6 @@ async fn table_and_catalog_with_deletion_vectors_in(
     let uploads = Arc::new(HeldUploads {
         inner: bucket,
         holds,
-        skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
     });
@@ -1345,7 +1332,6 @@ async fn table_checkpointing_each_commit(
     let checkpoints = Arc::new(HeldUploads {
         inner: Arc::clone(&bucket),
         holds: |location| location.as_ref().contains("/checkpoints/"),
-        skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
     });
@@ -1589,16 +1575,10 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
     let held_before = *checkpoints.held.borrow();
     let mut held = checkpoints.held.subscribe();
     // Armed once the rewrite is about to commit, so the upload it holds is the
-    // checkpoint of the commit that makes the rewrite's snapshot current. A
-    // subset rewrite first commits the new snapshot's manifest on its own.
-    let skip = match rewrite {
-        Rewrite::Full => 0,
-        Rewrite::Subset => 1,
-    };
+    // checkpoint of the commit that makes the rewrite's snapshot current.
     let arm = Arc::clone(checkpoints);
     *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
-            arm.skip.store(skip, Ordering::Release);
             arm.armed.send_replace(true);
         })
     }));
