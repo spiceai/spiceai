@@ -302,10 +302,12 @@ async fn settling_gives_up_once_the_state_stays_unreadable_for_a_lease() {
         !settled,
         "a close is not forgiven while nothing shows what committed"
     );
+    let waited = started.elapsed();
+    // Tokio rounds a timer up to its next millisecond tick.
+    let resolution = std::time::Duration::from_millis(10);
     assert!(
-        started.elapsed() + UNKNOWN_OUTCOME_REOPEN_RETRY >= lease,
-        "settling tried for a writer lease's duration ({lease:?}), not {:?}",
-        started.elapsed()
+        waited + UNKNOWN_OUTCOME_REOPEN_RETRY >= lease && waited <= lease + resolution,
+        "settling tried for a writer lease's duration ({lease:?}), not {waited:?}"
     );
 }
 

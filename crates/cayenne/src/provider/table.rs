@@ -10766,9 +10766,15 @@ impl CayenneTableProvider {
         let table_id = &self.table_metadata.table_id;
         let table_name = &self.table_metadata.table_name;
         loop {
-            match native.settle_table_once_readable(table_id).await {
-                Ok(()) => return true,
-                Err(error) => {
+            // An attempt can wait on a commit in flight or on the log's
+            // recovery, so the deadline bounds the attempt too. A commit it
+            // joined runs on in its own task, so giving up leaves it to end
+            // and the log to learn its outcome.
+            match tokio::time::timeout_at(deadline, native.settle_table_once_readable(table_id))
+                .await
+            {
+                Ok(Ok(())) => return true,
+                Ok(Err(error)) => {
                     tracing::debug!(
                         table = table_name.as_str(),
                         %error,
@@ -10778,6 +10784,13 @@ impl CayenneTableProvider {
                         return false;
                     }
                     tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        table = table_name.as_str(),
+                        "Dataset '{table_name}' could not settle its changes within a writer lease before it is replaced"
+                    );
+                    return false;
                 }
             }
         }

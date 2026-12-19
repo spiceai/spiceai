@@ -515,7 +515,9 @@ struct GateState {
     /// single read tells whether writes are allowed and whether a refusal is
     /// a suspension.
     phase: std::sync::atomic::AtomicU8,
-    /// How many suspensions [`DataWriteGate::suspend`] has begun.
+    /// How many times writes stopped for a late lease renewal: suspensions
+    /// [`DataWriteGate::suspend`] began, and writes an open gate refused
+    /// because its deadline had passed before the suspension began.
     suspensions: std::sync::atomic::AtomicU64,
     generation: std::sync::atomic::AtomicU64,
     /// Writes are refused from this boot-clock deadline on, a twelfth of the
@@ -589,10 +591,21 @@ impl DataWriteGate {
                     .generation
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
-            bound_suspensions: self
-                .state
-                .suspensions
-                .load(std::sync::atomic::Ordering::Acquire),
+            bound_suspensions: self.suspensions_before_now(),
+        }
+    }
+
+    /// The suspension count a table bound now starts from: one fewer while a
+    /// suspension is under way, so the table counts that suspension as its
+    /// own. The count is read before the phase, which [`Self::suspend`] sets
+    /// before it counts, so a suspension that begins meanwhile is counted.
+    fn suspensions_before_now(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let suspensions = self.state.suspensions.load(Ordering::Acquire);
+        if self.state.phase.load(Ordering::Acquire) == GATE_SUSPENDED {
+            suspensions.wrapping_sub(1)
+        } else {
+            suspensions
         }
     }
 
@@ -605,25 +618,28 @@ impl DataWriteGate {
     }
 
     /// Whether a write may be sent now. Fails closed if the boot clock cannot be read.
+    ///
+    /// A refusal past the deadline is counted as a suspension
+    /// ([`Self::suspended_since_bound`]): a renewal may land before the
+    /// suspension begins, and the refused write still failed for a late lease.
     #[must_use]
     pub fn allows(&self) -> bool {
+        use std::sync::atomic::Ordering;
         // The generation is read after the phase, which `set` publishes after
         // raising it, so an allowed read never pairs with an older generation.
-        let allowed = self.state.phase.load(std::sync::atomic::Ordering::Acquire) == GATE_OPEN;
-        allowed
-            && self.bound.is_none_or(|bound| {
-                bound
-                    == self
-                        .state
-                        .generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-            })
-            && crate::boot_clock::now_ns().is_some_and(|now| {
-                now < self
-                    .state
-                    .valid_until_ns
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
+        let allowed = self.state.phase.load(Ordering::Acquire) == GATE_OPEN
+            && self
+                .bound
+                .is_none_or(|bound| bound == self.state.generation.load(Ordering::Acquire));
+        if !allowed {
+            return false;
+        }
+        let in_time = crate::boot_clock::now_ns()
+            .is_some_and(|now| now < self.state.valid_until_ns.load(Ordering::Acquire));
+        if !in_time {
+            self.state.suspensions.fetch_add(1, Ordering::AcqRel);
+        }
+        in_time
     }
 
     /// Follow which instance writes the table (`writer`, by the identity its
@@ -776,8 +792,11 @@ impl DataWriteGate {
             }
             #[cfg(test)]
             gate_tests::run_suspend_hook();
-            self.state.suspensions.fetch_add(1, Ordering::AcqRel);
+            // The phase before the count: see `suspensions_before_now`.
             self.state.phase.store(GATE_SUSPENDED, Ordering::Release);
+            #[cfg(test)]
+            gate_tests::run_count_hook();
+            self.state.suspensions.fetch_add(1, Ordering::AcqRel);
             suspended = true;
             false
         });
@@ -3192,6 +3211,66 @@ mod gate_tests {
             !gate.for_table().suspended_since_bound(),
             "a table bound after the suspension does not count it"
         );
+    }
+
+    /// A write refused for a late lease is evidence the table keeps after a
+    /// renewal lands, even when the renewal lands before any suspension
+    /// begins; so is a suspension under way when the table is bound, or one
+    /// that begins while it is bound.
+    #[test]
+    fn a_write_refused_for_a_late_lease_counts_after_the_renewal() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.hold_until_boot_ns(0);
+        assert!(!table.allows(), "a write past the deadline is refused");
+        gate.hold_until_boot_ns(u64::MAX);
+        assert!(table.allows(), "precondition: the renewal resumed writes");
+        assert!(
+            table.suspended_since_bound(),
+            "the refused write failed for a late lease"
+        );
+
+        let gate = DataWriteGate::open();
+        assert!(gate.suspend(), "the gate is suspended");
+        let bound_while_suspended = gate.for_table();
+        gate.set(true);
+        assert!(
+            bound_while_suspended.suspended_since_bound(),
+            "a table bound during a suspension counts it"
+        );
+
+        let gate = DataWriteGate::open();
+        let writer = gate.clone();
+        COUNT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Bound once the gate reads as suspended, before the
+                // suspension is counted.
+                let bound = writer.for_table();
+                BOUND_MID_SUSPEND.with(|slot| *slot.borrow_mut() = Some(bound));
+            }));
+        });
+        assert!(gate.suspend(), "the gate is suspended");
+        gate.set(true);
+        let bound = BOUND_MID_SUSPEND
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the hook bound a table");
+        assert!(
+            bound.suspended_since_bound(),
+            "a table bound as a suspension begins counts it"
+        );
+    }
+
+    thread_local! {
+        static BOUND_MID_SUSPEND: RefCell<Option<DataWriteGate>> = const { RefCell::new(None) };
+        /// Runs once inside [`DataWriteGate::suspend`], between its phase
+        /// store and its count.
+        static COUNT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn run_count_hook() {
+        if let Some(hook) = COUNT_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
     }
 
     pub(super) fn run_suspend_hook() {
