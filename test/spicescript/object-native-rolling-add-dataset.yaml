@@ -3,7 +3,7 @@
 # dataset registry. The new instance asks for the registry and creates the
 # dataset itself.
 name: object-native-rolling-add-dataset
-duration: 33s
+duration: 30s
 description: >
   A rolling update that adds a dataset, over one shared state location. The
   old instance (A) runs a Spicepod with dataset `t1` and writes the location.

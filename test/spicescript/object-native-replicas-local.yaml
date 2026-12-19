@@ -1,5 +1,5 @@
 name: object-native-replicas-local
-duration: 143s
+duration: 144s
 tags: []
 description: >
   Two instances share one local-directory state location and one Postgres

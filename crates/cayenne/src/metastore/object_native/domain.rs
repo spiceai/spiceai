@@ -25,7 +25,7 @@ use super::{
     fenced_message, invalid, not_writer_message, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
-    unit::{OpenAs, Units},
+    unit::{Handoff, OpenAs, Units},
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
@@ -192,29 +192,46 @@ impl Domain {
 
     /// Hand writing over at a commit boundary: stop data writes, commit the
     /// changes accepted so far, then follow the committed state as a replica.
-    /// `to` is the instance taking over, when known.
-    pub(super) async fn hand_over(&self, to: Option<&str>) {
+    /// Returns whether this process was writing the log.
+    pub(super) async fn hand_over(&self, handoff: Handoff<'_>) -> bool {
         let mut inner = self.inner.take().await;
         if !matches!(inner.head, Head::Writer(_)) {
             drop(inner);
             self.forget_own_writer();
-            return;
+            return false;
         }
         self.data_writes.set(false);
-        self.name_writer(to.map(Arc::from));
+        self.name_writer(handoff.recipient().map(Arc::from));
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
                 subject(&self.name)
             );
         }
-        match inner.reload_committed(fenced_message(&self.name)).await {
-            Ok(()) => tracing::info!("{}", super::handed_over_message(&self.name, to)),
-            Err(error) => {
-                inner.stop = Some(Stop::Fenced);
+        let refusal = match handoff {
+            Handoff::Transfer(_) => fenced_message(&self.name),
+            Handoff::Shutdown => super::shutting_down_message(&self.name),
+        };
+        let reloaded = inner.reload_committed(refusal).await;
+        if reloaded.is_err() {
+            inner.stop = Some(Stop::Fenced);
+        }
+        match (handoff, reloaded) {
+            (Handoff::Transfer(to), Ok(())) => {
+                tracing::info!("{}", super::handed_over_message(&self.name, to));
+            }
+            (Handoff::Transfer(to), Err(error)) => {
                 tracing::warn!("{} {error}", super::handed_over_message(&self.name, to));
             }
+            (Handoff::Shutdown, Err(error)) => {
+                tracing::debug!(
+                    "{} failed to read its committed state during shutdown: {error}",
+                    subject(&self.name)
+                );
+            }
+            (Handoff::Shutdown, Ok(())) => {}
         }
+        true
     }
 
     /// Record this log as a member of its unit, whose keeper renews the unit's
@@ -3484,7 +3501,7 @@ mod tests {
             .unit
             .as_ref()
             .expect("a leased log has a unit")
-            .hand_over(None)
+            .hand_over(super::Handoff::Transfer(None))
             .await;
         Instances {
             replica,

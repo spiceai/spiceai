@@ -2150,3 +2150,81 @@ fn group_values_column_keeps_every_group_after_emitting_its_first_groups() {
         }
     }
 }
+
+/// spiceai/datafusion#338, a backport of apache/datafusion#26455. A sort key
+/// that is constant within each `UNION ALL` arm but differs between arms was
+/// dropped from the key of the partitioned `TopK` under the merge. All of that
+/// `TopK`'s partitions share one threshold, so the threshold the `c0 = 5` arm
+/// published on `c1` alone discarded rows the `c0 = 1` arm needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm() {
+    for target_partitions in [1, 4] {
+        let ctx = spice_session(|config| {
+            config.options_mut().execution.target_partitions = target_partitions;
+        });
+        run_statements(
+            &ctx,
+            &[
+                "CREATE TABLE t(id BIGINT, g BIGINT) AS VALUES (0, 0), (1, 0), (2, 1), (3, 1), (4, 1)",
+                "CREATE TABLE subjects(subject VARCHAR) AS VALUES ('math'), ('art'), ('bio'), ('math'), ('art'), ('bio'), ('art')",
+            ],
+        )
+        .await;
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await,
+            Ok(owned(&["1,0", "1,1"])),
+            "two arms, target_partitions = {target_partitions}"
+        );
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 3 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await,
+            Ok(owned(&["1,0", "1,1"])),
+            "three arms, target_partitions = {target_partitions}"
+        );
+        // Every distinct value first, then the column's other rows, each arm
+        // tagged with its own priority.
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT subject, priority FROM ( \
+                   SELECT subject, 1 AS priority FROM (SELECT DISTINCT subject FROM subjects) \
+                   UNION ALL SELECT subject, 2 AS priority FROM subjects \
+                 ) combined ORDER BY priority, subject LIMIT 4",
+            )
+            .await,
+            Ok(owned(&["art,1", "bio,1", "math,1", "art,2"])),
+            "distinct values first, target_partitions = {target_partitions}"
+        );
+        if target_partitions > 1 {
+            // The key the bug dropped: the partitioned TopK sorts on the arm's
+            // constant before the column.
+            let plan = answer(
+                &ctx,
+                "EXPLAIN SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await
+            .expect("the query plans")
+            .join("\n");
+            assert!(
+                plan.contains(
+                    "TopK(fetch=2), expr=[c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST], preserve_partitioning=[true]"
+                ),
+                "the partitioned TopK keeps the per-arm constant in its key:\n{plan}"
+            );
+        }
+    }
+}
