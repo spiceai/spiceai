@@ -52,6 +52,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
+use arrow_schema::SchemaRef;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Operator, Volatility};
@@ -91,7 +92,7 @@ use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
 use super::file_aggregate_cache::{
-    FileAggregateCache, Fill, Lookup, Part, ShapeKey, Unprovable, file_name,
+    FileAggregateCache, Fill, Lookup, Part, ShapeKey, Tracked, Unprovable, file_name,
 };
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
@@ -155,9 +156,10 @@ pub(crate) struct CayenneFileAggregateExec {
     /// under; `None` when the plan can no longer be keyed (a rewrite replaced
     /// its child), so every run executes the aggregate directly.
     admission: Option<Admission>,
-    /// Whether this execution consults the cache, decided once by the first
-    /// partition to start, without waiting on anything.
-    consult: Arc<OnceLock<bool>>,
+    /// The shape, as its table tracks it, this execution's files are cached
+    /// under when it consults the cache, decided once by the first partition
+    /// to start, without waiting on anything.
+    consult: Arc<OnceLock<Option<Tracked>>>,
     /// How a consulting execution runs, decided by the first partition to
     /// start.
     run: Arc<OnceCell<Run>>,
@@ -195,22 +197,25 @@ impl Admission {
         })
     }
 
-    /// Whether this run consults the cache (see [`FileAggregateCache::consult`]).
-    fn consult(&self) -> bool {
-        self.cache.consult(&self.shape, &self.ranges, |unprovable| {
-            vortex_scan(&self.scan).is_some_and(|(config, _)| {
-                config
-                    .file_groups
-                    .iter()
-                    .flat_map(FileGroup::iter)
-                    .all(|split| {
-                        unprovable.contains(
-                            file_name(&split.object_meta.location),
-                            split.object_meta.size,
-                        )
-                    })
+    /// The shape this run's files are cached under when it consults the
+    /// cache, for a plan whose output schema is `schema` (see
+    /// [`FileAggregateCache::consult`]).
+    fn consult(&self, schema: &SchemaRef) -> Option<Tracked> {
+        self.cache
+            .consult(&self.shape, schema, &self.ranges, |unprovable| {
+                vortex_scan(&self.scan).is_some_and(|(config, _)| {
+                    config
+                        .file_groups
+                        .iter()
+                        .flat_map(FileGroup::iter)
+                        .all(|split| {
+                            unprovable.contains(
+                                file_name(&split.object_meta.location),
+                                split.object_meta.size,
+                            )
+                        })
+                })
             })
-        })
     }
 }
 
@@ -316,14 +321,14 @@ impl ExecutionPlan for CayenneFileAggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let consult = *self
+        let Some(tracked) = self
             .consult
-            .get_or_init(|| self.admission.as_ref().is_some_and(Admission::consult));
-        let Some(shape) = self
-            .admission
-            .as_ref()
-            .filter(|_| consult)
-            .map(|admission| Arc::clone(&admission.shape))
+            .get_or_init(|| {
+                self.admission
+                    .as_ref()
+                    .and_then(|admission| admission.consult(&self.input.schema()))
+            })
+            .clone()
         else {
             return self.input.execute(partition, context);
         };
@@ -332,7 +337,7 @@ impl ExecutionPlan for CayenneFileAggregateExec {
         let run = Arc::clone(&self.run);
         let stream = futures::stream::once(async move {
             let started = run
-                .get_or_init(|| Run::start(Arc::clone(&input), Arc::clone(&context), shape))
+                .get_or_init(|| Run::start(Arc::clone(&input), Arc::clone(&context), tracked))
                 .await;
             match started {
                 Run::Unchanged => input.execute(partition, context),
@@ -382,11 +387,11 @@ impl Run {
     async fn start(
         input: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
-        shape: Arc<ShapeKey>,
+        tracked: Tracked,
     ) -> Self {
         // Anything the cache cannot settle runs the aggregate unchanged, which
         // reports any real failure of the scan itself.
-        match plan_cached_run(&input, &context, &shape).await {
+        match plan_cached_run(&input, &context, &tracked).await {
             Ok(Some(run)) => Self::Cached(Arc::new(run)),
             Ok(None) | Err(_) => Self::Unchanged,
         }
@@ -964,22 +969,22 @@ enum Plan {
     Cacheable { deletions: DeletedRows },
 }
 
-/// The cached run for `input`, whose files are cached under `shape`, or
+/// The cached run for `input`, whose files are cached under `tracked`, or
 /// `None` when it runs unchanged: its plan is not one the cache keys, its
 /// filter is not deterministic, or no file is taken from or put into the
 /// cache.
 async fn plan_cached_run(
     input: &Arc<dyn ExecutionPlan>,
     context: &Arc<TaskContext>,
-    shape: &Arc<ShapeKey>,
+    tracked: &Tracked,
 ) -> Result<Option<CachedRun>> {
     let Some(matched) = match_plan(input) else {
         return Ok(None);
     };
-    let Some(classified) = classify_files(&matched, context, shape).await? else {
+    let Some(classified) = classify_files(&matched, context, &tracked.shape).await? else {
         return Ok(None);
     };
-    take_from_cache(input, &matched, classified, shape)
+    take_from_cache(input, &matched, classified, tracked)
 }
 
 /// The scan's files and what a run does with each.
@@ -1096,14 +1101,14 @@ async fn classify_files(
     Ok(Some(Classified { files, plans }))
 }
 
-/// Takes each cacheable file from the cache under `shape`, or plans the fill
+/// Takes each cacheable file from the cache under `tracked`, or plans the fill
 /// of its entry, and plans the ordinary scan of every other file. `None` when
 /// no file is taken.
 fn take_from_cache(
     input: &Arc<dyn ExecutionPlan>,
     matched: &Matched,
     classified: Classified,
-    shape: &Arc<ShapeKey>,
+    tracked: &Tracked,
 ) -> Result<Option<CachedRun>> {
     let Classified { files, plans } = classified;
     let schema = input.schema();
@@ -1124,8 +1129,7 @@ fn take_from_cache(
             file_name(&file.location),
             file.size,
             deletions.digest(),
-            shape,
-            &schema,
+            tracked,
         );
         match lookup {
             Lookup::Hit(batches) => {

@@ -29,7 +29,8 @@ use crate::common;
 
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -41,7 +42,14 @@ use cayenne::{
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{Expr, SessionConfig, SessionContext, col, lit};
+use futures::stream::BoxStream;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -117,6 +125,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new(name: &str) -> TestResult<Self> {
+        Self::with_store(name, None).await
+    }
+
+    /// A fixture whose local files are read and written through `store`.
+    async fn with_store(name: &str, store: Option<Arc<dyn ObjectStore>>) -> TestResult<Self> {
         let data = TempDir::new()?;
         let metadata = TempDir::new()?;
         let catalog = Arc::new(CayenneCatalog::new(format!(
@@ -125,6 +138,10 @@ impl Fixture {
         ))?);
         catalog.init().await?;
         let ctx = session()?;
+        if let Some(store) = store {
+            ctx.runtime_env()
+                .register_object_store(&url::Url::parse("file:///")?, store);
+        }
         let table = Arc::new(
             CayenneTableProvider::create_table(
                 catalog,
@@ -216,12 +233,13 @@ impl Fixture {
     }
 
     async fn vortex_files(&self) -> TestResult<usize> {
-        count_vortex_files(&self.data_path).await
+        Ok(vortex_file_names(&self.data_path).await?.len())
     }
 }
 
-async fn count_vortex_files(dir: &Path) -> TestResult<usize> {
-    let mut count = 0;
+/// The names of the Vortex files under `dir`.
+async fn vortex_file_names(dir: &Path) -> TestResult<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let mut entries = tokio::fs::read_dir(&dir).await?;
@@ -230,11 +248,140 @@ async fn count_vortex_files(dir: &Path) -> TestResult<usize> {
             if entry.file_type().await?.is_dir() {
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "vortex") {
-                count += 1;
+                names.insert(entry.file_name().to_string_lossy().into_owned());
             }
         }
     }
-    Ok(count)
+    Ok(names)
+}
+
+/// The local file system, except that the first read of an armed file name
+/// waits, after announcing it, until released.
+#[derive(Debug)]
+struct PausedReadStore {
+    inner: object_store::local::LocalFileSystem,
+    armed: Mutex<Option<String>>,
+    paused: Notify,
+    release: Notify,
+}
+
+impl PausedReadStore {
+    fn new() -> Self {
+        Self {
+            inner: object_store::local::LocalFileSystem::new(),
+            armed: Mutex::new(None),
+            paused: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+
+    fn arm(&self, name: &str) {
+        *self.armed.lock().expect("armed lock") = Some(name.to_string());
+    }
+}
+
+impl std::fmt::Display for PausedReadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PausedReadStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PausedReadStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let pause = {
+            let mut armed = self.armed.lock().expect("armed lock");
+            let hit = armed
+                .as_deref()
+                .is_some_and(|name| location.filename() == Some(name));
+            if hit {
+                *armed = None;
+            }
+            hit
+        };
+        if pause {
+            self.paused.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Waits up to five seconds for the table to hold no unfinished fill, and
+/// returns how many it holds.
+async fn settled_pending_fills(table: &CayenneTableProvider) -> usize {
+    for _ in 0..50 {
+        if table.predicate_cache_pending_fills() == 0 {
+            return 0;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    table.predicate_cache_pending_fills()
+}
+
+/// Sweeps the table's retired files until the file `name` is deleted, for up
+/// to thirty seconds, and returns whether it was: a retired directory is
+/// deleted only once its grace has passed.
+async fn swept(fixture: &Fixture, name: &str) -> TestResult<bool> {
+    for _ in 0..150 {
+        fixture.table.sweep_retired_files_now().await;
+        if !vortex_file_names(&fixture.data_path).await?.contains(name) {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(false)
 }
 
 const LIKE: &str = "SELECT id, body FROM t WHERE body LIKE '%timeout%' ORDER BY id";
@@ -366,6 +513,53 @@ async fn cached_and_uncached_predicates_return_the_oracle_rows() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+/// A file open takes the conjuncts the cache already answers first, whatever
+/// their order in the query, and fills no other conjunct of a file they leave
+/// no row of: that file is not read at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conjunct_is_not_filled_where_the_cached_ones_leave_no_row() -> TestResult {
+    let mut fixture = Fixture::new("pc_empty").await?;
+    for part in 0..3 {
+        fixture
+            .insert(rows(part * 10_000..(part + 1) * 10_000)?)
+            .await?;
+    }
+    assert_eq!(
+        fixture.vortex_files().await?,
+        3,
+        "precondition: one data file per insert"
+    );
+    // Five-digit ids from 20000 are all in the third file.
+    let third = "SELECT id FROM t WHERE body LIKE '%on retry 2____' ORDER BY id";
+    for _ in 0..2 {
+        fixture.check(third).await?;
+    }
+    let cached = fixture.counters();
+    assert_eq!(
+        cached.resident_entries, 3,
+        "precondition: the conjunct is cached for every file"
+    );
+
+    // The conjunct that is not cached comes first.
+    let both =
+        "SELECT id FROM t WHERE body LIKE '%TimeOut%' AND body LIKE '%on retry 2____' ORDER BY id";
+    for _ in 0..3 {
+        fixture.check(both).await?;
+    }
+    let after = fixture.counters();
+    assert_eq!(
+        (after.fills, after.fills_skipped_empty),
+        (cached.fills + 1, cached.fills_skipped_empty + 4),
+        "once admitted, the conjunct is filled for the third file only, on both runs"
+    );
+    assert_eq!(
+        after.files_decided,
+        cached.files_decided + 9,
+        "every run answers the cached conjunct of every file"
+    );
     Ok(())
 }
 
@@ -578,6 +772,176 @@ async fn every_split_of_a_file_reads_its_own_cached_rows() -> TestResult {
     assert!(
         after.hits > files && after.files_decided > 2 * files,
         "the splits are answered from the cache: {before:?} -> {after:?}"
+    );
+    Ok(())
+}
+
+/// A fill every query left is kept for the next query of its file, and
+/// dropped once the file is retired: no query can resume it then, and the
+/// table keeps no evaluation that nobody will finish or use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_fill_is_dropped_when_its_file_is_retired() -> TestResult {
+    let store = Arc::new(PausedReadStore::new());
+    let mut fixture = Fixture::with_store(
+        "pc_abandoned",
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+    )
+    .await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    fixture.check(LIKE).await?;
+    let old = vortex_file_names(&fixture.data_path).await?;
+    fixture.insert(rows(2_000..4_000)?).await?;
+    let new: Vec<String> = vortex_file_names(&fixture.data_path)
+        .await?
+        .difference(&old)
+        .cloned()
+        .collect();
+    assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
+    // Plans over the new file without reading its `body`.
+    fixture
+        .check("SELECT count(*) FROM t WHERE id >= 0")
+        .await?;
+
+    // The second use admits the conjunct and fills each file; the new file's
+    // fill stops at its first read.
+    store.arm(&new[0]);
+    let ctx = fixture.ctx.clone();
+    let query = tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await });
+    tokio::time::timeout(Duration::from_secs(30), store.paused.notified()).await?;
+    assert!(
+        fixture.table.predicate_cache_pending_fills() >= 1,
+        "precondition: the new file's fill is reading it"
+    );
+    query.abort();
+    assert!(query.await.is_err_and(|error| error.is_cancelled()));
+    store.release.notify_one();
+    assert!(
+        fixture.table.predicate_cache_pending_fills() >= 1,
+        "the abandoned fill waits for the next query of its file"
+    );
+
+    assert!(
+        fixture.table.force_full_compaction().await?,
+        "precondition: compaction rewrites the files"
+    );
+    assert!(
+        swept(&fixture, &new[0]).await?,
+        "precondition: a sweep deletes, and so retires, the new file"
+    );
+    assert_eq!(
+        settled_pending_fills(&fixture.table).await,
+        0,
+        "no fill outlives its last reader"
+    );
+    fixture.check(LIKE).await?;
+    Ok(())
+}
+
+/// A query dropped while it waits for a file's fill leaves the fill to the
+/// next query of the file, which resumes it rather than evaluating the file
+/// again: a `LIMIT` that stops before a file's fill finishes loses no work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_fill_is_resumed_by_the_next_query() -> TestResult {
+    let store = Arc::new(PausedReadStore::new());
+    let mut fixture = Fixture::with_store(
+        "pc_resumed",
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+    )
+    .await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    fixture.check(LIKE).await?;
+    let old = vortex_file_names(&fixture.data_path).await?;
+    fixture.insert(rows(2_000..4_000)?).await?;
+    let new: Vec<String> = vortex_file_names(&fixture.data_path)
+        .await?
+        .difference(&old)
+        .cloned()
+        .collect();
+    assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
+    // Plans over the new file without reading its `body`.
+    fixture
+        .check("SELECT count(*) FROM t WHERE id >= 0")
+        .await?;
+
+    // The second use admits the conjunct and fills each file; the new file's
+    // fill stops at its first read, and its only query leaves.
+    let before = fixture.counters();
+    store.arm(&new[0]);
+    let ctx = fixture.ctx.clone();
+    let query = tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await });
+    tokio::time::timeout(Duration::from_secs(30), store.paused.notified()).await?;
+    query.abort();
+    assert!(query.await.is_err_and(|error| error.is_cancelled()));
+    store.release.notify_one();
+
+    fixture.check(LIKE).await?;
+    let after = fixture.counters();
+    assert_eq!(
+        (after.fills - before.fills, after.resident_entries),
+        (2, 2),
+        "each file is evaluated once over both queries"
+    );
+    assert_eq!(settled_pending_fills(&fixture.table).await, 0);
+    Ok(())
+}
+
+/// A query that leaves a fill another query still awaits does not cancel it:
+/// the other query gets its rows, and the positions are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fill_survives_while_another_reader_waits() -> TestResult {
+    let store = Arc::new(PausedReadStore::new());
+    let mut fixture = Fixture::with_store(
+        "pc_shared",
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+    )
+    .await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    fixture.check(LIKE).await?;
+    let old = vortex_file_names(&fixture.data_path).await?;
+    fixture.insert(rows(2_000..4_000)?).await?;
+    let new: Vec<String> = vortex_file_names(&fixture.data_path)
+        .await?
+        .difference(&old)
+        .cloned()
+        .collect();
+    assert_eq!(new.len(), 1, "precondition: the insert wrote one file");
+    // Plans over the new file without reading its `body`.
+    fixture
+        .check("SELECT count(*) FROM t WHERE id >= 0")
+        .await?;
+
+    store.arm(&new[0]);
+    let spawn_like =
+        |ctx: SessionContext| tokio::spawn(async move { ctx.sql(LIKE).await?.collect().await });
+    let leaving = spawn_like(fixture.ctx.clone());
+    tokio::time::timeout(Duration::from_secs(30), store.paused.notified()).await?;
+    let leaving_waits = fixture.table.predicate_cache_fill_waiters(&new[0]);
+    assert!(
+        leaving_waits >= 1,
+        "precondition: the new file's fill is reading it"
+    );
+    let staying = spawn_like(fixture.ctx.clone());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fixture.table.predicate_cache_fill_waiters(&new[0]) <= leaving_waits {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    leaving.abort();
+    assert!(leaving.await.is_err_and(|error| error.is_cancelled()));
+    store.release.notify_one();
+
+    let batches = tokio::time::timeout(Duration::from_secs(30), staying).await???;
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        fixture.expected(LIKE).await?
+    );
+    let settled = fixture.counters();
+    fixture.check(LIKE).await?;
+    assert_eq!(
+        fixture.counters().fills,
+        settled.fills,
+        "every file's positions were kept"
     );
     Ok(())
 }
