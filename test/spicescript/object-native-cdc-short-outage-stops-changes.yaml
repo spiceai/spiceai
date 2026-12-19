@@ -114,8 +114,10 @@ steps:
   - source-exec: { lake: proxy-disable }
   - sleep: 9s
   - source-exec: { lake: proxy-enable }
-  # The path under test ran: a change could not be stored.
+  # The path under test ran: a change could not be stored. The failure can
+  # surface as the location answers again, just after the last outage ends.
   - assert-log: { contains: ['Error writing change for'] }
+    eventually: 20s
   - sleep: 20s
   - stop-background: changes
 
