@@ -1752,13 +1752,20 @@ mod tests {
             .unwrap_or_else(|error| panic!("SQLite failed reading the rows of {sql}: {error}"));
 
         let keys: Vec<&str> = rows.iter().map(|(k, _, _)| k.as_str()).collect();
-        assert_eq!(keys, id_refs[..10], "the first ten ids, in order, for: {sql}");
+        assert_eq!(
+            keys,
+            id_refs[..10],
+            "the first ten ids, in order, for: {sql}"
+        );
         for (k, s, u) in &rows {
             assert!(
                 matches!(s, Value::Integer(_)),
                 "row {k}: `s` is {s:?}, not the value of SQLite's random(), for: {sql}"
             );
-            assert_eq!(s, u, "row {k}: one output read twice gave two values, for: {sql}");
+            assert_eq!(
+                s, u,
+                "row {k}: one output read twice gave two values, for: {sql}"
+            );
         }
     }
 
