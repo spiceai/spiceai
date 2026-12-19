@@ -2668,25 +2668,38 @@ fn release_completed_scan_view(view: Arc<CompletedScanView>) {
 
 /// Keep the old capture's files through planning so the view's background
 /// cleanup does not contend with the new listing for the allocator.
-struct PreviousListingSource(Option<Arc<Vec<PartitionedFile>>>);
+struct PreviousListingSource {
+    shared: Option<Arc<Vec<PartitionedFile>>>,
+    remaining: Vec<PartitionedFile>,
+}
 
 impl PreviousListingSource {
-    // Finish freeing the files before the next append starts allocating.
-    async fn release(mut self) -> DataFusionResult<()> {
-        if let Some(files) = self.0.take().and_then(Arc::into_inner) {
-            task::spawn_blocking(move || drop(files))
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    fn new(shared: Option<Arc<Vec<PartitionedFile>>>) -> Self {
+        Self {
+            shared,
+            remaining: Vec::new(),
         }
-        Ok(())
+    }
+
+    // Finish on the planning task so the next append from this caller does
+    // not race the frees. Share the worker with other tasks on large listings.
+    async fn release(mut self) {
+        if let Some(files) = self.shared.take().and_then(Arc::into_inner) {
+            self.remaining = files;
+            while self.remaining.pop().is_some() {
+                task::consume_budget().await;
+            }
+        }
     }
 }
 
 impl Drop for PreviousListingSource {
     fn drop(&mut self) {
-        // Planning failed or was cancelled before release.
-        if let Some(files) = self.0.take().and_then(Arc::into_inner) {
+        // Planning failed or the caller cancelled before or during cleanup.
+        if let Some(files) = self.shared.take().and_then(Arc::into_inner) {
             release_off_async_worker(files);
+        } else if !self.remaining.is_empty() {
+            release_off_async_worker(std::mem::take(&mut self.remaining));
         }
     }
 }
@@ -62255,7 +62268,7 @@ impl CayenneTableProvider {
         }
         // Publishing a new view can release the previous one before we plan.
         // Only the query holds this reference. The idle listing stays weak.
-        let previous_source = PreviousListingSource(
+        let previous_source = PreviousListingSource::new(
             self.cached_snapshot_listing
                 .load()
                 .as_ref()
@@ -62304,7 +62317,7 @@ impl CayenneTableProvider {
                 json_keys,
             )
             .await?;
-        previous_source.release().await?;
+        previous_source.release().await;
         if captured_schema.as_ref() == planned_schema.as_ref() {
             return Ok(plan);
         }

@@ -267,6 +267,40 @@ async fn an_append_keeps_the_old_file_list_alive_only_through_replacement_planni
     .expect("the old file list is released after planning");
 }
 
+/// A cancelled release cannot leave a large synchronous drop on the worker.
+#[test]
+fn releasing_a_listing_yields_and_frees_the_rest_off_the_worker_on_cancellation() {
+    let caller = std::thread::current().id();
+    let (sender, freed_on) = std::sync::mpsc::channel();
+    let probe = Arc::new(DropThreadProbe::default());
+    probe.report_to(sender);
+    let remaining = Arc::downgrade(&probe);
+    let mut file = PartitionedFile::new("file", 1);
+    file.extensions.insert_arc(probe);
+    let files = Arc::new(vec![file; 1_024]);
+    let source = PreviousListingSource::new(Some(files));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime");
+    runtime.block_on(async {
+        let mut release = Box::pin(source.release());
+        assert!(futures::poll!(&mut release).is_pending());
+        assert!(
+            (1..1_024).contains(&remaining.strong_count()),
+            "cleanup yielded after freeing some files"
+        );
+        drop(release);
+    });
+    assert_ne!(
+        freed_on
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the last file was freed"),
+        caller,
+        "the cancelled task left the remaining frees to the blocking pool"
+    );
+}
+
 /// A listing refresh (maintenance, a primary-key inline flush, a replica's
 /// reload) expires the cached listing. The rebuild after it still takes the
 /// statistics of every file it already listed from the expired listing.
