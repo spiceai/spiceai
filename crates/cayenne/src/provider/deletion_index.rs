@@ -34,7 +34,7 @@ limitations under the License.
 //!   delete sequence (`max_delete_seq`) plus its own bloom filter. Frozen — never
 //!   mutated after construction — so publishing a new generation shares the runs
 //!   by `Arc` clone, and probing one run costs 1–2 cache lines.
-//! - **active**: a small persistent [`im::HashMap`] holding writes since the last
+//! - **active**: a small persistent [`imbl::HashMap`] holding writes since the last
 //!   freeze. `O(1)` to snapshot per publish (structural sharing).
 //!
 //! A write goes to `active`; when `active` crosses
@@ -93,11 +93,15 @@ limitations under the License.
 use hash_index::{
     PrehashedBuildHasher, SplitBlockBloomFilter, XxHash3BuildHasher, hash_key_128, hash_key_i64,
 };
-use im::HashMap as PersistentHashMap;
+use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+
+/// `imbl::HashMap` fixes the hasher to `RandomState`. This alias keeps the
+/// custom hasher and the default (thread-safe) shared pointer.
+type PersistentHashMap<K, V, S> = GenericHashMap<K, V, S, DefaultSharedPtr>;
 
 /// Bloom filter capacity floor: keep some signal even for empty / tiny sets so that the
 /// "probably-not-present" path stays useful when a fresh index is constructed.
@@ -147,9 +151,9 @@ fn delta_merge_threshold(base_len: usize) -> usize {
     (base_len / 4).max(DELTA_MERGE_MIN)
 }
 
-/// Hasher for the Int64 index maps. `im::HashMap`/`std::collections::HashMap`
+/// Hasher for the Int64 index maps. `imbl::HashMap`/`std::collections::HashMap`
 /// default to `RandomState` (SipHash-1-3), which showed up as
-/// `im::nodes::hamt::hash_key` in executor profiles of changes-mode ingest —
+/// `imbl::nodes::hamt::hash_key` in executor profiles of changes-mode ingest —
 /// every probe was paying a `SipHash` walk on top of the seeded-XXH3 bloom hash.
 /// [`XxHash3BuildHasher`] uses the same seeded XXH3-64 as [`hash_key_i64`], so
 /// map and bloom hashing now agree at a fraction of `SipHash`'s per-key cost.

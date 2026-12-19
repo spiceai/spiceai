@@ -53,7 +53,7 @@ const INNER_PAYLOAD_BYTES_ENV: &str = "SPICE_OOM_REPRO_PAYLOAD_BYTES";
 const DEFAULT_ROWS: usize = 1_500_000;
 const DEFAULT_PAYLOAD_BYTES: usize = 256;
 // Deliberately raised from the original 768 MiB floor. The Cayenne compaction/CDC
-// rework switched the deletion index to a persistent `im::HashMap` (HAMT) for
+// rework switched the deletion index to a persistent `imbl::HashMap` (HAMT) for
 // structural sharing on the hot ingestion path; that raises the steady-state memory
 // of a large PK-delete's deletion vector enough that streaming a 1.5M-row delete-all
 // no longer fits under 768 MiB (it gets ~73-91% through before the cgroup OOM-kills).

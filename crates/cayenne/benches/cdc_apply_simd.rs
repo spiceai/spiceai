@@ -63,9 +63,10 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use hash_index::XxHash3BuildHasher;
 
 /// Mirror of `InlinedDeletionMaps::int64_pk` (`provider/mem_tier.rs`
-/// `InMemTombstones`): an `im::HashMap` with the XXH3 hasher, NOT a std
+/// `InMemTombstones`): an `imbl::HashMap` with the XXH3 hasher, NOT a std
 /// `HashMap` — the inline-map probe cost must match production.
-type InlineMap = im::HashMap<i64, i64, XxHash3BuildHasher>;
+type InlineMap =
+    imbl::GenericHashMap<i64, i64, XxHash3BuildHasher, imbl::shared_ptr::DefaultSharedPtr>;
 
 /// Coalesced CDC envelope size — the apply path's per-batch row count.
 const ROWS: usize = 16_384;
