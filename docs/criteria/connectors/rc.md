@@ -16,7 +16,7 @@ All criteria must be met for the connector to be considered [RC](../definitions.
 | Databricks (mode: spark_connect) | ✅          | @lukekim     |
 | Databricks (mode: sql_warehouse) | ✅          | @lukekim     |
 | Debezium                         | ➖          |              |
-| Delta Lake                       | ✅          | @Sevenannn   |
+| Delta Lake                       | ✅          | @Sevenannn (confirmed 2026-12-17) |
 | Dremio                           | ✅          | @Sevenannn   |
 | DuckDB                           | ✅          | @peasee      |
 | DuckLake                         | ➖          |              |

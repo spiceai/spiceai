@@ -17,11 +17,11 @@ All criteria must be met for the connector to be considered Alpha. As Alpha sign
 | Databricks (mode: sql_warehouse) | ✅             | @lukekim        |
 | Debezium                         | ➖             |                 |
 | CDC (Debezium push ingest)       | ➖             |                 |
-| Delta Lake                       | ✅             | @Sevenannn      |
+| Delta Lake                       | ✅             | @Sevenannn (confirmed 2026-12-17) |
 | Dremio                           | ✅             | @Sevenannn      |
 | DuckDB                           | ✅             | @peasee         |
 | DuckLake                         | ✅             | @sgrebnov       |
-| DynamoDB                         | ✅             | @krinart        |
+| DynamoDB                         | ✅             | @krinart (confirmed 2026-12-17) |
 | File                             | ✅             | @peasee         |
 | FlightSQL                        | ✅             | @lukekim        |
 | FTP/SFTP                         | ➖             |                 |
@@ -29,7 +29,7 @@ All criteria must be met for the connector to be considered Alpha. As Alpha sign
 | Git                              | ✅             | @lukekim        |
 | GitHub                           | ✅             | @peasee         |
 | Glue                             | ✅             | @kczimm         |
-| GraphQL                          | ✅             | @peasee         |
+| GraphQL                          | ✅             | @peasee (confirmed 2026-12-17) |
 | HTTP/HTTPS                       | ✅             | @lukekim        |
 | Hugging Face                     | ➖             |                 |
 | Iceberg                          | ✅             | @phillipleblanc |

@@ -19,8 +19,8 @@ All criteria must be met for the Catalog to be considered [RC](../definitions.md
 | Oracle        | ➖         |              |
 | PostgreSQL    | ➖         |              |
 | Snowflake     | ➖         |              |
-| Spice.ai      | ✅         | @peasee      |
-| Unity Catalog | ✅         | @Sevenannn   |
+| Spice.ai      | ✅         | @peasee (confirmed 2026-12-17) |
+| Unity Catalog | ✅         | @Sevenannn (confirmed 2026-12-17) |
 
 ## RC Criteria
 

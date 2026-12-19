@@ -20,7 +20,7 @@ All criteria must be met for the Catalog to be considered Alpha. As Alpha signif
 | PostgreSQL    | ✅             | @bjchambers     |
 | Snowflake     | ➖             |                 |
 | Spice.ai      | ✅             | @peasee         |
-| Unity Catalog | ✅             | @Sevenannn      |
+| Unity Catalog | ✅             | @Sevenannn (confirmed 2026-12-17) |
 
 ## Alpha Release Criteria
 
