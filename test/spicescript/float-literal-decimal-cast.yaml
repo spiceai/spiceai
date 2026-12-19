@@ -1,5 +1,5 @@
 name: float-literal-decimal-cast
-duration: 6s
+duration: 1s
 description: >
   An unaliased `CAST(<float literal> AS DECIMAL(p, s))` in a select list
   answers with the decimal it spells, over HTTP and Flight SQL, as the same

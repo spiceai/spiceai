@@ -1035,8 +1035,7 @@ fn reclaimed(reader: &telemetry::metrics_reader::MetricsReader, name: &str) -> u
                     point
                         .attributes()
                         .find(|attribute| attribute.key.as_str() == key)
-                        .map(|attribute| attribute.value.as_str().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
                 };
                 if label("table") == "orders" && label("op") == "orphan_file_sweep" {
                     total += point.value();

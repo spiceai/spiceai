@@ -436,13 +436,12 @@ impl DatasetStateReader {
     ) -> Vec<SnapshotFile> {
         self.rows(table_id)
             .snapshot_manifest(snapshot_id)
-            .map(|manifest| {
+            .map_or_default(|manifest| {
                 manifest
                     .values()
                     .map(|f| snapshot_file(table_id, snapshot_id, f))
                     .collect()
             })
-            .unwrap_or_default()
     }
     pub(crate) async fn list_cold_tier_files(
         &self,

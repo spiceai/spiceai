@@ -240,8 +240,7 @@ pub async fn shared_change_consumer(
         })?;
     let slot = resolved
         .get(REPLICATION_SLOT_PARAM)
-        .map(|slot| slot.expose_secret().trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|slot| slot.expose_secret().trim().to_string());
     Ok((!slot.is_empty()).then(|| slot_change_consumer(&slot)))
 }
 
@@ -1227,10 +1226,7 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             refresh_retry_max_attempts: acceleration.refresh_retry_max_attempts,
             refresh_jitter_max,
             refresh_jitter_enabled: acceleration.refresh_jitter_enabled,
-            params: params
-                .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+            params: params.as_ref().map_or_default(Params::as_string_map),
             retention_period: acceleration.retention_period,
             retention_sql: acceleration.retention_sql,
             retention_check_interval: acceleration.retention_check_interval,

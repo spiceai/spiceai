@@ -992,8 +992,7 @@ struct Classified {
 fn filter_conjuncts(source: &VortexSource) -> Vec<PhysicalExprRef> {
     source
         .filter()
-        .map(|predicate| split_conjunction(&predicate).into_iter().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|predicate| split_conjunction(&predicate).into_iter().cloned().collect())
 }
 
 /// Proves the scan's range conjuncts on every file of the scan and sorts the

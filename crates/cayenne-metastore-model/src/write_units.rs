@@ -454,9 +454,9 @@ pub(crate) mod grouping {
                                 .iter()
                                 .any(|&d| next.own[d].is_some_and(|holder| holder != i))
                             {
-                                for d in 0..DATASETS {
-                                    if next.own[d] == Some(i) {
-                                        next.own[d] = None;
+                                for holder in &mut next.own {
+                                    if *holder == Some(i) {
+                                        *holder = None;
                                     }
                                 }
                             } else {
