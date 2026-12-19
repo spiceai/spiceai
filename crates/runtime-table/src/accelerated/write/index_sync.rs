@@ -36,10 +36,10 @@ use arrow::compute::concat_batches;
 use arrow_schema::SchemaRef;
 use data_accelerator_api::pk_write_guard::rewrite_internal_data_table_error;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Constraint, Result as DataFusionResult, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SessionState, TaskContext};
-use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::{Volatility, dml::InsertOp};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -51,9 +51,7 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use runtime_acceleration::write_lock::AcceleratorWriteLock;
 use runtime_datafusion::extension::request_context::resolve_request_context;
-use spice_table::{
-    Index, WriteWindow, build_key_match_predicate, resolve_keys_matching_predicate,
-};
+use spice_table::{Index, WriteWindow, build_key_match_predicate, resolve_keys_matching_predicate};
 use util::session_state::{SupersededReason, SupersededRows};
 
 use crate::accelerated::sink::{finalize_indexes, prepare_indexes, rollback_indexes};
@@ -209,7 +207,8 @@ impl ExecutionPlan for CaptureInputBatchesExec {
         &self,
         _f: &mut dyn FnMut(
             &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-        ) -> DataFusionResult<datafusion::common::tree_node::TreeNodeRecursion>,
+        )
+            -> DataFusionResult<datafusion::common::tree_node::TreeNodeRecursion>,
     ) -> DataFusionResult<datafusion::common::tree_node::TreeNodeRecursion> {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
@@ -432,7 +431,8 @@ impl ExecutionPlan for DirectWriteIndexSyncExec {
         &self,
         _f: &mut dyn FnMut(
             &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-        ) -> DataFusionResult<datafusion::common::tree_node::TreeNodeRecursion>,
+        )
+            -> DataFusionResult<datafusion::common::tree_node::TreeNodeRecursion>,
     ) -> DataFusionResult<datafusion::common::tree_node::TreeNodeRecursion> {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
@@ -882,7 +882,9 @@ async fn apply_post_write(
                         UpdateIndexPlan::ReplayAll(index) => {
                             replay_index_from_accelerator(accelerator, &index, session_state)
                                 .await
-                                .map_err(|e| sync_error(dataset_name, index.name(), "UPDATE", &e))?;
+                                .map_err(|e| {
+                                    sync_error(dataset_name, index.name(), "UPDATE", &e)
+                                })?;
                         }
                     }
                 }
@@ -945,7 +947,12 @@ async fn replay_index_from_accelerator(
     session_state: &SessionState,
 ) -> DataFusionResult<()> {
     let slice = std::slice::from_ref(index);
-    prepare_indexes(DIRECT_WRITE_SINK_NAME, slice.iter(), WriteWindow::ReplaceAll).await?;
+    prepare_indexes(
+        DIRECT_WRITE_SINK_NAME,
+        slice.iter(),
+        WriteWindow::ReplaceAll,
+    )
+    .await?;
 
     let result: DataFusionResult<()> = async {
         let plan = accelerator.scan(session_state, None, &[], None).await?;
@@ -972,7 +979,6 @@ async fn replay_index_from_accelerator(
 #[cfg(test)]
 mod tests {
     use std::any::Any;
-
 
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
@@ -1022,9 +1028,14 @@ mod tests {
             true
         }
 
-        async fn compute_index(&self, batches: Vec<RecordBatch>) -> DataFusionResult<Vec<RecordBatch>> {
+        async fn compute_index(
+            &self,
+            batches: Vec<RecordBatch>,
+        ) -> DataFusionResult<Vec<RecordBatch>> {
             if self.fail_on_compute.load(Ordering::SeqCst) {
-                return Err(DataFusionError::Execution("injected index failure".to_string()));
+                return Err(DataFusionError::Execution(
+                    "injected index failure".to_string(),
+                ));
             }
             let mut rows = self.indexed_rows.lock();
             for batch in &batches {
@@ -1113,9 +1124,8 @@ mod tests {
             (1, "reset password", "account"),
             (2, "search tips", "search"),
         ]);
-        let table: Arc<dyn TableProvider> = Arc::new(
-            MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"),
-        );
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"));
         let idx = TrackingIndex::new();
         let ctx = SessionContext::new();
         let exec = make_exec(
@@ -1135,12 +1145,16 @@ mod tests {
     #[tokio::test]
     async fn unfiltered_delete_truncates_index() {
         let batch = make_batch(&[(1, "reset password", "account")]);
-        let table: Arc<dyn TableProvider> = Arc::new(
-            MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"),
-        );
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"));
         let idx = TrackingIndex::new();
         let ctx = SessionContext::new();
-        let exec = make_exec(table, &idx, DirectWriteIndexOp::Delete { filters: vec![] }, &ctx);
+        let exec = make_exec(
+            table,
+            &idx,
+            DirectWriteIndexOp::Delete { filters: vec![] },
+            &ctx,
+        );
 
         collect(exec, ctx.task_ctx()).await.expect("execute");
         assert!(idx.truncated.load(Ordering::SeqCst));
@@ -1149,9 +1163,8 @@ mod tests {
     #[tokio::test]
     async fn update_unrelated_column_skips_index() {
         let batch = make_batch(&[(3, "duplicate charges", "billing")]);
-        let table: Arc<dyn TableProvider> = Arc::new(
-            MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"),
-        );
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"));
         let idx = TrackingIndex::new();
         let ctx = SessionContext::new();
         let exec = make_exec(
@@ -1172,9 +1185,8 @@ mod tests {
     #[tokio::test]
     async fn truncate_calls_index_truncate() {
         let batch = make_batch(&[(1, "reset password", "account")]);
-        let table: Arc<dyn TableProvider> = Arc::new(
-            MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"),
-        );
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memtable"));
         let idx = TrackingIndex::new();
         let ctx = SessionContext::new();
         let exec = make_exec(table, &idx, DirectWriteIndexOp::Truncate, &ctx);
@@ -1206,7 +1218,10 @@ mod tests {
 
         collect(exec, ctx.task_ctx()).await.expect("execute");
         assert_eq!(*idx.replace_windows.lock(), vec![WriteWindow::ReplaceAll]);
-        assert_eq!(*idx.indexed_rows.lock(), vec![(4, "rotate spicekey".to_string())]);
+        assert_eq!(
+            *idx.indexed_rows.lock(),
+            vec![(4, "rotate spicekey".to_string())]
+        );
     }
 
     #[tokio::test]

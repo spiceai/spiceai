@@ -1378,11 +1378,21 @@ async fn test_cayenne_file_fts_dml_sync() -> Result<(), anyhow::Error> {
     let mut acc_params = HashMap::new();
     acc_params.insert(
         "cayenne_file_path".to_string(),
-        ParamValue::String(dir.path().join("cayenne_data").to_string_lossy().to_string()),
+        ParamValue::String(
+            dir.path()
+                .join("cayenne_data")
+                .to_string_lossy()
+                .to_string(),
+        ),
     );
     acc_params.insert(
         "cayenne_metadata_dir".to_string(),
-        ParamValue::String(dir.path().join("cayenne_meta").to_string_lossy().to_string()),
+        ParamValue::String(
+            dir.path()
+                .join("cayenne_meta")
+                .to_string_lossy()
+                .to_string(),
+        ),
     );
     dataset.acceleration = Some(Acceleration {
         enabled: true,
