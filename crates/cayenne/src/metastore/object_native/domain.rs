@@ -476,10 +476,10 @@ impl Domain {
     }
 
     fn ensure_copy_ready(&self) -> CatalogResult<()> {
-        if let Some(copy) = &self.copy
-            && !copy.ready()
+        if let Some(follower) = &self.late_arrival_follower
+            && !follower.ready()
         {
-            return Err(copy.not_ready(self.dataset_name()));
+            return Err(follower.not_ready(self.dataset_name()));
         }
         Ok(())
     }
@@ -611,7 +611,7 @@ impl Domain {
     async fn take_followed(&self) -> CatalogResult<StateLease<'_>> {
         let mut inner = self.take_serving().await?;
         let served = inner.revision;
-        if self.copy.is_none() {
+        if self.late_arrival_follower.is_none() {
             inner.follow(served).await?;
         }
         Ok(inner)
@@ -732,7 +732,7 @@ impl Domain {
         location: super::ReplicatedLocation,
     ) -> CatalogResult<Self> {
         config.access = Access::Replica;
-        let (copy, state, opened) = super::copy::CopyDomain::open(
+        let (follower, state, opened) = super::copy::LateArrivalFollower::open(
             Arc::clone(&store),
             prefix.clone(),
             anchor.clone(),
@@ -763,7 +763,7 @@ impl Domain {
             crate::catalog::DataWriteGate::closed(),
             None,
             tokio::sync::watch::Sender::new(None),
-            Some(Box::new(copy)),
+            Some(Box::new(follower)),
         ))
     }
 
@@ -773,11 +773,11 @@ impl Domain {
         data_writes: crate::catalog::DataWriteGate,
         unit: Option<Arc<super::unit::UnitLease>>,
         writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
-        copy: Option<Box<super::copy::CopyDomain>>,
+        late_arrival_follower: Option<Box<super::copy::LateArrivalFollower>>,
     ) -> Self {
         let immediate = inner.immediate;
         let name = Arc::clone(&inner.dataset);
-        let published = if copy.is_some() {
+        let published = if late_arrival_follower.is_some() {
             Some(Arc::clone(inner.readers_state()))
         } else {
             None
@@ -790,7 +790,7 @@ impl Domain {
         };
         Self {
             opened,
-            copy,
+            late_arrival_follower,
             folder: String::new(),
             data_writes,
             unit,

@@ -16946,7 +16946,7 @@ impl CayenneTableProvider {
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>();
         let initial_catalog_revision = match native {
-            Some(native) if !table_writes.allows() && !table_writes.is_on_copy() => {
+            Some(native) if !table_writes.allows() && !table_writes.is_read_only() => {
                 native.dataset_revision(&table_metadata.table_id).await
             }
             _ => u64::MAX,
@@ -17718,14 +17718,14 @@ impl CayenneTableProvider {
         // protected sequences, candidates), a fourth when the datalake tier is
         // enabled, one directory listing only when the manifest reads back empty,
         // and one `listing_fence` read acquisition across them.
-        if !provider.table_writes.is_on_copy() {
+        if !provider.table_writes.is_read_only() {
             provider.schedule_orphan_dv_sweep();
         }
 
         // Startup replay for the durable retirement record: the files of
         // snapshots a commit retired before a restart, or during a sweep a crash
         // stopped, are deleted by this instance's sweep once their grace passes.
-        if !provider.table_writes.is_on_copy() {
+        if !provider.table_writes.is_read_only() {
             provider.schedule_durable_retirement_adoption();
         }
 
@@ -17733,7 +17733,7 @@ impl CayenneTableProvider {
         // fenced left behind are reclaimed even if the table is never written
         // again. Recovery above has run, so the state it reads is the committed
         // one. A table created now has none.
-        if existed && !provider.table_writes.is_on_copy() {
+        if existed && !provider.table_writes.is_read_only() {
             provider.schedule_orphan_sweep_at_open();
             // The distinct counts the previous instance merged in memory and
             // never published went with it; sketch their files again.
@@ -45576,6 +45576,12 @@ impl CayenneTableProvider {
         );
     }
 
+    /// Whether this table's versions are published by the late-arrival follower
+    /// of a replicated copy. Every read-only table is on such a copy.
+    fn follows_late_arrival(&self) -> bool {
+        self.table_writes.is_read_only()
+    }
+
     /// Bring this table up to the commits the instance that writes it has
     /// made. A same-location replica reads the dataset head. A copy uses the
     /// revision its follower published. In both cases, reload the table's
@@ -45603,7 +45609,7 @@ impl CayenneTableProvider {
         } else {
             loaded
         };
-        let followed = if self.table_writes.is_on_copy()
+        let followed = if self.follows_late_arrival()
             && let Some(native) =
                 self.catalog
                     .as_any()
@@ -45652,7 +45658,7 @@ impl CayenneTableProvider {
     }
 
     async fn read_copy_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        if !self.table_writes.is_on_copy() {
+        if !self.follows_late_arrival() {
             return None;
         }
         let publication = self
@@ -45728,7 +45734,7 @@ impl CayenneTableProvider {
         if !self.serves_from_writer() {
             return None;
         }
-        if self.table_writes.is_on_copy() {
+        if self.follows_late_arrival() {
             return self
                 .catalog
                 .as_any()

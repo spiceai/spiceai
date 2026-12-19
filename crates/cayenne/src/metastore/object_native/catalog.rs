@@ -79,7 +79,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
     fn data_write_gate(&self, table_id: &str) -> crate::catalog::DataWriteGate {
         self.for_table(table_id)
             .data_write_gate(table_id)
-            .with_copy(self.copy_of())
+            .with_read_only(self.copy_of().is_some())
     }
     async fn follow_commits(
         &self,

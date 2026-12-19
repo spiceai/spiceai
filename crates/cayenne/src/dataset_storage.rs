@@ -920,7 +920,7 @@ pub struct ReadReplicaWriteError {
 fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: if writes.is_on_copy() {
+        source: if writes.is_read_only() {
             Box::new(ReadReplicaWriteError {
                 dataset: Arc::from(dataset),
             })
@@ -1037,7 +1037,7 @@ impl DatasetScopedStore {
         location: &Path,
         opts: PutOptions,
     ) -> Result<PutOptions, ObjectStoreError> {
-        if self.writes.is_on_copy() {
+        if self.writes.is_read_only() {
             return Err(replica_write(&self.writes, &self.dataset));
         }
         if self.writes.allows() {
@@ -1172,7 +1172,7 @@ impl ObjectStore for DatasetScopedStore {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
         self.check(location)?;
-        if self.writes.is_on_copy() || !self.writes.allows() {
+        if self.writes.is_read_only() || !self.writes.allows() {
             let PutMultipartOptions {
                 tags,
                 attributes,
@@ -1522,12 +1522,7 @@ mod tests {
         use vortex::VortexSessionDefault;
 
         let writes = if read_replica {
-            crate::catalog::DataWriteGate::closed().with_copy(Some(
-                &crate::metastore::object_native::ReplicatedLocation {
-                    configured_address: Arc::from("s3://shared/copy"),
-                    recorded_address: Arc::from("s3://shared/writer"),
-                },
-            ))
+            crate::catalog::DataWriteGate::closed().with_read_only(true)
         } else {
             crate::catalog::DataWriteGate::open()
         };

@@ -3801,7 +3801,7 @@ impl CayenneAccelerator {
         // metastore (nothing on disk) and no metadata directory. File mode creates
         // the metadata dir and uses the shared on-disk catalog as before.
         let memory_mode = !source.is_file_accelerated();
-        let (catalog, metastore_type, is_copy) = if memory_mode {
+        let (catalog, metastore_type, read_only) = if memory_mode {
             self.ensure_supported_metastore(source).await?;
             (self.get_or_create_memory_catalog().await?, None, false)
         } else {
@@ -3822,14 +3822,14 @@ impl CayenneAccelerator {
             let opened = self
                 .get_or_create_catalog(&metadata_dir, metastore_type, source)
                 .await?;
-            let is_copy = opened
+            let read_only = opened
                 .native()
                 .is_some_and(|native| native.copy_of().is_some());
             let catalog = opened.catalog;
             // A table this metastore does not hold is created empty below; nothing may
             // mark it loaded. A snapshot bootstrap imports the table before this point,
             // so a restored table keeps the state it came with.
-            if !is_copy
+            if !read_only
                 && matches!(
                     catalog.get_table(table_name).await,
                     Err(cayenne::CatalogError::TableNotFound { .. })
@@ -3838,7 +3838,7 @@ impl CayenneAccelerator {
                 self.clear_load_state_of_new_table(source, &metadata_dir, metastore_type)
                     .await?;
             }
-            (catalog, Some(metastore_type), is_copy)
+            (catalog, Some(metastore_type), read_only)
         };
         // The object-native metastore keeps a partitioned table's partitions in the
         // table itself, each data file tagged with the key of the rows it holds. The
@@ -3932,7 +3932,7 @@ impl CayenneAccelerator {
 
         // A copy in the state location records the definition it was built from,
         // and opens only for the same one (see `cayenne::DatasetDefinition`).
-        if !memory_mode && !is_copy && Self::vnext_enabled(source)? {
+        if !memory_mode && !read_only && Self::vnext_enabled(source)? {
             vortex_config.definition =
                 Self::dataset_definition(source, &primary_keys, on_conflict.as_ref())
                     .await?
@@ -4033,7 +4033,7 @@ impl CayenneAccelerator {
         // that requires the source connector to advertise a safe delivery
         // primitive, so marking can never be switched on for a dataset the gate
         // would have rejected.
-        let durable_write_back = !is_copy
+        let durable_write_back = !read_only
             && source
                 .acceleration()
                 .is_some_and(Acceleration::resolves_to_durable_write_back);
@@ -4057,7 +4057,7 @@ impl CayenneAccelerator {
         // The dataset's writer moves a large write buffer into data files before
         // it serves. A `refresh_mode: snapshot` dataset serves state restored
         // from another writer, whose next restore brings the same rows back.
-        if !is_copy
+        if !read_only
             && !source.acceleration().is_some_and(|acceleration| {
                 resolved_refresh_mode(source, acceleration) == RefreshMode::Snapshot
             })
@@ -4242,7 +4242,7 @@ impl CayenneAccelerator {
         // Memory mode never drains to Vortex (no compaction, no mem-tier
         // checkpoint/seal, no cold tier), so skip the background drain tasks
         // entirely; the provider's own guards also no-op them defensively.
-        if !memory_mode && !is_copy {
+        if !memory_mode && !read_only {
             let spawned =
                 provider.spawn_background_compaction(Arc::clone(&self.compaction_semaphore));
             if spawned {
@@ -4271,7 +4271,7 @@ impl CayenneAccelerator {
         Ok(CreatedCayenneTable {
             provider,
             layout,
-            is_copy,
+            read_only,
         })
     }
 }
@@ -6138,7 +6138,7 @@ impl DataAccelerator for CayenneAccelerator {
         let CreatedCayenneTable {
             provider: cayenne_table,
             layout,
-            is_copy,
+            read_only,
         } = self
             .create_cayenne_table_provider(
                 &table_name,
@@ -6167,7 +6167,7 @@ impl DataAccelerator for CayenneAccelerator {
         // served, so no lookup reads them in full. A no-op when the persisted
         // runs loaded and cover every file, which is the normal case: it lists
         // the files and starts no build.
-        if !is_copy {
+        if !read_only {
             cayenne_table.catch_up_lookup_index().await;
         }
 
@@ -7039,7 +7039,7 @@ fn partition_layout(
 struct CreatedCayenneTable {
     provider: Arc<cayenne::CayenneTableProvider>,
     layout: PartitionLayout,
-    is_copy: bool,
+    read_only: bool,
 }
 
 /// The partition key of a dataset whose table tags its files with it: each parsed

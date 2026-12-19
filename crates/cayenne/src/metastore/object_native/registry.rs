@@ -1783,7 +1783,11 @@ impl ObjectNativeCatalog {
         }
         let existing = self.routes.read().datasets.get(name).cloned();
         if let Some(domain) = existing {
-            if domain.copy.as_ref().is_some_and(|copy| copy.ready()) {
+            if domain
+                .late_arrival_follower
+                .as_ref()
+                .is_some_and(|follower| follower.ready())
+            {
                 let tables = domain.tables().await;
                 self.routes.write().refresh(&domain, tables);
             }
@@ -1818,15 +1822,18 @@ impl ObjectNativeCatalog {
 
     pub(crate) fn copy_lag(&self, table_id: &str) -> Option<std::time::Duration> {
         let domain = self.routes.read().by_table.get(table_id).cloned()?;
-        domain.copy.as_ref().map(|copy| copy.lag())
+        domain
+            .late_arrival_follower
+            .as_ref()
+            .map(|follower| follower.lag())
     }
 
     pub(crate) fn copy_publication(&self, table_id: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
         let domain = self.routes.read().by_table.get(table_id).cloned()?;
         domain
-            .copy
+            .late_arrival_follower
             .as_ref()
-            .map(|copy| Arc::clone(&copy.publication))
+            .map(|follower| Arc::clone(&follower.publication))
     }
 
     /// Wait until dataset `name` is registered, following the registry and

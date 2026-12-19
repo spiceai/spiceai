@@ -509,7 +509,7 @@ pub struct DataWriteGate {
     state: std::sync::Arc<GateState>,
     /// The generation a table's gate was bound at; `None` for the log's own.
     bound: Option<u64>,
-    copy_of: Option<std::sync::Arc<crate::metastore::object_native::ReplicatedLocation>>,
+    read_only: bool,
 }
 
 #[derive(Debug)]
@@ -551,7 +551,7 @@ impl DataWriteGate {
                 names: std::sync::OnceLock::new(),
             }),
             bound: None,
-            copy_of: None,
+            read_only: false,
         }
     }
 
@@ -567,16 +567,15 @@ impl DataWriteGate {
         Self::with(false)
     }
 
-    pub(crate) fn with_copy(
-        mut self,
-        location: Option<&crate::metastore::object_native::ReplicatedLocation>,
-    ) -> Self {
-        self.copy_of = location.cloned().map(std::sync::Arc::new);
+    pub(crate) fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
-    pub(crate) fn is_on_copy(&self) -> bool {
-        self.copy_of.is_some()
+    /// This instance never writes the table. A closed gate can open when
+    /// the instance becomes the writer.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// This gate for a table opening now: it allows writes only while the
@@ -590,7 +589,7 @@ impl DataWriteGate {
                     .generation
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
-            copy_of: self.copy_of.clone(),
+            read_only: self.read_only,
         }
     }
 

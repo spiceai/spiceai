@@ -32,7 +32,7 @@ const PRESENCE_BACKOFF_AFTER_MS: u64 = 60_000;
 /// Minimum interval between presence check rounds during a long wait.
 const PRESENCE_RETRY_INTERVAL_MS: u64 = 10_000;
 
-pub(super) struct CopyDomain {
+pub(super) struct LateArrivalFollower {
     location: ReplicatedLocation,
     ready: AtomicBool,
     follower: Mutex<Follower>,
@@ -154,7 +154,7 @@ impl Target {
     }
 }
 
-impl CopyDomain {
+impl LateArrivalFollower {
     pub(super) async fn open(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
@@ -498,7 +498,7 @@ fn warning_message(
 
 impl Domain {
     pub(super) fn start_copy_following(self: &Arc<Self>) {
-        if self.copy.is_none() || self.is_registry() {
+        if self.late_arrival_follower.is_none() || self.is_registry() {
             return;
         }
         let domain = Arc::downgrade(self);
@@ -508,8 +508,8 @@ impl Domain {
                 let Some(domain) = domain.upgrade() else {
                     break;
                 };
-                if let Some(copy) = &domain.copy {
-                    copy.follow_in_background(&domain, clock_ms).await;
+                if let Some(follower) = &domain.late_arrival_follower {
+                    follower.follow_in_background(&domain, clock_ms).await;
                 }
             }
         });
@@ -634,7 +634,7 @@ fn copy_key(
 mod tests {
     use super::{CommitTime, PRESENCE_RETRY_INTERVAL_MS, WAIT_WARNING_MS, warning_message};
 
-    use super::{CopyDomain, Domain, Path, ReplicatedLocation, clock_ms};
+    use super::{Domain, LateArrivalFollower, Path, ReplicatedLocation, clock_ms};
     use crate::metastore::object_native::NativeCatalogConfig;
     use cayenne_metastore_actions::{Action, Kind, Record, proto};
     use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
@@ -703,8 +703,11 @@ mod tests {
         .expect("open copy dataset")
     }
 
-    fn copy(domain: &Domain) -> &CopyDomain {
-        domain.copy.as_deref().expect("copy follower")
+    fn copy(domain: &Domain) -> &LateArrivalFollower {
+        domain
+            .late_arrival_follower
+            .as_deref()
+            .expect("copy follower")
     }
 
     #[tokio::test]

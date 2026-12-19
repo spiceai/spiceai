@@ -52,7 +52,7 @@ pub struct Reader {
     prefix: Path,
     state: HeadState,
     concurrency: usize,
-    copy: bool,
+    allow_late_arrival: bool,
     /// When the head this reader is at was written, as Unix milliseconds on
     /// the store's clock (its `LastModified`).
     published_ms: u64,
@@ -92,7 +92,7 @@ impl Reader {
         store: Arc<dyn ObjectStore>,
         prefix: Path,
         concurrency: usize,
-        copy: bool,
+        allow_late_arrival: bool,
     ) -> Result<(Self, Opened)> {
         if concurrency == 0 {
             return invalid("read concurrency must be at least 1");
@@ -108,7 +108,7 @@ impl Reader {
                             prefix,
                             state,
                             concurrency,
-                            copy,
+                            allow_late_arrival,
                             published_ms,
                         },
                         opened,
@@ -116,7 +116,7 @@ impl Reader {
                 }
                 Err(Error::Storage {
                     source: source @ object_store::Error::NotFound { .. },
-                }) if copy => {
+                }) if allow_late_arrival => {
                     return Err(Error::NotArrived { source });
                 }
                 // An object the head lists is gone. If the floor has moved
@@ -221,7 +221,7 @@ impl Reader {
             return Ok(Poll::Unchanged);
         };
         if state.head.commit < self.state.head.commit || state.head.floor < self.state.head.floor {
-            return if self.copy {
+            return if self.allow_late_arrival {
                 Ok(Poll::Unchanged)
             } else {
                 invalid("reader observed a replaced or regressing log")
@@ -232,7 +232,9 @@ impl Reader {
         }
         let result = self.load_records(&state.head).await;
         let records = match result {
-            Err(error) if self.copy && is_not_found(&error) => return Ok(Poll::NotArrived),
+            Err(error) if self.allow_late_arrival && is_not_found(&error) => {
+                return Ok(Poll::NotArrived);
+            }
             result => result?,
         };
         self.state = state;

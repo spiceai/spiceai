@@ -59,7 +59,7 @@ pub struct IndexRunFile<'a> {
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
-    copy: Option<Box<copy::CopyDomain>>,
+    late_arrival_follower: Option<Box<copy::LateArrivalFollower>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -101,7 +101,7 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
-    /// The copy follower owns the reader and publishes its completed versions.
+    /// The late-arrival follower owns the reader and publishes its completed versions.
     Copy,
     /// It writes the log, and its head writer is lent to the commit in flight
     /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
