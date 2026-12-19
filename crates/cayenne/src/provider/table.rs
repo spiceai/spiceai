@@ -18959,10 +18959,6 @@ impl CayenneTableProvider {
             observers.push(Arc::clone(index) as Arc<dyn VortexWriteObserver>);
         }
         observers.extend(write_observer);
-        // Conjuncts queries repeat are evaluated on the rows as they are
-        // written, so a new or compacted file is answered from the predicate
-        // cache on its first scan.
-        observers.extend(self.context.predicate_cache().write_observer());
         // A local data file's digest is taken as it is written, so the commit
         // that records it reads nothing back. An object-store table that
         // records digests reads its uploads back instead.
@@ -60503,9 +60499,9 @@ impl CayenneTableProvider {
         self.context.predicate_cache().counters()
     }
 
-    /// This table's predicate cache entries as `(file path, file size,
-    /// conjunct, positions)`, sorted. Exposed so tests can compare positions a
-    /// write recorded with those a scan computes for the same files.
+    /// This table's predicate cache entries as `(file name, file size,
+    /// conjunct, matching positions)`, sorted. Includes partial answers
+    /// so tests can check which rows a selective scan remembered.
     #[doc(hidden)]
     #[must_use]
     pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
