@@ -630,6 +630,7 @@ async fn run_lane(
         tokio::pin!(changed);
         changed.as_mut().enable();
         let room = state.has_room();
+        let mut late_at = None;
         if room {
             // Only a lane with batches unanswered needs it: one with none
             // takes whatever waits.
@@ -642,12 +643,8 @@ async fn run_lane(
                 state.start_staging(exports, turn);
                 continue;
             }
+            late_at = state.late_wake(carried);
         }
-        let late_at = if room {
-            late_wake(&state.stager, state.index)
-        } else {
-            None
-        };
         tokio::select! {
             biased;
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
@@ -839,6 +836,24 @@ impl Lane {
             &mut self.waiting,
             |rows, bytes| starts_batch(unanswered, rows, bytes, carried),
         )
+    }
+
+    /// When the lane, with room for a batch it did not take, looks again
+    /// without a change announced ([`late_wake`]). Never while it would not
+    /// start the batch that waits ([`starts_batch`]): the exports growing late
+    /// does not change that, so the lane would look again at once, without
+    /// end. The answer to one of its batches wakes it then.
+    fn late_wake(&self, carried: Option<StagedRowsBound>) -> Option<tokio::time::Instant> {
+        let starts = {
+            let waiting = self.stager.waiting.lock();
+            let (count, rows, bytes) = batch_of(self.waiting.iter().chain(waiting.exports.iter()));
+            count > 0 && starts_batch(self.in_flight.len(), rows, bytes, carried)
+        };
+        if starts {
+            late_wake(&self.stager, self.index)
+        } else {
+            None
+        }
     }
 
     fn slice(&self) -> String {
@@ -1546,6 +1561,34 @@ mod tests {
         assert_eq!(late_wake(&stager, 1), None, "every turn held");
         drop(held);
         assert_eq!(late_wake(&stager, 1), Some(late));
+    }
+
+    /// A lane that would not start the batch waiting for it (one that carries
+    /// its rows, behind a batch of the lane not yet answered) does not wake
+    /// for late exports, which it would do again at once and without end. It
+    /// wakes for them when it would start the batch: one written as data
+    /// files, or any once its batches are answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_that_would_not_start_its_batch_does_not_wake_for_late_exports() {
+        let stager = empty_stager();
+        stager.staged_in(Duration::from_millis(10));
+        let mut lane = idle_lane(&stager).await;
+        lane.index = 1;
+        unanswered(&mut lane, &stager);
+        stager.queue(export(&stager, 10));
+        let late = tokio::time::Instant::now() + Duration::from_millis(20);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            lane.take_batch(Some(CARRIED))
+                .map(|(exports, _turn)| taken(&exports)),
+            None,
+            "premise: the late batch waits for the lane's batch to be answered"
+        );
+        assert_eq!(late_wake(&stager, 1), Some(late), "premise: already late");
+        assert_eq!(lane.late_wake(Some(CARRIED)), None);
+        assert_eq!(lane.late_wake(None), Some(late), "a batch of data files");
+        lane.in_flight.clear();
+        assert_eq!(lane.late_wake(Some(CARRIED)), Some(late));
     }
 
     /// Recording a staging time wakes the lanes waiting, so one sleeping on a
