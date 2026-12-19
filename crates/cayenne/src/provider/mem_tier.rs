@@ -842,10 +842,10 @@ impl SegmentTombstones {
     }
 
     /// Whether `other` is this same set of tombstones: a clone of it, sharing its
-    /// key sets, at the same delete sequence. Two equal non-empty sets built
-    /// separately are not the same; every empty set is one shared allocation, so
-    /// two sets with no keys at the same sequence are, and they hide the same
-    /// (no) rows.
+    /// key sets, at the same delete sequence. Two equal sets built separately are
+    /// not the same, except the default empty key sets, which are one shared
+    /// allocation: two defaults at the same sequence are the same, and they hide
+    /// the same (no) rows.
     fn is_same(&self, other: &Self) -> bool {
         self.delete_sequence == other.delete_sequence
             && Arc::ptr_eq(&self.int64_pk, &other.int64_pk)
