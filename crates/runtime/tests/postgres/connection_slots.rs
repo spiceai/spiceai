@@ -261,7 +261,7 @@ async fn queries_on_two_datasets_wait_while_their_postgres_has_no_connection_slo
                     match outcome.and_then(|batches| single_count(&batches)) {
                         Ok(3) => {}
                         Ok(n) => {
-                            failures.push(format!("a query of {role} counted {n} rows, not 3"))
+                            failures.push(format!("a query of {role} counted {n} rows, not 3"));
                         }
                         Err(e) => failures.push(format!("a query of {role} failed: {e}")),
                     }

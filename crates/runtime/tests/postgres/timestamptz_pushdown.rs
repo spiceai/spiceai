@@ -633,18 +633,18 @@ async fn a_timestamp_is_read_exactly_or_refused() -> Result<(), anyhow::Error> {
                     &[],
                 )
                 .await?;
-            let expected_ts: Vec<i64> = expected
+            let expected_zoned: Vec<i64> = expected
                 .iter()
                 .map(|row| row.get::<_, i64>(0) * 1_000)
                 .collect();
-            let expected_nts: Vec<i64> = expected
+            let expected_local: Vec<i64> = expected
                 .iter()
                 .map(|row| row.get::<_, i64>(1) * 1_000)
                 .collect();
             anyhow::ensure!(
-                expected_ts.first() == Some(&-9_223_372_036_854_775_000)
-                    && expected_ts.get(1) == Some(&9_223_372_036_854_775_000),
-                "the first two rows must be the two ends of the range: {expected_ts:?}"
+                expected_zoned.first() == Some(&-9_223_372_036_854_775_000)
+                    && expected_zoned.get(1) == Some(&9_223_372_036_854_775_000),
+                "the first two rows must be the two ends of the range: {expected_zoned:?}"
             );
 
             let read = run_query(
@@ -652,8 +652,8 @@ async fn a_timestamp_is_read_exactly_or_refused() -> Result<(), anyhow::Error> {
                 "SELECT ts, nts FROM instants WHERE id < 10 ORDER BY id",
             )
             .await?;
-            assert_eq!(nanoseconds(&read, 0)?, expected_ts, "ts");
-            assert_eq!(nanoseconds(&read, 1)?, expected_nts, "nts");
+            assert_eq!(nanoseconds(&read, 0)?, expected_zoned, "ts");
+            assert_eq!(nanoseconds(&read, 1)?, expected_local, "nts");
 
             let mut failures = Vec::new();
             for (id, value) in OUT_OF_RANGE {
