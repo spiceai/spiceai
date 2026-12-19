@@ -713,7 +713,7 @@ mod tests {
             data_type_to_timestamp_format(data_type, unix_scale).expect("format should resolve");
         let converter = TimestampFilterConvert::new("timestamp".to_string(), format, None, None);
         let expr = converter.convert(timestamp, Operator::Gt);
-        assert_eq!(expr.to_string(), expected);
+        assert_eq!(without_iso8601_rewrite(&expr.to_string()), expected);
     }
 
     #[test]
@@ -914,7 +914,18 @@ mod tests {
         let format = data_type_to_timestamp_format(data_type, None).expect("format resolves");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None)
             .with_day_granular_columns(is_day_granular(data_type), false);
-        converter.convert_high_water_mark(TS_NANOS).to_string()
+        without_iso8601_rewrite(&converter.convert_high_water_mark(TS_NANOS).to_string())
+    }
+
+    /// The rendered `expr` with the ISO 8601 basic-to-extended rewrite removed, so
+    /// the expectations read as the comparison itself.
+    fn without_iso8601_rewrite(expr: &str) -> String {
+        let mut out = expr.to_string();
+        for column in ["timestamp", "ts"] {
+            let rewritten = iso8601_extended_spelling(ident(column)).to_string();
+            out = out.replace(&rewritten, column);
+        }
+        out
     }
 
     #[test]
@@ -1379,5 +1390,84 @@ mod tests {
         let iso = nanos_to_iso8601_string(original);
         let parsed = parse_iso8601_to_nanos(&iso).expect("roundtrip should succeed");
         assert_eq!(original, parsed);
+    }
+
+    /// Basic (compact) ISO 8601 spellings name the same instant as their extended
+    /// spelling, and the filters select them by that instant.
+    #[test]
+    fn basic_iso8601_spellings_parse_to_the_same_instant_as_extended() {
+        for (basic, extended) in [
+            ("20210503", "2021-05-03"),
+            ("20210503T060000", "2021-05-03T06:00:00"),
+            ("20210503T0600", "2021-05-03T06:00:00"),
+            ("20210503T06", "2021-05-03T06:00:00"),
+            ("20210503T060000.5", "2021-05-03T06:00:00.5"),
+            ("20210503T010000-0500", "2021-05-03T01:00:00-05:00"),
+            ("20210503T060000Z", "2021-05-03T06:00:00Z"),
+            ("2021-05-03", "2021-05-03"),
+            ("2021-05-03T06:00:00+00:00", "2021-05-03T06:00:00+00:00"),
+        ] {
+            assert_eq!(
+                parse_iso8601_to_nanos(basic),
+                parse_iso8601_to_nanos(extended),
+                "{basic} should parse as {extended}"
+            );
+            assert!(parse_iso8601_to_nanos(basic).is_some(), "{basic} parses");
+        }
+        assert_eq!(parse_iso8601_to_nanos("not-a-date"), None);
+        assert_eq!(parse_iso8601_to_nanos("2021W18"), None);
+    }
+
+    #[test]
+    fn basic_iso8601_dates_compare_as_instants_in_retention_filters() {
+        // Cutoff 2021-05-03T00:00:00Z. Compact dates around it, including the
+        // cutoff's own year, where text order puts `YYYYMMDD` after `YYYY-MM-DD`.
+        let values = [
+            Some("20201231"),
+            Some("20210501"),
+            Some("20210502"),
+            Some("20210503"),
+            Some("20210504"),
+            Some("20211231"),
+            Some("20210502T230000-0500"),
+            Some("2021-05-02"),
+            Some("2021-05-03"),
+            None,
+        ];
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            for op in [Operator::Gt, Operator::GtEq, Operator::Lt, Operator::LtEq] {
+                let filter = iso_converter(&data_type).convert(TS_NANOS, op);
+                let exact = iso8601_instant_comparison_reference(&values, op);
+                assert_eq!(
+                    surviving_iso_rows(&data_type, &values, &filter),
+                    exact,
+                    "{op} on {data_type} should select by instant"
+                );
+            }
+        }
+    }
+
+    /// Rows of `values` whose instant satisfies `op` against the cutoff, computed
+    /// from the parsed instants rather than from the filter under test.
+    fn iso8601_instant_comparison_reference(
+        values: &[Option<&str>],
+        op: Operator,
+    ) -> Vec<Option<String>> {
+        values
+            .iter()
+            .filter(|value| {
+                value.is_some_and(|v| {
+                    let nanos = parse_iso8601_to_nanos(v).expect("test value parses");
+                    match op {
+                        Operator::Gt => nanos > TS_NANOS,
+                        Operator::GtEq => nanos >= TS_NANOS,
+                        Operator::Lt => nanos < TS_NANOS,
+                        Operator::LtEq => nanos <= TS_NANOS,
+                        _ => unreachable!(),
+                    }
+                })
+            })
+            .map(|value| value.map(str::to_string))
+            .collect()
     }
 }
