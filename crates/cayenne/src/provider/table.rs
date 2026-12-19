@@ -10638,7 +10638,7 @@ impl CayenneTableProvider {
     /// waits while this instance's writes are suspended for a late lease
     /// renewal, so the reopened table can write once it opens rather than be
     /// refused again; it ends without asking once the table's writes end
-    /// ([`crate::catalog::DataWriteGate::writes_ended`]), and, like every
+    /// ([`crate::catalog::DataWriteGate::after_suspension`]), and, like every
     /// request, once the table closes (replaced, removed, or at shutdown).
     fn request_reopen(&self, wait_while_suspended: bool) {
         if !self.data_in_object_native_location() {
@@ -10661,15 +10661,16 @@ impl CayenneTableProvider {
             // its need: a reopened table is a new one.
             while !table.is_maintenance_closed() {
                 if wait_while_suspended {
-                    // Another instance took the dataset over, or this one
-                    // lost its lease: the change of writer reloads the
-                    // dataset, so this table asks for nothing.
-                    if table.table_writes.writes_ended() {
-                        return;
-                    }
-                    if table.table_writes.is_suspended() {
-                        tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
-                        continue;
+                    match table.table_writes.after_suspension() {
+                        crate::catalog::AfterSuspension::Suspended => {
+                            tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
+                            continue;
+                        }
+                        // Another instance took the dataset over, or this one
+                        // lost its lease: the change of writer reloads the
+                        // dataset, so this table asks for nothing.
+                        crate::catalog::AfterSuspension::Ended => return,
+                        crate::catalog::AfterSuspension::Resumed => {}
                     }
                 }
                 let Some(native) = catalog

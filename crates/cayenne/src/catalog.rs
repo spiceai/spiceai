@@ -472,6 +472,18 @@ pub struct SnapshotSequenceCommit {
     pub sequence_number: i64,
 }
 
+/// Where a table's [`DataWriteGate`] stands after a suspension
+/// ([`DataWriteGate::after_suspension`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSuspension {
+    /// Writes are still suspended for a late lease renewal.
+    Suspended,
+    /// The renewal landed: the table writes again.
+    Resumed,
+    /// The table never writes again.
+    Ended,
+}
+
 /// Whether an instance may write a table's data files; shared by the table and
 /// the metastore log that decides it, so the table sees a change of writer at
 /// once. See [`MetadataCatalog::data_write_gate`].
@@ -711,15 +723,23 @@ impl DataWriteGate {
         // Every transition runs under the watch's lock, so a suspension that
         // read the gate open cannot land after a close and turn it resumable.
         self.state.changes.send_if_modified(|published| {
+            // `allowed` is stored before `suspended` is cleared, so a reader
+            // that sees the suspension cleared also sees how it ended
+            // ([`Self::after_suspension`]).
             if allows {
-                let suspended = self.state.suspended.swap(false, Ordering::AcqRel);
+                let suspended = self.state.suspended.load(Ordering::Acquire);
                 if !self.state.allowed.load(Ordering::Acquire) && !suspended {
                     self.state.generation.fetch_add(1, Ordering::AcqRel);
                 }
                 self.state.allowed.store(true, Ordering::Release);
-            } else {
+                #[cfg(test)]
+                gate_tests::run_set_hook();
                 self.state.suspended.store(false, Ordering::Release);
+            } else {
                 self.state.allowed.store(false, Ordering::Release);
+                #[cfg(test)]
+                gate_tests::run_set_hook();
+                self.state.suspended.store(false, Ordering::Release);
             }
             std::mem::replace(published, allows) != allows
         });
@@ -766,18 +786,28 @@ impl DataWriteGate {
         });
     }
 
-    /// Whether this table gate never allows a write again: the instance
-    /// stopped writing after the table opened (another instance took the
-    /// dataset over, or this one lost its lease), whether or not it writes
-    /// again since, at a new generation. A suspension ([`Self::suspend`]) does
-    /// not end writes. For the log's own gate, whether it refuses writes.
+    /// Where this table gate stands after a [`Self::suspend`], read as one
+    /// state: still suspended, resumed by a renewal, or ended because the
+    /// instance stopped writing after the table opened (another instance took
+    /// the dataset over, or this one lost its lease), whether or not it writes
+    /// again since, at a new generation.
     #[must_use]
-    pub fn writes_ended(&self) -> bool {
+    pub fn after_suspension(&self) -> AfterSuspension {
         use std::sync::atomic::Ordering;
-        self.bound
-            .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire))
-            || (!self.state.suspended.load(Ordering::Acquire)
-                && !self.state.allowed.load(Ordering::Acquire))
+        // Read `suspended` first: every transition out of a suspension stores
+        // `allowed` before it clears `suspended` ([`Self::set`]), so a reader
+        // that sees the suspension cleared also sees where it ended.
+        if self.state.suspended.load(Ordering::Acquire) {
+            return AfterSuspension::Suspended;
+        }
+        let superseded = self
+            .bound
+            .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire));
+        if superseded || !self.state.allowed.load(Ordering::Acquire) {
+            AfterSuspension::Ended
+        } else {
+            AfterSuspension::Resumed
+        }
     }
 
     /// Whether writes are suspended ([`Self::suspend`]) and not resumed or closed since.
@@ -3053,6 +3083,54 @@ mod gate_tests {
         /// Runs once inside [`DataWriteGate::suspend`], after it has seen the
         /// gate allow writes, to force an interleaving with another transition.
         static SUSPEND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    thread_local! {
+        /// Runs once inside [`DataWriteGate::set`], between its first and
+        /// second store, so a reader sees the gate mid-transition.
+        static SET_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn run_set_hook() {
+        if let Some(hook) = SET_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// A reader of a suspended gate never sees a renewal as the end of the
+    /// table's writes, nor a takeover as a renewal, at any point between the
+    /// stores of the transition.
+    #[test]
+    fn a_suspension_never_reads_as_another_end_mid_transition() {
+        use super::AfterSuspension;
+        for (allows, expected) in [
+            (true, AfterSuspension::Resumed),
+            (false, AfterSuspension::Ended),
+        ] {
+            let gate = DataWriteGate::open();
+            let table = gate.for_table();
+            assert!(gate.suspend(), "an open gate is suspended");
+            assert_eq!(table.after_suspension(), AfterSuspension::Suspended);
+            let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+            let reader = table.clone();
+            let record = std::rc::Rc::clone(&seen);
+            SET_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    record.set(Some(reader.after_suspension()));
+                }));
+            });
+            gate.set(allows);
+            let mid = seen.get().expect("the hook ran between the stores");
+            assert!(
+                mid == AfterSuspension::Suspended || mid == expected,
+                "set({allows}) read mid-transition as {mid:?}, expected Suspended or {expected:?}"
+            );
+            assert_eq!(
+                table.after_suspension(),
+                expected,
+                "set({allows}) once done"
+            );
+        }
     }
 
     pub(super) fn run_suspend_hook() {

@@ -233,8 +233,9 @@ async fn a_failed_change_asks_for_no_reopen_once_another_instance_writes() {
 
     // What the lease does when it learns another instance holds it.
     provider.table_writes.set(false);
-    assert!(
-        provider.table_writes.writes_ended(),
+    assert_eq!(
+        provider.table_writes.after_suspension(),
+        crate::catalog::AfterSuspension::Ended,
         "the table's writes ended"
     );
     tokio::time::timeout(
