@@ -768,11 +768,18 @@ pub(crate) struct SegmentTombstones {
     delete_sequence: i64,
 }
 
+/// The empty key set of each strategy, shared so a segment carrying only the
+/// other strategy's keys allocates nothing for this one.
+static EMPTY_INT64_SEGMENT_KEYS: std::sync::LazyLock<Arc<SegmentKeys<i64>>> =
+    std::sync::LazyLock::new(|| Arc::new(SegmentKeys::build(std::iter::empty())));
+static EMPTY_ROW_SEGMENT_KEYS: std::sync::LazyLock<Arc<SegmentKeys<Box<[u8]>>>> =
+    std::sync::LazyLock::new(|| Arc::new(SegmentKeys::build(std::iter::empty())));
+
 impl Default for SegmentTombstones {
     fn default() -> Self {
         Self {
-            int64_pk: Arc::new(SegmentKeys::build(std::iter::empty())),
-            row_keys: Arc::new(SegmentKeys::build(std::iter::empty())),
+            int64_pk: Arc::clone(&EMPTY_INT64_SEGMENT_KEYS),
+            row_keys: Arc::clone(&EMPTY_ROW_SEGMENT_KEYS),
             // No keys yet, so the sequence is irrelevant until `stamp`.
             delete_sequence: 0,
         }
@@ -835,8 +842,10 @@ impl SegmentTombstones {
     }
 
     /// Whether `other` is this same set of tombstones: a clone of it, sharing its
-    /// key sets, at the same delete sequence. Two equal sets built separately are
-    /// not the same.
+    /// key sets, at the same delete sequence. Two equal non-empty sets built
+    /// separately are not the same; every empty set is one shared allocation, so
+    /// two sets with no keys at the same sequence are, and they hide the same
+    /// (no) rows.
     fn is_same(&self, other: &Self) -> bool {
         self.delete_sequence == other.delete_sequence
             && Arc::ptr_eq(&self.int64_pk, &other.int64_pk)

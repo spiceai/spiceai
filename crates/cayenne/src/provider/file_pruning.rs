@@ -736,7 +736,11 @@ mod tests {
             let mut seq = 1_i64;
             for step in 0..40 {
                 let count = 20 + (next(&mut state) % 60) as usize;
-                let keys: Vec<i64> = (0..count).map(|_| (next(&mut state) % 500) as i64).collect();
+                let keys: Vec<i64> = (0..count)
+                    .map(|_| {
+                        i64::try_from(next(&mut state) % 500).expect("a key below 500 fits in i64")
+                    })
+                    .collect();
                 let mut pure = Vec::new();
                 let mut conflicts = Vec::new();
                 for &pk in &keys {
@@ -791,8 +795,14 @@ mod tests {
             }
         }
         let built = crate::provider::deletion_index::runs_built();
-        assert!(built[0] + built[1] > runs_before[0] + runs_before[1] + 20, "multi-run indexes exercised");
-        assert!(compared > 1000 && nonempty > 500, "compared={compared} nonempty={nonempty}");
+        assert!(
+            built[0] + built[1] > runs_before[0] + runs_before[1] + 20,
+            "multi-run indexes exercised"
+        );
+        assert!(
+            compared > 1000 && nonempty > 500,
+            "compared={compared} nonempty={nonempty}"
+        );
     }
 
     #[test]

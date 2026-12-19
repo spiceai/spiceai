@@ -199,8 +199,11 @@ pub(crate) fn is_pk_visible_i64(
     }
 }
 
-/// Calls `on_hidden(i)`, in ascending `i`, for every `pks[i]` that
-/// [`is_pk_visible_i64`] reports hidden.
+/// Calls `on_hidden(i)`, in ascending `i`, for every `pks[i]` hidden under
+/// `insert_record_handling` and the protected-snapshot cutoff
+/// `min_delete_seq_to_apply`: only deletions with `delete_seq > min` apply, so
+/// protected snapshots share the full deletion index instead of each
+/// rebuilding a filtered copy. `None` applies every deletion (main scan).
 ///
 /// Probes through [`DeletionIndex::get_batch_with_min_seq`], which reports
 /// exactly the tombstones `get_with_min_seq` finds under the same cutoff but
@@ -222,7 +225,7 @@ pub(crate) fn for_each_hidden_i64(
 /// Check if a row with the given byte key is visible (not deleted, or re-inserted after deletion).
 ///
 /// `min_delete_seq_to_apply` is the protected-snapshot cutoff. See
-/// [`is_pk_visible_i64`] for the rationale.
+/// [`for_each_hidden_i64`] for the rationale.
 ///
 /// The composite hot path probes via [`KeyDeletionIndex::get_batch`] (one hash per
 /// row), so this per-row helper serves the `get_batch` equivalence tests and the
@@ -2117,7 +2120,9 @@ mod tests {
             for _ in 0..40 {
                 let count = 20 + (next(&mut state) % 60) as usize;
                 let keys: Vec<i64> = (0..count)
-                    .map(|_| (next(&mut state) % 400) as i64)
+                    .map(|_| {
+                        i64::try_from(next(&mut state) % 400).expect("a key below 400 fits in i64")
+                    })
                     .collect();
                 let pure: Vec<(i64, i64)> = keys
                     .iter()
