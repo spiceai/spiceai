@@ -150,7 +150,7 @@ pub struct ObjectNativeCatalog {
     /// Serializes discovering and opening new logs at the writer's location.
     opening_logs: tokio::sync::Mutex<()>,
     /// On a copy, only lookups of the same registered dataset share an open lock.
-    opening_copy_logs: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    opening_dataset_logs: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Folders of datasets dropped in this process whose deletion is pending.
     pub(super) dropping: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// Restore-point and export holds on each table's deletions, by table id.
@@ -280,9 +280,9 @@ async fn open_registered_domain(
     copy: Option<super::ReplicatedLocation>,
 ) -> CatalogResult<Option<Domain>> {
     if let Some(copy) = copy {
-        return match Domain::open_copy(store, prefix, config, anchor, name, copy).await {
+        return match Domain::open_read_replica(store, prefix, config, anchor, name, copy).await {
             Ok(domain) => Ok(Some(domain)),
-            Err(CatalogError::CopyDatasetNotArrived { .. }) => Ok(None),
+            Err(CatalogError::DatasetNotArrived { .. }) => Ok(None),
             Err(error) => Err(error),
         };
     }
@@ -530,7 +530,7 @@ impl ObjectNativeCatalog {
             units,
             ddl: Arc::new(tokio::sync::Mutex::new(())),
             opening_logs: tokio::sync::Mutex::new(()),
-            opening_copy_logs: parking_lot::Mutex::default(),
+            opening_dataset_logs: parking_lot::Mutex::default(),
             dropping: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
             anchor,
@@ -1455,7 +1455,7 @@ impl ObjectNativeCatalog {
     /// # Errors
     /// Returns an error when the catalog's log head has not arrived, the store
     /// cannot be read, or the catalog's history is invalid.
-    pub async fn open_copy_at(
+    pub async fn open_read_replica_at(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
         copy_of: super::ReplicatedLocation,
@@ -1464,7 +1464,7 @@ impl ObjectNativeCatalog {
         match store.head(&prefix.clone().join("head")).await {
             Ok(_) => {}
             Err(object_store::Error::NotFound { .. }) => {
-                return Err(CatalogError::CopyCatalogNotArrived {
+                return Err(CatalogError::CatalogNotArrived {
                     location: copy_of.configured_address,
                 });
             }
@@ -1507,7 +1507,7 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<Self> {
         let units = units_for(&store, &prefix, config, groups, shown.as_ref());
         let registry = if let Some(copy) = copy_of.clone() {
-            Domain::open_copy(
+            Domain::open_read_replica(
                 Arc::clone(&store),
                 prefix.clone(),
                 config,
@@ -1685,17 +1685,17 @@ impl ObjectNativeCatalog {
     /// Open registered logs this catalog has yet to open. A copy opens only
     /// the dataset whose lookup prompted discovery.
     async fn open_new_dataset_logs(&self, only: Option<&str>) -> CatalogResult<()> {
-        let copy_opening;
+        let dataset_opening;
         let _opening;
         let entries = if let Some(name) = only {
             if self.dataset_registration(name).await.is_none() {
                 return Ok(());
             }
-            copy_opening = {
-                let mut opening = self.opening_copy_logs.lock();
+            dataset_opening = {
+                let mut opening = self.opening_dataset_logs.lock();
                 Arc::clone(opening.entry(name.to_string()).or_default())
             };
-            _opening = copy_opening.lock().await;
+            _opening = dataset_opening.lock().await;
             self.dataset_registration(name)
                 .await
                 .map(|folder| (name.to_string(), folder))
@@ -1745,7 +1745,7 @@ impl ObjectNativeCatalog {
             let domain = Arc::new(domain);
             domain.join_unit().await;
             let tables = domain.tables().await;
-            domain.start_copy_following();
+            domain.start_late_arrival_following();
             let mut routes = self.routes.write();
             routes.refresh(&domain, tables);
             routes.datasets.insert(name, domain);
@@ -1755,7 +1755,7 @@ impl ObjectNativeCatalog {
 
     pub(super) async fn dataset_for_read(&self, name: &str) -> CatalogResult<Arc<Domain>> {
         if let Some(copy) = &self.copy_of {
-            self.discover_copy_dataset(name).await?;
+            self.discover_dataset_on_lookup(name).await?;
             let opened = {
                 let routes = self.routes.read();
                 routes
@@ -1768,7 +1768,7 @@ impl ObjectNativeCatalog {
                 return Ok(domain);
             }
             if self.dataset_registration(name).await.is_some() {
-                return Err(CatalogError::CopyDatasetNotArrived {
+                return Err(CatalogError::DatasetNotArrived {
                     dataset: name.to_string(),
                     location: Arc::clone(&copy.configured_address),
                 });
@@ -1777,7 +1777,7 @@ impl ObjectNativeCatalog {
         Ok(self.for_name(name))
     }
 
-    pub(super) async fn discover_copy_dataset(&self, name: &str) -> CatalogResult<()> {
+    pub(super) async fn discover_dataset_on_lookup(&self, name: &str) -> CatalogResult<()> {
         if self.routes.read().by_name.contains_key(name) {
             return Ok(());
         }
@@ -1808,7 +1808,7 @@ impl ObjectNativeCatalog {
 
     /// Status of the copy's served state. The caller holds the publication
     /// read lock through the provider reload so it uses this same revision.
-    pub(crate) async fn published_copy_commits(
+    pub(crate) async fn published_late_arrival_commits(
         &self,
         table_id: &str,
         served_revision: u64,
@@ -1820,7 +1820,7 @@ impl ObjectNativeCatalog {
             .followed(served_revision)
     }
 
-    pub(crate) fn copy_lag(&self, table_id: &str) -> Option<std::time::Duration> {
+    pub(crate) fn late_arrival_lag(&self, table_id: &str) -> Option<std::time::Duration> {
         let domain = self.routes.read().by_table.get(table_id).cloned()?;
         domain
             .late_arrival_follower
@@ -1828,7 +1828,10 @@ impl ObjectNativeCatalog {
             .map(|follower| follower.lag())
     }
 
-    pub(crate) fn copy_publication(&self, table_id: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
+    pub(crate) fn late_arrival_publication(
+        &self,
+        table_id: &str,
+    ) -> Option<Arc<tokio::sync::RwLock<()>>> {
         let domain = self.routes.read().by_table.get(table_id).cloned()?;
         domain
             .late_arrival_follower
@@ -1880,7 +1883,7 @@ impl ObjectNativeCatalog {
                 return self.open_new_dataset_logs(None).await;
             }
             if self.copy_of.is_some() {
-                self.discover_copy_dataset(name).await?;
+                self.discover_dataset_on_lookup(name).await?;
             } else {
                 self.registry.follow_commits("", 0).await?;
                 self.open_new_dataset_logs(None).await?;
@@ -1978,7 +1981,7 @@ impl ObjectNativeCatalog {
     #[doc(hidden)]
     pub async fn contains_table_for_initialization(&self, name: &str) -> CatalogResult<bool> {
         if self.copy_of.is_some() {
-            self.discover_copy_dataset(name).await?;
+            self.discover_dataset_on_lookup(name).await?;
         }
         Ok(self
             .for_name(name)

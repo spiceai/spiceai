@@ -734,7 +734,10 @@ impl CayenneAccelerator {
                     let log_store = check.guard(StateFeature::CayenneMetastore, log_store);
                     let data_store = check.guard(StateFeature::CayenneData, data_store);
                     (
-                        ObjectNativeCatalog::open_copy_at(log_store, prefix, copy_of, config).await,
+                        ObjectNativeCatalog::open_read_replica_at(
+                            log_store, prefix, copy_of, config,
+                        )
+                        .await,
                         data_store,
                     )
                 } else {
@@ -1366,8 +1369,8 @@ fn open_failure(
     if matches!(
         source.downcast_ref::<cayenne::CatalogError>(),
         Some(
-            cayenne::CatalogError::CopyCatalogNotArrived { .. }
-                | cayenne::CatalogError::CopyDatasetNotArrived { .. }
+            cayenne::CatalogError::CatalogNotArrived { .. }
+                | cayenne::CatalogError::DatasetNotArrived { .. }
         )
     ) {
         return Error::AccelerationInitializationFailed {
@@ -2202,10 +2205,10 @@ mod replica_open_tests {
 
         let location = Arc::from("s3://copy/state");
         for missing in [
-            CatalogError::CopyCatalogNotArrived {
+            CatalogError::CatalogNotArrived {
                 location: Arc::clone(&location),
             },
-            CatalogError::CopyDatasetNotArrived {
+            CatalogError::DatasetNotArrived {
                 location: Arc::clone(&location),
                 dataset: "orders".to_string(),
             },

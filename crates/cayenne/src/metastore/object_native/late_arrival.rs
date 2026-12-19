@@ -39,11 +39,11 @@ pub(super) struct LateArrivalFollower {
     // Serializes publication with a provider's reload and scan capture.
     // The follower takes this only after all presence checks have returned.
     pub(super) publication: Arc<RwLock<()>>,
-    lag: parking_lot::Mutex<CopyLag>,
+    lag: parking_lot::Mutex<LateArrivalLag>,
     warned_on_follow_failure: AtomicBool,
 }
 
-struct CopyLag {
+struct LateArrivalLag {
     settled_ms: u64,
     waiting_ms: Option<u64>,
 }
@@ -162,7 +162,7 @@ impl LateArrivalFollower {
         dataset: &str,
         location: ReplicatedLocation,
     ) -> CatalogResult<(Self, DatasetState, OpenSummary)> {
-        let (reader, opened) = Reader::open_copy(Arc::clone(&store), prefix.clone())
+        let (reader, opened) = Reader::open_with_late_arrival(Arc::clone(&store), prefix.clone())
             .await
             .map_err(|error| match error {
                 object_store_occ::headlog::Error::NotArrived { .. }
@@ -211,7 +211,7 @@ impl LateArrivalFollower {
                 location,
                 ready: AtomicBool::new(ready),
                 publication: Arc::new(RwLock::new(())),
-                lag: parking_lot::Mutex::new(CopyLag {
+                lag: parking_lot::Mutex::new(LateArrivalLag {
                     settled_ms: 0,
                     waiting_ms: oldest_unserved.map(|time| time.waiting_since_ms),
                 }),
@@ -297,7 +297,12 @@ impl LateArrivalFollower {
                 follower.reader = reader;
             }
             Ok(Poll::Reopen) => {
-                match Reader::open_copy(Arc::clone(&context.store), context.prefix.clone()).await {
+                match Reader::open_with_late_arrival(
+                    Arc::clone(&context.store),
+                    context.prefix.clone(),
+                )
+                .await
+                {
                     Ok((reader, opened)) => {
                         let old = &follower.reader.state().head;
                         let new = &reader.state().head;
@@ -382,7 +387,7 @@ impl LateArrivalFollower {
 
     async fn follow_in_background(&self, domain: &Domain, now: impl Fn() -> u64) {
         match self.advance(domain, 0, &now).await {
-            Ok(_) | Err(CatalogError::CopyDatasetNotArrived { .. }) => {
+            Ok(_) | Err(CatalogError::DatasetNotArrived { .. }) => {
                 self.warned_on_follow_failure
                     .store(false, Ordering::Relaxed);
             }
@@ -431,7 +436,7 @@ impl LateArrivalFollower {
         let _publish = self.publication.write().await;
         let mut inner = domain.inner.take().await;
         let switched_at = now();
-        inner.adopt_copy(target.commit.state, committed_ms);
+        inner.adopt_arrived_version(target.commit.state, committed_ms);
         drop(inner);
         let was_ready = self.ready.swap(true, Ordering::Release);
         if !was_ready {
@@ -497,7 +502,7 @@ fn warning_message(
 }
 
 impl Domain {
-    pub(super) fn start_copy_following(self: &Arc<Self>) {
+    pub(super) fn start_late_arrival_following(self: &Arc<Self>) {
         if self.late_arrival_follower.is_none() || self.is_registry() {
             return;
         }
@@ -518,11 +523,11 @@ impl Domain {
 
 fn pending_open(dataset: &str, location: &ReplicatedLocation) -> CatalogError {
     if dataset.is_empty() {
-        CatalogError::CopyCatalogNotArrived {
+        CatalogError::CatalogNotArrived {
             location: Arc::clone(&location.configured_address),
         }
     } else {
-        CatalogError::CopyDatasetNotArrived {
+        CatalogError::DatasetNotArrived {
             dataset: dataset.to_string(),
             location: Arc::clone(&location.configured_address),
         }
@@ -688,7 +693,7 @@ mod tests {
     }
 
     async fn open_domain(store: Arc<dyn ObjectStore>, prefix: Path) -> Domain {
-        Domain::open_copy(
+        Domain::open_read_replica(
             store,
             prefix,
             NativeCatalogConfig::default(),
@@ -772,7 +777,7 @@ mod tests {
             ],
         )
         .await;
-        let (reader, opened) = Reader::open_copy(Arc::clone(&store), prefix.clone())
+        let (reader, opened) = Reader::open_with_late_arrival(Arc::clone(&store), prefix.clone())
             .await
             .expect("read the committed actions");
         let (commit, _) = replay(opened, reader.published_ms(), 0).expect("replay the record");
@@ -1940,7 +1945,7 @@ mod tests {
         );
         assert!(matches!(
             cold.read().await,
-            Err(crate::CatalogError::CopyDatasetNotArrived { dataset, location })
+            Err(crate::CatalogError::DatasetNotArrived { dataset, location })
                 if dataset == TABLE_ID && location.as_ref() == "s3://copy/state"
         ));
         assert_eq!(served_files(&warm).await, ["old.vortex"]);

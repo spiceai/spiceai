@@ -25,10 +25,10 @@ use slot::StateSlot;
 use std::sync::Arc;
 
 mod catalog;
-mod copy;
 mod domain;
 mod domain_catalog;
 mod group_commit;
+mod late_arrival;
 mod publish;
 mod registry;
 mod slot;
@@ -59,7 +59,7 @@ pub struct IndexRunFile<'a> {
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
-    late_arrival_follower: Option<Box<copy::LateArrivalFollower>>,
+    late_arrival_follower: Option<Box<late_arrival::LateArrivalFollower>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -101,8 +101,10 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
-    /// The late-arrival follower owns the reader and publishes its completed versions.
-    Copy,
+    /// It reads a replicated copy of the head, in another location, and never
+    /// writes it. The late-arrival follower owns the reader and publishes its
+    /// completed versions.
+    ReplicatedCopy,
     /// It writes the log, and its head writer is lent to the commit in flight
     /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
     /// needs the writer runs until the commit returns it.

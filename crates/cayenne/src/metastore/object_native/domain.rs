@@ -448,7 +448,7 @@ impl Domain {
     /// The state is the committed one, unless the caller reads the buffered
     /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        self.ensure_copy_ready()?;
+        self.ensure_late_arrival_ready()?;
         let buffered = crate::catalog::reads_buffered();
         let published = if buffered {
             self.inner.published_buffered()
@@ -466,7 +466,7 @@ impl Domain {
     /// while unresolved recovery needs the location to return. Watch lease
     /// returns too: recovery can begin while this read waits for the state.
     pub(super) async fn read_for_initialization(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        self.ensure_copy_ready()?;
+        self.ensure_late_arrival_ready()?;
         if let Some(published) = self.inner.published() {
             return Ok(published);
         }
@@ -475,7 +475,7 @@ impl Domain {
         ))
     }
 
-    fn ensure_copy_ready(&self) -> CatalogResult<()> {
+    fn ensure_late_arrival_ready(&self) -> CatalogResult<()> {
         if let Some(follower) = &self.late_arrival_follower
             && !follower.ready()
         {
@@ -723,7 +723,7 @@ impl Domain {
         ))
     }
 
-    pub(super) async fn open_copy(
+    pub(super) async fn open_read_replica(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
         mut config: NativeCatalogConfig,
@@ -732,7 +732,7 @@ impl Domain {
         location: super::ReplicatedLocation,
     ) -> CatalogResult<Self> {
         config.access = Access::Replica;
-        let (follower, state, opened) = super::copy::LateArrivalFollower::open(
+        let (follower, state, opened) = super::late_arrival::LateArrivalFollower::open(
             Arc::clone(&store),
             prefix.clone(),
             anchor.clone(),
@@ -748,7 +748,7 @@ impl Domain {
             anchor,
             Arc::from(dataset),
             (
-                Head::Copy,
+                Head::ReplicatedCopy,
                 opened.lease,
                 Replayed {
                     state,
@@ -773,7 +773,7 @@ impl Domain {
         data_writes: crate::catalog::DataWriteGate,
         unit: Option<Arc<super::unit::UnitLease>>,
         writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
-        late_arrival_follower: Option<Box<super::copy::LateArrivalFollower>>,
+        late_arrival_follower: Option<Box<super::late_arrival::LateArrivalFollower>>,
     ) -> Self {
         let immediate = inner.immediate;
         let name = Arc::clone(&inner.dataset);
@@ -2742,7 +2742,7 @@ impl Inner {
         };
         let stop = match head {
             Head::Writer(_) | Head::Lent => None,
-            Head::Replica(_) | Head::Copy => Some(Stop::Replica),
+            Head::Replica(_) | Head::ReplicatedCopy => Some(Stop::Replica),
         };
         (
             Self {
@@ -2794,7 +2794,7 @@ impl Inner {
     pub(super) fn writer(&self) -> CatalogResult<&Writer> {
         match &self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) | Head::Copy => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::ReplicatedCopy => Err(replica_error(&self.dataset)),
             Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
@@ -2802,7 +2802,7 @@ impl Inner {
     pub(super) fn writer_mut(&mut self) -> CatalogResult<&mut Writer> {
         match &mut self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) | Head::Copy => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::ReplicatedCopy => Err(replica_error(&self.dataset)),
             Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
@@ -2929,7 +2929,7 @@ impl Inner {
         }
     }
 
-    pub(super) fn adopt_copy(&mut self, state: DatasetState, committed_ms: Option<u64>) {
+    pub(super) fn adopt_arrived_version(&mut self, state: DatasetState, committed_ms: Option<u64>) {
         Arc::make_mut(&mut self.reader).state = state;
         self.committed = None;
         self.revision += 1;

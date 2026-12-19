@@ -4685,13 +4685,13 @@ impl CayenneAccelerator {
     }
 
     /// Missing metadata on a copy can arrive with a later replication pass.
-    fn copy_table_not_arrived(error: &(dyn std::error::Error + 'static)) -> bool {
+    fn table_not_arrived(error: &(dyn std::error::Error + 'static)) -> bool {
         std::iter::successors(Some(error), |error| error.source()).any(|error| {
             matches!(
                 error.downcast_ref::<cayenne::CatalogError>(),
                 Some(
-                    cayenne::CatalogError::CopyCatalogNotArrived { .. }
-                        | cayenne::CatalogError::CopyDatasetNotArrived { .. }
+                    cayenne::CatalogError::CatalogNotArrived { .. }
+                        | cayenne::CatalogError::DatasetNotArrived { .. }
                 )
             )
         })
@@ -4823,7 +4823,7 @@ impl DataAccelerator for CayenneAccelerator {
                 });
             }
             Ok(None) => return Ok(StoredReplicaTable::NotReplicated),
-            Err(error) if Self::copy_table_not_arrived(error.as_ref()) => {
+            Err(error) if Self::table_not_arrived(error.as_ref()) => {
                 return Ok(not_arrived());
             }
             Err(error) => return Err(StoredReplicaTableError::Storage { source: error }),
@@ -4860,7 +4860,7 @@ impl DataAccelerator for CayenneAccelerator {
             }),
             Err(error)
                 if matches!(&error, cayenne::CatalogError::TableNotFound { .. })
-                    || Self::copy_table_not_arrived(&error) =>
+                    || Self::table_not_arrived(&error) =>
             {
                 Ok(not_arrived())
             }

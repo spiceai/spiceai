@@ -170,7 +170,7 @@ fn table_of_entry(key: &str, state: &ComponentState) -> TableReference {
 
 /// Why a dataset on a replicated location remains initializing.
 #[must_use]
-pub fn dataset_waiting_for_copy_message(dataset: &str, location: &str) -> String {
+pub fn dataset_waiting_for_arrival_message(dataset: &str, location: &str) -> String {
     format!(
         "Dataset '{dataset}' (cayenne) has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
     )
@@ -497,7 +497,7 @@ impl RuntimeStatus {
 
     /// The loading reason for a dataset waiting for its table to arrive.
     #[must_use]
-    pub fn dataset_waiting_for_copy(&self, dataset: &TableReference) -> Option<String> {
+    pub fn dataset_waiting_for_arrival(&self, dataset: &TableReference) -> Option<String> {
         match self
             .dataset_writers
             .read()
@@ -1389,9 +1389,9 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_copy_message_names_the_dataset_and_location() {
+    fn waiting_for_arrival_message_names_the_dataset_and_location() {
         assert_eq!(
-            dataset_waiting_for_copy_message("orders", "s3://eu-bucket/spice"),
+            dataset_waiting_for_arrival_message("orders", "s3://eu-bucket/spice"),
             "Dataset 'orders' (cayenne) has not arrived in 's3://eu-bucket/spice' yet. Check that replication into this location is running; the instance retries."
         );
     }

@@ -975,7 +975,7 @@ impl Runtime {
                     configured_address,
                 };
                 let message = error.to_string();
-                if self.status.dataset_waiting_for_copy(&ds.name).is_none() {
+                if self.status.dataset_waiting_for_arrival(&ds.name).is_none() {
                     tracing::info!("{message}");
                 }
                 self.status
@@ -5915,13 +5915,13 @@ mod tests {
         let late = TableReference::bare("orders_late");
         assert!(
             test_framework::utils::wait_until_true(Duration::from_secs(15), || async {
-                replica.status.dataset_waiting_for_copy(&late).is_some()
+                replica.status.dataset_waiting_for_arrival(&late).is_some()
             })
             .await,
             "late table remains initializing while it arrives"
         );
         assert_eq!(
-            replica.status.dataset_waiting_for_copy(&late),
+            replica.status.dataset_waiting_for_arrival(&late),
             Some(format!(
                 "Dataset 'orders_late' (cayenne) has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
             ))
@@ -6073,7 +6073,7 @@ mod tests {
                 "+---------+\n| OrderId |\n+---------+\n| 7       |\n| 42      |\n+---------+"
             );
         }
-        assert_eq!(replica.status.dataset_waiting_for_copy(&late), None);
+        assert_eq!(replica.status.dataset_waiting_for_arrival(&late), None);
         let app = replica.read_app().await.expect("replica Spicepod");
         let configured = Arc::clone(&replica).get_valid_datasets(&app, LogErrors(false));
         let info = crate::dataset_info::dataset_infos(&replica.df, &configured, true);

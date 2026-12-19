@@ -1351,12 +1351,12 @@ async fn replica_refuses_a_stored_schema_it_cannot_widen_to() {
 
 const COPY_LOCATION: &str = "s3://copy/state";
 
-async fn open_copy(
+async fn open_read_replica(
     store: Arc<dyn ObjectStore>,
 ) -> Result<ObjectNativeCatalog, cayenne::CatalogError> {
     use cayenne::metastore::object_native::ReplicatedLocation;
 
-    ObjectNativeCatalog::open_copy_at(
+    ObjectNativeCatalog::open_read_replica_at(
         store,
         Path::from(crate::common::LOCATION_CATALOG),
         ReplicatedLocation {
@@ -1504,7 +1504,7 @@ async fn a_copy_opens_prepared_state_without_recovering_it() {
     }
 
     let from = requests.log().len();
-    let opened = open_copy(Arc::clone(&store)).await;
+    let opened = open_read_replica(Arc::clone(&store)).await;
     assert_no_mutations(&requests, from);
     let copy = Arc::new(opened.expect("open the prepared state"));
     copy.init().await.expect("init copy");
@@ -1588,7 +1588,7 @@ async fn a_copy_leaves_an_old_unregistered_dataset_folder_alone() {
     requests.advance_clock(Duration::from_hours(2));
 
     let from = requests.log().len();
-    let opened = open_copy(Arc::clone(&store)).await;
+    let opened = open_read_replica(Arc::clone(&store)).await;
     assert_no_mutations(&requests, from);
     opened.expect("open copy").init().await.expect("init copy");
     assert_eq!(store.head(&old).await.expect("old file survives").size, 12);
@@ -1614,7 +1614,7 @@ async fn a_copy_without_a_registry_head_creates_nothing() {
     let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
     let head = Path::from(crate::common::LOCATION_CATALOG).join("head");
-    let opened = open_copy(Arc::clone(&store)).await;
+    let opened = open_read_replica(Arc::clone(&store)).await;
     assert_no_mutations(&requests, 0);
     let Err(error) = opened else {
         panic!("a copy with no registry must fail to open")
@@ -1622,7 +1622,7 @@ async fn a_copy_without_a_registry_head_creates_nothing() {
     assert!(
         matches!(
             &error,
-            cayenne::CatalogError::CopyCatalogNotArrived { location } if location.as_ref() == COPY_LOCATION
+            cayenne::CatalogError::CatalogNotArrived { location } if location.as_ref() == COPY_LOCATION
         ),
         "{error}"
     );
@@ -1671,7 +1671,11 @@ async fn a_copy_sends_no_requests_for_an_unopened_dataset() {
     let (target, customers) = copy_with_orders_and_customers().await;
     let requests = Arc::new(FaultStore::new(target));
     let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
-    let copy = Arc::new(open_copy(Arc::clone(&store)).await.expect("open copy"));
+    let copy = Arc::new(
+        open_read_replica(Arc::clone(&store))
+            .await
+            .expect("open copy"),
+    );
     copy.init().await.expect("initialize the copy catalog");
     let before_first_lookup = requests.log().len();
     let replica = copy_test_replica(&copy, &store).await;
@@ -1712,7 +1716,9 @@ async fn a_copy_opens_different_datasets_concurrently_and_opens_each_once() {
     let (target, customers) = copy_with_orders_and_customers().await;
     let requests = Arc::new(FaultStore::new(target));
     let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
-    let copy = open_copy(store).await.expect("open the copy catalog");
+    let copy = open_read_replica(store)
+        .await
+        .expect("open the copy catalog");
     let customers_head = customers.join("head");
     requests.gate_reads({
         let customers_head = customers_head.clone();
@@ -1780,7 +1786,7 @@ async fn a_copy_serves_a_dataset_beside_a_corrupt_dataset_log() {
         .expect("replicate a corrupt customers head");
 
     let copy = Arc::new(
-        open_copy(Arc::clone(&store))
+        open_read_replica(Arc::clone(&store))
             .await
             .expect("open copy with a corrupt dataset log"),
     );
@@ -1864,7 +1870,7 @@ async fn a_copy_waits_for_the_head_of_a_registered_dataset() {
     let requests = Arc::new(FaultStore::new(Arc::clone(&store)));
     let replica_store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
     let copy = Arc::new(
-        open_copy(Arc::clone(&replica_store))
+        open_read_replica(Arc::clone(&replica_store))
             .await
             .expect("open copy"),
     );
@@ -1881,7 +1887,7 @@ async fn a_copy_waits_for_the_head_of_a_registered_dataset() {
     assert!(
         matches!(
             &error,
-            cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
+            cayenne::CatalogError::DatasetNotArrived { dataset, location }
                 if dataset == "customers" && location.as_ref() == COPY_LOCATION
         ),
         "{error}"
@@ -1926,7 +1932,9 @@ async fn a_copy_refuses_a_data_file_put_in_dataset_storage() {
         .await
         .expect("create orders");
     let from = requests.log().len();
-    let copy = open_copy(Arc::clone(&store)).await.expect("open copy");
+    let copy = open_read_replica(Arc::clone(&store))
+        .await
+        .expect("open copy");
     let storage_for = |catalog: &ObjectNativeCatalog, path: &str| {
         DatasetStorage::new(
             TABLE,
@@ -2243,7 +2251,7 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .await
         .expect("replicate initial head");
     let copy = Arc::new(
-        open_copy(Arc::clone(&copy_store))
+        open_read_replica(Arc::clone(&copy_store))
             .await
             .expect("open initial copy"),
     );
@@ -2256,9 +2264,10 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .await
         .expect("copy table metadata")
         .table_id;
-    let (initial_reader, _) = Reader::open_copy(Arc::clone(&copy_objects), prefix.clone())
-        .await
-        .expect("read the writer's initial records at the copy");
+    let (initial_reader, _) =
+        Reader::open_with_late_arrival(Arc::clone(&copy_objects), prefix.clone())
+            .await
+            .expect("read the writer's initial records at the copy");
     let initial_commit = initial_reader.state().head.commit;
     assert_eq!(
         copy_test_rows(&first).await.expect("initial copy rows"),
@@ -2306,7 +2315,7 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .await
         .expect("replicate metadata before the third file");
 
-    let (tip, opened) = Reader::open_copy(Arc::clone(&copy_objects), prefix)
+    let (tip, opened) = Reader::open_with_late_arrival(Arc::clone(&copy_objects), prefix)
         .await
         .expect("read the writer's replicated log records");
     let first_unserved = opened
@@ -2636,7 +2645,7 @@ async fn copy_missing_file_and_recovery<F, Fut>(
             .filter(|call| call.op == Op::Head && call.result.is_err())
             .map(|call| (&call.path, &call.result))
             .collect::<Vec<_>>(),
-        object_store_occ::headlog::Reader::open_copy(
+        object_store_occ::headlog::Reader::open_with_late_arrival(
             Arc::clone(destination),
             copy.dataset_log(TABLE).expect("dataset log")
         )
@@ -2797,7 +2806,7 @@ async fn check_cold_copy_waits_for_the_latest_commit() {
     }
     assert_eq!(data.len(), 2);
     let first = Arc::new(
-        open_copy(Arc::clone(&target))
+        open_read_replica(Arc::clone(&target))
             .await
             .expect("open the registry while the newest dataset files are missing"),
     );
@@ -2809,7 +2818,7 @@ async fn check_cold_copy_waits_for_the_latest_commit() {
             .expect("replicate data");
     }
     let second = Arc::new(
-        open_copy(Arc::clone(&target))
+        open_read_replica(Arc::clone(&target))
             .await
             .expect("open the registry while the newest schema blob is missing"),
     );
@@ -2839,7 +2848,7 @@ async fn assert_copy_dataset_pending(copy: &ObjectNativeCatalog) {
     assert!(
         matches!(
             &error,
-            cayenne::CatalogError::CopyDatasetNotArrived { dataset, location }
+            cayenne::CatalogError::DatasetNotArrived { dataset, location }
                 if dataset == TABLE && location.as_ref() == COPY_LOCATION
         ),
         "{error:?}"
@@ -2853,7 +2862,7 @@ async fn wait_for_copy_dataset(copy: &ObjectNativeCatalog) {
         loop {
             match copy.get_table(TABLE).await {
                 Ok(_) => break,
-                Err(cayenne::CatalogError::CopyDatasetNotArrived { dataset, location })
+                Err(cayenne::CatalogError::DatasetNotArrived { dataset, location })
                     if dataset == TABLE && location.as_ref() == COPY_LOCATION =>
                 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2887,7 +2896,11 @@ async fn check_recreated_dataset_on_copy() {
 
     write_copy_test_rows(&native, &writer, &source, 1, 2).await;
     mirror_copy_test_objects(&source, &target).await;
-    let copy = Arc::new(open_copy(Arc::clone(&target)).await.expect("open copy"));
+    let copy = Arc::new(
+        open_read_replica(Arc::clone(&target))
+            .await
+            .expect("open copy"),
+    );
     let replica = copy_test_replica(&copy, &target).await;
     assert_eq!(
         copy_test_rows(&replica).await.expect("original rows"),
@@ -2908,7 +2921,7 @@ async fn check_recreated_dataset_on_copy() {
     mirror_copy_test_objects(&source, &target).await;
 
     let fresh = Arc::new(
-        open_copy(Arc::clone(&target))
+        open_read_replica(Arc::clone(&target))
             .await
             .expect("open fresh copy"),
     );
@@ -3093,7 +3106,7 @@ async fn an_open_copy_keeps_serving_during_an_incomplete_checkpoint_reopen() {
         replicate(key.clone()).await;
     }
     let copy = Arc::new(
-        open_copy(Arc::clone(&replica_store))
+        open_read_replica(Arc::clone(&replica_store))
             .await
             .expect("initial copy"),
     );
@@ -3225,7 +3238,7 @@ async fn an_open_copy_keeps_serving_during_an_incomplete_checkpoint_reopen() {
             .expect("old state during floor move"),
         [(1, 10)]
     );
-    let cold = open_copy(Arc::clone(&replica_store))
+    let cold = open_read_replica(Arc::clone(&replica_store))
         .await
         .expect("registry can open while dataset waits");
     assert_copy_dataset_pending(&cold).await;
@@ -3292,7 +3305,7 @@ async fn an_open_copy_keeps_serving_during_an_incomplete_checkpoint_reopen() {
         }
     }
     let cold = Arc::new(
-        open_copy(Arc::clone(&replica_store))
+        open_read_replica(Arc::clone(&replica_store))
             .await
             .expect("open with retired checkpoint data"),
     );

@@ -84,7 +84,7 @@ pub fn dataset_infos(
                 .and_then(|s| s.error_message().map(redact_message_credentials))
                 .or_else(|| {
                     include_status
-                        .then(|| df.runtime_status().dataset_waiting_for_copy(&d.name))
+                        .then(|| df.runtime_status().dataset_waiting_for_arrival(&d.name))
                         .flatten()
                 });
             let (last_refresh, next_refresh) = if include_status {

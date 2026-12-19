@@ -2492,9 +2492,10 @@ async fn headlog_copy_ignores_lower_head_in_same_incarnation() {
         let (mut ordinary, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
             .await
             .expect("ordinary reader");
-        let (mut copy, _) = Reader::open_copy(Arc::clone(&backend.store), backend.prefix.clone())
-            .await
-            .expect("copy reader");
+        let (mut copy, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
         backend
             .store
             .put(&path, previous.into())
@@ -2514,9 +2515,10 @@ async fn headlog_copy_ignores_lower_head_in_same_incarnation() {
 async fn headlog_copy_retries_batch_without_advancing() {
     for backend in backends() {
         let mut writer = writer(&backend).await;
-        let (mut reader, _) = Reader::open_copy(Arc::clone(&backend.store), backend.prefix.clone())
-            .await
-            .expect("copy reader");
+        let (mut reader, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
         for row in 1..=10 {
             append(&mut writer, Bytes::from(vec![row])).await;
         }
@@ -2587,7 +2589,7 @@ async fn headlog_copy_open_reports_missing_checkpoint_page() {
         let requests = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
         let copy = Arc::clone(&requests) as Arc<dyn ObjectStore>;
         assert!(matches!(
-            Reader::open_copy(copy, backend.prefix.clone()).await,
+            Reader::open_with_late_arrival(copy, backend.prefix.clone()).await,
             Err(object_store_occ::headlog::Error::NotArrived {
                 source: object_store::Error::NotFound { .. },
             })
@@ -2607,9 +2609,10 @@ async fn headlog_copy_open_reports_missing_checkpoint_page() {
             .put(&path, bytes.into())
             .await
             .expect("page arrives");
-        let (_, opened) = Reader::open_copy(Arc::clone(&backend.store), backend.prefix.clone())
-            .await
-            .expect("complete open");
+        let (_, opened) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("complete open");
         assert_eq!(opened.floor, floor);
         assert_eq!(opened.checkpoint_root, Some(Bytes::from(vec![1; 100])));
     }

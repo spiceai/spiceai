@@ -528,7 +528,7 @@ pub enum Error {
         reason: String,
     },
 
-    #[snafu(display("{}", status::dataset_waiting_for_copy_message(&dataset.to_string(), configured_address)))]
+    #[snafu(display("{}", status::dataset_waiting_for_arrival_message(&dataset.to_string(), configured_address)))]
     ReplicaTableNotArrived {
         dataset: TableReference,
         configured_address: String,

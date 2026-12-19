@@ -132,7 +132,7 @@ impl MetadataCatalog for Domain {
             && self.is_registry()
         {
             return follower
-                .advance(self, served_revision, super::copy::clock_ms)
+                .advance(self, served_revision, super::late_arrival::clock_ms)
                 .await;
         }
         self.inner.take().await.follow(served_revision).await

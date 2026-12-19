@@ -45613,7 +45613,7 @@ impl CayenneTableProvider {
         {
             // The follower has already checked the files for this revision.
             native
-                .published_copy_commits(&self.table_metadata.table_id, previous)
+                .published_late_arrival_commits(&self.table_metadata.table_id, previous)
                 .await
         } else {
             self.follow_head_within_deadline(previous).await?
@@ -45653,7 +45653,7 @@ impl CayenneTableProvider {
         Ok(())
     }
 
-    async fn read_copy_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    async fn read_late_arrival_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
         if !self.follows_late_arrival() {
             return None;
         }
@@ -45661,7 +45661,7 @@ impl CayenneTableProvider {
             .catalog
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?
-            .copy_publication(&self.table_metadata.table_id)?;
+            .late_arrival_publication(&self.table_metadata.table_id)?;
         Some(publication.read_owned().await)
     }
 
@@ -45679,7 +45679,7 @@ impl CayenneTableProvider {
         // keep scan-view captures out while the reload awaits I/O, so a capture
         // never sees catalog state change under it and exhausts its retries.
         let _build_permit = self.scan_view_cache.build_lock.lock().await;
-        let _copy_view = self.read_copy_publication().await;
+        let _late_arrival_view = self.read_late_arrival_publication().await;
         self.confirm_head().await?;
         Ok(self.loaded_revision.load(Ordering::Acquire))
     }
@@ -45735,7 +45735,7 @@ impl CayenneTableProvider {
                 .catalog
                 .as_any()
                 .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?
-                .copy_lag(&self.table_metadata.table_id);
+                .late_arrival_lag(&self.table_metadata.table_id);
         }
         let prepared_ms = self.oldest_unserved_commit_ms.load(Ordering::Acquire);
         if prepared_ms == u64::MAX {
@@ -50333,7 +50333,7 @@ impl CayenneTableProvider {
                 }
                 last_idle_confirm = Some(now);
                 let _reload_guard = provider.write_lock.lock().await;
-                let _copy_view = provider.read_copy_publication().await;
+                let _late_arrival_view = provider.read_late_arrival_publication().await;
                 if let Err(error) = provider.confirm_head().await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
@@ -50350,7 +50350,7 @@ impl CayenneTableProvider {
                 // Match the query/rewrite lock order and keep captures out while
                 // the reload awaits I/O under the structural mutation guard.
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
-                let _copy_view = provider.read_copy_publication().await;
+                let _late_arrival_view = provider.read_late_arrival_publication().await;
                 provider
                     .confirm_head()
                     .await
@@ -50689,7 +50689,7 @@ impl CayenneTableProvider {
         }
         // Keep the copy's catalog state stable across the reload and the raw
         // scan capture. The follower does its object reads before publication.
-        let mut copy_view = self.read_copy_publication().await;
+        let mut late_arrival_view = self.read_late_arrival_publication().await;
         // Stamp the view before confirming the head or adopting the copy's
         // published revision. For a head read, the view holds at least every
         // commit the head named when the read was sent. Take the
@@ -50785,7 +50785,7 @@ impl CayenneTableProvider {
                 }
             }
 
-            drop(copy_view.take());
+            drop(late_arrival_view.take());
             let key = raw.key(structural_version);
             let order = order_after;
 

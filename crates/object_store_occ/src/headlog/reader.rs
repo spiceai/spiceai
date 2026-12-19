@@ -79,12 +79,16 @@ impl Reader {
         Self::open_with_mode(store, prefix, concurrency, false).await
     }
 
-    /// Open a replicated copy. Missing objects listed by this head return
+    /// Open a log whose objects can arrive after the head that lists them, as
+    /// in a replicated copy. Missing objects listed by this head return
     /// [`Error::NotArrived`] without fetching a second head.
     ///
     /// # Errors
     /// Returns an error if the head or its history cannot be read.
-    pub async fn open_copy(store: Arc<dyn ObjectStore>, prefix: Path) -> Result<(Self, Opened)> {
+    pub async fn open_with_late_arrival(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+    ) -> Result<(Self, Opened)> {
         Self::open_with_mode(store, prefix, DEFAULT_READ_CONCURRENCY, true).await
     }
 

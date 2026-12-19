@@ -31,7 +31,7 @@ use snafu::Snafu;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn copy_catalog_not_arrived_message(location: &str) -> String {
+fn catalog_not_arrived_message(location: &str) -> String {
     format!(
         "The accelerated datasets have not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
     )
@@ -53,15 +53,15 @@ pub enum CatalogError {
     },
 
     /// The copy has received the location's format record but no catalog head.
-    #[snafu(display("{}", copy_catalog_not_arrived_message(location)))]
-    CopyCatalogNotArrived { location: Arc<str> },
+    #[snafu(display("{}", catalog_not_arrived_message(location)))]
+    CatalogNotArrived { location: Arc<str> },
 
     /// The copy does not hold a complete version of this dataset yet: its
     /// log head or some of its files have not arrived.
     #[snafu(display(
         "Dataset '{dataset}' (cayenne) has no complete version in '{location}' yet. Check that replication into this location is running; the instance retries."
     ))]
-    CopyDatasetNotArrived { dataset: String, location: Arc<str> },
+    DatasetNotArrived { dataset: String, location: Arc<str> },
 
     /// Database error
     #[snafu(display("Database error: {message}"))]

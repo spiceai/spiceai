@@ -256,7 +256,7 @@ impl StateSlot {
             self.published_buffered
                 .store(Some(Arc::clone(&inner.reader)));
         }
-        if matches!(inner.head, Head::Replica(_) | Head::Copy) {
+        if matches!(inner.head, Head::Replica(_) | Head::ReplicatedCopy) {
             self.replica
                 .store(true, std::sync::atomic::Ordering::Release);
             #[cfg(test)]
