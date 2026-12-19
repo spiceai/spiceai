@@ -1848,17 +1848,12 @@ impl LookupIndexState {
         };
         persisted.prune_followed_runs(&registered);
         let skipped = persisted.skipped.lock();
-        let failed = persisted.failed.lock();
-        let now = tokio::time::Instant::now();
         registered.retain(|run| {
             if !keys.contains(&run.index_key) {
                 return false;
             }
             let id = (run.index_key.clone(), run.run_name.clone());
             !held.contains(&id)
-                && failed
-                    .get(&id)
-                    .is_none_or(|failure| now >= failure.retry_at)
                 && skipped.get(&id).is_none_or(|files| {
                     !before
                         .shapes
@@ -3108,7 +3103,6 @@ pub(crate) struct PersistedRuns {
     /// Runs handled by a data commit. A runtime build may later reuse a name.
     write_runs: Mutex<HashMap<RunId, std::sync::Weak<IndexRun>>>,
     skipped: Mutex<HashMap<RunId, CoveredFiles>>,
-    failed: Mutex<HashMap<RunId, RunRetry>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
     /// built again and register the same file. Each sync retires those whose
@@ -3118,17 +3112,6 @@ pub(crate) struct PersistedRuns {
 
 /// A persisted run, by its key's directory and its name.
 type RunId = (String, String);
-
-/// A content-addressed run can stay registered across many data commits.
-/// Space its retries beyond normal confirmation intervals and cap recovery
-/// time after the object store becomes available again.
-const MIN_RUN_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
-const MAX_RUN_RETRY: std::time::Duration = std::time::Duration::from_mins(5);
-
-struct RunRetry {
-    delay: std::time::Duration,
-    retry_at: tokio::time::Instant,
-}
 
 /// The names of the data files a persisted run covers, shared between the
 /// maps that track it.
@@ -3257,7 +3240,6 @@ impl PersistedRuns {
             covering: Mutex::new(HashMap::new()),
             write_runs: Mutex::new(HashMap::new()),
             skipped: Mutex::new(HashMap::new()),
-            failed: Mutex::new(HashMap::new()),
             kept: Mutex::new(HashSet::new()),
         }
     }
@@ -3696,24 +3678,6 @@ impl PersistedRuns {
         self.skipped
             .lock()
             .retain(|(key, name), _| registered.contains(&(key, name)));
-        let now = tokio::time::Instant::now();
-        self.failed.lock().retain(|(key, name), failure| {
-            now < failure.retry_at || registered.contains(&(key, name))
-        });
-    }
-
-    fn defer_run_retry(&self, id: RunId) {
-        let mut failed = self.failed.lock();
-        let delay = failed.get(&id).map_or(MIN_RUN_RETRY, |failure| {
-            (failure.delay * 2).min(MAX_RUN_RETRY)
-        });
-        failed.insert(
-            id,
-            RunRetry {
-                delay,
-                retry_at: tokio::time::Instant::now() + delay,
-            },
-        );
     }
 
     async fn load_registered(
@@ -3794,19 +3758,6 @@ impl PersistedRuns {
                         }
                         Ok(None)
                     });
-                    if replica.is_some() {
-                        let id = (record.index_key.clone(), record.run_name.clone());
-                        match &result {
-                            Ok(_) => {
-                                self.failed.lock().remove(&id);
-                            }
-                            Err(error) => {
-                                loaded.refused |=
-                                    matches!(error, PersistedReadError::BudgetRefused);
-                                self.defer_run_retry(id);
-                            }
-                        }
-                    }
                     match result {
                         Ok(Some((run, size_bytes))) => {
                             kept.insert(path.clone());
@@ -3841,6 +3792,7 @@ impl PersistedRuns {
                             }
                         }
                         Err(error) => {
+                            loaded.refused |= matches!(error, PersistedReadError::BudgetRefused);
                             tracing::debug!(table = %self.table_name, run_file = %path, %error, "Persisted secondary index run unavailable; its files can be scanned");
                         }
                     }

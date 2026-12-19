@@ -2462,6 +2462,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         ReplicaIndexCheck::Loading
         | ReplicaIndexCheck::FreshAfterLoad
         | ReplicaIndexCheck::MovingHead
+        | ReplicaIndexCheck::PanickedLoad
         | ReplicaIndexCheck::ScratchRefused
         | ReplicaIndexCheck::ConcurrentBuild => {
             a.insert(101, 200)
@@ -2512,6 +2513,13 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     )
     .await;
     eprintln!("A's registered runs: {before:?}");
+    if matches!(check, ReplicaIndexCheck::Stalled) {
+        // Drain statistics commits so the stalled-load check follows a single version.
+        writer
+            .flush_pending_maintenance()
+            .await
+            .expect("settle post-write maintenance before stalling a run");
+    }
     signal_index_test_step(directory, "runs-registered").await;
 
     if matches!(check, ReplicaIndexCheck::MovingHead) {
@@ -2568,7 +2576,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             wait_for_index_test_step(directory, &format!("corrupt-checked-{}", version - 1)).await;
             a.insert(100 + version, 100 + version)
                 .await
-                .expect("commit a new version while the corrupt run is registered");
+                .expect("commit a new version while the original run is registered");
             wait_for_runs(&a, &objects, &table_id, "persist the new run", |runs, _| {
                 runs.len() == usize::try_from(version + 1).expect("positive run count")
                     && runs.contains(&before[0])
@@ -2590,6 +2598,7 @@ enum ReplicaIndexCheck {
     Loading,
     FreshAfterLoad,
     MovingHead,
+    PanickedLoad,
     Stalled,
     ConcurrentBuild,
     StuckFetch,
@@ -2609,6 +2618,7 @@ impl ReplicaIndexCheck {
             Self::Loading
                 | Self::FreshAfterLoad
                 | Self::MovingHead
+                | Self::PanickedLoad
                 | Self::ConcurrentBuild
                 | Self::ScratchRefused
                 | Self::UploadFailure
@@ -2699,7 +2709,17 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     } else {
         assert_eq!(b.count_and_sum().await, (0, 0));
     }
-    if (check.starts_with_saved_run() && !matches!(check, ReplicaIndexCheck::UploadFailure))
+    if matches!(check, ReplicaIndexCheck::Stalled) {
+        let head = b
+            .native
+            .dataset_log(TABLE)
+            .expect("dataset log")
+            .join("head");
+        // Keep automatic refresh from following a head before the writer drains maintenance.
+        b.requests
+            .gate_polls(move |path| path == &head || is_lookup_run(path));
+    } else if (check.starts_with_saved_run()
+        && !matches!(check, ReplicaIndexCheck::UploadFailure))
         || matches!(
             check,
             ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
@@ -2773,60 +2793,53 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .await
                 .expect("the scan did not wait for the blocked run");
             assert!(replica.replica_lag().expect("replica lag") > Duration::ZERO);
-            replica.set_replica_view_lag(Duration::ZERO);
-            let deadline = cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE;
-            let strict_query = async {
-                tokio::time::timeout(deadline + Duration::from_secs(3), async {
-                    b.ctx
-                        .sql(&format!("SELECT \"OrderId\", v FROM {TABLE}"))
-                        .await?
-                        .collect()
-                        .await
-                })
-                .await
-                .expect("strict scan reaches the head-read deadline")
-                .expect_err("a strict query cannot use the prior version during a blocked GET")
-            };
-            let keep_load_in_progress = async {
-                // Let the header arrive partway through the strict wait, then
-                // hold the body so the load's idle budget outlasts the query.
-                tokio::time::sleep(deadline / 2).await;
-                let reads = std::sync::atomic::AtomicUsize::new(0);
-                b.requests.gate_reads(move |path| {
-                    is_lookup_run(path)
-                        && reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
-                });
-            };
-            let (error, ()) = tokio::join!(strict_query, keep_load_in_progress);
-            let budget = cayenne::metastore_layout::describe_duration(deadline);
-            assert!(
-                error.to_string().contains(&format!(
-                    "Failed to query dataset 'orders' (cayenne): the lookup index for the new version did not load within {budget}. Retry when the load completes. If the delay persists, check `runtime.query.memory_limit` and the object store. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-                )),
-                "{error}",
-            );
-            replica.set_replica_view_lag(Duration::from_millis(1));
             tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&b, 100))
                 .await
                 .expect("the previous view is still available past the lag bound");
-            b.requests.open_reads();
             replica.set_replica_view_lag(Duration::ZERO);
-            poll_until(
-                Duration::from_secs(10),
-                Duration::from_millis(10),
-                async || {
-                    let revision = replica
-                        .follow_committed_revision()
-                        .await
-                        .expect("follow the new index");
-                    (revision != before).then_some(()).ok_or(revision)
-                },
-                |revision| format!("replica stayed at revision {revision}"),
-            )
-            .await;
+            let budget = cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE;
+            let counts = || crate::common::lookup_index::counters(&replica);
+            let before_lookup = counts();
+            let started = tokio::time::Instant::now();
+            let strict_query = async {
+                assert_replica_point_lookup(&b, 137).await;
+                assert!(
+                    started.elapsed() > budget,
+                    "the lookup must cross the old deadline"
+                );
+            };
+            let release_run = async {
+                let header_at = allow_lookup_run_header(&b, is_lookup_run).await;
+                // Cross the old query deadline while the run is still making progress.
+                tokio::time::sleep_until(header_at + budget * 3 / 4).await;
+                b.requests.open_reads();
+            };
+            tokio::time::timeout(budget * 2, async {
+                tokio::join!(strict_query, release_run);
+            })
+            .await
+            .expect("the strict point lookup completes after the body is released");
+            let after_lookup = counts();
+            assert_eq!(after_lookup.full - before_lookup.full, 1);
+            assert_eq!(
+                after_lookup.candidate_rows - before_lookup.candidate_rows,
+                1
+            );
+            assert_eq!(
+                after_lookup.access_plans_attached - before_lookup.access_plans_attached,
+                1
+            );
+            assert_eq!(after_lookup.builds_started, 0);
+            assert_ne!(
+                replica
+                    .follow_committed_revision()
+                    .await
+                    .expect("follow the new index"),
+                before
+            );
             assert_replica_rows(&b, 200).await;
             eprintln!(
-                "Strict scan reached the {budget} deadline; after release the replica served rows 1..=200"
+                "Strict lookup waited past {budget:?} and returned (137, 1370) with one indexed row and no full-file fallback"
             );
             assert_replica_reuses_saved_index(&b, &replica, 137).await;
         }
@@ -2898,27 +2911,35 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .collect();
             assert_eq!(new_runs.len(), 2);
             let stalled = new_runs[0].clone();
-            b.requests.gate_reads(move |path| path.as_ref() == stalled);
+            let stalled_run = stalled.clone();
+            b.requests
+                .gate_reads(move |path| path.as_ref() == stalled_run);
             let before = replica
                 .follow_committed_revision()
                 .await
                 .expect("start loading");
             tokio::time::timeout(Duration::from_secs(3), b.requests.wait_gated(1))
                 .await
-                .expect("a GET never returns");
+                .expect("the selected run's header is blocked");
             assert_replica_rows(&b, 100).await;
-            poll_until(
-                cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE + Duration::from_secs(3),
-                Duration::from_millis(20),
-                async || {
-                    let revision = replica.follow_committed_revision().await.expect("follow");
-                    (revision != before).then_some(()).ok_or(revision)
-                },
-                |revision| format!("stalled GET pinned the replica at revision {revision}"),
-            )
-            .await;
-            assert_replica_rows(&b, 200).await;
             replica.set_replica_view_lag(Duration::ZERO);
+            let budget = cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE;
+            let ((), header_at) = tokio::time::timeout(budget * 2, async {
+                tokio::join!(
+                    assert_replica_rows(&b, 200),
+                    allow_lookup_run_header(&b, move |path| path.as_ref() == stalled)
+                )
+            })
+            .await
+            .expect("the strict scan completes when the stalled body is dropped");
+            assert!(
+                header_at.elapsed() >= budget,
+                "the run must reach its idle deadline"
+            );
+            assert_ne!(
+                replica.follow_committed_revision().await.expect("follow"),
+                before
+            );
             for _ in 0..2 {
                 tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&b, 200))
                     .await
@@ -2930,8 +2951,69 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .expect("coverage");
             assert_eq!((coverage.files, coverage.uncovered_files), (2, 1));
             assert!(coverage.agrees());
+            // A lookup can start rebuilding the uncovered file, so check the
+            // adopted coverage before issuing the lookup.
+            let counts = || crate::common::lookup_index::counters(&replica);
+            let before_lookup = counts();
+            let sql = format!(
+                "SELECT \"OrderId\", v FROM {TABLE} WHERE \"OrderId\" IN (37, 137, 175) ORDER BY \"OrderId\""
+            );
+            let rows = replica_lookup_rows(&b, &sql).await;
+            assert_eq!(
+                rows,
+                [
+                    (Some(37), Some(370)),
+                    (Some(137), Some(1370)),
+                    (Some(175), Some(1750))
+                ]
+            );
+            assert_eq!(
+                counts().partial - before_lookup.partial,
+                1,
+                "the uncovered file was scanned in full"
+            );
             eprintln!(
-                "Stalled GET left one file uncovered. Replica adopted rows 1..=200 and subsequent strict scans finished within 2s."
+                "Strict scan returned rows 1..=200 after the run stalled. Subsequent strict scans finished within 2s and the lookup returned {rows:?} with one full-file fallback."
+            );
+        }
+        ReplicaIndexCheck::PanickedLoad => {
+            replica.set_replica_view_lag(Duration::ZERO);
+            let head = b
+                .native
+                .dataset_log(TABLE)
+                .expect("dataset log")
+                .join("head");
+            let head_reads = || {
+                b.requests
+                    .log()
+                    .iter()
+                    .filter(|request| {
+                        request.path == head && matches!(request.op, Op::Get | Op::GetConditional)
+                    })
+                    .count()
+            };
+            let before = head_reads();
+            b.requests.gate_reads(|path| {
+                assert!(!is_lookup_run(path), "injected lookup index task panic");
+                false
+            });
+            tokio::time::timeout(Duration::from_secs(3), assert_replica_rows(&b, 200))
+                .await
+                .expect("a dropped load sender must wake the strict query");
+            b.requests.open_reads();
+            assert_eq!(
+                head_reads() - before,
+                2,
+                "the query must confirm the head again"
+            );
+            let coverage = replica
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("coverage after the load task panicked");
+            assert_eq!((coverage.files, coverage.uncovered_files), (1, 1));
+            assert!(coverage.agrees());
+            eprintln!(
+                "Strict scan re-confirmed the head and returned rows 1..=200 with one uncovered file after the task exited"
             );
         }
         ReplicaIndexCheck::ConcurrentBuild => {
@@ -3088,7 +3170,23 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .try_grow(POOL_BYTES - runtime.memory_pool.reserved() - 4096)
                 .expect("leave less than the run's minimum 8 KiB admission");
             b.requests.open_reads();
+            let before = b.requests.log().len();
             let followed = replica.follow_committed_revision().await;
+            let full_gets = b
+                .requests
+                .log()
+                .into_iter()
+                .skip(before)
+                .filter(|request| {
+                    request.op == Op::Get
+                        && is_lookup_run(&request.path)
+                        && request.mode.contains("range: None")
+                })
+                .count();
+            assert_eq!(
+                full_gets, 0,
+                "memory admission must precede the run download"
+            );
             drop(blocker);
             followed.expect("adopt the data when the run cannot fit in memory");
             assert_replica_rows(&b, 100).await;
@@ -3098,7 +3196,9 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .expect("verify coverage after admission refusal");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
             assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
-            eprintln!("Replica adopted rows 1..=100 with one uncovered file after memory refusal");
+            eprintln!(
+                "Replica adopted rows 1..=100 with one uncovered file and {full_gets} full run GETs after memory refusal"
+            );
         }
         ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt => {
             let follow = tokio::spawn({
@@ -3111,26 +3211,28 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             let files = stored_run_files(&objects).await;
             assert_eq!(files.len(), 1);
             let run_path = Path::from(files[0].as_str());
-            if matches!(check, ReplicaIndexCheck::Corrupt) {
-                let mut body = objects
+            let original = if matches!(check, ReplicaIndexCheck::Corrupt) {
+                let original = objects
                     .get(&run_path)
                     .await
                     .expect("read the registered run")
                     .bytes()
                     .await
-                    .expect("read the registered run body")
-                    .to_vec();
+                    .expect("read the registered run body");
+                let mut body = original.to_vec();
                 *body.last_mut().expect("checksum byte") ^= 1;
                 objects
                     .put(&run_path, body.into())
                     .await
                     .expect("corrupt the checksum before GET");
+                Some(original)
             } else {
                 objects
                     .delete(&run_path)
                     .await
                     .expect("delete the registered file before GET");
-            }
+                None
+            };
             b.requests.open_reads();
             follow
                 .await
@@ -3142,7 +3244,9 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .await
                 .expect("compare the uncovered file with Vortex");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
-            if matches!(check, ReplicaIndexCheck::Corrupt) {
+            if let Some(original) = original {
+                use crate::common::lookup_index::counters;
+
                 let full_gets = || {
                     b.requests
                         .log()
@@ -3153,22 +3257,39 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                         .count()
                 };
                 assert_eq!(full_gets(), 1, "the replica fetched the corrupt run once");
+                assert_eq!(counters(&replica).builds_started, 0);
+                objects
+                    .put(&run_path, original.into())
+                    .await
+                    .expect("restore the original run before the next version");
+                replica.set_replica_view_lag(Duration::ZERO);
                 for version in 1..=3 {
                     signal_index_test_step(path, &format!("corrupt-checked-{}", version - 1)).await;
                     wait_for_index_test_step(path, &format!("new-version-{version}")).await;
                     assert_replica_rows(&b, 100 + version).await;
+                    assert_eq!(
+                        full_gets(),
+                        2,
+                        "fetch the restored run on the next version and reuse it thereafter (version {version})"
+                    );
+                    let coverage = replica
+                        .verify_lookup_index_against_read_back()
+                        .await
+                        .expect("compare the loaded runs with Vortex");
+                    assert_eq!(
+                        (coverage.files, coverage.uncovered_files),
+                        (usize::try_from(version + 1).expect("positive run count"), 0)
+                    );
+                    assert!(coverage.agrees());
+                    assert_replica_point_lookup(&b, 37).await;
+                    let builds = counters(&replica).builds_started;
+                    assert_eq!(builds, 0);
+                    eprintln!(
+                        "Replica version {version}: exact rows 1..={}, point lookup (37, 370), {} full GETs of the original run, builds_started={builds}",
+                        100 + version,
+                        full_gets()
+                    );
                 }
-                let coverage = replica
-                    .verify_lookup_index_against_read_back()
-                    .await
-                    .expect("compare the new runs with Vortex");
-                assert_eq!((coverage.files, coverage.uncovered_files), (3, 1));
-                assert_eq!(
-                    full_gets(),
-                    1,
-                    "the replica must not refetch the corrupt run"
-                );
-                eprintln!("Replica fetched the corrupt run once across three later versions");
             }
             assert_replica_index_writes(&b, &replica).await;
         }
@@ -3446,6 +3567,20 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     )
     .await;
     assert!(status.success(), "the writer process exited with {status}");
+}
+
+async fn allow_lookup_run_header(
+    replica: &Instance,
+    matches_run: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> tokio::time::Instant {
+    // Progress partway through the strict query's wait gives the body its own idle window.
+    tokio::time::sleep(cayenne::metastore_layout::HEAD_CONFIRM_DEADLINE / 2).await;
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let released = tokio::time::Instant::now();
+    replica.requests.gate_reads(move |path| {
+        matches_run(path) && reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
+    });
+    released
 }
 
 async fn assert_replica_point_lookup(replica: &Instance, id: i64) {
@@ -4011,6 +4146,15 @@ async fn a_replica_adopts_after_a_stalled_run_get() {
     check_replica_saved_index(
         "object_native_writer_lease_test::a_replica_adopts_after_a_stalled_run_get",
         ReplicaIndexCheck::Stalled,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_reconfirms_the_head_after_a_lookup_index_task_panics() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_reconfirms_the_head_after_a_lookup_index_task_panics",
+        ReplicaIndexCheck::PanickedLoad,
     )
     .await;
 }
