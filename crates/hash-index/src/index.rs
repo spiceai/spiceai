@@ -237,7 +237,7 @@ pub fn hash_key_bytes_oneshot(bytes: &[u8]) -> u64 {
 
 /// [`BuildHasher`](std::hash::BuildHasher) producing seeded XXH3-64 hashers
 /// that agree with [`hash_key`], for keyed containers (e.g.
-/// `HashMap`/`im::HashMap`) that should share this crate's hashing instead of
+/// `HashMap`/`imbl::HashMap`) that should share this crate's hashing instead of
 /// the standard library's `SipHash` default.
 ///
 /// The produced [`XxHash3Hasher`] buffers short inputs and hashes them with
