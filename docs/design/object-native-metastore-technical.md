@@ -2391,7 +2391,9 @@ Replicating data, and the state one way, works with a single writer
   A newer head that arrives before its log record counts as a waiting version,
   so lag grows from its publication time if no newer commit has been read and
   the same 15-minute warning applies. Lag keeps growing if following fails
-  while a version is waiting. The follower logs one warning per error streak.
+  while a version is waiting. On a replicated copy, when the head cannot be
+  read and no version is waiting, lag grows from the first failed read until a
+  read succeeds. The follower logs one warning per error streak.
   It also warns once when the target's commit is 15 minutes old and objects
   are still missing, and can warn again after the served position advances.
 - **Retention.** The writer can delete a replaced file after T, and replicated

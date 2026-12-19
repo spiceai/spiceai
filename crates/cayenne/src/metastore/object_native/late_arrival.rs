@@ -47,7 +47,7 @@ pub(super) struct LateArrivalFollower {
 pub(crate) struct LateArrivalLag {
     /// Delay from commit to publication of the last version the follower published.
     pub(crate) settled_ms: u64,
-    /// Unix timestamp of the oldest commit the follower has yet to publish.
+    /// Unix timestamp of the oldest waiting commit or the start of a failed read streak.
     pub(crate) waiting_ms: Option<u64>,
 }
 
@@ -58,6 +58,7 @@ struct Follower {
     target: Option<Target>,
     oldest_unserved: Option<CommitTime>,
     unread_head: Option<CommitTime>,
+    read_failed_since: Option<u64>,
     present: HashSet<Path>,
     waiting_warning: Option<String>,
 }
@@ -226,6 +227,7 @@ impl LateArrivalFollower {
                     target,
                     oldest_unserved,
                     unread_head: None,
+                    read_failed_since: None,
                     present,
                     waiting_warning: None,
                 }),
@@ -264,8 +266,14 @@ impl LateArrivalFollower {
     ) -> CatalogResult<FollowedCommits> {
         let mut follower = self.follower.lock().await;
         let context = Arc::clone(domain.inner.take().await.readers_state());
-        Self::read_tip(&context, &mut follower, &now).await?;
+        let read = Self::read_tip(&context, &mut follower, &now).await;
+        if read.is_err() {
+            follower.read_failed_since.get_or_insert_with(&now);
+        } else {
+            follower.read_failed_since = None;
+        }
         self.lag.lock().waiting_ms = follower.waiting().map(|time| time.waiting_since_ms);
+        read?;
         let missing = self
             .serve_targets(domain, &context, &mut follower, &now)
             .await?;
@@ -462,7 +470,10 @@ impl LateArrivalFollower {
 
 impl Follower {
     fn waiting(&self) -> Option<CommitTime> {
-        self.oldest_unserved.or(self.unread_head)
+        self.oldest_unserved.or(self.unread_head).or_else(|| {
+            self.read_failed_since
+                .map(|since| CommitTime::new(None, since))
+        })
     }
 
     fn note_unread_head(&mut self, now: u64) {
@@ -926,6 +937,78 @@ mod tests {
             1
         );
         assert_eq!(copy.lag_at(first + 2_000), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn failed_head_reads_grow_lag_until_the_copy_recovers() {
+        use crate::catalog::CatalogError;
+        use object_store_sim::{Op, fault::FaultStore};
+
+        let (store, prefix, mut writer) = new_log().await;
+        let committed = 1_767_225_600_000;
+        for file in ["old.vortex", "new.vortex"] {
+            store
+                .put(&data_file_key(file), "file".into())
+                .await
+                .expect("deliver data file");
+        }
+        commit(
+            &mut writer,
+            committed - 1_000,
+            vec![create_table(), add_data_file("old.vortex")],
+        )
+        .await;
+        let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
+        let head = prefix.clone().join("head");
+        let domain = open_domain(Arc::clone(&faults) as Arc<dyn ObjectStore>, prefix).await;
+        let copy = copy(&domain);
+        assert_eq!(served_files(&domain).await, ["old.vortex"]);
+
+        faults.fail_while(Op::GetConditional, move |path| path == &head);
+        commit(&mut writer, committed, replace_data_files(&["new.vortex"])).await;
+        let first = committed + 100;
+        let second = first + WAIT_WARNING_MS;
+        for now in [first, second] {
+            let error = copy
+                .advance(&domain, 0, || now)
+                .await
+                .expect_err("the head read should fail");
+            let CatalogError::LocationUnreachable {
+                source:
+                    object_store::Error::Generic {
+                        store: "FaultStore",
+                        source,
+                    },
+                ..
+            } = error
+            else {
+                panic!("expected the injected storage failure, got {error:?}");
+            };
+            assert_eq!(source.to_string(), "get failed before I/O");
+            assert_eq!(served_files(&domain).await, ["old.vortex"]);
+        }
+        assert_eq!(
+            copy.lag_at(second)
+                .checked_sub(copy.lag_at(first))
+                .expect("lag must not decrease during failed reads"),
+            Duration::from_millis(second - first)
+        );
+        assert_eq!(copy.lag_at(first), Duration::ZERO);
+        assert_eq!(copy.follower.lock().await.waiting_warning, None);
+
+        faults.clear_rules();
+        let recovered = second + 1;
+        let followed = copy
+            .advance(&domain, 0, || recovered)
+            .await
+            .expect("serve the new version after the head is readable");
+        assert_eq!(followed.revision, 1);
+        assert_eq!(served_files(&domain).await, ["new.vortex"]);
+        assert_eq!(copy.lag().waiting_ms, None);
+        let settled = Duration::from_millis(recovered - committed);
+        assert_eq!(copy.lag_at(recovered), settled);
+        assert_eq!(copy.lag_at(recovered + 1_000), settled);
+        assert_eq!(copy.follower.lock().await.waiting_warning, None);
     }
 
     async fn replicate_object(source: &dyn ObjectStore, destination: &dyn ObjectStore, key: &Path) {
