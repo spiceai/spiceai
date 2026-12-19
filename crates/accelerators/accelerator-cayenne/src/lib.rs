@@ -3787,16 +3787,13 @@ impl CayenneAccelerator {
         let Some(declared) = declared else {
             return Ok(None);
         };
-        let partition_by: Vec<String> = source
-            .acceleration()
-            .map(|acceleration| {
-                acceleration
-                    .partition_by
-                    .iter()
-                    .map(|partition| format!("{}\u{0}{}", partition.name, partition.expression))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let partition_by: Vec<String> = source.acceleration().map_or_default(|acceleration| {
+            acceleration
+                .partition_by
+                .iter()
+                .map(|partition| format!("{}\u{0}{}", partition.name, partition.expression))
+                .collect()
+        });
         Ok(Some(
             source_definition(&source.app().name, &declared)
                 .with_key(primary_keys, on_conflict)
@@ -4455,16 +4452,13 @@ fn wrap_with_native_vector_indexes(
 /// order: the entries arrive as a map, and a lookup is answered by the first
 /// index whose columns it pins.
 fn secondary_index_columns(source: &dyn AccelerationSource) -> Vec<Vec<String>> {
-    let mut indexes: Vec<Vec<String>> = source
-        .acceleration()
-        .map(|acceleration| {
-            acceleration
-                .indexes
-                .keys()
-                .map(|columns| columns.iter().map(str::to_string).collect())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut indexes: Vec<Vec<String>> = source.acceleration().map_or_default(|acceleration| {
+        acceleration
+            .indexes
+            .keys()
+            .map(|columns| columns.iter().map(str::to_string).collect())
+            .collect()
+    });
     indexes.sort();
     indexes
 }
@@ -5948,7 +5942,7 @@ impl DataAccelerator for CayenneAccelerator {
                 .as_deref()
                 .map(str::trim)
                 .filter(|sql| !sql.is_empty())
-                .map(|retention_sql| {
+                .map_or_default(|retention_sql| {
                     match runtime_datafusion::retention_sql::parse_retention_sql(
                         source.name(),
                         retention_sql,
@@ -5964,7 +5958,6 @@ impl DataAccelerator for CayenneAccelerator {
                         }
                     }
                 })
-                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -6845,15 +6838,13 @@ fn stored_partitioning_setting_value(stored: &StoredPartitioning) -> String {
 
 /// The dataset's `partition_by` expressions, in order, as configured.
 fn partition_expressions(acceleration: Option<&Acceleration>) -> Vec<String> {
-    acceleration
-        .map(|acceleration| {
-            acceleration
-                .partition_by
-                .iter()
-                .map(|partition| partition.expression.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    acceleration.map_or_default(|acceleration| {
+        acceleration
+            .partition_by
+            .iter()
+            .map(|partition| partition.expression.clone())
+            .collect()
+    })
 }
 
 fn restore_partition_by(stored: &StoredPartitioning) -> String {
@@ -6912,8 +6903,7 @@ fn partition_key_fields(
 ) -> Result<Vec<cayenne::provider::partition_key::PartitionKeyField>> {
     let written = source
         .acceleration()
-        .map(|acceleration| acceleration.partition_by.as_slice())
-        .unwrap_or_default();
+        .map_or_default(|acceleration| acceleration.partition_by.as_slice());
     ensure!(
         written.len() == partition_by.len(),
         InvalidConfigurationSnafu {
@@ -6996,22 +6986,16 @@ fn partition_by_change_in_state_location(
 /// The dataset's `partition_by` entries, in order, as it writes them
 /// ([`cayenne::metadata::partition_by_entry`]).
 fn configured_partition_by_entries(acceleration: Option<&Acceleration>) -> Vec<String> {
-    acceleration
-        .map(|acceleration| {
-            acceleration
-                .partition_by
-                .iter()
-                .enumerate()
-                .map(|(index, partition)| {
-                    cayenne::metadata::partition_by_entry(
-                        index,
-                        &partition.name,
-                        &partition.expression,
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    acceleration.map_or_default(|acceleration| {
+        acceleration
+            .partition_by
+            .iter()
+            .enumerate()
+            .map(|(index, partition)| {
+                cayenne::metadata::partition_by_entry(index, &partition.name, &partition.expression)
+            })
+            .collect()
+    })
 }
 
 /// Refuses acceleration data stored under a different partitioning than the

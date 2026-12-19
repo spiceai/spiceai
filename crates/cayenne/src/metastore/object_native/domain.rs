@@ -40,6 +40,25 @@ use prost::Message;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+tokio::task_local! {
+    static REPLICA_CATALOG_VIEW: ReplicaCatalogView;
+}
+
+/// The catalog state a provider has adopted for scans, even when the shared
+/// log has already followed another commit.
+#[derive(Clone)]
+pub(crate) struct ReplicaCatalogView {
+    pub(crate) followed: crate::catalog::FollowedCommits,
+    pub(crate) reader: Arc<DatasetStateReader>,
+    domain: Arc<Domain>,
+}
+
+impl ReplicaCatalogView {
+    pub(crate) async fn scope<F: std::future::Future>(&self, read: F) -> F::Output {
+        REPLICA_CATALOG_VIEW.scope(self.clone(), read).await
+    }
+}
+
 impl Domain {
     /// The dataset this log holds; empty for the name registry.
     pub(super) fn dataset_name(&self) -> &str {
@@ -59,6 +78,16 @@ impl Domain {
             Head::Writer(writer) if inner.stop.is_none() => Some(writer.state().head.lease),
             _ => None,
         }
+    }
+
+    /// [`Self::writer_generation`] as of the last time the log's state was
+    /// returned: read without waiting for a commit in flight.
+    pub(super) fn published_writer_generation(&self) -> Option<u64> {
+        let generation = self
+            .inner
+            .writer_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        (generation != 0).then_some(generation)
     }
 
     /// The generation this process took the log over at and commits under,
@@ -184,8 +213,9 @@ impl Domain {
         }
     }
 
-    /// Record this log as a member of its unit, which renews the unit's lease
-    /// from now on and opens its data writes once every member is written.
+    /// Record this log as a member of its unit, whose keeper renews the unit's
+    /// lease from now on and opens its data writes once every member is
+    /// written.
     pub(super) async fn join_unit(self: &Arc<Self>) {
         if let Some(unit) = &self.unit {
             unit.join(self).await;
@@ -444,6 +474,11 @@ impl Domain {
     /// The state is the committed one, unless the caller reads the buffered
     /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        if let Ok(Some(reader)) = REPLICA_CATALOG_VIEW.try_with(|view| {
+            std::ptr::eq(self, Arc::as_ptr(&view.domain)).then(|| Arc::clone(&view.reader))
+        }) {
+            return Ok(reader);
+        }
         let buffered = crate::catalog::reads_buffered();
         let published = if buffered {
             self.inner.published_buffered()
@@ -455,6 +490,19 @@ impl Domain {
         }
         // A returned lease of a log that serves reads holds the state it published.
         Ok(Arc::clone(self.take_serving().await?.state_for_read()))
+    }
+
+    pub(super) async fn follow_replica_view(
+        self: &Arc<Self>,
+        served: u64,
+    ) -> CatalogResult<ReplicaCatalogView> {
+        let mut inner = self.inner.take().await;
+        let followed = inner.follow(served).await?;
+        Ok(ReplicaCatalogView {
+            followed,
+            reader: Arc::clone(inner.readers_state()),
+            domain: Arc::clone(self),
+        })
     }
 
     /// Initialization owns its retry loop, so it must not wait inside a read
@@ -572,7 +620,7 @@ impl Domain {
                             },
                         });
                     }
-                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
+                    let message = reading_back.map_or_default(|(_, message, _)| message);
                     return Err(CatalogError::InvalidOperationNoSource { message });
                 }
             }
@@ -717,6 +765,7 @@ impl Domain {
                 lending: std::sync::atomic::AtomicBool::new(false),
                 immediate,
                 reserved: std::sync::atomic::AtomicBool::new(false),
+                writer_generation: std::sync::atomic::AtomicU64::new(inner.writer_generation()),
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
                 published_buffered: arc_swap::ArcSwapOption::empty(),
@@ -1297,6 +1346,15 @@ impl Inner {
             )
             .with_anchor(self.reader.anchor.clone()),
         );
+    }
+
+    /// The generation this process writes the log at, while it writes it and
+    /// the log accepts changes; 0 otherwise.
+    pub(super) fn writer_generation(&self) -> u64 {
+        match &self.head {
+            Head::Writer(writer) if self.stop.is_none() => writer.state().head.lease,
+            _ => 0,
+        }
     }
 
     /// The committed state, which reads that readers share are served from.
@@ -2629,8 +2687,7 @@ impl BlobHolds {
         self.0
             .lock()
             .get(table_id)
-            .map(|keys| keys.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|keys| keys.iter().cloned().collect())
     }
 }
 

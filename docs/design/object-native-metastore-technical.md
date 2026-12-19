@@ -180,8 +180,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
-| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started, except during a version switch that loads lookup indexes | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -417,7 +417,20 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   twelfth of the lease duration early to cover clock-rate differences
   (direction document, decision G1). Past the gate, writes are refused with
   an error naming the writer. The runtime is told this instance stopped
-  writing only if no renewal lands within one more lease duration.
+  writing only if no renewal lands within one more lease duration. The holder
+  renews from the moment it takes the lease, while its logs still load at
+  startup or as it takes them over from another instance, so a load that
+  outlasts the lease does not lapse it (`standby-slow-load`; the
+  `standby-slow-load-renew-after-load` control renews only after the takeover,
+  and a healthy holder loses its lease). Each renewal is due a renewal period
+  after the previous one started, however long that one took, and at once when
+  it leaves less than a period; an open that finds a renewal due makes it
+  first. A renewal moves the gate's deadline only once the unit's lease and
+  every member's own lease are renewed, and the keeper's pass moves writes
+  already open to it as it lands. A standby that takes members over renews the
+  lease while each log loads again, under the same lock as every other change
+  to the lease state. No renewal waits for a commit in flight: each log
+  publishes the generation it is written at whenever its state is returned.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
@@ -470,10 +483,13 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
 - **Lease timing affects availability only.** A standby that takes the lease
   early, while the holder still renews, makes two instances ingest briefly, but
   the generation in the head fences the old one, and no safety property breaks.
-  After the holder fails, some instance is ingesting again within the lease
-  duration.
+  After the holder fails, a standby takes the lease once it has seen the lease
+  unchanged for the lease duration, which starts at most a renewal period after
+  the failure, and ingests once its logs load. A holder whose logs load for
+  longer than the lease keeps the lease meanwhile, so no standby takes over a
+  slow load.
 
-Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`.
+Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`, `standby-slow-load`, `standby-slow-load-renew-after-load` (renewal while the logs load, above).
 
 ### Instances sharing a location
 
@@ -569,8 +585,18 @@ same way; see
 ## Readers
 
 - **A replica confirms the head when a query needs it.** Every query serves at
-  least each commit acknowledged S (the view lag) before it started: it reuses
-  a scan view whose head read was sent at most S before the query arrived, or
+  least each commit acknowledged S (the view lag) before it started, except
+  during a version switch that loads lookup indexes. The switch publishes the
+  index together with the file list, schema, and statistics. A bounded replica
+  serves the previous version until the switch completes, even past S, and
+  `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that cannot load leaves its
+  files readable in full at the new version. A load with no bytes received or
+  run decoded for G drops its unfinished runs. S = 0 waits for the switch to
+  the confirmed version, even if a newer version is already loading. G limits
+  the confirming GET and serves as the run's idle window.
+  Bounding the switch by the freshness target is a possible follow-up.
+  A query reuses a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only
   `changes` dataset's writer reuses a view for, and it applies to every
@@ -593,8 +619,9 @@ same way; see
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
-  GET's send, on its own clock. A read error after that is reported as the
-  query having outlived its files
+  GET's send, on its own clock. While serving the previous version during an
+  index load, it keeps that version's deadline. A read error after that is
+  reported as the query having outlived its files
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Cost.** An unchanged head costs one GET with no body. Readers outnumber
   writers, which is why a poll is one GET. Every system surveyed (SlateDB, Lance,
@@ -1581,13 +1608,16 @@ Model: blob retirement is the data-file retirement the `data-files-retire*` runs
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within max(S, G), **counted from
-when the confirming GET was sent**: a reused view's GET was sent at most S
+A query normally starts from a state confirmed current within max(S, G),
+**counted from when the confirming GET was sent**. A reused view's GET was sent at most S
 before the query arrived, and a query that waits for a GET is answered within
 G of its send. Every data file that state references was live at the
 confirmation, so the sweep deletes it no earlier than T after a later removal,
-and the query can read for at least T − max(S, G). After that it gets its rows
-or an error, never other rows ([Readers](#readers)). A query that outlives the
+and the query can read for at least T − max(S, G). During a switch that
+loads lookup indexes, a bounded query keeps the previous version's
+confirmation time. A strict query's wait for the switch counts against
+retention from the confirming GET's send. After its deadline a query gets its rows or an error,
+never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.
 

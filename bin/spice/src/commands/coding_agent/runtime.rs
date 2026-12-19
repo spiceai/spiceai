@@ -423,13 +423,12 @@ async fn served_spicepods(ctx: &RuntimeContext) -> Vec<String> {
     response
         .json::<Vec<crate::commands::pods::SpicepodStatus>>()
         .await
-        .map(|spicepods| {
+        .map_or_default(|spicepods| {
             spicepods
                 .into_iter()
                 .filter_map(|spicepod| spicepod.name)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The name of the Spicepod in `dir`, when there is one that names itself.

@@ -31,6 +31,7 @@ use arrow_tools::batch_bytes::RetainedBytes;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ColumnStatistics, Result, Statistics, exec_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::projection::ProjectionExprs;
@@ -66,12 +67,17 @@ const MIN_KEPT_BYTES: usize = 4 * 1024;
 /// [`MIN_KEPT_BYTES`] for a smaller batch, not counting what they share with
 /// it. So they add no more than the table's rows in memory take, plus that
 /// floor for each batch, and the table bounds those rows by writing them to
-/// files. A column that does not fit is computed for each scan that reads it.
+/// files. Columns made by [`Self::counted_in`] a memory pool are counted
+/// there too, and kept only while the pool has room for them. A column that
+/// does not fit is computed for each scan that reads it.
 #[derive(Default)]
 pub(crate) struct KeptJsonKeys {
     /// Held while a column is computed, so scans that read one key of a batch
     /// at the same time compute it once. Never held across an `await`.
     columns: Mutex<Vec<KeptColumn>>,
+    /// What `columns` hold beyond their batch, counted in a memory pool and
+    /// returned to it when the columns drop. `None` counts nothing.
+    memory: Option<MemoryReservation>,
     /// Rows whose documents were read to compute a column.
     #[cfg(test)]
     rows_read: std::sync::atomic::AtomicUsize,
@@ -84,6 +90,15 @@ struct KeptColumn {
 }
 
 impl KeptJsonKeys {
+    /// No columns yet. What is kept later is counted in the pool `memory`
+    /// counts in, and a column that pool refuses is not kept.
+    pub(crate) fn counted_in(memory: &MemoryReservation) -> Self {
+        Self {
+            memory: Some(memory.new_empty()),
+            ..Self::default()
+        }
+    }
+
     /// `key` for every row of `rows`, the batch these columns belong to.
     fn column(&self, key: &JsonKeyColumn, rows: &RecordBatch) -> Result<ArrayRef> {
         let mut columns = self.columns.lock();
@@ -97,7 +112,7 @@ impl KeptJsonKeys {
             // The type read last is the one kept, if it fits.
             let values = arrow::compute::cast(&values, key.field.data_type())?;
             let held = columns.remove(at);
-            if !Self::keep(&mut columns, key, &values, rows) {
+            if !self.keep(&mut columns, key, &values, rows) {
                 columns.insert(at, held);
             }
             return Ok(values);
@@ -121,22 +136,25 @@ impl KeptJsonKeys {
             read
         };
         if text_key.is_none() {
-            Self::keep(&mut columns, key, &read, rows);
+            self.keep(&mut columns, key, &read, rows);
             return Ok(read);
         }
         let mut answers = key.values_from_text(&read)?;
         answers.shrink_to_fit();
         // The answers first: they are what the next such query asks for.
-        Self::keep(&mut columns, key, &answers, rows);
+        self.keep(&mut columns, key, &answers, rows);
         if held_text.is_none() {
-            Self::keep(&mut columns, read_key, &read, rows);
+            self.keep(&mut columns, read_key, &read, rows);
         }
         Ok(answers)
     }
 
-    /// Adds `values` to `columns` if all of them then fit the batch's bound,
-    /// and says whether it did.
+    /// Adds `values` to `columns`, the columns kept here, if all of them then
+    /// fit the batch's bound and the memory pool counts them, and says whether
+    /// it did. The pool's count is left at what `columns` held when it did
+    /// not.
     fn keep(
+        &self,
         columns: &mut Vec<KeptColumn>,
         key: &JsonKeyColumn,
         values: &ArrayRef,
@@ -150,7 +168,11 @@ impl KeptJsonKeys {
         }
         bytes.add_array(values.as_ref());
         let held_by_columns = bytes.buffer_bytes().saturating_sub(held_by_rows);
-        let fits = held_by_columns <= held_by_rows.max(MIN_KEPT_BYTES);
+        let fits = held_by_columns <= held_by_rows.max(MIN_KEPT_BYTES)
+            && self
+                .memory
+                .as_ref()
+                .is_none_or(|memory| memory.try_resize(held_by_columns).is_ok());
         if fits {
             columns.push(KeptColumn {
                 key: key.clone(),
@@ -172,16 +194,17 @@ impl KeptJsonKeys {
         rows: &RecordBatch,
     ) -> std::result::Result<Self, arrow::error::ArrowError> {
         let whole = self.columns.lock().clone();
+        let of_selected = Self {
+            memory: self.memory.as_ref().map(MemoryReservation::new_empty),
+            ..Self::default()
+        };
         let mut columns = Vec::with_capacity(whole.len());
         for column in whole {
             let values = arrow::compute::filter(column.values.as_ref(), selected)?;
-            Self::keep(&mut columns, &column.key, &values, rows);
+            of_selected.keep(&mut columns, &column.key, &values, rows);
         }
-        Ok(Self {
-            columns: Mutex::new(columns),
-            #[cfg(test)]
-            rows_read: std::sync::atomic::AtomicUsize::new(0),
-        })
+        *of_selected.columns.lock() = columns;
+        Ok(of_selected)
     }
 
     /// Adds what the kept columns hold to `bytes`.

@@ -27,6 +27,8 @@ use crate::json_shred::CayenneJsonKeyRewrite;
 use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use arrow::array::{Int64Array, StringArray};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use object_store::memory::InMemory;
 use std::fmt::Write as _;
@@ -44,6 +46,16 @@ fn schema() -> SchemaRef {
 /// A table in the object-native location of an in-memory store, with `config`
 /// and, when `keyed`, the primary key `id` whose later rows replace earlier ones.
 async fn table(name: &str, keyed: bool, config: VortexConfig) -> CayenneTableProvider {
+    table_in(name, keyed, config, SessionContext::new().runtime_env()).await
+}
+
+/// [`table`], counting the memory of its rows in the pool of `runtime_env`.
+async fn table_in(
+    name: &str,
+    keyed: bool,
+    config: VortexConfig,
+    runtime_env: Arc<RuntimeEnv>,
+) -> CayenneTableProvider {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog = ObjectNativeCatalog::open_or_create_at(
         Arc::clone(&bucket),
@@ -59,7 +71,7 @@ async fn table(name: &str, keyed: bool, config: VortexConfig) -> CayenneTablePro
         new_dataset_folder(name)
     );
     let key = || vec!["id".to_string()];
-    CayenneTableProviderBuilder::new(Arc::new(catalog), SessionContext::new().runtime_env())
+    CayenneTableProviderBuilder::new(Arc::new(catalog), runtime_env)
         .with_object_store(ObjectStoreConfig {
             url: url::Url::parse(&data_url).expect("data url"),
             store: bucket,
@@ -495,5 +507,117 @@ async fn the_kept_columns_are_counted_and_bounded_by_the_rows() {
         provider.inline_cache_resident_bytes(),
         0,
         "the kept columns go with the rows"
+    );
+}
+
+/// The columns kept for inline rows are counted in the memory pool that counts
+/// the rows, beside them. While the pool has no room a query's columns are not
+/// kept: it reads the documents and answers the same, and so does the next.
+/// Once the pool has room they are kept and counted, and the count goes when
+/// the rows do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kept_columns_are_counted_in_the_memory_pool_and_not_kept_while_it_is_full() {
+    const POOL_BYTES: usize = 1024 * 1024 * 1024;
+    const ROWS: usize = 1_000;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_BYTES));
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("runtime env");
+    let provider = table_in(
+        "inline_keys_pool",
+        false,
+        VortexConfig::default(),
+        runtime_env,
+    )
+    .await;
+    let resident =
+        || usize::try_from(provider.inline_cache_resident_bytes()).expect("the bytes fit a usize");
+    let before_rows = pool.reserved();
+    insert_batch(&provider, rows(0..1_000, 4)).await;
+    // The session's queries count their own memory in another pool, so the
+    // table's pool holds only what the table keeps.
+    let ctx = session(&provider, false);
+    plan(&ctx, STATUS_BY_PATH).await;
+    let rows_alone = resident();
+    let rows_counted = pool.reserved();
+    assert!(
+        rows_alone > 0 && rows_counted > before_rows,
+        "precondition: the rows are inline and the pool counts them: {rows_alone} bytes, {before_rows} then {rows_counted} counted"
+    );
+
+    // Something else holds everything the pool has left.
+    let other = MemoryConsumer::new("everything else").register(&pool);
+    other.grow(POOL_BYTES - rows_counted);
+    for query in 1..=2 {
+        assert_eq!(counted(&ctx, STATUS_BY_PATH).await, 1_000);
+        assert_eq!(
+            documents_read(&provider),
+            vec![(ROWS, 2 * ROWS * query)],
+            "query {query} reads each document once for each of its two keys"
+        );
+    }
+    let kept = || {
+        provider
+            .inlined_cache
+            .load()
+            .json_keys()
+            .map(json_shred::KeptJsonKeys::columns_kept)
+            .sum::<usize>()
+    };
+    assert_eq!(kept(), 0, "no column is kept while the pool has no room");
+    assert_eq!(
+        (resident(), pool.reserved()),
+        (rows_alone, POOL_BYTES),
+        "the table holds its rows alone, and nothing is counted past the pool's limit"
+    );
+
+    drop(other);
+    assert_eq!(pool.reserved(), rows_counted);
+    assert_eq!(counted(&ctx, STATUS_BY_PATH).await, 1_000);
+    let with_keys = resident();
+    assert!(
+        kept() >= 2 && with_keys >= rows_alone + ROWS * (16 + 8),
+        "with room, a string view and an integer per row are kept: {} column(s), {rows_alone} then {with_keys} bytes",
+        kept()
+    );
+    assert_eq!(
+        pool.reserved() - rows_counted,
+        with_keys - rows_alone,
+        "the pool counts what the kept columns hold beside the rows"
+    );
+    let read = documents_read(&provider);
+    assert_eq!(read, vec![(ROWS, 2 * ROWS * 3)]);
+    assert_eq!(counted(&ctx, STATUS_BY_PATH).await, 1_000);
+    assert_eq!(
+        documents_read(&provider),
+        read,
+        "the kept columns answer the next query"
+    );
+
+    provider
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the inline rows to a file");
+    // A scan after the flush replaces the table's cached scan input, the last
+    // holder of the flushed rows and their columns.
+    let groups: usize = ctx
+        .sql(STATUS_BY_PATH)
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(
+        groups, 6,
+        "three paths, each with two statuses, from the file"
+    );
+    assert_eq!(
+        (resident(), pool.reserved()),
+        (0, before_rows),
+        "the columns' count goes with the rows"
     );
 }

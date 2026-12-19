@@ -457,7 +457,9 @@ impl ToolUsingChat {
                     "Tool-use recursion limit reached. Will call model, but not process further"
                 );
                 return Ok(ToolLoopResponse::without_tools(
-                    self.inner_chat.chat_request(req).await?,
+                    self.inner_chat
+                        .chat_request(without_orphan_tool_choice(req))
+                        .await?,
                 ));
             }
 
@@ -586,7 +588,10 @@ impl ToolUsingChat {
             tracing::debug!(
                 "Tool-use recursion limit reached. Will call model, but not process further"
             );
-            return self.inner_chat.chat_stream(req).await;
+            return self
+                .inner_chat
+                .chat_stream(without_orphan_tool_choice(req))
+                .await;
         }
 
         // Append spiced runtime tools to the request. Avoid clone if no runtime tools.
@@ -836,8 +841,10 @@ fn allowed_function_name(tool: &Value) -> Option<&str> {
 }
 
 /// `req` without its `tool_choice` and `parallel_tool_calls` when it offers no tools: a request
-/// with `tool_choice: none` that gets no runtime tools would otherwise carry tool settings and no
-/// tools, which a provider may reject (issue #14821).
+/// with `tool_choice: none` that gets no runtime tools, or the last round of a streamed tool loop
+/// once `tool_recursion_limit` is reached (that round is built from the client's request, which
+/// may carry a `tool_choice` and no tools), would otherwise carry tool settings and no tools,
+/// which a provider rejects (issue #14821).
 fn without_orphan_tool_choice(mut req: CreateChatCompletionRequest) -> CreateChatCompletionRequest {
     if req.tools.as_ref().is_none_or(Vec::is_empty) {
         req.tool_choice = None;
