@@ -1576,7 +1576,7 @@ mod tests {
         lane.index = 1;
         unanswered(&mut lane, &stager);
         stager.queue(export(&stager, 10));
-        let late = tokio::time::Instant::now() + Duration::from_millis(20);
+        let overdue_at = tokio::time::Instant::now() + Duration::from_millis(20);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(
             lane.take_batch(Some(CARRIED))
@@ -1584,11 +1584,19 @@ mod tests {
             None,
             "premise: the late batch waits for the lane's batch to be answered"
         );
-        assert_eq!(late_wake(&stager, 1), Some(late), "premise: already late");
+        assert_eq!(
+            late_wake(&stager, 1),
+            Some(overdue_at),
+            "premise: already late"
+        );
         assert_eq!(lane.late_wake(Some(CARRIED)), None);
-        assert_eq!(lane.late_wake(None), Some(late), "a batch of data files");
+        assert_eq!(
+            lane.late_wake(None),
+            Some(overdue_at),
+            "a batch of data files"
+        );
         lane.in_flight.clear();
-        assert_eq!(lane.late_wake(Some(CARRIED)), Some(late));
+        assert_eq!(lane.late_wake(Some(CARRIED)), Some(overdue_at));
     }
 
     /// Recording a staging time wakes the lanes waiting, so one sleeping on a
