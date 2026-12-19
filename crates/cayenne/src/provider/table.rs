@@ -18619,7 +18619,7 @@ impl CayenneTableProvider {
             encode_budget,
             routing,
             observe_full_text,
-            lookup_runs_in_commit,
+            lookup_runs,
             max_shards,
             sorted_input,
             marks_unsketched,
@@ -19268,7 +19268,8 @@ impl CayenneTableProvider {
         // The write's files are complete; its caller makes them visible next.
         if let Some((state, observer)) = index_observer {
             // A rewrite replaces files: it is covered before its caller swaps it in.
-            let commit_key = lookup_runs_in_commit.then_some(snapshot_id);
+            let commit_key = (lookup_runs == super::delta_encoding::LookupRunCommit::WithData)
+                .then_some(snapshot_id);
             state.finish_write(&observer, commit_key).await;
         }
 
@@ -71405,8 +71406,8 @@ mod tests {
             let checkpoint = std::pin::pin!(provider.checkpoint_mem_tier());
             tokio::select! {
                 result = checkpoint => panic!("checkpoint returned before the held run PUT: {result:?}"),
-                held = tokio::time::timeout(Duration::from_secs(10), faults.wait_held(None)) => {
-                    held.expect("checkpoint reaches the held run PUT");
+                reached = tokio::time::timeout(Duration::from_secs(10), faults.wait_held(None)) => {
+                    reached.expect("checkpoint reaches the held run PUT");
                 }
             }
         }

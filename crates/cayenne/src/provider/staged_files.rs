@@ -1119,7 +1119,7 @@ impl CayenneTableProvider {
                 None,
                 WritePolicy {
                     fan_out: EncodeFanOut::PerCaller,
-                    lookup_runs_in_commit: false,
+                    lookup_runs: super::delta_encoding::LookupRunCommit::AfterData,
                     ..WritePolicy::DELTA
                 },
             )

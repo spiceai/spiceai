@@ -3524,15 +3524,13 @@ impl PersistedRuns {
                     // before sync ever saw it. Read its file list only after
                     // observing the registration, so aborted writes add no
                     // entries to the coverage map.
-                    let files = match known {
-                        Some(files) => files,
-                        None => {
-                            let Some(files) = self.describe(&self.path(key, &id.1), &id.1).await
-                            else {
-                                continue;
-                            };
-                            CoveredFiles::from(files)
-                        }
+                    let files = if let Some(files) = known {
+                        files
+                    } else {
+                        let Some(files) = self.describe(&self.path(key, &id.1), &id.1).await else {
+                            continue;
+                        };
+                        CoveredFiles::from(files)
                     };
                     if waiting
                         .is_some_and(|waiting| files.iter().any(|file| waiting.contains(file)))
@@ -5561,12 +5559,12 @@ mod tests {
         assert_eq!(state.published().rows, 1);
         let output = std::fs::read_to_string(log.path()).expect("read debug log");
         let expected = "Memory was refused for 2 secondary index runs for dataset 'keyed', so the writer registers them later";
-        let observed: Vec<_> = output
+        let refusals: Vec<_> = output
             .lines()
             .filter(|line| line.contains(expected))
             .collect();
-        eprintln!("refusal debug events: {observed:?}");
-        assert_eq!(observed.len(), 1);
+        eprintln!("refusal debug events: {refusals:?}");
+        assert_eq!(refusals.len(), 1);
     }
 
     /// A large append waits for sorting only when its runs can ride the data commit.
@@ -5647,12 +5645,11 @@ mod tests {
                 let rows_on_return = ready.then(|| state.published().rows);
                 release.send(()).expect("release the worker");
                 blocker.await.expect("join the worker");
-                let rows_on_return = match rows_on_return {
-                    Some(published) => published,
-                    None => {
-                        finish.await;
-                        state.published().rows
-                    }
+                let rows_on_return = if let Some(published) = rows_on_return {
+                    published
+                } else {
+                    finish.await;
+                    state.published().rows
                 };
                 returned_while_blocked.push((name, ready));
                 let expected = if name == "object-native" { rows } else { 0 };

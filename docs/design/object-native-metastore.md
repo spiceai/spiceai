@@ -166,8 +166,8 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   the files it indexes. The first reader of that version can load the run as
   it follows the head. The model checks that registered run objects exist and
   the files covered by a data commit's run are live in that record (model:
-  `index-runs`, `index-runs-register-before-files-live`). Staged ingest
-  registers runs separately (#17654), as do read-back builds and runtime merges.
+  `index-runs`, `index-runs-register-before-files-live`). Read-back
+  builds and runtime merges register their runs separately.
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,
