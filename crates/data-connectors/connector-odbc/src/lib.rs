@@ -22,9 +22,10 @@ limitations under the License.
 pub mod odbc;
 pub mod odbcconn;
 pub mod odbcpool;
+pub mod postgres_session;
 
 use crate::odbc::ODBCTableFactory;
-use crate::odbcconn::{ODBCDbConnectionPool, SqlCheck};
+use crate::odbcconn::SqlCheck;
 use crate::odbcpool::ODBCPool;
 use async_trait::async_trait;
 use data_components::Read;
@@ -78,14 +79,11 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-pub struct ODBC<'a>
-where
-    'a: 'static,
-{
-    odbc_factory: ODBCTableFactory<'a>,
+pub struct ODBC {
+    odbc_factory: ODBCTableFactory,
 }
 
-impl std::fmt::Debug for ODBC<'_> {
+impl std::fmt::Debug for ODBC {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ODBC").finish_non_exhaustive()
     }
@@ -415,7 +413,7 @@ impl DataConnectorFactory for ODBCFactory {
             };
             let dialect = dialect?;
 
-            let pool: Arc<ODBCDbConnectionPool> = Arc::new(
+            let pool = Arc::new(
                 ODBCPool::new(params.parameters.to_secret_map())
                     .context(UnableToCreateODBCConnectionPoolSnafu)?
                     .with_sql_check(sql_check),
@@ -447,10 +445,7 @@ pub fn factory() -> Arc<dyn DataConnectorFactory> {
 }
 
 #[async_trait]
-impl<'a> DataConnector for ODBC<'a>
-where
-    'a: 'static,
-{
+impl DataConnector for ODBC {
     fn as_any(&self) -> &dyn Any {
         self
     }

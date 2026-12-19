@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use crate::odbcconn::ODBCDbConnectionPool;
+use crate::odbcpool::ODBCPool;
 use async_trait::async_trait;
 use data_components::function_support::FunctionSupport;
 use datafusion::{
@@ -35,21 +36,18 @@ pub enum Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-pub struct ODBCTableFactory<'a> {
-    pool: Arc<ODBCDbConnectionPool<'a>>,
+pub struct ODBCTableFactory {
+    pool: Arc<ODBCPool>,
     dialect: Option<Arc<dyn Dialect + Send + Sync>>,
     function_support: Option<FunctionSupport>,
 }
 
-impl<'a> ODBCTableFactory<'a>
-where
-    'a: 'static,
-{
+impl ODBCTableFactory {
+    /// Each table sends a time in a named zone by the rule of `pool`
+    /// ([`ODBCPool::zoned_timestamps`]): the server's, for a connection to `PostgreSQL`, whose
+    /// session the pool runs in UTC.
     #[must_use]
-    pub fn new(
-        pool: Arc<ODBCDbConnectionPool<'a>>,
-        dialect: Option<Arc<dyn Dialect + Send + Sync>>,
-    ) -> Self {
+    pub fn new(pool: Arc<ODBCPool>, dialect: Option<Arc<dyn Dialect + Send + Sync>>) -> Self {
         Self {
             pool,
             dialect,
@@ -69,16 +67,13 @@ where
 }
 
 #[async_trait]
-impl<'a> Read for ODBCTableFactory<'a>
-where
-    'a: 'static,
-{
+impl Read for ODBCTableFactory {
     async fn table_provider(
         &self,
         table_reference: TableReference,
     ) -> Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>> {
         let pool = Arc::clone(&self.pool);
-        let dyn_pool: Arc<ODBCDbConnectionPool<'a>> = pool;
+        let dyn_pool: Arc<ODBCDbConnectionPool<'static>> = pool;
 
         #[expect(
             clippy::disallowed_methods,
@@ -98,6 +93,8 @@ where
         } else {
             table
         };
+        // Reading the schema above opened a connection, which found the pool's rule.
+        let table = table.with_zoned_timestamps(self.pool.zoned_timestamps().await?);
         // `create_spice_federated_table_provider` installs the policy on the
         // scan's own filter pushdown as well as on the federation decision.
         let schema = table.schema();

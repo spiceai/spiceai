@@ -16,12 +16,15 @@ limitations under the License.
 
 use crate::odbcconn::ODBCConnection;
 use crate::odbcconn::{ODBCDbConnection, ODBCParameter, SqlCheck};
+use crate::postgres_session;
 use async_trait::async_trait;
 use datafusion_table_providers::sql::db_connection_pool::{DbConnectionPool, JoinPushDown};
+use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
 use odbc_api::{Connection, ConnectionOptions, Environment, sys::AttrConnectionPooling};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
 use snafu::prelude::*;
+use std::sync::OnceLock;
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -51,6 +54,15 @@ pub enum Error {
 
     #[snafu(display("Invalid parameter: {parameter_name}"))]
     InvalidParameterError { parameter_name: String },
+
+    #[snafu(display("Failed to prepare the ODBC connection for its server: {source}"))]
+    PostgresSession { source: postgres_session::Error },
+
+    #[snafu(display(
+        "The ODBC pool handed out a connection without preparing it for its server. Report a bug \
+         at https://github.com/spiceai/spiceai/issues"
+    ))]
+    ServerNotPrepared,
 }
 
 pub struct ODBCPool {
@@ -59,6 +71,9 @@ pub struct ODBCPool {
     connection_string: String,
     connection_id: String,
     sql_check: Option<SqlCheck>,
+    /// Set by the first connection: the rule of zoned timestamps of a `PostgreSQL` server, or
+    /// `None` for another one. One pool reaches one server.
+    zoned_timestamps: Arc<OnceLock<Option<ZonedTimestamps>>>,
 }
 
 fn hash_string(val: &str) -> String {
@@ -93,7 +108,31 @@ impl ODBCPool {
             connection_id,
             pool: &ENV,
             sql_check: None,
+            zoned_timestamps: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// The rule of zoned timestamps for the pool's tables: the server's, for a connection to
+    /// `PostgreSQL`, whose session every connection runs in UTC
+    /// ([`postgres_session::prepare_connection`]), and `None` for any other server, whose
+    /// tables send each time as the dialect writes it.
+    ///
+    /// The first connection the pool opens finds the rule; this opens one if the pool has not.
+    ///
+    /// # Errors
+    ///
+    /// When the pool cannot open a connection.
+    pub async fn zoned_timestamps(
+        &self,
+    ) -> Result<Option<ZonedTimestamps>, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(rule) = self.zoned_timestamps.get() {
+            return Ok(rule.clone());
+        }
+        drop(DbConnectionPool::<Connection<'static>, ODBCParameter>::connect(self).await?);
+        match self.zoned_timestamps.get() {
+            Some(rule) => Ok(rule.clone()),
+            None => Err(Box::new(Error::ServerNotPrepared)),
+        }
     }
 
     /// Runs `sql_check` on the SQL text of every statement before a
@@ -118,10 +157,22 @@ where
     async fn connect(
         &self,
     ) -> Result<Box<ODBCDbConnection<'a>>, Box<dyn std::error::Error + Send + Sync>> {
-        let cxn = self.pool.connect_with_connection_string(
-            &self.connection_string,
-            ConnectionOptions::default(),
-        )?;
+        // Connecting and preparing the session are blocking calls into the driver.
+        let env = self.pool;
+        let connection_string = self.connection_string.clone();
+        let zoned_timestamps = Arc::clone(&self.zoned_timestamps);
+        let cxn = tokio::task::spawn_blocking(
+            move || -> Result<Connection<'static>, Box<dyn std::error::Error + Send + Sync>> {
+                let cxn = env.connect_with_connection_string(
+                    &connection_string,
+                    ConnectionOptions::default(),
+                )?;
+                postgres_session::prepare_connection(&cxn, &zoned_timestamps)
+                    .context(PostgresSessionSnafu)?;
+                Ok(cxn)
+            },
+        )
+        .await??;
 
         let odbc_cxn = ODBCConnection {
             conn: Arc::new(cxn.into()),
@@ -134,5 +185,30 @@ where
 
     fn join_push_down(&self) -> JoinPushDown {
         JoinPushDown::AllowedFor(self.connection_id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ODBCPool;
+    use secrecy::SecretString;
+    use std::collections::HashMap;
+
+    /// A pool that cannot open a connection gives its tables no rule, rather than the rule of a
+    /// server other than `PostgreSQL`: only a prepared connection decides which rule applies.
+    #[tokio::test]
+    async fn a_pool_that_cannot_connect_has_no_rule_to_give() {
+        let pool = ODBCPool::new(HashMap::from([(
+            "connection_string".to_string(),
+            SecretString::from("Driver={Spice test driver that is not installed};Server=127.0.0.1"),
+        )]))
+        .expect("a pool");
+        pool.zoned_timestamps()
+            .await
+            .expect_err("no driver, so no connection and no rule");
+        assert!(
+            pool.zoned_timestamps.get().is_none(),
+            "a failed connection decides nothing"
+        );
     }
 }
