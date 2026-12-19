@@ -52,7 +52,6 @@ use arrow_flight::{
 };
 use governor::Quota;
 use prost::Message;
-use rand::RngExt;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
@@ -134,10 +133,9 @@ fn generate_pki(tag: &str) -> TestPki {
     }
 }
 
-fn random_ports() -> (u16, u16, u16) {
-    let mut rng = rand::rng();
-    let http: u16 = rng.random_range(50000..60000);
-    (http, http + 1, http + 2)
+fn server_ports() -> (u16, u16, u16) {
+    let [http, flight, metrics] = crate::utils::free_ports();
+    (http, flight, metrics)
 }
 
 /// Spin up a `Runtime` listening on the given ports with TLS +
@@ -196,6 +194,12 @@ async fn start_runtime_with_mtls(
         ))
         .await
     });
+
+    // HTTP can answer before Flight binds, and a Flight connection refused here
+    // would pass the tests that expect a rejected certificate.
+    crate::listener::wait_for_listener(flight_port)
+        .await
+        .expect("the Flight server accepts connections");
 }
 
 /// Build a reqwest HTTPS client that trusts `ca_pem` and (optionally)
@@ -342,7 +346,7 @@ async fn test_public_mtls_required_channel_mode() -> Result<(), anyhow::Error> {
 
             let pki = generate_pki("primary");
             let foreign = generate_pki("foreign");
-            let (http_port, flight_port, metrics_port) = random_ports();
+            let (http_port, flight_port, metrics_port) = server_ports();
             tracing::debug!(
                 "mTLS ports: http={http_port}, flight={flight_port}, metrics={metrics_port}"
             );
@@ -508,7 +512,7 @@ async fn test_public_mtls_required_anonymous_mode() -> Result<(), anyhow::Error>
             let _span_guard = span.enter();
 
             let pki = generate_pki("anon");
-            let (http_port, flight_port, metrics_port) = random_ports();
+            let (http_port, flight_port, metrics_port) = server_ports();
 
             start_runtime_with_mtls(
                 http_port,
@@ -638,7 +642,7 @@ async fn test_public_mtls_request_mode() -> Result<(), anyhow::Error> {
 
             let pki = generate_pki("request");
             let foreign = generate_pki("foreign-req");
-            let (http_port, flight_port, metrics_port) = random_ports();
+            let (http_port, flight_port, metrics_port) = server_ports();
 
             start_runtime_with_mtls(
                 http_port,

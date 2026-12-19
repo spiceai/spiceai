@@ -53,6 +53,7 @@ mod http;
 mod iceberg_api;
 #[path = "../../runtime/tests/iceberg/fixtures.rs"]
 mod iceberg_fixtures;
+mod listener;
 mod management;
 mod mtls_connector;
 mod mtls_public;

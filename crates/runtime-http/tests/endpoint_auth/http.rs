@@ -24,7 +24,6 @@ use crate::{
     init_tracing,
     utils::{register_test_connectors, test_request_context, wait_until_true},
 };
-use rand::RngExt;
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_auth::{HttpAuth, api_key::ApiKeyAuth};
 use runtime_request_context::SPICE_INSTANCE_ID_HEADER;
@@ -45,10 +44,7 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
             let span = tracing::info_span!("test_http_auth");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-            let metrics_port: u16 = http_port + 2;
+            let [http_port, flight_port, metrics_port] = crate::utils::free_ports();
 
             tracing::debug!(
                 "Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}"
@@ -88,14 +84,18 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
 
             // Wait for the servers to start
             tracing::info!("Waiting for servers to start...");
-            wait_until_true(Duration::from_secs(10), || async {
+            let http_started = wait_until_true(Duration::from_secs(10), || async {
                 http_client
-                    .get(format!("http://localhost:{http_port}/health"))
+                    .get(format!("http://127.0.0.1:{http_port}/health"))
                     .send()
                     .await
                     .is_ok()
             })
             .await;
+            anyhow::ensure!(
+                http_started,
+                "The HTTP server on port {http_port} did not answer /health within 10 seconds"
+            );
 
             // HTTP is not authenticated
             let http_url = format!("http://127.0.0.1:{http_port}/health");

@@ -31,7 +31,6 @@ use arrow_flight::{
     sql::{CommandStatementQuery, ProstMessageExt},
 };
 use prost::Message as _;
-use rand::RngExt;
 use repl::cache_control;
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_auth::{FlightBasicAuth, api_key::ApiKeyAuth};
@@ -76,10 +75,7 @@ async fn test_flight_auth() -> Result<(), anyhow::Error> {
             let span = tracing::info_span!("test_flight_auth");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-            let metrics_port: u16 = http_port + 2;
+            let [http_port, flight_port, metrics_port] = crate::utils::free_ports();
 
             tracing::debug!(
                 "Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}"
@@ -117,14 +113,19 @@ async fn test_flight_auth() -> Result<(), anyhow::Error> {
 
             // Wait for the servers to start
             tracing::info!("Waiting for servers to start...");
-            wait_until_true(Duration::from_secs(10), || async {
-                reqwest::get(format!("http://localhost:{http_port}/health"))
+            let http_started = wait_until_true(Duration::from_secs(10), || async {
+                reqwest::get(format!("http://127.0.0.1:{http_port}/health"))
                     .await
                     .is_ok()
             })
             .await;
+            anyhow::ensure!(
+                http_started,
+                "The HTTP server on port {http_port} did not answer /health within 10 seconds"
+            );
+            crate::listener::wait_for_listener(flight_port).await?;
 
-            let channel = Channel::from_shared(format!("http://localhost:{flight_port}"))?
+            let channel = Channel::from_shared(format!("http://127.0.0.1:{flight_port}"))?
                 .connect()
                 .await
                 .expect("to connect to flight endpoint");
