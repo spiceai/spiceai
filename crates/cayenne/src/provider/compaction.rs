@@ -2003,6 +2003,34 @@ mod tests {
     }
 
     #[test]
+    fn a_two_file_keyed_pick_falls_back_only_when_no_key_has_a_window() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = CompactionPickerConfig::new(2, 2, 256 * MIB);
+        let key = |sizes: &[u64]| {
+            sizes
+                .iter()
+                .map(|&size| FileEntry {
+                    path: size,
+                    size_bytes: size * MIB,
+                })
+                .collect::<Vec<_>>()
+        };
+        // All three files together reach 64 MiB, but neither adjacent pair
+        // leaves Small or meets the size ratio. A later key's valid pair wins.
+        let first = || key(&[45, 5, 15]);
+        let picked = pick_keyed_candidates([first(), key(&[8, 9])], Tier::Small, 2, u64::MAX, &cfg)
+            .expect("the second key holds a pair");
+        assert_eq!(picked.paths, [8, 9]);
+
+        // Neither key has a valid pair. The key with fewer total bytes goes first.
+        let picked =
+            pick_keyed_candidates([key(&[6, 16, 46]), first()], Tier::Small, 2, u64::MAX, &cfg)
+                .expect("the first key's two smallest files merge");
+        assert_eq!(picked.paths, [5, 15]);
+        assert_eq!(picked.total_bytes, 20 * MIB);
+    }
+
+    #[test]
     fn tiers_derived_from_target_size() {
         let tiers = CompactionTiers::from_target_file_size_bytes(128 * 1024 * 1024);
         assert_eq!(tiers.small_max_bytes, 32 * 1024 * 1024);
