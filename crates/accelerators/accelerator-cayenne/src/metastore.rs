@@ -1131,7 +1131,7 @@ fn replica_vnext_disabled_message(dataset: &str, recorded_address: &str) -> Stri
     )
 }
 
-fn unfinished_startup_check_message(dataset: &str, location: &str) -> String {
+pub(super) fn unfinished_startup_check_message(dataset: &str, location: &str) -> String {
     format!(
         "Failed to open dataset '{dataset}' (cayenne): state location '{location}' has not finished its startup check. This instance retries."
     )
@@ -2358,7 +2358,9 @@ mod replica_open_tests {
         };
         assert_eq!(
             source.to_string(),
-            "the state location for dataset 'orders' differs from the copy checked at startup, so this instance cannot load the dataset. Set `runtime.state.location` to the copy that contains the dataset and restart Spice."
+            format!(
+                "Failed to open dataset 'orders' (cayenne): state location '{location}' has not finished its startup check. This instance retries."
+            ),
         );
     }
 

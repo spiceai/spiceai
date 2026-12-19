@@ -4813,8 +4813,17 @@ impl DataAccelerator for CayenneAccelerator {
                 catalog
             }
             Ok(Some(_)) => {
+                let location = metastore::object_native_location(source).map_err(|error| {
+                    StoredReplicaTableError::Storage {
+                        source: error.into(),
+                    }
+                })?;
                 return Err(StoredReplicaTableError::Storage {
-                    source: replica_location_mismatch_message(&source.name().to_string()).into(),
+                    source: metastore::unfinished_startup_check_message(
+                        &source.name().to_string(),
+                        &location.location,
+                    )
+                    .into(),
                 });
             }
             Ok(None) => return Ok(StoredReplicaTable::NotReplicated),
@@ -7374,12 +7383,6 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
         "Failed to load dataset '{dataset}' (cayenne): {what} is not supported yet with `runtime.params.cayenne_vnext` enabled. \
         {fix}, or set `runtime.params.cayenne_vnext: disabled`. \
         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-    )
-}
-
-fn replica_location_mismatch_message(dataset: &str) -> String {
-    format!(
-        "the state location for dataset '{dataset}' differs from the copy checked at startup, so this instance cannot load the dataset. Set `runtime.state.location` to the copy that contains the dataset and restart Spice."
     )
 }
 
