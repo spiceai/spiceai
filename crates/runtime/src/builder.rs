@@ -1613,8 +1613,7 @@ fn estimate_cayenne_reservation_bytes(
         let params = accel
             .params
             .as_ref()
-            .map(spicepod::param::Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(spicepod::param::Params::as_string_map);
         // Inline-admission state: the bounded Arrow buffer a write is admitted
         // through, plus the Arrow IPC entry it serializes into. Byte-valued
         // params, so no MB conversion; the accelerator's key lists (with the

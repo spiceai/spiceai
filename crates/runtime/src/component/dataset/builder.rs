@@ -164,8 +164,7 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
             params: dataset
                 .params
                 .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(Params::as_string_map),
             metadata,
             columns: dataset.columns,
             has_metadata_table: dataset

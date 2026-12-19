@@ -355,8 +355,7 @@ async fn cached_and_uncached_predicates_return_the_oracle_rows() -> TestResult {
                     .column(0)
                     .as_any()
                     .downcast_ref::<Int64Array>()
-                    .map(|ids| ids.values().to_vec())
-                    .unwrap_or_default()
+                    .map_or_default(|ids| ids.values().to_vec())
             })
             .collect();
         assert_eq!(ids.len(), 7, "{limited}: {ids:?}");

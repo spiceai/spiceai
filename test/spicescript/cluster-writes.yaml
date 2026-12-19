@@ -1,5 +1,5 @@
 name: cluster-writes
-duration: 95s
+duration: 97s
 description: >
   Writes through a scheduler with two executors. A scheduler refuses SQL and
   Flight writes to a dataset whose writes go only to its acceleration, since

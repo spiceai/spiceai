@@ -229,10 +229,7 @@ fn embedding_labels(in_embed: &Embeddings) -> [KeyValue; 2] {
         KeyValue::new("embeddings", in_embed.name.clone()),
         KeyValue::new(
             "source",
-            in_embed
-                .get_prefix()
-                .map(|x| x.to_string())
-                .unwrap_or_default(),
+            in_embed.get_prefix().map_or_default(|x| x.to_string()),
         ),
     ]
 }

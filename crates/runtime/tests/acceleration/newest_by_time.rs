@@ -422,8 +422,7 @@ async fn an_append_with_pk_conflict_detection_none_loads() {
                         let mut params = acceleration
                             .params
                             .as_ref()
-                            .map(Params::as_string_map)
-                            .unwrap_or_default();
+                            .map_or_default(Params::as_string_map);
                         params.insert(
                             "cayenne_pk_conflict_detection".to_string(),
                             "none".to_string(),

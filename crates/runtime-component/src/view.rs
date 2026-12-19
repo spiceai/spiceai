@@ -30,10 +30,7 @@ pub enum Error {
     InvalidViewName { source: crate::Error },
 
     #[snafu(display(
-        "Dataset names should not include a catalog. Unexpected '{}' in '{}'. Remove '{}' from the dataset name and try again.",
-        catalog,
-        name,
-        catalog,
+        "Dataset names should not include a catalog. Unexpected '{catalog}' in '{name}'. Remove '{catalog}' from the dataset name and try again."
     ))]
     ViewNameIncludesCatalog { catalog: Arc<str>, name: Arc<str> },
 
@@ -326,8 +323,7 @@ impl TryFrom<spicepod_view::View> for ViewBuilder {
             params: view
                 .params
                 .as_ref()
-                .map(spicepod::param::Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(spicepod::param::Params::as_string_map),
         })
     }
 }

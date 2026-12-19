@@ -329,15 +329,13 @@ impl CayenneDataSink {
                 (validated, Some(state))
             };
             let incoming_bytes = arrow_tools::batch_bytes::RetainedBytes::of(&batches);
-            let (deletions, validated_keys) = post_validation
-                .map(|state| {
-                    let super::on_conflict::PostValidationState {
-                        on_conflict_deletions,
-                        validated_keys,
-                    } = super::mutation_writer::take_post_validation(&state);
-                    (on_conflict_deletions, Some(validated_keys))
-                })
-                .unwrap_or_default();
+            let (deletions, validated_keys) = post_validation.map_or_default(|state| {
+                let super::on_conflict::PostValidationState {
+                    on_conflict_deletions,
+                    validated_keys,
+                } = super::mutation_writer::take_post_validation(&state);
+                (on_conflict_deletions, Some(validated_keys))
+            });
 
             let rows = self
                 .table
