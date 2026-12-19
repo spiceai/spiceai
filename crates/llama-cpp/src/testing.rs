@@ -22,7 +22,7 @@ limitations under the License.
 //! (`docs/dev/fork_patches.md`).
 
 use std::ffi::{CString, c_void};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,18 +485,20 @@ pub fn serve_cpu(backend: &'static Backend) -> Result<Device> {
             endpoint: endpoint.clone(),
             reason: e.to_string(),
         })?;
+    // until the server listens, a connect fails, and llama.cpp keeps no failed connection
     let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(&endpoint).is_err() {
-        if Instant::now() > deadline {
-            return Err(Error::RpcConnect { endpoint });
+    loop {
+        match crate::rpc::connect(backend, &endpoint) {
+            Ok(devices) => {
+                return devices
+                    .into_iter()
+                    .next()
+                    .ok_or(Error::RpcConnect { endpoint });
+            }
+            Err(e) if Instant::now() > deadline => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
-    let devices = crate::rpc::connect(backend, &endpoint)?;
-    devices
-        .into_iter()
-        .next()
-        .ok_or(Error::RpcConnect { endpoint })
 }
 
 /// The logits of output row `index` of the context's last decode.
