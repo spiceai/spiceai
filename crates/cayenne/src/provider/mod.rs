@@ -196,6 +196,7 @@ pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
     IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath, LookupIndexSnapshotHold,
     PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
+    sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
