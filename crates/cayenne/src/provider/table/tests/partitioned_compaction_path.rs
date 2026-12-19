@@ -147,7 +147,15 @@ fn files_that_qualify(provider: &CayenneTableProvider) -> usize {
 
 /// A table keyed by `id % KEYS` in the object-native location.
 async fn keyed_table(name: &str, layout: Layout, keyed_rows: Rows) -> Table {
-    keyed_table_of(name, layout, keyed_rows, DeletionMode::Key, schema(), KEYS).await
+    keyed_table_of(
+        name,
+        layout,
+        keyed_rows,
+        VortexConfig::default().compaction_trigger_files,
+        schema(),
+        KEYS,
+    )
+    .await
 }
 
 /// A table of `schema` keyed by `id % keys` in the object-native location.
@@ -155,7 +163,7 @@ async fn keyed_table_of(
     name: &str,
     layout: Layout,
     keyed_rows: Rows,
-    deletion_mode: DeletionMode,
+    compaction_trigger_files: usize,
     schema: SchemaRef,
     keys: i64,
 ) -> Table {
@@ -195,7 +203,8 @@ async fn keyed_table_of(
                     Layout::ClusteredByV => vec!["v".to_string()],
                     Layout::SortedByV | Layout::Unordered => Vec::new(),
                 },
-                deletion_mode,
+                deletion_mode: DeletionMode::Key,
+                compaction_trigger_files,
                 inline_max_rows: 0,
                 inline_max_bytes: 0,
                 inline_max_buffer_bytes: 0,
@@ -328,6 +337,96 @@ impl Table {
         }
         values
     }
+}
+
+/// Two equal appends give each key a pair of equally sized Mid files. At
+/// between a third and half a target each, two pairs fit per pass and three
+/// cannot. Every duplicate must survive the clustered rewrites and reopen.
+#[tokio::test]
+async fn clustered_mid_picks_settle_a_backlog_in_bounded_passes() {
+    const TARGET: u64 = 1024 * 1024;
+    const PER_FILE: i64 = 8_000;
+    // Keep each append below a streaming publish boundary. Extra columns
+    // of incompressible data put a single batch in the Mid tier.
+    let mut fields = schema().fields().to_vec();
+    fields.extend((0..5).map(|i| Arc::new(Field::new(format!("pad{i}"), DataType::Int64, false))));
+    let wide = Arc::new(Schema::new(fields));
+    let table = keyed_table_of(
+        "clustered_mid_backlog",
+        Layout::ClusteredByV,
+        Rows::AppendOnly,
+        4,
+        Arc::clone(&wide),
+        16,
+    )
+    .await;
+    let provider = &table.provider;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for key in 0..16 {
+        let ids: Vec<_> = (0..PER_FILE).map(|i| i * 16 + key).collect();
+        let data = rows(&ids);
+        let mut columns = data.columns().to_vec();
+        columns.extend((0..5).map(|_| Arc::clone(data.column(2))));
+        let batch = RecordBatch::try_new(Arc::clone(&wide), columns).expect("wide rows");
+        insert_batch(provider, batch.clone()).await;
+        insert_batch(provider, batch).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("flush the appends");
+    let mut before = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the seeded files");
+    assert_eq!(before.len(), 32);
+    assert!(
+        before
+            .iter()
+            .all(|(_, size)| *size > TARGET / 3 && *size < TARGET / 2),
+        "expected Mid files of between a third and half the target: {before:?}"
+    );
+
+    for pass in 1..=8 {
+        assert!(
+            provider
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("merge pairs")
+        );
+        assert_eq!(
+            provider.last_small_file_compact_path(),
+            LastSmallFileCompactPath::Subset
+        );
+        let after = provider
+            .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+            .await
+            .expect("list after the merge");
+        let merged: Vec<_> = before.iter().filter(|file| !after.contains(file)).collect();
+        assert_eq!(merged.len(), 4, "pass {pass} merges two pairs");
+        assert!(merged.iter().map(|(_, size)| *size).sum::<u64>() <= 2 * TARGET);
+        assert_eq!(after.len(), 32 - 2 * pass);
+        before = after;
+    }
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("settled")
+    );
+    for (name, size) in before {
+        assert!(size >= TARGET / 2, "{name} holds {size} bytes");
+        let values = table.values_in_file_order(&name).await;
+        assert_eq!(values.len(), 16_000);
+        assert!(values.is_sorted(), "{name} must remain clustered by v");
+    }
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+    let expected: Vec<_> = (0..16 * PER_FILE).flat_map(|id| [id, id]).collect();
+    assert_eq!(scan_sorted_ids(&table.reopen().await).await, expected);
 }
 
 /// A keyed table with an order merges the files of the keys that hold two, and
@@ -717,7 +816,7 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
         "nullable_sorted",
         Layout::SortedByV,
         Rows::AppendOnly,
-        DeletionMode::Key,
+        VortexConfig::default().compaction_trigger_files,
         nullable_v_schema(),
         2,
     )

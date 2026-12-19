@@ -1867,6 +1867,150 @@ fn high_entropy_rows(
     .expect("high-entropy batch")
 }
 
+/// Seed one file per write and leave the post-write task parked so the
+/// test can drive each pass. Returns the number of consecutive ids written.
+async fn unpartitioned_backlog(
+    name: &str,
+    primary_key: Vec<String>,
+    rows_per_write: impl IntoIterator<Item = i64>,
+) -> (CayenneTableProvider, tempfile::TempDir, i64) {
+    let schema = id_value_schema();
+    let (provider, directory) = create_cayenne_table_with_config(
+        name,
+        Arc::clone(&schema),
+        VortexConfig {
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            target_vortex_file_size_mb: 1,
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 32,
+            ..one_file_per_append()
+        },
+        primary_key,
+        SessionContext::new().runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    let mut next_id = 0;
+    for count in rows_per_write {
+        insert_batch(&provider, high_entropy_rows(&schema, next_id, count, 320)).await;
+        next_id += count;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("flush the appends");
+    // The flush can leave a manifest rebuild retry holding the compaction
+    // lock. Finish seeding before asking the first pass to take it.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while provider
+            .manifest_rebuild_retry_scheduled
+            .load(Ordering::Acquire)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("finish rebuilding the seed manifest");
+    (provider, directory, next_id)
+}
+
+/// A full backlog of Mid files drains without new appends. Each pass can
+/// take four of these files, and only the unpicked inputs owe another pass.
+#[rstest::rstest]
+#[case::append_only("append_only_mid_backlog", Vec::new())]
+#[case::primary_key("primary_key_mid_backlog", vec!["id".to_string()])]
+#[tokio::test]
+async fn unpartitioned_mid_picks_settle_a_backlog_in_bounded_passes(
+    #[case] name: &str,
+    #[case] primary_key: Vec<String>,
+) {
+    const TARGET: u64 = 1024 * 1024;
+    let (provider, _directory, rows) = unpartitioned_backlog(name, primary_key, [1_850; 32]).await;
+    let seeded = list_current(&provider).await.files;
+    assert_eq!(seeded.len(), 32);
+    assert!(
+        seeded
+            .iter()
+            .all(|(_, bytes)| *bytes > 2 * TARGET / 5 && *bytes < TARGET / 2),
+        "four Mid files fit in two targets, five do not: {seeded:?}"
+    );
+
+    for picks_left in (0..=8_usize).rev() {
+        let remaining = 4 * picks_left;
+        let credits = provider
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
+        let committed = provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("merge Mid files");
+        assert_eq!(
+            (credits, committed),
+            (remaining, remaining > 0),
+            "a backlog of {remaining} unmerged inputs, outcomes {:?}",
+            super::super::maintenance_metrics::recorded_compactions::take(name)
+        );
+        assert_eq!(
+            provider.last_small_file_compact_path(),
+            LastSmallFileCompactPath::Subset
+        );
+        let files = list_current(&provider).await.files;
+        assert_eq!(
+            files.iter().filter(|file| seeded.contains(file)).count(),
+            remaining.saturating_sub(4)
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| seeded.contains(file) || file.1 >= TARGET / 2)
+        );
+    }
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+    assert_eq!(
+        ids_after_reopen(&provider, name).await,
+        (0..rows).collect::<Vec<_>>()
+    );
+}
+
+/// After a Mid pass leaves both tiers tied, Small goes first. Its commit
+/// must leave the remaining Mid inputs due without another write.
+#[tokio::test]
+async fn a_small_merge_between_mid_picks_preserves_the_remaining_mid_backlog() {
+    const NAME: &str = "mixed_primary_key_backlog";
+    let writes = [1_850; 8].into_iter().chain([800; 4]);
+    let (provider, _directory, rows) =
+        unpartitioned_backlog(NAME, vec!["id".to_string()], writes).await;
+
+    for (small, mid) in [(4, 8), (4, 4), (0, 4), (0, 0)] {
+        let files = list_current(&provider).await.files;
+        let small_count = files
+            .iter()
+            .filter(|(_, bytes)| *bytes < 256 * 1024)
+            .count();
+        let mid_count = files
+            .iter()
+            .filter(|(_, bytes)| (256 * 1024..512 * 1024).contains(bytes))
+            .count();
+        assert_eq!((small_count, mid_count), (small, mid));
+        let committed = provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("merge the next tier");
+        assert_eq!(committed, mid > 0, "{small} Small and {mid} Mid files");
+    }
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (0..rows).collect::<Vec<_>>()
+    );
+}
+
 /// Settled files (`size >= mid_max_bytes`) left unpicked by a subset compaction
 /// and newly written compaction outputs do not credit `new_files_since_last_compaction`.
 #[tokio::test]

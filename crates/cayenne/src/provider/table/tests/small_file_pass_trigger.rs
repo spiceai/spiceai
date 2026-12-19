@@ -211,14 +211,109 @@ impl Keyless {
 
     /// The table as a new process opens it from the store alone.
     async fn reopen(&self) -> CayenneTableProvider {
+        self.reopen_in(&self.bucket).await
+    }
+
+    async fn reopen_in(&self, bucket: &Arc<dyn ObjectStore>) -> CayenneTableProvider {
         self.provider.quiesce().await;
-        let catalog = Self::open_catalog(&self.bucket).await;
+        let catalog = Self::open_catalog(bucket).await;
         let ctx = SessionContext::new();
-        Self::builder(&self.bucket, &self.data_url, Arc::new(catalog), &ctx)
+        Self::builder(bucket, &self.data_url, Arc::new(catalog), &ctx)
             .open(self.name)
             .await
             .expect("reopen the keyless table")
     }
+}
+
+/// A transient read failure during a two-file merge must reach the caller
+/// without waiting for a writer or starting a four-file rewrite.
+#[rstest::rstest]
+#[case::idle("failed_subset_idle", false)]
+#[case::writing("failed_subset_writing", true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_subset_returns_its_error_and_the_next_pass_can_retry(
+    #[case] name: &'static str,
+    #[case] writing: bool,
+) {
+    use super::super::maintenance_metrics::{
+        CompactionKind, CompactionOutcome, recorded_compactions,
+    };
+    use object_store_sim::Op;
+    use object_store_sim::fault::{Fault, FaultStore};
+
+    let table = Keyless::seeded(name).await;
+    let faults = Arc::new(FaultStore::new(Arc::clone(&table.bucket)));
+    let bucket = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let provider = table.reopen_in(&bucket).await;
+    // Drive each pass here, including the retry after the one-shot fault.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    let before = provider.get_current_snapshot_id();
+    let _ = recorded_compactions::take(name);
+    *provider.test_subset_rewrite_pre_scan_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            faults.arm(
+                Op::Get,
+                |path| path.as_ref().ends_with(".vortex"),
+                Fault::Fail,
+            );
+        })
+    }));
+
+    let writer = writing.then(|| provider.write_lock_arc().try_lock_owned().expect("writer"));
+    let pass = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.compact_current_snapshot_small_files(),
+    )
+    .await;
+    drop(writer);
+    assert_eq!(
+        recorded_compactions::take(name),
+        [(CompactionKind::SubsetCurrent, CompactionOutcome::Failed)],
+        "the failed subset must be the only attempt: {pass:?}"
+    );
+    let error = pass
+        .expect("a failed subset does not wait for the writer lock")
+        .expect_err("return the subset's read failure");
+    assert!(
+        error.to_string().contains("get failed before I/O"),
+        "{error:?}"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::None
+    );
+    assert_eq!(provider.get_current_snapshot_id(), before);
+    assert!(!provider.in_flight_scan_snapshot_ids().contains(&before));
+    assert_eq!(sorted_ids(&provider).await, every_id());
+
+    assert!(
+        crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .expect("the next trigger can retry without a new write")
+    );
+    assert_eq!(
+        recorded_compactions::take(name),
+        [
+            (CompactionKind::Bake, CompactionOutcome::DeclinedNotKeyMode),
+            (CompactionKind::SubsetCurrent, CompactionOutcome::Committed),
+        ]
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(
+        live_files(&provider).await.len(),
+        3,
+        "only two of four files merged"
+    );
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+    provider.quiesce().await;
+    assert_eq!(sorted_ids(&table.reopen().await).await, every_id());
 }
 
 /// Polls `done` for up to 30 s.
