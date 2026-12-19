@@ -139,9 +139,10 @@ own section below — a count here would be one more thing to keep true by hand.
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
 | [vortex](#vortex) | `84add30d561f03c48036a5f3227bb50ba6c802dc` | `spiceai-55` |
 
-`spiceai/spice-rs` and `spiceai/spicebench` are also pinned as git dependencies but
-are not forks — they are Spice repositories with no upstream, so nothing can drop a
-patch from them. They are excluded from the guard.
+`spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
+Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
+from the guard. So is `spiceai/spice-rs`, for the same reason, although the workspace
+now takes its `spiceai` SDK release from crates.io.
 
 `datafusion-functions-json` is no longer a fork. Its branch carried no Spice patch —
 only three upstream correctness fixes (upstream PRs #121, #124, #125) that had not
