@@ -157,12 +157,7 @@ fn iso8601_extended_spelling(col: Expr) -> Expr {
         lit("${1}T${2}:00:00${3}"),
         None,
     );
-    regexp_replace(
-        time,
-        lit(r"([+-]\d{2})(\d{2})$"),
-        lit("${1}:${2}"),
-        None,
-    )
+    regexp_replace(time, lit(r"([+-]\d{2})(\d{2})$"), lit("${1}:${2}"), None)
 }
 
 /// `CAST(col AS Timestamp(ns)) op <timestamp_in_nanos>`.
@@ -658,9 +653,7 @@ fn iso8601_extended_spelling_str(s: &str) -> String {
     if rest.is_empty() {
         return out;
     }
-    let Some(time) = rest
-        .strip_prefix(['T', 't', ' '])
-    else {
+    let Some(time) = rest.strip_prefix(['T', 't', ' ']) else {
         // Not a date-time this rewrite knows; leave the original to fail as before.
         return s.to_string();
     };

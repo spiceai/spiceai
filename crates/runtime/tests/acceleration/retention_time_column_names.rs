@@ -39,11 +39,7 @@ fn day(days_ago: i64) -> chrono::NaiveDate {
 
 /// `id,<column>` CSV of the stale rows (ids `0..3`) then the fresh rows (ids `3..6`),
 /// each date written by `fmt`.
-fn write_source(
-    path: &std::path::Path,
-    column: &str,
-    fmt: &str,
-) -> Result<(), anyhow::Error> {
+fn write_source(path: &std::path::Path, column: &str, fmt: &str) -> Result<(), anyhow::Error> {
     let mut csv = format!("id,{column}\n");
     for (id, days_ago) in STALE_DAYS.iter().chain(FRESH_DAYS.iter()).enumerate() {
         writeln!(csv, "{id},{}", day(*days_ago).format(fmt))?;
@@ -152,7 +148,12 @@ async fn cayenne_retention_on_compact_iso8601_dates() -> Result<(), anyhow::Erro
                 write_source(&source, "obs_date", fmt)?;
                 builder = builder
                     .with_dataset(dataset(&source, &format!("ret_{name}"), "obs_date", true))
-                    .with_dataset(dataset(&source, &format!("noret_{name}"), "obs_date", false));
+                    .with_dataset(dataset(
+                        &source,
+                        &format!("noret_{name}"),
+                        "obs_date",
+                        false,
+                    ));
             }
             let rt = start(builder.build()).await?;
 
