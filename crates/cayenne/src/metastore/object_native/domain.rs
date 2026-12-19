@@ -61,6 +61,16 @@ impl Domain {
         }
     }
 
+    /// [`Self::writer_generation`] as of the last time the log's state was
+    /// returned: read without waiting for a commit in flight.
+    pub(super) fn published_writer_generation(&self) -> Option<u64> {
+        let generation = self
+            .inner
+            .writer_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        (generation != 0).then_some(generation)
+    }
+
     /// The generation this process took the log over at and commits under,
     /// while it writes the log: unlike [`Self::writer_generation`], not the
     /// last head read, which may carry a later writer's generation.
@@ -184,8 +194,9 @@ impl Domain {
         }
     }
 
-    /// Record this log as a member of its unit, which renews the unit's lease
-    /// from now on and opens its data writes once every member is written.
+    /// Record this log as a member of its unit, whose keeper renews the unit's
+    /// lease from now on and opens its data writes once every member is
+    /// written.
     pub(super) async fn join_unit(self: &Arc<Self>) {
         if let Some(unit) = &self.unit {
             unit.join(self).await;
@@ -717,6 +728,7 @@ impl Domain {
                 lending: std::sync::atomic::AtomicBool::new(false),
                 immediate,
                 reserved: std::sync::atomic::AtomicBool::new(false),
+                writer_generation: std::sync::atomic::AtomicU64::new(inner.writer_generation()),
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
                 published_buffered: arc_swap::ArcSwapOption::empty(),
@@ -1297,6 +1309,15 @@ impl Inner {
             )
             .with_anchor(self.reader.anchor.clone()),
         );
+    }
+
+    /// The generation this process writes the log at, while it writes it and
+    /// the log accepts changes; 0 otherwise.
+    pub(super) fn writer_generation(&self) -> u64 {
+        match &self.head {
+            Head::Writer(writer) if self.stop.is_none() => writer.state().head.lease,
+            _ => 0,
+        }
     }
 
     /// The committed state, which reads that readers share are served from.
