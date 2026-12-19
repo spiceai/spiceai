@@ -2333,8 +2333,9 @@ Replicating data, and the state one way, works with a single writer
   are present and selects the newest read commit if one is still ahead.
   A target is never given up: the follower waits for it however long its
   objects take, and a long wait only logs the warning described under lag.
-  It checks presence at most once every 10 seconds and can serve the target
-  on any poll once its objects are confirmed.
+  It checks presence on every poll during the first minute of a wait and at
+  most once every 10 seconds after that, and can serve the target on any poll
+  once its objects are confirmed.
   On cold open or after the log floor passes the served position, the follower
   loads the checkpoint and the records after it, and retries while a listed
   log object is missing. A later record can retire a checkpoint file that the
