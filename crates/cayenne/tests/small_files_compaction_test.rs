@@ -1319,6 +1319,747 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
+/// An append-only table of `schema`, keyed by the column `partition_column`
+/// if any (a partition key, so each file holds one key), sorted on `id`, with `vortex_config`, whose memory pool gives one merge
+/// room for `runs` sorted runs (half the pool over 8 MiB a run). The pool holds 1 MiB more,
+/// so the few bytes other consumers keep reserved (a delete's state) leave a
+/// merge its `runs` instead of one fewer.
+async fn sorted_table_with_room_for_runs(
+    fixture: &common::TestFixture,
+    name: &str,
+    runs: usize,
+    vortex_config: VortexConfig,
+    schema: Arc<Schema>,
+    partition_column: Option<&str>,
+) -> Result<(Arc<CayenneTableProvider>, SessionContext, String), Box<dyn std::error::Error>> {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    const POOL_SLACK_BYTES: usize = 1024 * 1024;
+
+    let options = CreateTableOptions {
+        table_name: name.to_string(),
+        schema,
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path: fixture.data_store.base_path(name),
+        partition_column: None,
+        vortex_config,
+    };
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(
+            runs * 2 * util::stream_utils::MERGE_RUN_WORKING_BYTES + POOL_SLACK_BYTES,
+        )))
+        .build_arc()?;
+    let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
+    let key = partition_column.map(|column| {
+        vec![cayenne::provider::partition_key::PartitionKeyField {
+            name: column.to_string(),
+            expression: column.to_string(),
+            expr: col(column),
+        }]
+    });
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create_with(
+                catalog,
+                Arc::clone(&runtime_env),
+                options,
+                |builder| match key {
+                    Some(key) => builder.with_partition_key(key),
+                    None => builder,
+                },
+            )
+            .await
+            .expect("create_table"),
+    );
+    let table_id = fixture.catalog.get_table(name).await?.table_id;
+    let ctx = SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new(),
+        Arc::clone(&runtime_env),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    Ok((table, ctx, table_id))
+}
+
+/// Whether a pass sorts a pick of `pick_bytes` of files whole rather than cut
+/// it to one merge of `runs` runs: the production check, so each test's inputs
+/// stay on the side of it the test is about whatever its estimate becomes.
+fn pick_sorts_within_one_merge(pick_bytes: u64, runs: usize) -> bool {
+    cayenne::provider::sort_fits_one_merge(pick_bytes, runs)
+}
+
+/// The sizes of the files `batches` make, smallest first, written one batch a
+/// file into a sorted append-only table of `vortex_config` whose pass is never
+/// due, so the files stay as written.
+async fn sorted_write_sizes(
+    fixture: &common::TestFixture,
+    name: &str,
+    vortex_config: VortexConfig,
+    schema: Arc<Schema>,
+    batches: impl IntoIterator<Item = RecordBatch>,
+) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    let (probe, _ctx, _table_id) = sorted_table_with_room_for_runs(
+        fixture,
+        name,
+        2,
+        VortexConfig {
+            compaction_trigger_files: 1000,
+            ..vortex_config
+        },
+        schema,
+        None,
+    )
+    .await?;
+    for batch in batches {
+        common::insert_batch(&probe, batch).await?;
+    }
+    let mut sizes: Vec<u64> = probe
+        .list_snapshot_files_with_sizes(&probe.current_snapshot_id())
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(".vortex"))
+        .map(|(_, size)| size)
+        .collect();
+    sizes.sort_unstable();
+    eprintln!("{name}: file sizes {sizes:?}");
+    Ok(sizes)
+}
+
+/// An 8 MiB target: files from 128 KiB to 2 MiB are small and not tiny.
+fn sorted_compaction_config_at_8_mib() -> VortexConfig {
+    VortexConfig {
+        target_vortex_file_size_mb: 8,
+        ..aggressive_sorted_compaction_config()
+    }
+}
+
+test_on_data_store!(sorted_small_file_pass_takes_the_runs_one_merge_takes);
+/// A pass over an append-only sorted table takes only as many small files as
+/// one merge of sorted runs takes, so it merges them instead of sorting every
+/// row it picked; the files it leaves stay for a later pass.
+///
+/// The table's memory pool gives a merge room for 4 runs (half the pool's 64
+/// MiB over 8 MiB a run), and 8 writes make the first pass due. Each write is
+/// sorted and interleaves its ids with every other write's, so each file is a
+/// run of its own and no two share a partition of the ordered scan: a pass
+/// over all 8 would exceed the merge and sort every row into one file, and
+/// the 8 files hold more rows than one merge's memory sorts. That pass
+/// instead merges 4 files into 1 and keeps the other 4, and every file stays
+/// in `id` order with every row kept.
+async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RUNS_ONE_MERGE_TAKES: usize = 4;
+    const WRITES: usize = 8;
+    let name = "sorted_pass_within_one_merge";
+    let schema = pk_schema();
+    let config = VortexConfig {
+        compaction_trigger_files: WRITES,
+        ..sorted_compaction_config_at_8_mib()
+    };
+    let batch_rows: i64 = 12_000;
+    let writes = i64::try_from(WRITES).expect("fits");
+    let batches = || {
+        (0..writes).rev().map(|write| {
+            let ids: Vec<i64> = (0..batch_rows).map(|row| row * writes + write).collect();
+            make_batch_from_ids(&schema, ids)
+        })
+    };
+    let sizes = sorted_write_sizes(
+        &fixture,
+        &format!("{name}_probe"),
+        config.clone(),
+        Arc::clone(&schema),
+        batches(),
+    )
+    .await?;
+    assert!(
+        sizes.len() == WRITES
+            && !pick_sorts_within_one_merge(sizes.iter().sum(), RUNS_ONE_MERGE_TAKES)
+            && sizes
+                .iter()
+                .all(|size| (128 * 1024..2 * 1024 * 1024).contains(size)),
+        "the writes must be {WRITES} small files, too many bytes to sort within one merge: {sizes:?}"
+    );
+    let (table, ctx, _table_id) = sorted_table_with_room_for_runs(
+        &fixture,
+        name,
+        RUNS_ONE_MERGE_TAKES,
+        config,
+        Arc::clone(&schema),
+        None,
+    )
+    .await?;
+    for batch in batches() {
+        common::insert_batch(&table, batch).await?;
+    }
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, name, WRITES).await?
+    else {
+        panic!("the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    let mut rows_per_file: Vec<usize> = file_ids.iter().map(Vec::len).collect();
+    rows_per_file.sort_unstable();
+    let write_rows = usize::try_from(batch_rows).expect("fits");
+    let mut expected = vec![write_rows; WRITES - RUNS_ONE_MERGE_TAKES];
+    expected.push(write_rows * RUNS_ONE_MERGE_TAKES);
+    assert_eq!(
+        rows_per_file, expected,
+        "the pass merged {RUNS_ONE_MERGE_TAKES} of the {WRITES} writes into one file"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "file {index} is not in `id` order");
+    }
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..batch_rows * writes).collect::<Vec<_>>(),
+        "the files hold every id exactly once"
+    );
+    assert_eq!(count_rows(&ctx, name).await, batch_rows * writes);
+    Ok(())
+}
+
+test_on_data_store!(sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_merge);
+/// When the files position deletion vectors name take every run one merge
+/// takes, the pass takes those files alone: it must retire every vector, and
+/// any other file would push it past one merge into sorting every row.
+///
+/// The pool gives a merge room for 4 runs. 4 interleaved writes each lose one
+/// row to a delete, so a vector names each, and 4 more writes make the first
+/// pass due. The 8 files hold more rows than one merge's memory sorts. The pass merges the 4 named files into 1 without the deleted
+/// rows, retires every vector, and leaves the 4 later files as they are.
+async fn sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_merge(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RUNS_ONE_MERGE_TAKES: usize = 4;
+    const WRITES: usize = 8;
+    let name = "sorted_pass_deleted_files_fill_merge";
+    let schema = pk_schema();
+    let config = VortexConfig {
+        compaction_trigger_files: WRITES,
+        ..sorted_compaction_config_at_8_mib()
+    };
+    let batch_rows: i64 = 12_000;
+    let writes = i64::try_from(WRITES).expect("fits");
+    let named = i64::try_from(RUNS_ONE_MERGE_TAKES).expect("fits");
+    let write_ids =
+        |write: i64| -> Vec<i64> { (0..batch_rows).map(|row| row * writes + write).collect() };
+    let sizes = sorted_write_sizes(
+        &fixture,
+        &format!("{name}_probe"),
+        config.clone(),
+        Arc::clone(&schema),
+        (0..writes).map(|write| make_batch_from_ids(&schema, write_ids(write))),
+    )
+    .await?;
+    assert!(
+        sizes.len() == WRITES
+            && !pick_sorts_within_one_merge(sizes.iter().sum(), RUNS_ONE_MERGE_TAKES)
+            && sizes
+                .iter()
+                .all(|size| (128 * 1024..2 * 1024 * 1024).contains(size)),
+        "the writes must be {WRITES} small files, too many bytes to sort within one merge: {sizes:?}"
+    );
+    let (table, ctx, table_id) = sorted_table_with_room_for_runs(
+        &fixture,
+        name,
+        RUNS_ONE_MERGE_TAKES,
+        config,
+        Arc::clone(&schema),
+        None,
+    )
+    .await?;
+
+    for write in 0..named {
+        common::insert_batch(&table, make_batch_from_ids(&schema, write_ids(write))).await?;
+    }
+    drain_in_flight_maintenance_bounded(&table, &fixture, name, "deleting").await?;
+    // Row 0 of each of the first writes: ids 0 through `named - 1`.
+    let plan = table
+        .delete_from(&ctx.state(), vec![col("id").lt(lit(named))])
+        .await?;
+    datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(
+        fixture
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await?
+            .len(),
+        RUNS_ONE_MERGE_TAKES,
+        "a position deletion vector names each of the first writes"
+    );
+    for write in named..writes {
+        common::insert_batch(&table, make_batch_from_ids(&schema, write_ids(write))).await?;
+    }
+
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, name, WRITES).await?
+    else {
+        panic!("the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
+    );
+
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    let mut by_rows: Vec<Vec<i64>> = file_ids.clone();
+    by_rows.sort_by_key(Vec::len);
+    let write_rows = usize::try_from(batch_rows).expect("fits");
+    let mut expected_rows = vec![write_rows; WRITES - RUNS_ONE_MERGE_TAKES];
+    expected_rows.push((write_rows - 1) * RUNS_ONE_MERGE_TAKES);
+    assert_eq!(
+        by_rows.iter().map(Vec::len).collect::<Vec<_>>(),
+        expected_rows,
+        "the pass merged the {RUNS_ONE_MERGE_TAKES} files the vectors name, and no other"
+    );
+    let mut merged_expected: Vec<i64> = (0..named)
+        .flat_map(write_ids)
+        .filter(|id| *id >= named)
+        .collect();
+    merged_expected.sort_unstable();
+    assert_eq!(
+        by_rows.last().expect("a merged file"),
+        &merged_expected,
+        "the merged file holds the named writes' rows, in `id` order, without the deleted ones"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "file {index} is not in `id` order");
+    }
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (named..batch_rows * writes).collect::<Vec<_>>(),
+        "the files hold every kept id exactly once"
+    );
+    assert_eq!(count_rows(&ctx, name).await, batch_rows * writes - named);
+    Ok(())
+}
+
+/// The ids of write `write` of `rows.len()` interleaved writes: row `r` holds
+/// `r * rows.len() + write`, so every file overlaps the others.
+fn interleaved_write_ids(rows: &[i64], write: usize) -> Vec<i64> {
+    let writes = i64::try_from(rows.len()).expect("fits");
+    let offset = i64::try_from(write).expect("fits");
+    (0..rows[write]).map(|row| row * writes + offset).collect()
+}
+
+/// The batch of `ids` for [`pass_over_three_sorted_small_files`]: with
+/// `partition`, a third column `part` holding it on every row.
+fn ids_batch(schema: &Arc<Schema>, ids: Vec<i64>, partition: Option<&str>) -> RecordBatch {
+    let batch = make_batch_from_ids(&pk_schema(), ids);
+    let Some(partition) = partition else {
+        return batch;
+    };
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(StringArray::from(vec![
+        partition;
+        batch.num_rows()
+    ])));
+    RecordBatch::try_new(Arc::clone(schema), columns).expect("test batch is valid")
+}
+
+/// Three interleaved writes of `rows` rows into a sorted append-only table at an
+/// 8 MiB target (with `partition`, partitioned by a column `part` that holds
+/// it on every row, so every file is of one key), whose pool gives one merge room for 2 runs and whose pass is
+/// due at 3 files, a pick taking at most 3. Returns the sizes of the files the
+/// same writes make in a table whose pass is never due (smallest first), and
+/// the ids of each file of the table once its pass ran, fewest first.
+///
+/// At an 8 MiB target, files from 128 KiB to 2 MiB are small and not tiny, and
+/// a small file joins a merge only when it holds at most twice the bytes of
+/// the smaller files merged with it (unless the merge leaves the tier).
+async fn pass_over_three_sorted_small_files(
+    fixture: &common::TestFixture,
+    name: &str,
+    rows: [i64; 3],
+    partition: Option<&str>,
+) -> Result<(Vec<u64>, Vec<Vec<i64>>), Box<dyn std::error::Error>> {
+    let schema = match partition {
+        Some(_) => Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, false),
+            Field::new("part", DataType::Utf8, false),
+        ])),
+        None => pk_schema(),
+    };
+    let partition_column = partition.map(|_| "part");
+    let config = |trigger_files: usize| VortexConfig {
+        target_vortex_file_size_mb: 8,
+        compaction_trigger_files: trigger_files,
+        compaction_max_files_per_pick: rows.len(),
+        ..aggressive_sorted_compaction_config()
+    };
+
+    let (probe, _probe_ctx, _probe_id) = sorted_table_with_room_for_runs(
+        fixture,
+        &format!("{name}_probe"),
+        2,
+        config(1000),
+        Arc::clone(&schema),
+        partition_column,
+    )
+    .await?;
+    for write in 0..rows.len() {
+        let ids = interleaved_write_ids(&rows, write);
+        common::insert_batch(&probe, ids_batch(&schema, ids, partition)).await?;
+    }
+    let mut sizes: Vec<u64> = probe
+        .list_snapshot_files_with_sizes(&probe.current_snapshot_id())
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(".vortex"))
+        .map(|(_, size)| size)
+        .collect();
+    sizes.sort_unstable();
+    eprintln!("{name}: probe file sizes {sizes:?}");
+
+    let (table, ctx, _table_id) = sorted_table_with_room_for_runs(
+        fixture,
+        name,
+        2,
+        config(rows.len()),
+        Arc::clone(&schema),
+        partition_column,
+    )
+    .await?;
+    for write in 0..rows.len() {
+        let ids = interleaved_write_ids(&rows, write);
+        common::insert_batch(&table, ids_batch(&schema, ids, partition)).await?;
+    }
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, fixture, name, rows.len()).await?
+    else {
+        panic!("{name}: the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+    let mut file_ids = current_snapshot_file_ids(fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "{name}: file {index} is not in `id` order");
+    }
+    file_ids.sort_by_key(Vec::len);
+    let total: i64 = rows.iter().sum();
+    assert_eq!(count_rows(&ctx, name).await, total);
+    let mut all: Vec<i64> = file_ids.iter().flatten().copied().collect();
+    all.sort_unstable();
+    let mut expected: Vec<i64> = (0..rows.len())
+        .flat_map(|write| interleaved_write_ids(&rows, write))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        all, expected,
+        "{name}: the files hold every id exactly once"
+    );
+    Ok((sizes, file_ids))
+}
+
+/// The ids of `writes` of [`interleaved_write_ids`], in `id` order.
+fn merged_ids(rows: &[i64], writes: &[usize]) -> Vec<i64> {
+    let mut ids: Vec<i64> = writes
+        .iter()
+        .flat_map(|write| interleaved_write_ids(rows, *write))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+test_on_data_store!(sorted_small_file_pass_picks_within_one_merge_by_the_size_rule);
+/// A pass whose pick takes more files than one merge does picks again within
+/// that limit, so the picker's size rule holds for the files it merges,
+/// rather than keeping the first files of its pick.
+///
+/// Writes of 5,000, 15,000 and 25,000 rows: all three obey the rule (25,000
+/// rows are at most twice 20,000), as do the larger two (25,000 at most twice
+/// 15,000), but not the smaller two (15,000 more than twice 5,000), and the
+/// three hold more rows than one merge's memory sorts. One merge takes 2, so
+/// the pass merges the larger two and leaves the smallest file as it was.
+async fn sorted_small_file_pass_picks_within_one_merge_by_the_size_rule(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    repick_within_one_merge_by_the_size_rule(&fixture, "sorted_pass_repick", None).await
+}
+
+/// Keyed tables need the object-native metastore, so this runs on it whatever
+/// data store the suite targets.
+#[test]
+fn sorted_partitioned_small_file_pass_picks_within_one_merge_by_the_size_rule_on_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        sorted_partitioned_small_file_pass_picks_within_one_merge_by_the_size_rule,
+    )
+}
+/// [`sorted_small_file_pass_picks_within_one_merge_by_the_size_rule`] on a
+/// partitioned table whose files are all of one key, which the keyed picker
+/// selects: within a key, too, the pass merges the window the size rule
+/// allows rather than the key's smallest files.
+async fn sorted_partitioned_small_file_pass_picks_within_one_merge_by_the_size_rule(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    repick_within_one_merge_by_the_size_rule(&fixture, "sorted_keyed_pass_repick", Some("p0")).await
+}
+
+async fn repick_within_one_merge_by_the_size_rule(
+    fixture: &common::TestFixture,
+    name: &str,
+    partition: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const TINY_MAX: u64 = 128 * 1024;
+    const SMALL_MAX: u64 = 2 * 1024 * 1024;
+    let rows = [5_000, 15_000, 25_000];
+    let (sizes, file_ids) =
+        pass_over_three_sorted_small_files(fixture, name, rows, partition).await?;
+    let [a, b, c] = sizes[..] else {
+        panic!("one file a write: {sizes:?}");
+    };
+    assert!(
+        a >= TINY_MAX
+            && b > 2 * a
+            && c <= 2 * b
+            && b + c < SMALL_MAX
+            && !pick_sorts_within_one_merge(a + b + c, 2),
+        "the larger pair must obey the size rule and the smaller pair break it, \
+         and the three hold too many bytes to sort within one merge: {sizes:?}"
+    );
+    assert_eq!(
+        file_ids,
+        vec![merged_ids(&rows, &[0]), merged_ids(&rows, &[1, 2])],
+        "the pass merged the two larger files and left the smallest"
+    );
+    Ok(())
+}
+
+test_on_data_store!(sorted_small_file_pass_trims_when_no_pick_within_one_merge_qualifies);
+/// When no pick within one merge qualifies, the pass keeps the first files of
+/// its pick that one merge takes, rather than sorting the whole pick, which a
+/// pool short of the memory for more runs may not hold.
+///
+/// Writes of 3,500, 10,000 and 24,000 rows: all three obey the size rule
+/// (24,000 rows are at most twice 13,500), but no two do (10,000 are more than
+/// twice 3,500, and 24,000 more than twice 10,000), and the three hold more
+/// rows than one merge's memory sorts. One merge takes 2, so the pass merges
+/// the two smallest files and leaves the largest.
+async fn sorted_small_file_pass_trims_when_no_pick_within_one_merge_qualifies(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const TINY_MAX: u64 = 128 * 1024;
+    const SMALL_MAX: u64 = 2 * 1024 * 1024;
+    let rows = [3_500, 10_000, 24_000];
+    let (sizes, file_ids) =
+        pass_over_three_sorted_small_files(&fixture, "sorted_pass_trim", rows, None).await?;
+    let [a, b, c] = sizes[..] else {
+        panic!("one file a write: {sizes:?}");
+    };
+    assert!(
+        a >= TINY_MAX
+            && b > 2 * a
+            && c > 2 * b
+            && c <= 2 * (a + b)
+            && b + c < SMALL_MAX
+            && !pick_sorts_within_one_merge(a + b + c, 2),
+        "every pair must break the size rule and all three keep it, \
+         and the three hold too many bytes to sort within one merge: {sizes:?}"
+    );
+    assert_eq!(
+        file_ids,
+        vec![merged_ids(&rows, &[0, 1]), merged_ids(&rows, &[2])],
+        "the pass merged the two smallest files and left the largest"
+    );
+    Ok(())
+}
+
+test_on_data_store!(sorted_small_file_pass_sorts_a_pick_that_fits_one_merges_memory);
+/// A pass whose pick holds few enough bytes to sort within the memory one merge
+/// of sorted runs budgets takes the whole pick, however many runs one merge
+/// takes: sorting it costs about what merging it would, and the pass leaves the
+/// table one run, so an ordered scan of it sorts nothing. Cutting the pick to
+/// one merge would leave the rest overlapping until later passes merged them.
+///
+/// The pool gives a merge room for 2 runs, and 8 small interleaved writes make
+/// the first pass due. The pass merges all 8 into one file in `id` order.
+async fn sorted_small_file_pass_sorts_a_pick_that_fits_one_merges_memory(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RUNS_ONE_MERGE_TAKES: usize = 2;
+    const WRITES: usize = 8;
+    let name = "sorted_pass_sorts_small_pick";
+    let schema = pk_schema();
+    let config = VortexConfig {
+        compaction_trigger_files: WRITES,
+        ..aggressive_sorted_compaction_config()
+    };
+    let batch_rows: i64 = 1500;
+    let writes = i64::try_from(WRITES).expect("fits");
+    let batches = || {
+        (0..writes).map(|write| {
+            let ids: Vec<i64> = (0..batch_rows).map(|row| row * writes + write).collect();
+            make_batch_from_ids(&schema, ids)
+        })
+    };
+    let sizes = sorted_write_sizes(
+        &fixture,
+        &format!("{name}_probe"),
+        config.clone(),
+        Arc::clone(&schema),
+        batches(),
+    )
+    .await?;
+    assert!(
+        sizes.len() == WRITES
+            && pick_sorts_within_one_merge(sizes.iter().sum(), RUNS_ONE_MERGE_TAKES),
+        "the writes must be {WRITES} files few enough bytes to sort within one merge: {sizes:?}"
+    );
+    let (table, ctx, _table_id) = sorted_table_with_room_for_runs(
+        &fixture,
+        name,
+        RUNS_ONE_MERGE_TAKES,
+        config,
+        Arc::clone(&schema),
+        None,
+    )
+    .await?;
+    for batch in batches() {
+        common::insert_batch(&table, batch).await?;
+    }
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, name, WRITES).await?
+    else {
+        panic!("the sorted table must compact");
+    };
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset
+    );
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    assert_eq!(
+        file_ids,
+        vec![(0..batch_rows * writes).collect::<Vec<_>>()],
+        "the pass merged all {WRITES} writes into one file in `id` order"
+    );
+    assert_eq!(count_rows(&ctx, name).await, batch_rows * writes);
+    Ok(())
+}
+
+test_on_data_store!(sorted_small_file_pass_qualifies_at_the_files_one_merge_takes);
+/// A sorted append-only table whose passes stay within one merge compacts once
+/// it holds as many small files as one merge takes (and the trigger), not
+/// only once it holds a full pick: the files a pass limited to one merge
+/// leaves would otherwise wait for a full pick of new files before merging,
+/// and a table written at a steady rate would keep about a full pick of
+/// overlapping runs.
+///
+/// The pool gives a merge room for 2 runs, the trigger is 6 files and a full
+/// pick 32. 6 interleaved writes, fewer bytes than the Small tier's byte
+/// trigger, make no full pick. The pass merges the 2 smallest files and
+/// leaves 4.
+async fn sorted_small_file_pass_qualifies_at_the_files_one_merge_takes(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RUNS_ONE_MERGE_TAKES: usize = 2;
+    const WRITES: usize = 6;
+    const SMALL_MAX: u64 = 2 * 1024 * 1024;
+    let name = "sorted_pass_qualifies_at_one_merge";
+    let schema = pk_schema();
+    let config = VortexConfig {
+        compaction_trigger_files: WRITES,
+        ..sorted_compaction_config_at_8_mib()
+    };
+    assert_eq!(config.compaction_max_files_per_pick, 32);
+    let batch_rows: i64 = 6_000;
+    let writes = i64::try_from(WRITES).expect("fits");
+    let batches = || {
+        (0..writes).map(|write| {
+            let ids: Vec<i64> = (0..batch_rows).map(|row| row * writes + write).collect();
+            make_batch_from_ids(&schema, ids)
+        })
+    };
+    let sizes = sorted_write_sizes(
+        &fixture,
+        &format!("{name}_probe"),
+        config.clone(),
+        Arc::clone(&schema),
+        batches(),
+    )
+    .await?;
+    let total: u64 = sizes.iter().sum();
+    assert!(
+        sizes.len() == WRITES
+            && sizes.iter().all(|size| *size >= 128 * 1024)
+            && total < SMALL_MAX
+            && !pick_sorts_within_one_merge(total, RUNS_ONE_MERGE_TAKES),
+        "the writes must be {WRITES} small files, not tiny, fewer bytes than the tier's \
+         byte trigger, and too many to sort within one merge (so no pick of them is \
+         kept whole): {sizes:?}"
+    );
+    let (table, ctx, _table_id) = sorted_table_with_room_for_runs(
+        &fixture,
+        name,
+        RUNS_ONE_MERGE_TAKES,
+        config,
+        Arc::clone(&schema),
+        None,
+    )
+    .await?;
+    for batch in batches() {
+        common::insert_batch(&table, batch).await?;
+    }
+    let Some((_snap, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, name, WRITES).await?
+    else {
+        panic!("the sorted table must compact below a full pick");
+    };
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(file_ids.len(), files, "read every file of the snapshot");
+    let mut rows_per_file: Vec<usize> = file_ids.iter().map(Vec::len).collect();
+    rows_per_file.sort_unstable();
+    let write_rows = usize::try_from(batch_rows).expect("fits");
+    assert_eq!(
+        rows_per_file,
+        vec![
+            write_rows,
+            write_rows,
+            write_rows,
+            write_rows,
+            2 * write_rows
+        ],
+        "the pass merged {RUNS_ONE_MERGE_TAKES} of the {WRITES} writes into one file"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(ids.is_sorted(), "file {index} is not in `id` order");
+    }
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..batch_rows * writes).collect::<Vec<_>>(),
+        "the files hold every id exactly once"
+    );
+    assert_eq!(count_rows(&ctx, name).await, batch_rows * writes);
+    Ok(())
+}
+
 test_on_data_store!(subset_rewrite_retires_position_deletes);
 /// A table with no primary key that holds position deletes compacts small files
 /// with the subset rewrite: the pass also reads every file a deletion vector

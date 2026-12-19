@@ -1,5 +1,5 @@
 name: object-native-replica-write-modes
-duration: 117s
+duration: 120s
 description: >
   Two instances share one object-native state location on RustFS; A writes
   `wb` (`write_mode: write_back`) and `wt` (`write_mode: write_through`), and

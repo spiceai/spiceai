@@ -7919,7 +7919,7 @@ fn encode_shard_unit_bytes(target_size_bytes: usize) -> u64 {
 /// handed on in its place, so the write fails on it as it would have.
 ///
 /// Holds at most `limit_bytes` plus one batch, and nothing is read twice.
-async fn measure_small_input(
+pub(crate) async fn measure_small_input(
     mut stream: SendableRecordBatchStream,
     limit_bytes: u64,
 ) -> (SendableRecordBatchStream, Option<u64>) {
@@ -9205,6 +9205,48 @@ const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> 
 /// Most files an append-only table's pass merges past the picker's candidate, so a pass over a
 /// table of tiny files reads a bounded number of them however small they are.
 const APPEND_ONLY_MERGE_MAX_FILES: usize = 512;
+
+/// The most bytes a file's rows are taken to hold once decoded, per byte of the
+/// file, when [`sort_fits_one_merge`] sizes a sort of a pick from its files'
+/// bytes. A file's encodings (dictionaries, FSST, frame-of-reference and
+/// bit-packing of sorted columns) can shrink its rows many times, so this is
+/// generous. A pick whose rows decode to more still sorts, spilling to the
+/// compaction runtime's disk past its pool, as a sort of an uncut pick
+/// always could.
+const SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE: u64 = 16;
+
+/// Whether sorting a pick of `pick_bytes` of files holds no more memory than one
+/// merge of `runs` sorted runs budgets for its working batches
+/// ([`util::stream_utils::MERGE_RUN_WORKING_BYTES`] a run): the rows decoded
+/// ([`SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE`]), twice over, as a sort charges
+/// each batch it buffers at its size and its sorted copy's. Such a pick need not
+/// be cut to one merge: sorting it costs about what merging it would.
+#[doc(hidden)]
+#[must_use]
+pub fn sort_fits_one_merge(pick_bytes: u64, runs: usize) -> bool {
+    let merge_bytes = u64::try_from(runs).unwrap_or(u64::MAX).saturating_mul(
+        u64::try_from(util::stream_utils::MERGE_RUN_WORKING_BYTES).unwrap_or(u64::MAX),
+    );
+    pick_bytes
+        .saturating_mul(SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE)
+        .saturating_mul(2)
+        <= merge_bytes
+}
+
+/// `cfg` limited to the files one merge of `runs` sorted runs takes beside the
+/// `named_files` a pass must also take; `None` when that leaves room for fewer
+/// than two, since a pick merges at least two.
+fn one_merge_picker_config(
+    cfg: &super::compaction::CompactionPickerConfig,
+    runs: usize,
+    named_files: usize,
+) -> Option<super::compaction::CompactionPickerConfig> {
+    let max_merge_files = runs.checked_sub(named_files).filter(|files| *files >= 2)?;
+    Some(super::compaction::CompactionPickerConfig {
+        max_merge_files,
+        ..cfg.clone()
+    })
+}
 
 /// The last segment of a `/`-separated path: a manifest may name a file by a path
 /// relative to the table, and a position deletion vector by its full location.
@@ -18487,15 +18529,29 @@ impl CayenneTableProvider {
     /// partway through; it spills within the reservation, going past it only
     /// to hold a batch wider than the reservation (see
     /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
-    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
+    fn reserve_write_sort(
+        &self,
+        input_bytes: Option<u64>,
+    ) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
             util::session_state::session_config(),
             super::compaction::compaction_runtime_env()
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
         .task_ctx();
-        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
         let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
+        // Room for the whole measured input first; when the pool cannot grant
+        // that, the base reservation, so the sort spills past it rather than
+        // the delta being written unsorted.
+        if input_bytes.is_some() {
+            let bytes = util::stream_utils::write_sort_bytes_for(&task_ctx, input_bytes);
+            match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+                Ok(sort) => return Ok(Some(sort)),
+                Err(DataFusionError::ResourcesExhausted(_)) => {}
+                Err(source) => return Err(Error::DataFusion { source }),
+            }
+        }
+        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
         match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
             Ok(sort) => Ok(Some(sort)),
             Err(DataFusionError::ResourcesExhausted(reason)) => {
@@ -18620,6 +18676,7 @@ impl CayenneTableProvider {
             lookup_runs,
             max_shards,
             sorted_input,
+            sort_input_bytes,
             marks_unsketched,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
@@ -18679,10 +18736,13 @@ impl CayenneTableProvider {
 
         // A delta of a table with `cayenne_sort_columns` is written sorted when
         // its sort's memory can be reserved now (see
-        // [`Self::reserve_write_sort`]).
+        // [`Self::reserve_write_sort`]); one whose caller measured its input
+        // (`sort_input_bytes`) reserves room for all of it.
         let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
         let write_sort = match self.sorted_file_order(&write_schema) {
-            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
+            Some(order) if is_delta => self
+                .reserve_write_sort(sort_input_bytes)?
+                .map(|sort| (order, sort)),
             _ => None,
         };
 
@@ -29671,7 +29731,7 @@ impl CayenneTableProvider {
     fn small_file_pass_owed(&self, cfg: &super::compaction::CompactionPickerConfig) -> bool {
         match self.committed_compaction_eligible(&self.get_current_snapshot_id(), cfg) {
             Some(eligible) => {
-                small_file_decline_key(eligible.stamp, cfg)
+                small_file_decline_key(eligible.stamp, cfg, self.one_merge_decline_term(cfg))
                     != self.small_file_pass_declined_at.load(Ordering::Acquire)
                     && (eligible
                         .at_most
@@ -30209,9 +30269,11 @@ impl CayenneTableProvider {
         let (snapshot_id, generation_before, _source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
-        let listed_decline_key = self
-            .committed_compaction_eligible(&snapshot_id, &cfg)
-            .map(|eligible| small_file_decline_key(eligible.stamp, &cfg));
+        let listed_decline_key =
+            self.committed_compaction_eligible(&snapshot_id, &cfg)
+                .map(|eligible| {
+                    small_file_decline_key(eligible.stamp, &cfg, self.one_merge_decline_term(&cfg))
+                });
         // Recorded rather than propagated bare: this pass has no wrapper to
         // catch its errors (unlike the protected-snapshot merge and the bake), so
         // a listing failure would be the one exit that leaves no outcome — and
@@ -30250,6 +30312,12 @@ impl CayenneTableProvider {
         // Recorded rather than propagated bare, as the listing's failure is: a
         // partitioned table's selection reads its files' keys from the catalog.
         let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+            // A backlog a pass limited to one merge left may be too few files for a
+            // full pick, but enough for one merge.
+            Ok(None) => self.one_merge_backlog_set(&snapshot_id, &files, &cfg).await,
+            selected => selected,
+        };
+        let merge_set = match merge_set {
             Ok(merge_set) => merge_set,
             Err(e) => {
                 maintenance_metrics::track_compaction(
@@ -30283,11 +30351,28 @@ impl CayenneTableProvider {
             return Ok(false);
         };
 
+        // Recorded as the first selection's failure is.
+        let candidate = match self
+            .repick_within_one_merge(&snapshot_id, &files, &cfg, candidate)
+            .await
+        {
+            Ok(candidate) => candidate,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+
         self.log_snapshot_maintenance_trigger(SnapshotMaintenanceTrigger::SmallFileCount {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
         let candidate = self.with_position_deleted_files(candidate, &files);
+        let candidate = self.pick_within_one_merge(candidate, &files);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -30662,7 +30747,7 @@ impl CayenneTableProvider {
             super::compaction::MergeBudget {
                 bytes: append_only_merge_bytes(&cfg.tiers),
                 file_below_bytes: cfg.tiers.tiny_max_bytes(),
-                files: APPEND_ONLY_MERGE_MAX_FILES,
+                files: APPEND_ONLY_MERGE_MAX_FILES.min(cfg.max_merge_files),
             },
         )
     }
@@ -30809,6 +30894,273 @@ impl CayenneTableProvider {
         matches!(order, RewriteOrder::Sorted(columns)
             if self.context.sort_columns_are_authoritative()
                 && columns.as_slice() == self.context.sort_columns())
+    }
+
+    /// Whether this table's small-file passes are limited to one merge of
+    /// sorted runs ([`Self::one_merge_runs`]), whatever memory is free: an
+    /// append-only table whose rewrite writes sorted runs of a sorted file
+    /// order.
+    fn passes_stay_within_one_merge(&self) -> bool {
+        self.pk_deletion_strategy.is_position_based()
+            && self.rewrite_writes_sorted_runs(&self.subset_rewrite_order())
+            && self.sorted_file_order(&self.table_schema()).is_some()
+    }
+
+    /// How many sorted runs one merge of a small-file pass over this table
+    /// takes; `None` when the pass need not stay within one merge.
+    ///
+    /// The rewrite merges the picked files as sorted runs only up to
+    /// [`super::sorted_runs::MAX_REWRITE_SORTED_RUNS`] runs, and only as many
+    /// as the compaction pool's free memory gives each run's working batch
+    /// ([`util::stream_utils::max_merge_runs`]). Past either, the pass scans
+    /// the pick unordered and sorts every row, which costs far more memory and
+    /// CPU and fails where the pool cannot hold the sort. A staged batch is a
+    /// run of its own, so a busy table holds hundreds of small files. Each
+    /// picked file is at most one run, so a pass of no more files than that
+    /// stays a merge, unless the pool's free memory shrinks before the rewrite
+    /// plans its scan (other tables' work shares the pool; the rewrite checks
+    /// again and sorts if it must). The files a pass leaves are picked by a
+    /// later pass, which then merges the runs this pass wrote, and a backlog
+    /// so left qualifies at one merge's files ([`Self::one_merge_backlog_set`]).
+    /// A pick small enough to sort within the memory one merge budgets
+    /// ([`sort_fits_one_merge`]) is not cut: sorting it costs about what
+    /// merging it would, and one pass leaves the table one run.
+    ///
+    /// Only an append-only table is limited: it keeps the credits of the files
+    /// a pass leaves, so the next pass is due without a new write, where a
+    /// keyed table's pass resets them. A limit under two runs is none, since a
+    /// one-file pick is no subset rewrite and would widen the pass to the whole
+    /// table just when memory is short.
+    fn one_merge_runs(&self) -> Option<usize> {
+        if !self.passes_stay_within_one_merge() {
+            return None;
+        }
+        // The pool the rewrite's session runs in
+        // ([`Self::create_compaction_session_context`]).
+        let runtime_env = super::compaction::compaction_runtime_env()
+            .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+        let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
+            util::stream_utils::max_merge_runs(runtime_env.memory_pool.as_ref()),
+        );
+        (most_runs >= 2).then_some(most_runs)
+    }
+
+    /// How many of `files` a position deletion vector names (matched by file
+    /// name), which a pass must take to retire every vector.
+    fn position_named_files(&self, files: &[(String, u64)]) -> usize {
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        if positions.is_empty() {
+            return 0;
+        }
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        files
+            .iter()
+            .filter(|(path, _)| named.contains(file_name_of(path)))
+            .count()
+    }
+
+    /// The merge set of a pass whose full pick found nothing, over a table
+    /// whose passes stay within one merge ([`Self::one_merge_runs`]): the
+    /// picker limited to the runs one merge takes, which qualifies an
+    /// append-only table's Small tier at that many files (and the trigger)
+    /// rather than at a full pick (`pick_append_only_candidates`).
+    ///
+    /// A pass limited to one merge leaves the rest of its pick, often more
+    /// files than the trigger and fewer than a full pick. Without this, they
+    /// would wait for enough new files to make a full pick again, and a table
+    /// written at a steady rate would keep about a full pick of overlapping
+    /// runs, too many for an ordered scan to merge. A tier whose files all
+    /// sort within one merge's memory ([`sort_fits_one_merge`]) waits for a
+    /// full pick instead, as without the limit: that pick is not cut.
+    ///
+    /// Files position deletes name take runs of that merge too, but the picker
+    /// cannot tell which of its files they are, so it is limited to the runs
+    /// they leave and at least two; [`Self::with_position_deleted_files`] then
+    /// adds them, and [`Self::pick_within_one_merge`] keeps them and as many
+    /// others as the merge has room for.
+    async fn one_merge_backlog_set<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return Ok(None);
+        };
+        let capped = super::compaction::CompactionPickerConfig {
+            max_merge_files: most_runs.saturating_sub(self.position_named_files(files)),
+            ..cfg.clone()
+        };
+        let Some((picked, candidate)) = self
+            .small_file_merge_set(snapshot_id, files, &capped)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A tier that sorts whole within one merge's memory waits for a full
+        // pick, which the repick then keeps whole, as a table not limited to one
+        // merge does.
+        let tier_bytes: u64 = files
+            .iter()
+            .filter(|(_, size)| {
+                super::compaction::Tier::classify(*size, &cfg.tiers) == Some(candidate.tier)
+            })
+            .map(|(_, size)| *size)
+            .sum();
+        if sort_fits_one_merge(tier_bytes, most_runs) {
+            return Ok(None);
+        }
+        Ok(Some((picked, candidate)))
+    }
+
+    /// What a small-file pass's selection over an unchanged file set depends on
+    /// beyond its picker settings, for its decline key
+    /// ([`small_file_decline_key`]): for a table whose passes stay within one
+    /// merge ([`Self::one_merge_backlog_set`]), the runs that merge takes up to
+    /// a full pick when the compaction pool is free, and the files position
+    /// deletes name (counted from the vectors, as the due check has no listing;
+    /// a vector names one file).
+    ///
+    /// From the pool's limit, not its free memory, which other tables' work
+    /// moves from one check to the next: keyed by free memory, a declined table
+    /// would be listed again on nearly every trigger. A decline taken while the
+    /// pool was short therefore holds until the table's files change.
+    fn one_merge_decline_term(
+        &self,
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Option<(usize, usize)> {
+        if !self.passes_stay_within_one_merge() {
+            return None;
+        }
+        let runtime_env = super::compaction::compaction_runtime_env()
+            .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+        let runs = match runtime_env.memory_pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+                limit / 2 / util::stream_utils::MERGE_RUN_WORKING_BYTES
+            }
+            datafusion::execution::memory_pool::MemoryLimit::Infinite
+            | datafusion::execution::memory_pool::MemoryLimit::Unknown => usize::MAX,
+        };
+        let named = self.pk_deletion_strategy.position_cache().load().len();
+        Some((
+            super::sorted_runs::MAX_REWRITE_SORTED_RUNS
+                .min(runs)
+                .min(cfg.max_files_per_pick),
+            named,
+        ))
+    }
+
+    /// The pass's pick, picked again with no more files than one merge takes
+    /// ([`Self::one_merge_runs`]) when it and the files position deletes name
+    /// (which [`Self::with_position_deleted_files`] adds to it) would take
+    /// more, unless sorting them all fits the memory that merge budgets
+    /// ([`sort_fits_one_merge`]). The picker then applies its size rules to the files it takes,
+    /// where [`Self::pick_within_one_merge`] cuts a pick without them.
+    ///
+    /// The pick within the limit is kept only when it merges the same tier:
+    /// a narrower Small-tier window that no longer qualifies must not hand the
+    /// pass to the Mid tier, which an uncapped pass would leave for later. The
+    /// pick is left as it was when no such pick qualifies, or when the named
+    /// files leave room for fewer than two others; the trim then keeps the
+    /// pass within one merge.
+    async fn repick_within_one_merge<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+        candidate: CompactionCandidate<&'a str>,
+    ) -> Result<CompactionCandidate<&'a str>> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return Ok(candidate);
+        };
+        let named_files = self.position_named_files(files);
+        if candidate.paths.len().saturating_add(named_files) <= most_runs
+            || sort_fits_one_merge(
+                self.with_position_deleted_files(candidate.clone(), files)
+                    .total_bytes,
+                most_runs,
+            )
+        {
+            return Ok(candidate);
+        }
+        let Some(capped) = one_merge_picker_config(cfg, most_runs, named_files) else {
+            return Ok(candidate);
+        };
+        Ok(
+            match self
+                .small_file_merge_set(snapshot_id, files, &capped)
+                .await?
+            {
+                Some((_, repicked)) if repicked.tier == candidate.tier => repicked,
+                _ => candidate,
+            },
+        )
+    }
+
+    /// Trim a pass's pick so a table written in sorted runs compacts it with
+    /// one merge ([`Self::one_merge_runs`]): the files left over are picked by
+    /// a later pass. [`Self::repick_within_one_merge`] has picked within that
+    /// limit already where it could, so this cuts a pick only when no pick
+    /// within it qualifies; the cut can then break the picker's size rules,
+    /// which cost write amplification, where sorting the whole pick could cost
+    /// more memory than the pool holds. A pick that sorts within the memory one
+    /// merge budgets ([`sort_fits_one_merge`]) is not cut.
+    ///
+    /// Runs after [`Self::with_position_deleted_files`]: every file a position
+    /// deletion vector names stays, since the pass must retire every vector,
+    /// and the other files fill the runs left, if any. When the named files
+    /// alone take more runs than one merge does, the pick is left alone.
+    fn pick_within_one_merge<'a>(
+        &self,
+        mut candidate: CompactionCandidate<&'a str>,
+        files: &[(String, u64)],
+    ) -> CompactionCandidate<&'a str> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return candidate;
+        };
+        if candidate.paths.len() <= most_runs
+            || sort_fits_one_merge(candidate.total_bytes, most_runs)
+        {
+            return candidate;
+        }
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        let is_named = |path: &str| named.contains(file_name_of(path));
+        let named_picked = candidate.paths.iter().filter(|path| is_named(path)).count();
+        let Some(mut others_left) = most_runs.checked_sub(named_picked) else {
+            return candidate;
+        };
+        let picked = candidate.paths.len();
+        candidate.paths.retain(|path| {
+            if is_named(path) {
+                return true;
+            }
+            let keep = others_left > 0;
+            others_left = others_left.saturating_sub(1);
+            keep
+        });
+        let kept: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        candidate.total_bytes = files
+            .iter()
+            .filter(|(path, _)| kept.contains(path.as_str()))
+            .map(|(_, size)| *size)
+            .sum();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            picked,
+            kept = candidate.paths.len(),
+            "Trimmed a small-file pass to the sorted runs one merge takes"
+        );
+        candidate
     }
 
     /// Re-encode only the picker's small-file subset and carry the remaining
@@ -34806,9 +35158,15 @@ impl CayenneTableProvider {
         let (snapshot_id, generation_before, _source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
-        let listed_decline_key = self
-            .committed_compaction_eligible(&snapshot_id, &cfg)
-            .map(|eligible| small_file_decline_key(eligible.stamp, &cfg));
+        let listed_decline_key =
+            self.committed_compaction_eligible(&snapshot_id, &cfg)
+                .map(|eligible| {
+                    // This pass selects by its full pick only, never within one merge
+                    // (`one_merge_backlog_set`), so its decline must not stand for the
+                    // small-file pass that would: keyed without the one-merge term, it
+                    // matches only a table not limited to one merge.
+                    small_file_decline_key(eligible.stamp, &cfg, None)
+                });
         // Recorded rather than propagated bare, for the reason
         // `compact_current_snapshot_small_files` documents at the same call: this
         // pass has no wrapper to catch its errors, so a listing failure would be
@@ -65406,13 +65764,21 @@ impl Drop for PrehashedDigests {
 /// `stamp` together with every picker setting the selection depends on, so a
 /// change of trigger, pick size or target file size lists it again. Never 0, the
 /// value that records no decline.
-fn small_file_decline_key(stamp: u64, cfg: &super::compaction::CompactionPickerConfig) -> u64 {
+fn small_file_decline_key(
+    stamp: u64,
+    cfg: &super::compaction::CompactionPickerConfig,
+    one_merge: Option<(usize, usize)>,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     (
         stamp,
         cfg.trigger_files,
         cfg.max_files_per_pick,
+        // A table whose passes stay within one merge selects by that merge's
+        // runs, which follow the compaction pool's free memory: a decline while
+        // it was short is checked again once it frees.
+        one_merge,
         cfg.tiers.small_max_bytes,
         cfg.tiers.mid_max_bytes,
     )
