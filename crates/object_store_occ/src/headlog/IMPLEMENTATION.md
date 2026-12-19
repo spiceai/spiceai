@@ -97,7 +97,11 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
    never acceptance/rejection inferred from the replacement log.
 8. A lost takeover response returns an error. Generation arbitration is external;
    after verifying ownership, the caller may resume that generation. This avoids
-   guessing that a competing same-generation candidate was this caller.
+   guessing that a competing same-generation candidate was this caller. A
+   takeover whose CAS is refused reads the head again. A head with a smaller
+   lease cannot be the takeover's own write: the writer it replaces committed
+   first, so the takeover is made again from that head, at most
+   `TAKEOVER_REREADS` times. A head at or past its generation returns the error.
 9. Receipts include prefix, incarnation, generation, base commit, attempt id,
    both version fields, and exact proposed head bytes. They are validated on
    recovery. Registering a recovered receipt as pending must happen before I/O,
