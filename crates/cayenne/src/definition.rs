@@ -310,10 +310,54 @@ impl DefinitionRecord {
         Ok(record)
     }
 
+    /// A sink that stored every record of one OTLP signal and the connector for
+    /// that signal have the same source. Reconstruct the complete sink ID so a
+    /// change to any other setting still refuses the copy.
+    fn matches_otlp_sink(&self, dataset: &str, requested: &DatasetDefinition) -> bool {
+        let [param] = self.connection_settings.as_slice() else {
+            return false;
+        };
+        let sources = match param.name.as_str() {
+            "otlp_logs" => ["otlp:logs", "otlp/logs", "otlp://logs"],
+            "otlp_metrics" => ["otlp:metrics", "otlp/metrics", "otlp://metrics"],
+            _ => return false,
+        };
+        if !requested.connection_settings.is_empty()
+            || !sources.iter().any(|source| {
+                requested.settings.get("from")
+                    == Some(&setting_digest("from", &[source.as_bytes()]))
+            })
+        {
+            return false;
+        }
+
+        // The sink accepts `all` case-insensitively but records the spelling.
+        let Some(all) = ["all", "All", "aLl", "alL", "ALl", "AlL", "aLL", "ALL"]
+            .into_iter()
+            .find(|value| param.digest == connection_setting_digest(&param.name, value))
+        else {
+            return false;
+        };
+        let sink = requested
+            .clone()
+            .with_connection([(param.name.as_str(), all, false)]);
+        // An omitted source also denotes a sink. Only accept a named sink
+        // if its path matches the dataset whose copy is being opened.
+        [
+            "",
+            "sink",
+            &format!("sink:{dataset}"),
+            &format!("sink/{dataset}"),
+            &format!("sink://{dataset}"),
+        ]
+        .into_iter()
+        .any(|from| self.id == sink.clone().with_setting("from", from).id())
+    }
+
     /// What differs between this stored definition and `requested`, each named as
     /// an operator configures it and never with its value; empty when they match.
-    pub(crate) fn changes(&self, requested: &DatasetDefinition) -> Vec<String> {
-        if self.id == requested.id() {
+    pub(crate) fn changes(&self, dataset: &str, requested: &DatasetDefinition) -> Vec<String> {
+        if self.id == requested.id() || self.matches_otlp_sink(dataset, requested) {
             return Vec::new();
         }
         let stored: BTreeMap<&str, &[u8]> = self
@@ -404,7 +448,120 @@ mod tests {
         let bytes = stored.record().encode_to_vec();
         DefinitionRecord::decode_stored(&bytes)
             .expect("decodes")
-            .changes(requested)
+            .changes("orders", requested)
+    }
+
+    #[test]
+    fn otlp_migration_keeps_the_same_signal_and_storage_settings() {
+        for (signal, param) in [("logs", "otlp_logs"), ("metrics", "otlp_metrics")] {
+            let definition = DatasetDefinition::new("shop")
+                .with_list_setting("primary_key", &["EventId"])
+                .with_list_setting("partition_by", &["Region"]);
+            let current = definition
+                .clone()
+                .with_setting("from", &format!("otlp:{signal}"));
+            for from in ["", "sink", "sink:orders", "sink/orders", "sink://orders"] {
+                let sink = definition.clone().with_setting("from", from);
+                let stored = sink.clone().with_connection([(param, "all", false)]);
+                assert_eq!(changes(&stored, &current), Vec::<String>::new());
+                assert_ne!(stored.id(), current.id());
+                let mixed = sink.clone().with_connection([(param, "AlL", false)]);
+                assert_eq!(changes(&mixed, &current), Vec::<String>::new());
+                assert_eq!(
+                    changes(&current, &stored),
+                    ["`from` changed".to_string(), format!("`{param}` added")]
+                );
+                assert_eq!(changes(&sink, &current), ["`from` changed"]);
+                let different = sink.with_connection([(param, "other", false)]);
+                assert_eq!(
+                    changes(&different, &current),
+                    ["`from` changed".to_string(), format!("`{param}` removed")]
+                );
+                let other_source = stored.clone().with_setting("from", "sink:another");
+                assert_eq!(
+                    changes(&other_source, &current),
+                    ["`from` changed".to_string(), format!("`{param}` removed")]
+                );
+                let extra = current
+                    .clone()
+                    .with_connection([("endpoint", "other", false)]);
+                assert_eq!(
+                    changes(&stored, &extra),
+                    [
+                        "`from` changed".to_string(),
+                        "`endpoint` added".to_string(),
+                        format!("`{param}` removed")
+                    ]
+                );
+                for (setting, changed) in [
+                    (
+                        "primary_key",
+                        current
+                            .clone()
+                            .with_list_setting("primary_key", &["OrderId"]),
+                    ),
+                    (
+                        "partition_by",
+                        current.clone().with_list_setting("partition_by", &["City"]),
+                    ),
+                    (
+                        "on_conflict",
+                        current
+                            .clone()
+                            .with_optional_setting("on_conflict", Some("drop")),
+                    ),
+                ] {
+                    assert_eq!(
+                        changes(&stored, &changed),
+                        [
+                            "`from` changed".to_string(),
+                            format!("`{setting}` changed"),
+                            format!("`{param}` removed"),
+                        ]
+                    );
+                }
+                for other in ["logs", "metrics", "traces"] {
+                    if other != signal {
+                        let wrong = definition
+                            .clone()
+                            .with_setting("from", &format!("otlp:{other}"));
+                        assert_eq!(
+                            changes(&stored, &wrong),
+                            ["`from` changed".to_string(), format!("`{param}` removed")]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn otlp_metrics_matches_the_stored_sink_id() {
+        // Definition ID from a sink's dataset log, with its two-column metrics key.
+        use datafusion_table_providers::util::{
+            column_reference::ColumnReference, on_conflict::OnConflict,
+        };
+        let key = vec!["series_hash".to_string(), "time_unix_nano".to_string()];
+        let upsert = OnConflict::Upsert(ColumnReference::new(key.clone()));
+        let keyed = DatasetDefinition::new("app")
+            .with_key(&key, Some(&upsert))
+            .with_list_setting::<&str>("partition_by", &[]);
+        let legacy = keyed
+            .clone()
+            .with_setting("from", "sink:otel_metrics")
+            .with_connection([("otlp_metrics", "all", false)]);
+        let stored = legacy.record();
+        assert_eq!(
+            blake3::Hash::from(legacy.id()).to_hex().as_str(),
+            "8955f1d615b725a14671387335da90ec842107afb23e56073ddf90f404b95f6f"
+        );
+        for from in ["otlp:metrics", "otlp/metrics", "otlp://metrics"] {
+            let requested = keyed.clone().with_setting("from", from);
+            assert_eq!(
+                stored.changes("otel_metrics", &requested),
+                Vec::<String>::new()
+            );
+        }
     }
 
     /// Two sources at different hosts behind one `from` are two definitions, and

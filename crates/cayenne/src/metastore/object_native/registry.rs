@@ -667,18 +667,23 @@ impl ObjectNativeCatalog {
                 .get(&name)
                 .is_some_and(|own| Arc::ptr_eq(own, &domain));
             let mut options = options;
+            let mut update = None;
             if own {
-                self.serve_only_its_definition(
-                    &name,
-                    &domain,
-                    options.vortex_config.definition.as_deref(),
-                )
-                .await?;
+                update = self
+                    .serve_only_its_definition(
+                        &name,
+                        &domain,
+                        options.vortex_config.definition.clone(),
+                    )
+                    .await?;
                 options.base_path = self
                     .adopt_stored_folder(&name, &domain, options.base_path)
                     .await?;
             }
             let id = domain.create_table(options).await?;
+            if let Some(definition) = update {
+                self.record_definition(&name, &domain, &definition).await;
+            }
             let tables = domain.tables().await;
             self.routes.write().refresh(&domain, tables);
             return Ok(id);
@@ -873,14 +878,15 @@ impl ObjectNativeCatalog {
     /// fails the dataset, and stops taking the copy's writer lease, so the instance
     /// whose definition matches keeps writing it. The app name is recorded and
     /// reported, never compared: a renamed app keeps its copies.
+    /// Return an equivalent definition to record only once the table opens.
     async fn serve_only_its_definition(
         &self,
         name: &str,
         domain: &Arc<Domain>,
-        requested: Option<&DatasetDefinition>,
-    ) -> CatalogResult<()> {
+        requested: Option<Arc<DatasetDefinition>>,
+    ) -> CatalogResult<Option<Arc<DatasetDefinition>>> {
         let Some(requested) = requested else {
-            return Ok(());
+            return Ok(None);
         };
         // Every copy built for a Spicepod records its definition before the
         // registry names it, so one with none was built with no definition (by
@@ -891,7 +897,7 @@ impl ObjectNativeCatalog {
                 let stored = DefinitionRecord::decode_stored(&stored).map_err(|reason| {
                     invalid(format!("{} cannot be opened: {reason}", subject(name)))
                 })?;
-                let changes = stored.changes(requested);
+                let changes = stored.changes(name, &requested);
                 if changes.is_empty() {
                     domain.accept_lease();
                     if !stored.app.is_empty() && stored.app != requested.app() {
@@ -909,10 +915,7 @@ impl ObjectNativeCatalog {
                     // setting written another way that reads the same value:
                     // recorded as it is now, so a later change is named against
                     // the current Spicepod.
-                    if stored != requested.record() {
-                        self.record_definition(name, domain, requested).await;
-                    }
-                    return Ok(());
+                    return Ok((stored != requested.record()).then_some(requested));
                 }
                 changes
             }
