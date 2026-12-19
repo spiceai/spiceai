@@ -162,6 +162,11 @@ pub enum Error {
     #[snafu(display("Invalid value for parameter {param}. {message}"))]
     InvalidParamValueError { param: String, message: String },
 
+    #[snafu(display(
+        "Model '{model}' sets params.{param}, but spiced is running in cluster mode, where the scheduler assigns ranks. Remove distributed_backend, node_rank, nodes, and head_url from '{model}'."
+    ))]
+    ClusterAssignsRanks { model: String, param: &'static str },
+
     #[snafu(display("Expected `param.{param_key}`, but it was not provided"))]
     MissingParamError { param_key: &'static str },
 
@@ -244,6 +249,7 @@ impl Error {
             | Self::UnsupportedTaskForModel { .. }
             | Self::EvaluateOnlyModel { .. }
             | Self::InvalidParamValueError { .. }
+            | Self::ClusterAssignsRanks { .. }
             | Self::MissingParamError { .. }
             | Self::ModelMissingWeights { .. }
             | Self::UnsafePickleWeight { .. }

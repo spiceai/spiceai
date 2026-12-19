@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use crate::cluster::model_placement::{ModelPlacement, Taken};
 use crate::model::try_to_evaluate_model;
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
@@ -205,7 +206,9 @@ impl Runtime {
         // A node other than the first of a distributed model never reads the weights: the first
         // reads them and sends each node its share, so the files need exist only there.
         if matches!(source, Some(ModelSource::File))
-            && distributed_node_rank(&params).is_none_or(|rank| rank == 0)
+            && self
+                .node_rank(&m.name, &params)
+                .is_none_or(|rank| rank == 0)
         {
             // Verify all referenced local files exist before attempting to load the model and determine its type.
             // Otherwise, we will fail to determine the model type and the error will be confusing.
@@ -353,7 +356,7 @@ impl Runtime {
             .insert(m.name.clone(), rate_controller);
         let node_ranks = self.model_node_ranks();
         let mut node_ranks = node_ranks.write().await;
-        match distributed_node_rank(params) {
+        match self.node_rank(&m.name, params) {
             Some(rank) => node_ranks.insert(m.name.clone(), rank),
             None => node_ranks.remove(&m.name),
         };
@@ -408,6 +411,63 @@ impl Runtime {
                 KeyValue::new("source", source_str),
             ],
         );
+    }
+
+    /// This node's rank in model `name` when it is split across several nodes, or `None` when it
+    /// runs on one. In cluster mode the scheduler's placement gives the rank, and otherwise the
+    /// model's params do.
+    fn node_rank(&self, name: &str, params: &HashMap<String, SecretString>) -> Option<usize> {
+        if self.df.cluster_config.effective_role().is_some() {
+            return self
+                .model_placement(name)
+                .filter(|placement| placement.world_size() > 1)
+                .map(|placement| placement.rank);
+        }
+        distributed_node_rank(params)
+    }
+
+    /// Takes the scheduler's placement of a model on this executor, and reloads the model when
+    /// the placement moves it. A placement that arrives before the app loads is kept, and the
+    /// model's first load reads it.
+    pub(crate) async fn place_model(self: &Arc<Self>, message: runtime_proto::PlaceModel) {
+        let Some(placements) = self.model_placements() else {
+            tracing::warn!(
+                "A scheduler placed model '{}' on this process, which is not a cluster executor.",
+                message.model
+            );
+            return;
+        };
+        let (name, placement) = match ModelPlacement::from_message(message) {
+            Ok(taken) => taken,
+            Err(message) => {
+                tracing::warn!("{message}");
+                return;
+            }
+        };
+        let (rank, world) = (placement.rank, placement.world_size());
+        if placements.take(&name, placement) != Taken::Changed {
+            return;
+        }
+        let model = self
+            .app
+            .read()
+            .await
+            .as_ref()
+            .and_then(|app| app.models.iter().find(|m| m.name == name).cloned());
+        let Some(model) = model else {
+            tracing::debug!("Placed model '{name}' before the app that names it loaded.");
+            return;
+        };
+        if world == 0 {
+            tracing::info!(
+                "Reloading model '{name}', which the scheduler no longer places on this executor."
+            );
+        } else {
+            tracing::info!(
+                "Loading model '{name}' as rank {rank} of {world}, where the scheduler placed it."
+            );
+        }
+        self.update_model(&model).await;
     }
 
     async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {

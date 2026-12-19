@@ -281,6 +281,10 @@ pub enum DistributedNode {
         /// broadcast unsolicited messages (e.g. `PartitionsLoaded`) without
         /// owning the [`ControlStreamManager`] directly.
         outbound_broadcaster: ExecutorOutboundBroadcaster,
+
+        /// The models the scheduler placed on this executor, which load with the placement's
+        /// rank and peers.
+        model_placements: Arc<model_placement::ModelPlacements>,
     },
 }
 
@@ -651,6 +655,7 @@ pub(crate) use runtime_cluster::cluster_state;
 mod composite_flight_service;
 pub mod datafusion;
 mod heartbeat;
+pub mod model_placement;
 pub mod partition;
 pub(crate) mod peer;
 mod reaper;
@@ -1863,6 +1868,13 @@ pub async fn initialize_cluster_executor(
         })
     }));
 
+    let place_model_rt = Arc::clone(&rt);
+    let place_model_handler: runtime_cluster::control_stream_client::PlaceModelHandler =
+        Arc::new(move |placement| {
+            let rt = Arc::clone(&place_model_rt);
+            Box::pin(async move { rt.place_model(placement).await })
+        });
+
     // Thread to handle:
     //  - periodic refresh of scheduler membership
     //  - spawning/stopping scheduler poll loops as membership changes
@@ -1879,9 +1891,12 @@ pub async fn initialize_cluster_executor(
             control_stream_ballista_id,
             control_stream_tls_config,
             control_stream_metrics_reader,
-            partition_update_handler,
             Some(Arc::clone(&executor_for_manager)),
-            refresh_dataset_handler,
+            runtime_cluster::control_stream_client::SchedulerCommandHandlers {
+                partition_update: partition_update_handler,
+                refresh_dataset: refresh_dataset_handler,
+                place_model: Some(place_model_handler),
+            },
             outbound_broadcaster,
         );
 

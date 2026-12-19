@@ -132,12 +132,17 @@ pub async fn try_to_chat_model(
     rt: Arc<Runtime>,
 ) -> Result<LoadedChatModel, LlmError> {
     let secrets = rt.secrets();
+    let topology = LocalTopology {
+        allow_insecure_connections: rt.df.cluster_config.allow_insecure_connections(),
+        cluster: rt.df.cluster_config.effective_role().is_some(),
+        placement: rt.model_placement(&component.name),
+    };
     let model = construct_model(
         component,
         params,
         &secrets,
         rt.token_provider_registry(),
-        rt.df.cluster_config.allow_insecure_connections(),
+        &topology,
     )
     .await?;
 
@@ -224,8 +229,26 @@ pub(crate) async fn typed_params<P: TypedParams>(
         })
 }
 
-/// `allow_insecure_connections` is spiced's `--allow-insecure-connections`, which a local model
-/// split across nodes over unauthenticated connections needs.
+/// How this process runs a local model that can be split across nodes.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(
+    not(feature = "models"),
+    expect(
+        dead_code,
+        reason = "only a local model, which needs the `models` feature, is split across nodes"
+    )
+)]
+pub struct LocalTopology {
+    /// spiced's `--allow-insecure-connections`, which a local model split across nodes over
+    /// unauthenticated connections needs.
+    pub allow_insecure_connections: bool,
+    /// Whether spiced runs in cluster mode, where the scheduler places local models and assigns
+    /// their ranks in place of the `node_rank` and `nodes` params.
+    pub cluster: bool,
+    /// Where the scheduler placed the model on this executor.
+    pub placement: Option<crate::cluster::model_placement::ModelPlacement>,
+}
+
 #[cfg_attr(
     not(feature = "models"),
     expect(
@@ -238,7 +261,7 @@ pub async fn construct_model(
     params: &HashMap<String, SecretString>,
     secrets: &Arc<RwLock<Secrets>>,
     token_registry: Arc<TokenProviderRegistry>,
-    allow_insecure_connections: bool,
+    topology: &LocalTopology,
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let model_id = component.get_model_id();
     let source = component.get_source().ok_or(LlmError::UnknownModelSource {
@@ -254,7 +277,7 @@ pub async fn construct_model(
             let p =
                 typed_params::<HuggingFaceModelParams>(component, params, source.clone(), secrets)
                     .await?;
-            huggingface(model_id, component, &p, allow_insecure_connections).await
+            huggingface(model_id, component, &p, topology).await
         }
         #[cfg(not(feature = "models"))]
         ModelSource::HuggingFace => Err(LlmError::UnknownModelSource {
@@ -264,7 +287,7 @@ pub async fn construct_model(
         ModelSource::File => {
             let p =
                 typed_params::<FileModelParams>(component, params, source.clone(), secrets).await?;
-            file(component, &p, allow_insecure_connections).await
+            file(component, &p, topology).await
         }
         #[cfg(not(feature = "models"))]
         ModelSource::File => Err(LlmError::UnknownModelSource {
@@ -507,7 +530,7 @@ async fn huggingface(
     model_id: Option<String>,
     component: &spicepod::component::model::Model,
     params: &HuggingFaceModelParams,
-    allow_insecure_connections: bool,
+    topology: &LocalTopology,
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let Some(id) = model_id else {
         return Err(LlmError::FailedToLoadModel {
@@ -530,14 +553,15 @@ async fn huggingface(
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
 
     let chat_template_literal = params.chat_template.as_deref();
-    let distributed = parse_distributed_config(
+    let distributed = distributed_config(
+        &component.name,
         params.distributed_backend,
         DistributedParams {
             node_rank: params.node_rank.as_deref(),
             nodes: params.nodes.as_deref(),
             head_url: params.head_url.as_deref(),
         },
-        allow_insecure_connections,
+        topology,
     )?;
 
     let default_reasoning_effort =
@@ -579,6 +603,60 @@ struct DistributedParams<'a> {
     node_rank: Option<&'a str>,
     nodes: Option<&'a str>,
     head_url: Option<&'a str>,
+}
+
+/// How `model` is split across nodes: by the scheduler's placement in cluster mode, which refuses
+/// the topology params, and by those params otherwise.
+#[cfg(feature = "models")]
+fn distributed_config(
+    model: &str,
+    distributed_backend: DistributedBackendSetting,
+    params: DistributedParams<'_>,
+    topology: &LocalTopology,
+) -> Result<Option<llms::chat::DistributedConfig>, LlmError> {
+    if !topology.cluster {
+        return parse_distributed_config(
+            distributed_backend,
+            params,
+            topology.allow_insecure_connections,
+        );
+    }
+    let set = [
+        ("node_rank", params.node_rank.is_some()),
+        ("nodes", params.nodes.is_some()),
+        ("head_url", params.head_url.is_some()),
+        (
+            "distributed_backend",
+            distributed_backend != DistributedBackendSetting::None,
+        ),
+    ];
+    if let Some((param, _)) = set.into_iter().find(|(_, set)| *set) {
+        return Err(LlmError::ClusterAssignsRanks {
+            model: model.to_string(),
+            param,
+        });
+    }
+    let Some(placement) = topology
+        .placement
+        .as_ref()
+        .filter(|placement| placement.world_size() > 1)
+    else {
+        return Ok(None);
+    };
+    let config = llms::chat::DistributedConfig {
+        backend: llms::chat::DistributedBackend::Ring,
+        node_rank: placement.rank,
+        nodes: placement.ranks.clone(),
+        allow_insecure_connections: topology.allow_insecure_connections,
+        head_url: None,
+    };
+    config
+        .validate()
+        .map_err(|(param, message)| LlmError::InvalidParamValueError {
+            param: param.to_string(),
+            message,
+        })?;
+    Ok(Some(config))
 }
 
 /// Parse the optional multi-node distributed-inference params (`distributed_backend`,
@@ -1032,7 +1110,7 @@ async fn azure(
 async fn file(
     component: &spicepod::component::model::Model,
     params: &FileModelParams,
-    allow_insecure_connections: bool,
+    topology: &LocalTopology,
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let model_weights = component.find_all_file_path(ModelFileType::Weights);
     if model_weights.is_empty() {
@@ -1053,14 +1131,15 @@ async fn file(
     let tokenizer_config_path = component.find_any_file_path(ModelFileType::TokenizerConfig);
     let config_path = component.find_any_file_path(ModelFileType::Config);
     let generation_config = component.find_any_file_path(ModelFileType::GenerationConfig);
-    let distributed = parse_distributed_config(
+    let distributed = distributed_config(
+        &component.name,
         params.distributed_backend,
         DistributedParams {
             node_rank: params.node_rank.as_deref(),
             nodes: params.nodes.as_deref(),
             head_url: params.head_url.as_deref(),
         },
-        allow_insecure_connections,
+        topology,
     )?;
     let context_length = parse_context_length(params)?;
     let paged_attention = params.paged_attention;
@@ -1403,6 +1482,89 @@ mod test {
             },
             false,
         )
+    }
+
+    #[cfg(feature = "models")]
+    #[test]
+    fn cluster_mode_splits_a_model_by_the_schedulers_placement_alone() {
+        let placed = |rank: usize, ranks: &[&str]| LocalTopology {
+            allow_insecure_connections: true,
+            cluster: true,
+            placement: Some(crate::cluster::model_placement::ModelPlacement {
+                rank,
+                ranks: ranks.iter().map(ToString::to_string).collect(),
+                sequence: 1,
+            }),
+        };
+        let unplaced = LocalTopology {
+            cluster: true,
+            ..placed(0, &[])
+        };
+        let topology_params = DistributedParams {
+            node_rank: Some("1"),
+            nodes: Some("10.0.0.1,10.0.0.2"),
+            head_url: None,
+        };
+
+        let refused = distributed_config(
+            "glm",
+            DistributedBackendSetting::Ring,
+            topology_params,
+            &placed(0, &["10.0.0.1", "10.0.0.2"]),
+        )
+        .expect_err("cluster mode refuses node_rank");
+        assert_eq!(
+            refused.to_string(),
+            "Model 'glm' sets params.node_rank, but spiced is running in cluster mode, where the scheduler assigns ranks. Remove distributed_backend, node_rank, nodes, and head_url from 'glm'."
+        );
+        assert!(refused.is_configuration_error());
+        let backend_alone = distributed_config(
+            "glm",
+            DistributedBackendSetting::Ring,
+            DistributedParams::default(),
+            &unplaced,
+        )
+        .expect_err("cluster mode refuses distributed_backend");
+        assert!(
+            backend_alone
+                .to_string()
+                .starts_with("Model 'glm' sets params.distributed_backend, but"),
+            "{backend_alone}"
+        );
+
+        let none = DistributedBackendSetting::None;
+        let params = DistributedParams::default();
+        assert!(
+            distributed_config("glm", none, params, &unplaced)
+                .expect("an unplaced model runs on one node")
+                .is_none()
+        );
+        assert!(
+            distributed_config("glm", none, params, &placed(0, &["10.0.0.1"]))
+                .expect("a model placed on one executor runs on it")
+                .is_none()
+        );
+        let split = distributed_config("glm", none, params, &placed(1, &["10.0.0.1", "10.0.0.2"]))
+            .expect("a placement across two executors splits the model")
+            .expect("split");
+        assert_eq!(split.node_rank, 1);
+        assert_eq!(split.nodes, vec!["10.0.0.1", "10.0.0.2"]);
+        assert!(split.allow_insecure_connections);
+        assert_eq!(split.head_url, None);
+
+        let standalone = LocalTopology {
+            cluster: false,
+            ..placed(0, &[])
+        };
+        let configured = distributed_config(
+            "glm",
+            DistributedBackendSetting::Ring,
+            topology_params,
+            &standalone,
+        )
+        .expect("outside cluster mode the params split the model")
+        .expect("split");
+        assert_eq!(configured.node_rank, 1);
     }
 
     #[cfg(feature = "models")]

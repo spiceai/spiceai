@@ -1165,6 +1165,27 @@ impl Runtime {
         }
     }
 
+    /// Where the scheduler placed `model` on this executor, if it did. `None` on a process
+    /// that is no cluster executor.
+    #[must_use]
+    pub fn model_placement(
+        &self,
+        model: &str,
+    ) -> Option<crate::cluster::model_placement::ModelPlacement> {
+        self.model_placements()?.get(model)
+    }
+
+    /// The models the scheduler placed on this executor. `None` on a process that is no cluster
+    /// executor.
+    fn model_placements(&self) -> Option<&crate::cluster::model_placement::ModelPlacements> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(model_placements),
+            _ => None,
+        }
+    }
+
     /// Returns the executor outbound broadcaster used to send
     /// `PartitionsLoaded` and other unsolicited messages back to schedulers.
     /// Only available when this runtime is running as a cluster executor.

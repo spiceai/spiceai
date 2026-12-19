@@ -204,7 +204,24 @@ message SchedulerControlMessage {
         UpdatePartitions update_partitions = 3;
         CancelTasksCommand cancel_tasks = 4;
         RefreshDatasetCommand refresh_dataset = 5;
+        PlaceModel place_model = 6;
     }
+}
+
+// The scheduler places a model that runs on GPUs on this executor: alone, as rank 0 of 1, or as
+// one rank of a model split across several executors. Rank 0 loads the weights and serves the
+// model's requests; every other rank serves its GPUs to rank 0. A message with no ranks takes the
+// model off this executor.
+message PlaceModel {
+    // The model's name in the app.
+    string model = 1;
+    // This executor's rank.
+    uint32 rank = 2;
+    // Where each rank serves its GPUs, in rank order: the address its executor advertises.
+    repeated string ranks = 3;
+    // Grows with each placement the scheduler makes. An executor ignores a placement of a model
+    // older than the last one it took.
+    uint64 sequence = 4;
 }
 
 message UpdatePartitions {
