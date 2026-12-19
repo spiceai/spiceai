@@ -1041,6 +1041,10 @@ impl DatasetState {
                     upsert: false,
                 })))?;
             }
+            // Keep the table guard. File statistics come from the file entry or its footer.
+            Kind::RetiredSetFileStats(a) | Kind::RetiredRemoveFileStats(a) => {
+                self.table(name, &a.table_id)?;
+            }
             Kind::RemoveFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
                 let kind = select(a.select);
@@ -1892,6 +1896,79 @@ mod tests {
                 .collect(),
             upsert: false,
         }))
+    }
+
+    #[test]
+    fn retired_file_stats_in_a_checkpoint_leave_the_file_intact() {
+        let mut expected = DatasetState::default();
+        expected.apply(&one(create("t"))).expect("create");
+        expected
+            .apply(&one(files("t", "s", &["f"])))
+            .expect("add file");
+
+        // Append a page containing SetFileStats (tag 9) with a blob reference for s/f.
+        let mut pages = crate::state_as_root_pages(&expected, 1);
+        pages.push(
+            b"\x0a\x37\x4a\x35\x0a\x01t\x12\x30\x0a\x01s\x12\x01f\x18\x01\x20\x01\
+              \x2a\x24\x0a\x200123456789abcdef0123456789abcdef\x10\x01"
+                .to_vec(),
+        );
+        let root = pages.concat();
+        let mut state = DatasetState::default();
+        state
+            .apply(&Record::decode(root.as_slice()).expect("decode pages"))
+            .expect("load checkpoint");
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn retired_file_stats_in_the_log_do_not_hide_unknown_actions() {
+        // A stored RemoveFileStats (tag 10) selecting all but one snapshot.
+        let id = "01a28e93-1378-7490-96fa-72dc1e48b264";
+        let remove = b"\x0a\x50\x52\x4e\x0a\x2401a28e93-1378-7490-96fa-72dc1e48b264\
+                       \x10\x02\x1a\x2401a28e95-a3dd-76a2-85f4-889b51cf0d15";
+        let mut state = DatasetState::default();
+        state.apply(&one(create(id))).expect("create");
+        state.apply(&one(files(id, "s", &["f"]))).expect("add file");
+        let mut expected = state.clone();
+        let wal = Record::decode(remove.as_slice()).expect("decode WAL");
+        state.apply(&wal).expect("replay WAL");
+        assert_eq!(state, expected);
+
+        // A prepared record must still identify the table it reserves.
+        let mut actions = remove.to_vec();
+        actions.extend(one(advance(id, 7)).encode_to_vec());
+        state
+            .apply(&one(Action::new(Kind::Prepare(Prepare {
+                txn: "txn".into(),
+                footprint: vec![id.into()],
+                actions,
+            }))))
+            .expect("prepare");
+        let checkpoint = crate::state_as_root(&state);
+        let mut state = DatasetState::default();
+        state.apply(&checkpoint).expect("restore prepare");
+        state
+            .apply(&one(resolve("txn", &[id], true)))
+            .expect("commit");
+        expected.apply(&one(advance(id, 7))).expect("advance");
+        assert_eq!(state, expected);
+
+        assert_eq!(
+            DatasetState::default().apply(&wal),
+            Err(ApplyError::NoTable {
+                action: "RemoveFileStats",
+                table_id: id.into(),
+            })
+        );
+
+        // Tag 100 is unknown. A missing kind must fail the same way.
+        for bytes in [b"\x0a\x03\xa2\x06\x00".as_slice(), b"\x0a\x00"] {
+            let mut record = one(advance(id, 8));
+            record.merge(bytes).expect("decode record");
+            assert_eq!(state.apply(&record), Err(ApplyError::EmptyAction));
+            assert_eq!(state, expected);
+        }
     }
 
     /// A table with flat data files and snapshot-relative deletion vectors.

@@ -185,32 +185,37 @@ impl Inner {
                 tables.extend(buffer.tables.iter().cloned());
             }
         }
-        // Merge every buffer this record shares a table with, oldest first.
+        // Keep the oldest matching buffer's storage. Rebuilding the group on
+        // every append would copy all earlier actions and ids each time.
         let id = self.outcomes.allocate();
-        let mut merged = Pending {
-            tables: tables.clone(),
-            actions: Vec::new(),
-            ids: vec![id],
-            scopes: Vec::new(),
-        };
-        let mut kept = Vec::with_capacity(self.pending.len());
-        for buffer in std::mem::take(&mut self.pending) {
-            if buffer.tables.is_disjoint(&tables) {
-                kept.push(buffer);
-            } else {
-                merged.tables.extend(buffer.tables);
-                merged.actions.extend(buffer.actions);
-                merged.ids.extend(buffer.ids);
-                for scope in buffer.scopes {
-                    merged.add_scope(scope);
+        let prior = self
+            .pending
+            .extract_if(.., |buffer| !buffer.tables.is_disjoint(&tables))
+            .reduce(|mut older, newer| {
+                older.tables.extend(newer.tables);
+                older.actions.extend(newer.actions);
+                older.ids.extend(newer.ids);
+                for scope in newer.scopes {
+                    older.add_scope(scope);
                 }
+                older
+            });
+        let mut merged = if let Some(mut buffer) = prior {
+            buffer.tables.extend(tables);
+            buffer.actions.extend(record.actions);
+            buffer.ids.push(id);
+            buffer
+        } else {
+            Pending {
+                tables,
+                actions: record.actions,
+                ids: vec![id],
+                scopes: Vec::new(),
             }
-        }
-        merged.actions.extend(record.actions);
+        };
         if let Some(scope) = crate::catalog::scope_changes() {
             merged.add_scope(scope);
         }
-        self.pending = kept;
         // Outside a deferred scope a change is durable when its method returns.
         // Inside one it waits for the scope's acknowledgement point however large
         // or old it grows, so the position staged last shares its record; every
