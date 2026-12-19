@@ -1,0 +1,87 @@
+# A sidecar sends its plan to the upstream as Substrait, which has no subquery
+# alias, so the upstream decodes derived tables with no name while the columns
+# above them still name the relation inside. Over a federated PostgreSQL
+# upstream it then wrote SQL PostgreSQL rejected: `GROUP BY ... ORDER BY` and
+# joins with an aggregating subquery (#17555), `INTERSECT` and `EXCEPT`
+# (#17556), and it refused a join with a `LIMIT` subquery (#17557). The
+# unparser now names those derived tables (spiceai/datafusion#344).
+name: sidecar-substrait-derived-tables
+duration: 27s
+description: >
+  Through a sidecar over an upstream that federates to PostgreSQL, MySQL,
+  DuckDB or ClickHouse, grouped and sorted queries, joins with aggregating,
+  DISTINCT and LIMIT subqueries, self joins, and INTERSECT and EXCEPT with
+  and without filters answer as PostgreSQL does over the same rows.
+
+sources:
+  backend: { kind: '${matrix.backend}' }
+  ref: { kind: postgres }
+
+matrix:
+  backend: [postgres, mysql, duckdb, clickhouse]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-substrait-derived-tables-upstream
+  datasets:
+    - { from: '${matrix.backend}:t', name: t, params: '${sources.backend.params}' }
+    - { from: '${matrix.backend}:u', name: u, params: '${sources.backend.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-substrait-derived-tables-app
+    datasets:
+      - from: spice.ai:t
+        name: t
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:u
+        name: u
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  - generate:
+      backend:
+        table: t
+        rows: 200
+        seed: 17555
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: g, choice: [a, b, c, d, e, f], nulls: 0.05 }
+          - { name: v, int: [0, 100], nulls: 0.05 }
+    mirror: ref
+  - generate:
+      backend:
+        table: u
+        rows: 40
+        seed: 17556
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: g, choice: [a, c, e, g, h], nulls: 0.05 }
+    mirror: ref
+  - start: {}
+  # #17555: a sort over an aggregate, a join with an aggregating subquery, and
+  # a filtered INTERSECT.
+  - query: SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g
+  - query: SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC, g
+  - query: SELECT g, count(*) AS n FROM t GROUP BY g
+  - query: SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g
+  - query: SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g
+  - query: SELECT t.id FROM (SELECT DISTINCT g FROM u) s JOIN t ON t.g = s.g
+  - query: SELECT g FROM t WHERE v > 15 INTERSECT SELECT g FROM u
+  # #17556: INTERSECT and EXCEPT.
+  - query: SELECT g FROM t INTERSECT SELECT g FROM u
+  - query: SELECT g FROM t EXCEPT SELECT g FROM u
+  - query: SELECT g FROM u EXCEPT SELECT g FROM t WHERE v > 15
+  # #17557: a join with a LIMIT subquery, and one with a sorted, limited
+  # aggregate.
+  - query: SELECT o.id, u.g FROM (SELECT id, g FROM t ORDER BY id LIMIT 20) o JOIN u ON o.g = u.g
+  - query: SELECT o.id, u.g FROM (SELECT * FROM t ORDER BY id LIMIT 20) o JOIN u ON o.g = u.g
+  - query: SELECT s.g, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 3) s JOIN u ON u.g = s.g

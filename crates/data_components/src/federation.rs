@@ -1698,6 +1698,237 @@ mod tests {
         }
     }
 
+    /// `SQLite` flattens a derived table into the query that selects from it and
+    /// then evaluates a volatile output once for each reference to it, unless a
+    /// `LIMIT` inside the derived table stops it. The unparser moved the
+    /// `ORDER BY` and `LIMIT` below a projection up to the query above, so each
+    /// row of `SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM t
+    /// ORDER BY id LIMIT 10)` came back from `SQLite` with two different values.
+    /// Runs the unparsed SQL on `SQLite`, which draws a new `random()` on every
+    /// call. Guards spiceai/datafusion#343.
+    #[test]
+    fn a_row_limit_beside_a_volatile_output_keeps_one_value_per_row() {
+        use rusqlite::types::Value;
+
+        let ids: Vec<String> = (1..=20).map(|id| format!("{id:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let plan = LogicalPlanBuilder::from(id_table("t", &id_refs))
+            .project(vec![col("t.id"), random_call().alias("r")])
+            .expect("project")
+            .sort(vec![col("t.id").sort(true, false)])
+            .expect("sort")
+            .limit(0, Some(10))
+            .expect("limit")
+            .project(vec![
+                col("t.id").alias("k"),
+                col("r").alias("s"),
+                col("r").alias("u"),
+            ])
+            .expect("project twice")
+            .build()
+            .expect("build");
+        let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        conn.execute("CREATE TABLE t (id TEXT NOT NULL)", [])
+            .expect("create t");
+        for id in &ids {
+            conn.execute("INSERT INTO t VALUES (?1)", [id])
+                .expect("insert a row");
+        }
+        let mut statement = conn
+            .prepare(&sql)
+            .unwrap_or_else(|error| panic!("SQLite refused {sql}: {error}"));
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Value>(1)?,
+                    row.get::<_, Value>(2)?,
+                ))
+            })
+            .unwrap_or_else(|error| panic!("SQLite could not run {sql}: {error}"))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| panic!("SQLite failed reading the rows of {sql}: {error}"));
+
+        let keys: Vec<&str> = rows.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(keys, id_refs[..10], "the first ten ids, in order, for: {sql}");
+        for (k, s, u) in &rows {
+            assert!(
+                matches!(s, Value::Integer(_)),
+                "row {k}: `s` is {s:?}, not the value of SQLite's random(), for: {sql}"
+            );
+            assert_eq!(s, u, "row {k}: one output read twice gave two values, for: {sql}");
+        }
+    }
+
+    /// The rows `SQLite` returns for `sql` over `t(id, g, v)` and `u(id, g)`
+    /// holding the rows of [`substrait_round_trip_context`], as sorted text.
+    fn sqlite_rows_over_t_and_u(sql: &str) -> Result<Rows, String> {
+        use rusqlite::types::ValueRef;
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER NOT NULL, g TEXT, v INTEGER);
+             INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40), (5, 'b', 50);
+             CREATE TABLE u (id INTEGER NOT NULL, g TEXT);
+             INSERT INTO u VALUES (1, 'a'), (2, 'c'), (3, 'd');",
+        )
+        .expect("create t and u");
+        let mut statement = conn
+            .prepare(sql)
+            .map_err(|error| format!("SQLite refused it: {error}"))?;
+        let width = statement.column_count();
+        let mut rows = statement
+            .query_map([], |row| {
+                (0..width)
+                    .map(|index| {
+                        Ok(match row.get_ref(index)? {
+                            ValueRef::Null => None,
+                            ValueRef::Integer(value) => Some(value.to_string()),
+                            ValueRef::Real(value) => Some(value.to_string()),
+                            ValueRef::Text(text) | ValueRef::Blob(text) => {
+                                Some(String::from_utf8_lossy(text).into_owned())
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()
+            })
+            .and_then(Iterator::collect::<Result<Rows, _>>)
+            .map_err(|error| format!("SQLite failed running it: {error}"))?;
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// `t(id, g, v)` and `u(id, g)`: `t` has groups `a`, `b`, `c` with two rows in
+    /// `a` and `b`, and `u` shares `a` and `c` with it and adds `d`, so a join that
+    /// lost its grouping returns duplicate rows.
+    fn substrait_round_trip_context() -> SessionContext {
+        use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let ctx = SessionContext::new();
+        let t = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("g", DataType::Utf8, true),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let t_rows = RecordBatch::try_new(
+            Arc::clone(&t),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec!["a", "b", "a", "c", "b"])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+            ],
+        )
+        .expect("build t");
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(t, vec![vec![t_rows]]).expect("t")),
+        )
+        .expect("register t");
+        let u = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("g", DataType::Utf8, true),
+        ]));
+        let u_rows = RecordBatch::try_new(
+            Arc::clone(&u),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "c", "d"])),
+            ],
+        )
+        .expect("build u");
+        ctx.register_table(
+            "u",
+            Arc::new(MemTable::try_new(u, vec![vec![u_rows]]).expect("u")),
+        )
+        .expect("register u");
+        ctx
+    }
+
+    /// Regression test for #17555, #17556 and #17557. A sidecar sends its
+    /// optimized plan to the upstream as Substrait, which has no subquery alias,
+    /// so the plan the upstream decodes has derived tables with no name while the
+    /// columns above them still name the relation inside. The upstream wrote SQL
+    /// that the source rejected (`missing FROM-clause entry for table "t"`,
+    /// `column "count(Int64(1))" does not exist`), or refused a join over a
+    /// `LIMIT` subquery. Each query goes the sidecar's way, through Substrait,
+    /// and the decoded plan, as decoded and once optimized again as the upstream
+    /// does, is unparsed for `SQLite` and must return `DataFusion`'s rows for the
+    /// query. Guards spiceai/datafusion#344.
+    #[tokio::test]
+    async fn a_plan_decoded_from_substrait_unparses_to_the_querys_rows() {
+        use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
+        use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+
+        let ctx = substrait_round_trip_context();
+        let mut failures = Vec::new();
+        let queries = [
+            "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g",
+            "SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC",
+            "SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g",
+            "SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g",
+            "SELECT g FROM t WHERE v > 15 INTERSECT SELECT g FROM u",
+            "SELECT g FROM t INTERSECT SELECT g FROM u",
+            "SELECT g FROM t EXCEPT SELECT g FROM u",
+            "SELECT g FROM u EXCEPT SELECT g FROM t WHERE v > 15",
+            "SELECT o.id, u.g FROM (SELECT id, g FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+            "SELECT o.id, u.g FROM (SELECT * FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+            "SELECT s.g, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 2) s JOIN u ON u.g = s.g",
+            "SELECT t.id FROM (SELECT DISTINCT g FROM t) s JOIN t ON t.g = s.g",
+        ];
+        for query in queries {
+            let expected = rows_of(
+                &ctx.sql(query)
+                    .await
+                    .unwrap_or_else(|error| panic!("plan {query}: {error}"))
+                    .collect()
+                    .await
+                    .unwrap_or_else(|error| panic!("run {query}: {error}")),
+            );
+            assert!(!expected.is_empty(), "{query}: the oracle returned no rows");
+            let sent = ctx
+                .sql(query)
+                .await
+                .expect("plan")
+                .into_optimized_plan()
+                .unwrap_or_else(|error| panic!("optimize {query}: {error}"));
+            let substrait = to_substrait_plan(&sent, &ctx.state())
+                .unwrap_or_else(|error| panic!("encode {query} as Substrait: {error}"));
+            let decoded = from_substrait_plan(&ctx.state(), &substrait)
+                .await
+                .unwrap_or_else(|error| panic!("decode {query} from Substrait: {error}"));
+            let optimized = ctx
+                .state()
+                .optimize(&decoded)
+                .unwrap_or_else(|error| panic!("optimize the decoded {query}: {error}"));
+            for (stage, plan) in [("decoded", &decoded), ("optimized", &optimized)] {
+                let sql = match Unparser::new(&SqliteDialect {}).plan_to_sql(plan) {
+                    Ok(statement) => statement.to_string(),
+                    Err(error) => {
+                        failures.push(format!("{query} ({stage}): not unparsed: {error}"));
+                        continue;
+                    }
+                };
+                match sqlite_rows_over_t_and_u(&sql) {
+                    Ok(rows) if rows == expected => {}
+                    Ok(rows) => failures.push(format!(
+                        "{query} ({stage}): SQLite returned {rows:?}, not {expected:?}, for {sql}"
+                    )),
+                    Err(error) => failures.push(format!("{query} ({stage}): {error}: {sql}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} unparsed queries did not return the query's rows:\n{}",
+            failures.len(),
+            2 * queries.len(),
+            failures.join("\n")
+        );
+    }
+
     /// Regression test for #17402: a derived table wrote a window column as its
     /// bare expression, while the enclosing query reads it by the plan's name
     /// for it, which the source then cannot resolve. A limit, a sort or a
