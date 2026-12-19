@@ -29766,12 +29766,8 @@ impl CayenneTableProvider {
     /// Callers must NOT hold `write_lock`: on a position-delete table this pass
     /// acquires it blockingly, and it is not reentrant.
     ///
-    // Subset rewrite (P1 write-amp): when the picker selects a proper subset of
-    // current-snapshot files, re-encode ONLY those and carry the un-picked
-    // settled files into the new snapshot — see
-    // [`Self::rewrite_current_snapshot_small_file_subset`]. Falls back to full
-    // rewrite when position deletes, protected snapshots to fold, or the
-    // candidate covers every current file (no amp to save).
+    /// A failed subset rewrite returns its error to the scheduler. The next
+    /// trigger can retry without making writers wait for a larger rewrite.
     #[doc(hidden)]
     pub async fn compact_current_snapshot_small_files(&self) -> Result<bool> {
         // Outcomes for this pass are reported under the `subset_current` kind,
@@ -30105,11 +30101,11 @@ impl CayenneTableProvider {
             "Running current-snapshot small-file compaction"
         );
 
-        // Subset path when it is a real amp win and safe: key-delete, no
-        // protected snapshots to fold into this pass, candidate is a proper
-        // subset of current files. Otherwise full rewrite (also folds protected).
+        // Decide whether a full rewrite is necessary before starting any
+        // rewrite. Retrying a failed subset as a larger, writer-exclusive
+        // rewrite can compound the same resource pressure.
         if self.can_subset_rewrite_current_small_files(&candidate, &files) {
-            match self
+            return match self
                 .rewrite_current_snapshot_small_file_subset(
                     &candidate,
                     &files,
@@ -30137,12 +30133,9 @@ impl CayenneTableProvider {
                     if shrank {
                         self.schedule_post_write_compaction();
                     }
-                    return Ok(true);
+                    Ok(true)
                 }
                 Ok(false) => {
-                    // Subset aborted (e.g. concurrent append); fall through to
-                    // full rewrite on the next trigger rather than forcing one
-                    // now while the fence is hot.
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::SubsetCurrent,
@@ -30153,7 +30146,7 @@ impl CayenneTableProvider {
                         table = self.table_metadata.table_name.as_str(),
                         "Subset small-file rewrite no-op; will retry on next trigger"
                     );
-                    return Ok(false);
+                    Ok(false)
                 }
                 Err(e) => {
                     maintenance_metrics::track_compaction(
@@ -30161,15 +30154,9 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Failed,
                     );
-                    tracing::warn!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        error = %e,
-                        "Subset small-file rewrite failed; falling back to full snapshot rewrite"
-                    );
-                    // Fall through to full rewrite.
+                    Err(e)
                 }
-            }
+            };
         }
 
         // Full re-encode into a fresh snapshot with the concurrent-append guard.
@@ -30644,6 +30631,8 @@ impl CayenneTableProvider {
         source_snapshot_id: &str,
         generation_before: u64,
     ) -> Result<bool> {
+        use super::compaction::Tier;
+
         let pass_start = Instant::now();
 
         let picked: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
@@ -30898,6 +30887,20 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
+        // A Mid backlog can take several byte-bounded picks, with a Small
+        // merge in between when the tiers tie. Primary-key tables rely on
+        // these credits alone to admit the next pass. Append-only tables
+        // keep both tiers. Count only unpicked inputs, before holding writers
+        // off, using the same thresholds for the appends and manifest below.
+        let tiers = self.context.compaction_picker_config().tiers;
+        let unpicked_compaction_eligible = files
+            .iter()
+            .filter(|(path, size)| {
+                Tier::classify(*size, &tiers).is_some_and(|tier| append_only || tier == Tier::Mid)
+                    && !picked.contains(path.as_str())
+            })
+            .count();
+
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. Position
         //    deletes, which name only picked files, are retired with the flip.
@@ -30921,14 +30924,11 @@ impl CayenneTableProvider {
                     .await
                 {
                     Ok(Some(carry)) => {
-                        let tiers = self.context.compaction_picker_config().tiers;
                         let count = carry.files.len();
                         let eligible = carry
                             .files
                             .iter()
-                            .filter(|(_, size)| {
-                                super::compaction::Tier::classify(*size, &tiers).is_some()
-                            })
+                            .filter(|(_, size)| Tier::classify(*size, &tiers).is_some())
                             .count();
                         read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
                         carried.extend(carry.rows);
@@ -30996,13 +30996,10 @@ impl CayenneTableProvider {
         {
             Ok(listed) => {
                 new_snapshot_files = Some(listed.len());
-                let tiers = self.context.compaction_picker_config().tiers;
                 new_snapshot_eligible = Some(
                     listed
                         .iter()
-                        .filter(|(_, size)| {
-                            super::compaction::Tier::classify(*size, &tiers).is_some()
-                        })
+                        .filter(|(_, size)| Tier::classify(*size, &tiers).is_some())
                         .count(),
                 );
                 true
@@ -31200,24 +31197,8 @@ impl CayenneTableProvider {
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
-            // An append-only table keeps the compaction-eligible files this pass left
-            // unmerged (excluding settled files at or above `mid_max_bytes` and newly
-            // written outputs) on the trigger counter so remaining Small/Mid backlogs
-            // still trigger without settled files re-triggering empty passes; every
-            // other table counts afresh.
-            let unmerged = if append_only {
-                let tiers = self.context.compaction_picker_config().tiers;
-                let unpicked_compaction_eligible = files
-                    .iter()
-                    .filter(|(path, size)| {
-                        !picked.contains(path.as_str())
-                            && super::compaction::Tier::classify(*size, &tiers).is_some()
-                    })
-                    .count();
-                unpicked_compaction_eligible + carried_compaction_eligible
-            } else {
-                0
-            };
+            // Newly written outputs do not credit their own rewrite.
+            let unmerged = unpicked_compaction_eligible + carried_compaction_eligible;
             self.new_files_since_last_compaction
                 .store(unmerged, Ordering::Release);
             // The same files, on the catalog's count: those this pass wrote owe no
