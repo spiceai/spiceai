@@ -4240,7 +4240,7 @@ impl CayenneAccelerator {
         // Memory mode never drains to Vortex (no compaction, no mem-tier
         // checkpoint/seal, no cold tier), so skip the background drain tasks
         // entirely; the provider's own guards also no-op them defensively.
-        if !memory_mode && !read_only {
+        if !memory_mode {
             let spawned =
                 provider.spawn_background_compaction(Arc::clone(&self.compaction_semaphore));
             if spawned {
@@ -4266,11 +4266,7 @@ impl CayenneAccelerator {
                 );
             }
         }
-        Ok(CreatedCayenneTable {
-            provider,
-            layout,
-            read_only,
-        })
+        Ok(CreatedCayenneTable { provider, layout })
     }
 }
 
@@ -6145,7 +6141,6 @@ impl DataAccelerator for CayenneAccelerator {
         let CreatedCayenneTable {
             provider: cayenne_table,
             layout,
-            read_only,
         } = self
             .create_cayenne_table_provider(
                 &table_name,
@@ -6174,9 +6169,7 @@ impl DataAccelerator for CayenneAccelerator {
         // served, so no lookup reads them in full. A no-op when the persisted
         // runs loaded and cover every file, which is the normal case: it lists
         // the files and starts no build.
-        if !read_only {
-            cayenne_table.catch_up_lookup_index().await;
-        }
+        cayenne_table.catch_up_lookup_index().await;
 
         // The primary key the stored table has. It is the requested one unless the table
         // kept its settings through a change it cannot adopt in place, or holds them until
@@ -7046,7 +7039,6 @@ fn partition_layout(
 struct CreatedCayenneTable {
     provider: Arc<cayenne::CayenneTableProvider>,
     layout: PartitionLayout,
-    read_only: bool,
 }
 
 /// The partition key of a dataset whose table tags its files with it: each parsed

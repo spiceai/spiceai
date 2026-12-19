@@ -17718,22 +17718,18 @@ impl CayenneTableProvider {
         // protected sequences, candidates), a fourth when the datalake tier is
         // enabled, one directory listing only when the manifest reads back empty,
         // and one `listing_fence` read acquisition across them.
-        if !provider.table_writes.is_read_only() {
-            provider.schedule_orphan_dv_sweep();
-        }
+        provider.schedule_orphan_dv_sweep();
 
         // Startup replay for the durable retirement record: the files of
         // snapshots a commit retired before a restart, or during a sweep a crash
         // stopped, are deleted by this instance's sweep once their grace passes.
-        if !provider.table_writes.is_read_only() {
-            provider.schedule_durable_retirement_adoption();
-        }
+        provider.schedule_durable_retirement_adoption();
 
         // The orphan sweep at open: the objects a write that crashed or was
         // fenced left behind are reclaimed even if the table is never written
         // again. Recovery above has run, so the state it reads is the committed
         // one. A table created now has none.
-        if existed && !provider.table_writes.is_read_only() {
+        if existed {
             provider.schedule_orphan_sweep_at_open();
             // The distinct counts the previous instance merged in memory and
             // never published went with it; sketch their files again.
