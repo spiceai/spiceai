@@ -7488,7 +7488,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "util",
 ]
 
 [[package]]
@@ -17858,7 +17857,6 @@ dependencies = [
  "aws-sdk-sts",
  "aws-smithy-http-client",
  "axum",
- "axum-extra",
  "azure_core 0.31.0",
  "azure_data_cosmos",
  "ballista-core",
@@ -17932,18 +17930,14 @@ dependencies = [
  "elasticsearch",
  "evaluate-api",
  "evaluate-chat",
- "event_stream",
  "flate2",
  "flight_client",
  "fundu",
  "futures",
- "gemini-api",
- "gemini-chat",
  "gethostname",
  "globset",
  "governor",
  "graphql-parser",
- "headers-accept",
  "http 1.4.1",
  "http-body 1.0.1",
  "http-body-limit",
@@ -17964,7 +17958,6 @@ dependencies = [
  "linkme",
  "llms",
  "logos",
- "mediatype",
  "messages-api",
  "messages-chat",
  "model-capabilities",
@@ -17986,7 +17979,6 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
  "otlp-logs-decode",
- "package",
  "parking_lot",
  "paste",
  "pem",
@@ -18074,7 +18066,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
- "tonic-health",
  "tools",
  "tower 0.5.3",
  "tower-http 0.6.11",
@@ -18087,7 +18078,6 @@ dependencies = [
  "url",
  "util",
  "utoipa 6.0.0",
- "utoipa-swagger-ui",
  "uuid 1.23.2",
  "vortex",
  "vortex-datafusion",
@@ -18840,11 +18830,6 @@ dependencies = [
 name = "runtime-proto"
 version = "2.5.0-unstable"
 dependencies = [
- "datafusion",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-physical-plan",
- "datafusion-proto",
  "prost 0.14.3",
  "tonic",
  "tonic-prost",
@@ -18861,7 +18846,6 @@ dependencies = [
  "datafusion",
  "globset",
  "snafu",
- "util",
 ]
 
 [[package]]
@@ -20819,7 +20803,6 @@ dependencies = [
  "rustls",
  "rustyline",
  "secrecy",
- "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -22169,7 +22152,6 @@ version = "2.5.0-unstable"
 dependencies = [
  "arrow",
  "datafusion",
- "snafu",
  "tantivy",
 ]
 
@@ -22319,7 +22301,6 @@ dependencies = [
  "arrow-schema",
  "arrow_tools",
  "async-channel",
- "async-openai",
  "async-trait",
  "bytes",
  "chrono",
@@ -23168,19 +23149,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "tonic-health"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcfab99db777fba2802f0dfa861d1628d1ae916fb199d29819941f139ae85082"
-dependencies = [
- "prost 0.14.3",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -24237,15 +24205,15 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "verus_builtin"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5cecde3e49b95f670dee0000707b0fe24d3894ffec56d9e6c49f404878b30e9"
+checksum = "5d8caed637b4eab7cfa50bd80efb336a77b867f76ccd2ac733c6597e49c2bc46"
 
 [[package]]
 name = "verus_builtin_macros"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94dbd5043818524d73436d4dd20a8f67f8f8c13dc00d2662d643ce994ff2dbb5"
+checksum = "83218c60f867d71850c7c425ad6e401354c8c9a56c93603bb428767a634a88cb"
 dependencies = [
  "convert_case 0.4.0",
  "proc-macro2",
@@ -24258,9 +24226,9 @@ dependencies = [
 
 [[package]]
 name = "verus_prettyplease"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-06-0432"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b2cf0618d8d5ed0cde78122effaf56f5be0a0d0e0f9066735fa9f17d6ba6a4a"
+checksum = "7ceb3db079d913a9a224747286dffe254c6dcc0f23ec276270d936da83a7d934"
 dependencies = [
  "proc-macro2",
  "verus_syn",
@@ -24268,9 +24236,9 @@ dependencies = [
 
 [[package]]
 name = "verus_state_machines_macros"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-06-0432"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36b7a87f62a49719385cad07ad58ad9d17af29642dd331a5cdc25eba2423b716"
+checksum = "fe4fb0a126d078e7c01dc674bff98d279d1e2215dec851d9c37f485324018449"
 dependencies = [
  "indexmap 2.15.0",
  "proc-macro2",
@@ -24280,9 +24248,9 @@ dependencies = [
 
 [[package]]
 name = "verus_syn"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-06-0432"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "461620a5ec0fb547ba398e42fb25a017bd8764798a32099eed73c77dd979ac39"
+checksum = "46a4d2e73c507144124d1976f2371c49d5945c7a3172e7ce7c993a05c26d888e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -25010,9 +24978,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vstd"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cfcc2fc379ffbcda31111f1a7da2a34d00bd984407cfa85d1edcf64da38dbd2"
+checksum = "02c4e556607e543f9078e98d8bbac646b2bfb7944fda9228e6f845917c75b9b1"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",

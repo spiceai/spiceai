@@ -1316,8 +1316,7 @@ impl Script {
         script.dir = base.to_path_buf();
         script.file_stem = path
             .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|s| s.to_string_lossy().into_owned());
         script.path = path.to_path_buf();
         if let Some(duration) = script.duration {
             check_duration_line(&text, duration)
@@ -1972,7 +1971,7 @@ fn corpus_text_and_files(
         .and_then(|n| n.split_once('*'))
         .map(|(a, b)| (a.to_string(), b.to_string()));
     if pattern.is_some() {
-        path = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        path = path.parent().map_or_default(Path::to_path_buf);
     }
     let mut names = Vec::new();
     let text = if path.is_dir() {
@@ -1992,8 +1991,7 @@ fn corpus_text_and_files(
             .iter()
             .map(|f| {
                 f.file_stem()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|n| n.to_string_lossy().into_owned())
             })
             .collect();
         let mut text = String::new();

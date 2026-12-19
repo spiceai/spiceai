@@ -1474,9 +1474,7 @@ fn state_location_problem(
     std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
         if let Some(store_error) = error.downcast_ref::<object_store::Error>() {
             let text = store_error.to_string();
-            let answer = std::error::Error::source(store_error)
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let answer = std::error::Error::source(store_error).map_or_default(ToString::to_string);
             let problem = match store_error {
                 object_store::Error::Unauthenticated { .. } => {
                     Some(StateLocationProblem::RejectedCredentials)

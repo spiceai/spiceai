@@ -599,7 +599,7 @@ impl Runtime {
             let done = if background {
                 None
             } else {
-                let token = dataset_done.entry(resolved.clone()).or_default().clone();
+                let token = dataset_done.entry(resolved).or_default().clone();
                 Some(token)
             };
             let handle = tokio::spawn(async move {
@@ -5529,7 +5529,7 @@ mod tests {
                 "{params:?}: none on a CDC dataset is refused"
             );
             let advice = pk_conflict_detection_advice(&refused);
-            let mut advised = refused.clone();
+            let mut advised = refused;
             advised.params.insert(
                 "cayenne_pk_conflict_detection".to_string(),
                 "auto".to_string(),

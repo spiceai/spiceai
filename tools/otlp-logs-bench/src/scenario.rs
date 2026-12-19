@@ -5733,11 +5733,7 @@ mod tests {
             let mut rejected = 0i64;
             for rl in &req.resource_logs {
                 for sl in &rl.scope_logs {
-                    let scope_name = sl
-                        .scope
-                        .as_ref()
-                        .map(|s| s.name.as_str())
-                        .unwrap_or_default();
+                    let scope_name = sl.scope.as_ref().map_or_default(|s| s.name.as_str());
                     if scope_name.is_empty() {
                         self.empty_scopes.fetch_add(1, Ordering::Relaxed);
                     } else {
