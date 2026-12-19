@@ -1089,8 +1089,8 @@ pub struct VortexConfig {
     /// target. On a partitioned table only files that can merge within their
     /// partition count. The tier's total size must also reach its byte target
     /// (see [`crate::provider::compaction`]), except that a table with no
-    /// primary key also qualifies its Small tier at a full pick of files
-    /// (`compaction_max_files_per_pick`), whatever their bytes.
+    /// primary key also qualifies its Small tier by file count alone when
+    /// it meets both the trigger and the effective pick size.
     ///
     /// Defaults to 8.
     #[serde(default = "default_compaction_trigger_files")]

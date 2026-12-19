@@ -494,8 +494,9 @@ const SMALL_MERGE_MAX_SIZE_RATIO: u64 = 2;
 /// leaves out: fewer than one Small file's worth of bytes, in files that each
 /// hold more than twice the bytes of the smaller ones, so a few files per key.
 ///
-/// A prefix of the files one merge takes can break the rule, so every cut of
-/// them to a pick's files or bytes keeps only the prefix this allows again.
+/// A prefix can break the rule, so the picker checks it again after applying
+/// the file and byte limits. A narrow pick can fall back to the smallest files
+/// when no window passes the check (see [`small_merge_window`]).
 fn small_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
     let mut before = files
         .iter()
@@ -777,12 +778,13 @@ fn pick_from_bucket<P: Clone>(
 /// run); a key's Small files so cut are cut again to what one merge takes
 /// ([`small_merge_len`]). When that leaves fewer than two, the key's window
 /// starts past its smallest file instead, as [`small_merge_window`]'s does, so
-/// a cut that breaks the size rule does not skip a key that holds a merge. As in [`pick_candidates`], the pass's first
-/// `max_files_per_pick` files are taken whatever their bytes, so a key whose
-/// files are larger than the unpartitioned pass's (which merged files that no
-/// key holds two of) still merges; a pass never merges more than the
-/// unpartitioned picker merges at most, `max_files_per_pick` files of the tier,
-/// plus files within `max_bytes`.
+/// a cut that breaks the size rule does not skip a key that holds a merge.
+/// If no key has such a window, the pass takes the first eligible key's
+/// smallest files within the same budget.
+///
+/// The first [`CompactionPickerConfig::pick_files`] files are exempt from
+/// the byte limit. This lets a key merge even when its files are larger than
+/// the unpartitioned pick's. Additional files must fit within `max_bytes`.
 /// A key that would add fewer than two files is skipped. `None` when no key has
 /// two files of `tier`. Pure function — no IO.
 #[must_use]
@@ -809,8 +811,9 @@ pub(crate) fn pick_keyed_candidates<P>(
         .collect();
     groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
     let max_files = max_files.max(2).min(cfg.max_merge_files.max(2));
-    // `max_files_per_pick` is at least two, so the first key always merges.
+    // At least two files of the first eligible key fit regardless of their bytes.
     let unbounded_files = cfg.pick_files().min(max_files);
+    let mut fallback = None;
     let mut paths = Vec::new();
     let mut total_bytes = 0_u64;
     for (_, mut files) in groups {
@@ -845,15 +848,24 @@ pub(crate) fn pick_keyed_candidates<P>(
         };
         // One file of a key merges with nothing: its rows come back unchanged.
         let Some(window) = window.filter(|window| window.len() >= 2) else {
+            if paths.is_empty() && fallback.is_none() {
+                let len = fits(&files);
+                fallback = Some(files.into_iter().take(len));
+            }
             continue;
         };
-        let picked: Vec<FileEntry<P>> = files.drain(window).collect();
-        for entry in picked {
+        for entry in files.drain(window) {
             total_bytes = total_bytes.saturating_add(entry.size_bytes);
             paths.push(entry.path);
         }
     }
-    (!paths.is_empty()).then_some(CompactionCandidate {
+    if paths.is_empty() {
+        for entry in fallback? {
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+            paths.push(entry.path);
+        }
+    }
+    Some(CompactionCandidate {
         tier,
         paths,
         total_bytes,
@@ -2202,10 +2214,10 @@ mod tests {
     fn a_two_file_pick_still_merges_a_qualifying_small_tier() {
         const MIB: u64 = 1024 * 1024;
         let two = CompactionPickerConfig::new(2, 2, 256 * MIB);
-        assert!(
-            pick_candidates(entries(&[5 * MIB, 15 * MIB, 45 * MIB]), &two).is_some(),
-            "a qualifying Small tier merges something"
-        );
+        let picked = pick_candidates(entries(&[5 * MIB, 15 * MIB, 45 * MIB]), &two)
+            .expect("a qualifying Small tier merges something");
+        assert_eq!(picked.paths, ["file_0000.vortex", "file_0001.vortex"]);
+        assert_eq!(picked.total_bytes, 20 * MIB);
     }
 
     /// Under sustained writes the Small tier can qualify again by the end of
