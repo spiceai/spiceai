@@ -1,0 +1,78 @@
+name: odbc-postgres
+description: >
+  PostgreSQL through an ODBC driver, on a database whose sessions default to
+  Asia/Seoul, answers as DataFusion does: in UTC. The driver reads a
+  timestamptz as the time on the session's clock, without a zone, so the pool
+  runs each session in UTC: a timestamptz reads as its time in UTC, and
+  date_trunc, extract, a cast to a date and a bound with or without an offset
+  follow UTC, as on a server in UTC. The oracle is psql with each expression
+  written in UTC; the rows are every half hour over two days of 2026, across
+  the midnight of Seoul. A TRY_CAST, which PostgreSQL does not have, stays in
+  Spice. Needs a spiced built with the odbc feature and a
+  PostgreSQL ODBC driver that the driver manager knows by the name in
+  SPICESCRIPT_POSTGRES_ODBC_DRIVER.
+requires-env: [SPICESCRIPT_POSTGRES_ODBC_DRIVER]
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: odbc-postgres
+  datasets:
+    - { from: 'odbc:ev', name: ev, params: '${sources.src.odbc_params}' }
+defaults:
+  expect: { oracle: src }
+steps:
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Seoul');
+        END $$;
+  # Each statement is a session of its own, so this one has the new default.
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          IF current_setting('TimeZone') <> 'Asia/Seoul' THEN
+            RAISE EXCEPTION 'sessions default to %, not Asia/Seoul', current_setting('TimeZone');
+          END IF;
+        END $$;
+        CREATE TABLE ev (id int PRIMARY KEY, ts timestamptz NOT NULL, day_text text);
+        INSERT INTO ev
+          SELECT row_number() OVER (ORDER BY t), t, to_char(t AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+          FROM generate_series(TIMESTAMPTZ '2026-01-01 00:15:00+00', '2026-01-02 23:45:00+00', '30 minutes') s(t);
+        UPDATE ev SET day_text = 'not a day' WHERE id = 96;
+  - start: {}
+
+  - query: SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM ev
+    expect: { rows: [["96", "1", "96"]] }
+
+  # The time of a timestamptz is its time in UTC.
+  - query: SELECT id, ts FROM ev WHERE id IN (1, 30, 96)
+    oracle-sql: SELECT id, ts AT TIME ZONE 'UTC' AS ts FROM ev WHERE id IN (1, 30, 96)
+
+  # A day, an hour and a date of a timestamptz are UTC's.
+  - query: SELECT CAST(date_trunc('day', ts) AS DATE) AS d, count(*) AS n FROM ev GROUP BY 1
+    oracle-sql: SELECT CAST(date_trunc('day', ts AT TIME ZONE 'UTC') AS DATE) AS d, count(*) AS n FROM ev GROUP BY 1
+  - query: SELECT extract(hour FROM ts) AS h, count(*) AS n FROM ev GROUP BY 1
+    oracle-sql: SELECT extract(hour FROM ts AT TIME ZONE 'UTC') AS h, count(*) AS n FROM ev GROUP BY 1
+  - query: SELECT count(*) AS n FROM ev WHERE CAST(ts AS DATE) = DATE '2026-01-02'
+    oracle-sql: SELECT count(*) AS n FROM ev WHERE CAST(ts AT TIME ZONE 'UTC' AS DATE) = DATE '2026-01-02'
+
+  # A bound without an offset is a time in UTC, and one with an offset its instant.
+  - query: SELECT count(*) AS n FROM ev WHERE ts < TIMESTAMP '2026-01-02 00:00:00'
+    oracle-sql: SELECT count(*) AS n FROM ev WHERE ts < TIMESTAMPTZ '2026-01-02 00:00:00+00'
+  - query: SELECT count(*) AS n FROM ev WHERE ts < '2026-01-02T00:00:00-05:00'
+    oracle-sql: SELECT count(*) AS n FROM ev WHERE ts < TIMESTAMPTZ '2026-01-02T00:00:00-05:00'
+
+  # PostgreSQL has no TRY_CAST, so it stays in Spice; the oracle casts only the
+  # texts that are days.
+  - query: SELECT count(*) AS n FROM ev WHERE TRY_CAST(day_text AS TIMESTAMP) >= TIMESTAMP '2026-01-02 00:00:00'
+    oracle-sql: >-
+      SELECT count(*) AS n FROM ev
+      WHERE CASE WHEN day_text ~ '^\d{4}-\d{2}-\d{2}$' THEN CAST(day_text AS timestamp) END >= TIMESTAMP '2026-01-02 00:00:00'
+    sent:
+      - { fragment: 'TRY_CAST', sent: false }
+  - query: SELECT count(*) AS n FROM ev WHERE TRY_CAST(id AS BIGINT) > 90
+    oracle-sql: SELECT count(*) AS n FROM ev WHERE CAST(id AS bigint) > 90
+    sent:
+      - { fragment: 'TRY_CAST', sent: false }

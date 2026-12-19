@@ -66,6 +66,11 @@ impl Postgres {
     }
 }
 
+/// The value of the environment variable `name`, unless it is unset or empty.
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// The `psql` command line for `database`, stopping at the first error.
 fn psql_command<'a>(database: &'a str, args: &[&'a str]) -> Vec<&'a str> {
     let mut cmd = vec![
@@ -96,14 +101,46 @@ impl Source for Postgres {
         )
         .await
         .with_context(|| format!("Failed to create database '{namespace}'"))?;
-        Ok(super::Namespace::params(json!({
-            "pg_host": "127.0.0.1",
-            "pg_port": self.container.host_port(5432)?.to_string(),
-            "pg_user": "postgres",
-            "pg_pass": PASSWORD,
-            "pg_db": namespace,
-            "pg_sslmode": "disable",
-        })))
+        let port = self.container.host_port(5432)?;
+        let mut extra = serde_json::Map::new();
+        // `adbc:<table>` datasets reach the same database through the PostgreSQL ADBC
+        // driver, and `odbc:<table>` datasets through a PostgreSQL ODBC driver that the
+        // driver manager knows by the name given. An empty value is no driver, as it is
+        // for `requires-env`.
+        if let Some(driver) = env_value("SPICESCRIPT_POSTGRES_ADBC_DRIVER") {
+            let driver = tokio::fs::canonicalize(&driver).await.context(
+                "SPICESCRIPT_POSTGRES_ADBC_DRIVER must name an existing PostgreSQL ADBC shared library",
+            )?;
+            extra.insert(
+                "adbc_params".into(),
+                json!({
+                    "adbc_driver": "postgresql",
+                    "adbc_uri": format!("postgresql://postgres:{PASSWORD}@127.0.0.1:{port}/{namespace}?sslmode=disable"),
+                    "adbc_driver_path": driver,
+                }),
+            );
+        }
+        if let Some(driver) = env_value("SPICESCRIPT_POSTGRES_ODBC_DRIVER") {
+            extra.insert(
+                "odbc_params".into(),
+                json!({
+                    "odbc_connection_string": format!(
+                        "Driver={{{driver}}};Server=127.0.0.1;Port={port};Database={namespace};Uid=postgres;Pwd={PASSWORD};SSLMode=disable"
+                    ),
+                }),
+            );
+        }
+        Ok(super::Namespace {
+            params: json!({
+                "pg_host": "127.0.0.1",
+                "pg_port": port.to_string(),
+                "pg_user": "postgres",
+                "pg_pass": PASSWORD,
+                "pg_db": namespace,
+                "pg_sslmode": "disable",
+            }),
+            extra,
+        })
     }
 
     /// `psql -c` sends the statements as one query string, so they run as one

@@ -110,6 +110,9 @@ runs:
     - name: Install the MySQL ADBC driver
       uses: $/.github/actions/setup-mysql-adbc
 
+    - name: Install the PostgreSQL ADBC driver
+      uses: $/.github/actions/setup-postgres-adbc
+
     # The search and embedding scripts download a Hub model at startup. Without
     # a token they share the pool's anonymous per-IP quota, and a rate limit fails
     # every one of them at once as "model 'potion' … failed to load".
