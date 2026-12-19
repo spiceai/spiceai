@@ -2001,6 +2001,100 @@ async fn cancelled_insert_publication_across_a_take_over(name: &'static str, sha
     assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
 }
 
+/// A refresh replaced by a newer request is dropped while its `INSERT`'s
+/// publication runs on in a task of its own. The next refresh calls
+/// `wait_for_writes` before it reads where to resume: it returns only once that
+/// publication has landed, so the read sees the replaced refresh's rows and they
+/// are not loaded again. The publication is a plain append's publish here, and a
+/// resolved append's commit below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_writes_waits_for_a_cancelled_inserts_publish() {
+    cancelled_insert_publication_then_wait_for_writes("wait_plain_publish", Shape::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_writes_waits_for_a_cancelled_upserts_commit() {
+    cancelled_insert_publication_then_wait_for_writes(
+        "wait_resolved_commit",
+        Shape {
+            upsert: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+}
+
+/// Starts an `INSERT` of [`racing_rows`] into a `shape` table, cancels its
+/// caller once its publication has started in a task of its own, then calls
+/// `wait_for_writes`. Requires that the wait lasts until the publication has
+/// landed and that a read after it serves every row once.
+async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, shape: Shape) {
+    let placed = Placed::seeded_with(name, shape).await;
+    let provider = &placed.provider;
+    let (publishing, publishing_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_detached_publish_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = publishing.send(());
+            let _ = resume_rx.await;
+        })
+    }));
+    let inserting = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move { try_write(&table, InsertOp::Append, racing_rows()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(30), publishing_rx)
+        .await
+        .expect("the INSERT's publication starts in a task of its own")
+        .expect("the publication's hook ran");
+    inserting.abort();
+    let cancelled = tokio::time::timeout(Duration::from_secs(30), inserting)
+        .await
+        .expect("the INSERT's caller ends once cancelled");
+    assert!(
+        cancelled
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "precondition: the INSERT's caller was cancelled while its publication ran: {cancelled:?}"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let seeded = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    assert_eq!(
+        sorted_rows(provider).await,
+        seeded,
+        "precondition: a read before the publication lands misses its rows"
+    );
+
+    let mut waiting = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move { table.wait_for_writes().await })
+    };
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+    let waited_for_the_publication = early.is_err();
+    resume.send(()).expect("the publication waits in its hook");
+    // A wait that already returned has its result in `early`; its handle must not be polled again.
+    let waited = match early {
+        Ok(waited) => waited,
+        Err(_) => tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await
+            .expect("the wait ends once the publication has"),
+    };
+    waited
+        .expect("the wait task ran")
+        .expect("wait for the table's writes");
+    let rows_after_wait = sorted_rows(provider).await;
+
+    assert!(
+        waited_for_the_publication,
+        "wait_for_writes waits for the cancelled INSERT's publication"
+    );
+    assert_eq!(
+        rows_after_wait,
+        rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE),
+        "a read after the wait serves the cancelled INSERT's rows once"
+    );
+}
+
 /// A `MERGE` admitted before a provider opened over its target's pins takes
 /// the table over runs both its legs, the delete of the matched rows and the
 /// insert of their new values, and the replacement opens only once it has,

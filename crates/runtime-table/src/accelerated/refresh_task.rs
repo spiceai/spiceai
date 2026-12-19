@@ -99,7 +99,7 @@ use spicepod::metric::Metrics;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use std::{sync::Arc, time::SystemTime};
 use telemetry::timing::MultiTimeMeasurement;
@@ -600,6 +600,8 @@ impl RefreshTaskBuilder {
             source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
+            dropped_runs: AtomicU64::new(0),
+            writes_waited_through: AtomicU64::new(0),
         }
     }
 }
@@ -706,6 +708,11 @@ pub struct RefreshTask {
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
+    /// Counts runs dropped before they ended; a full or append refresh waits for
+    /// the acceleration's writes while this is ahead of [`Self::writes_waited_through`].
+    dropped_runs: AtomicU64,
+    /// The [`Self::dropped_runs`] count a successful wait covered.
+    writes_waited_through: AtomicU64,
 }
 
 impl std::fmt::Debug for RefreshTask {
@@ -878,11 +885,19 @@ impl RefreshTask {
             .iter()
             .last()
             .unwrap_or_else(|| unreachable!("There is always at least one span"));
+        let mut run_guard = DroppedRunGuard {
+            dropped_runs: &self.dropped_runs,
+            ended: false,
+        };
         let result = retry(retry_strategy, || async {
-            // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
-            // refresh waiting out a retry backoff does not hold back other datasets.
-            let _permit = self.semaphore.acquire().await;
-            match self.run_once(&refresh).await {
+            let attempt = async {
+                self.wait_for_a_dropped_runs_writes(&refresh).await?;
+                // Limit parallel refreshes via a semaphore. The permit covers one attempt, so
+                // a refresh waiting out a retry backoff does not hold back other datasets.
+                let _permit = self.semaphore.acquire().await;
+                self.run_once(&refresh).await
+            };
+            match attempt.await {
                 Ok(outcome) => Ok(outcome),
                 Err(retry_err) => {
                     if !self.runtime_status.is_shutdown()
@@ -896,6 +911,7 @@ impl RefreshTask {
         })
         .instrument(span.clone())
         .await;
+        run_guard.ended = true;
 
         // Log any failure that ended the loop. Generation-change is counted
         // here so a recovered 412 is silent; other errors were counted above
@@ -915,6 +931,36 @@ impl RefreshTask {
         }
 
         result
+    }
+
+    /// A run dropped before it ended (replaced by a newer request, say) may have
+    /// left a commit running. A full or append refresh reads the acceleration to
+    /// learn where to resume and what it holds; reading before that commit lands
+    /// would load its rows again, so the refresh after such a run first waits for
+    /// the dropped run's write task to end, then for the acceleration's writes.
+    async fn wait_for_a_dropped_runs_writes(
+        &self,
+        refresh: &Refresh,
+    ) -> Result<(), RetryError<super::Error>> {
+        let dropped = self.dropped_runs.load(Ordering::Acquire);
+        if !matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append)
+            || dropped == self.writes_waited_through.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        // A dropped run's write task, on the refresh runtime, holds this until it ends.
+        drop(self.accelerator_write_mutex.lock().await);
+        super::sink::wait_for_table_writes(&self.accelerator)
+            .await
+            .map_err(|source| {
+                RetryError::transient(super::Error::FailedToRefreshDataset {
+                    source: DataFusionError::External(source),
+                })
+            })?;
+        // Covers only the runs dropped before this wait began; a later drop is waited for again.
+        self.writes_waited_through
+            .fetch_max(dropped, Ordering::AcqRel);
+        Ok(())
     }
 
     async fn run_once(
@@ -1440,7 +1486,9 @@ impl RefreshTask {
         let record_batch_stream = Box::pin(observed_record_batch_stream);
         let sink_lock = Arc::clone(&self.sink).read_owned().await;
 
-        let _lock_guard = self.accelerator_write_mutex.lock().await;
+        // Owned so the write task below keeps it: a dropped run only requests that task's
+        // abort, and the next refresh waits on this lock for the task to end.
+        let lock_guard = Arc::clone(&self.accelerator_write_mutex).lock_owned().await;
         // Ordering versions by time, the refresh may have counted the rows it did not
         // keep before the write; then the table counts none of its own.
         let (superseded, table_counts) = match counted_before_write {
@@ -1461,20 +1509,23 @@ impl RefreshTask {
         };
         // The write is CPU-heavy (sort, encode): run it on the dedicated refresh runtime, when
         // provided, to keep it off the main runtime, which serves queries.
-        let result = match self.cpu_runtime.clone() {
+        let (result, _lock_guard) = match self.cpu_runtime.clone() {
             Some(refresh_runtime) => {
                 let request_context = RequestContext::current(AsyncMarker::new().await);
-                let task = refresh_runtime
-                    .spawn(request_context.scope(insert).instrument(Span::current()));
-                tokio_util::task::AbortOnDropHandle::new(task)
-                    .await
-                    .unwrap_or_else(|join_error| {
+                let write = async move { (insert.await, lock_guard) };
+                let task =
+                    refresh_runtime.spawn(request_context.scope(write).instrument(Span::current()));
+                match tokio_util::task::AbortOnDropHandle::new(task).await {
+                    Ok((result, lock_guard)) => (result, Some(lock_guard)),
+                    Err(join_error) => (
                         Err(RetryError::transient(super::Error::FailedToWriteData {
                             source: DataFusionError::External(Box::new(join_error)),
-                        }))
-                    })
+                        })),
+                        None,
+                    ),
+                }
             }
-            None => insert.await,
+            None => (insert.await, Some(lock_guard)),
         };
         if let Err(e) = result {
             let error_message = format_datafusion_error(&e);
@@ -3842,6 +3893,20 @@ fn snapshot_schema_mismatch_detail(
                     .to_string(),
             ),
         },
+    }
+}
+
+/// Counts a run in [`RefreshTask::dropped_runs`] when it is dropped before it ends.
+struct DroppedRunGuard<'a> {
+    dropped_runs: &'a AtomicU64,
+    ended: bool,
+}
+
+impl Drop for DroppedRunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.dropped_runs.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -6242,6 +6307,233 @@ mod tests {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Only a run dropped before it ended can leave a commit running, so only the
+    /// refresh after one waits for the acceleration's writes; a refresh after one
+    /// that ended does not.
+    #[tokio::test]
+    async fn only_a_refresh_after_a_dropped_run_waits_for_writes() {
+        assert_eq!(
+            ids_after_a_commit_lands_during_an_append(EarlierRun::DroppedWaitingForTheLock).await,
+            (1..=12).collect::<Vec<_>>(),
+            "after a dropped run, the refresh reads the acceleration once the commit has landed"
+        );
+        // Without a dropped run nothing else writes, so the refresh does not wait: it reads
+        // the acceleration before the commit lands and loads the commit's rows again.
+        assert_eq!(
+            ids_after_a_commit_lands_during_an_append(EarlierRun::Ended).await,
+            (1..=6)
+                .chain((7..=12).flat_map(|id| [id, id]))
+                .collect::<Vec<_>>(),
+            "a refresh after runs that ended reads the acceleration without waiting"
+        );
+    }
+
+    /// Dropping a run only asks its write task on the refresh runtime to stop; a task in the
+    /// middle of a poll runs on. The refresh after it waits until that task has ended.
+    #[tokio::test]
+    async fn a_refresh_waits_for_a_dropped_runs_write_task_to_end() {
+        assert_eq!(
+            ids_after_a_commit_lands_during_an_append(EarlierRun::DroppedMidWrite).await,
+            (1..=12).collect::<Vec<_>>(),
+            "the refresh reads the acceleration once the dropped run's write task has ended"
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum EarlierRun {
+        /// Every earlier run ended; the test holds the write lock.
+        Ended,
+        /// A run was dropped while it waited for the write lock, which the test holds.
+        DroppedWaitingForTheLock,
+        /// A run was dropped while its write task, on the refresh runtime, was in the
+        /// middle of a poll that does not end until the test lets it.
+        DroppedMidWrite,
+    }
+
+    /// An acceleration whose next write, once armed, blocks its thread in the middle of the
+    /// write's poll until released, then fails without writing.
+    #[derive(Debug)]
+    struct WriteHeldMidPoll {
+        inner: Arc<dyn TableProvider>,
+        armed: parking_lot::Mutex<
+            Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for WriteHeldMidPoll {
+        fn schema(&self) -> SchemaRef {
+            self.inner.schema()
+        }
+
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            self.inner.table_type()
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            self.inner.scan(state, projection, filters, limit).await
+        }
+
+        async fn insert_into(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+            insert_op: datafusion::logical_expr::dml::InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            let armed = self.armed.lock().take();
+            if let Some((entered, release)) = armed {
+                entered.send(()).expect("the test waits for the write");
+                release.recv().expect("the test releases the write");
+                return Err(DataFusionError::Execution(
+                    "the held write ends without writing".to_string(),
+                ));
+            }
+            self.inner.insert_into(state, input, insert_op).await
+        }
+    }
+
+    /// The ids an append refresh leaves in an acceleration that held ids 1 to 6, when ids 7 to
+    /// 12, also new at the source, land in the acceleration while the refresh runs, as a dropped
+    /// run's commit would. Until they have landed, the accelerator write lock is held: by the
+    /// test, or by the dropped run's write task for [`EarlierRun::DroppedMidWrite`].
+    async fn ids_after_a_commit_lands_during_an_append(earlier: EarlierRun) -> Vec<i64> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let rows = |ids: std::ops::RangeInclusive<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.clone().collect::<Vec<_>>())),
+                    Arc::new(Int64Array::from(ids.collect::<Vec<_>>())),
+                ],
+            )
+            .expect("batch builds")
+        };
+        let stored = Arc::new(
+            MemTable::try_new(Arc::clone(&schema), vec![vec![rows(1..=6)]])
+                .expect("accelerator mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        let held = Arc::new(WriteHeldMidPoll {
+            inner: Arc::clone(&stored),
+            armed: parking_lot::Mutex::new(None),
+        });
+        let accelerator = Arc::clone(&held) as Arc<dyn TableProvider>;
+        let source = Arc::new(
+            MemTable::try_new(Arc::clone(&schema), vec![vec![rows(1..=12)]])
+                .expect("federated mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        // Two workers: one is held in the dropped run's write.
+        let refresh_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the refresh runtime builds");
+        let write_lock = Arc::new(Mutex::new(()));
+        let task = RefreshTaskBuilder::new(
+            runtime_status::RuntimeStatus::new(),
+            TableReference::bare("dropped_run"),
+            Arc::new(FederatedTable::new_unchecked(source)),
+            None,
+            Arc::clone(&accelerator),
+            Handle::current(),
+            Arc::clone(&write_lock),
+        )
+        .with_cpu_runtime(
+            (earlier == EarlierRun::DroppedMidWrite).then(|| refresh_runtime.handle().clone()),
+        )
+        .build();
+        let append = || {
+            Refresh::new(RefreshMode::Append)
+                .time_column("ts".to_string())
+                .time_format(TimeFormat::UnixSeconds)
+        };
+
+        let (release, released) = std::sync::mpsc::channel();
+        let test_holds_the_lock = match earlier {
+            EarlierRun::Ended => Some(write_lock.lock().await),
+            EarlierRun::DroppedWaitingForTheLock => {
+                let guard = write_lock.lock().await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), task.run(append()))
+                        .await
+                        .is_err(),
+                    "precondition: the run waits for the write lock and is dropped"
+                );
+                Some(guard)
+            }
+            EarlierRun::DroppedMidWrite => {
+                let (entered, entered_rx) = std::sync::mpsc::channel();
+                *held.armed.lock() = Some((entered, released));
+                let mut dropped = Box::pin(task.run(append()));
+                let entered = tokio::task::spawn_blocking(move || {
+                    entered_rx.recv_timeout(Duration::from_secs(30))
+                });
+                tokio::select! {
+                    result = &mut dropped => panic!("the held write ends only when released: {result:?}"),
+                    entered = entered => entered
+                        .expect("the wait for the write runs")
+                        .expect("precondition: the run's write task is held mid-poll"),
+                }
+                drop(dropped);
+                None
+            }
+        };
+        let mut refreshing = std::pin::pin!(task.run(append()));
+        // The refresh is blocked until the lock is free; a refresh that does not wait has
+        // already read where to resume by now.
+        let finished_early =
+            tokio::time::timeout(Duration::from_millis(200), &mut refreshing).await;
+        append_rows(&stored, rows(7..=12)).await;
+        drop(test_holds_the_lock);
+        let _ = release.send(());
+        match finished_early {
+            Ok(finished) => finished,
+            Err(_) => refreshing.await,
+        }
+        .expect("the refresh runs");
+        refresh_runtime.shutdown_background();
+
+        let ctx = SessionContext::new();
+        let plan = stored
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("accelerator scan should succeed");
+        let mut ids: Vec<i64> = collect(plan, ctx.task_ctx())
+            .await
+            .expect("accelerator rows should be collected")
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64");
+                (0..ids.len()).map(|i| ids.value(i)).collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn append_rows(table: &Arc<dyn TableProvider>, batch: RecordBatch) {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::clone(table))
+            .expect("the table registers");
+        ctx.read_batch(batch)
+            .expect("the batch reads")
+            .write_table("t", datafusion::dataframe::DataFrameWriteOptions::new())
+            .await
+            .expect("the rows are appended");
     }
 
     #[tokio::test]

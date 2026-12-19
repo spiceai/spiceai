@@ -227,16 +227,47 @@ pub(crate) async fn prepare_tables_for_reads(
     providers: &[Arc<dyn datafusion::datasource::TableProvider>],
 ) {
     for provider in providers {
-        if let Some(partitioned) = spice_table::find_concrete::<PartitionTableProvider>(
-            provider.as_ref(),
-            spice_table::LayerWalk::Write,
-        ) {
-            for partition in partitioned.partition_table_providers().await {
-                prepare_table_for_reads(partition.as_ref()).await;
-            }
-        } else {
-            prepare_table_for_reads(provider.as_ref()).await;
+        for table in engine_tables(provider).await {
+            prepare_table_for_reads(table.as_ref()).await;
         }
+    }
+}
+
+/// Waits for every write to the engine tables behind `provider`, partitions
+/// included, that began before the call, so a read that starts afterwards sees
+/// them (see [`data_accelerator_api::AcceleratedStore::wait_for_writes`]).
+///
+/// # Errors
+/// Returns the engine's error when it cannot tell whether its writes settled.
+pub(crate) async fn wait_for_table_writes(
+    provider: &Arc<dyn datafusion::datasource::TableProvider>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for table in engine_tables(provider).await {
+        wait_for_engine_writes(table.as_ref()).await?;
+    }
+    Ok(())
+}
+
+/// The engine tables behind `provider`: its partitions when it is partitioned,
+/// otherwise the table itself.
+async fn engine_tables(
+    provider: &Arc<dyn datafusion::datasource::TableProvider>,
+) -> Vec<Arc<dyn datafusion::datasource::TableProvider>> {
+    match spice_table::find_concrete::<PartitionTableProvider>(
+        provider.as_ref(),
+        spice_table::LayerWalk::Write,
+    ) {
+        Some(partitioned) => partitioned.partition_table_providers().await,
+        None => vec![Arc::clone(provider)],
+    }
+}
+
+async fn wait_for_engine_writes(
+    provider: &dyn datafusion::datasource::TableProvider,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match data_accelerator_api::find_engine_store(provider, spice_table::LayerWalk::Write) {
+        Some(store) => store.wait_for_writes().await,
+        None => Ok(()),
     }
 }
 
