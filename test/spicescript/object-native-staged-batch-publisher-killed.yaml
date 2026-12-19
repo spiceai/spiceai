@@ -1,5 +1,5 @@
 name: object-native-staged-batch-publisher-killed
-duration: 45s
+duration: 39s
 tags: []
 description: >
   Two instances share one state location in a RustFS bucket, as in
