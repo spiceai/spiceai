@@ -421,8 +421,9 @@ impl DataConnectorFactory for ODBCFactory {
                     .with_sql_check(sql_check),
             );
 
-            let odbc_factory =
-                ODBCTableFactory::new(pool, dialect).with_function_support(function_support);
+            let odbc_factory = ODBCTableFactory::new(pool, dialect)
+                .with_function_support(function_support)
+                .with_postgres_function_support(ODBCProfile::PostgreSql.function_support());
 
             Ok(Arc::new(ODBC { odbc_factory }) as Arc<dyn DataConnector>)
         })

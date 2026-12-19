@@ -469,7 +469,7 @@ pub(crate) struct ResultSchema {
 
 impl ResultSchema {
     pub(crate) fn read(
-        prepared: &mut (impl odbc_api::ResultSetMetadata + AsStatementRef),
+        prepared: &mut impl odbc_api::ResultSetMetadata,
         postgres_session_in_utc: bool,
     ) -> Result<Self> {
         let odbc = Arc::new(arrow_schema_from(prepared, None, false)?);
