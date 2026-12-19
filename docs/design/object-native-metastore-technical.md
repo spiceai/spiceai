@@ -1214,8 +1214,8 @@ matters only for a production local mode, which is not planned.
   (about one copy per file in the table), copy its picked files into a scratch
   folder, and copy late appends while writers wait. On S3 the copies run one at
   a time, and the copied files' caches go cold. Position deletes name their
-  file, so they do not survive a copy: the folder blocks subset compaction of
-  tables with position deletes
+  file, so a subset commit must point each carried file's deletes at its copy;
+  a flat table keeps them as they are
   ([decision D1](object-native-metastore.md#data-files)).
 
 ### The live set is committed state
