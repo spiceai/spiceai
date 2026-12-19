@@ -3203,3 +3203,110 @@ async fn headlog_takeover_overtaken_at_every_write_gives_its_caller_the_conflict
         assert_eq!(opened_payloads(&backend).await, committed);
     }
 }
+
+/// A takeover's head write can land and still be answered with a conflict: the
+/// store client's retry of a request whose first try landed fails its
+/// condition. The head then holds the takeover's generation, which another
+/// candidate could have written, so the takeover is not made again: its
+/// caller gets the conflict, and resumes the generation once it has
+/// arbitrated that it is its own.
+#[tokio::test]
+async fn headlog_takeover_that_landed_behind_a_conflict_is_resumed_by_its_caller() {
+    for backend in backends() {
+        let (gated, mut first) = newest_payload_log(&backend).await;
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        let before = Bytes::from_static(b"before the takeover");
+        append(&mut first, before.clone()).await;
+        drop(first);
+
+        let head = backend.prefix.clone().join("head");
+        gated.arm(
+            object_store_sim::Op::Cas,
+            move |path: &Path| *path == head,
+            object_store_sim::fault::Fault::RetriedConflict,
+        );
+        let error = Writer::take_over(
+            Arc::clone(&store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        )
+        .await
+        .err()
+        .expect("the store answered the write it applied with a conflict");
+        assert_eq!(error.to_string(), head_conflict(&backend));
+
+        let mut resumed = Writer::resume(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        )
+        .await
+        .expect("resume the generation the write took");
+        assert_eq!(
+            (resumed.state().head.lease, resumed.state().head.commit),
+            (2, 1)
+        );
+        let small = Bytes::from_static(b"after the takeover");
+        append(&mut resumed, small.clone()).await;
+        assert_eq!(opened_payloads(&backend).await, vec![before, small]);
+    }
+}
+
+/// Two candidates for one generation, both overtaken by the writer they
+/// replace: the first whose write is refused is made again and takes the log;
+/// the second then finds the head at its generation and gets the conflict, so
+/// one writer holds the generation.
+#[tokio::test]
+async fn headlog_two_takeovers_at_one_generation_overtaken_together_leave_one_writer() {
+    for backend in backends() {
+        let (gated, mut first) = newest_payload_log(&backend).await;
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        let before = Bytes::from_static(b"before the takeovers");
+        append(&mut first, before.clone()).await;
+
+        hold_next_head_write(&gated, &backend);
+        hold_next_head_write(&gated, &backend);
+        let one = tokio::spawn(Writer::take_over(
+            Arc::clone(&store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        ));
+        let write_of_one = gated.wait_held(None).await;
+        let other = tokio::spawn(Writer::take_over(
+            Arc::clone(&store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        ));
+        let write_of_other = gated.wait_held(Some(write_of_one)).await;
+        let between = Bytes::from_static(b"committed in between");
+        append(&mut first, between.clone()).await;
+
+        refuse_head_write(&gated, write_of_one).await;
+        let mut winner = one
+            .await
+            .expect("the first takeover's task")
+            .expect("the first takeover is made again");
+        assert_eq!(
+            (winner.state().head.lease, winner.state().head.commit),
+            (2, 2)
+        );
+        refuse_head_write(&gated, write_of_other).await;
+        let error = other
+            .await
+            .expect("the second takeover's task")
+            .err()
+            .expect("the generation is the first takeover's");
+        assert_eq!(error.to_string(), head_conflict(&backend));
+
+        let small = Bytes::from_static(b"after the takeovers");
+        append(&mut winner, small.clone()).await;
+        assert_eq!(
+            opened_payloads(&backend).await,
+            vec![before, between, small]
+        );
+    }
+}
