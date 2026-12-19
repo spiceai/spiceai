@@ -232,7 +232,7 @@ fn string_column_cast_to_timestamp(expr: &Expr, schema: &SchemaRef) -> Option<Co
             .filter(|_| columns.len() == 1)
             .cloned()
         {
-            found = Some(column.clone());
+            found = Some(column);
             return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)
