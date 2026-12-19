@@ -555,7 +555,7 @@ vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "84add30
 vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "84add30d561f03c48036a5f3227bb50ba6c802dc" } # branch: spiceai-55 (vortex 0.93.0)
 
 x509-certificate = "0.25.0"
-spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "f53c2c1c96791bea14c37cee93cae38626d9cfbc" } # branch: trunk (arrow 59.3)
+spiceai = "5.1.0"
 
 [profile.release-lto]
 inherits = "release"
