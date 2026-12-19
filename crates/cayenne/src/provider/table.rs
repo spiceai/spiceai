@@ -53547,7 +53547,10 @@ impl CayenneTableProvider {
             // files the checkpoint wrote into the current snapshot are recorded
             // before its rows leave memory.
             if let Some(cleanup) = &mut cleanup {
-                let written = self.uncommitted_files.files(&current_snapshot_id);
+                let mut written = self.uncommitted_files.files(&current_snapshot_id);
+                // A retry re-encodes the buffered rows. Publish only this
+                // attempt's files, leaving any abandoned files for the orphan sweep.
+                written.retain(|(name, _)| !cleanup.previous.contains(name));
                 // Keep the current snapshot's encode and manifest publication
                 // under one fence. The catalog also checks that the snapshot is
                 // still current when it commits these files and runs together.
@@ -71482,6 +71485,194 @@ mod tests {
             id_value_batch(schema, &[1, 2], &[10, 20]),
             "retry publishes each row once"
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_index_refused_position_checkpoint_does_not_duplicate_rows() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        const NAME: &str = "refused_position_checkpoint";
+        let ctx = SessionContext::new();
+        let faults = Arc::new(FaultStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let (mut provider, catalog, store) = create_object_native_test_table_on_store(
+            NAME,
+            &ctx,
+            VortexConfig {
+                deletion_mode: crate::metadata::DeletionMode::Position,
+                inline_max_rows: 0,
+                cdc_mem_tier_shards: 1,
+                ..VortexConfig::default()
+            },
+            ["OrderId", "OrderValue"],
+            None,
+            vec![vec!["OrderValue".to_owned()]],
+            Arc::clone(&faults) as Arc<dyn object_store::ObjectStore>,
+        )
+        .await;
+        provider.context = CayenneContext::new(
+            &VortexConfig {
+                integrity_checksums: true,
+                ..provider.table_metadata.vortex_config.clone()
+            },
+            ctx.runtime_env(),
+            NAME,
+        );
+        assert!(provider.pk_deletion_strategy.is_position_based());
+        let hold = provider.persist_lookup_index_for_snapshot().await;
+        assert!(hold.is_held());
+        let schema = provider.table_schema();
+        let input = id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]);
+        let bytes = input.get_array_memory_size() as u64;
+        assert_eq!(
+            provider
+                .append_to_mem_tier(
+                    vec![input.clone()],
+                    &OnConflictDeletions::default(),
+                    bytes,
+                    0
+                )
+                .await
+                .expect("seed the position tier"),
+            1
+        );
+
+        let native = catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            .expect("object-native catalog");
+        let head = native.dataset_log(NAME).expect("dataset log").join("head");
+        // The sequence read waits for recovery if the log is already stopped.
+        // Pause at the integrity read, after sequence lookup and both uploads.
+        faults.gate_reads(|path| path.as_ref().ends_with(".vortex"));
+        let upload_start = faults.log().len();
+        let mut checkpoint = std::pin::pin!(provider.checkpoint_mem_tier());
+        tokio::select! {
+            result = &mut checkpoint => panic!("checkpoint returned before the integrity read: {result:?}"),
+            gated = tokio::time::timeout(Duration::from_secs(10), faults.wait_gated(1)) => {
+                gated.expect("checkpoint reaches the integrity read");
+            }
+        }
+        let requests = faults.log();
+        let uploads = &requests[upload_start..];
+        assert_eq!(
+            uploads
+                .iter()
+                .filter(|request| {
+                    request.path.as_ref().contains("/_lookup_index/")
+                        && request.op == Op::Put
+                        && request.result.is_ok()
+                })
+                .count(),
+            1,
+            "the checkpoint uploads its run before publication"
+        );
+        assert_eq!(
+            uploads
+                .iter()
+                .filter(|request| {
+                    request.path.as_ref().ends_with(".vortex")
+                        && matches!(request.op, Op::Put | Op::Create | Op::MultipartComplete)
+                        && request.result.is_ok()
+                })
+                .count(),
+            1,
+            "the checkpoint uploads its data file before publication"
+        );
+        let cas_head = head.clone();
+        faults.arm(Op::Cas, move |path| path == &cas_head, Fault::DropResponse);
+        let read_head = head.clone();
+        faults.fail_while(Op::Get, move |path| path == &read_head);
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            catalog.clear_insert_records(provider.table_id()),
+        )
+        .await
+        .expect("the unrelated change returns")
+        .expect_err("the unrelated change loses its commit response");
+        assert!(
+            error.to_string().contains("The outcome of this change"),
+            "{error}"
+        );
+        assert!(native.is_reading_back(NAME));
+
+        let log_start = faults.log().len();
+        faults.open_reads();
+        let error = tokio::time::timeout(Duration::from_secs(10), checkpoint)
+            .await
+            .expect("the stopped log rejects the checkpoint promptly")
+            .expect_err("the stopped log must refuse the checkpoint");
+        assert!(
+            error
+                .to_string()
+                .contains("it accepts no change until that finishes"),
+            "{error}"
+        );
+        let requests = faults.log();
+        let checkpoint_requests = &requests[log_start..];
+        assert_eq!(
+            checkpoint_requests
+                .iter()
+                .filter(|request| request.op == Op::Cas && request.path == head)
+                .count(),
+            0,
+            "the refused checkpoint never attempts to publish the head"
+        );
+        let retained_files = provider
+            .uncommitted_files
+            .files(&provider.get_current_snapshot_id());
+        assert_eq!(
+            retained_files.len(),
+            1,
+            "the checkpoint holds its uploaded data file"
+        );
+        assert_eq!(provider.mem_tier.total_rows(), 2);
+
+        faults.clear_rules();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while native.is_reading_back(NAME) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the log recovers from the unrelated change");
+        assert_eq!(
+            catalog
+                .get_all_snapshot_files(provider.table_id())
+                .await
+                .expect("read recovered manifest")
+                .len(),
+            0,
+        );
+        assert_eq!(
+            Box::pin(provider.checkpoint_mem_tier())
+                .await
+                .expect("retry the checkpoint"),
+            2
+        );
+
+        drop(hold);
+        let reopened = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_object_store(store)
+            .open(NAME)
+            .await
+            .expect("reopen from the manifest");
+        ctx.register_table(NAME, Arc::new(reopened))
+            .expect("register the reopened table");
+        let batches = ctx
+            .sql(&format!(r#"SELECT * FROM {NAME} ORDER BY "OrderId""#))
+            .await
+            .expect("plan reopened scan")
+            .collect()
+            .await
+            .expect("scan reopened rows");
+        let actual =
+            arrow::compute::concat_batches(&schema, &batches).expect("combine sorted rows");
+        assert_eq!(actual, input, "retry publishes each row once");
     }
 
     #[tokio::test]

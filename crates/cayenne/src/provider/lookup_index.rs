@@ -3096,9 +3096,8 @@ pub(crate) struct PersistedRuns {
     /// a run over one is not over a gone file, since its commit may still
     /// name it.
     in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
-    /// In the object-native location: the data files each run this process
-    /// registered, loaded or kept covers, by `(key, run name)`. Lock before
-    /// `kept` when holding both.
+    /// In the object-native location: the data files covered by known runs,
+    /// by `(key, run name)`. Lock before `kept` when holding both.
     covering: Mutex<HashMap<RunId, CoveredFiles>>,
     /// Runs handled by a data commit. A runtime build may later reuse a name.
     write_runs: Mutex<HashMap<RunId, std::sync::Weak<IndexRun>>>,
@@ -3530,7 +3529,9 @@ impl PersistedRuns {
                         let Some(files) = self.describe(&self.path(key, &id.1), &id.1).await else {
                             continue;
                         };
-                        CoveredFiles::from(files)
+                        let files = CoveredFiles::from(files);
+                        self.covering.lock().insert(id.clone(), Arc::clone(&files));
+                        files
                     };
                     if waiting
                         .is_some_and(|waiting| files.iter().any(|file| waiting.contains(file)))
@@ -3543,7 +3544,6 @@ impl PersistedRuns {
                     {
                         continue;
                     }
-                    self.covering.lock().insert(id.clone(), files);
                 }
             }
             let (key, name) = id;
@@ -5493,6 +5493,134 @@ mod tests {
             (true, 0),
             "an ordinary append must be indexed, not dropped as behind"
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_index_describes_a_deferred_retirement_once() {
+        use crate::metadata::{CreateTableOptions, VortexConfig};
+        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+        use object_store::path::Path;
+        use object_store_sim::{Op, fault::FaultStore};
+
+        const TABLE: &str = "deferred_run_retirement";
+        let faults = Arc::new(FaultStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as _;
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("open the object-native catalog"),
+        );
+        catalog.init().await.expect("initialize the catalog");
+        let data = catalog
+            .datasets_prefix()
+            .clone()
+            .join(new_dataset_folder(TABLE).as_str())
+            .join("data");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: TABLE.to_owned(),
+                schema: keyed_schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: format!("s3://bucket/{data}"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create the table");
+        let state = keyed_state(&unbounded_pool());
+        write(
+            &state,
+            &[("gone.vortex", 0, keyed_batch(&[Some(1)], &[None]))],
+        )
+        .await;
+        let (key, view) = state
+            .index
+            .load()
+            .persisted_views()
+            .into_iter()
+            .next()
+            .expect("keyed view");
+        let run = view.run_list().into_iter().next().expect("single-file run");
+        let name = run_file_name(&run);
+        let bytes = run.to_bytes();
+        let size_bytes = bytes.len() as u64;
+        let persistence = PersistedRuns::new(
+            TABLE.to_owned(),
+            store,
+            PersistedTable {
+                catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                table_id: table_id.clone(),
+                in_flight: Arc::default(),
+                writes: DataWriteGate::open(),
+            },
+            data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
+            vec![key.clone()],
+            (
+                PersistenceCoordinator::for_location(TABLE.to_owned()),
+                Arc::new(()),
+            ),
+        );
+        let run_path = persistence.path(&key, &name);
+        persistence
+            .upload_run(&run_path, bytes.into())
+            .await
+            .expect("save the run");
+        catalog
+            .register_index_run(&IndexRunRecord {
+                table_id: table_id.clone(),
+                index_key: key.clone(),
+                run_name: name.clone(),
+                row_count: 1,
+                size_bytes,
+            })
+            .await
+            .expect("register the run outside persistence");
+
+        // A stale view lacks the run while a newer view is queued.
+        *persistence.pending.lock() = Some(vec![(key.clone(), view)]);
+        for _ in 0..2 {
+            persistence
+                .sync_views(&[])
+                .await
+                .expect("sync the stale view");
+            let registered = catalog.list_index_runs(&table_id).await.expect("list runs");
+            assert_eq!(
+                registered
+                    .iter()
+                    .map(|run| run.run_name.as_str())
+                    .collect::<Vec<_>>(),
+                [name.as_str()],
+                "pending work defers retirement"
+            );
+        }
+        let reads = faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Get && request.path == run_path)
+            .count();
+        assert_eq!(reads, 1, "two deferred syncs read the run's file list once");
+
+        persistence.pending.lock().take();
+        persistence
+            .sync_views(&[])
+            .await
+            .expect("retire the run over a gone file");
+        assert_eq!(
+            catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs")
+                .len(),
+            0
+        );
+        assert_eq!(persistence.covering.lock().get(&(key, name)), None);
     }
 
     #[tokio::test]
