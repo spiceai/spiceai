@@ -3009,3 +3009,197 @@ async fn headlog_payload_above_the_bound_is_written_before_its_head() {
         assert_eq!(opened_payloads(&backend).await, vec![large]);
     }
 }
+
+/// Hold the next conditional write of `backend`'s head sent through `gated`.
+fn hold_next_head_write(gated: &GatedStore, backend: &Backend) {
+    let head = backend.prefix.clone().join("head");
+    gated.arm(
+        object_store_sim::Op::Cas,
+        move |path: &Path| *path == head,
+        object_store_sim::fault::Fault::Hold,
+    );
+}
+
+/// Let the store apply the held head write `id`, which it refuses because the
+/// head changed after the write's sender read it, and give the sender that
+/// refusal.
+async fn refuse_head_write(gated: &GatedStore, id: u64) {
+    let refused = gated.deliver(id).await;
+    assert!(
+        matches!(refused, Err(object_store::Error::Precondition { .. })),
+        "the store refuses a write of a head that changed: {refused:?}"
+    );
+    gated.answer(id).expect("answer the refused write");
+}
+
+/// What a takeover's caller gets when the head was taken by someone else.
+fn head_conflict(backend: &Backend) -> String {
+    format!(
+        "Head log conditional write error: Another writer changed '{}' first",
+        backend.prefix.clone().join("head")
+    )
+}
+
+/// The writer a takeover replaces may commit after the takeover read the head
+/// and before it wrote its own. The takeover is then made again from that
+/// head: it keeps the record committed in between, writes the object of that
+/// record's payload when the head was the only place storing it, and fences
+/// the writer it replaces.
+#[tokio::test]
+async fn headlog_takeover_overtaken_by_the_writer_it_replaces_is_made_again() {
+    for backend in backends() {
+        let (gated, mut first) = newest_payload_log(&backend).await;
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        let before = Bytes::from_static(b"before the takeover");
+        append(&mut first, before.clone()).await;
+
+        hold_next_head_write(&gated, &backend);
+        let taking_over = tokio::spawn(Writer::take_over(
+            Arc::clone(&store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        ));
+        let takeover_write = gated.wait_held(None).await;
+
+        // The record committed in between has its payload in the head alone:
+        // the write of the payload's own object never reaches the store.
+        gated.arm(
+            object_store_sim::Op::Create,
+            spilled_objects(&backend),
+            object_store_sim::fault::Fault::Hold,
+        );
+        let large = Bytes::from(vec![8_u8; 3000]);
+        let receipt = append(&mut first, large.clone()).await;
+        let payload_write = gated.wait_held(Some(takeover_write)).await;
+        let object = spilled_object(&backend, 2, &receipt);
+        assert_eq!(object_bytes(&backend, &object).await, None);
+
+        refuse_head_write(&gated, takeover_write).await;
+        let mut second = taking_over
+            .await
+            .expect("the takeover's task")
+            .expect("the takeover is made again from the newer head");
+        assert_eq!(
+            (second.state().head.lease, second.state().head.commit),
+            (2, 2)
+        );
+        assert_eq!(second.state().head.newest_payload, None);
+        assert_eq!(
+            window_forms(&second),
+            vec![(false, before.len()), (true, 0)]
+        );
+        assert_eq!(object_bytes(&backend, &object).await, Some(large.clone()));
+        assert_eq!(
+            opened_payloads(&backend).await,
+            vec![before.clone(), large.clone()]
+        );
+
+        // The writer it replaced is fenced once its own write of the payload's
+        // object, applied late, has found the object there.
+        let late = gated.deliver(payload_write).await;
+        assert!(
+            matches!(late, Ok(_) | Err(object_store::Error::AlreadyExists { .. })),
+            "a late write of the payload's object finds the object: {late:?}"
+        );
+        gated.answer(payload_write).expect("answer the late write");
+        let stale = first
+            .prepare(Bytes::from_static(b"must never land"))
+            .await
+            .expect("a proposal of the replaced writer");
+        assert_eq!(
+            first.commit(&stale).await.expect("fenced"),
+            Outcome::Fenced { head_lease: 2 }
+        );
+        let small = Bytes::from_static(b"after the takeover");
+        append(&mut second, small.clone()).await;
+        assert_eq!(opened_payloads(&backend).await, vec![before, large, small]);
+    }
+}
+
+/// A takeover that finds the head at its own generation after its write was
+/// refused does not make itself again: another candidate may have used the
+/// generation, so its caller gets the conflict and the other candidate keeps
+/// the log.
+#[tokio::test]
+async fn headlog_takeover_refused_by_a_head_at_its_generation_is_not_made_again() {
+    for backend in backends() {
+        let (gated, mut first) = newest_payload_log(&backend).await;
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        let before = Bytes::from_static(b"before the takeover");
+        append(&mut first, before.clone()).await;
+        drop(first);
+
+        hold_next_head_write(&gated, &backend);
+        let taking_over = tokio::spawn(Writer::take_over(
+            Arc::clone(&store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        ));
+        let takeover_write = gated.wait_held(None).await;
+        let mut other = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        )
+        .await
+        .expect("the other candidate");
+
+        refuse_head_write(&gated, takeover_write).await;
+        let error = taking_over
+            .await
+            .expect("the takeover's task")
+            .err()
+            .expect("the generation is the other candidate's");
+        assert_eq!(error.to_string(), head_conflict(&backend));
+        let small = Bytes::from_static(b"the other candidate's");
+        append(&mut other, small.clone()).await;
+        assert_eq!(opened_payloads(&backend).await, vec![before, small]);
+    }
+}
+
+/// A takeover reads the head again a bounded number of times. While the writer
+/// it replaces commits before each of its head writes, its caller gets the
+/// conflict after the last of them, and the log stays that writer's.
+#[tokio::test]
+async fn headlog_takeover_overtaken_at_every_write_gives_its_caller_the_conflict() {
+    for backend in backends() {
+        let (gated, mut first) = newest_payload_log(&backend).await;
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        hold_next_head_write(&gated, &backend);
+        let taking_over = tokio::spawn(Writer::take_over(
+            Arc::clone(&store),
+            backend.prefix.clone(),
+            newest_payload_config(),
+            2,
+        ));
+        let mut held = gated.wait_held(None).await;
+        let mut committed = Vec::new();
+        for round in 0..=object_store_occ::headlog::TAKEOVER_REREADS {
+            let payload = Bytes::from(format!("commit {round} overtakes the takeover"));
+            append(&mut first, payload.clone()).await;
+            committed.push(payload);
+            if round < object_store_occ::headlog::TAKEOVER_REREADS {
+                hold_next_head_write(&gated, &backend);
+                refuse_head_write(&gated, held).await;
+                held = gated.wait_held(Some(held)).await;
+            } else {
+                refuse_head_write(&gated, held).await;
+            }
+        }
+        let error = taking_over
+            .await
+            .expect("the takeover's task")
+            .err()
+            .expect("every head write of the takeover was overtaken");
+        assert_eq!(error.to_string(), head_conflict(&backend));
+
+        let last = Bytes::from_static(b"still the first writer's log");
+        append(&mut first, last.clone()).await;
+        committed.push(last);
+        assert_eq!(first.state().head.lease, 1);
+        assert_eq!(opened_payloads(&backend).await, committed);
+    }
+}

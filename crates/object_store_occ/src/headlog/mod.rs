@@ -205,12 +205,17 @@ impl Drop for PayloadWrite {
 /// resolves as `Unresolved`.
 pub const DEFAULT_ATTEMPT_HORIZON: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// How many times a takeover reads the head again after the writer it replaces
+/// changed it first, before its caller gets the conflict.
+pub const TAKEOVER_REREADS: usize = 4;
 /// How many pages of a paged checkpoint upload at once on a store that takes
 /// writes in parallel, as an object store does.
 pub const DEFAULT_PAGE_UPLOADS: usize = 32;
 
 impl Writer {
-    /// Acquire the head with a strictly larger generation.
+    /// Acquire the head with a strictly larger generation. A head the writer
+    /// this one replaces changed after it was read is read again, up to
+    /// [`TAKEOVER_REREADS`] times, and taken over from there.
     /// # Errors
     /// Returns an error on a concurrent takeover, invalid generation, or storage failure.
     pub async fn take_over(
@@ -225,24 +230,42 @@ impl Writer {
         if state.head.lease >= new_generation {
             return invalid("takeover generation must exceed head lease");
         }
-        // The head this one replaces may be the only place its newest
-        // record's payload is stored: the writer that committed it may have
-        // stopped before the payload's own object was written.
-        store_newest_payload(store.as_ref(), &prefix, &state.head).await?;
-        state.head.newest_payload = None;
-        state.head.lease = new_generation;
-        let bytes = state.head.encode_to_vec();
-        check_budget(bytes.len(), config)?;
-        let result = conditional_put(
-            store.as_ref(),
-            &prefix.clone().join("head"),
-            bytes.into(),
-            &Expected::Version(state.version),
-        )
-        .await;
-        // A lost takeover response is not guessed from the generation: another
-        // candidate might have used it. The caller must arbitrate and resume.
-        let version = UpdateVersion::from(result?);
+        let mut overtaken = 0;
+        let version = loop {
+            // The head this one replaces may be the only place its newest
+            // record's payload is stored: the writer that committed it may have
+            // stopped before the payload's own object was written.
+            store_newest_payload(store.as_ref(), &prefix, &state.head).await?;
+            state.head.newest_payload = None;
+            state.head.lease = new_generation;
+            let bytes = state.head.encode_to_vec();
+            check_budget(bytes.len(), config)?;
+            let refused = match conditional_put(
+                store.as_ref(),
+                &prefix.clone().join("head"),
+                bytes.into(),
+                &Expected::Version(state.version),
+            )
+            .await
+            {
+                Ok(result) => break UpdateVersion::from(result),
+                Err(refused) if refused.is_conflict() && overtaken < TAKEOVER_REREADS => refused,
+                Err(error) => return Err(error.into()),
+            };
+            // The writer this one replaces may have committed after the head
+            // was read: storing a payload's object leaves it the time. Its head
+            // has a smaller lease, which this takeover cannot have written, so
+            // the takeover is made again from that head. A head at or past
+            // this generation is not guessed at: this write may have landed
+            // behind a lost response, or another candidate may have used the
+            // generation. The caller must arbitrate and resume.
+            let newer = read_head(store.as_ref(), &prefix).await?;
+            if newer.head.lease >= new_generation {
+                return Err(refused.into());
+            }
+            state = newer;
+            overtaken += 1;
+        };
         ensure_version(&version)?;
         Ok(Self {
             store,
