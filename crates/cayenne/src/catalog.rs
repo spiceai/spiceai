@@ -766,6 +766,20 @@ impl DataWriteGate {
         });
     }
 
+    /// Whether this table gate never allows a write again: the instance
+    /// stopped writing after the table opened (another instance took the
+    /// dataset over, or this one lost its lease), whether or not it writes
+    /// again since, at a new generation. A suspension ([`Self::suspend`]) does
+    /// not end writes. For the log's own gate, whether it refuses writes.
+    #[must_use]
+    pub fn writes_ended(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.bound
+            .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire))
+            || (!self.state.suspended.load(Ordering::Acquire)
+                && !self.state.allowed.load(Ordering::Acquire))
+    }
+
     /// Whether writes are suspended ([`Self::suspend`]) and not resumed or closed since.
     #[must_use]
     pub fn is_suspended(&self) -> bool {

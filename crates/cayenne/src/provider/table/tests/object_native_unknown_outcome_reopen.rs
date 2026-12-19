@@ -193,7 +193,10 @@ async fn a_failed_change_reopens_only_once_writes_resume() {
         "precondition: the table's writes were open, and are now suspended"
     );
 
-    assert!(provider.reload_after_failed_change(), "a reopen is asked for");
+    assert!(
+        provider.reload_after_failed_change(),
+        "a reopen is asked for"
+    );
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(500), reopens.changed())
             .await
@@ -208,4 +211,75 @@ async fn a_failed_change_reopens_only_once_writes_resume() {
         .expect("the log is open");
     assert_eq!(*reopens.borrow_and_update(), 1, "one request");
     provider.quiesce().await;
+}
+
+/// A failed change's reopen, waiting while writes are suspended, ends without
+/// asking when another instance takes the dataset over meanwhile: the change
+/// of writer reloads the dataset, and this table no longer writes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_change_asks_for_no_reopen_once_another_instance_writes() {
+    let (catalog, provider) = placed("orders").await;
+    let reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+    assert!(
+        provider.reload_after_failed_change(),
+        "a reopen is asked for"
+    );
+
+    // What the lease does when it learns another instance holds it.
+    provider.table_writes.set(false);
+    assert!(
+        provider.table_writes.writes_ended(),
+        "the table's writes ended"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.test_wait_for_reopen_request(),
+    )
+    .await
+    .expect("the waiting request ends once the table's writes end");
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "no reopen is asked for a table that no longer writes"
+    );
+    provider.quiesce().await;
+}
+
+/// A failed change's reopen, waiting while writes are suspended, ends without
+/// asking once the table closes: replaced, removed, or at shutdown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_change_asks_for_no_reopen_once_the_table_closes() {
+    let (catalog, provider) = placed("orders").await;
+    let reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+    assert!(
+        provider.reload_after_failed_change(),
+        "a reopen is asked for"
+    );
+
+    provider.quiesce().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.test_wait_for_reopen_request(),
+    )
+    .await
+    .expect("the waiting request ends once the table closes");
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "no reopen is asked for a closed table"
+    );
+    assert!(
+        provider.table_writes.is_suspended(),
+        "premise: writes are still suspended, so only the close ended the wait"
+    );
 }

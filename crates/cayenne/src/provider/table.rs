@@ -10637,7 +10637,9 @@ impl CayenneTableProvider {
     /// which runs in one. With `wait_while_suspended`, the request also
     /// waits while this instance's writes are suspended for a late lease
     /// renewal, so the reopened table can write once it opens rather than be
-    /// refused again.
+    /// refused again; it ends without asking once the table's writes end
+    /// ([`crate::catalog::DataWriteGate::writes_ended`]), and, like every
+    /// request, once the table closes (replaced, removed, or at shutdown).
     fn request_reopen(&self, wait_while_suspended: bool) {
         if !self.data_in_object_native_location() {
             return;
@@ -10658,9 +10660,17 @@ impl CayenneTableProvider {
             // Until the request is made or this table is replaced, which ends
             // its need: a reopened table is a new one.
             while !table.is_maintenance_closed() {
-                if wait_while_suspended && table.table_writes.is_suspended() {
-                    tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
-                    continue;
+                if wait_while_suspended {
+                    // Another instance took the dataset over, or this one
+                    // lost its lease: the change of writer reloads the
+                    // dataset, so this table asks for nothing.
+                    if table.table_writes.writes_ended() {
+                        return;
+                    }
+                    if table.table_writes.is_suspended() {
+                        tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
+                        continue;
+                    }
                 }
                 let Some(native) = catalog
                     .as_any()
