@@ -2399,6 +2399,194 @@ async fn a_replica_refuses_to_commit_as_not_the_publisher() {
     );
 }
 
+/// A writer whose replica tests count statistics collections: one file per
+/// write, and no compaction that would rewrite them.
+async fn listing_statistics_fixture(name: &'static str, ctx: &SessionContext) -> Fixture {
+    Fixture::with_config(
+        name,
+        ctx,
+        VortexConfig {
+            compaction_trigger_files: usize::MAX,
+            compaction_trigger_protected_snapshots: usize::MAX,
+            compaction_trigger_snapshot_age_ms: u64::MAX,
+            ..VortexConfig::default()
+        },
+    )
+    .await
+}
+
+/// How many files' statistics `provider` has collected, from a recorded blob or
+/// a footer, rather than taken from its cache or a previous listing.
+fn statistics_collected(provider: &CayenneTableProvider) -> u64 {
+    let counters = provider.scan_file_statistics_counters();
+    counters.persisted_hits + counters.footer_reads
+}
+
+/// `sql`'s rows on `provider`, as text.
+async fn rows_as_text(
+    ctx: &SessionContext,
+    provider: &CayenneTableProvider,
+    name: &str,
+    sql: &str,
+) -> String {
+    ctx.deregister_table(name).ok();
+    ctx.register_table(name, Arc::new(provider.clone_for_write()))
+        .expect("table registered");
+    let batches = ctx
+        .sql(sql)
+        .await
+        .expect("query planned")
+        .collect()
+        .await
+        .expect("query ran");
+    arrow::util::pretty::pretty_format_batches(&batches)
+        .expect("rows format")
+        .to_string()
+}
+
+/// A replica follows the writer's commits by reloading the table, which
+/// expires its cached listing. The next listing takes the statistics of every
+/// file it already listed from the expired one, so the replica collects only
+/// the files a commit added, however few of the others its statistics cache
+/// still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_following_an_append_collects_only_the_new_files_statistics() {
+    let ctx = SessionContext::new();
+    let fixture = listing_statistics_fixture("replica_listing_append", &ctx).await;
+    let name = fixture.name;
+    for id in 0..4 {
+        insert_batch(
+            &fixture.provider,
+            id_value_batch(schema(), &[id], &[id * 10]),
+        )
+        .await;
+    }
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(0..4)
+    );
+
+    replica.scan_file_statistics.clear();
+    let before = statistics_collected(&replica);
+    insert_batch(&fixture.provider, id_value_batch(schema(), &[4], &[40])).await;
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(0..5),
+        "the replica follows the append"
+    );
+    assert_eq!(
+        statistics_collected(&replica) - before,
+        1,
+        "the replica collects only the appended file's statistics"
+    );
+}
+
+/// A writer's position delete changes the deletion state a replica reloads
+/// when it follows the delete. The statistics the replica holds, in its listing
+/// and its statistics cache, are each file's before deletes, so it collects
+/// none again: it applies the delete to them, they count the live rows, and
+/// what its queries answer from them agrees with the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_following_a_delete_applies_it_to_the_statistics_it_holds() {
+    use datafusion_common::ScalarValue;
+    use datafusion_common::stats::Precision;
+
+    let ctx = SessionContext::new();
+    let fixture = listing_statistics_fixture("replica_listing_delete", &ctx).await;
+    let name = fixture.name;
+    for k in 0..4 {
+        let ids: Vec<i64> = (k * 10..(k + 1) * 10).collect();
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(&fixture.provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(0..40)
+    );
+
+    // The table's smallest and largest rows, each its file's bound.
+    let delete = fixture
+        .provider
+        .delete_from(
+            &ctx.state(),
+            vec![col("id").eq(lit_i64(0)).or(col("id").eq(lit_i64(39)))],
+        )
+        .await
+        .expect("delete plan");
+    collect(delete, ctx.task_ctx())
+        .await
+        .expect("execute the delete");
+
+    let before = statistics_collected(&replica);
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(1..39),
+        "the replica follows the delete"
+    );
+    assert_eq!(
+        statistics_collected(&replica) - before,
+        0,
+        "the replica collects no file's statistics again"
+    );
+    // File `k` holds ids `10 * k ..= 10 * k + 9`; its maximum, a bound the
+    // delete keeps, names it. The delete took one row from file 0 and one
+    // from file 3.
+    let listing = replica
+        .unexpired_snapshot_listing()
+        .expect("the replica's scan stored its listing");
+    let mut counted: Vec<(i64, Precision<usize>)> = listing
+        .files
+        .iter()
+        .map(|file| {
+            let statistics = file.statistics.as_ref().expect("the file has statistics");
+            let Some(ScalarValue::Int64(Some(max))) =
+                statistics.column_statistics[0].max_value.get_value()
+            else {
+                panic!("the file has an id maximum");
+            };
+            (max / 10, statistics.num_rows)
+        })
+        .collect();
+    counted.sort_by_key(|(file, _)| *file);
+    assert_eq!(
+        counted,
+        vec![
+            (0, Precision::Exact(9)),
+            (1, Precision::Exact(10)),
+            (2, Precision::Exact(10)),
+            (3, Precision::Exact(9)),
+        ],
+        "each file's row count is its live rows"
+    );
+    assert_eq!(
+        rows_as_text(
+            &replica_ctx,
+            &replica,
+            name,
+            &format!("SELECT COUNT(*) AS n, MIN(id) AS lo, MAX(id) AS hi, SUM(value) AS total FROM {name}"),
+        )
+        .await,
+        "+----+----+----+-------+\n| n  | lo | hi | total |\n+----+----+----+-------+\n| 38 | 1  | 38 | 7410  |\n+----+----+----+-------+",
+        "the replica's aggregates count the live rows"
+    );
+
+    for sql in [
+        format!("SELECT COUNT(*), MIN(id), MAX(id), SUM(value) FROM {name}"),
+        format!("SELECT id FROM {name} WHERE id <= 1 OR id >= 38 ORDER BY id"),
+        format!("SELECT COUNT(*) FROM (SELECT id FROM {name} LIMIT 38)"),
+    ] {
+        assert_eq!(
+            rows_as_text(&replica_ctx, &replica, name, &sql).await,
+            rows_as_text(&ctx, &fixture.provider, name, &sql).await,
+            "the replica answers {sql} as the writer does"
+        );
+    }
+}
+
 /// `batch` declared again as batch `number` of `slice`, as a stager that
 /// lost track of it, or one that forges a declaration, sends it.
 fn redeclared(bytes: &[u8], slice: &str, number: u64) -> StagedBatch {

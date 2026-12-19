@@ -480,6 +480,9 @@ impl RuntimeBuilder {
                 runtime_params: &spicepod_rt.params,
                 state: spicepod_rt.state.as_ref(),
                 cluster_role: role.cluster_role().as_ref(),
+                scan_cache_budget_bytes: scan_cache_budget_bytes(
+                    crate::resource_monitor::get_total_memory(),
+                ),
             });
         }
         let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
@@ -1128,6 +1131,23 @@ fn install_segment_cache(configured_mb: Option<usize>, cayenne_configured: bool)
     }
 }
 
+/// Bytes the process-wide Cayenne scan caches (predicate positions and per-file
+/// aggregate states) may hold together: 1/40 of `total_memory` (1.2 GiB on a
+/// 48 GiB host), clamped to [192 MiB, 2 GiB]. At the floor the per-file
+/// aggregate cache, which takes a third, still holds 64 MiB; the ceiling is the
+/// segment cache's. Like the segment cache, the budget is counted in
+/// `estimate_cayenne_reservation_bytes`.
+fn scan_cache_budget_bytes(total_memory: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const FLOOR_MIB: u64 = 192;
+    const CEIL_MIB: u64 = 2048;
+    const HOST_FRACTION: u64 = 40;
+
+    (total_memory / HOST_FRACTION / MIB)
+        .clamp(FLOOR_MIB, CEIL_MIB)
+        .saturating_mul(MIB)
+}
+
 fn log_applied_cayenne_param<V: std::fmt::Display>(key: &str, value: Option<V>) {
     if let Some(value) = value {
         tracing::info!("Cayenne runtime tunable applied: runtime.params.{key}={value}");
@@ -1550,6 +1570,9 @@ pub(crate) fn cayenne_write_profile(
 ///   per-acceleration fold, at whatever capacity was installed — so adding a table
 ///   divides that pool rather than reserving another cache. Its presence in this
 ///   estimate is gated on the pod having something to read through it at all.
+/// * The **scan caches** (predicate positions and per-file aggregate states) are
+///   process-wide too, and counted once beside the segment cache at
+///   [`scan_cache_budget_bytes`], under the same gate.
 /// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
 ///   table on the in-memory CDC tier (the small-write profile) populates, so they
 ///   are counted only for those.
@@ -1674,12 +1697,13 @@ fn estimate_cayenne_reservation_bytes(
         total = total.saturating_add(keyset).saturating_add(coalesce);
     }
 
-    // Scan-path cache: one process-wide cache shared by every table, so it is
-    // counted once rather than per acceleration — and only when something exists
-    // to use it, since reserving against the query pool for a cache no table can
-    // read would shrink every other query's budget for nothing. Reading the
-    // installed capacity rather than recomputing the budget also reports zero
-    // when caching is switched off.
+    // Scan-path caches: the segment cache and the scan caches are process-wide,
+    // shared by every table, so they are counted once rather than per
+    // acceleration — and only when something exists to use them, since reserving
+    // against the query pool for a cache no table can read would shrink every
+    // other query's budget for nothing. Reading the segment cache's installed
+    // capacity rather than recomputing its budget also reports zero when it is
+    // switched off.
     //
     // Catalogs count as much as datasets here: a `from: cayenne` catalog builds
     // its tables through `CayenneTableProviderBuilder` and `CayenneContext`, which
@@ -1687,7 +1711,8 @@ fn estimate_cayenne_reservation_bytes(
     // full query pool while the cache filled beside it.
     if has_cayenne_acceleration || reads_from_cayenne_catalog(app) {
         total = total
-            .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0));
+            .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0))
+            .saturating_add(scan_cache_budget_bytes(total_memory));
     }
     total
 }
@@ -2062,17 +2087,31 @@ mod test {
     }
 
     /// Asserts the reservation for `app` is `write_path` plus the process-wide
-    /// segment cache. That cache is installed at most once per process, so the
-    /// estimate, which reads it between the two reads here, matches one of them.
+    /// scan caches and segment cache. The segment cache is installed at most once
+    /// per process, so the estimate, which reads it between the two reads here,
+    /// matches one of them.
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
+        let scan_caches = scan_cache_budget_bytes(crate::resource_monitor::get_total_memory());
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
+        let expected = write_path + scan_caches;
         assert!(
-            estimate == write_path + cache_before || estimate == write_path + cache_after,
-            "expected {write_path} bytes of write-path state plus the segment cache \
-             ({cache_before} or {cache_after} bytes), got {estimate}"
+            estimate == expected + cache_before || estimate == expected + cache_after,
+            "expected {write_path} bytes of write-path state, {scan_caches} of scan caches \
+             and the segment cache ({cache_before} or {cache_after} bytes), got {estimate}"
         );
+    }
+
+    /// Small hosts hold 192 MiB of scan caches, 64 MiB of it per-file aggregate
+    /// states, and large hosts stop at the segment cache's 2 GiB ceiling.
+    #[test]
+    fn scan_cache_budget_is_clamped() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(scan_cache_budget_bytes(2 * GIB), 192 * MIB);
+        assert_eq!(scan_cache_budget_bytes(48 * GIB), 48 * GIB / 40 / MIB * MIB);
+        assert_eq!(scan_cache_budget_bytes(1024 * GIB), 2 * GIB);
     }
 
     /// A catalog-only pod hosts Cayenne tables with no dataset acceleration block,
