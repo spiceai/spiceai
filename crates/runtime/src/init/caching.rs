@@ -20,6 +20,7 @@ use cache::{Caching, QueryResultsCacheProvider, SimpleCache, get_hash_builder, l
 use spicepod::component::caching::{
     CacheConfig, Caching as CachingConfig, HashingAlgorithm, SQLResultsCacheConfig,
 };
+use spicepod::component::runtime::DataRetention;
 
 use crate::{Runtime, datafusion::SPICE_RUNTIME_SCHEMA};
 
@@ -30,8 +31,13 @@ pub(crate) const DEFAULT_CACHED_PLANS_MAX_CAPACITY: u64 = 512;
 pub(crate) const CACHED_PLANS_TTL: Duration = Duration::from_hours(1);
 
 impl Runtime {
+    /// Builds the caches `cache_config` turns on. Under zero retention there is no plans cache: a
+    /// plan holds the literals of the SQL it was planned from, such as an `ai()` prompt.
     #[must_use]
-    pub fn init_caching(cache_config: Option<&CachingConfig>) -> Arc<Caching> {
+    pub fn init_caching(
+        cache_config: Option<&CachingConfig>,
+        data_retention: DataRetention,
+    ) -> Arc<Caching> {
         let Some(cache_config) = cache_config else {
             return Arc::new(Caching::new());
         };
@@ -79,6 +85,7 @@ impl Runtime {
         }
 
         match get_hash_builder(sql_results_config.hashing_algorithm) {
+            Ok(_) if data_retention.is_zero() => {}
             Ok(hash_builder) => {
                 let plans_cache_provider = Arc::new(SimpleCache::new(
                     DEFAULT_CACHED_PLANS_MAX_CAPACITY,
@@ -118,5 +125,26 @@ impl Runtime {
         }
 
         Arc::new(caching)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_retention_builds_no_plans_cache() {
+        let config = CachingConfig::default();
+        assert!(
+            Runtime::init_caching(Some(&config), DataRetention::Standard)
+                .plans
+                .is_some()
+        );
+        assert!(
+            Runtime::init_caching(Some(&config), DataRetention::Zero)
+                .plans
+                .is_none(),
+            "a cached plan keeps the literals of its SQL"
+        );
     }
 }

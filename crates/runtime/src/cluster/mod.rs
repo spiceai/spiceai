@@ -2631,6 +2631,21 @@ impl runtime_secrets::ClusterSecretExpander for ClusterSecretExpanderImpl {
     }
 }
 
+/// Why an executor must not join a scheduler, if it must not: the two must run with the same
+/// retention. A standard executor keeps request content its zero-retention scheduler keeps out.
+/// A zero executor loads the scheduler's components, which were not checked against zero, and
+/// reports zero for a cluster that runs standard.
+fn executor_data_retention_conflict(
+    scheduler: spicepod::component::runtime::DataRetention,
+    executor: spicepod::component::runtime::DataRetention,
+) -> Option<String> {
+    (scheduler != executor).then(|| {
+        format!(
+            "The scheduler runs with runtime.data_retention: {scheduler}, and this executor started with {executor}. Start the executor with a Spicepod that sets runtime.data_retention: {scheduler}."
+        )
+    })
+}
+
 /// - Binds the pre-fetched `App` to the runtime
 /// - Initializes and binds `SchedulerRPCSecretStore`
 /// - Ensures `runtime.task_history` exists when task history is enabled
@@ -2649,6 +2664,14 @@ async fn executor_bind_app(
                 .into(),
         });
     };
+
+    if let Some(message) =
+        executor_data_retention_conflict(app_def.runtime.data_retention, rt.data_retention())
+    {
+        return Err(FailedToStartClusterExecutor {
+            source: message.into(),
+        });
+    }
 
     let grpc_client = ClusterGrpcClientConfig::from_params(&app_def.runtime.params);
     let telemetry = app_def.runtime.telemetry.clone();
@@ -2758,12 +2781,21 @@ async fn replay_ddl_statements(rt: &Runtime, statements: &[String]) -> usize {
                 .map(|e| e.to_string()),
         };
         if let Some(e) = error {
-            tracing::warn!(
-                sql,
-                "Failed to replay DDL statement ({}/{}) — skipping remaining: {e}",
-                i + 1,
-                statements.len()
-            );
+            if rt.data_retention().is_zero() {
+                // The statement and its error can quote request data.
+                tracing::warn!(
+                    "Failed to replay DDL statement ({}/{}), so the remaining statements are skipped. runtime.data_retention is zero, so the statement and its error are not logged.",
+                    i + 1,
+                    statements.len()
+                );
+            } else {
+                tracing::warn!(
+                    sql,
+                    "Failed to replay DDL statement ({}/{}) — skipping remaining: {e}",
+                    i + 1,
+                    statements.len()
+                );
+            }
             return i;
         }
     }
@@ -2871,6 +2903,30 @@ mod eager_merge_tests;
 #[cfg(test)]
 mod tests {
     use super::ClusterTlsConfig;
+
+    #[test]
+    fn an_executor_joins_only_a_scheduler_with_its_retention() {
+        use spicepod::component::runtime::DataRetention::{Standard, Zero};
+        assert_eq!(
+            super::executor_data_retention_conflict(Zero, Standard).as_deref(),
+            Some(
+                "The scheduler runs with runtime.data_retention: zero, and this executor started with standard. Start the executor with a Spicepod that sets runtime.data_retention: zero."
+            )
+        );
+        assert_eq!(super::executor_data_retention_conflict(Zero, Zero), None);
+        assert_eq!(
+            super::executor_data_retention_conflict(Standard, Standard),
+            None
+        );
+        assert_eq!(
+            super::executor_data_retention_conflict(Standard, Zero).as_deref(),
+            Some(
+                "The scheduler runs with runtime.data_retention: standard, and this executor started with zero. Start the executor with a Spicepod that sets runtime.data_retention: standard."
+            ),
+            "the scheduler's components were not checked against zero"
+        );
+    }
+
     use bcder::{Mode, encode::Values, string::BitString};
     use bytes::Bytes;
     use chrono::{Duration, Utc};

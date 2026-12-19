@@ -619,6 +619,7 @@ async fn handle_nsql_query(
     let df = get_current_datafusion(&context);
     let memory_pool = Arc::clone(&df.ctx.runtime_env().memory_pool);
     let headers = HeaderMap::new();
+    let data_retention = rt.data_retention();
 
     // NSQL-scoped cancellation token (child of the request token). Used for
     // both the LLM race and as the per-query cancellation token passed to
@@ -724,7 +725,7 @@ async fn handle_nsql_query(
             Ok(r) => r,
             Err(e) => {
                 record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
-                tracing::error!(target: "runtime::http::v1::nsql", "Error running NQL model: {e}");
+                tracing::error!(target: "runtime::http::v1::nsql", "Error running NQL model: {}", super::loggable_error(data_retention, &e));
                 return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
             }
         };
@@ -796,7 +797,7 @@ async fn handle_nsql_query(
                                         &span,
                                         &format!("Error collecting query results: {e}"),
                                     );
-                                    tracing::error!(target: "runtime::http::v1::nsql", "Error collecting query results: {e}");
+                                    tracing::error!(target: "runtime::http::v1::nsql", "Error collecting query results: {}", super::loggable_error(data_retention, &e));
                                     return (StatusCode::BAD_REQUEST, headers, e.to_string());
                                 }
 
@@ -814,7 +815,7 @@ async fn handle_nsql_query(
 
                         if num_retries >= DEFAULT_NSQL_RETRIES {
                             record_nsql_error(&span, &format!("Error executing query: {e}"));
-                            tracing::error!(target: "runtime::http::v1::nsql", "Error executing query: {e}");
+                            tracing::error!(target: "runtime::http::v1::nsql", "Error executing query: {}", super::loggable_error(data_retention, &e));
                             return (StatusCode::BAD_REQUEST, headers, e.to_string());
                         }
 
@@ -838,7 +839,7 @@ async fn handle_nsql_query(
             }
             Err(e) => {
                 record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
-                tracing::error!(target: "runtime::http::v1::nsql", "Error running NSQL model: {e}");
+                tracing::error!(target: "runtime::http::v1::nsql", "Error running NSQL model: {}", super::loggable_error(data_retention, &e));
                 return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
             }
         }

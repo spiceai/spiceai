@@ -519,7 +519,7 @@ impl RuntimeBuilder {
         let cayenne_reservation_bytes =
             estimate_cayenne_reservation_bytes(self.app.as_ref(), &spicepod_rt.params);
 
-        let caching = Runtime::init_caching(Some(&spicepod_rt.caching));
+        let caching = Runtime::init_caching(Some(&spicepod_rt.caching), spicepod_rt.data_retention);
         // Invalid `warmup` + `cache_key_type: sql` is rejected when the spicepod
         // deserializes (`validate_sql_results_warmup_config`), so `spiced` never
         // reaches build with that combination. Programmatic `AppBuilder::with_sql_cache`
@@ -845,6 +845,7 @@ impl RuntimeBuilder {
                 .params
                 .get(CAYENNE_VNEXT_PARAM)
                 .is_some_and(|value| value == "enabled"),
+            data_retention: spicepod_rt.data_retention,
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {

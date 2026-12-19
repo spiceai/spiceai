@@ -1,0 +1,83 @@
+name: model-router-fallback-unloaded
+duration: 10s
+description: >
+  A fallback route sends each request to its targets in order, and passes over
+  a target that did not load. Here the first target, `local`, never loads: its
+  provider refuses every request with HTTP 500, so the runtime keeps retrying
+  it in the background. The route `chat` must answer from its second target,
+  `hosted`, with and without streaming. A route whose only target did not load
+  answers that all of its models failed. A mock server stands in for both
+  providers, one path each.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-router-fallback-unloaded
+  models:
+    - from: openai:gpt-4o-mini
+      name: local
+      params: { endpoint: '${sources.api.url}/local/v1', openai_api_key: test }
+    - from: openai:gpt-4o-mini
+      name: hosted
+      params: { endpoint: '${sources.api.url}/hosted/v1', openai_api_key: test }
+  workers:
+    - name: chat
+      load_balance:
+        routing:
+          - { from: local, order: 1 }
+          - { from: hosted, order: 2 }
+    - name: only-local
+      load_balance:
+        routing:
+          - { from: local, order: 1 }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"local is down","type":"server_error","param":null,"code":null}}'
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by hosted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  # `local` stays in error, so the runtime never reports ready. `hosted` loads in the background.
+  - start: { ready: false }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+    eventually: 30s
+
+  - source-exec:
+      api:
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      body-contains: 'streamed by hosted'
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "only-local", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      body-contains: "All models in model router 'only-local' failed"

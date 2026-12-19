@@ -190,10 +190,8 @@ impl Chat for RouterModel {
                         )).to_jsonl(),
                     );
                     let Some(model) = self.chat_model(&name).await else {
-                        return Err(OpenAIError::InvalidArgument(format!(
-                            "Model router '{}' expects a model '{name}' to exist, but does not",
-                            self.router_name.clone()
-                        )));
+                        report_unloaded_target(&name);
+                        continue;
                     };
 
                     match model.chat_stream(req.clone()).instrument(span.clone()).await {
@@ -274,10 +272,8 @@ impl Chat for RouterModel {
                         )).to_jsonl(),
                     );
                     let Some(model) = self.chat_model(&name).await else {
-                        return Err(OpenAIError::InvalidArgument(format!(
-                            "Model router '{}' expects a model '{name}' to exist, but does not",
-                            self.router_name.clone()
-                        )));
+                        report_unloaded_target(&name);
+                        continue;
                     };
 
                     match model.chat_request(req.clone()).instrument(span.clone()).await {
@@ -322,6 +318,17 @@ impl Chat for RouterModel {
     fn as_sql(&self) -> Option<&dyn SqlGeneration> {
         None
     }
+}
+
+/// A fallback target that is not loaded is passed over like one that fails: the next target
+/// gets the request.
+fn report_unloaded_target(name: &str) {
+    tracing::error!(
+        target: "task_history",
+        progress = Progress::error()
+            .title(format!("Model '{name}' is not loaded, so the next model gets the request"))
+            .to_jsonl(),
+    );
 }
 
 /// Assumes all elements of `cfg` are [`worker::RouterConfig::Weighted`].
@@ -375,6 +382,128 @@ fn select_from_round_robin(incr: &AtomicUsize, models: &[worker::RouterConfig]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod fallback_unloaded_target {
+        use super::*;
+        use async_openai::types::chat::CreateChatCompletionStreamResponse;
+
+        /// A chat model that answers every request with its own name.
+        struct Answers(&'static str);
+
+        #[async_trait::async_trait]
+        impl Chat for Answers {
+            fn as_sql(&self) -> Option<&dyn SqlGeneration> {
+                None
+            }
+
+            async fn chat_request(
+                &self,
+                _req: CreateChatCompletionRequest,
+            ) -> Result<CreateChatCompletionResponse, OpenAIError> {
+                Ok(serde_json::from_value(serde_json::json!({
+                    "id": "1", "object": "chat.completion", "created": 0, "model": self.0,
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": self.0}}]
+                }))
+                .expect("response"))
+            }
+
+            async fn chat_stream(
+                &self,
+                _req: CreateChatCompletionRequest,
+            ) -> Result<ChatCompletionResponseStream, OpenAIError> {
+                let chunk: CreateChatCompletionStreamResponse =
+                    serde_json::from_value(serde_json::json!({
+                        "id": "1", "object": "chat.completion.chunk", "created": 0, "model": self.0,
+                        "choices": [{"index": 0, "finish_reason": null,
+                            "delta": {"role": "assistant", "content": self.0}}]
+                    }))
+                    .expect("chunk");
+                Ok(Box::pin(futures::stream::iter([Ok(chunk)])))
+            }
+        }
+
+        /// `local` failed to load, so only `hosted` is in the model store.
+        fn router_over_unloaded_first_target() -> RouterModel {
+            let cfg = [
+                worker::RouterConfig::Fallback {
+                    from: "local".to_string(),
+                    order: 1,
+                },
+                worker::RouterConfig::Fallback {
+                    from: "hosted".to_string(),
+                    order: 2,
+                },
+            ];
+            let models: HashMap<String, Arc<dyn Chat>> = HashMap::from([(
+                "hosted".to_string(),
+                Arc::new(Answers("hosted")) as Arc<dyn Chat>,
+            )]);
+            RouterModel::new(
+                "chat".to_string(),
+                &cfg,
+                Arc::new(RwLock::new(models)),
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+        }
+
+        fn request() -> CreateChatCompletionRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "chat",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("request")
+        }
+
+        #[tokio::test]
+        async fn a_target_that_did_not_load_falls_back_to_the_next() {
+            let response = router_over_unloaded_first_target()
+                .chat_request(request())
+                .await
+                .expect("the loaded target must answer");
+            assert_eq!(
+                response.choices[0].message.content.as_deref(),
+                Some("hosted")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stream_falls_back_past_a_target_that_did_not_load() {
+            let mut stream = router_over_unloaded_first_target()
+                .chat_stream(request())
+                .await
+                .expect("the loaded target must stream");
+            let chunk = stream
+                .next()
+                .await
+                .expect("one chunk")
+                .expect("not an error");
+            assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hosted"));
+        }
+
+        #[tokio::test]
+        async fn a_route_with_no_loaded_target_reports_that_all_failed() {
+            let router = RouterModel::new(
+                "chat".to_string(),
+                &[worker::RouterConfig::Fallback {
+                    from: "local".to_string(),
+                    order: 1,
+                }],
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(RwLock::new(HashMap::new())),
+            );
+            let error = router
+                .chat_request(request())
+                .await
+                .expect_err("nothing can answer");
+            assert!(
+                error
+                    .to_string()
+                    .contains("All models in model router 'chat' failed"),
+                "{error}"
+            );
+        }
+    }
 
     mod weighted {
 

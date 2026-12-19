@@ -15,6 +15,60 @@ limitations under the License.
 */
 
 pub mod catalogs;
+
+/// The refusal of a request that sets `store: true` under `runtime.data_retention: zero`.
+pub(crate) const ZERO_RETENTION_STORE_REFUSAL: &str = "The runtime refuses store: true, because runtime.data_retention is zero. Remove store, or set it to false.";
+
+/// Whether a request that sets `store` to `store` is refused under `data_retention`.
+pub(crate) fn refuses_store(
+    data_retention: spicepod::component::runtime::DataRetention,
+    store: Option<bool>,
+) -> bool {
+    data_retention.is_zero() && store == Some(true)
+}
+
+/// An error as the runtime log shows it: `[redacted]` under zero retention, where an error can
+/// quote a prompt, a model answer or generated SQL. The client still gets the whole error.
+pub(crate) fn loggable_error(
+    data_retention: spicepod::component::runtime::DataRetention,
+    error: &impl std::fmt::Display,
+) -> String {
+    if data_retention.is_zero() {
+        "[redacted]".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+/// A model error as the runtime log shows it. Under zero retention the log keeps the kind of
+/// error, and the provider's error type and code, but never a message: a provider can quote the
+/// request in its message. The client still gets the whole error.
+pub(crate) fn loggable_model_error(
+    data_retention: spicepod::component::runtime::DataRetention,
+    error: &async_openai::error::OpenAIError,
+) -> String {
+    use async_openai::error::OpenAIError;
+    if !data_retention.is_zero() {
+        return error.to_string();
+    }
+    match error {
+        OpenAIError::ApiError(api) => format!(
+            "the provider returned an error (type: {}, code: {}); runtime.data_retention is zero, so the message is not logged",
+            api.r#type.as_deref().unwrap_or("none"),
+            api.code.as_deref().unwrap_or("none"),
+        ),
+        OpenAIError::Reqwest(e) => match e.status() {
+            Some(status) => format!("the request to the provider failed with HTTP {status}"),
+            None => "the request to the provider failed".to_string(),
+        },
+        OpenAIError::JSONDeserialize(..) => "the provider response did not parse".to_string(),
+        OpenAIError::StreamError(_) => "the response stream failed".to_string(),
+        _ => {
+            "the model request failed; runtime.data_retention is zero, so the message is not logged"
+                .to_string()
+        }
+    }
+}
 pub mod cdc;
 pub mod chat;
 pub mod datasets;
@@ -1038,6 +1092,49 @@ fn write_vnd_json_tail(
 mod tests {
     use super::*;
     use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+    #[test]
+    fn zero_retention_logs_no_error_text() {
+        use spicepod::component::runtime::DataRetention;
+        let error = "query failed near 'secret-value'";
+        assert_eq!(loggable_error(DataRetention::Zero, &error), "[redacted]");
+        assert_eq!(loggable_error(DataRetention::Standard, &error), error);
+    }
+
+    #[test]
+    fn zero_retention_logs_no_provider_message() {
+        use async_openai::error::{ApiError, OpenAIError, StreamError};
+        use spicepod::component::runtime::DataRetention;
+
+        let refusal = OpenAIError::ApiError(ApiError {
+            message: "Content not allowed: secret-prompt".to_string(),
+            r#type: Some("invalid_request_error".to_string()),
+            param: Some("messages".to_string()),
+            code: Some("content_filter".to_string()),
+        });
+        let zero = loggable_model_error(DataRetention::Zero, &refusal);
+        assert!(!zero.contains("secret-prompt"), "{zero}");
+        assert!(zero.contains("invalid_request_error"), "{zero}");
+        assert!(zero.contains("content_filter"), "{zero}");
+        assert!(
+            loggable_model_error(DataRetention::Standard, &refusal).contains("secret-prompt"),
+            "standard retention logs the whole error"
+        );
+
+        for error in [
+            OpenAIError::InvalidArgument("secret-prompt".to_string()),
+            OpenAIError::StreamError(Box::new(StreamError::EventStream(
+                "secret-prompt".to_string(),
+            ))),
+            OpenAIError::JSONDeserialize(
+                serde_json::from_str::<u8>("x").expect_err("not a number"),
+                "secret-prompt".to_string(),
+            ),
+        ] {
+            let logged = loggable_model_error(DataRetention::Zero, &error);
+            assert!(!logged.contains("secret-prompt"), "{logged}");
+        }
+    }
     use arrow::datatypes::{DataType, Field, Schema};
     use cache::result::CacheStatus;
     use datafusion::scalar::ScalarValue;
