@@ -337,6 +337,17 @@ impl Instance {
             .map(|_| ())
     }
 
+    async fn overwrite(&self, first: i64, last: i64) -> datafusion::error::Result<()> {
+        self.ctx
+            .sql(&format!(
+                "INSERT OVERWRITE {TABLE} SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
+            ))
+            .await?
+            .collect()
+            .await
+            .map(|_| ())
+    }
+
     async fn count_and_sum(&self) -> (i64, i64) {
         let batches = self
             .ctx
@@ -2277,6 +2288,19 @@ fn index_test_builder(instance: &Instance, data_url: &str) -> CayenneTableProvid
 }
 
 async fn create_indexed_writer(a: &Instance) -> Arc<CayenneTableProvider> {
+    create_indexed_writer_with_key(a, false).await
+}
+
+async fn create_indexed_writer_with_key(a: &Instance, keyed: bool) -> Arc<CayenneTableProvider> {
+    use datafusion_table_providers::util::{
+        column_reference::ColumnReference, on_conflict::OnConflict,
+    };
+
+    let key = if keyed {
+        vec!["OrderId".to_string()]
+    } else {
+        Vec::new()
+    };
     let writer = Arc::new(
         index_test_builder(a, &a.data_url)
             .create(CreateTableOptions {
@@ -2285,8 +2309,8 @@ async fn create_indexed_writer(a: &Instance) -> Arc<CayenneTableProvider> {
                     Field::new("OrderId", DataType::Int64, false),
                     Field::new("v", DataType::Int64, false),
                 ])),
-                primary_key: Vec::new(),
-                on_conflict: None,
+                on_conflict: keyed.then(|| OnConflict::Upsert(ColumnReference::new(key.clone()))),
+                primary_key: key,
                 base_path: a.data_url.clone(),
                 partition_column: None,
                 vortex_config: VortexConfig {
@@ -2310,12 +2334,17 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     let compact = matches!(check, ReplicaIndexCheck::Compaction);
     let objects = index_test_store(directory);
     let a = Instance::start(&objects, "a", check.lease()).await;
-    let writer = create_indexed_writer(&a).await;
+    // Only a load into an empty keyed table takes the first-load path.
+    let keyed = matches!(check, ReplicaIndexCheck::FirstLoad);
+    let writer = create_indexed_writer_with_key(&a, keyed).await;
     let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
     assert!(a.writes_dataset());
     assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
     if check.starts_with_saved_run() {
-        let last = if matches!(check, ReplicaIndexCheck::UploadFailure) {
+        let last = if matches!(
+            check,
+            ReplicaIndexCheck::UploadFailure | ReplicaIndexCheck::FullRefresh
+        ) {
             50
         } else {
             100
@@ -2419,6 +2448,8 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     if matches!(
         check,
         ReplicaIndexCheck::Reuse
+            | ReplicaIndexCheck::FirstLoad
+            | ReplicaIndexCheck::FullRefresh
             | ReplicaIndexCheck::LargeAppend
             | ReplicaIndexCheck::UploadFailure
     ) {
@@ -2435,7 +2466,11 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         } else {
             1
         };
-        let result = a.insert(first, last).await;
+        let result = if matches!(check, ReplicaIndexCheck::FullRefresh) {
+            a.overwrite(first, last).await
+        } else {
+            a.insert(first, last).await
+        };
         if matches!(check, ReplicaIndexCheck::UploadFailure) {
             eprintln!("append with a refused lookup-run upload: {result:?}");
             assert!(
@@ -2446,7 +2481,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             );
             assert_replica_rows(&a, 50).await;
         } else {
-            result.expect("commit the append while background sync is held");
+            result.expect("commit the write while background sync is held");
         }
         signal_index_test_step(directory, "runs-registered").await;
         wait_for_index_test_step(directory, "replica-checked").await;
@@ -2591,6 +2626,8 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
 #[derive(Clone, Copy)]
 enum ReplicaIndexCheck {
     Reuse,
+    FirstLoad,
+    FullRefresh,
     LargeAppend,
     UploadFailure,
     NoWrites,
@@ -2622,6 +2659,7 @@ impl ReplicaIndexCheck {
                 | Self::ConcurrentBuild
                 | Self::ScratchRefused
                 | Self::UploadFailure
+                | Self::FullRefresh
         ) || self.fails_fetch()
     }
 
@@ -2699,7 +2737,10 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     assert!(!b.writes_dataset());
     assert_eq!(b.named_writer().as_deref(), Some("a"));
     if check.starts_with_saved_run() {
-        let last = if matches!(check, ReplicaIndexCheck::UploadFailure) {
+        let last = if matches!(
+            check,
+            ReplicaIndexCheck::UploadFailure | ReplicaIndexCheck::FullRefresh
+        ) {
             50
         } else {
             100
@@ -2719,7 +2760,10 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         b.requests
             .gate_polls(move |path| path == &head || is_lookup_run(path));
     } else if (check.starts_with_saved_run()
-        && !matches!(check, ReplicaIndexCheck::UploadFailure))
+        && !matches!(
+            check,
+            ReplicaIndexCheck::UploadFailure | ReplicaIndexCheck::FullRefresh
+        ))
         || matches!(
             check,
             ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
@@ -2739,6 +2783,10 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     }
     match check {
         ReplicaIndexCheck::Reuse => assert_replica_uses_committed_run(&b, &replica, 37).await,
+        ReplicaIndexCheck::FirstLoad | ReplicaIndexCheck::FullRefresh => {
+            assert_replica_uses_committed_run(&b, &replica, 37).await;
+            assert_eq!(b.count_and_sum().await, expected(1..=100));
+        }
         ReplicaIndexCheck::LargeAppend => {
             assert_replica_uses_committed_run(&b, &replica, LARGE_APPEND_ROWS).await;
             assert_eq!(b.count_and_sum().await, expected(1..=LARGE_APPEND_ROWS));
@@ -3757,6 +3805,24 @@ async fn a_replica_loads_the_writers_saved_index_for_a_large_append() {
     check_replica_saved_index(
         "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_for_a_large_append",
         ReplicaIndexCheck::LargeAppend,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_with_the_first_load() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_with_the_first_load",
+        ReplicaIndexCheck::FirstLoad,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_with_a_full_refresh() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_with_a_full_refresh",
+        ReplicaIndexCheck::FullRefresh,
     )
     .await;
 }
