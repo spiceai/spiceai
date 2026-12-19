@@ -1,5 +1,5 @@
 name: adbc-sqlite
-duration: 2s
+duration: 5s
 description: >
   File-backed SQLite through ADBC agrees with sqlite3 for reads, predicates,
   projections and limits, preserves NULL and empty text, discovers populated

@@ -1,5 +1,5 @@
 name: adbc-mysql
-duration: 1s
+duration: 9s
 description: >
   MySQL through its ADBC driver returns the rows of a join whose two output
   columns share a name, also when Spice computes the projection above the
@@ -101,9 +101,14 @@ steps:
     expect: { rows: [["true"]] }
     sent:
       - { place: [], fragment: 'random', sent: false }
-  # A filter that can be repeated is still sent beside a volatile output.
+  # A filter that can be repeated is still sent beside a volatile output. MySQL
+  # merges this derived table into `count(DISTINCT uuid())` and counts one
+  # distinct value, so the oracle reads it unmerged.
   - query: SELECT count(*) AS n, count(DISTINCT r) AS distinct_r FROM (SELECT id, uuid() AS r FROM v WHERE id <= 100) x
     expect: { oracle: src }
+    oracle-sql: >-
+      SELECT /*+ NO_MERGE(x) */ count(*) AS n, count(DISTINCT r) AS distinct_r
+      FROM (SELECT id, uuid() AS r FROM v WHERE id <= 100) x
     sent:
       - { place: [], fragment: '<= 100', sent: true }
       - { place: [], fragment: 'uuid', sent: false }

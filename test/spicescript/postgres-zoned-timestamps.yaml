@@ -1,5 +1,5 @@
 name: postgres-zoned-timestamps
-duration: 1s
+duration: 73s
 description: >
   Rollups by local day and hour in a named time zone, and bounds written with
   an offset, on a timestamptz column of a PostgreSQL database whose sessions
