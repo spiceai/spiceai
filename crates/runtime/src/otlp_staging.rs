@@ -61,12 +61,13 @@ limitations under the License.
 //! so no export is staged a third time.
 //!
 //! The first lane takes whatever is waiting whenever it has room. The others
-//! open with the load: one takes a batch only when what is waiting fills at
-//! least half a batch, or when the oldest export waiting has waited
-//! [`LATE_AFTER_STAGES`] times as long as the dataset's recent batches took
-//! to stage (either way the lanes before it fall behind). A light load is staged by one lane, in batches as large
-//! as it allows; a load the open lanes do not keep up with opens another
-//! before a half-full batch builds, so its exports do not wait behind them.
+//! open with the load: one takes a batch only when at least [`OPEN_ROWS`]
+//! rows (or half a batch's bytes) wait, or when the oldest export waiting has
+//! waited [`LATE_AFTER_STAGES`] times as long as the dataset's recent batches
+//! took to stage (either way the lanes before it fall behind). A light load
+//! is staged by one lane, in batches as large as it allows; a load the open
+//! lanes do not keep up with opens another before that many rows build, so
+//! its exports do not wait behind them.
 //! Across its lanes a dataset keeps at most [`IN_FLIGHT`] batches staging or
 //! sent and not yet answered. Exports that arrive while no lane may take
 //! them wait for a later batch, so under load a batch holds what arrived
@@ -126,15 +127,17 @@ use crate::otlp_datasets::OtlpSignal;
 use crate::staged_ingest::{self, Sent};
 
 /// The most lanes a logs dataset opens. Lanes past the first stage only
-/// batches at least half full, or exports the open lanes left waiting
-/// [`LATE_AFTER_STAGES`] batches' staging time ([`may_take`]), so more lanes
+/// batches of at least [`OPEN_ROWS`] rows (or half a batch's bytes), or
+/// exports the open lanes left waiting [`LATE_AFTER_STAGES`] batches' staging
+/// time ([`may_take`]), so more lanes
 /// stage more rows at once without making batches small. Lanes that each took
 /// whatever was waiting would split a steady load into many small batches,
 /// whose commit rounds at the writer store fewer rows per second.
 const MAX_LANES: usize = 8;
 
 /// How many of the dataset's average batch staging times an export waits
-/// before a lane past the first takes it in a batch less than half full. An
+/// before a lane past the first takes it in a batch of fewer than
+/// [`OPEN_ROWS`] rows. An
 /// export that arrives while the first lane stages waits about one staging
 /// time for that lane; waiting a second means the open lanes are falling
 /// behind.
@@ -174,6 +177,18 @@ const DEPTH: usize = 4;
 /// more. Under load the byte bound ([`FLUSH_BYTES`]) is usually reached first:
 /// a larger batch is fewer files to stage, commit, and compact per row.
 const FLUSH_ROWS: usize = 524_288;
+
+/// The rows waiting at which a lane past the first takes a batch. A count of
+/// its own and not a share of [`FLUSH_ROWS`]: clients that each wait for
+/// their export's answer never have more rows waiting than they send at
+/// once, and the first lane takes them all after each batch it stages, so
+/// none is late either. A threshold that rose with the batch bound would
+/// leave such a load to one lane, staging one batch at a time, once the bound
+/// passed twice what its clients send.
+const OPEN_ROWS: usize = 65_536;
+
+// A batch that stops at the row bound opens a lane past the first.
+const _: () = assert!(2 * OPEN_ROWS <= FLUSH_ROWS);
 
 /// A lane's batch holds at most this many bytes of rows in memory, unless one
 /// export alone has more.
@@ -693,15 +708,14 @@ fn batch_of<'a>(exports: impl Iterator<Item = &'a Export>) -> (usize, usize, usi
 
 /// Whether lane `lane` takes a batch of `rows` rows and `bytes` bytes now:
 /// one with its `own` exports (of a slice given up) always; otherwise the
-/// first lane any, and the others one at least half full, by rows or by
-/// bytes, or one whose oldest export is `overdue`: it has waited
+/// first lane any, and the others one of at least [`OPEN_ROWS`] rows or half
+/// a batch's bytes, or one whose oldest export is `overdue`: it has waited
 /// [`LATE_AFTER_STAGES`] batches' staging time, so the lanes open are not
-/// keeping up and a lane
-/// more opens with the load before a half-full batch builds. While exports
-/// are at most half a batch each, a batch that stops at a bound is more than
-/// half full.
+/// keeping up and a lane more opens with the load before that many rows
+/// build. While exports are at most half a batch each, a batch that stops at
+/// a bound holds more than half of it, so a lane past the first takes it.
 fn may_take(lane: usize, own: bool, overdue: bool, rows: usize, bytes: usize) -> bool {
-    own || lane == 0 || overdue || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
+    own || lane == 0 || overdue || rows >= OPEN_ROWS || 2 * bytes >= FLUSH_BYTES
 }
 
 /// Whether a lane with `unanswered` batches sent and not yet answered starts
@@ -1465,24 +1479,23 @@ mod tests {
         );
     }
 
-    /// A lane past the first takes only a batch at least half full, by rows
-    /// or by bytes, judged by the exports the batch would take, not by all
-    /// that wait: a small export ahead of one too large to join it is left
-    /// to the first lane. Its own exports (of a slice given up) it always
-    /// takes.
+    /// A lane past the first takes only a batch of at least [`OPEN_ROWS`]
+    /// rows or half a batch's bytes, judged by the exports the batch would
+    /// take, not by all that wait: a small export ahead of one too large to
+    /// join it is left to the first lane. Its own exports (of a slice given
+    /// up) it always takes.
     #[test]
-    fn a_lane_past_the_first_takes_only_a_batch_at_least_half_full() {
+    fn a_lane_past_the_first_takes_only_a_batch_large_enough_to_open_it() {
         let stager = empty_stager();
         let mut own = VecDeque::new();
         let take_second = |own: &mut VecDeque<Export>| {
             take(&stager, 1, own).map(|(exports, _turn)| taken(&exports))
         };
-        let half = FLUSH_ROWS / 2;
-        stager.queue(export(&stager, half - 1));
+        stager.queue(export(&stager, OPEN_ROWS - 1));
         assert_eq!(take_second(&mut own), None);
-        assert_eq!(take_first(&stager, &mut own), Some(vec![half - 1]));
-        stager.queue(export(&stager, half));
-        assert_eq!(take_second(&mut own), Some(vec![half]));
+        assert_eq!(take_first(&stager, &mut own), Some(vec![OPEN_ROWS - 1]));
+        stager.queue(export(&stager, OPEN_ROWS));
+        assert_eq!(take_second(&mut own), Some(vec![OPEN_ROWS]));
 
         // More than a batch waits, but the batch would hold one row.
         stager.queue(export(&stager, 1));
@@ -1491,7 +1504,7 @@ mod tests {
         assert_eq!(take_first(&stager, &mut own), Some(vec![1]));
         assert_eq!(take_second(&mut own), Some(vec![FLUSH_ROWS]));
 
-        // Half full by bytes, short of the rows; and the byte analogue of a
+        // Half a batch's bytes, short of the rows; and the byte analogue of a
         // small export ahead of one too large to join it.
         let sized = |rows, bytes| Export {
             bytes,
@@ -1510,9 +1523,30 @@ mod tests {
         assert!(own.is_empty());
     }
 
-    /// A lane past the first also takes a batch less than half full once its
-    /// oldest export has waited [`LATE_AFTER_STAGES`] average staging times,
-    /// and never before a batch has staged (no average yet).
+    /// Clients that each wait for their export's answer never have more rows
+    /// waiting than they send at once: 32 of them with 5,000-row exports send
+    /// under a third of a batch, and the first lane leaves none of it waiting
+    /// long enough to be late. A lane past the first takes it all the same, so
+    /// it is staged beside the batch the first lane is staging.
+    #[test]
+    fn a_lane_past_the_first_opens_for_a_load_far_short_of_a_batch() {
+        const CLIENTS: usize = 32;
+        const ROWS: usize = 5_000;
+        const _: () = assert!(2 * CLIENTS * ROWS < FLUSH_ROWS);
+        let stager = empty_stager();
+        let mut own = VecDeque::new();
+        for _ in 0..CLIENTS {
+            stager.queue(export(&stager, ROWS));
+        }
+        assert_eq!(
+            take(&stager, 1, &mut own).map(|(exports, _turn)| taken(&exports)),
+            Some(vec![ROWS; CLIENTS])
+        );
+    }
+
+    /// A lane past the first also takes a batch of fewer than [`OPEN_ROWS`]
+    /// rows once its oldest export has waited [`LATE_AFTER_STAGES`] average
+    /// staging times, and never before a batch has staged (no average yet).
     #[tokio::test(start_paused = true)]
     async fn a_lane_past_the_first_takes_a_small_batch_once_its_oldest_export_is_late() {
         let stager = empty_stager();
