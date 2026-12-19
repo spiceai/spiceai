@@ -835,7 +835,6 @@ impl RuntimeBuilder {
             view_loads: Arc::default(),
             telemetry_config: self.telemetry_config,
             http_api: self.http_api,
-            http_runtime: Arc::new(std::sync::OnceLock::new()),
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
             cayenne_vnext: spicepod_rt

@@ -72,7 +72,7 @@ use datasets_health_monitor::DatasetsHealthMonitor;
 use extension::ExtensionFactory;
 use flight::RateLimits;
 use futures::{
-    Stream,
+    Stream, TryFutureExt,
     future::{join_all, try_join_all},
 };
 use llms::rerank::RerankerModelStore;
@@ -93,7 +93,7 @@ use crate::cluster::{
 };
 use crate::extension::Extension;
 use crate::udtfs::ListUDFTableFunc;
-use runtime_async::cancellable_task::{CancellableTaskHandle, spawn_cancellable_task_on};
+use runtime_async::cancellable_task::{CancellableTaskHandle, spawn_cancellable_task};
 pub use runtime_table::accelerated;
 pub mod auth;
 pub mod builder;
@@ -862,15 +862,6 @@ pub struct Runtime {
     /// The HTTP API [`Runtime::start_servers`] serves. See [`http_server::HttpApi`].
     http_api: Option<Arc<dyn http_server::HttpApi>>,
 
-    /// Dedicated `Tokio` runtime handle for the HTTP server so `/health`, `/v1/ready`,
-    /// and HTTP endpoints remain responsive even if startup component loading or
-    /// background work saturates the primary runtime.
-    ///
-    /// Stored as a [`Handle`] rather than owning the [`runtime_async::ManagedTokioRuntime`]
-    /// so dropping the last `Arc<Runtime>` from an HTTP worker thread during shutdown
-    /// cannot deadlock on joining the runtime's management thread.
-    http_runtime: Arc<std::sync::OnceLock<Handle>>,
-
     /// The engines found to have created the snapshots of datasets that read snapshots
     /// (`file_format: snapshot`), which building those datasets needs.
     snapshot_sources: Arc<component::dataset::snapshot_source::SnapshotSourceRegistry>,
@@ -901,22 +892,6 @@ impl Runtime {
     #[must_use]
     pub fn tokio_io_runtime(&self) -> Handle {
         self.io_runtime.clone()
-    }
-
-    /// Sets the dedicated `Tokio` runtime handle that serves the HTTP listener (`/health`,
-    /// `/v1/ready`, and HTTP API endpoints).
-    pub fn set_http_runtime(&self, handle: Handle) {
-        if self.http_runtime.set(handle).is_err() {
-            tracing::error!(
-                "Failed to set HTTP Tokio runtime on Runtime; it was already initialized"
-            );
-        }
-    }
-
-    /// Returns a handle to the dedicated HTTP `Tokio` runtime, when configured.
-    #[must_use]
-    pub fn http_runtime(&self) -> Option<&Handle> {
-        self.http_runtime.get()
     }
 
     #[must_use]
@@ -2069,17 +2044,12 @@ impl Runtime {
 
             // Start health-only HTTP server for executor
             let http_shutdown = CancellationToken::new();
-            let bind_address = config.http_bind_address;
             let health_http_future = self
-                .start_runtime_task_on(
+                .start_runtime_task(
                     HTTP_SERVER,
-                    self.http_runtime(),
                     Some(http_shutdown.clone()),
-                    async move {
-                        http_server::start_health_only(bind_address, Some(http_shutdown))
-                            .await
-                            .map_err(Error::from)
-                    },
+                    http_server::start_health_only(config.http_bind_address, Some(http_shutdown))
+                        .map_err(Error::from),
                 )
                 .await;
 
@@ -2129,17 +2099,12 @@ impl Runtime {
         let self_ref = Arc::clone(&self);
 
         let http_future = self
-            .start_runtime_task_on(
-                HTTP_SERVER,
-                self.http_runtime(),
-                Some(http_shutdown),
-                async move {
-                    http_api
-                        .serve(self_ref, http_options)
-                        .await
-                        .map_err(Error::from)
-                },
-            )
+            .start_runtime_task(HTTP_SERVER, Some(http_shutdown), async move {
+                http_api
+                    .serve(self_ref, http_options)
+                    .await
+                    .map_err(Error::from)
+            })
             .await;
 
         // Start Metrics server
@@ -2741,8 +2706,7 @@ impl Runtime {
         tracing::debug!("Shutdown completed");
     }
 
-    /// Spawns and registers a runtime task on the current `Tokio` runtime with optional
-    /// cancellation support.
+    /// Spawns and registers a runtime task with optional cancellation support.
     pub(crate) async fn start_runtime_task<F>(
         self: &Arc<Self>,
         component_name: &str,
@@ -2752,33 +2716,9 @@ impl Runtime {
     where
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
-        self.start_runtime_task_on(component_name, None, cancellation_token, task_fn)
-            .await
-    }
-
-    /// Spawns and registers a runtime task on `runtime` (or the current `Tokio` runtime
-    /// when `None`) with optional cancellation support.
-    pub(crate) async fn start_runtime_task_on<F>(
-        self: &Arc<Self>,
-        component_name: &str,
-        runtime: Option<&Handle>,
-        cancellation_token: Option<CancellationToken>,
-        task_fn: F,
-    ) -> impl Future<Output = Result<(), Error>> + use<F>
-    where
-        F: Future<Output = Result<(), Error>> + Send + 'static,
-    {
-        let current;
-        let target = if let Some(handle) = runtime {
-            handle
-        } else {
-            current = Handle::current();
-            &current
-        };
-        let (future, handle) =
-            spawn_cancellable_task_on(target, cancellation_token, task_fn, |err| {
-                Error::FailedToExecuteTask { source: err }
-            });
+        let (future, handle) = spawn_cancellable_task(cancellation_token, task_fn, |err| {
+            Error::FailedToExecuteTask { source: err }
+        });
 
         self.tasks
             .write()
@@ -2942,278 +2882,5 @@ mod shutdown_budget_tests {
         tokio::time::sleep(TIMEOUT).await;
         let allowed = hand_over_within(start, TIMEOUT, async {}).await;
         assert_eq!(allowed, None);
-    }
-}
-
-#[cfg(test)]
-mod http_runtime_tests {
-    use super::*;
-    use async_trait::async_trait;
-    use axum::{Router, routing::get};
-    use std::sync::{Condvar, Mutex as StdMutex};
-    use tokio::sync::oneshot;
-
-    struct HealthTestHttpApi {
-        bound_tx: StdMutex<Option<oneshot::Sender<(SocketAddr, tokio::runtime::Id)>>>,
-    }
-
-    #[async_trait]
-    impl http_server::HttpApi for HealthTestHttpApi {
-        async fn serve(
-            &self,
-            _rt: Arc<Runtime>,
-            options: http_server::HttpServeOptions,
-        ) -> http_server::Result<()> {
-            let listener = tokio::net::TcpListener::bind(options.bind_address)
-                .await
-                .map_err(|source| http_server::Error::UnableToBindServerToPort { source })?;
-            let addr = listener
-                .local_addr()
-                .map_err(|source| http_server::Error::UnableToStartHttpServer { source })?;
-            if let Some(tx) = self.bound_tx.lock().expect("lock bound_tx").take() {
-                let _ = tx.send((addr, Handle::current().id()));
-            }
-            let shutdown = options.shutdown_signal.unwrap_or_default();
-            let app = Router::new().route("/health", get(|| async { "ok\n" }));
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { shutdown.cancelled().await })
-                .await
-                .map_err(|source| http_server::Error::UnableToStartHttpServer { source })
-        }
-    }
-
-    struct StuckTestHttpApi {
-        started_tx: StdMutex<Option<oneshot::Sender<tokio::runtime::Id>>>,
-        dropped_tx: StdMutex<Option<oneshot::Sender<()>>>,
-    }
-
-    #[async_trait]
-    impl http_server::HttpApi for StuckTestHttpApi {
-        async fn serve(
-            &self,
-            _rt: Arc<Runtime>,
-            _options: http_server::HttpServeOptions,
-        ) -> http_server::Result<()> {
-            struct DropSignal(Option<oneshot::Sender<()>>);
-            impl Drop for DropSignal {
-                fn drop(&mut self) {
-                    if let Some(tx) = self.0.take() {
-                        let _ = tx.send(());
-                    }
-                }
-            }
-
-            let dropped = self.dropped_tx.lock().expect("lock dropped_tx").take();
-            let _guard = DropSignal(dropped);
-            if let Some(tx) = self.started_tx.lock().expect("lock started_tx").take() {
-                let _ = tx.send(Handle::current().id());
-            }
-            // Ignore graceful cancellation so forced shutdown must abort this task.
-            std::future::pending::<()>().await;
-            Ok(())
-        }
-    }
-
-    /// Regression test exercising `Runtime::set_http_runtime` and `Runtime::start_servers`:
-    /// `/health` must answer promptly even while every worker thread of the primary `Tokio`
-    /// runtime is synchronously pinned until the probe completes.
-    #[test]
-    fn start_servers_keeps_health_responsive_when_primary_runtime_is_blocked() {
-        let primary_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("build primary runtime");
-        let http_rt = runtime_async::ManagedTokioRuntime::builder()
-            .with_thread_name("test-http-worker")
-            .with_worker_threads(2)
-            .build()
-            .expect("build dedicated http runtime");
-        let expected_http_rt_id = http_rt.handle().id();
-
-        let (bound_tx, bound_rx) = oneshot::channel();
-        let http_api = Arc::new(HealthTestHttpApi {
-            bound_tx: StdMutex::new(Some(bound_tx)),
-        });
-
-        let rt = primary_rt.block_on(async {
-            let rt = Arc::new(Runtime::builder().with_http_api(http_api).build().await);
-            rt.set_http_runtime(http_rt.handle().clone());
-            rt
-        });
-
-        let config = Config::new()
-            .with_http_bind_address("127.0.0.1:0".parse().expect("valid addr"))
-            .with_flight_bind_address("127.0.0.1:0".parse().expect("valid addr"));
-        let servers_rt = Arc::clone(&rt);
-        let servers_task = primary_rt.spawn(async move {
-            let _ = servers_rt
-                .start_servers(config, None, auth::EndpointAuth::no_auth())
-                .await;
-        });
-
-        let (addr, observed_rt_id) = primary_rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), bound_rx).await })
-            .expect("HTTP server bound in time")
-            .expect("HTTP server sent bound address");
-        assert_eq!(
-            observed_rt_id, expected_http_rt_id,
-            "HTTP server must run on the dedicated http_runtime"
-        );
-
-        // Pin every worker thread of `primary_rt` until `release` is set (bounded by a
-        // safety timeout so a regression never hangs the test runner).
-        let entered = Arc::new((StdMutex::new(0usize), Condvar::new()));
-        let release = Arc::new((StdMutex::new(false), Condvar::new()));
-        let mut blockers = Vec::new();
-        for _ in 0..2 {
-            let entered_c = Arc::clone(&entered);
-            let release_c = Arc::clone(&release);
-            blockers.push(primary_rt.spawn(async move {
-                {
-                    let (lock, cvar) = &*entered_c;
-                    let mut count = lock.lock().expect("lock entered");
-                    *count += 1;
-                    cvar.notify_all();
-                }
-                let (lock, cvar) = &*release_c;
-                let guard = lock.lock().expect("lock release");
-                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
-            }));
-        }
-
-        {
-            let (lock, cvar) = &*entered;
-            let guard = lock.lock().expect("lock entered wait");
-            let (guard, timeout_res) = cvar
-                .wait_timeout_while(guard, Duration::from_secs(5), |count| *count < 2)
-                .expect("wait for primary workers to pin");
-            assert!(
-                !timeout_res.timed_out() && *guard == 2,
-                "both primary workers must be pinned before probing"
-            );
-        }
-
-        // Probe `/health` while every worker of `primary_rt` is synchronously pinned.
-        let probe_start = std::time::Instant::now();
-        let probe_result = (|| -> std::io::Result<String> {
-            let mut stream =
-                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-            stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-            std::io::Write::write_all(
-                &mut stream,
-                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-            )?;
-            let mut resp = String::new();
-            std::io::Read::read_to_string(&mut stream, &mut resp)?;
-            Ok(resp)
-        })();
-        let elapsed = probe_start.elapsed();
-
-        // Always release the pinned primary workers before asserting.
-        {
-            let (lock, cvar) = &*release;
-            let mut done = lock.lock().expect("lock release");
-            *done = true;
-            cvar.notify_all();
-        }
-        for blocker in blockers {
-            primary_rt
-                .block_on(async { tokio::time::timeout(Duration::from_secs(5), blocker).await })
-                .expect("blocker joined in time")
-                .expect("blocker did not panic");
-        }
-
-        let resp = probe_result.expect("/health must answer while primary runtime is pinned");
-        assert!(
-            resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("ok\n"),
-            "unexpected /health response: {resp:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "/health stalled for {elapsed:?} while primary runtime was blocked"
-        );
-
-        primary_rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), rt.shutdown())
-                .await
-                .expect("runtime shut down in time");
-        });
-        servers_task.abort();
-    }
-
-    /// Regression test: forced shutdown after timeout must abort a stuck HTTP server task
-    /// running on the dedicated `http_runtime` rather than detaching it.
-    #[test]
-    fn start_servers_forced_shutdown_aborts_stuck_http_task_on_dedicated_runtime() {
-        let primary_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("build primary runtime");
-        let http_rt = runtime_async::ManagedTokioRuntime::builder()
-            .with_thread_name("test-http-worker-abort")
-            .with_worker_threads(1)
-            .build()
-            .expect("build dedicated http runtime");
-        let expected_http_rt_id = http_rt.handle().id();
-
-        let (started_tx, started_rx) = oneshot::channel();
-        let (dropped_tx, dropped_rx) = oneshot::channel();
-        let http_api = Arc::new(StuckTestHttpApi {
-            started_tx: StdMutex::new(Some(started_tx)),
-            dropped_tx: StdMutex::new(Some(dropped_tx)),
-        });
-
-        let rt = primary_rt.block_on(async {
-            let rt = Arc::new(Runtime::builder().with_http_api(http_api).build().await);
-            rt.set_http_runtime(http_rt.handle().clone());
-            rt
-        });
-
-        let config = Config::new()
-            .with_http_bind_address("127.0.0.1:0".parse().expect("valid addr"))
-            .with_flight_bind_address("127.0.0.1:0".parse().expect("valid addr"));
-        let servers_rt = Arc::clone(&rt);
-        let servers_task = primary_rt.spawn(async move {
-            let _ = servers_rt
-                .start_servers(config, None, auth::EndpointAuth::no_auth())
-                .await;
-        });
-
-        let observed_rt_id = primary_rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), started_rx).await })
-            .expect("stuck HTTP server started in time")
-            .expect("started signal received");
-        assert_eq!(observed_rt_id, expected_http_rt_id);
-
-        // Cancel the registered HTTP_SERVER task with a short grace timeout and verify
-        // the server future on `http_rt` is actually dropped rather than detached.
-        // Wait for `start_runtime_task_on` to insert the handle into `rt.tasks`, because
-        // `StuckTestHttpApi::serve` can run on `http_rt` before the primary runtime finishes
-        // recording the handle.
-        primary_rt.block_on(async {
-            let http_task = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Some(task) = rt.tasks.write().await.remove(HTTP_SERVER) {
-                        return task;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("HTTP_SERVER task registered in time");
-            http_task.cancel(Duration::from_millis(50)).await;
-
-            tokio::time::timeout(Duration::from_secs(2), dropped_rx)
-                .await
-                .expect("forced shutdown aborted stuck HTTP task on dedicated runtime")
-                .expect("drop signal received");
-
-            tokio::time::timeout(Duration::from_secs(5), rt.shutdown())
-                .await
-                .expect("runtime shut down in time");
-        });
-        servers_task.abort();
     }
 }

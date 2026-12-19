@@ -5145,7 +5145,9 @@ mod tests {
 
         // Verify the first walk still owns the semaphore permit before launching the second.
         assert_eq!(semaphore.available_permits(), 0);
-        assert!(semaphore.try_acquire().is_err());
+        semaphore
+            .try_acquire()
+            .expect_err("first walk must hold the semaphore permit");
 
         // Start a second measurement concurrently and verify it waits on the semaphore
         // instead of overlapping with the first.
@@ -5173,10 +5175,9 @@ mod tests {
             .expect("queued signal received");
         tokio::task::yield_now().await;
         assert_eq!(semaphore.available_permits(), 0);
-        assert!(
-            second_entered_rx.try_recv().is_err(),
-            "second walk must not enter while first walk holds the permit"
-        );
+        second_entered_rx
+            .try_recv()
+            .expect_err("second walk must not enter while first walk holds the permit");
         assert_eq!(in_flight.load(Ordering::SeqCst), 1);
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
 
