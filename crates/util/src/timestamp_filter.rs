@@ -671,18 +671,23 @@ fn iso8601_extended_spelling_str(s: &str) -> String {
     };
     out.push('T');
     out.push_str(&clock);
-    // A basic offset `+HHMM` gains its colon.
+    // A basic offset `+HHMM`/`-HHMM` at the end gains its colon, also after a
+    // fractional second (`01:00:00.5-0500`).
     let tail_bytes = tail.as_bytes();
-    if tail_bytes.len() == 5
-        && matches!(tail_bytes[0], b'+' | b'-')
-        && tail_bytes[1..].iter().all(u8::is_ascii_digit)
-    {
-        out.push_str(&tail[..3]);
-        out.push(':');
-        out.push_str(&tail[3..]);
-    } else {
-        out.push_str(tail);
+    if tail_bytes.len() >= 5 {
+        let (prefix, offset) = tail.split_at(tail_bytes.len() - 5);
+        let offset_bytes = offset.as_bytes();
+        if matches!(offset_bytes[0], b'+' | b'-')
+            && offset_bytes[1..].iter().all(u8::is_ascii_digit)
+        {
+            out.push_str(prefix);
+            out.push_str(&offset[..3]);
+            out.push(':');
+            out.push_str(&offset[3..]);
+            return out;
+        }
     }
+    out.push_str(tail);
     out
 }
 
@@ -1396,6 +1401,8 @@ mod tests {
             ("20210503T06", "2021-05-03T06:00:00"),
             ("20210503T060000.5", "2021-05-03T06:00:00.5"),
             ("20210503T010000-0500", "2021-05-03T01:00:00-05:00"),
+            ("20210503T010000.5-0500", "2021-05-03T01:00:00.5-05:00"),
+            ("20210503T010000.125+0530", "2021-05-03T01:00:00.125+05:30"),
             ("20210503T060000Z", "2021-05-03T06:00:00Z"),
             ("2021-05-03", "2021-05-03"),
             ("2021-05-03T06:00:00+00:00", "2021-05-03T06:00:00+00:00"),

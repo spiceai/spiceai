@@ -42,7 +42,14 @@ fn day(days_ago: i64) -> chrono::NaiveDate {
 fn write_source(path: &std::path::Path, column: &str, fmt: &str) -> Result<(), anyhow::Error> {
     let mut csv = format!("id,{column}\n");
     for (id, days_ago) in STALE_DAYS.iter().chain(FRESH_DAYS.iter()).enumerate() {
-        writeln!(csv, "{id},{}", day(*days_ago).format(fmt))?;
+        writeln!(
+            csv,
+            "{id},{}",
+            day(*days_ago)
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .format(fmt)
+        )?;
     }
     std::fs::write(path, csv)?;
     Ok(())
