@@ -388,7 +388,7 @@ mod tests {
         DataConnectorError::UnableToConnectInternal {
             dataconnector: "s3".to_string(),
             connector_component: ConnectorComponent::from(&DatasetSpec::new(
-                "s3://spiceai-demo-datasets/tpch/nation/",
+                "s3://spice-datasets-gjezag77s0hu/tpch/nation/",
                 TableReference::bare("nation"),
             )),
             source: body.into(),

@@ -3,7 +3,7 @@ additionalLabels: {}
 
 image:
   repository: spiceai/spiceai
-  tag: 2.4.5
+  tag: 2.4.6-unstable
 replicaCount: 1
 
 # The role spiced runs as (`spiced --role`):
@@ -161,7 +161,7 @@ spicepod:
 
   datasets: []
   # Example:
-  # - from: s3://spiceai-demo-datasets/taxi_trips/2024/
+  # - from: s3://spice-datasets-gjezag77s0hu/taxi_trips/
   #   name: taxi_trips
   #   description: Demo taxi trips in s3
   #   params:

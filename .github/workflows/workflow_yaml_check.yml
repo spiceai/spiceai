@@ -23,6 +23,8 @@ on:
       - '.github/scripts/test_setup_spiced.py'
       - '.github/scripts/test_testoperator_dispatch.py'
       - '.github/scripts/test_ci_store_prefix.py'
+      - '.github/scripts/extract_snapshot_archives.py'
+      - '.github/scripts/test_extract_snapshot_archives.py'
   push:
     branches:
       - trunk
@@ -38,6 +40,8 @@ on:
       - '.github/scripts/test_setup_spiced.py'
       - '.github/scripts/test_testoperator_dispatch.py'
       - '.github/scripts/test_ci_store_prefix.py'
+      - '.github/scripts/extract_snapshot_archives.py'
+      - '.github/scripts/test_extract_snapshot_archives.py'
   workflow_dispatch:
 
 concurrency:
@@ -80,6 +84,7 @@ jobs:
           python .github/scripts/test_setup_spiced.py -v
           python .github/scripts/test_testoperator_dispatch.py -v
           python .github/scripts/test_ci_store_prefix.py -v
+          python .github/scripts/test_extract_snapshot_archives.py -v
 
       - name: Validate GitHub Actions definitions
         run: python .github/scripts/check_workflow_yaml.py
