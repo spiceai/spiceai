@@ -24,7 +24,7 @@ limitations under the License.
 //! an O(1) `Arc` swap and reads union the tier under the listing fence with
 //! zero copy.
 //!
-//! The tombstone maps are structurally-shared persistent maps ([`im::HashMap`],
+//! The tombstone maps are structurally-shared persistent maps ([`imbl::HashMap`],
 //! HAMT) so an append shares structure with the prior tier instead of deep-copying
 //! the accumulated corpus — the per-append cost is O(incoming · log tier), not
 //! O(tier). Combined with the bounded fence section in `append_to_mem_tier`, the
@@ -48,7 +48,11 @@ use arrow_schema::Schema;
 use async_trait::async_trait;
 use datafusion_common::Statistics;
 use hash_index::XxHash3BuildHasher;
-use im::HashMap as PersistentHashMap;
+use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+
+/// `imbl::HashMap` fixes the hasher to `RandomState`. This alias keeps the
+/// custom hasher and the default (thread-safe) shared pointer.
+type PersistentHashMap<K, V, S> = GenericHashMap<K, V, S, DefaultSharedPtr>;
 
 /// In-RAM tombstones for one mem tier, mirroring the strategy split that
 /// `load_inlined_deletion_maps` produces for the durable inline path. Each map
@@ -56,14 +60,14 @@ use im::HashMap as PersistentHashMap;
 /// semantics: a scanned data row at `data_sequence` is hidden iff some tombstone
 /// for its key has `delete_sequence >= data_sequence`).
 ///
-/// The maps are persistent ([`im::HashMap`], a HAMT) keyed with
+/// The maps are persistent ([`imbl::HashMap`], a HAMT) keyed with
 /// [`XxHash3BuildHasher`] — the same structure and hasher
 /// `provider::deletion_index` uses for its durable delta. The HAMT gives an
 /// O(1) structural clone (an `Arc` bump of the root) so [`MemTier::append_segment`]
 /// no longer deep-copies the accumulated corpus on every CDC append; `insert`
 /// touches only the small incoming set against a structurally-shared base. The
-/// XXH3 hasher (not the `im` default `SipHash`) keeps per-key hashing off the
-/// `im::nodes::hamt::hash_key` hot path that profiles flagged for the deletion
+/// XXH3 hasher (not the `imbl` default `SipHash`) keeps per-key hashing off the
+/// `imbl::nodes::hamt::hash_key` hot path that profiles flagged for the deletion
 /// index.
 ///
 /// The authoritative `superseded` row-delta count is carried separately on the
@@ -81,7 +85,7 @@ pub(crate) struct InMemTombstones {
 
 impl Default for InMemTombstones {
     fn default() -> Self {
-        // `im::HashMap` needs an explicit hasher (it cannot derive `Default` with a
+        // `imbl::HashMap` needs an explicit hasher (it cannot derive `Default` with a
         // non-`Default`-constructed `RandomState`); build both maps with the XXH3
         // hasher so they share the deletion-index's hashing characteristics.
         Self {
@@ -320,7 +324,7 @@ pub(crate) struct MemSegment {
     /// reserved `delete_sequence`) rather than a per-key map: a segment is one
     /// CDC apply whose keys all share one delete sequence, and keeping the key
     /// set separate from the scalar lets the key SET be built off the publish
-    /// lock. Cheap to carry: the sets are `im::HashMap` (O(1) structural clone).
+    /// lock. Cheap to carry: the sets are `imbl::HashMap` (O(1) structural clone).
     pub(crate) tombstones: SegmentTombstones,
     /// This segment's resident byte cost ([`RetainedBytes`]), for budget release
     /// accounting on a partial clear.
@@ -410,7 +414,7 @@ pub(crate) struct MemTier {
     pub(crate) segments: Arc<Vec<MemSegment>>,
     /// In-RAM tombstones accumulated across this tier's segments. Held as
     /// structurally-shared persistent maps ([`InMemTombstones`] over
-    /// [`im::HashMap`]), so [`MemTier::append_segment`]'s clone of this field is
+    /// [`imbl::HashMap`]), so [`MemTier::append_segment`]'s clone of this field is
     /// an O(1) `Arc` bump of the HAMT root — the accumulated corpus is never
     /// deep-copied per append (the prior O(tier) write tax).
     pub(crate) tombstones: InMemTombstones,
@@ -891,7 +895,7 @@ impl MemTier {
     /// aggregate tombstone map is exactly the delta's — NOT the whole tier's (whose
     /// sealed prefix was already persisted by earlier seals; re-persisting it would
     /// be redundant, though idempotent). `sealed_segments` is 0 (the view is all
-    /// active). Cheap: clones only `Arc`/`im::HashMap` roots, never batch payload.
+    /// active). Cheap: clones only `Arc`/`imbl::HashMap` roots, never batch payload.
     ///
     /// Correctness of applying only the delta's tombstones to the delta's rows: a
     /// tombstone hides only rows at a `data_sequence <= delete_sequence`, and the
