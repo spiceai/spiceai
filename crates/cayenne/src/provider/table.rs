@@ -49373,7 +49373,15 @@ impl CayenneTableProvider {
             }
         }
         Ok(DecodedInlinedEntry {
-            json_keys: filtered_batches.iter().map(|_| Arc::default()).collect(),
+            // Counted with the table's inline rows, in the pool that counts them.
+            json_keys: filtered_batches
+                .iter()
+                .map(|_| {
+                    Arc::new(crate::json_shred::KeptJsonKeys::counted_in(
+                        &self.inline_cache_memory,
+                    ))
+                })
+                .collect(),
             batches: filtered_batches,
             envelope: Arc::new(entry),
             statistics,
