@@ -2666,6 +2666,20 @@ fn release_completed_scan_view(view: Arc<CompletedScanView>) {
     }
 }
 
+/// Keep the old capture's files through planning so the view's background
+/// cleanup does not contend with the new listing for the allocator.
+struct PreviousListingSource(Option<Arc<Vec<PartitionedFile>>>);
+
+impl Drop for PreviousListingSource {
+    fn drop(&mut self) {
+        if let Some(files) = self.0.take()
+            && Arc::strong_count(&files) == 1
+        {
+            release_off_async_worker(files);
+        }
+    }
+}
+
 /// Process-local origin for [`CompletedScanView::last_access_ns`]. `Instant`
 /// is not itself atomic; encoding as ns-since-epoch lets a hit refresh
 /// last-access with a single store.
@@ -62228,6 +62242,17 @@ impl CayenneTableProvider {
             self.last_query_ns
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
+        // Publishing a new view can release the previous one before we plan.
+        // Only the query holds this reference. The idle listing stays weak.
+        let _previous_source = PreviousListingSource(
+            self.cached_snapshot_listing
+                .load()
+                .as_ref()
+                .filter(|listing| {
+                    listing.dir_generation != self.current_dir_generation.load(Ordering::Acquire)
+                })
+                .and_then(|listing| listing.source_files.as_ref()?.upgrade()),
+        );
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view

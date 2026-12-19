@@ -234,6 +234,39 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
     );
 }
 
+#[tokio::test]
+async fn an_append_keeps_the_old_file_list_alive_only_through_replacement_planning() {
+    let provider = placed("listing_source_lifetime").await;
+    append(&provider, 0).await;
+    assert_eq!(scan_sorted_ids(&provider).await, ids(1));
+    let old = latest_scan_view(&provider);
+    let source = Arc::downgrade(&old.raw.warm_files.files);
+    let during_build = source.clone();
+
+    append(&provider, 1).await;
+    // Release the replaced view deterministically while its successor is being built.
+    *provider.test_post_snapshot_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let view = Arc::downgrade(&old);
+            drop(old);
+            assert!(view.upgrade().is_none(), "the old view was released");
+            assert!(
+                during_build.upgrade().is_some(),
+                "the planner still holds the old file list"
+            );
+        })
+    }));
+    assert_eq!(scan_sorted_ids(&provider).await, ids(2));
+    assert!(provider.test_post_snapshot_list_hook.lock().is_none());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while source.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the old file list is released after planning");
+}
+
 /// A listing refresh (maintenance, a primary-key inline flush, a replica's
 /// reload) expires the cached listing. The rebuild after it still takes the
 /// statistics of every file it already listed from the expired listing.
