@@ -51,6 +51,7 @@ use tantivy::{
     tokenizer::TokenizerManager,
 };
 
+use crate::index::native_text::NativeTextIndex;
 use crate::provider::base_table_scan;
 
 use super::{
@@ -323,6 +324,57 @@ impl TextMatchBackend for TantivyTextMatchBackend {
             Some(limit) => Arc::new(CoalescePartitionsExec::new(join).with_fetch(Some(limit))),
             None => join,
         })
+    }
+}
+
+/// Reads `text_match` hits from an index that the table's accelerator stores and reads itself
+/// (a [`NativeTextIndex`]), such as Cayenne's index runs. The accelerator returns the matching
+/// rows directly, so there is no join back to the table.
+#[derive(Debug)]
+pub struct NativeTextMatchBackend {
+    index: NativeTextIndex,
+    schema: SchemaRef,
+}
+
+impl NativeTextMatchBackend {
+    /// `schema` is the schema of the table that `index` indexes.
+    #[must_use]
+    pub fn new(index: NativeTextIndex, schema: SchemaRef) -> Self {
+        Self { index, schema }
+    }
+}
+
+#[async_trait]
+impl TextMatchBackend for NativeTextMatchBackend {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn validate_query(&self, query: &TextMatchQuery) -> DataFusionResult<()> {
+        self.index.matches(query.as_str()).map(|_| ())
+    }
+
+    /// The accelerator's provider does not apply filters, so DataFusion keeps them above
+    /// the scan.
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![
+            TableProviderFilterPushDown::Unsupported;
+            filters.len()
+        ])
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        request: TextMatchScan<'_>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let provider = self.index.matches(request.query.as_str())?;
+        provider
+            .scan(state, request.projection, &[], request.limit)
+            .await
     }
 }
 

@@ -2839,7 +2839,9 @@ impl Runtime {
             ));
         }
 
-        if ds.has_full_text_column() {
+        // Cayenne's native index needs no wrapper: the acceleration writes and
+        // reads it, and it requires no primary key.
+        if ds.has_full_text_column() && !ds.uses_native_full_text(self.cayenne_vnext) {
             #[cfg(feature = "elasticsearch")]
             if ds.fts_engine() == Some("elasticsearch") {
                 use crate::search::full_text::elasticsearch::ElasticsearchFullTextConnector;
