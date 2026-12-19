@@ -695,9 +695,9 @@ async fn a_keyed_table_without_a_primary_key_retires_a_position_delete_with_its_
 
 /// In the object-native location a carried file keeps its key, and so does its
 /// position delete. Deletes keep landing on key 5's file, as retention's do on the
-/// oldest files, so its vector has not settled: a pass merges key 0's two files and
-/// carries key 5's file with its deletes. The catalog rows stay as they were, and a
-/// reopen reads the same rows and the same vector.
+/// oldest files, so its vector has not settled: a pass merges the gaining keys' two
+/// files each and carries key 5's file with its deletes. The catalog rows stay as
+/// they were, and a reopen reads the same rows and the same vector.
 #[tokio::test]
 async fn a_keyed_table_without_a_primary_key_carries_an_unsettled_position_delete_past_its_subset_merge()
  {
@@ -750,9 +750,10 @@ async fn a_keyed_table_without_a_primary_key_carries_an_unsettled_position_delet
         "premise: one file per key, and the deletes' rows"
     );
 
-    // Key 0 gains a second file.
-    let second = more_of(0..1, 50);
+    // Some keys gain a second file; key 5 is not among them.
+    let second = more_of(GAINING, ROWS_PER_KEY);
     table.insert_and_settle(&second).await;
+    let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
     let after = table.files().await;
     let kept = before.iter().filter(|name| after.contains(name)).count();
     let written = after.iter().filter(|name| !before.contains(name)).count();
@@ -763,8 +764,13 @@ async fn a_keyed_table_without_a_primary_key_carries_an_unsettled_position_delet
             kept,
             written,
         ),
-        (LastSmallFileCompactPath::Subset, keys, keys - 1, 1),
-        "the pass merged key 0's two files and left every other file, key 5's among them: before {before:?}, after {after:?}"
+        (
+            LastSmallFileCompactPath::Subset,
+            keys,
+            keys - gaining,
+            gaining
+        ),
+        "the pass merged the gaining keys' files and left every other file, key 5's among them: before {before:?}, after {after:?}"
     );
     let rows_after = table
         .provider
@@ -918,7 +924,7 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
 /// A small-file pick chooses among the files whose position deletes have settled
 /// first, grouped by key as the picker groups them. Key 0's first file has a new
 /// delete, so key 0 holds one settled file and is left whole, rather than that file
-/// re-encoded alone; key 1's two settled files merge.
+/// re-encoded alone; the gaining keys' settled files merge.
 #[tokio::test]
 async fn a_key_whose_other_file_has_an_unsettled_delete_is_left_whole() {
     let table = keyed_table(
@@ -952,12 +958,16 @@ async fn a_key_whose_other_file_has_an_unsettled_delete_is_left_whole() {
         .collect();
     assert_eq!(deleted_from.len(), 1, "fixture: one file holds the delete");
 
-    // Keys 0 and 1 gain a second file; no write starts a pass.
+    // Key 0 and the gaining keys gain a second file; no write starts a pass.
     table
         .provider
         .post_write_compaction_state
         .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
-    insert_batch(&table.provider, rows(&more_of(0..2, 50))).await;
+    let second: Vec<i64> = more_of(0..1, ROWS_PER_KEY)
+        .into_iter()
+        .chain(more_of(GAINING, ROWS_PER_KEY))
+        .collect();
+    insert_batch(&table.provider, rows(&second)).await;
     table
         .provider
         .flush_pending_maintenance()
@@ -972,13 +982,14 @@ async fn a_key_whose_other_file_has_an_unsettled_delete_is_left_whole() {
             .expect("the pass runs"),
         "the pass commits"
     );
+    let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
     let after = table.files().await;
     let replaced = before.iter().filter(|name| !after.contains(name)).count();
     let written = after.iter().filter(|name| !before.contains(name)).count();
     assert_eq!(
         (replaced, written),
-        (2, 1),
-        "the pass merged key 1's two files and nothing else: before {before:?}, after {after:?}"
+        (2 * gaining, gaining),
+        "the pass merged the gaining keys' two files each and nothing else: before {before:?}, after {after:?}"
     );
     assert!(
         after
