@@ -1012,9 +1012,7 @@ fn publish_request(dataset: &str, change: Change, signal: Option<OtlpSignal>) ->
         },
         dataset: dataset.to_string(),
         change: Some(change),
-        signal: signal
-            .map(|signal| signal.name().to_string())
-            .unwrap_or_default(),
+        signal: signal.map_or_default(|signal| signal.name().to_string()),
     }
 }
 
@@ -1121,9 +1119,7 @@ fn server_name_for(
 #[must_use]
 pub fn internal_endpoint(cluster: &ResolvedClusterConfig, shares_state: bool) -> Option<String> {
     internal_endpoint_resolving(cluster, shares_state, |host, port| {
-        std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
-            .map(Iterator::collect)
-            .unwrap_or_default()
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map_or_default(Iterator::collect)
     })
 }
 

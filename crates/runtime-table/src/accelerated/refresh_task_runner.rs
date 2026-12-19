@@ -449,7 +449,7 @@ impl RefreshTaskRunner {
 
                                     let panic_error = super::Error::RefreshWorkerPanicked {
                                         dataset_name: dataset_label,
-                                        message: panic_message.clone(),
+                                        message: panic_message,
                                     };
 
                                     if let Err(err) = notify_refresh_complete.send((running_request, Err(panic_error))) {

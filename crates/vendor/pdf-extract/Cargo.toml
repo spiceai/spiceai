@@ -29,3 +29,7 @@ ureq = "2.6.2"
 default-features = false
 features = ["colors"]
 version = "5"
+
+# Vendored upstream code: it keeps its own lint levels and does not inherit
+# the workspace's.
+[lints]

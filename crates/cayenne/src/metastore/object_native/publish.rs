@@ -520,7 +520,7 @@ impl Inner {
                 .or_else(|| seen.get(&file.path));
             let entry = actions::dv(file);
             if let Some(existing) = existing {
-                let mut compared = entry.clone();
+                let mut compared = entry;
                 compared.id.clone_from(&existing.id);
                 if existing != &compared {
                     return Err(invalid(format!(
