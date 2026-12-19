@@ -247,6 +247,11 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display("Failed to initialize the HTTP server runtime: {source}"))]
+    UnableToInitializeHttpTokioRuntime {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[snafu(display("Unexpected runtime error: {reason}"))]
     GenericError { reason: String },
 
@@ -707,6 +712,22 @@ pub async fn run(
         note.log();
     }
 
+    // Dedicated `Tokio` runtime for the HTTP server (`/health`, `/v1/ready`, and HTTP API
+    // routes) so liveness and readiness probes stay responsive even when startup component
+    // loading or background maintenance saturates the primary runtime. Sized to match the
+    // primary runtime's worker count so small pods (e.g. 2 CPUs) keep multiple HTTP workers.
+    // Created after tracing is initialized so HTTP spans and logs reach the global
+    // subscriber, and kept owned here (declared before `server_thread` and `rt` Arc clones)
+    // so `Runtime` only holds a `Handle` and never joins the runtime from inside one of its
+    // own workers.
+    let http_runtime = ManagedTokioRuntime::builder()
+        .with_thread_name("http-worker")
+        .with_worker_threads(cpu_budget::cpu_budget().main_runtime_worker_threads())
+        .build()
+        .boxed()
+        .context(UnableToInitializeHttpTokioRuntimeSnafu)?;
+    rt.set_http_runtime(http_runtime.handle().clone());
+
     // Configure the CPU runtime for DataFusion by default. Opt-out via `runtime.params.dedicated_thread_pool=disabled`
     match App::get_runtime_param_opt::<String>(&app, "dedicated_thread_pool").as_deref() {
         Some("sql_engine") | None => {
@@ -900,6 +921,7 @@ pub async fn run(
         if let Some(h) = df.compaction_runtime() {
             tokio_handles.push(("compaction", h.clone()));
         }
+        tokio_handles.push(("http", http_runtime.handle().clone()));
         tokio_handles.push(("main", Handle::current()));
         telemetry::register_tokio_runtime_metrics(tokio_handles);
 

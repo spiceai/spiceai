@@ -17,10 +17,9 @@ limitations under the License.
 use runtime_component::ClusterRole;
 use spice_table::{LayerWalk, SpiceTable, TableLayer};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::federated::FederatedTable;
 use ::cache::Caching;
@@ -2110,6 +2109,51 @@ impl Builder {
     }
 }
 
+/// Serializes background `dataset_acceleration_size_bytes` filesystem walks across all
+/// accelerated tables so many datasets registering or ticking together never launch a
+/// simultaneous disk IOPS stampede or consume the blocking thread pool.
+static SIZE_METRICS_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+struct CancelFlagGuard(Arc<AtomicBool>);
+
+impl Drop for CancelFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn run_serialized_blocking<F, T>(
+    semaphore: Arc<Semaphore>,
+    f: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce(&AtomicBool) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let Ok(permit) = semaphore.acquire_owned().await else {
+        return tokio::task::spawn_blocking(move || f(&AtomicBool::new(true))).await;
+    };
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelFlagGuard(Arc::clone(&cancel_flag));
+    tokio::task::spawn_blocking(move || {
+        // Keep the permit alive until the blocking closure finishes (or observes
+        // `cancel_flag` and exits early if the awaiting future is dropped).
+        let _permit = permit;
+        f(&cancel_flag)
+    })
+    .await
+}
+
+async fn measure_layout_size_blocking(
+    layout: runtime_acceleration::snapshot::AccelerationLayout,
+) -> Result<Option<u64>, tokio::task::JoinError> {
+    run_serialized_blocking(Arc::clone(&SIZE_METRICS_SEMAPHORE), move |cancelled| {
+        layout.total_size_with_cancel(cancelled)
+    })
+    .await
+}
+
 impl AcceleratedTable {
     #[must_use]
     pub fn change_sink(&self) -> Option<&runtime_acceleration::change_sink::ChangeSink> {
@@ -2285,17 +2329,35 @@ impl AcceleratedTable {
     }
 
     /// Periodically emits the `dataset_acceleration_size_bytes` metric for file-based accelerators.
+    ///
+    /// Directory walks run on the blocking thread pool and are serialized behind a single
+    /// process-wide permit so many datasets starting up or ticking together neither block
+    /// `Tokio` worker threads nor stampede disk IOPS.
     pub(crate) async fn start_size_metrics_task(
         dataset_name: TableReference,
         layout: runtime_acceleration::snapshot::AccelerationLayout,
     ) {
         let mut interval = tokio::time::interval(Duration::from_mins(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
 
-            let size = layout.total_size();
-            metrics::SIZE_BYTES.record(size, &[KeyValue::new("dataset", dataset_name.to_string())]);
+            match measure_layout_size_blocking(layout.clone()).await {
+                Ok(Some(size)) => {
+                    metrics::SIZE_BYTES
+                        .record(size, &[KeyValue::new("dataset", dataset_name.to_string())]);
+                }
+                Ok(None) => break,
+                Err(err) if err.is_cancelled() => break,
+                Err(err) => {
+                    tracing::warn!(
+                        dataset = %dataset_name,
+                        error = %err,
+                        "Failed to measure accelerated dataset size"
+                    );
+                }
+            }
         }
     }
 
@@ -5015,5 +5077,151 @@ mod tests {
             .expect("the delete task does not panic")
             .expect("the delete succeeds");
         assert_eq!(accelerator_row_count(&accelerator).await, 0);
+    }
+
+    #[tokio::test]
+    async fn measure_layout_size_blocking_computes_directory_layout_size() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let meta = dir.path().join("metadata");
+        let ds1 = dir.path().join("ds1");
+        std::fs::create_dir_all(&meta).expect("create metadata dir");
+        std::fs::create_dir_all(&ds1).expect("create ds1 dir");
+        std::fs::write(meta.join("cayenne.db"), vec![1u8; 500]).expect("write catalog");
+        std::fs::write(ds1.join("a.vortex"), vec![2u8; 200]).expect("write ds1 data");
+
+        let layout = runtime_acceleration::snapshot::AccelerationLayout::cayenne(meta, ds1);
+
+        let size = measure_layout_size_blocking(layout)
+            .await
+            .expect("blocking task succeeds")
+            .expect("measurement completes");
+        assert_eq!(size, 700);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn serialized_blocking_offloads_work_and_serializes_concurrent_calls() {
+        use std::sync::atomic::AtomicUsize;
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let sem1 = Arc::clone(&semaphore);
+        let in_flight1 = Arc::clone(&in_flight);
+        let max_conc1 = Arc::clone(&max_concurrent);
+        let first = tokio::spawn(async move {
+            run_serialized_blocking(sem1, move |_| {
+                let prev = in_flight1.fetch_add(1, Ordering::SeqCst);
+                max_conc1.fetch_max(prev + 1, Ordering::SeqCst);
+                entered_tx.send(()).expect("signal first walk entered");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release first walk");
+                in_flight1.fetch_sub(1, Ordering::SeqCst);
+                1usize
+            })
+            .await
+            .expect("first blocking task succeeds")
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("first walk enters blocking pool")
+            .expect("entered signal received");
+
+        // While the blocking closure is parked, the single Tokio worker thread must
+        // remain free to run ordinary async tasks immediately.
+        let (ping_tx, ping_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = ping_tx.send(42u32);
+        });
+        let pong = tokio::time::timeout(Duration::from_millis(200), ping_rx)
+            .await
+            .expect("Tokio worker stayed responsive during blocking walk")
+            .expect("ping delivered");
+        assert_eq!(pong, 42);
+
+        // Verify the first walk still owns the semaphore permit before launching the second.
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(semaphore.try_acquire().is_err());
+
+        // Start a second measurement concurrently and verify it waits on the semaphore
+        // instead of overlapping with the first.
+        let (second_queued_tx, second_queued_rx) = tokio::sync::oneshot::channel();
+        let (second_entered_tx, mut second_entered_rx) = tokio::sync::oneshot::channel();
+        let sem2 = Arc::clone(&semaphore);
+        let in_flight2 = Arc::clone(&in_flight);
+        let max_conc2 = Arc::clone(&max_concurrent);
+        let second = tokio::spawn(async move {
+            let _ = second_queued_tx.send(());
+            run_serialized_blocking(sem2, move |_| {
+                let _ = second_entered_tx.send(());
+                let prev = in_flight2.fetch_add(1, Ordering::SeqCst);
+                max_conc2.fetch_max(prev + 1, Ordering::SeqCst);
+                in_flight2.fetch_sub(1, Ordering::SeqCst);
+                2usize
+            })
+            .await
+            .expect("second blocking task succeeds")
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), second_queued_rx)
+            .await
+            .expect("second task polled")
+            .expect("queued signal received");
+        tokio::task::yield_now().await;
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(
+            second_entered_rx.try_recv().is_err(),
+            "second walk must not enter while first walk holds the permit"
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+
+        release_tx.send(()).expect("release first walk");
+        assert_eq!(first.await.expect("first join"), 1);
+        assert_eq!(second.await.expect("second join"), 2);
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "concurrent walks must be serialized behind the semaphore"
+        );
+    }
+
+    #[tokio::test]
+    async fn serialized_blocking_signals_cancellation_on_drop() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (saw_cancel_tx, saw_cancel_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(async move {
+            let _ = run_serialized_blocking(semaphore, move |cancelled| {
+                started_tx.send(()).expect("signal start");
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = saw_cancel_tx.send(cancelled.load(Ordering::Relaxed));
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("walk started")
+            .expect("start signal");
+
+        task.abort();
+
+        let observed_cancel = tokio::time::timeout(Duration::from_secs(2), saw_cancel_rx)
+            .await
+            .expect("blocking walk exited promptly after cancellation")
+            .expect("cancel signal delivered");
+        assert!(
+            observed_cancel,
+            "dropping the measurement future must set the cooperative cancellation flag"
+        );
     }
 }
