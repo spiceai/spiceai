@@ -3,9 +3,11 @@ duration: 20s
 description: >
   A cluster whose Spicepod sets `runtime.data_retention: zero` starts its
   executor with the same mode, and the executor joins the scheduler. A query
-  that reads a dataset on the executor answers, and its SQL text, which
-  carries a canary, reaches neither runtime.task_history nor the scheduler
-  log at `-vv`. `/metrics` reports the mode.
+  answers, and its SQL text, which carries a canary, reaches neither
+  runtime.task_history nor the scheduler log at `-vv`. The async queries API
+  refuses a query: a job keeps its SQL text, error and results in the state
+  location, and Ballista logs the job's plan and the row values of a failed
+  task. No job reaches the state location. `/metrics` reports the mode.
 
 sources:
   lake: { kind: files }
@@ -45,5 +47,17 @@ steps:
     eventually: 30s
   - query: SELECT count(*) AS kept FROM runtime.task_history WHERE strpos(input, 'zdr-canary') > 0
     expect: { rows: [['0']] }
+  - assert-log:
+      lacks: ['zdr-canary']
+
+  - http:
+      method: POST
+      path: /v1/queries
+      headers: { content-type: application/json }
+      body: '{"sql": "SELECT concat(''zdr-canary-job-'', CAST(id AS VARCHAR)) AS v FROM nums"}'
+    expect:
+      status: 400
+      body-contains: 'runtime.data_retention is zero, and an async query keeps its SQL text and results'
+  - assert-files: { lacks: ['^state/cluster/jobs/', '^state/cluster/scheduler/graph/'] }
   - assert-log:
       lacks: ['zdr-canary']
