@@ -14,7 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -28,10 +35,12 @@ pub struct CancellableTaskHandle {
     notify_abort_task: oneshot::Sender<()>,
     cancellation_token: Option<CancellationToken>,
     on_task_completed: oneshot::Receiver<()>,
+    cancel_requested: Arc<AtomicBool>,
 }
 
 impl CancellableTaskHandle {
     pub async fn cancel(mut self, timeout: Duration) {
+        self.cancel_requested.store(true, Ordering::Release);
         let Some(token) = self.cancellation_token.take() else {
             // The task does not support graceful cancellation, so we abort it.
             // The error is expected if the receiver has already been deallocated, indicating the task has completed or aborted.
@@ -60,7 +69,7 @@ impl CancellableTaskHandle {
     }
 }
 
-/// Spawns a task that allows external cancellation.
+/// Spawns a task on the current `Tokio` runtime that allows external cancellation.
 ///
 /// Returns a future that resolves when the task completes or is canceled,
 /// along with a [`CancellableTaskHandle`] for external task control.
@@ -74,16 +83,68 @@ where
     E: Send + 'static,
     M: FnOnce(tokio::task::JoinError) -> E + Send + 'static,
 {
+    spawn_cancellable_task_inner(
+        &tokio::runtime::Handle::current(),
+        task_cancellation,
+        task_fn,
+        map_join_error,
+        false,
+    )
+}
+
+/// Spawns a task on `runtime` that allows external cancellation.
+///
+/// Returns a future that resolves when the task completes or is canceled,
+/// along with a [`CancellableTaskHandle`] for external task control.
+///
+/// If `runtime` terminates while the task is still running and cancellation was not
+/// requested through the returned handle, the resulting [`tokio::task::JoinError`] is
+/// propagated via `map_join_error` instead of returning `Ok(())`.
+pub fn spawn_cancellable_task_on<F, E, M>(
+    runtime: &tokio::runtime::Handle,
+    task_cancellation: Option<CancellationToken>,
+    task_fn: F,
+    map_join_error: M,
+) -> (
+    impl Future<Output = Result<(), E>> + use<F, E, M>,
+    CancellableTaskHandle,
+)
+where
+    F: Future<Output = Result<(), E>> + Send + 'static,
+    E: Send + 'static,
+    M: FnOnce(tokio::task::JoinError) -> E + Send + 'static,
+{
+    spawn_cancellable_task_inner(runtime, task_cancellation, task_fn, map_join_error, true)
+}
+
+fn spawn_cancellable_task_inner<F, E, M>(
+    runtime: &tokio::runtime::Handle,
+    task_cancellation: Option<CancellationToken>,
+    task_fn: F,
+    map_join_error: M,
+    report_unexpected_cancellation: bool,
+) -> (
+    impl Future<Output = Result<(), E>> + use<F, E, M>,
+    CancellableTaskHandle,
+)
+where
+    F: Future<Output = Result<(), E>> + Send + 'static,
+    E: Send + 'static,
+    M: FnOnce(tokio::task::JoinError) -> E + Send + 'static,
+{
     let (notify_abort_task, on_abort_task) = oneshot::channel();
     let (notify_task_completed, on_task_completed) = oneshot::channel();
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    let cancel_requested_check = Arc::clone(&cancel_requested);
 
     let task_handle = CancellableTaskHandle {
         notify_abort_task,
         cancellation_token: task_cancellation,
         on_task_completed,
+        cancel_requested,
     };
 
-    let handle: JoinHandle<Result<(), E>> = tokio::task::spawn(async move {
+    let handle: JoinHandle<Result<(), E>> = runtime.spawn(async move {
         tokio::select! {
             res = task_fn => {
                 notify_task_completed.send(()).ok();
@@ -101,8 +162,13 @@ where
     let task_future = async move {
         match handle.await {
             Ok(result) => result,
-            // If task was cancelled (for example during runtime termination), we return Ok (expected behavior).
-            Err(err) if err.is_cancelled() => Ok(()),
+            Err(err)
+                if err.is_cancelled()
+                    && (!report_unexpected_cancellation
+                        || cancel_requested_check.load(Ordering::Acquire)) =>
+            {
+                Ok(())
+            }
             Err(err) => Err(map_join_error(err)),
         }
     };
@@ -296,5 +362,90 @@ mod tests {
 
         assert!(handle.is_finished());
         assert!(handle.is_finished(), "a finished task stays finished");
+    }
+
+    #[tokio::test]
+    async fn test_spawn_cancellable_task_on_drops_future_on_forced_abort() {
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let dedicated = crate::ManagedTokioRuntime::builder()
+            .with_thread_name("test-cancellable-dedicated")
+            .with_worker_threads(1)
+            .build()
+            .expect("build dedicated runtime");
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+
+        let (task_future, handle) = spawn_cancellable_task_on(
+            dedicated.handle(),
+            Some(CancellationToken::new()),
+            async move {
+                let _guard = DropSignal(Some(dropped_tx));
+                started_tx.send(()).expect("signal task start");
+                // Ignore graceful cancellation so forced abort must drop this future.
+                std::future::pending::<()>().await;
+                Ok::<(), TestError>(())
+            },
+            map_join_error,
+        );
+
+        started_rx.await.expect("dedicated task started");
+        handle.cancel(Duration::from_millis(50)).await;
+
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("forced abort dropped task future promptly")
+            .expect("drop signal received");
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), task_future)
+                .await
+                .expect("aborted task future resolves"),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_cancellable_task_on_reports_unexpected_runtime_shutdown() {
+        let dedicated = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build external runtime");
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (task_future, _handle) = spawn_cancellable_task_on(
+            dedicated.handle(),
+            Some(CancellationToken::new()),
+            async move {
+                started_tx.send(()).expect("signal task start");
+                std::future::pending::<()>().await;
+                Ok::<(), TestError>(())
+            },
+            map_join_error,
+        );
+
+        started_rx.await.expect("task started on external runtime");
+        // Drop the external runtime without calling `handle.cancel(...)`.
+        tokio::task::spawn_blocking(move || dedicated.shutdown_background())
+            .await
+            .expect("shut down external runtime");
+
+        let res = tokio::time::timeout(Duration::from_secs(1), task_future)
+            .await
+            .expect("future resolves after external runtime shuts down");
+        assert_eq!(
+            res,
+            Err(TestError::Join),
+            "unexpected external runtime termination must return Join error"
+        );
     }
 }
