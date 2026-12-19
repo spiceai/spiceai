@@ -245,6 +245,13 @@ fn bindings(root: &Path) {
         .allowlist_function("ggml_backend_rpc_.*")
         .allowlist_function("ggml_backend_(reg|dev)_.*")
         .allowlist_function("ggml_backend_load_all")
+        // For the tests' tiny models of random weights (`testing`): the metadata llama.cpp
+        // builds them from, and the calls that fill their tensors.
+        .allowlist_function(
+            "gguf_(init_empty|free|set_val_(u32|i32|u64|f32|bool|str)|set_arr_(data|str))",
+        )
+        .allowlist_function("ggml_(nelements|nbytes|fp32_to_fp16_row)")
+        .allowlist_function("ggml_backend_tensor_set")
         .allowlist_function("spice_mtp_.*")
         .allowlist_function("spice_dflash_kind")
         .allowlist_function("spice_arch_splits_by_tensor")
@@ -257,6 +264,7 @@ fn bindings(root: &Path) {
         .allowlist_type("ggml_log_level")
         .allowlist_type("ggml_backend_dev_type")
         .allowlist_var("LLAMA_.*")
+        .allowlist_var("RPC_PROTO_MAJOR_VERSION")
         // llama.cpp is C++ behind a C API, and an exception it does not catch would unwind
         // into Rust, which only an unwinding ABI allows. Rust then aborts where it would
         // catch it, as llama.cpp's own unhandled exception would.

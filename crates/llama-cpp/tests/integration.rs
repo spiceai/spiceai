@@ -25,3 +25,4 @@ limitations under the License.
 mod gguf_corruption;
 mod grammar;
 mod special;
+mod split;
