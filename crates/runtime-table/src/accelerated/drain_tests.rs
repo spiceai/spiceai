@@ -435,13 +435,15 @@ async fn a_refused_close_does_not_fail_the_drain_of_a_table_that_refuses_work() 
 /// Drains, as [`drain_a_table_whose_close_is_refused`] does, a Cayenne table
 /// whose catalog and data are in an object-native location.
 async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
+    suspended: bool,
     shared: bool,
-) -> datafusion::error::Result<()> {
+) -> (datafusion::error::Result<()>, usize) {
     use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
     use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
     use cayenne::{CayenneTableProviderBuilder, MetadataCatalog};
     use object_store::{ObjectStore, memory::InMemory, path::Path};
 
+    const ROWS: usize = 25;
     tokio::time::timeout(WAIT, async {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = Arc::new(
@@ -459,49 +461,119 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
             catalog.datasets_prefix(),
             new_dataset_folder("refused_close_drain")
         );
-        let cayenne = CayenneTableProviderBuilder::new(
-            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
-            SessionContext::new().runtime_env(),
+        let builder = || {
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                SessionContext::new().runtime_env(),
+            )
+            .with_object_store(ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&bucket),
+            })
+        };
+        let cayenne = Arc::new(
+            builder()
+                .create(CreateTableOptions {
+                    table_name: "refused_close_drain".to_string(),
+                    schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: data_url.clone(),
+                    partition_column: None,
+                    vortex_config: VortexConfig::default(),
+                })
+                .await
+                .expect("Cayenne table"),
+        );
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "refused_close_drain",
+            Arc::clone(&cayenne) as Arc<dyn TableProvider>,
         )
-        .with_object_store(ObjectStoreConfig {
-            url: url::Url::parse(&data_url).expect("data url"),
-            store: bucket,
-        })
-        .create(CreateTableOptions {
-            table_name: "refused_close_drain".to_string(),
-            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            primary_key: vec![],
-            on_conflict: None,
-            base_path: data_url,
-            partition_column: None,
-            vortex_config: VortexConfig::default(),
-        })
+        .expect("register the table");
+        ctx.sql(&format!(
+            "INSERT INTO refused_close_drain SELECT value AS id FROM generate_series(1, {ROWS})"
+        ))
         .await
-        .expect("Cayenne table");
+        .expect("plan the insert")
+        .collect()
+        .await
+        .expect("commit rows before the drain");
         assert!(
             !cayenne.refuses_work_until_reload(),
             "premise: the table serves, so the drain is not forgiven for refusing work"
         );
-        drain_a_table_whose_close_is_refused(Arc::new(cayenne), shared).await
+        if suspended {
+            // A late lease renewal suspended the table's writes, and a renewal
+            // has since resumed them: the close failed while this instance
+            // could not confirm its lease.
+            assert!(cayenne.write_gate().suspend(), "the table's writes are suspended");
+            cayenne.write_gate().set(true);
+        }
+        let result =
+            drain_a_table_whose_close_is_refused(Arc::clone(&cayenne) as Arc<dyn TableProvider>, shared)
+                .await;
+        cayenne.quiesce().await;
+        drop(ctx);
+        drop(cayenne);
+        // The table that replaces it reads what the location committed.
+        let reopened = builder()
+            .open("refused_close_drain")
+            .await
+            .expect("reopen the table from the location");
+        let ctx = SessionContext::new();
+        ctx.register_table("refused_close_drain", Arc::new(reopened) as Arc<dyn TableProvider>)
+            .expect("register the reopened table");
+        let rows: usize = ctx
+            .sql("SELECT id FROM refused_close_drain")
+            .await
+            .expect("plan the scan")
+            .collect()
+            .await
+            .expect("scan the reopened table")
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum();
+        (result, rows)
     })
     .await
     .expect("drain finishes")
 }
 
-/// A table whose close fails while its Cayenne table, in the object-native
-/// location, still serves does not fail its drain: the table's changes
-/// settle and the location's state is read back first, so none can land
-/// after the table that replaces it opens, and that table reads what
-/// committed. A failed drain would fence the dataset until a restart. The
-/// same failure on a `SQLite` metastore still fails the drain
-/// ([`a_refused_close_fails_the_drain_of_a_table_that_still_serves`]).
+/// A table whose close fails after its Cayenne table, in the object-native
+/// location, had its writes suspended for a late lease renewal does not fail
+/// its drain: the table's changes settle and the location's state is read
+/// back first, so none can land after the table that replaces it opens, and
+/// that table reads exactly what committed. A failed drain would fence the
+/// dataset until a restart.
 #[tokio::test]
-async fn a_refused_close_does_not_fail_the_drain_of_an_object_native_table() {
+async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object_native_table()
+{
     for shared in [true, false] {
-        let result = drain_an_object_native_cayenne_table_whose_close_is_refused(shared).await;
+        let (result, rows) =
+            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared).await;
         assert!(
             result.is_ok(),
             "the close of an object-native table settles and does not fail the drain (shared: {shared}): {result:?}"
         );
+        assert_eq!(rows, 25, "the replacing table holds every committed row (shared: {shared})");
+    }
+}
+
+/// The same refused close, from an object-native table whose lease stayed
+/// confirmed, still fails the drain: its failure is not the location's, and
+/// the dataset stays fenced, as on a `SQLite` metastore
+/// ([`a_refused_close_fails_the_drain_of_a_table_that_still_serves`]).
+#[tokio::test]
+async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_native_table() {
+    for shared in [true, false] {
+        let (result, rows) =
+            drain_an_object_native_cayenne_table_whose_close_is_refused(false, shared).await;
+        let error = result.expect_err("the refused close fails the drain");
+        assert!(
+            error.to_string().contains(REFUSED_CLOSE),
+            "the drain reports the refused close (shared: {shared}): {error}"
+        );
+        assert_eq!(rows, 25, "the committed rows stay committed (shared: {shared})");
     }
 }

@@ -139,16 +139,23 @@ async fn an_unknown_outcome_recorded_outside_the_runtime_asks_for_the_reopen_whe
     provider.quiesce().await;
 }
 
-/// A change the table could not store, unlike an unknown outcome, asks for
-/// its dataset to be reopened from what committed while the table keeps
-/// serving: nothing it had not committed is in its view. A second request
-/// before the reopen asks for nothing more.
+/// A change the table could not store while its lease could not be
+/// confirmed, unlike an unknown outcome, asks for its dataset to be reopened
+/// from what committed while the table keeps serving: nothing it had not
+/// committed is in its view. A second request before the reopen asks for
+/// nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_change_asks_for_a_reopen_and_keeps_serving() {
     let (catalog, provider) = placed("orders").await;
     let mut reopens = catalog
         .reopen_watch("orders")
         .expect("the dataset's log follows reopen requests");
+    // The change failed during a suspension that a renewal has since ended.
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+    provider.table_writes.set(true);
 
     assert!(
         provider.reload_after_failed_change(),
@@ -176,6 +183,76 @@ async fn a_failed_change_asks_for_a_reopen_and_keeps_serving() {
     provider
         .ensure_publication_outcome_known()
         .expect("the table keeps taking queries");
+    provider.quiesce().await;
+}
+
+/// A change that failed while this instance's lease stayed confirmed failed
+/// for a reason of its own: a reopened table would replay it and fail the same
+/// way, so no reopen is asked for, and the dataset stays stopped with the
+/// change's error, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_fails_while_the_lease_is_confirmed_asks_for_no_reopen() {
+    let (catalog, provider) = placed("orders").await;
+    let reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    assert_eq!(
+        provider.table_writes.after_suspension(),
+        crate::catalog::AfterSuspension::Resumed,
+        "precondition: the table's writes are open"
+    );
+
+    assert!(
+        !provider.reload_after_failed_change(),
+        "no reopen is asked for a change that failed on its own"
+    );
+    assert!(
+        !provider.settle_before_replacement().await,
+        "nor is its failed close forgiven"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "no reopen was asked for"
+    );
+    provider.quiesce().await;
+}
+
+/// A write whose outcome is unknown asks for a reopen that does not wait for
+/// suspended writes to resume, even after a failed change's request began
+/// waiting: the table refuses work until the reopen, so it must not wait on
+/// a renewal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_ends_a_failed_changes_wait() {
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+    assert!(
+        provider.reload_after_failed_change(),
+        "a reopen is asked for"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), reopens.changed())
+            .await
+            .is_err(),
+        "precondition: the request waits while writes are suspended"
+    );
+
+    provider.mark_publication_outcome_unknown();
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the reopen is asked for while writes are still suspended")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    assert!(
+        provider.table_writes.is_suspended(),
+        "premise: writes are still suspended, so the unknown outcome ended the wait"
+    );
     provider.quiesce().await;
 }
 

@@ -104,17 +104,21 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// store stopped the dataset's change stream; the reloaded table resumes
     /// the stream from the last change it committed. The table keeps serving
     /// what committed until then. Returns whether a reload was asked for:
-    /// `false` where the engine cannot reload a dataset on its own, which then
-    /// stays stopped until a restart. No default, so every wrapper forwards it.
+    /// `false` where the engine cannot reload a dataset on its own, and for a
+    /// change that failed for a reason a reload would not change (the table
+    /// could still confirm it writes the dataset), which then stays stopped
+    /// until a restart. No default, so every wrapper forwards it.
     fn reload_after_failed_change(&self) -> bool;
 
     /// Settles every change of the table that is buffered or still in flight,
     /// committed or failed, and reads back what its catalog committed, waiting
-    /// while it cannot be read: afterwards nothing of this table can still
-    /// land, and a table that replaces it holds every change that committed.
-    /// Returns whether it did: `false` where the engine cannot, so a failure
-    /// to drain the table must keep its dataset fenced. No default, so every
-    /// wrapper forwards it.
+    /// a bounded time while it cannot be read: afterwards nothing of this
+    /// table can still land, and a table that replaces it holds every change
+    /// that committed. Returns whether it did: `false` where the engine
+    /// cannot, where the table's failures are not its catalog's being out of
+    /// reach, or once the catalog stays unreadable, so a failure to drain the
+    /// table must keep its dataset fenced. No default, so every wrapper
+    /// forwards it.
     async fn settle_before_replacement(&self) -> bool;
 
     /// Stages `data` for an atomic append.

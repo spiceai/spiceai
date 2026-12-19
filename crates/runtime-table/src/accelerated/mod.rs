@@ -2224,16 +2224,18 @@ impl AcceleratedTable {
                         }
                         result => result,
                     };
-                    // A change this table could not store failed its change
-                    // stream: the close returns that failure without saving
-                    // what the table buffered. In the object-native location
-                    // those changes settle, committed or failed, and the
+                    // A change this table could not store, while its lease
+                    // could not be confirmed, failed its change stream: the
+                    // close returns that failure without saving what the
+                    // table buffered. In the object-native location those
+                    // changes settle, committed or failed, and the
                     // location's state is read back, so none can land after
                     // the table that replaces this one opens, and that table
                     // holds every change that committed. Its source resumes
                     // from the position committed with them: nothing it had
-                    // not saved was acknowledged. Elsewhere the failure keeps
-                    // the dataset fenced.
+                    // not saved was acknowledged. Elsewhere, for a failure
+                    // while the lease stayed confirmed, or while the state
+                    // stays unreadable, the failure keeps the dataset fenced.
                     let storage_result = match storage_result {
                         Err(error)
                             if write::dual_write::cayenne_settle_before_replacement(

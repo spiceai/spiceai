@@ -4693,6 +4693,10 @@ pub struct CayenneTableProvider {
     /// For a table in the object-native location whose outcome is unknown:
     /// it has asked for its dataset to be reopened. Shared by every clone.
     reopen_requested: Arc<AtomicBool>,
+    /// Set by a request for a reopen that must not wait for suspended writes
+    /// to resume (a write whose outcome is unknown), so a request already
+    /// waiting stops waiting. Shared by every clone.
+    reopen_without_waiting: Arc<AtomicBool>,
     /// Test-only: the task [`Self::request_reopen`] spawned, so a test that
     /// simulates a crash can let it finish first, as a crash would stop it.
     #[cfg(test)]
@@ -10621,6 +10625,14 @@ impl CayenneTableProvider {
         &self.publication_outcome_unknown
     }
 
+    /// The gate that admits this table's writes: whether this instance writes
+    /// the table now, and whether its writes are suspended for a late lease
+    /// renewal.
+    #[must_use]
+    pub fn write_gate(&self) -> &crate::catalog::DataWriteGate {
+        &self.table_writes
+    }
+
     /// Whether this table refuses every write and query until it is reloaded
     /// from its catalog ([`Self::mark_publication_outcome_unknown`]): nothing it
     /// had not saved can be saved any more, and the table that replaces it
@@ -10639,7 +10651,9 @@ impl CayenneTableProvider {
     /// renewal, so the reopened table can write once it opens rather than be
     /// refused again; it ends without asking once the table's writes end
     /// ([`crate::catalog::DataWriteGate::after_suspension`]), and, like every
-    /// request, once the table closes (replaced, removed, or at shutdown).
+    /// request, once the table closes (replaced, removed, or at shutdown). A
+    /// request without `wait_while_suspended` ends the wait of one already
+    /// made.
     fn request_reopen(&self, wait_while_suspended: bool) {
         if !self.data_in_object_native_location() {
             return;
@@ -10647,6 +10661,9 @@ impl CayenneTableProvider {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        if !wait_while_suspended {
+            self.reopen_without_waiting.store(true, Ordering::Release);
+        }
         if self.reopen_requested.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -10660,7 +10677,7 @@ impl CayenneTableProvider {
             // Until the request is made or this table is replaced, which ends
             // its need: a reopened table is a new one.
             while !table.is_maintenance_closed() {
-                if wait_while_suspended {
+                if wait_while_suspended && !table.reopen_without_waiting.load(Ordering::Acquire) {
                     match table.table_writes.after_suspension() {
                         crate::catalog::AfterSuspension::Suspended => {
                             tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
@@ -10709,10 +10726,13 @@ impl CayenneTableProvider {
     /// until then: a change is published into its in-memory view only once
     /// it commits, and a change whose outcome it could not learn marks the
     /// table itself. Returns whether a reopen was asked for: `false` for a
-    /// table outside the object-native location, which no reopen reaches.
+    /// table outside the object-native location, which no reopen reaches,
+    /// and for a change that failed while this instance's lease stayed
+    /// confirmed (its writes were never suspended since the table opened),
+    /// which would fail the same way again from the reopened table.
     #[must_use]
     pub fn reload_after_failed_change(&self) -> bool {
-        if !self.data_in_object_native_location() {
+        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
             return false;
         }
         self.request_reopen(true);
@@ -10725,13 +10745,17 @@ impl CayenneTableProvider {
     /// ([`crate::metastore::object_native::ObjectNativeCatalog::settle_table_once_readable`]):
     /// afterwards nothing of this table can still land, and a table that
     /// replaces it holds every change that committed. Returns whether it did:
-    /// `false` for a table outside the object-native location. Waits as long
-    /// as the state cannot be read: until then no table can replace this one
-    /// safely.
+    /// `false` for a table outside the object-native location, for one whose
+    /// writes were never suspended for a late lease renewal since it opened
+    /// (its failures are not the location's), and once its state stays
+    /// unreadable for a writer lease's duration: no table can replace this
+    /// one safely until then, so it stays fenced.
     pub async fn settle_before_replacement(&self) -> bool {
-        if !self.data_in_object_native_location() {
+        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
             return false;
         }
+        let deadline = tokio::time::Instant::now()
+            + crate::metastore::object_native::writer_lease_duration();
         let Some(native) = self
             .catalog
             .as_any()
@@ -10750,6 +10774,9 @@ impl CayenneTableProvider {
                         %error,
                         "Dataset '{table_name}' cannot settle its changes before it is replaced, because its state cannot be read; it tries again"
                     );
+                    if tokio::time::Instant::now() + UNKNOWN_OUTCOME_REOPEN_RETRY > deadline {
+                        return false;
+                    }
                     tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
                 }
             }
@@ -17719,6 +17746,7 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
             reopen_requested: Arc::new(AtomicBool::new(false)),
+            reopen_without_waiting: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_reopen_task: Arc::new(ParkingMutex::new(None)),
             merge_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
@@ -20764,6 +20792,7 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
             reopen_requested: Arc::clone(&self.reopen_requested),
+            reopen_without_waiting: Arc::clone(&self.reopen_without_waiting),
             #[cfg(test)]
             test_reopen_task: Arc::clone(&self.test_reopen_task),
             merge_held_back_by_pending_delete: Arc::clone(&self.merge_held_back_by_pending_delete),
