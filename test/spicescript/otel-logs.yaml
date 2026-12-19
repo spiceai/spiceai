@@ -1,5 +1,5 @@
 name: otel-logs
-duration: 2s
+duration: 3s
 tags: [macos-smoke]
 description: >
   A `from: otlp:logs` dataset stores OpenTelemetry logs posted to `/v1/logs` as
