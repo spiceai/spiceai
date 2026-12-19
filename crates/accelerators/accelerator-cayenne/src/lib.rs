@@ -4057,11 +4057,9 @@ impl CayenneAccelerator {
         // The dataset's writer moves a large write buffer into data files before
         // it serves. A `refresh_mode: snapshot` dataset serves state restored
         // from another writer, whose next restore brings the same rows back.
-        if !read_only
-            && !source.acceleration().is_some_and(|acceleration| {
-                resolved_refresh_mode(source, acceleration) == RefreshMode::Snapshot
-            })
-        {
+        if !source.acceleration().is_some_and(|acceleration| {
+            resolved_refresh_mode(source, acceleration) == RefreshMode::Snapshot
+        }) {
             builder = builder.with_inline_backlog_drain();
         }
         if let Some(retention_builder) = time_retention_filter_builder {
