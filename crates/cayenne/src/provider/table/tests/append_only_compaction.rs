@@ -2086,6 +2086,61 @@ async fn retention_that_unlinks_a_file_retires_its_position_deletes() {
     assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
 }
 
+/// A file-unlinking retention delete retires every delete row of the files it removes,
+/// more than one SQLite statement can bind (32,766 parameters).
+#[tokio::test]
+async fn retention_retires_more_delete_rows_than_one_statement_binds() {
+    const NAME: &str = "pk_less_retention_retires_many_rows";
+    const ROWS: usize = 32_766;
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, _data_dir) = four_timed_files(NAME, &ctx).await;
+    delete_ids(&provider, &ctx, 10, 20).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed");
+    let [delete] = recorded.as_slice() else {
+        panic!("fixture: one delete recorded: {recorded:?}");
+    };
+    provider
+        .catalog
+        .add_delete_files(
+            (1..ROWS)
+                .map(|copy| crate::metadata::DeleteFile {
+                    delete_file_id: uuid::Uuid::now_v7().to_string(),
+                    path: format!("{}.{copy}", delete.path),
+                    ..delete.clone()
+                })
+                .collect(),
+        )
+        .await
+        .expect("record more rows of the first file's delete");
+    assert_eq!(
+        provider
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("delete files listed")
+            .len(),
+        ROWS,
+        "fixture: the first file's delete rows"
+    );
+
+    expire_the_first_timed_file(&provider, &ctx).await;
+    let left = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed")
+        .len();
+    assert_eq!(
+        left, 0,
+        "the retention delete retired every delete row of the file it unlinked"
+    );
+}
+
 /// A file-based retention delete that unlinks a file after a small-file pass listed
 /// it and before the pass captures it makes the pass abort, not fail: no error, and no
 /// fall back to rewriting the whole table. The next pass merges what is left.

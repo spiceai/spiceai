@@ -4029,29 +4029,33 @@ impl MetadataCatalog for CayenneCatalog {
 
         const PREFIX: &str =
             "DELETE FROM cayenne_delete_file WHERE table_id = ?1 AND delete_file_id IN (";
+        // SQLite binds at most 32,766 parameters in one statement, one of them the
+        // table id. The chunks share one transaction, so every row goes or none.
+        const MAX_PARAMS: usize = 32_000;
 
         if delete_file_ids.is_empty() {
             return Ok(());
         }
-        let mut sql = String::with_capacity(PREFIX.len() + delete_file_ids.len() * 6 + 1);
-        sql.push_str(PREFIX);
-        for idx in 0..delete_file_ids.len() {
-            if idx > 0 {
-                sql.push_str(", ");
+        let txn = self.begin_transaction().await?;
+        for chunk in delete_file_ids.chunks(MAX_PARAMS - 1) {
+            let mut sql = String::with_capacity(PREFIX.len() + chunk.len() * 6 + 1);
+            sql.push_str(PREFIX);
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "?{}", idx + 2);
             }
-            let _ = write!(sql, "?{}", idx + 2);
-        }
-        sql.push(')');
+            sql.push(')');
 
-        let mut params = Vec::with_capacity(delete_file_ids.len() + 1);
-        params.push(MetastoreValue::Text(table_id.to_string()));
-        for id in delete_file_ids {
-            params.push(MetastoreValue::Text(id.clone()));
+            let mut params = Vec::with_capacity(chunk.len() + 1);
+            params.push(MetastoreValue::Text(table_id.to_string()));
+            for id in chunk {
+                params.push(MetastoreValue::Text(id.clone()));
+            }
+            txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
-
-        self.metastore
-            .execute_helper(ExecuteParams { sql: &sql, params })
-            .await
+        txn.commit().await
     }
 
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
