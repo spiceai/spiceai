@@ -264,7 +264,8 @@ impl FlightSqlService {
 
         // Pre-compute schema flight data once, matching the runtime's approach.
         let options = IpcWriteOptions::default();
-        let mut dict_tracker = DictionaryTracker::new(true);
+        // Batches may carry different dictionary values; a stream allows replacing them.
+        let mut dict_tracker = DictionaryTracker::new(false);
         let mut compression_context = IpcWriteContext::default();
         let encoder = IpcDataGenerator::default();
         let schema_ipc = IpcMessage(

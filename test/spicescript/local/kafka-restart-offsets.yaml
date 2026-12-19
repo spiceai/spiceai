@@ -1,0 +1,168 @@
+name: kafka-restart-offsets
+duration: 600s
+tags: [long]
+description: >
+  A Kafka append dataset on Cayenne resumes from the offsets its acceleration
+  stored, whatever the consumer group's committed offsets say, and loses or
+  repeats no message: after a clean restart, a group moved to the end of every
+  partition while spiced was down, a group deleted, one partition's group offset
+  rewound to its start, a kill under a steady producer, five restarts in a row,
+  and a stored offset that the topic's retention has passed. A topic deleted
+  and created again while spiced was down, so that every stored offset is
+  beyond the new log's end, delivers its new messages. Each answer is checked
+  against a PostgreSQL table that holds the messages produced.
+
+sources:
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+  ref: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-restart-offsets
+  datasets:
+    - from: kafka:t_${sources.kafka.namespace}
+      name: t
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: PLAINTEXT
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: ref }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      kafka: >-
+        rpk topic create t_${sources.kafka.namespace} -p 3 &&
+        for g in $(seq 1 300); do echo "{\"id\": $g, \"s\": \"first\"}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - source-exec:
+      ref: >-
+        CREATE TABLE t (id bigint, s text);
+        INSERT INTO t SELECT g, 'first' FROM generate_series(1, 300) g;
+  - start: {}
+  - &check
+    query: SELECT id, s FROM t
+    oracle-sql: SELECT id, s FROM t
+    eventually: 90s
+
+  # A clean restart repeats nothing.
+  - restart: {}
+  - wait-ready: { timeout: 120s }
+  - *check
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+    consistently: 10s
+
+  # The group moved to the end of every partition while spiced is down: the
+  # messages produced meanwhile are before the group's offsets, after the
+  # acceleration's.
+  - stop: {}
+  - source-exec:
+      kafka: >-
+        for g in $(seq 301 350); do echo "{\"id\": $g, \"s\": \"group at end\"}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - source-exec: { ref: "INSERT INTO t SELECT g, 'group at end' FROM generate_series(301, 350) g;" }
+  - source-exec:
+      kafka: >-
+        set -e; rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; 
+        groups=$(rpk group list | awk 'NR > 1 { print $2 }');
+        [ -n "$groups" ];
+        for g in $groups; do
+          for i in $(seq 1 90); do rpk group describe "$g" | grep -qE '^STATE +Empty' && break; sleep 1; done;
+          rpk group seek "$g" --to end;
+        done
+  - start: {}
+  - *check
+
+  # The group deleted.
+  - stop: {}
+  - source-exec:
+      kafka: >-
+        for g in $(seq 351 400); do echo "{\"id\": $g, \"s\": \"group deleted\"}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - source-exec: { ref: "INSERT INTO t SELECT g, 'group deleted' FROM generate_series(351, 400) g;" }
+  - source-exec:
+      kafka: >-
+        set -e; rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; 
+        groups=$(rpk group list | awk 'NR > 1 { print $2 }');
+        [ -n "$groups" ];
+        for g in $groups; do
+          for i in $(seq 1 90); do rpk group describe "$g" | grep -qE '^STATE +Empty' && break; sleep 1; done;
+          rpk group delete "$g";
+        done
+  - start: {}
+  - *check
+
+  # One partition's offset rewound to its start, the others at the end.
+  - stop: {}
+  - source-exec:
+      kafka: >-
+        for g in $(seq 401 450); do echo "{\"id\": $g, \"s\": \"one partition rewound\"}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - source-exec: { ref: "INSERT INTO t SELECT g, 'one partition rewound' FROM generate_series(401, 450) g;" }
+  - source-exec:
+      kafka: >-
+        set -e; rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; 
+        groups=$(rpk group list | awk 'NR > 1 { print $2 }');
+        [ -n "$groups" ];
+        for g in $groups; do
+          for i in $(seq 1 90); do rpk group describe "$g" | grep -qE '^STATE +Empty' && break; sleep 1; done;
+          printf 't_%s 1 0\n' "${sources.kafka.namespace}" > /tmp/rewind; rpk group seek "$g" --to-file /tmp/rewind;
+        done
+  - start: {}
+  - *check
+
+  # A kill under a steady producer, five times.
+  - background:
+      id: producer
+      concurrency: 1
+      every: 200ms
+      source-exec:
+        kafka: >-
+          echo "{\"id\": $((1000000 + ${round})), \"s\": \"steady\"}" | rpk topic produce t_${sources.kafka.namespace}
+  - kill-spiced: {}
+  - start: {}
+  - kill-spiced: {}
+  - start: {}
+  - restart: { kill: KILL }
+  - restart: {}
+  - restart: { kill: KILL }
+  - stop-background: { id: producer }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+    eventually: 90s
+    expect: {}
+  - query: SELECT count(*) - count(DISTINCT id) AS repeated FROM t
+    expect: { rows: [['0']] }
+    eventually: 90s
+  - query: SELECT count(*) AS steady FROM t WHERE s = 'steady'
+    expect: {}
+
+  # Offsets the topic's retention has passed: the stored ones are before the log
+  # start, and the messages retained after it arrive.
+  - stop: {}
+  - source-exec:
+      kafka: >-
+        for p in 0 1 2; do for g in $(seq $((2000001 + p * 20)) $((2000020 + p * 20))); do echo "{\"id\": $g, \"s\": \"retained or trimmed\"}"; done | rpk topic produce t_${sources.kafka.namespace} -p $p; done
+  - source-exec:
+      kafka: >-
+        rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; for p in 0 1 2; do
+          end=$(rpk topic describe t_${sources.kafka.namespace} -p | awk -v p=$p '$1 == p { print $NF }');
+          rpk topic trim-prefix t_${sources.kafka.namespace} -p $p -o $((end - 5)) --no-confirm || exit 1;
+        done
+  - start: {}
+  - query: SELECT count(*) - count(DISTINCT id) AS repeated FROM t
+    expect: { rows: [['0']] }
+    eventually: 60s
+  - query: SELECT count(*) AS late FROM t WHERE s = 'retained or trimmed'
+    expect: { rows: [['15']] }
+    eventually: 60s

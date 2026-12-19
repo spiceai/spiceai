@@ -1,0 +1,73 @@
+name: kafka-topic-recreated
+duration: 160s
+description: >
+  A Kafka append dataset whose topic is deleted and created again while spiced
+  is down, so that every offset the acceleration stored is beyond the new log's
+  end, loads the new topic's messages once they are produced, and keeps
+  loading them after a restart. The old rows stay in the acceleration, as an
+  append acceleration does not retract rows.
+
+sources:
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+
+variants:
+  sqlite: {}
+  object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-topic-recreated
+  datasets:
+    - from: kafka:t_${sources.kafka.namespace}
+      name: t
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: PLAINTEXT
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  compare-variants: false
+
+steps:
+  - source-exec:
+      kafka: >-
+        rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; rpk topic create t_${sources.kafka.namespace} -p 3 &&
+        for p in 0 1 2; do for g in $(seq $((1 + p * 100)) $((100 + p * 100))); do echo "{\"id\": $g, \"s\": \"old\"}"; done | rpk topic produce t_${sources.kafka.namespace} -p $p; done
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['300']] }
+    eventually: 60s
+
+  # The topic is deleted and created again, holding fewer messages than the
+  # acceleration stored offsets for.
+  - stop: {}
+  - source-exec:
+      kafka: >-
+        rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; rpk topic delete t_${sources.kafka.namespace} &&
+        rpk topic create t_${sources.kafka.namespace} -p 3 &&
+        for p in 0 1 2; do for g in $(seq $((1001 + p * 10)) $((1010 + p * 10))); do echo "{\"id\": $g, \"s\": \"new\"}"; done | rpk topic produce t_${sources.kafka.namespace} -p $p; done
+  - start: {}
+  - query: SELECT s, count(*) AS n FROM t GROUP BY s
+    expect: { rows: [['old', '300'], ['new', '30']] }
+    eventually: 60s
+  - source-exec:
+      kafka: >-
+        rpk() { command rpk "$@" -X brokers=127.0.0.1:9092; }; for g in $(seq 1101 1110); do echo "{\"id\": $g, \"s\": \"newer\"}"; done | rpk topic produce t_${sources.kafka.namespace} -p 1
+  - query: SELECT s, count(*) AS n FROM t GROUP BY s
+    expect: { rows: [['old', '300'], ['new', '30'], ['newer', '10']] }
+    eventually: 60s
+  - restart: {}
+  - query: SELECT s, count(*) AS n FROM t GROUP BY s
+    expect: { rows: [['old', '300'], ['new', '30'], ['newer', '10']] }
+    eventually: 60s
+  - query: SELECT s, count(*) AS n FROM t GROUP BY s
+    expect: { rows: [['old', '300'], ['new', '30'], ['newer', '10']] }
+    consistently: 10s

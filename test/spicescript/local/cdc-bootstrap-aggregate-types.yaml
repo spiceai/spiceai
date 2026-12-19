@@ -1,0 +1,141 @@
+name: cdc-bootstrap-aggregate-types
+duration: 300s
+tags: [long]
+description: >
+  A PostgreSQL CDC dataset (`refresh_mode: changes`) on Cayenne with maintained
+  aggregates over a decimal, a float, a smallint and a bigint column, grouped by
+  a nullable text column, loads its first rows from an initial snapshot into an
+  empty table and answers 18 queries as PostgreSQL does, over NULL group keys
+  and NULL values, negative numbers, values near the largest of a column's
+  type, and a group whose rows are all NULL. It does so after inserts, updates
+  that turn values and group keys to NULL and back, deletes that empty a group
+  and reinsert it, a restart and a kill. A dataset whose source table is empty
+  at its first load gets every row from the change stream, and answers the same.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  rows: ['0', '5000', '250000']
+
+variants:
+  sqlite-default: {}
+  object-native: object-native
+  memory:
+    datasets: { '*': { acceleration: { mode: memory } } }
+  file-durability:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_durability: file } } } }
+  flush-zero:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_mem_tier_min_flush_bytes: '0' } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-bootstrap-aggregate-types
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.m
+      name: m
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        maintained_aggregates:
+          - group_by: [g]
+            aggregates:
+              - { function: count }
+              - { function: count, column: d }
+              - { function: sum, column: d }
+              - { function: min, column: d }
+              - { function: max, column: d }
+              - { function: avg, column: d }
+              - { function: sum, column: s }
+              - { function: min, column: s }
+              - { function: max, column: s }
+              - { function: sum, column: f }
+              - { function: avg, column: f }
+              - { function: sum, column: b }
+              - { function: min, column: b }
+              - { function: max, column: b }
+          - group_by: [g]
+            filter_sql: d > 0
+            aggregates:
+              - { function: sum, column: d }
+              - { function: count }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE m (id bigint PRIMARY KEY, g text, d numeric(12,2), f double precision, s smallint, b bigint);
+        INSERT INTO m SELECT x,
+          CASE WHEN x % 9 = 0 THEN NULL ELSE 'g' || (x % 8) END,
+          CASE WHEN x % 5 = 0 THEN NULL ELSE ((x * 37) % 20001 - 10000)::numeric / 100 END,
+          CASE WHEN x % 6 = 0 THEN NULL ELSE ((x * 53) % 2001 - 1000)::double precision / 8 END,
+          CASE WHEN x % 4 = 0 THEN NULL ELSE ((x * 7) % 65001 - 32500)::smallint END,
+          CASE WHEN x % 7 = 0 THEN NULL WHEN x % 11 = 0 THEN 1000000000000000 - x WHEN x % 13 = 0 THEN -1000000000000000 + x ELSE (x::bigint * 1000003) % 1000000007 - 500000000 END
+        FROM generate_series(1, ${matrix.rows}) x;
+        -- A group whose rows are all NULL, and a group of one row.
+        INSERT INTO m VALUES (90000001, 'allnull', NULL, NULL, NULL, NULL), (90000002, 'allnull', NULL, NULL, NULL, NULL), (90000003, 'single', -0.01, -0.125, -1, -1), (90000005, 'g1', 5.00, 0.5, 5, 5), (90000006, 'maxb', 1.00, 1.0, 32767, 9223372036854775800), (90000007, 'minb', -1.00, -1.0, -32768, -9223372036854775800);
+  - start: { ready-timeout: 600s }
+  - assert-status: { dataset: m, ready: true }
+  - &check
+    corpus: ../corpus/cdc-bootstrap-aggregate-types.sql
+    eventually: 180s
+
+  # Values turn to NULL and back; group keys turn to NULL and back.
+  - source-exec:
+      src: |
+        UPDATE m SET d = NULL WHERE id % 3 = 0 AND id <= ${matrix.rows};
+        UPDATE m SET g = NULL WHERE id % 10 = 1 AND id <= ${matrix.rows};
+        UPDATE m SET d = 12.34, f = 0.5, s = 5, b = 5 WHERE id IN (90000001, 90000002);
+  - *check
+  - source-exec:
+      src: |
+        UPDATE m SET d = (id % 100)::numeric WHERE d IS NULL AND id <= ${matrix.rows};
+        UPDATE m SET g = 'g' || (id % 8) WHERE g IS NULL AND id % 10 = 1 AND id <= ${matrix.rows};
+        UPDATE m SET d = NULL, f = NULL, s = NULL, b = NULL WHERE id IN (90000001, 90000002);
+  - *check
+
+  # Extremes retracted, a group emptied, and the same group inserted again.
+  - source-exec:
+      src: |
+        DELETE FROM m WHERE id IN (SELECT id FROM m WHERE g = 'g1' AND d IS NOT NULL ORDER BY d DESC LIMIT 3);
+        DELETE FROM m WHERE id IN (SELECT id FROM m WHERE g = 'g2' AND b IS NOT NULL ORDER BY b LIMIT 3);
+        DELETE FROM m WHERE g = 'single';
+  - *check
+  - source-exec:
+      src: |
+        INSERT INTO m VALUES (90000003, 'single', 9999999999.99, 1e100, 32767, 4000000000000000000);
+        INSERT INTO m VALUES (90000004, 'single', -9999999999.99, -1e100, -32768, -4000000000000000000);
+  - *check
+
+  # Inserts, after a restart.
+  - restart: {}
+  - wait-ready: { timeout: 300s }
+  - *check
+  - source-exec:
+      src: |
+        INSERT INTO m SELECT 1000000 + x, CASE WHEN x % 4 = 0 THEN NULL ELSE 'n' || (x % 3) END, (x % 777)::numeric / 10, x / 3.0, (x % 100)::smallint, x * 1000 FROM generate_series(1, 2000) x;
+  - *check
+
+  # A kill, with changes made while spiced is down.
+  - kill-spiced: {}
+  - source-exec:
+      src: |
+        UPDATE m SET d = d + 1 WHERE id % 4 = 0 AND d IS NOT NULL AND id <= ${matrix.rows};
+        DELETE FROM m WHERE id % 17 = 0 AND id <= ${matrix.rows};
+        INSERT INTO m SELECT 2000000 + x, 'down', x::numeric, x, 1, x FROM generate_series(1, 100) x;
+  - start: { ready-timeout: 600s }
+  - *check
+  - assert-status: { dataset: m, ready: true }
+  - assert-log:
+      lacks: ['panicked at']

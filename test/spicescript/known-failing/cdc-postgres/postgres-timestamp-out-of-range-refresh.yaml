@@ -1,0 +1,52 @@
+# Known failing: a PostgreSQL `timestamp` after the year 2262 (such as the
+# sentinel 9999-12-31) is held as a nanosecond timestamp, which cannot hold it.
+# A CDC dataset whose table has one at its first load is in `Error` with
+# "timestamp ... out of nanosecond range"; a full-refresh dataset is in
+# `Error` with "Integer overflow when converting u128 to i64 ... Report a bug to
+# request support".
+name: postgres-timestamp-out-of-range-refresh
+duration: 90s
+description: >
+  A PostgreSQL table with a sentinel timestamp (9999-12-31 23:59:59) loads into
+  a Cayenne acceleration by change capture and by full refresh, and answers
+  as PostgreSQL does.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-timestamp-out-of-range-refresh
+  datasets:
+    - from: postgres:public.s
+      name: s_changes
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: postgres:public.s
+      name: s_full
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE s (id bigint PRIMARY KEY, ts timestamp, v text);
+        INSERT INTO s VALUES (1, '2020-01-01 00:00:00', 'ok'), (2, '9999-12-31 23:59:59', 'sentinel'), (3, '2262-04-12 00:00:00', 'just past the range');
+  - start: { ready-timeout: 120s }
+  - assert-status: { dataset: s_changes, ready: true }
+  - assert-status: { dataset: s_full, ready: true }
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM s_changes
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM s
+    eventually: 30s
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM s_full
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM s
+    eventually: 30s

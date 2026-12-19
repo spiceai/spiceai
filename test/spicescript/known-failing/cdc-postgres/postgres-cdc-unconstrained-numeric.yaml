@@ -1,0 +1,74 @@
+# Known failing: a PostgreSQL `numeric` with no declared precision holding a
+# value of 19 or more digits (such as 9223372036854775807) fails the CDC initial snapshot ("bootstrap numeric
+# parse ...: number too large to fit in target type"), and the dataset stays in
+# `Error`, though the value fits a 128-bit decimal.
+name: postgres-cdc-unconstrained-numeric
+duration: 60s
+description: >
+  A PostgreSQL CDC dataset over a table whose `numeric` column has no declared
+  precision loads values of 5, 18, 19, 20 and 28 digits, and answers as
+  PostgreSQL does.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-unconstrained-numeric
+  datasets:
+    - from: postgres:public.n5
+      name: n5
+      params: ${sources.src.params}
+      acceleration: &cdc { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: postgres:public.n18
+      name: n18
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.n19
+      name: n19
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.n20
+      name: n20
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.n28
+      name: n28
+      params: ${sources.src.params}
+      acceleration: *cdc
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE n5 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n5 VALUES (1, 12345), (2, -12345), (3, 0), (4, 1.25);
+        CREATE TABLE n18 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n18 VALUES (1, 123456789012345678), (2, -123456789012345678), (3, 0), (4, 1.25);
+        CREATE TABLE n19 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n19 VALUES (1, 9223372036854775807), (2, -9223372036854775807), (3, 0), (4, 1.25);
+        CREATE TABLE n20 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n20 VALUES (1, 12345678901234567890), (2, -12345678901234567890), (3, 0), (4, 1.25);
+        CREATE TABLE n28 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n28 VALUES (1, 1234567890123456789012345678), (2, -1234567890123456789012345678), (3, 0), (4, 1.25);
+  - start: { ready: false }
+  - query: SELECT id, x FROM n5
+    eventually: 30s
+  - query: SELECT id, x FROM n18
+    eventually: 30s
+  - query: SELECT id, x FROM n19
+    eventually: 30s
+  - query: SELECT id, x FROM n20
+    eventually: 30s
+  - query: SELECT id, x FROM n28
+    eventually: 30s
+  - assert-status: { dataset: n19, ready: true }
+  - assert-status: { dataset: n20, ready: true }
+  - assert-status: { dataset: n28, ready: true }

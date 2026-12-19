@@ -1,0 +1,377 @@
+name: cdc-delete-key-edge-values
+duration: 400s
+tags: [long]
+description: >
+  PostgreSQL CDC datasets (`refresh_mode: changes`) on Cayenne keyed by one
+  column, applying changes to the extremes and look-alikes of its type: text
+  that is empty, one space, differs in case, in trailing spaces and in Unicode
+  form, and 1,000 characters long; a fixed-width char with padding; a numeric
+  with and without a scale and with 18 digits; the extremes of bigint and
+  smallint; dates, timestamps and times at their limits and a microsecond
+  either side; a timestamptz given in two offsets; the nil and the largest
+  uuid; empty, one-byte and 500-byte bytea; and both booleans. Each key is
+  updated, deleted, changed, deleted again and inserted again, in separate
+  transactions and in one, across a restart and a kill, and every answer is
+  PostgreSQL's.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite-default: {}
+  object-native: object-native
+  file-durability:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_durability: file } } } }
+  memory:
+    datasets: { '*': { acceleration: { mode: memory } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-delete-key-edge-values
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.k_text
+      name: k_text
+      params: ${sources.src.params}
+      acceleration: &acc_k_text { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_bpchar
+      name: k_bpchar
+      params: ${sources.src.params}
+      acceleration: &acc_k_bpchar { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_numeric
+      name: k_numeric
+      params: ${sources.src.params}
+      acceleration: &acc_k_numeric { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_numeric4
+      name: k_numeric4
+      params: ${sources.src.params}
+      acceleration: &acc_k_numeric4 { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_int8
+      name: k_int8
+      params: ${sources.src.params}
+      acceleration: &acc_k_int8 { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_int2
+      name: k_int2
+      params: ${sources.src.params}
+      acceleration: &acc_k_int2 { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_date
+      name: k_date
+      params: ${sources.src.params}
+      acceleration: &acc_k_date { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_ts
+      name: k_ts
+      params: ${sources.src.params}
+      acceleration: &acc_k_ts { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_tstz
+      name: k_tstz
+      params: ${sources.src.params}
+      acceleration: &acc_k_tstz { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_time
+      name: k_time
+      params: ${sources.src.params}
+      acceleration: &acc_k_time { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_uuid
+      name: k_uuid
+      params: ${sources.src.params}
+      acceleration: &acc_k_uuid { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_bytea
+      name: k_bytea
+      params: ${sources.src.params}
+      acceleration: &acc_k_bytea { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.k_bool
+      name: k_bool
+      params: ${sources.src.params}
+      acceleration: &acc_k_bool { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE k_text (k text PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_text VALUES
+          ('', 0, 'v0'),
+          (' ', 1, 'v1'),
+          ('a', 2, 'v2'),
+          ('A', 3, 'v3'),
+          ('a ', 4, 'v4'),
+          ('é', 5, 'v5'),
+          (E'e\u0301', 6, 'v6'),
+          ('ß', 7, 'v7'),
+          ('SS', 8, 'v8'),
+          (repeat('x', 1000), 9, 'v9'),
+          ('with ''quote'' and \\ slash', 10, 'v10'),
+          ('NULL', 11, 'v11'),
+          ('0', 12, 'v12');
+        CREATE TABLE k_bpchar (k char(8) PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_bpchar VALUES
+          ('a', 0, 'v0'),
+          ('A', 1, 'v1'),
+          ('ab', 2, 'v2'),
+          ('abc     ', 3, 'v3'),
+          ('12345678', 4, 'v4'),
+          ('é', 5, 'v5');
+        CREATE TABLE k_numeric (k numeric PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_numeric VALUES
+          (0, 0, 'v0'),
+          (1.5, 1, 'v1'),
+          (-1.5, 2, 'v2'),
+          (123456789012345678, 3, 'v3'),
+          (0.000000000000000001, 4, 'v4'),
+          (10000000000, 5, 'v5');
+        CREATE TABLE k_numeric4 (k numeric(20,4) PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_numeric4 VALUES
+          (0, 0, 'v0'),
+          (1.5, 1, 'v1'),
+          (-1.5, 2, 'v2'),
+          (99999999999999.9999, 3, 'v3'),
+          (-99999999999999.9999, 4, 'v4'),
+          (0.0001, 5, 'v5');
+        CREATE TABLE k_int8 (k bigint PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_int8 VALUES
+          (0, 0, 'v0'),
+          (1, 1, 'v1'),
+          (-1, 2, 'v2'),
+          (9223372036854775807, 3, 'v3'),
+          (-9223372036854775808, 4, 'v4'),
+          (4294967296, 5, 'v5');
+        CREATE TABLE k_int2 (k smallint PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_int2 VALUES
+          (0, 0, 'v0'),
+          (1, 1, 'v1'),
+          (-1, 2, 'v2'),
+          (32767, 3, 'v3'),
+          (-32768, 4, 'v4');
+        CREATE TABLE k_date (k date PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_date VALUES
+          (DATE '0001-01-01', 0, 'v0'),
+          (DATE '1677-09-21', 1, 'v1'),
+          (DATE '1970-01-01', 2, 'v2'),
+          (DATE '2000-02-29', 3, 'v3'),
+          (DATE '2262-04-11', 4, 'v4'),
+          (DATE '9999-12-31', 5, 'v5');
+        CREATE TABLE k_ts (k timestamp PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_ts VALUES
+          (TIMESTAMP '1677-09-21 00:12:44', 0, 'v0'),
+          (TIMESTAMP '1969-12-31 23:59:59.999999', 1, 'v1'),
+          (TIMESTAMP '1970-01-01 00:00:00', 2, 'v2'),
+          (TIMESTAMP '2000-01-01 00:00:00.000001', 3, 'v3'),
+          (TIMESTAMP '2262-04-11 23:47:16.854775', 4, 'v4');
+        CREATE TABLE k_tstz (k timestamptz PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_tstz VALUES
+          (TIMESTAMPTZ '1677-09-21 00:12:44+00', 0, 'v0'),
+          (TIMESTAMPTZ '1970-01-01 00:00:00+00', 1, 'v1'),
+          (TIMESTAMPTZ '2000-01-01 00:00:00.000001+00', 2, 'v2'),
+          (TIMESTAMPTZ '2000-01-01 05:30:00.000002+05:30', 3, 'v3'),
+          (TIMESTAMPTZ '2262-04-11 23:47:16.854775+00', 4, 'v4');
+        CREATE TABLE k_time (k time PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_time VALUES
+          (TIME '00:00:00', 0, 'v0'),
+          (TIME '00:00:00.000001', 1, 'v1'),
+          (TIME '12:34:56.789012', 2, 'v2'),
+          (TIME '23:59:59.999999', 3, 'v3');
+        CREATE TABLE k_uuid (k uuid PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_uuid VALUES
+          ('00000000-0000-0000-0000-000000000000', 0, 'v0'),
+          ('ffffffff-ffff-ffff-ffff-ffffffffffff', 1, 'v1'),
+          ('123e4567-e89b-12d3-a456-426614174000', 2, 'v2'),
+          ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 3, 'v3');
+        CREATE TABLE k_bytea (k bytea PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_bytea VALUES
+          (''::bytea, 0, 'v0'),
+          ('\x00'::bytea, 1, 'v1'),
+          ('\x0000'::bytea, 2, 'v2'),
+          ('\xff'::bytea, 3, 'v3'),
+          ('\x00ff00'::bytea, 4, 'v4'),
+          (decode(repeat('ab', 500), 'hex'), 5, 'v5');
+        CREATE TABLE k_bool (k boolean PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO k_bool VALUES
+          (true, 0, 'v0'),
+          (false, 1, 'v1');
+  - start: { ready-timeout: 300s }
+  - assert-status: { dataset: k_text, ready: true }
+  - assert-status: { dataset: k_bpchar, ready: true }
+  - assert-status: { dataset: k_numeric, ready: true }
+  - assert-status: { dataset: k_numeric4, ready: true }
+  - assert-status: { dataset: k_int8, ready: true }
+  - assert-status: { dataset: k_int2, ready: true }
+  - assert-status: { dataset: k_date, ready: true }
+  - assert-status: { dataset: k_ts, ready: true }
+  - assert-status: { dataset: k_tstz, ready: true }
+  - assert-status: { dataset: k_time, ready: true }
+  - assert-status: { dataset: k_uuid, ready: true }
+  - assert-status: { dataset: k_bytea, ready: true }
+  - assert-status: { dataset: k_bool, ready: true }
+  - &check
+    corpus: ../corpus/cdc-delete-key-edge-values.sql
+    eventually: 60s
+
+  # Updates of the other columns.
+  - source-exec:
+      src: |
+        UPDATE k_text SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_bpchar SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_numeric SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_numeric4 SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_int8 SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_int2 SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_date SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_ts SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_tstz SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_time SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_uuid SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_bytea SET v = 'updated' WHERE i % 2 = 0;
+        UPDATE k_bool SET v = 'updated' WHERE i % 2 = 0;
+  - *check
+
+  # The first key of each table deleted.
+  - source-exec:
+      src: |
+        DELETE FROM k_text WHERE i = 0;
+        DELETE FROM k_bpchar WHERE i = 0;
+        DELETE FROM k_numeric WHERE i = 0;
+        DELETE FROM k_numeric4 WHERE i = 0;
+        DELETE FROM k_int8 WHERE i = 0;
+        DELETE FROM k_int2 WHERE i = 0;
+        DELETE FROM k_date WHERE i = 0;
+        DELETE FROM k_ts WHERE i = 0;
+        DELETE FROM k_tstz WHERE i = 0;
+        DELETE FROM k_time WHERE i = 0;
+        DELETE FROM k_uuid WHERE i = 0;
+        DELETE FROM k_bytea WHERE i = 0;
+        DELETE FROM k_bool WHERE i = 0;
+  - *check
+
+  # The last key deleted.
+  - source-exec:
+      src: |
+        DELETE FROM k_text WHERE i = 12;
+        DELETE FROM k_bpchar WHERE i = 5;
+        DELETE FROM k_numeric WHERE i = 5;
+        DELETE FROM k_numeric4 WHERE i = 5;
+        DELETE FROM k_int8 WHERE i = 5;
+        DELETE FROM k_int2 WHERE i = 4;
+        DELETE FROM k_date WHERE i = 5;
+        DELETE FROM k_ts WHERE i = 4;
+        DELETE FROM k_tstz WHERE i = 4;
+        DELETE FROM k_time WHERE i = 3;
+        DELETE FROM k_uuid WHERE i = 3;
+        DELETE FROM k_bytea WHERE i = 5;
+  - *check
+
+  # A key changed to another value.
+  - source-exec:
+      src: |
+        UPDATE k_text SET k = 'spare key', v = 'key moved' WHERE i = 1;
+        UPDATE k_bpchar SET k = 'spare', v = 'key moved' WHERE i = 1;
+        UPDATE k_numeric SET k = 42, v = 'key moved' WHERE i = 1;
+        UPDATE k_numeric4 SET k = 42, v = 'key moved' WHERE i = 1;
+        UPDATE k_int8 SET k = 42, v = 'key moved' WHERE i = 1;
+        UPDATE k_int2 SET k = 42, v = 'key moved' WHERE i = 1;
+        UPDATE k_date SET k = DATE '2024-06-01', v = 'key moved' WHERE i = 1;
+        UPDATE k_ts SET k = TIMESTAMP '2024-06-01 12:00:00', v = 'key moved' WHERE i = 1;
+        UPDATE k_tstz SET k = TIMESTAMPTZ '2024-06-01 12:00:00+00', v = 'key moved' WHERE i = 1;
+        UPDATE k_time SET k = TIME '01:02:03', v = 'key moved' WHERE i = 1;
+        UPDATE k_uuid SET k = '11111111-2222-3333-4444-555555555555', v = 'key moved' WHERE i = 1;
+        UPDATE k_bytea SET k = '\xc0ffee'::bytea, v = 'key moved' WHERE i = 1;
+  - *check
+
+  # The deleted keys inserted again.
+  - source-exec:
+      src: |
+        INSERT INTO k_text VALUES ('', 0, 'reinserted'), ('0', 12, 'reinserted');
+        INSERT INTO k_bpchar VALUES ('a', 0, 'reinserted'), ('é', 5, 'reinserted');
+        INSERT INTO k_numeric VALUES (0, 0, 'reinserted'), (10000000000, 5, 'reinserted');
+        INSERT INTO k_numeric4 VALUES (0, 0, 'reinserted'), (0.0001, 5, 'reinserted');
+        INSERT INTO k_int8 VALUES (0, 0, 'reinserted'), (4294967296, 5, 'reinserted');
+        INSERT INTO k_int2 VALUES (0, 0, 'reinserted'), (-32768, 4, 'reinserted');
+        INSERT INTO k_date VALUES (DATE '0001-01-01', 0, 'reinserted'), (DATE '9999-12-31', 5, 'reinserted');
+        INSERT INTO k_ts VALUES (TIMESTAMP '1677-09-21 00:12:44', 0, 'reinserted'), (TIMESTAMP '2262-04-11 23:47:16.854775', 4, 'reinserted');
+        INSERT INTO k_tstz VALUES (TIMESTAMPTZ '1677-09-21 00:12:44+00', 0, 'reinserted'), (TIMESTAMPTZ '2262-04-11 23:47:16.854775+00', 4, 'reinserted');
+        INSERT INTO k_time VALUES (TIME '00:00:00', 0, 'reinserted'), (TIME '23:59:59.999999', 3, 'reinserted');
+        INSERT INTO k_uuid VALUES ('00000000-0000-0000-0000-000000000000', 0, 'reinserted'), ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 3, 'reinserted');
+        INSERT INTO k_bytea VALUES (''::bytea, 0, 'reinserted'), (decode(repeat('ab', 500), 'hex'), 5, 'reinserted');
+        INSERT INTO k_bool VALUES (true, 0, 'reinserted');
+  - *check
+
+  - restart: {}
+  - wait-ready: { timeout: 300s }
+  - *check
+
+  # Each key deleted and inserted again in one transaction.
+  - source-exec:
+      src: |
+        BEGIN;
+        DELETE FROM k_text WHERE i = 0;
+        INSERT INTO k_text VALUES ('', 0, 'again in one transaction');
+        DELETE FROM k_bpchar WHERE i = 0;
+        INSERT INTO k_bpchar VALUES ('a', 0, 'again in one transaction');
+        DELETE FROM k_numeric WHERE i = 0;
+        INSERT INTO k_numeric VALUES (0, 0, 'again in one transaction');
+        DELETE FROM k_numeric4 WHERE i = 0;
+        INSERT INTO k_numeric4 VALUES (0, 0, 'again in one transaction');
+        DELETE FROM k_int8 WHERE i = 0;
+        INSERT INTO k_int8 VALUES (0, 0, 'again in one transaction');
+        DELETE FROM k_int2 WHERE i = 0;
+        INSERT INTO k_int2 VALUES (0, 0, 'again in one transaction');
+        DELETE FROM k_date WHERE i = 0;
+        INSERT INTO k_date VALUES (DATE '0001-01-01', 0, 'again in one transaction');
+        DELETE FROM k_ts WHERE i = 0;
+        INSERT INTO k_ts VALUES (TIMESTAMP '1677-09-21 00:12:44', 0, 'again in one transaction');
+        DELETE FROM k_tstz WHERE i = 0;
+        INSERT INTO k_tstz VALUES (TIMESTAMPTZ '1677-09-21 00:12:44+00', 0, 'again in one transaction');
+        DELETE FROM k_time WHERE i = 0;
+        INSERT INTO k_time VALUES (TIME '00:00:00', 0, 'again in one transaction');
+        DELETE FROM k_uuid WHERE i = 0;
+        INSERT INTO k_uuid VALUES ('00000000-0000-0000-0000-000000000000', 0, 'again in one transaction');
+        DELETE FROM k_bytea WHERE i = 0;
+        INSERT INTO k_bytea VALUES (''::bytea, 0, 'again in one transaction');
+        DELETE FROM k_bool WHERE i = 0;
+        INSERT INTO k_bool VALUES (true, 0, 'again in one transaction');
+        COMMIT;
+  - *check
+
+  - kill-spiced: {}
+  - source-exec:
+      src: |
+        DELETE FROM k_text WHERE i = 2;
+        DELETE FROM k_bpchar WHERE i = 2;
+        DELETE FROM k_numeric WHERE i = 2;
+        DELETE FROM k_numeric4 WHERE i = 2;
+        DELETE FROM k_int8 WHERE i = 2;
+        DELETE FROM k_int2 WHERE i = 2;
+        DELETE FROM k_date WHERE i = 2;
+        DELETE FROM k_ts WHERE i = 2;
+        DELETE FROM k_tstz WHERE i = 2;
+        DELETE FROM k_time WHERE i = 2;
+        DELETE FROM k_uuid WHERE i = 2;
+        DELETE FROM k_bytea WHERE i = 2;
+        DELETE FROM k_bool WHERE i = 2;
+  - start: { ready-timeout: 300s }
+  - *check
+
+  # Every row deleted.
+  - source-exec:
+      src: |
+        DELETE FROM k_text;
+        DELETE FROM k_bpchar;
+        DELETE FROM k_numeric;
+        DELETE FROM k_numeric4;
+        DELETE FROM k_int8;
+        DELETE FROM k_int2;
+        DELETE FROM k_date;
+        DELETE FROM k_ts;
+        DELETE FROM k_tstz;
+        DELETE FROM k_time;
+        DELETE FROM k_uuid;
+        DELETE FROM k_bytea;
+        DELETE FROM k_bool;
+  - corpus: ../corpus/cdc-delete-key-edge-values-empty.sql
+    eventually: 60s
+  - assert-log:
+      lacks: ['panicked at', 'Primary key type not yet supported']

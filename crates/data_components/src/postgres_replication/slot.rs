@@ -120,11 +120,12 @@ pub struct SlotInfo {
     /// thrown away and where there was none to throw away, and acting on it moves
     /// floors that are still owed their changes (#12609).
     pub history: SlotHistory,
-    /// `GENERATED` columns of the source table. Postgres does not publish
-    /// generated columns over logical replication (they are absent from
-    /// pgoutput `Relation` messages), so the WAL path must tolerate their
-    /// absence — the initial snapshot still captures their values, but
-    /// replicated changes apply them as NULL.
+    /// `GENERATED` columns of the source table that the publication does not
+    /// send. Before `PostgreSQL` 18, or without `publish_generated_columns`,
+    /// they are absent from pgoutput `Relation` messages, so the WAL path must
+    /// tolerate their absence — the initial snapshot still captures their
+    /// values, but replicated changes apply them as NULL. Empty when the
+    /// publication sends them.
     pub generated_columns: Vec<String>,
     /// What the source server will do on its own about this slot, read during
     /// setup.
@@ -271,6 +272,12 @@ pub async fn setup_shared_member(
                 let table_added =
                     ensure_publication(&client, &params.publication_name, schema_name, table_name)
                         .await?;
+                let generated_columns = unpublished_generated_columns(
+                    &client,
+                    &params.publication_name,
+                    generated_columns,
+                )
+                .await?;
                 // After `ensure_publication`, which both adds this member's
                 // table and repairs a publication missing
                 // `publish_via_partition_root` — with that option set,
@@ -397,6 +404,8 @@ async fn do_setup(
         .await?
         .generated_columns;
     ensure_publication(client, &params.publication_name, schema_name, table_name).await?;
+    let generated_columns =
+        unpublished_generated_columns(client, &params.publication_name, generated_columns).await?;
     let mut slot = ensure_slot(client, params, history).await?;
     slot.generated_columns = generated_columns;
     Ok(slot)
@@ -1045,6 +1054,7 @@ async fn ensure_publication(
         // a partitioned table's changes to each leaf partition, which the
         // shared router — keyed by the parent's name — silently drops (#11290).
         ensure_publish_via_partition_root(client, publication_name).await?;
+        ensure_publish_generated_columns(client, publication_name).await?;
 
         // Verify the publication includes our table; if not, add it.
         let has_table =
@@ -1096,7 +1106,103 @@ async fn ensure_publication(
         );
         ignore_duplicate_object(client.simple_query(&add).await)?;
     }
+    // After the table is a member, for a publication created above or by the
+    // replica that won the race.
+    ensure_publish_generated_columns(client, publication_name).await?;
     Ok(true)
+}
+
+/// `server_version_num` of `PostgreSQL` 18.0, the first release that can
+/// publish generated columns.
+const PG_18: i32 = 180_000;
+
+/// Make the publication send stored generated columns in the change stream.
+///
+/// Without `publish_generated_columns = stored`, pgoutput leaves them out of
+/// the stream, so replicated rows would hold NULL for them. The option exists
+/// from `PostgreSQL` 18; older servers cannot send them, and the caller keeps
+/// the generated columns as expected-absent. Like
+/// [`ensure_publish_via_partition_root`], a publication Spice does not own is
+/// left as it is.
+async fn ensure_publish_generated_columns(
+    client: &tokio_postgres::Client,
+    publication_name: &str,
+) -> Result<()> {
+    if !server_supports_generated_column_publication(client).await?
+        || publishes_generated_columns(client, publication_name).await?
+    {
+        return Ok(());
+    }
+
+    let stmt = format!(
+        "ALTER PUBLICATION {pub} SET (publish_generated_columns = stored)",
+        pub = quote_ident(publication_name),
+    );
+    match client.simple_query(&stmt).await {
+        Ok(_) => Ok(()),
+        Err(e)
+            if e.as_db_error()
+                .is_some_and(|db| db.code().code() == "42501") =>
+        {
+            tracing::warn!(
+                publication = %publication_name,
+                "Cannot set publish_generated_columns on a publication Spice does not \
+                 own; generated columns of the source tables will be NULL in replicated \
+                 changes. Set publish_generated_columns = stored or grant ownership."
+            );
+            Ok(())
+        }
+        Err(e)
+            if is_concurrent_catalog_update(&e)
+                && publishes_generated_columns(client, publication_name).await? =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e).context(SetupExecSnafu),
+    }
+}
+
+async fn server_supports_generated_column_publication(
+    client: &tokio_postgres::Client,
+) -> Result<bool> {
+    let version: i32 = client
+        .query_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .context(SetupExecSnafu)?
+        .get(0);
+    Ok(version >= PG_18)
+}
+
+/// Whether the publication sends stored generated columns
+/// (`pg_publication.pubgencols = 's'`, `PostgreSQL` 18+).
+async fn publishes_generated_columns(
+    client: &tokio_postgres::Client,
+    publication_name: &str,
+) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT pubgencols::text = 's' FROM pg_publication WHERE pubname = $1",
+            &[&publication_name],
+        )
+        .await
+        .context(SetupExecSnafu)?
+        .get(0))
+}
+
+/// The generated columns the change stream still omits: all of them unless the
+/// publication sends them.
+async fn unpublished_generated_columns(
+    client: &tokio_postgres::Client,
+    publication_name: &str,
+    generated_columns: Vec<String>,
+) -> Result<Vec<String>> {
+    if generated_columns.is_empty()
+        || (server_supports_generated_column_publication(client).await?
+            && publishes_generated_columns(client, publication_name).await?)
+    {
+        return Ok(Vec::new());
+    }
+    Ok(generated_columns)
 }
 
 /// Ensure an existing publication publishes partitioned-table changes under the

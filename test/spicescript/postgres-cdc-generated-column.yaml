@@ -1,0 +1,45 @@
+# Guards that a stored generated column of a PostgreSQL table keeps its value
+# in rows that arrive through the change stream. The publication must send
+# generated columns (PostgreSQL 18 `publish_generated_columns = stored`); the
+# rows of the initial snapshot always have them.
+name: postgres-cdc-generated-column
+duration: 60s
+description: >
+  A PostgreSQL CDC dataset over a table with a stored generated column holds
+  the generated values of the rows inserted and updated after its snapshot, as
+  PostgreSQL does.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-generated-column
+  datasets:
+    - from: postgres:public.g
+      name: g
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE g (id bigint PRIMARY KEY, a int NOT NULL, b int NOT NULL, total int GENERATED ALWAYS AS (a + b) STORED);
+        INSERT INTO g (id, a, b) SELECT n, n, n * 2 FROM generate_series(1, 10) n;
+  - start: {}
+  - query: SELECT id, a, b, total FROM g
+    eventually: 30s
+  - source-exec:
+      src: |
+        INSERT INTO g (id, a, b) VALUES (11, 11, 22);
+        UPDATE g SET a = a + 100 WHERE id = 2;
+  - query: SELECT id, a, b, total FROM g
+    eventually: 30s

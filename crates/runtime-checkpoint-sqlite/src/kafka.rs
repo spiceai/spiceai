@@ -227,6 +227,35 @@ impl KafkaCheckpointStore for SqliteKafkaCheckpointStore {
 
         Ok(())
     }
+
+    async fn reset_offsets(&self) -> Result<(), CheckpointError> {
+        let dataset_name = self.dataset_name.clone();
+        let schema_needs_ensure = self.schema_ensured.needs_ensure();
+
+        let conn_sync = self.pool.connect_sync();
+        let Some(conn) = conn_sync.as_any().downcast_ref::<SqliteConnection>() else {
+            return Err(downcast_failed());
+        };
+
+        conn.conn
+            .call(move |conn| {
+                if schema_needs_ensure {
+                    ensure_kafka_tables(conn)?;
+                }
+                conn.execute(
+                    &format!("DELETE FROM {KAFKA_OFFSETS_TABLE_NAME} WHERE dataset_name = ?1"),
+                    [&dataset_name],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await
+            .map_err(store_error)?;
+
+        if schema_needs_ensure {
+            self.schema_ensured.mark_ensured();
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn ensure_kafka_tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -595,5 +624,42 @@ mod tests {
             .find(|o| o.partition == 0)
             .expect("partition 0 present");
         assert_eq!(p0.offset, 500, "backward offset must not overwrite");
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_reset_offsets_clears_offsets_and_keeps_metadata() {
+        let (pool, _temp_dir) = temp_pool("test_sqlite_reset_offsets").await;
+        let kafka_sys =
+            SqliteKafkaCheckpointStore::new(Arc::clone(&pool), "test_sqlite_reset_offsets".into());
+        let metadata = create_test_metadata();
+        kafka_sys.upsert(&metadata).await.expect("seed metadata");
+        kafka_sys
+            .upsert_offsets(&[KafkaOffset {
+                topic: "test-topic".to_string(),
+                partition: 1,
+                offset: 500,
+            }])
+            .await
+            .expect("forward upsert");
+
+        kafka_sys.reset_offsets().await.expect("reset offsets");
+
+        let retrieved = kafka_sys.get().await.expect("retrieve").expect("exist");
+        assert!(retrieved.offsets.is_empty(), "offsets must be removed");
+        assert_eq!(retrieved.consumer_group_id, metadata.consumer_group_id);
+        assert_eq!(retrieved.schema_json, metadata.schema_json);
+
+        // After a reset a lower offset is accepted, as the `MAX()` has no row to keep.
+        kafka_sys
+            .upsert_offsets(&[KafkaOffset {
+                topic: "test-topic".to_string(),
+                partition: 1,
+                offset: 3,
+            }])
+            .await
+            .expect("upsert after reset");
+        let retrieved = kafka_sys.get().await.expect("retrieve").expect("exist");
+        assert_eq!(retrieved.offsets.len(), 1);
+        assert_eq!(retrieved.offsets[0].offset, 3);
     }
 }
