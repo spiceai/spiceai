@@ -93,8 +93,7 @@ impl ElasticsearchFullTextConnector {
         let raw_params: std::collections::HashMap<String, String> = fts_store
             .params
             .as_ref()
-            .map(spicepod::param::Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(spicepod::param::Params::as_string_map);
 
         let secret_sources =
             normalize_elasticsearch_prefix(secret_sources_from_templates(&raw_params));
@@ -339,6 +338,5 @@ fn on_zero_results(dataset: &DatasetSpec) -> ZeroResultsAction {
     dataset
         .acceleration
         .as_ref()
-        .map(|acceleration| acceleration.on_zero_results.clone())
-        .unwrap_or_default()
+        .map_or_default(|acceleration| acceleration.on_zero_results.clone())
 }

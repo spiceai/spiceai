@@ -1157,9 +1157,8 @@ impl CayenneTableProvider {
             .into_iter()
             .map(|(name, size)| {
                 let record = self.uncommitted_files().written_record(&name);
-                let (statistics, partition_values) = record
-                    .map(|record| (record.statistics, record.partition_values))
-                    .unwrap_or_default();
+                let (statistics, partition_values) =
+                    record.map_or_default(|record| (record.statistics, record.partition_values));
                 StagedFile {
                     name,
                     size,
@@ -1184,8 +1183,7 @@ impl CayenneTableProvider {
             ndv_sketches,
             partition_spec: self
                 .partition_key()
-                .map(super::partition_key::PartitionKey::spec)
-                .unwrap_or_default(),
+                .map_or_default(super::partition_key::PartitionKey::spec),
             written_not_before_ms,
         })
     }

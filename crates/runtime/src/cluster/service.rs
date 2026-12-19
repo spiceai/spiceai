@@ -588,8 +588,7 @@ impl ClusterService for ClusterServiceImpl {
         let otlp_metrics = self
             .metrics_reader
             .as_ref()
-            .map(MetricsReader::collect_otlp)
-            .unwrap_or_default();
+            .map_or_default(MetricsReader::collect_otlp);
 
         Ok(Response::new(GetMetricsResponse { otlp_metrics }))
     }
@@ -1356,16 +1355,13 @@ async fn handle_partitions_loaded(
         Arc::<str>::clone(&resolved.table),
     );
 
-    let partition_expr_bytes: std::collections::HashSet<bytes::Bytes> = loaded
-        .partition_expr_bytes
-        .as_ref()
-        .map(|arr| {
+    let partition_expr_bytes: std::collections::HashSet<bytes::Bytes> =
+        loaded.partition_expr_bytes.as_ref().map_or_default(|arr| {
             arr.items
                 .iter()
                 .map(|v| bytes::Bytes::copy_from_slice(v))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     tracing::debug!(
         executor_id,
@@ -1616,11 +1612,7 @@ pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<Tabl
             }
 
             for table_name in schema.table_names() {
-                let key = (
-                    catalog_name.clone(),
-                    schema_name.clone(),
-                    table_name.clone(),
-                );
+                let key = (catalog_name.clone(), schema_name.clone(), table_name);
                 if seen.insert(key.clone()) {
                     tables.push(TableReference::full(key.0, key.1, key.2));
                 }

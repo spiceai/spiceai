@@ -243,7 +243,7 @@ impl Verdict {
                 entry.run,
                 entry.who,
                 entry.key,
-                entry.query.map(|q| format!(" query {q}")).unwrap_or_default(),
+                entry.query.map_or_default(|q| format!(" query {q}")),
                 entry.group
             ));
         }
