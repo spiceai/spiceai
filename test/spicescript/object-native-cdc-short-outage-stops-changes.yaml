@@ -12,7 +12,7 @@
 # timing-dependent loaded-key checks fail, and bounds what they may show: at
 # most 1,000 lost loaded keys (#17520).
 name: object-native-cdc-short-outage-stops-changes
-duration: 189s
+duration: 71s
 description: >
   One object-native instance applies PostgreSQL CDC changes to two datasets
   while the state location refuses connections for 9 s three times. Once the

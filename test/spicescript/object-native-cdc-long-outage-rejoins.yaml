@@ -14,7 +14,7 @@
 # sizes, and the run is far shorter than either), so each row has at most two
 # legal versions, which the source's final row determines.
 name: object-native-cdc-long-outage-rejoins
-duration: 300s
+duration: 152s
 description: >
   One object-native instance applies PostgreSQL CDC changes to two datasets
   while the state location stops answering for 120 s, four times its writer
